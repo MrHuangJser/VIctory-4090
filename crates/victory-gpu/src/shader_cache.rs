@@ -163,6 +163,12 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::bvh_no_hit() {
             bytes.extend_from_slice(b"VICTORY_BVH_NO_HIT=1\0");
         }
+        // Hardware RT (`VICTORY_HW_RT=1`, dakisback2 ecc49d5b): the title's
+        // structure walks lifted to `RayQuery`. Keyed only when on, so the
+        // translations cached without it keep their key.
+        if victory_shader::emit::hw_rt() {
+            bytes.extend_from_slice(b"VICTORY_HW_RT=1\0");
+        }
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
         // bytes. Only when on, so the translations cached without it keep
         // their key.
@@ -476,6 +482,7 @@ fn encoded_len(s: &HostShader) -> usize {
         + s.root_srvs.len()
         + s.root_uavs.len()
         + 20 * s.root_indexed_views.len()
+        + 4 + 12 * s.tlas_srvs.len()
 }
 
 /// Little-endian words and length-prefixed lists.
@@ -535,6 +542,15 @@ fn encode(s: &HostShader) -> Vec<u8> {
         ] {
             word(&mut out, value);
         }
+    }
+    // Hardware-RT TLAS bindings (`VICTORY_HW_RT=1`; none without it). Every
+    // key changes with the translator's sources anyway, so no record of the
+    // form before this one is read under a key of this build.
+    word(&mut out, s.tlas_srvs.len() as u32);
+    for &(tlas_slot, table_slot, dword) in &s.tlas_srvs {
+        word(&mut out, u32::from(tlas_slot));
+        word(&mut out, u32::from(table_slot));
+        word(&mut out, dword);
     }
     out
 }
@@ -610,6 +626,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let n = r.word()? as usize;
+    let mut tlas_srvs = Vec::with_capacity(n.min(16));
+    for _ in 0..n {
+        tlas_srvs.push((u8::try_from(r.word()?).ok()?, u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -620,6 +641,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        tlas_srvs,
     })
 }
 
@@ -654,6 +676,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            tlas_srvs: vec![(232, 1, 16)],
         }
     }
 
@@ -837,7 +860,8 @@ mod tests {
         empty.root_srvs.clear();
         empty.root_uavs.clear();
         empty.root_indexed_views.clear();
-        assert_eq!(encoded_len(&empty), 40);
+        empty.tlas_srvs.clear();
+        assert_eq!(encoded_len(&empty), 44);
         assert_eq!(decode(&encode(&empty)), Some(empty));
     }
 
@@ -939,6 +963,8 @@ mod tests {
             "VICTORY_RDNA_FLOAT",
             // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
             "VICTORY_PORT_CBV",
+            // Keyed only when on, likewise.
+            "VICTORY_HW_RT",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
@@ -968,6 +994,11 @@ mod tests {
             "VICTORY_ORACLE_SEED",
             "VICTORY_ORACLE_AVOID",
             "VICTORY_ORACLE_OUT",
+            // Hardware RT's lifting: why a query stayed a software walk, and
+            // where its tests find a pipeline cache's programs and which.
+            "VICTORY_HW_RT_WHY",
+            "VICTORY_KNOWN_SHADERS",
+            "VICTORY_SHADER_FILTER",
         ];
         let read: Vec<&str> = victory_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"VICTORY_WAVE_WIDE"), "the translator's switches are listed: {read:?}");

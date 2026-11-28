@@ -4003,6 +4003,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         }
     }
     placeholders_freed(at, len);
+    crate::hwrt::title_memory_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];

@@ -136,7 +136,7 @@ pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, 
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -295,6 +295,29 @@ pub fn builder_fences() -> bool {
 pub fn memory_near() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_NEAR").is_none_or(|v| v != "0"))
+}
+
+/// Whether hardware RT-core raytracing is enabled (`VICTORY_HW_RT=1`): lifts
+/// GFX10 BVH traversal loops into SM 6.6 DXIL `RayQuery` instructions backed
+/// by native host DXR 1.1 acceleration structures. Part of the translation,
+/// so the shader cache keys on it (only when on: `shader_cache.rs`).
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_HW_RT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+}
+
+/// Runs `f` as with `VICTORY_HW_RT` set to `on`, for this thread only: the
+/// tests' way to reach [`hw_rt`] without the process's environment.
+#[cfg(test)]
+pub(crate) fn with_hw_rt<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let was = lower::TEST_HW_RT.replace(Some(on));
+    let out = f();
+    lower::TEST_HW_RT.set(was);
+    out
 }
 
 /// Whether the structure builder's accesses through its root views stay near
@@ -529,6 +552,14 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Root `RaytracingAccelerationStructure` SRVs bound by hardware-RT
+    /// `RayQuery` lifting: `(tlas_root_slot, table_root_slot, table_dword)`.
+    /// Each `tlas_root_slot` is in `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (also
+    /// listed in [`HostShader::root_srvs`]) and the host binds the native DXR
+    /// TLAS GPU VA corresponding to the console TLAS address stored in the
+    /// descriptor table entry `(table_root_slot, table_dword)`. Always empty
+    /// unless `VICTORY_HW_RT=1` ([`hw_rt`]).
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
 }
 
 impl HostShader {
@@ -1868,6 +1899,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        tlas_srvs: l.tlas_srvs,
     };
     Ok((shader, wave_size))
 }
@@ -2771,6 +2803,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            tlas_srvs: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2783,6 +2816,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                tlas_srvs: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3519,6 +3553,7 @@ mod tests {
             return;
         };
         let cs = super::HostShader {
+            tlas_srvs: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -3660,6 +3695,7 @@ mod tests {
         let dxil = l.dxil;
         let host = super::host::Host::new(false).expect("D3D12 adapter required for this test");
         let cs = super::HostShader {
+            tlas_srvs: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -3808,6 +3844,7 @@ mod tests {
                 return;
             };
             let cs = super::HostShader {
+                tlas_srvs: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -3967,6 +4004,7 @@ mod tests {
                 return;
             };
             let cs = super::HostShader {
+                tlas_srvs: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4117,6 +4155,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                tlas_srvs: l.tlas_srvs,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -4552,6 +4591,7 @@ mod barycentric_tests {
         }
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
+            tlas_srvs: Vec::new(),
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),

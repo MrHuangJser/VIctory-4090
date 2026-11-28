@@ -88,6 +88,8 @@ pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 #[cfg(windows)]
+pub mod hwrt;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod hlsl;

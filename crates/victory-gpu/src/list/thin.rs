@@ -125,6 +125,7 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        drop_untranslated_hwrt(&self.words);
         self.words.clear();
         self.last = None;
     }
@@ -446,6 +447,9 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for chunk in &inner.chunks {
+            drop_untranslated_hwrt(chunk);
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -710,6 +714,33 @@ pub(super) fn put_external(this: This, work: super::External) -> Result<(), supe
     Ok(())
 }
 
+const HWRT: u64 = after(18);
+
+/// Appends a hardware RT acceleration-structure operation to the thin stream.
+pub(super) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    let raw = Box::into_raw(Box::new(op)) as u64;
+    let f = front(this);
+    if f.closed || f.recording.is_none() {
+        // SAFETY: we just boxed it and did not enqueue it.
+        drop(unsafe { Box::from_raw(raw as *mut crate::hwrt::HwRtOp) });
+        return;
+    }
+    f.put(HWRT, &[raw]);
+}
+
+/// Drops any untranslated `HWRT` boxed ops in an abandoned chunk.
+fn drop_untranslated_hwrt(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        if op == HWRT && len >= 1 && i + 1 < stream.len() {
+            // SAFETY: boxed by `record_hwrt` and never consumed by `translate`.
+            drop(unsafe { Box::from_raw(stream[i + 1] as *mut crate::hwrt::HwRtOp) });
+        }
+        i += 1 + len;
+    }
+}
+
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
     if items.is_null() || count == 0 {
@@ -970,6 +1001,14 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             // (A recording let go of drops it unrun.)
             if !skip {
                 super::run_external(list, work);
+            }
+            continue;
+        }
+        if op == HWRT {
+            // SAFETY: boxed by `record_hwrt`, consumed once.
+            let hw = *unsafe { Box::from_raw(w[0] as *mut crate::hwrt::HwRtOp) };
+            if !skip {
+                super::with_state(list, |host, state| crate::hwrt::execute_op(host, state, hw));
             }
             continue;
         }
