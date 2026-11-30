@@ -28,6 +28,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
+mod resident;
+
 /// Console addresses lie below this; everything the host allocates, above.
 const HOST: usize = 1 << 40;
 /// The regions at host addresses named in the line, largest first.
@@ -218,8 +220,11 @@ fn log() {
     static N: AtomicU64 = AtomicU64::new(0);
     let started = std::time::Instant::now();
     let (working, private) = process_memory();
-    let census = tally(committed_regions(), |at| at < HOST);
+    let regions = committed_regions();
+    let census = tally(regions.iter().copied(), |at| at < HOST);
     let walked = started.elapsed();
+    resident::report(&regions, N.load(Relaxed));
+    drop(regions);
     let mb = |b: u64| b >> 20;
     let (free, _) = system_memory();
     let [shaders, shader_bytes, translated, translated_bytes, library, saved, trimmed] = crate::pipeline::kept();
