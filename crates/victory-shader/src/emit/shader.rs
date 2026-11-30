@@ -1801,7 +1801,7 @@ mod ray_query_tests {
                 },
                 None,
             );
-            list.ResourceBarrier(&[uav_barrier.clone()]);
+            list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
             list.BuildRaytracingAccelerationStructure(
                 &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: tlas_buf.GetGPUVirtualAddress(),

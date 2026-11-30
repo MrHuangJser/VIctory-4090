@@ -832,10 +832,10 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                             other_seeds.push((ev, other.header));
                         } else {
                             for &ep in &other.entry_preds {
-                                if let Some(pos) = parts.p.blocks[other.header].preds.iter().position(|&x| x == ep) {
-                                    if let Some(&(_, pi)) = ir.def_phi.get(&v) {
-                                        other_seeds.push((parts.p.blocks[other.header].phis[pi].args[pos], ep));
-                                    }
+                                if let Some(pos) = parts.p.blocks[other.header].preds.iter().position(|&x| x == ep)
+                                    && let Some(&(_, pi)) = ir.def_phi.get(&v)
+                                {
+                                    other_seeds.push((parts.p.blocks[other.header].phis[pi].args[pos], ep));
                                 }
                             }
                         }
@@ -2556,7 +2556,7 @@ fn find_instance_block_info_bvh32(
                     if let Some(imm) = const_u32(&src[1]) {
                         let off = imm & 0x1f;
                         let width = (imm >> 16) & 0x7f;
-                        if off >= 24 && width >= 1 && width <= 8 {
+                        if off >= 24 && (1..=8).contains(&width) {
                             let m = (((1u32 << width) - 1) << (off - 24)) & 0xff;
                             if m != 0 {
                                 mask = Some(InstanceMask::Const(m as u8));
@@ -4047,13 +4047,12 @@ fn is_lane_mask_only_read(
     }
     let name = inst.name();
     // `v_cndmask_b32` src[2] and `v_add/sub_co_ci` src[2] are lane masks!
-    if matches!(name, "v_cndmask_b32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32") {
-        if let Fields::Valu(v) = &inst.fields
-            && let Some(op) = v.src.get(2)
-            && matches!((*op, reg), (Operand::Scalar { code, dwords }, Reg::S(q)) if q >= code && q < code + dwords)
-        {
-            return true;
-        }
+    if matches!(name, "v_cndmask_b32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32")
+        && let Fields::Valu(v) = &inst.fields
+        && let Some(op) = v.src.get(2)
+        && matches!((*op, reg), (Operand::Scalar { code, dwords }, Reg::S(q)) if q >= code && q < code + dwords)
+    {
+        return true;
     }
     // Pure scalar lane-mask operations whose outputs are ALL EXEC/SCC/tracked masks.
     if matches!(
@@ -5472,12 +5471,13 @@ fn find_merged_attr_loads(
                     }
                     _ => {}
                 }
-            } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
-                if pb != merge_block && ir.rpo[pb] < max_rpo {
-                    for (&pr, &arg) in p.blocks[pb].preds.iter().zip(&p.blocks[pb].phis[pi].args) {
-                        if ir.rpo[pr] != usize::MAX {
-                            work.push(arg);
-                        }
+            } else if let Some(&(pb, pi)) = ir.def_phi.get(&v)
+                && pb != merge_block
+                && ir.rpo[pb] < max_rpo
+            {
+                for (&pr, &arg) in p.blocks[pb].preds.iter().zip(&p.blocks[pb].phis[pi].args) {
+                    if ir.rpo[pr] != usize::MAX {
+                        work.push(arg);
                     }
                 }
             }
@@ -7718,10 +7718,10 @@ mod tests {
                     .iter()
                     .position(|&b| !(b.is_ascii_alphanumeric() || b == b'_'))
                     .map_or(container.len(), |n| i + n);
-                if end - i >= 6 && end - i <= 120 {
-                    if let Ok(s) = std::str::from_utf8(&container[i..end]) {
-                        return s.to_owned();
-                    }
+                if (6..=120).contains(&(end - i))
+                    && let Ok(s) = std::str::from_utf8(&container[i..end])
+                {
+                    return s.to_owned();
                 }
             }
         }
@@ -7890,15 +7890,13 @@ mod tests {
                         hs.dxil.len()
                     );
                     #[cfg(windows)]
-                    if lifted {
-                        if let Some(v) = validator.as_mut() {
-                            let mut copy = hs.dxil.clone();
-                            match v.validate(&mut copy) {
-                                Ok(()) => validated += 1,
-                                Err(e) => {
-                                    eprintln!("  VALIDATE FAIL {hex} {name}: {e}");
-                                    failed_validate.push((hex, name, e.to_string()));
-                                }
+                    if lifted && let Some(v) = validator.as_mut() {
+                        let mut copy = hs.dxil.clone();
+                        match v.validate(&mut copy) {
+                            Ok(()) => validated += 1,
+                            Err(e) => {
+                                eprintln!("  VALIDATE FAIL {hex} {name}: {e}");
+                                failed_validate.push((hex, name, e.to_string()));
                             }
                         }
                     }
@@ -8024,11 +8022,11 @@ mod tests {
             if hs.tlas_srvs.is_empty() {
                 continue;
             }
-            if let Some(v) = validator.as_mut() {
-                if let Err(e) = v.validate(&mut hs.dxil) {
-                    failures.push((hex, name, format!("dxil.dll: {e}")));
-                    continue;
-                }
+            if let Some(v) = validator.as_mut()
+                && let Err(e) = v.validate(&mut hs.dxil)
+            {
+                failures.push((hex, name, format!("dxil.dll: {e}")));
+                continue;
             }
 
             // Build exact matching D3D12 root signature (mirrors `victory-gpu/src/pipeline/host.rs`).
@@ -8607,7 +8605,7 @@ mod tests {
                 },
                 None,
             );
-            list.ResourceBarrier(&[uav_barrier.clone()]);
+            list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
             list.BuildRaytracingAccelerationStructure(
                 &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: tlas_buf.GetGPUVirtualAddress(),

@@ -31,6 +31,9 @@
 //! ray-traced light and is not meant to run beside this one.
 //! shortcut: the meshlet-compressed index and quantized vertex formats are
 //! decoded on the CPU, from the title's memory.
+// The builder's entry points take the title's pointers, as the rest of the
+// console surface here does (`descriptor.rs`, `device.rs`).
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2639,7 +2642,7 @@ impl HwRtManager {
                 list.gpu_breadcrumb("hwrt_remap", "remap", [n, cap, src_bias]);
                 // SAFETY: open list, live buffers kept on list, state clobber flagged below.
                 unsafe {
-                    list4.ResourceBarrier(&[uav_barrier.clone()]);
+                    list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(&self.remap_pso);
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
