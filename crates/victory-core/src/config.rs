@@ -16,7 +16,8 @@ use crate::policy::{ensure_outside_repo, is_within};
 pub struct Config {
     /// The user's dump of the title.
     pub game_dir: Option<PathBuf>,
-    /// Optional directory for temporary sparse physical-page pools under Wine.
+    /// Directory for temporary sparse physical-page pools under Wine, or on
+    /// native Windows with `VICTORY_FILE_BACKED_PAGES=native`.
     pub physical_pages_dir: Option<PathBuf>,
     /// Root for all derived data. Always outside the repository.
     pub cache_dir: PathBuf,
@@ -112,7 +113,7 @@ impl Config {
             .map_or_else(|| default_dir("data"), Ok)?;
         let directory = file.physical_pages_dir.filter(|p| !p.as_os_str().is_empty());
         let physical_pages_dir = match env("VICTORY_FILE_BACKED_PAGES").filter(|v| !v.is_empty()) {
-            Some(v) if v == "1" => Some(directory.unwrap_or_else(|| cache_dir.join("physical-pages"))),
+            Some(v) if v == "1" || v == "native" => Some(directory.unwrap_or_else(|| cache_dir.join("physical-pages"))),
             Some(_) => None,
             None => directory,
         };
@@ -318,6 +319,8 @@ mod tests {
         assert_eq!(resolve(disk, None), Some("pool".into()));
         assert_eq!(resolve(disk, Some("0")), None);
         assert_eq!(resolve(disk, Some("1")), Some("pool".into()));
+        assert_eq!(resolve(cache, Some("native")), Some(Path::new("cache").join("physical-pages")));
+        assert_eq!(resolve(disk, Some("native")), Some("pool".into()));
     }
 
     #[test]

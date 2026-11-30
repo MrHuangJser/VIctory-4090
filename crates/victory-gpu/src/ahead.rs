@@ -130,16 +130,18 @@ fn card_pressure(was: bool, budget: u64, used: u64) -> bool {
 }
 
 fn system_commit_free() -> Option<u64> {
+    let info = system_performance()?;
+    Some((info.CommitLimit.saturating_sub(info.CommitTotal) as u64).saturating_mul(info.PageSize as u64))
+}
+
+pub(crate) fn system_performance() -> Option<windows_sys::Win32::System::ProcessStatus::PERFORMANCE_INFORMATION> {
     use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
     let mut info = PERFORMANCE_INFORMATION {
         cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
         ..Default::default()
     };
     // SAFETY: the structure and length describe writable storage.
-    if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } == 0 {
-        return None;
-    }
-    Some((info.CommitLimit.saturating_sub(info.CommitTotal) as u64).saturating_mul(info.PageSize as u64))
+    (unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0).then_some(info)
 }
 
 fn trim_idle<T>(pool: &Mutex<Vec<T>>, keep: usize) {

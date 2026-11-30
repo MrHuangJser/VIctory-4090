@@ -762,15 +762,17 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-/// An explicitly configured directory for Wine's sparse physical-page
-/// section files. Set before title code starts.
+/// The directory for sparse physical-page sections when selected at startup.
 static PAGE_FILES: OnceLock<PathBuf> = OnceLock::new();
 
-/// Uses uniquely owned sparse files for physical-page sections under Wine.
-/// The caller has already applied the repository path policy and created
-/// `dir`. A repeated setup cannot change the backing of a running title.
+/// On native Windows `VICTORY_FILE_BACKED_PAGES=native` opts in. A configured
+/// directory alone, or `=1`, retains its Wine-only meaning. The caller has
+/// already checked and created the directory. All CPU views alias one sparse
+/// file per section; the storage and GPU copy paths add no per-frame copies.
 pub fn use_page_files(dir: PathBuf) {
-    let _ = PAGE_FILES.set(dir);
+    if on_wine() || std::env::var_os("VICTORY_FILE_BACKED_PAGES").is_some_and(|v| v == "native") {
+        let _ = PAGE_FILES.set(dir);
+    }
 }
 
 /// A new file no other process can open while it backs a section. The
@@ -805,6 +807,100 @@ fn trace_sections() -> bool {
     static ON: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("VICTORY_XMEM_SECTIONS").is_some_and(|v| v == "1"));
     *ON
+}
+
+/// `VICTORY_SECTION_CACHE_MB`: for file-backed pages, retain this many MiB of
+/// CPU mappings across all sections. Zero/unset keeps the whole-section view.
+/// Active readers hold their own references and can outlive cache eviction.
+fn section_cache_bytes() -> usize {
+    static BYTES: LazyLock<usize> = LazyLock::new(|| std::env::var("VICTORY_SECTION_CACHE_MB").ok()
+        .and_then(|v| v.trim().parse::<usize>().ok()?.checked_mul(MIB)).unwrap_or(0));
+    *BYTES
+}
+
+/// A writable view onto the file itself, with no staging copy. A view keeps the
+/// Windows section alive until unmap. It does not own the Rust `Section`, whose
+/// destructor removes its cached views before closing the handle.
+struct FileExtent {
+    section: usize,
+    first: usize,
+    pages: usize,
+    at: usize,
+}
+
+impl Drop for FileExtent {
+    fn drop(&mut self) {
+        // SAFETY: the final reference to this independently mapped view.
+        unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at as *mut _ }) };
+    }
+}
+
+#[derive(Default)]
+struct FileWindows {
+    // Oldest first. Only the references here count toward the retention budget.
+    views: Vec<Arc<FileExtent>>,
+    bytes: usize,
+}
+static FILE_WINDOWS: LazyLock<Mutex<FileWindows>> = LazyLock::new(Mutex::default);
+
+impl FileWindows {
+    fn take(&mut self, handle: usize, first: usize, end: usize) -> Option<Arc<FileExtent>> {
+        let pos = self.views.iter().enumerate().filter(|(_, v)| {
+            v.section == handle && v.first <= first && end <= v.first + v.pages
+        }).min_by_key(|(_, v)| v.pages)?.0;
+        let view = self.views.remove(pos);
+        self.views.push(view.clone());
+        Some(view)
+    }
+
+    /// Map outside the cache lock. Concurrent misses for the same extent share
+    /// the first insertion. Eviction unmaps only after the last reader finishes.
+    fn get(cache: &Mutex<Self>, section: &Section, index: usize, n: usize, budget: usize) -> Option<Window> {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        let end = index.checked_add(n)?;
+        if n == 0 || end > section.pages { return None; }
+        let handle = section.handle as usize;
+        let lease = |v: Arc<FileExtent>| Window::Cached(v.at + (index - v.first) * PAGE, v);
+        let mut locked = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(view) = locked.take(handle, index, end) { return Some(lease(view)); }
+        drop(locked);
+        let chunk = (budget.min(8 * MIB) / PAGE).max(1);
+        let aligned = index / chunk * chunk;
+        let first = if end - aligned <= chunk { aligned } else { index };
+        let pages = chunk.max(n).min(section.pages - first);
+        let offset = (first * PAGE) as u64;
+        let len = pages * PAGE;
+        // SAFETY: the range lies within a live file section and starts at a 64 KiB boundary.
+        let at = unsafe { MapViewOfFile(section.handle, FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, len) };
+        if at.Value.is_null() { return None; }
+        let made = Arc::new(FileExtent { section: handle, first, pages, at: at.Value as usize });
+        if n > chunk { return Some(lease(made)); }
+        let mut locked = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(view) = locked.take(handle, index, end) { return Some(lease(view)); }
+        let mut evicted = Vec::new();
+        while locked.bytes > budget - len {
+            let view = locked.views.remove(0);
+            locked.bytes -= view.pages * PAGE;
+            evicted.push(view);
+        }
+        locked.bytes += len;
+        locked.views.push(made.clone());
+        drop(locked);
+        drop(evicted);
+        Some(lease(made))
+    }
+
+    fn forget(&mut self, handle: usize) -> Vec<Arc<FileExtent>> {
+        let mut removed = Vec::new();
+        for i in (0..self.views.len()).rev() {
+            if self.views[i].section == handle {
+                let view = self.views.remove(i);
+                self.bytes -= view.pages * PAGE;
+                removed.push(view);
+            }
+        }
+        removed
+    }
 }
 
 struct Section {
@@ -909,13 +1005,18 @@ impl Section {
     /// guards asking for the same lock. One view of the section, kept,
     /// costs that once per page.
     /// `VICTORY_SECTION_WINDOW=0`: a view for each write, as before.
-    fn window(&self, index: usize, n: usize) -> Option<usize> {
+    fn window(self: &Arc<Self>, index: usize, n: usize) -> Option<Window> {
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
-        if !*ON || index + n > self.pages {
+        if !*ON || index.checked_add(n)? > self.pages {
             return None;
+        }
+        if self.backing.is_some() && section_cache_bytes() != 0 {
+            let view = FileWindows::get(&FILE_WINDOWS, self, index, n, section_cache_bytes())?;
+            self.commit_shown(index, view.address(), n * PAGE);
+            return Some(view);
         }
         let base = *self.window.get_or_init(|| {
             // SAFETY: the whole of a section we own.
@@ -943,7 +1044,7 @@ impl Section {
             }
             page += run;
         }
-        Some(base + index * PAGE)
+        Some(Window::Kept(base + index * PAGE, self.clone()))
     }
 
     /// Commits the pages from `index` on that a view at `base` shows, unless
@@ -980,6 +1081,10 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        if self.backing.is_some() && section_cache_bytes() != 0 {
+            let removed = FILE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).forget(self.handle as usize);
+            drop(removed);
+        }
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -1281,10 +1386,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // The configured directory applies only under Wine. Native Windows
-    // retains its existing pagefile sections even if it reads the same
-    // cross-platform configuration.
-    let dir = on_wine().then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path);
+    let dir = PAGE_FILES.get().map(PathBuf::as_path);
     let section = match Section::new(size, n, dir) {
         Ok(section) => Arc::new(section),
         Err(error) => {
@@ -1497,7 +1599,8 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
-        if let Some(at) = slice.section.window(slice.index, *n) {
+        if let Some(window) = slice.section.window(slice.index, *n) {
+            let at = window.address();
             // SAFETY: committed bytes of the section's view, which `runs`
             // holds; the title's other uses of them race as on the console.
             unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
@@ -1524,7 +1627,14 @@ pub(crate) struct PageWindow {
 enum Window {
     /// In the section's own view, which the section holds.
     Kept(usize, #[expect(dead_code, reason = "held for the view")] Arc<Section>),
+    Cached(usize, #[expect(dead_code, reason = "pins the cached view")] Arc<FileExtent>),
     Own(View),
+}
+
+impl Window {
+    fn address(&self) -> usize {
+        match self { Self::Kept(at, _) | Self::Cached(at, _) => *at, Self::Own(view) => view.at.Value as usize }
+    }
 }
 
 impl PageWindow {
@@ -1534,7 +1644,7 @@ impl PageWindow {
             // SAFETY: committed bytes of the section's view, ours alone as
             // far as the runtime goes (other views alias them, as the
             // console's do).
-            Window::Kept(at, _) => unsafe { std::slice::from_raw_parts_mut((*at + within) as *mut u8, len) },
+            Window::Kept(at, _) | Window::Cached(at, _) => unsafe { std::slice::from_raw_parts_mut((*at + within) as *mut u8, len) },
             Window::Own(view) => &mut view.bytes()[within..within + len],
         }
     }
@@ -1551,7 +1661,7 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
         return None;
     };
     let view = match slice.section.window(slice.index, *n) {
-        Some(at) => Window::Kept(at, slice.section.clone()),
+        Some(view) => view,
         None => Window::Own(View::map(slice, *n)?),
     };
     Some(PageWindow {
@@ -3261,7 +3371,11 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     // and a page nothing has written yet would fault there. Through the
     // section's view, once a page ([`Section::window`]); without that view
     // (`VICTORY_SECTION_WINDOW=0`) a view of the host's, as before.
-    if slice.section.window(slice.index, len / PAGE).is_none() {
+    // A file already backs all its pages. A soft mapping needs no CPU view until
+    // someone reads or writes it; mark these pages used before any rearrangement.
+    if slice.section.backing.is_some() && section_cache_bytes() != 0 {
+        slice.section.commit_shown(slice.index, 0, len);
+    } else if slice.section.window(slice.index, len / PAGE).is_none() {
         return map(physical, base, len, slice);
     }
     let own = physical.holes.remove(&base) == Some(len);
@@ -3334,7 +3448,7 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     };
     // SAFETY: `n` committed bytes of the section's view; the caller's `to`
     // holds as many. The title's writes to the pages race as on the console.
-    unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
+    unsafe { std::ptr::copy_nonoverlapping((window.address() + within) as *const u8, to, n) };
     count(Soft::Reads, 1);
     count(Soft::ReadBytes, n as u64);
     (true, n)
@@ -4270,6 +4384,66 @@ mod tests {
     }
 
     #[test]
+    fn file_backed_cache_pins_active_io_across_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let section = Arc::new(Section::new(48 * PAGE, 48, Some(dir.path())).unwrap());
+        let cache = Mutex::new(FileWindows::default());
+        let budget = 16 * PAGE;
+        let lease = |index, n| FileWindows::get(&cache, &section, index, n, budget).unwrap();
+        let mut active = PageWindow { view: lease(5, 2), within: PAGE - 2, len: 4 };
+        let address = active.view.address();
+        assert_eq!(address, lease(4, 4).address() + PAGE);
+        active.bytes().copy_from_slice(b"abcd");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _replacement = lease(32, 1);
+                let wide = lease(0, 32);
+                let c = cache.lock().unwrap();
+                assert_eq!((c.views.len(), c.bytes, c.views[0].first), (1, budget, 32));
+                drop(c);
+                // SAFETY: active is held by the waiting thread. This view covers the same bytes.
+                unsafe { ((wide.address() + 6 * PAGE) as *mut u8).write(b'X') };
+            }).join().unwrap();
+        });
+        assert_eq!(active.bytes(), b"abXd");
+        assert!(FileWindows::get(&cache, &section, 47, 2, budget).is_none());
+        drop(cache);
+        drop(section);
+        assert_eq!(active.bytes(), b"abXd");
+        drop(active);
+        assert_eq!(files_in(dir.path()), 0);
+    }
+
+    #[test]
+    fn file_backed_section_remaps_distinct_pages_at_one_title_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let section = Arc::new(Section::new(2 * PAGE, 2, Some(dir.path())).unwrap());
+        let mut alias = View::map(&Slice { section: section.clone(), index: 0 }, 2).unwrap();
+        alias.bytes()[0] = 17;
+        alias.bytes()[PAGE] = 29;
+        // SAFETY: reserve a fresh placeholder, replaced by one file page at a time below.
+        let base = unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), PAGE,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
+        assert!(!base.is_null());
+        for index in [1, 0, 1] {
+            let slice = Slice { section: section.clone(), index };
+            assert!(show(base as usize, PAGE, &slice, true));
+            // SAFETY: show mapped this exact address read-write. Both views name the same page.
+            unsafe {
+                assert_eq!(base.cast::<u8>().read(), alias.bytes()[index * PAGE]);
+                base.cast::<u8>().write(37 + index as u8);
+                assert_eq!(alias.bytes()[index * PAGE], 37 + index as u8);
+                assert_ne!(UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: base }, MEM_PRESERVE_PLACEHOLDER), 0);
+            }
+        }
+        // SAFETY: the final unmap restored the entire reservation.
+        assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+        drop(alias);
+        drop(section);
+        assert_eq!(files_in(dir.path()), 0);
+    }
+
+    #[test]
     fn file_backed_retained_window_accepts_directstorage_writes() {
         let dir = tempfile::tempdir().unwrap();
         let section = Arc::new(Section::new(2 * PAGE, 2, Some(dir.path())).unwrap());
@@ -4279,7 +4453,7 @@ mod tests {
         };
         let base = section.window(0, 2).expect("retained section window");
         let mut retained = PageWindow {
-            view: Window::Kept(base, section.clone()),
+            view: base,
             within: PAGE - 4,
             len: 8,
         };

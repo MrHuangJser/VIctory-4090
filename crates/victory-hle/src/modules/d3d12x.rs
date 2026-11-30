@@ -157,6 +157,13 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     }
 }
 
+#[cfg(windows)]
+pub use victory_gpu::use_shadow_file_dir;
+
+/// Without a host there are no CPU shadow twins to back with files.
+#[cfg(not(windows))]
+pub fn use_shadow_file_dir(_dir: std::path::PathBuf) {}
+
 /// The fork's offline warm-up (`victory translate --warm`), by
 /// [`precompile`]: whether it was translated now.
 pub fn warm_shader(container: &[u8]) -> Result<bool, String> {

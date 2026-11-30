@@ -23,6 +23,8 @@ mod alias_rt;
 mod barstat;
 mod ambient;
 #[cfg(windows)]
+pub use shadow::use_shadow_file_dir;
+#[cfg(windows)]
 mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;

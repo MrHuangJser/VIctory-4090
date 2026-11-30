@@ -24,6 +24,11 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+mod file_cpu;
+
+/// A validated, external directory for the CPU mirror files. Set before the title starts.
+pub fn use_shadow_file_dir(dir: std::path::PathBuf) { file_cpu::set_dir(dir); }
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -131,18 +136,31 @@ pub(crate) struct Shadow {
 enum CardCpu {
     Shared(ID3D12Resource),
     Private { address: usize, size: u64 },
+    File { _view: file_cpu::View },
 }
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl CardCpu {
+    fn cpu_only() -> bool {
+        crate::host::own_sends() && !crate::host::upcheck::on()
+    }
+
+    /// `VICTORY_SHADOW_FILE=1`: CPU-only twins can take sparse file-backed
+    /// views; their submission snapshots and GPU buffers are unchanged.
+    fn file_enabled() -> bool { crate::asked_for!("VICTORY_SHADOW_FILE") }
+
     fn private_enabled() -> bool {
-        crate::asked_for!("VICTORY_CARD_CPU_HEAP") && crate::host::own_sends() && !crate::host::upcheck::on()
+        (Self::file_enabled() || crate::asked_for!("VICTORY_CARD_CPU_HEAP")) && Self::cpu_only()
     }
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        if Self::private_enabled() {
+        if Self::file_enabled() && Self::cpu_only() && let Some(view) = file_cpu::allocate(size) {
+            let ptr = view.data();
+            return Some((Self::File { _view: view }, ptr));
+        }
+        if crate::asked_for!("VICTORY_CARD_CPU_HEAP") && Self::cpu_only() {
             // SAFETY: fresh, zero-filled process pages owned until this mirror drops.
             let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
             if !data.is_null() {
@@ -155,7 +173,7 @@ impl CardCpu {
     }
 
     fn shared(&self) -> Option<&ID3D12Resource> {
-        match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } => None }
+        match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } | Self::File { .. } => None }
     }
 }
 
@@ -4929,6 +4947,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    if CardCpu::file_enabled() { file_cpu::report(); }
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
     let gone: Vec<Arc<Shadow>> = {
@@ -7481,9 +7500,16 @@ mod land_tests {
         let mut seed = 0x1234_5678_9abcu64;
         for view in [false, true] {
             let (a, b) = (memory(LEN, view), memory(LEN, view));
-            let (Some(one), Some(many)) = (copy_of(a, LEN), copy_of(b, LEN)) else {
+            let (Some(one), Some(mut many)) = (copy_of(a, LEN), copy_of(b, LEN)) else {
                 return; // no host GPU
             };
+            // Also exercise a file-backed CPU twin through the normal landing path.
+            // The same late writes and sent ranges are applied to each backing.
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(file) = super::file_cpu::View::for_test(dir.path(), LEN as u64) {
+                many.data = file.data();
+                many.card.as_mut().unwrap().staging = super::CardCpu::File { _view: file };
+            }
             // SAFETY: the two memories and the two mappings.
             let bytes = |at: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u8, LEN) };
             for round in 0..40u32 {
@@ -7532,6 +7558,7 @@ mod land_tests {
                 assert!(bytes(a) == bytes(b), "title memory, round {round}");
                 assert!(bytes(one.data as usize) == bytes(many.data as usize), "the CPU's side, round {round}");
             }
+            drop(many);
         }
     }
 

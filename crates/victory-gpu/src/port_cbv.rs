@@ -37,13 +37,19 @@ pub(crate) fn on() -> bool {
     victory_shader::emit::constants_raw()
 }
 
+/// Only the table path requires raw descriptor twins. Without them the
+/// translator uses ordinary CBVs, so skip the shadow lookup and refresh.
+fn table_raw() -> bool {
+    on() && victory_shader::emit::raw_views() != 0
+}
+
 /// Whether a table's constant buffer in title memory in place is given to the
 /// card where it is (on with the port; `VICTORY_PORT_CBV_PLACE=0`: copied as
 /// before, and read through the raw twin all the same). With
 /// `VICTORY_AB=<s>,VICTORY_PORT_CBV_PLACE` (diagnostics builds) on and off
 /// while the title runs: both sides measured in one run.
 pub(crate) fn in_place_on() -> bool {
-    on() && crate::toggled!("VICTORY_PORT_CBV_PLACE")
+    table_raw() && crate::toggled!("VICTORY_PORT_CBV_PLACE")
 }
 
 /// Since the last line: tables' constant buffers given in place, their bytes;

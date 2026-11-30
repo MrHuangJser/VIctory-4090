@@ -792,6 +792,12 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
+/// `VICTORY_MEMORY_OWNER_STATS=1` samples renderer ownership alongside the process totals.
+/// The sampling reads CPU-side bookkeeping only.
+pub(crate) fn owner_stats_on() -> bool {
+    crate::asked_for!("VICTORY_MEMORY_OWNER_STATS")
+}
+
 /// Once a second at info: the process's committed memory and the card's
 /// memory in use (for the scene-change benchmark's table): whether they
 /// climb at scene changes, where residency waits pile up.
@@ -809,6 +815,11 @@ fn memory_now(video: Option<[u64; 4]>) {
         budget >> 20,
         shared >> 20
     );
+    if owner_stats_on() && let Some(info) = crate::ahead::system_performance() {
+        let mib = |pages: usize| (pages as u64).saturating_mul(info.PageSize as u64) >> 20;
+        tracing::info!(available_mib = mib(info.PhysicalAvailable), committed_mib = mib(info.CommitTotal),
+            commit_limit_mib = mib(info.CommitLimit), "whole-system memory");
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
