@@ -17,6 +17,15 @@
 //! Any query whose pattern cannot be verified completely (every live-out value
 //! and every post-loop BVH memory load accounted for) is left untouched so it
 //! safely falls back to the software `intersect.rs` lowering.
+//!
+//! From dakisback2/VIctory-Nvidia-Linux (ecc49d5b, 72f8316a, and the ray-query
+//! parts of 501763bc and 5485daf7), on this translator. The fork's wave32 and
+//! single-wave LDS work that came in the same commits is not here: it changed
+//! translations with the switch off, and this tree lowers those programs its
+//! own way. With `VICTORY_HW_RT` unset [`analyze`] finds nothing, so every
+//! program is lowered as upstream lowers it. `VICTORY_HW_RT_WHY=1` prints why
+//! a query was left to the software walk (Leslie-d-a counted 368 such before
+//! 5485daf7, 0 after); `=2` more.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 

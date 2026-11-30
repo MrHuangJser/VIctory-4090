@@ -8,6 +8,29 @@
 //! TLAS `D3D12_RAYTRACING_INSTANCE_DESC::AccelerationStructure` addresses on
 //! the GPU with a tiny compute shader, and hands host TLAS GPU VAs to lifted
 //! `RayQuery` trace shaders.
+//!
+//! Where it came from, and what changed on the way to native Windows:
+//! dakisback2/VIctory-Nvidia-Linux ecc49d5b and 72f8316a wrote it for
+//! vkd3d-proton; Leslie-d-a/VIctory-NVIDIA-HWRT (61e389e0, 5f55bca8,
+//! 93d25392) ran it on Windows' own D3D12 (RTX 5080, Studio 621.24,
+//! 2026-11-29) and found two things the Linux runs never showed:
+//! - with `VICTORY_SOFT_VIEWS=copies` (what `victory play` sets) the title's
+//!   vertex and index buffers are placeholders to Windows until touched, so
+//!   [`readable_len`] materializes them first (`watch::materialize`);
+//!   without it the scene had 7 BLAS instead of ~950 and frames went black;
+//! - nothing was ever let go: a 20-minute drive kept 18 GB of structures on a
+//!   16 GB card. A released title buffer now takes its structures with it
+//!   (`VICTORY_HW_RT_EVICT=0`: kept) and a BLAS no TLAS named for
+//!   `VICTORY_HW_RT_IDLE_S` seconds (30; 0: never) is let go and built again
+//!   if a TLAS names it later.
+//!
+//! The translator's half (`victory_shader::emit::hw_rt`, `rayquery.rs`) keys
+//! the shader cache on the switch only while it is on, and with it off every
+//! translation is the one upstream makes. The menu's RAY TRACING item
+//! (`VICTORY_BVH_BUILDER=1`, the title's own builder) is the other way to
+//! ray-traced light and is not meant to run beside this one.
+//! shortcut: the meshlet-compressed index and quantized vertex formats are
+//! decoded on the CPU, from the title's memory.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
