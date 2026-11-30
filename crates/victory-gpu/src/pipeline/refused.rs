@@ -225,6 +225,11 @@ pub(crate) fn failed(
     error: &windows::core::Error,
     code: &[&[u8]],
 ) {
+    // The memory gate returns E_OUTOFMEMORY before calling the driver. It logs
+    // the deferral itself, and the worker consumes its flag to schedule a retry.
+    if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY && crate::memguard::deferred() {
+        return;
+    }
     let key = key(shaders);
     let hr = error.code().0 as u32;
     let host = crate::host::host();
@@ -284,7 +289,7 @@ pub(crate) fn retry(
     code: &[&[u8]],
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> Option<ID3D12PipelineState> {
-    if !retry_on() || !lacks(code).is_empty() {
+    if !retry_on() || crate::memguard::deferred() || !lacks(code).is_empty() {
         return None;
     }
     let made = create();
