@@ -4477,6 +4477,8 @@ impl Drop for Resource {
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.data() as u64,
             );
+            // Ray tracing structures the title built into it go with it.
+            crate::hwrt::title_buffer_released(self.data() as usize, self.desc.width as usize);
         }
     }
 }
