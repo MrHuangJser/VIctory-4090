@@ -10707,6 +10707,16 @@ impl HostList {
         self.note(what, Some(range));
     }
 
+    /// Hardware RT's builds and dispatches (`hwrt.rs`). dakisback2 marked them
+    /// with `WriteBufferImmediate` breadcrumbs of their own (b0cb6ef8, for
+    /// vkd3d-proton without DRED); here they are the markers above, so a
+    /// device removed under `VICTORY_D3D12_DRED` names them like every other
+    /// command.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn gpu_breadcrumb(&self, kind: &'static str, what: &str, args: [u32; 3]) {
+        self.note(|| format!("{kind} {what} ({}, {:#x}, {:#x})", args[0], args[1], args[2]), None);
+    }
+
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         // A timing run stamps and keeps the texts without the markers, so
