@@ -721,6 +721,21 @@ pub(crate) fn texture_widest_free() -> u64 {
     widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
 }
 
+/// Sample the standard and small texture pools separately under their own locks.
+/// A returned piece stays in its heap while resting. Free ranges can be fragmented.
+/// These are logical heap bytes, independent of driver residency and process commit.
+pub(crate) fn report_texture_owners() {
+    let normal = lock(&TEXTURES).census();
+    let small = lock(&SMALL).census();
+    let blocks = normal.blocks + small.blocks;
+    let heap_bytes = blocks * BLOCK;
+    let free_bytes = normal.free + small.free;
+    let resting_bytes = normal.resting + small.resting;
+    tracing::info!(blocks, heap_bytes, occupied_bytes = heap_bytes - free_bytes - resting_bytes,
+        free_bytes, resting_bytes, largest_free_bytes = normal.largest.max(small.largest),
+        empty_blocks = normal.empty + small.empty, "texture heap ownership");
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 2] {

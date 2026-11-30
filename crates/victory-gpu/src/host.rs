@@ -820,6 +820,17 @@ fn memory_now(video: Option<[u64; 4]>) {
         tracing::info!(available_mib = mib(info.PhysicalAvailable), committed_mib = mib(info.CommitTotal),
             commit_limit_mib = mib(info.CommitLimit), "whole-system memory");
     }
+    if owner_stats_on() {
+        // sweep serializes sampling with its once-per-second gate. Walk texture ranges only every five seconds.
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = now_ms();
+        if now.saturating_sub(LAST.load(Ordering::Relaxed)) >= 5000 {
+            LAST.store(now, Ordering::Relaxed);
+            crate::pool::report_texture_owners();
+            uav_pool::report_owners();
+            report_retirement_memory();
+        }
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -900,6 +911,9 @@ fn bury(finished: u64) {
     }
     let count = done.len();
     let drained = timing.map(|_| Instant::now());
+    if owner_stats_on() {
+        BURIED.fetch_add(count as u64, Ordering::Relaxed);
+    }
     drop(done);
     if let (Some(start), Some(lock_time), Some(drained)) = (timing, lock_time, drained) {
         let total = start.elapsed();
@@ -921,6 +935,19 @@ fn bury(finished: u64) {
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Of those kept, how many [`bury`] has dropped since the start: counted only
+/// with `VICTORY_MEMORY_OWNER_STATS=1`, which is read once, so the difference
+/// is the backlog still waiting for its submission and [`bury_lag`].
+static BURIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_MEMORY_OWNER_STATS=1`: how many retired objects still wait for the
+/// submission gate. Retired objects carry no size here (one allocation may be
+/// named by several descriptor references), so this is a count, not bytes.
+fn report_retirement_memory() {
+    let gated = RETIREMENTS[1].load(Ordering::Relaxed).saturating_sub(BURIED.load(Ordering::Relaxed));
+    tracing::info!(gated_entries = gated, lag = bury_lag(), "deferred release queue ownership");
+}
 
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline library calls, saves and trims): said

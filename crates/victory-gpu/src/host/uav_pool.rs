@@ -45,6 +45,14 @@ static UAV_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
 type RetiredBatch = (u64, Vec<(ID3D12Resource, u64)>);
 static RETIRED_UAVS: Mutex<VecDeque<RetiredBatch>> = Mutex::new(VecDeque::new());
 
+/// Logical widths held for completion outside the general retirement queue.
+static AWAITING_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn report_owners() {
+    tracing::info!(awaiting_bytes = AWAITING_BYTES.load(Ordering::Relaxed),
+        spare_bytes = UAV_SPARE_STATS[3].load(Ordering::Relaxed), "scratch UAV pool ownership");
+}
+
 /// `[hits, misses, kept_count, kept_bytes, trimmed_bytes]`.
 pub(crate) static UAV_SPARE_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
@@ -154,6 +162,9 @@ fn retire_uavs_at(buffers: Vec<(ID3D12Resource, u64)>, started: u64, finished: u
         give_uavs(buffers);
         return;
     }
+    if owner_stats_on() {
+        AWAITING_BYTES.fetch_add(buffers.iter().map(|(_, size)| size).sum(), Ordering::Relaxed);
+    }
     RETIRED_UAVS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -171,6 +182,9 @@ pub(super) fn drain_retired_uavs(finished: u64) {
         retired.drain(..n).map(|(_, list)| list).collect()
     };
     for list in ready {
+        if owner_stats_on() {
+            AWAITING_BYTES.fetch_sub(list.iter().map(|(_, size)| size).sum(), Ordering::Relaxed);
+        }
         give_uavs(list);
     }
 }
