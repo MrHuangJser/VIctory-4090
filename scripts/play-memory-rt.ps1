@@ -6,6 +6,7 @@
 #   .\scripts\play-memory-rt.ps1 -Exe <exe>              Series X, 4K output, DLSS Performance (1080p scene), frame gen 2x
 #   .\scripts\play-memory-rt.ps1 -NoHwRt                 the same without hardware ray tracing (A/B)
 #   .\scripts\play-memory-rt.ps1 -NoMemory               the same without the memory settings (A/B)
+#   .\scripts\play-memory-rt.ps1 -PreloadOnly            shaders and recorded pipelines made ahead, no game
 #   .\scripts\play-memory-rt.ps1 -More @{VICTORY_X='1'}  add or override switches
 #
 # Build first: cargo build --release --locked -p victory
@@ -20,6 +21,8 @@ param(
     [switch]$NoHwRt,
     [switch]$NoMemory,
     [switch]$Preload,
+    # Make every shader and the pipelines earlier runs drew with, with this start's switches, then exit.
+    [switch]$PreloadOnly,
     [hashtable]$More = @{}
 )
 if (-not $env:VICTORY_HOME) { $env:VICTORY_HOME = 'F:\GTA_6\victory-data\memory-rt' }
@@ -41,7 +44,7 @@ if (-not $NoMemory) {
 }
 foreach ($k in $More.Keys) { $switches[$k] = $More[$k] }
 $foxhound = @{
-    Exe = $Exe; Build = $Build; Res = $Res; Dlss = $Dlss; Fps = $Fps; More = $switches; Preload = $Preload
+    Exe = $Exe; Build = $Build; Res = $Res; Dlss = $Dlss; Fps = $Fps; More = $switches; Preload = $Preload; PreloadOnly = $PreloadOnly; NoPreloadWindow = $PreloadOnly
 }
 if (-not $NoFrameGen -and $Dlss -ne 'off') { $foxhound.FrameGen = $true; $foxhound.FrameGenX = 2 }
 & (Join-Path $PSScriptRoot 'play-foxhound.ps1') @foxhound

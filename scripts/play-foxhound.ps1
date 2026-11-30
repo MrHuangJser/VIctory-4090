@@ -57,6 +57,8 @@ param(
     # Every shader and the loading pipelines made first (`victory preload`), then the game; the F1 menu's
     # PRELOAD SHADERS starts this again with it.
     [switch]$Preload,
+    # -Preload, then exit without starting the game (shaders and pipelines made ahead for a later start).
+    [switch]$PreloadOnly,
     # The preload shows its progress in a window (scripts\preload-window.ps1) over the title's own splash screen
     # (SplashScreenImage in MicrosoftGame.config beside -Exe), or over the picture -Splash names: a file, or an
     # http(s) URL fetched once into %LOCALAPPDATA%\victory\splash. -NoPreloadWindow: in this window only.
@@ -77,7 +79,7 @@ $repo = Split-Path $PSScriptRoot -Parent
 $preloadWindow = $null
 # The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and VICTORY_PRELOAD=1, read here before the
 # switches below are cleared).
-$preload = $Preload -or $env:VICTORY_PRELOAD -eq '1'
+$preload = $Preload -or $PreloadOnly -or $env:VICTORY_PRELOAD -eq '1'
 # Its "CLEAR SHADER CACHE" restarts this with VICTORY_CLEAR_SHADERS=1 (read here too): the shaders and pipelines
 # made so far are deleted before the game starts (`victory clear-shaders`).
 $clearShaders = $env:VICTORY_CLEAR_SHADERS -eq '1'
@@ -405,6 +407,7 @@ try {
         $said = 'Preload {0} after {1:N1} min. Starting the game.' -f $how, $minutes
         $writer.WriteLine("# $said"); Write-Host $said
         Complete-PreloadWindow $preloadWindow ('Preload {0} after {1:N1} min.' -f $how, $minutes) ($code -eq 0)
+        if ($PreloadOnly) { exit $code }
     }
     # DLSS Enabler (winmm.dll beside victory.exe) stays off in a process with a console window or console output,
     # so the layer runs without a window and its output comes through a pipe.
