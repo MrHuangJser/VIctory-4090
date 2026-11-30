@@ -1,0 +1,48 @@
+# Starts the title with hardware DXR ray tracing (VICTORY_HW_RT, from dakisback2/VIctory-Nvidia-Linux with
+# Leslie-d-a's Windows fixes) and the bounded memory settings measured on a 32 GB machine (file-backed title pages
+# and CPU shadow twins), through scripts\play-foxhound.ps1. Everything of ours (settings, logs, caches, saves) goes
+# to VICTORY_HOME, F:\GTA_6\victory-data\memory-rt unless set.
+#
+#   .\scripts\play-memory-rt.ps1 -Exe <exe>              Series X, 1080p scene to 1440p, DLSS Performance, frame gen 2x
+#   .\scripts\play-memory-rt.ps1 -NoHwRt                 the same without hardware ray tracing (A/B)
+#   .\scripts\play-memory-rt.ps1 -NoMemory               the same without the memory settings (A/B)
+#   .\scripts\play-memory-rt.ps1 -More @{VICTORY_X='1'}  add or override switches
+#
+# Build first: cargo build --release --locked -p victory
+param(
+    # The title's executable; default game_scarlett_master.exe in VICTORY_GAME_DIR.
+    [string]$Exe = $(if ($env:VICTORY_GAME_DIR) { Join-Path $env:VICTORY_GAME_DIR 'game_scarlett_master.exe' } else { '' }),
+    [ValidateSet('diag', 'release')][string]$Build = 'release',
+    [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1080to1440',
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'performance',
+    [ValidateRange(1, 1000)][int]$Fps = 60,
+    [switch]$NoFrameGen,
+    [switch]$NoHwRt,
+    [switch]$NoMemory,
+    [switch]$Preload,
+    [hashtable]$More = @{}
+)
+if (-not $env:VICTORY_HOME) { $env:VICTORY_HOME = 'F:\GTA_6\victory-data\memory-rt' }
+if (-not $Exe) { Write-Error 'Give -Exe or set VICTORY_GAME_DIR.'; exit 2 }
+New-Item -ItemType Directory -Force -Path $env:VICTORY_HOME | Out-Null
+$switches = @{}
+if (-not $NoHwRt) {
+    # The title's own ray-traced light on the RT cores; no stand-in ambient light over it.
+    $switches.VICTORY_HW_RT = '1'
+    $switches.VICTORY_AMBIENT = '0'
+}
+if (-not $NoMemory) {
+    # The settings two vehicle runs kept above 10% free physical memory, 20% free commit and 5% free card memory.
+    $switches.VICTORY_FILE_BACKED_PAGES = 'native'
+    $switches.VICTORY_SECTION_CACHE_MB = '32'
+    $switches.VICTORY_SHADOW_FILE = '1'
+    $switches.VICTORY_SHADOW_VIEW_CACHE_MB = '32'
+    $switches.VICTORY_WINDOWS_BAR_MB = '6656'
+}
+foreach ($k in $More.Keys) { $switches[$k] = $More[$k] }
+$foxhound = @{
+    Exe = $Exe; Build = $Build; Res = $Res; Dlss = $Dlss; Fps = $Fps; More = $switches; Preload = $Preload
+}
+if (-not $NoFrameGen -and $Dlss -ne 'off') { $foxhound.FrameGen = $true; $foxhound.FrameGenX = 2 }
+& (Join-Path $PSScriptRoot 'play-foxhound.ps1') @foxhound
+exit $LASTEXITCODE
