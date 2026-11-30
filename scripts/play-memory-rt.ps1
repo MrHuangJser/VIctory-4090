@@ -9,6 +9,7 @@
 #   .\scripts\play-memory-rt.ps1 -Dred                   diagnostics build; a removed device names the command it stopped in
 #   .\scripts\play-memory-rt.ps1 -NoRtEvict              hardware RT keeps every structure it built (A/B)
 #   .\scripts\play-memory-rt.ps1 -PreloadOnly            shaders and recorded pipelines made ahead, no game
+#   .\scripts\play-memory-rt.ps1 -PreloadOnly -PreloadAll  the same with every known pipeline (long)
 #   .\scripts\play-memory-rt.ps1 -More @{VICTORY_X='1'}  add or override switches
 #
 # Build first: cargo build --release --locked -p victory
@@ -25,6 +26,8 @@ param(
     [switch]$Preload,
     # Make every shader and the pipelines earlier runs drew with, with this start's switches, then exit.
     [switch]$PreloadOnly,
+    # With -Preload or -PreloadOnly: every known pipeline, not only those earlier runs drew with (long).
+    [switch]$PreloadAll,
     # Diagnostics build with device-removed data (VICTORY_D3D12_DRED=1: breadcrumbs, markers and page faults): a removed
     # device names the command it stopped in, the faulting address and the allocations around it. Build it first: cargo build --locked --profile diag -p victory --features diagnostics
     [switch]$Dred,
@@ -53,7 +56,7 @@ if ($NoRtEvict) { $switches.VICTORY_HW_RT_EVICT = '0'; $switches.VICTORY_HW_RT_I
 if ($Dred) { $Build = 'diag'; $switches.VICTORY_D3D12_DRED = '1' }
 foreach ($k in $More.Keys) { $switches[$k] = $More[$k] }
 $foxhound = @{
-    Exe = $Exe; Build = $Build; Res = $Res; Dlss = $Dlss; Fps = $Fps; More = $switches; Preload = $Preload; PreloadOnly = $PreloadOnly; NoPreloadWindow = $PreloadOnly
+    Exe = $Exe; Build = $Build; Res = $Res; Dlss = $Dlss; Fps = $Fps; More = $switches; Preload = $Preload; PreloadOnly = $PreloadOnly; PreloadAll = $PreloadAll; NoPreloadWindow = $PreloadOnly
 }
 if (-not $NoFrameGen -and $Dlss -ne 'off') { $foxhound.FrameGen = $true; $foxhound.FrameGenX = 2 }
 & (Join-Path $PSScriptRoot 'play-foxhound.ps1') @foxhound

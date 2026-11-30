@@ -59,6 +59,8 @@ param(
     [switch]$Preload,
     # -Preload, then exit without starting the game (shaders and pipelines made ahead for a later start).
     [switch]$PreloadOnly,
+    # With -Preload or -PreloadOnly: every known pipeline (`victory preload --all`), not only those earlier runs drew with.
+    [switch]$PreloadAll,
     # The preload shows its progress in a window (scripts\preload-window.ps1) over the title's own splash screen
     # (SplashScreenImage in MicrosoftGame.config beside -Exe), or over the picture -Splash names: a file, or an
     # http(s) URL fetched once into %LOCALAPPDATA%\victory\splash. -NoPreloadWindow: in this window only.
@@ -398,7 +400,8 @@ try {
                 -StateFile (Join-Path $env:LOCALAPPDATA 'victory\preload-last.txt')
         }
         # (Split-Path -LiteralPath with -Parent: no such parameter set in Windows PowerShell 5.1.)
-        & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object {
+        $preloadArgs = @('preload', [IO.Path]::GetDirectoryName($Exe)) + $(if ($PreloadAll) { @('--all') } else { @() })
+        & $victory @preloadArgs 2>&1 | ForEach-Object {
             $line = "$_"; $writer.WriteLine("# preload: $line"); Update-PreloadWindow $preloadWindow $line; $line
         }
         $code = $LASTEXITCODE
