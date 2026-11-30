@@ -4989,19 +4989,30 @@ pub(crate) fn let_go_idle() {
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let card_ms = card_windows_idle_ms();
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-                    // Slots made before a window went to the card late
-                    // show its CPU's side ([`card_late_windows`]).
-                    && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
-            })
-            .map(|(key, _)| *key)
-            .collect();
+        // Classify the first condition that prevents eviction. Use the existing checks in
+        // order so the census adds no COM reference queries or reads of GPU memory.
+        let report = crate::asked_for!("VICTORY_WINDOW_SWEEP_STATS");
+        let mut bytes = [0u64; 4];
+        let mut idle = Vec::new();
+        for (&key, s) in map.iter() {
+            let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+            let reason = if Arc::strong_count(s) != 1 {
+                0
+            } else if !crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES) {
+                1
+            } else if crate::host::references(&s.buffer) != 1
+                || s.card.as_ref().is_some_and(|c| c.staging.shared().is_some_and(|b| crate::host::references(b) != 1)) {
+                2
+            } else {
+                idle.push(key);
+                3
+            };
+            if report { bytes[reason] += s.len; }
+        }
+        if report {
+            tracing::info!(windows = map.len(), idle_ms, shadow_ref_bytes = bytes[0], recent_bytes = bytes[1],
+                resource_ref_bytes = bytes[2], evictable_bytes = bytes[3], "loose window eviction census");
+        }
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     card_late_windows();
