@@ -1036,17 +1036,31 @@ pub(crate) fn removal_context() -> String {
 }
 
 /// Says [`removal_context`] in the log, once: called by whoever finds the
-/// host device removed.
+/// host device removed. The device-removed data goes first, being what names
+/// the command; [`removal_context`] reads the whole mapped pipeline library
+/// for lost pages, seconds for one of 900 MB. A second caller waits (up to
+/// 30 s) for the first to be done: it is [`fail`] that ends the process, and
+/// a thread that failed while another was still writing this ended it with
+/// neither line said (memory-rt, 2026-12-01, two threads within 60 ms).
 pub(crate) fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !(trail_on() || dred_any()) {
         return;
     }
-    tracing::error!("when the host device went: {}", removal_context());
+    if SAID.swap(true, Ordering::AcqRel) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !DONE.load(Ordering::Acquire) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        return;
+    }
     if dred_any() {
         let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
         tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
     }
+    tracing::error!("when the host device went: {}", removal_context());
+    DONE.store(true, Ordering::Release);
 }
 
 /// Time spent in submissions since the last frame-rate line, in

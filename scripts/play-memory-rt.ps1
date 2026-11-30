@@ -53,7 +53,12 @@ if (-not $NoMemory) {
     $switches.VICTORY_WINDOWS_BAR_MB = '6656'
 }
 if ($NoRtEvict) { $switches.VICTORY_HW_RT_EVICT = '0'; $switches.VICTORY_HW_RT_IDLE_S = '0' }
-if ($Dred) { $Build = 'diag'; $switches.VICTORY_D3D12_DRED = '1' }
+if ($Dred) {
+    $Build = 'diag'; $switches.VICTORY_D3D12_DRED = '1'
+    # Lines written where they are logged: the process ends right after the report of a removed device, and lines
+    # still queued for the writing thread went with it.
+    $switches.VICTORY_LOG_SYNC = '1'
+}
 foreach ($k in $More.Keys) { $switches[$k] = $More[$k] }
 $foxhound = @{
     Exe = $Exe; Build = $Build; Res = $Res; Dlss = $Dlss; Fps = $Fps; More = $switches; Preload = $Preload; PreloadOnly = $PreloadOnly; PreloadAll = $PreloadAll; NoPreloadWindow = $PreloadOnly
