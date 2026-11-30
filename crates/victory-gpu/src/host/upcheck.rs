@@ -683,7 +683,7 @@ mod tests {
         unsafe { std::ptr::write_bytes(mapped, 0xcc, 16) };
         run(host, |list| {
             // SAFETY: these ranges fit both buffers; keep holds the upload through the fence.
-            keep = Some(unsafe { host.snapshot_private_ranges(list, &dest, source.as_ptr(), &[(2, 5), (9, 13)]) });
+            keep = Some(unsafe { host.snapshot_private_ranges(list, &dest, crate::shadow::CpuMapping::from_test_slice(&mut source), &[(2, 5), (9, 13)]) });
             source.fill(0xff);
         }).expect("GPU copy completed");
         // SAFETY: the fence in run completed and the mapping is still live.

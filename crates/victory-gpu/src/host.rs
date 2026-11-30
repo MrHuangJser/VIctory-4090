@@ -7485,7 +7485,7 @@ impl Host {
     /// The list is open, ranges are nonempty and within both buffers, and the
     /// caller keeps the destination and the returned upload alive through retirement.
     unsafe fn snapshot_private_ranges(&self, list: &ID3D12GraphicsCommandList, destination: &ID3D12Resource,
-        source: *const u8, ranges: &[(usize, usize)]) -> ID3D12Resource {
+        source: crate::shadow::CpuMapping<'_>, ranges: &[(usize, usize)]) -> ID3D12Resource {
         let bytes = ranges.iter().map(|&(a, b)| b - a).sum::<usize>();
         let (upload, mapped) = self.upload_buffer(bytes as u64).unwrap_or_else(|| {
             fail(format_args!("could not snapshot {bytes} dirty bytes from a private CPU mirror"))
@@ -7494,7 +7494,7 @@ impl Host {
         for &(a, b) in ranges {
             // SAFETY: the ranges are inside the mirror and the new mapping fits their sum.
             unsafe {
-                std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
+                std::ptr::copy_nonoverlapping(source.as_ptr().add(a), mapped.add(offset), b - a);
                 list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
             }
             offset += b - a;

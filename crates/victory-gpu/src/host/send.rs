@@ -262,12 +262,17 @@ struct Copy {
 
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
+    // Field order matters on cancellation: join first, release the sources,
+    // and only then unmap the destination.
+    copying: std::sync::Mutex<Option<SendCopies>>,
     memory: Memory,
     copies: Vec<Copy>,
     used: u64,
-    /// The long runs, still being copied on the kept threads
-    /// ([`beside`]); [`Own::copied`] waits for them.
-    copying: std::sync::Mutex<Option<crate::shadow::Beside>>,
+}
+
+struct SendCopies {
+    work: crate::shadow::Beside,
+    _sources: Vec<crate::shadow::OwnedCpuMapping>,
 }
 
 /// Whether a submission's long runs are copied into its memory on the kept
@@ -387,24 +392,28 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         return None;
     }
     let memory = memory(host, at)?;
+    let mut pins = Vec::new();
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_moves);
     for ((shadow, _), copy) in dirty.iter().zip(&copies) {
         if !copy.runs.is_empty() {
-            let from = shadow.card_data() as usize;
+            let mapping = shadow.own_card_data();
+            let from = mapping.as_ptr() as usize;
+            pins.push(mapping);
             moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         }
     }
-    let work: Vec<(usize, &[(usize, usize)], usize)> = chunk_plans
+    let work: Vec<_> = chunk_plans
         .into_iter()
         .map(|(dirty_idx, start, end, rel_bytes)| {
             let (shadow, ranges) = &dirty[dirty_idx];
-            let from = shadow.card_data() as usize;
+            let mapping = shadow.card_data();
             let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
-            (from, &ranges[start..end], to)
+            (mapping, &ranges[start..end], to)
         })
         .collect();
     let run_scatter = |i: usize| {
-        let (from, ranges, to) = work[i];
+        let (ref mapping, ranges, to) = work[i];
+        let from = mapping.as_ptr() as usize;
         let mut to = to as *mut [u32; 2];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
             for offset in (a..b).step_by(4) {
@@ -455,7 +464,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             }
         }
         if beside {
-            copying = Some(crate::shadow::copy_beside(moves));
+            copying = Some(SendCopies { work: crate::shadow::copy_beside(moves), _sources: pins });
         } else {
             for &(from, to, len) in &moves {
                 // SAFETY: inside the CPU-side mapping and `memory.data`.
@@ -482,7 +491,7 @@ impl Own {
         let copying = self.copying.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(copying) = copying {
             let began = std::time::Instant::now();
-            copying.join();
+            copying.work.join();
             STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
