@@ -3,7 +3,7 @@
 # and CPU shadow twins), through scripts\play-foxhound.ps1. Everything of ours (settings, logs, caches, saves) goes
 # to VICTORY_HOME, F:\GTA_6\victory-data\memory-rt unless set.
 #
-#   .\scripts\play-memory-rt.ps1 -Exe <exe>              Series X, 1080p scene to 1440p, DLSS Performance, frame gen 2x
+#   .\scripts\play-memory-rt.ps1 -Exe <exe>              Series X, 4K output, DLSS Performance (1080p scene), frame gen 2x
 #   .\scripts\play-memory-rt.ps1 -NoHwRt                 the same without hardware ray tracing (A/B)
 #   .\scripts\play-memory-rt.ps1 -NoMemory               the same without the memory settings (A/B)
 #   .\scripts\play-memory-rt.ps1 -More @{VICTORY_X='1'}  add or override switches
@@ -13,7 +13,7 @@ param(
     # The title's executable; default game_scarlett_master.exe in VICTORY_GAME_DIR.
     [string]$Exe = $(if ($env:VICTORY_GAME_DIR) { Join-Path $env:VICTORY_GAME_DIR 'game_scarlett_master.exe' } else { '' }),
     [ValidateSet('diag', 'release')][string]$Build = 'release',
-    [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1080to1440',
+    [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '4k',
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'performance',
     [ValidateRange(1, 1000)][int]$Fps = 60,
     [switch]$NoFrameGen,
