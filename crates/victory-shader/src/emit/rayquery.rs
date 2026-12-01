@@ -7116,49 +7116,78 @@ impl<'a> Lower<'a> {
                 self.vals.insert(cf_v, Val::I32(zero));
             }
             // Bind committed-so-far values in case the callback reads them.
-            let old_t_f = self.s.ray_query_state_f32(cb_body, rq, rq_op::COMMITTED_RAY_T);
+            let mut cb_cur = cb_body;
+            let old_t_f = self.s.ray_query_state_f32(cb_cur, rq, rq_op::COMMITTED_RAY_T);
             let old_t_i = self.as_int(old_t_f);
             self.vals.insert(cb.committed_t_old, Val::I32(old_t_i));
-            if cb.committed_tri_old.is_some() || cb.committed_inst_old.is_some() {
+            let needs_old_hit_getters = cb.committed_u_old.is_some()
+                || cb.committed_v_old.is_some()
+                || cb.committed_ff_old.is_some();
+            if cb.committed_tri_old.is_some()
+                || cb.committed_inst_old.is_some()
+                || needs_old_hit_getters
+            {
                 let st_i = self
                     .s
-                    .ray_query_state_i32(cb_body, rq, rq_op::COMMITTED_STATUS);
+                    .ray_query_state_i32(cb_cur, rq, rq_op::COMMITTED_STATUS);
                 let k1 = self.s.m.i32(1);
-                let is_hit = self.s.m.cmp(cb_body, pred::EQ, st_i, k1);
-                let sent = self.s.m.select(cb_body, is_hit, k8, zero);
-                if let Some(v) = cb.committed_tri_old {
-                    self.vals.insert(v, Val::I32(sent));
+                let is_hit = self.s.m.cmp(cb_cur, pred::EQ, st_i, k1);
+                if cb.committed_tri_old.is_some() || cb.committed_inst_old.is_some() {
+                    let sent = self.s.m.select(cb_cur, is_hit, k8, zero);
+                    if let Some(v) = cb.committed_tri_old {
+                        self.vals.insert(v, Val::I32(sent));
+                    }
+                    if let Some(v) = cb.committed_inst_old {
+                        self.vals.insert(v, Val::I32(sent));
+                    }
                 }
-                if let Some(v) = cb.committed_inst_old {
-                    self.vals.insert(v, Val::I32(sent));
-                }
-            }
-            if let Some(v) = cb.committed_u_old {
-                let u_f = self.s.ray_query_state_vec_f32(
-                    cb_body,
-                    rq,
-                    rq_op::COMMITTED_TRIANGLE_BARYCENTRICS,
-                    0,
-                );
-                let u_i = self.as_int(u_f);
-                self.vals.insert(v, Val::I32(u_i));
-            }
-            if let Some(v) = cb.committed_v_old {
-                let v_f = self.s.ray_query_state_vec_f32(
-                    cb_body,
-                    rq,
-                    rq_op::COMMITTED_TRIANGLE_BARYCENTRICS,
-                    1,
-                );
-                let v_i = self.as_int(v_f);
-                self.vals.insert(v, Val::I32(v_i));
-            }
-            if let Some(v) = cb.committed_ff_old {
-                let ff_b =
+                if needs_old_hit_getters {
+                    let hit_blk = self.s.m.new_block();
+                    let join_blk = self.s.m.new_block();
                     self.s
-                        .ray_query_state_i1(cb_body, rq, rq_op::COMMITTED_TRIANGLE_FRONT_FACE);
-                let ff_i = self.s.m.select(cb_body, ff_b, k_fe, k_ff);
-                self.vals.insert(v, Val::I32(ff_i));
+                        .m
+                        .terminate(cb_cur, Term::CondBr(is_hit, hit_blk, join_blk));
+                    self.cur = hit_blk;
+                    let hit_u = cb.committed_u_old.map(|v| {
+                        let u_f = self.s.ray_query_state_vec_f32(
+                            hit_blk,
+                            rq,
+                            rq_op::COMMITTED_TRIANGLE_BARYCENTRICS,
+                            0,
+                        );
+                        (v, self.as_int(u_f))
+                    });
+                    let hit_v = cb.committed_v_old.map(|v| {
+                        let v_f = self.s.ray_query_state_vec_f32(
+                            hit_blk,
+                            rq,
+                            rq_op::COMMITTED_TRIANGLE_BARYCENTRICS,
+                            1,
+                        );
+                        (v, self.as_int(v_f))
+                    });
+                    let hit_ff = cb.committed_ff_old.map(|v| {
+                        let ff_b = self.s.ray_query_state_i1(
+                            hit_blk,
+                            rq,
+                            rq_op::COMMITTED_TRIANGLE_FRONT_FACE,
+                        );
+                        (v, self.s.m.select(hit_blk, ff_b, k_fe, k_ff))
+                    });
+                    self.s.m.terminate(hit_blk, Term::Br(join_blk));
+
+                    self.cur = join_blk;
+                    for (slot, default_val) in [(hit_u, zero), (hit_v, zero), (hit_ff, k_ff)] {
+                        if let Some((ir_v, hit_val)) = slot {
+                            let phi = self.s.m.phi(join_blk, i32t);
+                            self.s
+                                .m
+                                .set_phi(phi, vec![(hit_val, hit_blk), (default_val, cb_cur)]);
+                            self.vals.insert(ir_v, Val::I32(phi));
+                        }
+                    }
+                    cb_cur = join_blk;
+                }
             }
             // Bind read-only in-loop PHIs/copies (e.g. Template B `inner_header` PHIs)
             // first so accumulator & candidate bindings below take precedence if any overlap!
@@ -7223,8 +7252,8 @@ impl<'a> Lower<'a> {
                     }
 
                     let cb_entry_dxil = self.block[blocks[0]].expect("reachable");
-                    self.enter_loop(header_block, blocks[0], cb_body);
-                    self.s.m.terminate(cb_body, Term::Br(cb_entry_dxil));
+                    self.enter_loop(header_block, blocks[0], cb_cur);
+                    self.s.m.terminate(cb_cur, Term::Br(cb_entry_dxil));
 
                     for &b in blocks {
                         self.cur = self.block[b].expect("reachable");
@@ -7353,67 +7382,118 @@ impl<'a> Lower<'a> {
                 .terminate(proceed_hdr, Term::CondBr(has_more, proceed_hdr, done_blk));
         }
 
-        // 6. Materialize all live-out committed values in `done_blk`!
+        // 6. Materialize all live-out committed values in `done_blk`, guarding
+        //    hit-only getters on `CommittedStatus(rq) == 1`.
         self.cur = done_blk;
-        let mut cached_t: Option<V> = None;
-        let mut cached_sent: Option<V> = None;
-        let mut cached_u: Option<V> = None;
-        let mut cached_v: Option<V> = None;
-        let mut cached_ff: Option<V> = None;
-
-        let mut rq_live_vals = Vec::with_capacity(q.live_outs.len());
+        let mut out_blk = done_blk;
+        let mut needs_t = false;
+        let mut needs_sent = false;
+        let mut needs_u = false;
+        let mut needs_v = false;
+        let mut needs_ff = false;
         for &(_, kind, _) in &q.live_outs {
-            let v = match kind {
-                LiveOutKind::CommittedRayT => *cached_t.get_or_insert_with(|| {
-                    let f = self.s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
-                    self.as_int(f)
-                }),
-                LiveOutKind::CommittedHitSentinel => *cached_sent.get_or_insert_with(|| {
-                    let st_i = self
-                        .s
-                        .ray_query_state_i32(done_blk, rq, rq_op::COMMITTED_STATUS);
-                    let k1 = self.s.m.i32(1);
-                    let hit = self.s.m.cmp(done_blk, pred::EQ, st_i, k1);
-                    let k8 = self.s.m.i32(8);
-                    self.s.m.select(done_blk, hit, k8, zero)
-                }),
-                LiveOutKind::CommittedBaryU => *cached_u.get_or_insert_with(|| {
+            match kind {
+                LiveOutKind::CommittedRayT => needs_t = true,
+                LiveOutKind::CommittedHitSentinel => needs_sent = true,
+                LiveOutKind::CommittedBaryU => needs_u = true,
+                LiveOutKind::CommittedBaryV => needs_v = true,
+                LiveOutKind::CommittedFrontFace => needs_ff = true,
+                LiveOutKind::IterOverflowZero
+                | LiveOutKind::DeadZero
+                | LiveOutKind::Accumulator(_) => {}
+            }
+        }
+        let cached_t = needs_t.then(|| {
+            let f = self.s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
+            self.as_int(f)
+        });
+        let needs_hit_getters = needs_u || needs_v || needs_ff;
+        let (cached_sent, cached_u, cached_v, cached_ff) = if needs_sent || needs_hit_getters {
+            let st_i = self
+                .s
+                .ray_query_state_i32(done_blk, rq, rq_op::COMMITTED_STATUS);
+            let k1 = self.s.m.i32(1);
+            let hit = self.s.m.cmp(done_blk, pred::EQ, st_i, k1);
+            let sent = needs_sent.then(|| {
+                let k8 = self.s.m.i32(8);
+                self.s.m.select(done_blk, hit, k8, zero)
+            });
+            if needs_hit_getters {
+                let hit_blk = self.s.m.new_block();
+                let join_blk = self.s.m.new_block();
+                self.s
+                    .m
+                    .terminate(done_blk, Term::CondBr(hit, hit_blk, join_blk));
+                self.cur = hit_blk;
+                let u_hit = needs_u.then(|| {
                     let f = self.s.ray_query_state_vec_f32(
-                        done_blk,
+                        hit_blk,
                         rq,
                         rq_op::COMMITTED_TRIANGLE_BARYCENTRICS,
                         0,
                     );
                     self.as_int(f)
-                }),
-                LiveOutKind::CommittedBaryV => *cached_v.get_or_insert_with(|| {
+                });
+                let v_hit = needs_v.then(|| {
                     let f = self.s.ray_query_state_vec_f32(
-                        done_blk,
+                        hit_blk,
                         rq,
                         rq_op::COMMITTED_TRIANGLE_BARYCENTRICS,
                         1,
                     );
                     self.as_int(f)
-                }),
-                LiveOutKind::CommittedFrontFace => *cached_ff.get_or_insert_with(|| {
+                });
+                let k_fe = self.s.m.i32(0xfe);
+                let k_ff = self.s.m.i32(0xff);
+                let ff_hit = needs_ff.then(|| {
                     let ff = self.s.ray_query_state_i1(
-                        done_blk,
+                        hit_blk,
                         rq,
                         rq_op::COMMITTED_TRIANGLE_FRONT_FACE,
                     );
-                    let k_fe = self.s.m.i32(0xfe);
-                    let k_ff = self.s.m.i32(0xff);
-                    self.s.m.select(done_blk, ff, k_fe, k_ff)
-                }),
+                    self.s.m.select(hit_blk, ff, k_fe, k_ff)
+                });
+                self.s.m.terminate(hit_blk, Term::Br(join_blk));
+
+                self.cur = join_blk;
+                let mut merge_hit = |slot: Option<V>, default_v: V| -> Option<V> {
+                    slot.map(|hv| {
+                        let phi = self.s.m.phi(join_blk, i32t);
+                        self.s
+                            .m
+                            .set_phi(phi, vec![(hv, hit_blk), (default_v, done_blk)]);
+                        phi
+                    })
+                };
+                let cu = merge_hit(u_hit, zero);
+                let cv = merge_hit(v_hit, zero);
+                let cff = merge_hit(ff_hit, k_ff);
+                out_blk = join_blk;
+                (sent, cu, cv, cff)
+            } else {
+                (sent, None, None, None)
+            }
+        } else {
+            (None, None, None, None)
+        };
+
+        let mut rq_live_vals = Vec::with_capacity(q.live_outs.len());
+        for &(_, kind, _) in &q.live_outs {
+            let v = match kind {
+                LiveOutKind::CommittedRayT => cached_t.expect("scanned CommittedRayT"),
+                LiveOutKind::CommittedHitSentinel => cached_sent.expect("scanned CommittedHitSentinel"),
+                LiveOutKind::CommittedBaryU => cached_u.expect("scanned CommittedBaryU"),
+                LiveOutKind::CommittedBaryV => cached_v.expect("scanned CommittedBaryV"),
+                LiveOutKind::CommittedFrontFace => cached_ff.expect("scanned CommittedFrontFace"),
                 LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
                 LiveOutKind::Accumulator(idx) => acc_phis[idx],
             };
             rq_live_vals.push(v);
         }
 
-        // If `active_guard` wrapped the query, merge `done_blk` with `entry_blk` in `merge_blk`!
+        // If `active_guard` wrapped the query, merge `out_blk` with `entry_blk` in `merge_blk`!
         let final_blk = if let Some((_, merge_blk, live_inits)) = active_guard {
-            self.s.m.terminate(done_blk, Term::Br(merge_blk));
+            self.s.m.terminate(out_blk, Term::Br(merge_blk));
             self.cur = merge_blk;
             for ((&(val, kind, init_phi), &rq_v), &init_v) in
                 q.live_outs.iter().zip(&rq_live_vals).zip(&live_inits)
@@ -7426,7 +7506,7 @@ impl<'a> Lower<'a> {
                     let phi = self.s.m.phi(merge_blk, i32t);
                     self.s
                         .m
-                        .set_phi(phi, vec![(rq_v, done_blk), (init_v, entry_blk)]);
+                        .set_phi(phi, vec![(rq_v, out_blk), (init_v, entry_blk)]);
                     phi
                 };
                 self.vals.insert(val, Val::I32(merged));
@@ -7436,7 +7516,7 @@ impl<'a> Lower<'a> {
             for (&(val, _, _), &rq_v) in q.live_outs.iter().zip(&rq_live_vals) {
                 self.vals.insert(val, Val::I32(rq_v));
             }
-            done_blk
+            out_blk
         };
 
         // 7. Connect `final_blk` directly to `q.exit`, masquerading as `q.latch` for `q.exit`'s PHIs!
@@ -7574,6 +7654,40 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Emits `CommittedStatus(rq) == 1` before loading committed `RayQuery`
+    /// attributes so missed lanes never call undefined `Committed*()` getters.
+    /// Terminates `self.cur` (branching to `join_blk` on miss and to a fresh
+    /// load block on hit) and appends both incoming edges to `incoming`.
+    fn emit_committed_attr_checked(
+        &mut self,
+        rq: V,
+        kind: AttrKind,
+        zero: V,
+        join_blk: usize,
+        incoming: &mut [Vec<(V, usize)>],
+    ) {
+        let cur_blk = self.cur;
+        let st = self
+            .s
+            .ray_query_state_i32(cur_blk, rq, rq_op::COMMITTED_STATUS);
+        let k1 = self.s.m.i32(1);
+        let is_hit = self.s.m.cmp(cur_blk, pred::EQ, st, k1);
+        let load_blk = self.s.m.new_block();
+        self.s
+            .m
+            .terminate(cur_blk, Term::CondBr(is_hit, load_blk, join_blk));
+        for inc in incoming.iter_mut() {
+            inc.push((zero, cur_blk));
+        }
+        self.cur = load_blk;
+        let words = self.emit_rq_attr_words(rq, false, kind);
+        let end_blk = self.cur;
+        self.s.m.terminate(end_blk, Term::Br(join_blk));
+        for (c, w) in words.into_iter().enumerate() {
+            incoming[c].push((w, end_blk));
+        }
+    }
+
     /// Emits a DXIL `RayQuery` attribute state getter in place of a
     /// `global_load_dword*` reading an instance or BLAS triangle node.
     pub(super) fn emit_rq_attr_load(&mut self, b: usize, i: usize) -> Result<(), Why> {
@@ -7601,15 +7715,58 @@ impl<'a> Lower<'a> {
             _ => {}
         }
 
+        if let AttrSource::Single(qidx) = al.source
+            && al.candidate
+            && guard.is_none()
+        {
+            let rq = *self
+                .rq_handles
+                .get(&qidx)
+                .ok_or("RayQuery handle not yet allocated for attribute load")?;
+            let words = self.emit_rq_attr_words(rq, true, al.kind);
+            for (comp, w) in words.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + comp as u16), w, None);
+            }
+            return Ok(());
+        }
+
+        let word_count = match al.kind {
+            AttrKind::ObjToWorldRow(_) => 4,
+            AttrKind::SynthTriVertex(_) => 3,
+            _ => 1,
+        };
+        let zero = self.s.m.i32(0);
+        let join_blk = self.s.m.new_block();
+        let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::new(); word_count];
+
+        // Guard query access so inactive lanes never read `Candidate*()` or `Committed*()`.
+        if let Some(g) = guard {
+            let pre_blk = self.cur;
+            let dispatch_blk = self.s.m.new_block();
+            self.s
+                .m
+                .terminate(pre_blk, Term::CondBr(g, dispatch_blk, join_blk));
+            for inc in &mut incoming {
+                inc.push((zero, pre_blk));
+            }
+            self.cur = dispatch_blk;
+        }
+
         match al.source {
             AttrSource::Single(qidx) => {
                 let rq = *self
                     .rq_handles
                     .get(&qidx)
                     .ok_or("RayQuery handle not yet allocated for attribute load")?;
-                let words = self.emit_rq_attr_words(rq, al.candidate, al.kind);
-                for (comp, w) in words.into_iter().enumerate() {
-                    self.write(inst, Reg::V(reg + comp as u16), w, guard);
+                if al.candidate {
+                    let words = self.emit_rq_attr_words(rq, true, al.kind);
+                    let end_blk = self.cur;
+                    self.s.m.terminate(end_blk, Term::Br(join_blk));
+                    for (c, w) in words.into_iter().enumerate() {
+                        incoming[c].push((w, end_blk));
+                    }
+                } else {
+                    self.emit_committed_attr_checked(rq, al.kind, zero, join_blk, &mut incoming);
                 }
             }
             AttrSource::Merged(midx) => {
@@ -7622,28 +7779,6 @@ impl<'a> Lower<'a> {
                     .pred_query
                     .iter()
                     .any(|x| x.is_none());
-                let word_count = match al.kind {
-                    AttrKind::ObjToWorldRow(_) => 4,
-                    AttrKind::SynthTriVertex(_) => 3,
-                    _ => 1,
-                };
-                let zero = self.s.m.i32(0);
-                let join_blk = self.s.m.new_block();
-                let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::new(); word_count];
-
-                // Guard the query-handle dispatch so inactive lanes never call
-                // `Committed*()` on a `RayQuery` handle that wasn't traced.
-                if let Some(g) = guard {
-                    let pre_blk = self.cur;
-                    let dispatch_blk = self.s.m.new_block();
-                    self.s
-                        .m
-                        .terminate(pre_blk, Term::CondBr(g, dispatch_blk, join_blk));
-                    for inc in &mut incoming {
-                        inc.push((zero, pre_blk));
-                    }
-                    self.cur = dispatch_blk;
-                }
 
                 for (pos, &qidx) in queries.iter().enumerate() {
                     let rq = *self
@@ -7652,12 +7787,13 @@ impl<'a> Lower<'a> {
                         .ok_or("RayQuery handle not yet allocated for merged attribute load")?;
                     let is_last = pos + 1 == queries.len() && !has_none;
                     if is_last {
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
-                        let end_blk = self.cur;
-                        self.s.m.terminate(end_blk, Term::Br(join_blk));
-                        for (c, w) in words.into_iter().enumerate() {
-                            incoming[c].push((w, end_blk));
-                        }
+                        self.emit_committed_attr_checked(
+                            rq,
+                            al.kind,
+                            zero,
+                            join_blk,
+                            &mut incoming,
+                        );
                     } else {
                         let cur_blk = self.cur;
                         let hit_blk = self.s.m.new_block();
@@ -7668,12 +7804,13 @@ impl<'a> Lower<'a> {
                             .m
                             .terminate(cur_blk, Term::CondBr(eq, hit_blk, next_blk));
                         self.cur = hit_blk;
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
-                        let end_blk = self.cur;
-                        self.s.m.terminate(end_blk, Term::Br(join_blk));
-                        for (c, w) in words.into_iter().enumerate() {
-                            incoming[c].push((w, end_blk));
-                        }
+                        self.emit_committed_attr_checked(
+                            rq,
+                            al.kind,
+                            zero,
+                            join_blk,
+                            &mut incoming,
+                        );
                         self.cur = next_blk;
                     }
                 }
@@ -7684,19 +7821,19 @@ impl<'a> Lower<'a> {
                         inc.push((zero, end_blk));
                     }
                 }
-
-                self.cur = join_blk;
-                // Emit ALL PHIs at the top of `join_blk` before any `select` from `self.write`.
-                let mut phis = Vec::with_capacity(word_count);
-                for inc in incoming {
-                    let phi = self.s.m.phi(join_blk, self.s.t.i32);
-                    self.s.m.set_phi(phi, inc);
-                    phis.push(phi);
-                }
-                for (comp, phi) in phis.into_iter().enumerate() {
-                    self.write(inst, Reg::V(reg + comp as u16), phi, guard);
-                }
             }
+        }
+
+        self.cur = join_blk;
+        // Emit ALL PHIs at the top of `join_blk` before any `select` from `self.write`.
+        let mut phis = Vec::with_capacity(word_count);
+        for inc in incoming {
+            let phi = self.s.m.phi(join_blk, self.s.t.i32);
+            self.s.m.set_phi(phi, inc);
+            phis.push(phi);
+        }
+        for (comp, phi) in phis.into_iter().enumerate() {
+            self.write(inst, Reg::V(reg + comp as u16), phi, guard);
         }
         Ok(())
     }

@@ -184,8 +184,8 @@ pub(crate) mod rq_op {
     pub const COMMITTED_STATUS: u32 = 184;
     pub const CANDIDATE_TYPE: u32 = 185;
     pub const CANDIDATE_OBJ_TO_WORLD_3X4: u32 = 186;
-    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 187;
-    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 188;
+    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 187;
+    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 188;
     pub const COMMITTED_WORLD_TO_OBJ_3X4: u32 = 189;
     pub const CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
     pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
@@ -1859,5 +1859,13 @@ mod ray_query_tests {
             assert_eq!(out[8], 0, "GeometryIndex (non-opaque geom 0 must win over opaque geom 1)");
             assert_eq!(out[9], 0, "PrimitiveIndex");
         }
+    }
+
+    #[test]
+    fn ray_query_matrix_opcodes_match_dxil_spec() {
+        assert_eq!(rq_op::CANDIDATE_OBJ_TO_WORLD_3X4, 186);
+        assert_eq!(rq_op::CANDIDATE_WORLD_TO_OBJ_3X4, 187);
+        assert_eq!(rq_op::COMMITTED_OBJ_TO_WORLD_3X4, 188);
+        assert_eq!(rq_op::COMMITTED_WORLD_TO_OBJ_3X4, 189);
     }
 }
