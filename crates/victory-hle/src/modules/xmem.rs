@@ -443,7 +443,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
-        LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+        LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size, false));
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -828,11 +828,11 @@ fn parse_section_cache_bytes(raw: Option<&str>, total_ram: Option<u64>) -> usize
         const GIB: u64 = 1 << 30;
         let ram = total_ram.unwrap_or(32 * GIB);
         let mb = if ram < 24 * GIB {
-            128
+            1024
         } else if ram <= 48 * GIB {
-            256
+            2560
         } else {
-            512
+            4096
         };
         return mb * MIB;
     }
@@ -840,9 +840,11 @@ fn parse_section_cache_bytes(raw: Option<&str>, total_ram: Option<u64>) -> usize
 }
 
 /// `VICTORY_SECTION_CACHE_MB`: for file-backed pages, retain this many MiB of
-/// CPU mappings across all sections (`auto` scales 128/256/512 MiB by physical
-/// RAM). Zero/unset keeps the whole-section view. Active readers hold their own
-/// references and can outlive cache eviction.
+/// CPU mappings across all sections (`auto` scales 1024/2560/4096 MiB by
+/// physical RAM — sparse-file virtual views consume 64-bit VA space rather than
+/// private commit, so covering the active working set avoids Map/Unmap TLB
+/// shootdowns). Zero/unset keeps the whole-section view. Active readers hold
+/// their own references and can outlive cache eviction.
 fn section_cache_bytes() -> usize {
     static BYTES: LazyLock<usize> = LazyLock::new(|| {
         let raw = std::env::var("VICTORY_SECTION_CACHE_MB").ok();
@@ -1079,9 +1081,9 @@ impl FileWindows {
         let handle = section.handle as usize;
         let lease = |v: Arc<FileExtent>| Window::Cached(v.at + (index - v.first) * PAGE, v);
 
-        // 2 MiB chunks (32 * 64 KiB pages) give 64-256 cached slots under
-        // 128-512 MiB budgets instead of the previous 4 x 8 MiB slots.
-        let chunk = (budget.min(2 * MIB) / PAGE).max(1);
+        // 4 MiB chunks (64 * 64 KiB pages) give 256-1024 cached slots under
+        // 1024-4096 MiB auto budgets, covering the active per-frame working set.
+        let chunk = (budget.min(4 * MIB) / PAGE).max(1);
         let aligned = index / chunk * chunk;
         let is_aligned = end - aligned <= chunk;
         let first = if is_aligned { aligned } else { index };
@@ -1699,7 +1701,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    let dir = PAGE_FILES.get().map(PathBuf::as_path);
+    let port_low = PAGE_FILES.get().is_some() && {
+        let mut low = LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        claim_low_reservation_for_port(&mut low, size, port_on(), on_wine())
+    };
+    let dir = if port_low {
+        None
+    } else {
+        PAGE_FILES.get().map(PathBuf::as_path)
+    };
     let section = match Section::new(size, n, dir) {
         Ok(section) => Arc::new(section),
         Err(error) => {
@@ -1711,6 +1721,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             return 0;
         }
     };
+    if port_low {
+        tracing::info!(
+            pages = n,
+            bytes = size,
+            "renderer port 1: 32-bit graphics section kept pagefile-backed for in-place GPU import"
+        );
+    }
     if dir.is_some() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -2181,26 +2198,40 @@ pub(crate) fn lift_thread() {
     }
 }
 
-/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
-/// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
-fn parse_port_mode(raw: Option<&str>) -> Option<bool> {
-    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("1" | "true" | "on") => Some(true),
-        Some("0" | "false" | "off") => Some(false),
-        _ => None,
-    }
-}
-
+/// Renderer port 1 (`VICTORY_PORT_CONSTANTS`; the GPU side's half is
+/// `victory_gpu::port::on`): unified here so `xmem` and `victory-gpu` always
+/// agree on whether to arrange and exempt the 32-bit graphics heap.
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| {
-        parse_port_mode(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref()).unwrap_or(false)
-    });
-    *ON
+    victory_gpu::port_constants_on()
 }
 
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:
-/// base and bytes (one, of 185 MB, in the game).
-static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// `(base, bytes, section_claimed)` (one, of 185 MB, in the game).
+static LOW_RESERVATIONS: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
+
+/// Claims at most one unbacked 32-bit graphics reservation matching `size`
+/// (`<= 512 MiB`, `victory_gpu::port`'s region cap) so its single physical-page
+/// section stays pagefile-backed (`native_gpu_importable() == true`) even when
+/// `PAGE_FILES` is enabled on native Windows.
+fn claim_low_reservation_for_port(
+    reservations: &mut [(usize, usize, bool)],
+    size: usize,
+    port_enabled: bool,
+    wine: bool,
+) -> bool {
+    if !port_enabled || wine || size == 0 || size > 512 * MIB {
+        return false;
+    }
+    if let Some(entry) = reservations
+        .iter_mut()
+        .find(|&&mut (_, len, claimed)| !claimed && len == size)
+    {
+        entry.2 = true;
+        true
+    } else {
+        false
+    }
+}
 
 /// Pages given another place in their section so far by [`arrange`], and
 /// the times it found a page that was not fresh.
@@ -2219,12 +2250,12 @@ static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// never written (no commit bit), so every page still reads as zeros and
 /// which slice a number names is not observable by the title.
 fn arrange(base: usize, pages: &[usize]) {
-    let Some((first, bytes)) = LOW_RESERVATIONS
+    let Some((first, bytes, _)) = LOW_RESERVATIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .copied()
-        .find(|&(at, len)| at <= base && base + pages.len() * PAGE <= at + len)
+        .find(|&(at, len, _)| at <= base && base + pages.len() * PAGE <= at + len)
     else {
         return;
     };
@@ -2334,7 +2365,7 @@ pub extern "system" fn XMemMapPhysicalPages(
 
 /// [`XMemMapPhysicalPages`]; `lazy`: views are mapped on the host when first
 /// touched ([`lazy_views`], [`soft_views`]).
-fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
+fn map_pages(address: *mut c_void, n: usize, pages: *const usize, mut lazy: bool) -> *mut c_void {
     let base = address as usize;
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
@@ -2343,6 +2374,14 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     if port_on()
         && let Some(pages) = &pages
     {
+        if LOW_RESERVATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(at, len, _)| at <= base && base.saturating_add(pages.len() * PAGE) <= at.saturating_add(len))
+        {
+            lazy = false;
+        }
         arrange(base, pages);
     }
     let mut costed = Costed::begin(Some(n));
@@ -4646,6 +4685,23 @@ mod tests {
     }
 
     #[test]
+    fn low_reservation_claims_at_most_one_native_section_for_port() {
+        let mut low = vec![(0x1000_0000usize, 185 * MIB, false), (0x2000_0000usize, 600 * MIB, false)];
+        // Disabled port, Wine, non-matching size, or oversized (> 512 MiB) claim nothing.
+        assert!(!claim_low_reservation_for_port(&mut low, 185 * MIB, false, false));
+        assert!(!claim_low_reservation_for_port(&mut low, 185 * MIB, true, true));
+        assert!(!claim_low_reservation_for_port(&mut low, 64 * MIB, true, false));
+        assert!(!claim_low_reservation_for_port(&mut low, 600 * MIB, true, false));
+        assert!(!low[0].2 && !low[1].2);
+
+        // First matching <= 512 MiB allocation on native Windows claims the reservation once.
+        assert!(claim_low_reservation_for_port(&mut low, 185 * MIB, true, false));
+        assert!(low[0].2);
+        // A second allocation of the same size stays file-backed.
+        assert!(!claim_low_reservation_for_port(&mut low, 185 * MIB, true, false));
+    }
+
+    #[test]
     fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
         let mut table = Pages {
             next_page: PAGE_LIMIT - 2 * FRAMES,
@@ -4735,9 +4791,9 @@ mod tests {
         assert_eq!(parse_section_cache_bytes(None, Some(32 * GIB)), 0);
         assert_eq!(parse_section_cache_bytes(Some("0"), Some(32 * GIB)), 0);
         assert_eq!(parse_section_cache_bytes(Some("64"), Some(32 * GIB)), 64 * MIB);
-        assert_eq!(parse_section_cache_bytes(Some("auto"), Some(16 * GIB)), 128 * MIB);
-        assert_eq!(parse_section_cache_bytes(Some("AUTO"), Some(32 * GIB)), 256 * MIB);
-        assert_eq!(parse_section_cache_bytes(Some("auto"), Some(64 * GIB)), 512 * MIB);
+        assert_eq!(parse_section_cache_bytes(Some("auto"), Some(16 * GIB)), 1024 * MIB);
+        assert_eq!(parse_section_cache_bytes(Some("AUTO"), Some(32 * GIB)), 2560 * MIB);
+        assert_eq!(parse_section_cache_bytes(Some("auto"), Some(64 * GIB)), 4096 * MIB);
     }
 
     #[test]

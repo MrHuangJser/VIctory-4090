@@ -19,7 +19,7 @@ param(
     [ValidateSet('diag', 'release')][string]$Build = 'release',
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '4k',
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'performance',
-    [ValidateRange(1, 1000)][int]$Fps = 60,
+    [ValidateRange(1, 1000)][int]$Fps = 1000,
     [switch]$NoFrameGen,
     [switch]$NoHwRt,
     [switch]$NoMemory,
@@ -37,12 +37,29 @@ param(
     [switch]$RtCheck,
     # Kept for backwards compatibility (VICTORY_HW_RT_CHECK is now off by default).
     [switch]$NoRtCheck,
+    # Opt-in two-thread submission preparing/sending pipeline (VICTORY_SUBMIT_SPLIT=1; off by default after P1 tail-latency regression).
+    [switch]$SubmitSplit,
+    # Opt-in Renderer Port #1 in-place 32-bit graphics heap (VICTORY_PORT_CONSTANTS=1; off by default under HW RT).
+    [switch]$PortConstants,
+    # Disable coalescing adjacent GPU->GPU constant-ring copies into the BETWEEN scratch buffer (A/B).
+    [switch]$NoCardStepsJoin,
     [hashtable]$More = @{}
 )
 if (-not $env:VICTORY_HOME) { $env:VICTORY_HOME = 'F:\GTA_6\victory-data\memory-rt' }
 if (-not $Exe) { Write-Error 'Give -Exe or set VICTORY_GAME_DIR.'; exit 2 }
 New-Item -ItemType Directory -Force -Path $env:VICTORY_HOME | Out-Null
 $switches = @{}
+if ($SubmitSplit) {
+    # Pipeline submission preparing and sending across two threads (crates\victory-gpu\src\host.rs).
+    $switches.VICTORY_SUBMIT_SPLIT = '1'
+}
+if ($PortConstants) {
+    $switches.VICTORY_PORT_CONSTANTS = '1'
+}
+if (-not $NoCardStepsJoin) {
+    # Coalesce adjacent GPU->GPU constant-ring copies into the scratch BETWEEN buffer (crates\victory-gpu\src\host\card_steps.rs).
+    $switches.VICTORY_CARD_STEPS_JOIN = '4096'
+}
 if (-not $NoHwRt) {
     # The title's own ray-traced light on the RT cores; no stand-in ambient light over it.
     $switches.VICTORY_HW_RT = '1'
@@ -51,7 +68,7 @@ if (-not $NoHwRt) {
     if ($RtCheck -and -not $NoRtCheck) { $switches.VICTORY_HW_RT_CHECK = '1' }
 }
 if (-not $NoMemory) {
-    # Adaptive view caches ('auto': 128/256/512 MiB by host RAM) avoid the 32 MiB map/unmap thrash.
+    # Adaptive virtual view caches ('auto': section 1024/2560/4096 MiB, shadow 512/1536/3072 MiB by host RAM).
     $switches.VICTORY_FILE_BACKED_PAGES = 'native'
     $switches.VICTORY_SECTION_CACHE_MB = 'auto'
     $switches.VICTORY_SHADOW_FILE = '1'

@@ -1,5 +1,5 @@
 //! Renderer port #1: the title's 32-bit graphics heap as the card's own
-//! memory (`VICTORY_PORT_CONSTANTS`, off by default).
+//! memory (`VICTORY_PORT_CONSTANTS=1`, off by default).
 //!
 //! What the title does (game_scarlett_master.exe, the routine at image
 //! +0x1e86440, reached at its start): one `XMemVirtualAlloc` of the five
@@ -70,8 +70,8 @@ const MOST: u64 = 512 << 20;
 
 /// `VICTORY_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
 /// and windows of title memory in the title's 32-bit graphics memory, view
-/// memory that is one stretch of a section, used in place); unset or
-/// anything else: off, everything as before.
+/// memory that is one stretch of a section, used in place); unset, `auto`, or
+/// `0`: off, keeping the 174 MiB buffer in VRAM (`DEFAULT` heap).
 fn parse_mode(raw: Option<&str>) -> Option<bool> {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("1" | "true" | "on") => Some(true),
@@ -80,35 +80,20 @@ fn parse_mode(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-fn is_ampere_adapter_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("rtx 30") || lower.contains("cmp ") || lower.contains("a100") || lower.contains("a40") || lower.contains("a6000") || lower.contains("a10") {
-        return true;
-    }
-    if lower.contains("nvidia") {
-        for token in ["ga102", "ga103", "ga104", "ga106", "ga107"] {
-            if lower.contains(token) {
-                return true;
-            }
-        }
-    }
-    false
+fn resolve_port_mode(raw: Option<&str>) -> bool {
+    parse_mode(raw).unwrap_or(false)
 }
 
-fn resolve_port_mode(raw: Option<&str>, adapter_name: Option<&str>) -> bool {
-    match parse_mode(raw) {
-        Some(explicit) => explicit,
-        None => !adapter_name.is_some_and(is_ampere_adapter_name),
-    }
-}
-
-pub(crate) fn on() -> bool {
+pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Read once, here: the switch of renderer port #1.
+    // Read once, here: the switch of renderer port #1. Kept off unless
+    // explicitly requested (`VICTORY_PORT_CONSTANTS=1`): under hardware DXR
+    // + `VICTORY_LATE_WAIT=2` + async frame generation on RTX 4090 D,
+    // placing the 185 MB 32-bit heap in PCIe L0 system memory raised GPU
+    // frame time from ~31 ms to ~52 ms and hit 0x887A0005 at frame 4100.
     *ON.get_or_init(|| {
         let raw = std::env::var("VICTORY_PORT_CONSTANTS").ok();
-        let adapter_name = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name);
-        resolve_port_mode(raw.as_deref(), adapter_name.as_deref())
+        resolve_port_mode(raw.as_deref())
     })
 }
 
@@ -452,11 +437,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_port_mode_disables_default_on_ampere_but_honors_explicit_override() {
-        assert!(!resolve_port_mode(None, Some("NVIDIA GeForce RTX 3090")));
-        assert!(!resolve_port_mode(Some("auto"), Some("NVIDIA GeForce RTX 3060 Ti")));
-        assert!(resolve_port_mode(Some("1"), Some("NVIDIA GeForce RTX 3090")));
-        assert!(!resolve_port_mode(Some("0"), Some("NVIDIA GeForce RTX 4090")));
-        assert!(resolve_port_mode(None, Some("NVIDIA GeForce RTX 4090")));
+    fn resolve_port_mode_defaults_to_off_and_honors_explicit_override() {
+        assert!(!resolve_port_mode(None));
+        assert!(!resolve_port_mode(Some("auto")));
+        assert!(!resolve_port_mode(Some("0")));
+        assert!(resolve_port_mode(Some("1")));
     }
 }

@@ -6876,13 +6876,28 @@ impl Shadow {
         let (mut send_total, mut send_unchanged, mut send_bytes, mut send_runs) = (0u64, 0u64, 0u64, 0u64);
         let mut all_runs: Vec<(usize, usize)> = Vec::new();
         TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
+            const BULK: usize = 1 << 20;
+            let cap = (to - from).min(BULK + PAGE);
+            if title.len() < cap {
+                title.resize(cap, 0);
+            }
+            let mut bulk_from = from;
+            let mut bulk_to = from;
             let mut at = from;
             while at < to {
-                let n = (PAGE - at % PAGE).min(to - at);
-                let title = &mut title[..n];
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                if at >= bulk_to {
+                    bulk_from = at;
+                    bulk_to = ((at / PAGE) * PAGE + BULK).min(to);
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(
+                        title.as_mut_ptr(),
+                        bulk_from as *const u8,
+                        bulk_to - bulk_from,
+                        false,
+                    );
+                }
+                let n = (PAGE - at % PAGE).min(bulk_to - at);
+                let page_title = &title[at - bulk_from..at - bulk_from + n];
                 if !mapping.as_ref().is_some_and(|m| m.covers(at - start, n)) {
                     mapping = Some(self.card_data_range(at - start, n));
                 }
@@ -6893,11 +6908,11 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(mapping.as_ref().unwrap().ptr_at(at - start), n) };
                 let was = upcheck.then(|| held.to_vec());
                 if whole {
-                    held.copy_from_slice(title);
+                    held.copy_from_slice(page_title);
                     send_bytes += n as u64;
                     send_runs += 1;
                 } else {
-                    let runs = word_runs_and_update(at, title, held);
+                    let runs = word_runs_and_update(at, page_title, held);
                     if runs.is_empty() {
                         send_unchanged += n as u64;
                     } else {

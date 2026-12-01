@@ -14055,21 +14055,22 @@ impl Meter {
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
         card_clock_line(frames, ms);
-        crate::cardmeter::line(frames);
+        let card_gpu_ms = crate::cardmeter::line(frames);
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
         let (cpu_submit_ms, refreshes_ms, card_copies_ms) = submit_split_line(frames);
         if let Some((n, p50, p95, p99, max)) = ft {
+            let eff_gpu_ms = card_gpu_ms.unwrap_or(gpu);
             let gpu_util_pct = if p50 > 0.0 {
-                ((gpu / f64::from(p50)) * 100.0).min(100.0)
+                ((eff_gpu_ms / f64::from(p50)) * 100.0).min(100.0)
             } else {
                 0.0
             };
-            let bottleneck = if cpu_submit_ms >= gpu * 1.15 {
+            let bottleneck = if cpu_submit_ms >= eff_gpu_ms * 1.15 {
                 "cpu_submit"
-            } else if gpu >= cpu_submit_ms * 1.15 {
+            } else if eff_gpu_ms >= cpu_submit_ms * 1.15 {
                 "gpu"
             } else {
                 "balanced"
@@ -14086,7 +14087,8 @@ impl Meter {
                 refreshes_ms = format_args!("{refreshes_ms:.1}"),
                 card_copies_ms = format_args!("{card_copies_ms:.1}"),
                 cpu_back_ms = format_args!("{back_ms:.1}"),
-                gpu_busy_ms = format_args!("{gpu:.1}"),
+                gpu_busy_ms = format_args!("{eff_gpu_ms:.1}"),
+                gpu_wait_ms = format_args!("{gpu:.1}"),
                 gpu_util_pct = format_args!("{gpu_util_pct:.0}"),
                 bottleneck,
                 "perf summary"

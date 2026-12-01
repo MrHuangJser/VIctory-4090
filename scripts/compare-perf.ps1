@@ -52,6 +52,9 @@ function Parse-Log([string]$Path, [int]$SkipSec) {
     $reader = [System.IO.StreamReader]::new($Path)
     try {
         while ($null -ne ($line = $reader.ReadLine())) {
+            if ($line.IndexOf([char]0x1b) -ge 0) {
+                $line = [regex]::Replace($line, '\x1b\[[0-9;]*m', '')
+            }
             $ts = Get-LineTime $line
             if ($null -eq $startTime -and $null -ne $ts) { $startTime = $ts }
             $inWarmup = $false
@@ -62,7 +65,7 @@ function Parse-Log([string]$Path, [int]$SkipSec) {
             if ($line.Contains('perf summary')) {
                 $perfSeen++
                 if ($inWarmup -or ($null -eq $startTime -and $perfSeen -le $skipWindows)) { continue }
-                foreach ($k in @('fps','ft_p50_ms','ft_p95_ms','ft_p99_ms','ft_max_ms','cpu_submit_ms','refreshes_ms','card_copies_ms','cpu_back_ms','gpu_busy_ms','gpu_util_pct')) {
+                foreach ($k in @('fps','ft_p50_ms','ft_p95_ms','ft_p99_ms','ft_max_ms','cpu_submit_ms','refreshes_ms','card_copies_ms','cpu_back_ms','gpu_busy_ms','gpu_wait_ms','gpu_util_pct')) {
                     Add-Sample $metrics $k (Get-KvNumber $line $k)
                 }
                 $bn = Get-KvString $line 'bottleneck'
@@ -134,6 +137,15 @@ function Parse-Log([string]$Path, [int]$SkipSec) {
                 Add-Sample $metrics 'hwrt_live_mb' (Get-KvNumber $line 'live_mb')
                 Add-Sample $metrics 'hwrt_graveyard_mb' (Get-KvNumber $line 'graveyard_mb')
                 Add-Sample $metrics 'hwrt_remap_missed' (Get-KvNumber $line 'remap_missed')
+                continue
+            }
+
+            if ($line.Contains('renderer port 1 (VICTORY_PORT_CONSTANTS=1):')) {
+                $m = [regex]::Match($line, "(\d+) regions of the title's graphics memory in place \((\d+) MB\), (\d+) title buffers and windows placed")
+                if ($m.Success) {
+                    Add-Sample $metrics 'port1_mb' ([double]$m.Groups[2].Value)
+                    Add-Sample $metrics 'port1_placed' ([double]$m.Groups[3].Value)
+                }
                 continue
             }
 
@@ -227,6 +239,7 @@ $rows = @(
     @('  Card copies / frame (avg)','card_copies_ms',   'avg', 'ms'),
     @('CPU copy-back / frame (avg)','cpu_back_ms',      'avg', 'ms'),
     @('GPU busy / frame (avg)',     'gpu_busy_ms',      'avg', 'ms'),
+    @('GPU fence wait / frame (avg)','gpu_wait_ms',     'avg', 'ms'),
     @('GPU utilisation (avg)',      'gpu_util_pct',     'avg', '%'),
     @('Shadow view hit rate (avg)', 'shadow_hit_pct',   'avg', '%'),
     @('Shadow view misses (sum)',   'shadow_misses',    'sum', 'int'),
@@ -245,6 +258,8 @@ $rows = @(
     @('HWRT TLAS prep / 5s (avg)',  'hwrt_tlas_ms',     'avg', 'ms'),
     @('HWRT live AS (peak)',        'hwrt_live_mb',     'max', 'MB'),
     @('HWRT graveyard (peak)',      'hwrt_graveyard_mb','max', 'MB'),
+    @('Port #1 in-place heap (max)','port1_mb',         'max', 'MB'),
+    @('Port #1 placed objects (max)','port1_placed',    'max', 'int'),
     @('Committed RAM (peak)',       'mem_commit_mb',    'max', 'MB'),
     @('Dedicated VRAM (peak)',      'mem_vram_mb',      'max', 'MB'),
     @('Shared GPU memory (peak)',   'mem_shared_mb',    'max', 'MB')

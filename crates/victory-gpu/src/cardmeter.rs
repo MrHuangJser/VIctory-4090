@@ -168,23 +168,27 @@ fn make() -> Option<Meter> {
 /// For the frame-rate line, over `frames` frames: the card's time per frame
 /// by kind of list, as read since the last line (of the frames a moment ago,
 /// see the module's notes).
-pub(crate) fn line(frames: f64) {
+pub(crate) fn line(frames: f64) -> Option<f64> {
     if !on() {
-        return;
+        return None;
     }
     let [sync_us, syncs, check_us, checks, lists_us, lists] = [0, 1, 2, 3, 4, 5].map(|i| TOTALS[i].swap(0, Relaxed));
     let ms = |us: u64| us as f64 / 1e3 / frames;
+    let lists_ms = ms(lists_us);
+    let sync_ms = ms(sync_us);
+    let check_ms = ms(check_us);
     tracing::info!(
         "the card's time per frame by kind of list (card meter, read a second after the frames): {:.1} ms in the title's \
          {:.0} lists and our present copies, {:.1} ms in {:.0} of our lists that bring the card's copies up to date, \
          {:.1} ms in {:.0} of our compare lists",
-        ms(lists_us),
+        lists_ms,
         lists as f64 / frames,
-        ms(sync_us),
+        sync_ms,
         syncs as f64 / frames,
-        ms(check_us),
+        check_ms,
         checks as f64 / frames
     );
+    Some(lists_ms + sync_ms + check_ms)
 }
 
 /// A list of `kind` begins here: the first timestamp of a pair.

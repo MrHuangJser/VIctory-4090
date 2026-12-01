@@ -193,11 +193,11 @@ fn parse_view_limit(raw: Option<&str>, total_ram: Option<u64>) -> u64 {
         const GIB: u64 = 1 << 30;
         let ram = total_ram.unwrap_or(32 * GIB);
         let mb = if ram < 24 * GIB {
-            128
-        } else if ram <= 48 * GIB {
-            256
-        } else {
             512
+        } else if ram <= 48 * GIB {
+            1536
+        } else {
+            3072
         };
         return mb << 20;
     }
@@ -205,8 +205,8 @@ fn parse_view_limit(raw: Option<&str>, total_ram: Option<u64>) -> u64 {
 }
 
 // `VICTORY_SHADOW_VIEW_CACHE_MB`: retain at most this much mapped capacity
-// between accesses (`auto` scales 128/256/512 MiB by physical RAM). Unset or
-// zero pins each view for the lifetime of its shadow.
+// between accesses (`auto` scales 512/1536/3072 MiB of virtual views by
+// physical RAM). Unset or zero pins each view for the lifetime of its shadow.
 static VIEW_LIMIT: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
     let raw = std::env::var("VICTORY_SHADOW_VIEW_CACHE_MB").ok();
     parse_view_limit(raw.as_deref(), total_physical_ram())
@@ -598,9 +598,9 @@ mod tests {
         assert_eq!(parse_view_limit(None, Some(32 * GIB)), 0);
         assert_eq!(parse_view_limit(Some("0"), Some(32 * GIB)), 0);
         assert_eq!(parse_view_limit(Some("64"), Some(32 * GIB)), 64 * MIB);
-        assert_eq!(parse_view_limit(Some("auto"), Some(16 * GIB)), 128 * MIB);
-        assert_eq!(parse_view_limit(Some("AUTO"), Some(32 * GIB)), 256 * MIB);
-        assert_eq!(parse_view_limit(Some("auto"), Some(64 * GIB)), 512 * MIB);
+        assert_eq!(parse_view_limit(Some("auto"), Some(16 * GIB)), 512 * MIB);
+        assert_eq!(parse_view_limit(Some("AUTO"), Some(32 * GIB)), 1536 * MIB);
+        assert_eq!(parse_view_limit(Some("auto"), Some(64 * GIB)), 3072 * MIB);
     }
 
     /// Run alone on a disk-backed volume. Both mirrors have identical capacity
