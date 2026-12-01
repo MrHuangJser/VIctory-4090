@@ -838,8 +838,8 @@ struct HostAs {
     console_va: u64,
     /// Why it left the map ([`check`]'s reasons; 0: it did not, or otherwise).
     let_go: std::sync::atomic::AtomicU8,
-    /// TLAS only, with `VICTORY_HW_RT_CHECK`: [`crate::host::now_us`] of the
-    /// last list that binds it for tracing.
+    /// TLAS only: [`crate::host::now_us`] of the last list that binds it for
+    /// tracing ([`tlas_in_use`], `VICTORY_HW_RT_CHECK`).
     traced_us: AtomicU64,
 }
 
@@ -877,9 +877,19 @@ const SAMPLE_EVERY_MS: u64 = 150;
 const SAMPLE_READ_AFTER_MS: u64 = 400;
 /// Readback buffers in flight at most (a sample is skipped when all are busy).
 const SAMPLE_SLOTS: usize = 32;
-/// A TLAS not built for this long has its graveyard let go (the title builds
-/// its TLAS every frame; one it stopped building is no longer traced).
+/// A TLAS neither built nor bound for tracing for this long has its graveyard
+/// let go (one the title stopped using is no longer traced).
 const STALE_TLAS_MS: u64 = 10_000;
+
+/// Whether `t` (a TLAS) was built or bound for tracing in the last
+/// [`STALE_TLAS_MS`] (`now`: [`now_ms`]). Until 2026-12-01 only building
+/// counted, and a TLAS the title went on tracing without building it again
+/// let go of what its last build named.
+fn tlas_in_use(t: &HostAs, now: u64) -> bool {
+    let traced = t.traced_us.load(Ordering::Relaxed);
+    now.saturating_sub(t.seen_ms.load(Ordering::Relaxed)) <= STALE_TLAS_MS
+        || (traced != 0 && crate::host::now_us().saturating_sub(traced) <= STALE_TLAS_MS * 1000)
+}
 /// Structures built again from kept builds per harvest at most.
 const REBUILDS_PER_HARVEST: usize = 256;
 
@@ -1410,6 +1420,13 @@ impl HwRtManager {
         {
             old.let_go.store(check::REPLACED, Ordering::Relaxed);
         }
+        // A BLAS outgrown or changed: the TLAS built over its old buffer still
+        // names it until it is built again.
+        if let Some(old) = replaced.clone()
+            && old.kind == AsKind::Blas
+        {
+            self.hold_for_tlases(vec![old]);
+        }
         // A TLAS outgrown keeps what its last build may name until the new one's next build.
         if let Some(old) = replaced
             && old.kind == AsKind::Tlas
@@ -1423,6 +1440,34 @@ impl HwRtManager {
             crate::descriptor::refresh_tlas_views(console_va, entry.gpu_va, &entry.buffer);
         }
         Some(entry)
+    }
+
+    /// Keeps BLAS no longer in the map in the graveyard of every TLAS still in use
+    /// ([`tlas_in_use`]): its last build may name them, and a title that rebuilds a
+    /// BLAS in place, or copies over it, goes on tracing that TLAS until it builds
+    /// it again. Each lets them go with its next build (held by that list until it
+    /// has run) or when it is no longer in use ([`HwRtManager::sweep`]).
+    ///
+    /// Before 2026-12-01 only the idle sweep did this: a BLAS replaced by a new
+    /// buffer (outgrown or changed) or by a copy was let go at once, and the
+    /// check (`VICTORY_HW_RT_CHECK`) caught 16 TLAS bound for tracing up to
+    /// 598 ms after a BLAS their build named was let go, in a run that lost its
+    /// device 3.5 minutes in with no page fault and no breadcrumb.
+    fn hold_for_tlases(&self, gone: Vec<Arc<HostAs>>) {
+        let gone: Vec<Arc<HostAs>> = gone.into_iter().filter(|e| e.kind == AsKind::Blas).collect();
+        if gone.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+        for t in map.values() {
+            if t.kind == AsKind::Tlas && tlas_in_use(t, now) {
+                t.graveyard.lock().unwrap_or_else(|e| e.into_inner()).extend(gone.iter().cloned());
+            }
+        }
+        drop(map);
+        // Those no TLAS holds retire their buffers here.
+        drop(gone);
     }
 
     /// Populates `dst_ptr` (write-combined `UPLOAD` buffer of `cap` `[u64; 2]`
@@ -1695,7 +1740,7 @@ impl HwRtManager {
 
     /// At most once a second: lets go of BLAS idle for [`idle_ms`] (only while
     /// sampling works and has run that long), into the graveyard of every TLAS
-    /// built lately; TLAS not built for [`STALE_TLAS_MS`] let their graveyard go.
+    /// in use; TLAS no longer in use ([`tlas_in_use`]) let their graveyard go.
     fn sweep(&self, now: u64) {
         let idle = idle_ms();
         let may_evict = {
@@ -1734,7 +1779,7 @@ impl HwRtManager {
                     traced.push((t.console_va, t.traced_us.load(Ordering::Relaxed)));
                 }
                 let mut held = t.graveyard.lock().unwrap_or_else(|e| e.into_inner());
-                if now.saturating_sub(t.seen_ms.load(Ordering::Relaxed)) > STALE_TLAS_MS {
+                if !tlas_in_use(t, now) {
                     for e in held.iter() {
                         e.let_go.store(check::STALE, Ordering::Relaxed);
                     }
@@ -2623,16 +2668,11 @@ impl HwRtManager {
         // is held by this list until it has run; sampled addresses are read, idle
         // BLAS let go, and BLAS named again after being let go are built first.
         let now = now_ms();
-        let build_us = crate::host::now_us();
         let sampling = idle_ms() > 0;
         if sampling {
             {
                 let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-                let prev = map.get(&b.dest_va).filter(|t| t.kind == AsKind::Tlas);
-                if check_on() {
-                    check::built(b.dest_va, build_us, prev.map_or(0, |t| t.traced_us.load(Ordering::Relaxed)));
-                }
-                if let Some(t) = prev {
+                if let Some(t) = map.get(&b.dest_va).filter(|t| t.kind == AsKind::Tlas) {
                     let held =
                         std::mem::take(&mut *t.graveyard.lock().unwrap_or_else(|e| e.into_inner()));
                     for x in &held {
@@ -2646,6 +2686,18 @@ impl HwRtManager {
                 STATS[17].fetch_add(rebuild.len() as u64, Ordering::Relaxed);
                 self.execute_blas_batch(list, &rebuild);
             }
+        }
+        // After the BLAS built again just above: their new addresses are older
+        // than this build to the check.
+        let build_us = crate::host::now_us();
+        if check_on() {
+            let traced = {
+                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                map.get(&b.dest_va)
+                    .filter(|t| t.kind == AsKind::Tlas)
+                    .map_or(0, |t| t.traced_us.load(Ordering::Relaxed))
+            };
+            check::built(b.dest_va, build_us, traced);
         }
         let started = std::time::Instant::now();
         let want_compaction = b.postbuild.iter().any(|&(_, kind)| kind == 0);
@@ -3021,6 +3073,7 @@ impl HwRtManager {
             return;
         }
         let mut is_blas = false;
+        let mut overwritten = None;
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&src).cloned() {
@@ -3028,9 +3081,13 @@ impl HwRtManager {
                 // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
                 // so a future build/update at `src` allocates a fresh buffer without
                 // mutating `dest`!
-                map.insert(dest, existing);
+                overwritten = map.insert(dest, existing);
                 STATS[4].fetch_add(1, Ordering::Relaxed);
             }
+        }
+        // What was at `dest` may still be named by a TLAS built before the copy.
+        if let Some(old) = overwritten {
+            self.hold_for_tlases(vec![old]);
         }
         if is_blas && idle_ms() > 0 {
             let mut recipes = self.recipes.lock().unwrap_or_else(|e| e.into_inner());
@@ -3342,9 +3399,7 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
             && entry.kind == AsKind::Tlas
         {
             STATS[6].fetch_add(1, Ordering::Relaxed);
-            if check_on() {
-                entry.traced_us.fetch_max(crate::host::now_us(), Ordering::Relaxed);
-            }
+            entry.traced_us.fetch_max(crate::host::now_us(), Ordering::Relaxed);
             list.keep(&entry.buffer);
             return entry.gpu_va;
         }
@@ -3363,9 +3418,7 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
             && entry.kind == AsKind::Tlas
         {
             STATS[6].fetch_add(1, Ordering::Relaxed);
-            if check_on() {
-                entry.traced_us.fetch_max(crate::host::now_us(), Ordering::Relaxed);
-            }
+            entry.traced_us.fetch_max(crate::host::now_us(), Ordering::Relaxed);
             return Some((entry.gpu_va, entry.buffer.clone()));
         }
         STATS[7].fetch_add(1, Ordering::Relaxed);
@@ -3475,7 +3528,9 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
             .sum();
         STATS[14].fetch_add(bytes, Ordering::Relaxed);
     }
-    drop(gone);
+    // A TLAS built before the release may still name them and be traced until
+    // it is built again.
+    mgr.hold_for_tlases(gone);
     drop(gone_ibs);
 }
 
@@ -3539,7 +3594,7 @@ mod check {
         "idle, let go by the sweep",
         "the title released its buffer",
         "outgrown or changed, replaced by a new one",
-        "held for a TLAS not built for 10 s, let go with it",
+        "held for a TLAS neither built nor traced for 10 s, let go with it",
         "idle, held by the list of its TLAS's next build",
     ];
     /// Readback slots in flight with the check on (every build is copied back).
@@ -3688,8 +3743,10 @@ mod check {
                 continue;
             }
             let Some(t) = s.tombs.get(&va) else { continue };
-            // A new structure at the address before the build: it named that one.
-            if t.reused_us != 0 && t.reused_us <= b.at_us {
+            // A new structure took the address after it was let go: a build after
+            // that was given the new one (the table is filled at submission, after
+            // the build is recorded, so a build recorded before it may have been too).
+            if t.reused_us != 0 && (t.at_us < b.at_us || t.reused_us <= b.at_us) {
                 continue;
             }
             let why = usize::from(t.reason);
