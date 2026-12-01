@@ -5618,6 +5618,16 @@ impl HostHeap {
         }
     }
 
+    /// Appends every console TLAS GPU VA currently referenced by a live slot in
+    /// this heap.
+    pub(crate) fn collect_tlas_views(&self, out: &mut std::collections::HashSet<u64>) {
+        if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+        out.extend(slots.values().copied());
+    }
+
     /// Rewrites every live RTAS descriptor slot targeting `console_va` to point
     /// at the newly built or resized host DXR TLAS `host_va`.
     pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {

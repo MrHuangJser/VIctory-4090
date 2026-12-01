@@ -1190,6 +1190,26 @@ pub(crate) fn refresh_tlas_views(
     }
 }
 
+/// Console TLAS GPU VAs currently bound in any live shader-visible descriptor
+/// heap slot (`hwrt` uses this so bindless-traced TLASes keep their referenced
+/// BLASes even when not rebuilt or re-written for more than `STALE_TLAS_MS`).
+#[cfg(windows)]
+pub(crate) fn active_tlas_views() -> std::collections::HashSet<u64> {
+    let mut out = std::collections::HashSet::new();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+        // the write lock on `SHADER_HEAPS`.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            host.collect_tlas_views(&mut out);
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
