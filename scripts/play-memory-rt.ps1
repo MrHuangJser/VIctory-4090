@@ -33,6 +33,8 @@ param(
     [switch]$Dred,
     # Hardware RT keeps every structure it built (VICTORY_HW_RT_EVICT=0, VICTORY_HW_RT_IDLE_S=0): for an A/B of the eviction.
     [switch]$NoRtEvict,
+    # Without the check of let-go BLAS named again (VICTORY_HW_RT_CHECK, on by default here).
+    [switch]$NoRtCheck,
     [hashtable]$More = @{}
 )
 if (-not $env:VICTORY_HOME) { $env:VICTORY_HOME = 'F:\GTA_6\victory-data\memory-rt' }
@@ -43,6 +45,9 @@ if (-not $NoHwRt) {
     # The title's own ray-traced light on the RT cores; no stand-in ambient light over it.
     $switches.VICTORY_HW_RT = '1'
     $switches.VICTORY_AMBIENT = '0'
+    # Every TLAS build's BLAS addresses checked against the BLAS let go: a trace into a structure let go is
+    # logged as "hwrt check:" (crates\victory-gpu\src\hwrt.rs, mod check). -NoRtCheck: off.
+    if (-not $NoRtCheck) { $switches.VICTORY_HW_RT_CHECK = '1' }
 }
 if (-not $NoMemory) {
     # The settings two vehicle runs kept above 10% free physical memory, 20% free commit and 5% free card memory.

@@ -617,7 +617,9 @@ cbuffer Params : register(b0) {
     uint num_instances;
     uint table_mask;
     uint src_bias;
-    // Non-zero: each instance's console BLAS address goes to g_seen (liveness sampling).
+    // Non-zero: each instance's console BLAS address and the host BLAS address it
+    // became (0: masked off) go to g_seen, 16 bytes an instance (liveness sampling
+    // and `VICTORY_HW_RT_CHECK`).
     uint seen_on;
 };
 ByteAddressBuffer g_src : register(t0);
@@ -658,9 +660,6 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
 
         uint c_lo = d3.z;
         uint c_hi = d3.w;
-        if (seen_on != 0) {
-            g_seen.Store2(idx * 8, uint2(c_lo, c_hi));
-        }
         uint h_lo = 0;
         uint h_hi = 0;
         bool found = false;
@@ -681,6 +680,10 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
                     break;
                 }
             }
+        }
+
+        if (seen_on != 0) {
+            g_seen.Store4(idx * 16, uint4(c_lo, c_hi, h_lo, h_hi));
         }
 
         if (found) {
@@ -831,6 +834,13 @@ struct HostAs {
     /// them. Kept until its next build is recorded, then held by that list until
     /// it has run (so no trace walks into a freed BLAS).
     graveyard: Mutex<Vec<Arc<HostAs>>>,
+    /// The console address it was made for (`VICTORY_HW_RT_CHECK` reports).
+    console_va: u64,
+    /// Why it left the map ([`check`]'s reasons; 0: it did not, or otherwise).
+    let_go: std::sync::atomic::AtomicU8,
+    /// TLAS only, with `VICTORY_HW_RT_CHECK`: [`crate::host::now_us`] of the
+    /// last list that binds it for tracing.
+    traced_us: AtomicU64,
 }
 
 impl HostAs {
@@ -881,6 +891,12 @@ struct SeenSlot {
     /// Instances copied (0: the slot is free).
     n: u32,
     recorded_ms: u64,
+    /// The TLAS (console address) and [`crate::host::now_us`] of its build.
+    tlas_va: u64,
+    build_us: u64,
+    /// Due a liveness sample ([`SAMPLE_EVERY_MS`]): its addresses stamp what they
+    /// name. Others are taken for `VICTORY_HW_RT_CHECK` alone.
+    stamp: bool,
 }
 
 /// The liveness sampling's buffers and clocks ([`HwRtManager::harvest`]).
@@ -910,6 +926,9 @@ unsafe impl Sync for HostAs {}
 
 impl Drop for HostAs {
     fn drop(&mut self) {
+        if self.kind == AsKind::Blas && check_on() {
+            check::buried(self.gpu_va, self.console_va, self.size, self.let_go.load(Ordering::Relaxed));
+        }
         // Defer GPU resource release past in-flight submissions.
         retire_resource(self.buffer.clone());
     }
@@ -1259,6 +1278,9 @@ impl HwRtManager {
             num_descs: 0,
             seen_ms: AtomicU64::new(now_ms()),
             graveyard: Mutex::new(Vec::new()),
+            console_va: 0,
+            let_go: std::sync::atomic::AtomicU8::new(0),
+            traced_us: AtomicU64::new(0),
         }))
     }
 
@@ -1372,11 +1394,22 @@ impl HwRtManager {
             num_descs,
             seen_ms: AtomicU64::new(now_ms()),
             graveyard: Mutex::new(Vec::new()),
+            console_va,
+            let_go: std::sync::atomic::AtomicU8::new(0),
+            traced_us: AtomicU64::new(0),
         });
+        if check_on() {
+            check::reborn(gpu_va);
+        }
         let replaced = {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             map.insert(console_va, entry.clone())
         };
+        if let Some(old) = &replaced
+            && old.kind == AsKind::Blas
+        {
+            old.let_go.store(check::REPLACED, Ordering::Relaxed);
+        }
         // A TLAS outgrown keeps what its last build may name until the new one's next build.
         if let Some(old) = replaced
             && old.kind == AsKind::Tlas
@@ -1479,8 +1512,10 @@ impl HwRtManager {
         tlas_va: u64,
         n: u32,
         now: u64,
+        build_us: u64,
     ) -> Option<(ID3D12Resource, Option<ID3D12Resource>)> {
-        let bytes = u64::from(n) * 8;
+        // A console and a host address an instance.
+        let bytes = u64::from(n) * 16;
         let mut lv = self.live.lock().unwrap_or_else(|e| e.into_inner());
         let need = bytes.max(256);
         if lv.seen.as_ref().is_none_or(|(_, cap)| *cap < need) {
@@ -1498,7 +1533,7 @@ impl HwRtManager {
         }
         let seen = lv.seen.as_ref()?.0.clone();
         list.keep(&seen);
-        let due = match lv.sampled.iter_mut().find(|(va, _)| *va == tlas_va) {
+        let stamp = match lv.sampled.iter_mut().find(|(va, _)| *va == tlas_va) {
             Some((_, last)) if now.saturating_sub(*last) < SAMPLE_EVERY_MS => false,
             Some((_, last)) => {
                 *last = now;
@@ -1512,15 +1547,19 @@ impl HwRtManager {
                 true
             }
         };
+        // `VICTORY_HW_RT_CHECK`: every build, its addresses only checked
+        // unless the liveness sample is due.
+        let due = stamp || check_on();
         if !due || n == 0 {
             return Some((seen, None));
         }
+        let most = if check_on() { check::SLOTS } else { SAMPLE_SLOTS };
         let slot = if let Some(i) = lv.slots.iter().position(|s| s.n == 0 && s.cap >= bytes) {
             Some(i)
         } else {
             let cap = bytes.next_power_of_two().max(64 << 10);
             let free_small = lv.slots.iter().position(|s| s.n == 0);
-            if free_small.is_none() && lv.slots.len() >= SAMPLE_SLOTS {
+            if free_small.is_none() && lv.slots.len() >= most {
                 None
             } else if let Some((rb, ptr)) = create_readback(&self.device, cap) {
                 let slot = SeenSlot {
@@ -1529,6 +1568,9 @@ impl HwRtManager {
                     cap,
                     n: 0,
                     recorded_ms: 0,
+                    tlas_va: 0,
+                    build_us: 0,
+                    stamp: false,
                 };
                 if let Some(i) = free_small {
                     // Free: read SAMPLE_READ_AFTER_MS after its last copy (a list still running it keeps the old buffer).
@@ -1544,11 +1586,25 @@ impl HwRtManager {
             }
         };
         let Some(i) = slot else {
+            if check_on() {
+                check::unsampled();
+            }
             return Some((seen, None));
         };
         let s = &mut lv.slots[i];
         s.n = n;
         s.recorded_ms = now;
+        s.tlas_va = tlas_va;
+        s.build_us = build_us;
+        s.stamp = stamp;
+        // The last instance's host address, which the card's copy overwrites
+        // (no BLAS lives at the top of the address space): `harvest` tells a
+        // copy that landed from one that has not.
+        // SAFETY: persistently mapped readback buffer of `cap >= n * 16` bytes;
+        // the card only copies into it (a copy of an earlier build that never
+        // landed in SAMPLE_READ_AFTER_MS could still do so: the check would read
+        // that build's addresses as this one's).
+        unsafe { (s.ptr as *mut u64).add(n as usize * 2 - 1).write_volatile(u64::MAX) };
         list.keep(&s.rb);
         Some((seen, Some(s.rb.clone())))
     }
@@ -1559,20 +1615,38 @@ impl HwRtManager {
     /// BLAS we had let go, to build again before this TLAS.
     fn harvest(&self, now: u64) -> Vec<OwnedBuild> {
         let mut named: Vec<(u64, u64)> = Vec::new();
+        // `VICTORY_HW_RT_CHECK`: each build's TLAS, when, and the host BLAS it named.
+        let mut checked: Vec<(u64, u64, Vec<u64>)> = Vec::new();
         {
             let mut lv = self.live.lock().unwrap_or_else(|e| e.into_inner());
             for slot in lv.slots.iter_mut() {
                 if slot.n == 0 || now.saturating_sub(slot.recorded_ms) < SAMPLE_READ_AFTER_MS {
                     continue;
                 }
-                // SAFETY: persistently mapped readback buffer of `cap >= n * 8`
+                // SAFETY: persistently mapped readback buffer of `cap >= n * 16`
                 // bytes; its copy was recorded SAMPLE_READ_AFTER_MS ago (a copy not yet run
                 // leaves older addresses: only stamps a little late).
-                let vas = unsafe { std::slice::from_raw_parts(slot.ptr, slot.n as usize) };
-                named.extend(vas.iter().map(|&va| (va, slot.recorded_ms)));
+                let vas = unsafe { std::slice::from_raw_parts(slot.ptr, slot.n as usize * 2) };
+                if slot.stamp {
+                    named.extend(vas.chunks_exact(2).map(|pair| (pair[0], slot.recorded_ms)));
+                    STATS[18].fetch_add(1, Ordering::Relaxed);
+                }
+                if check_on() {
+                    // The copy has not landed while the mark below is still there:
+                    // what the slot holds is an earlier build's.
+                    if vas[vas.len() - 1] == u64::MAX {
+                        check::unsampled();
+                    } else {
+                        let host: Vec<u64> =
+                            vas.chunks_exact(2).map(|pair| pair[1]).filter(|&va| va != 0).collect();
+                        checked.push((slot.tlas_va, slot.build_us, host));
+                    }
+                }
                 slot.n = 0;
-                STATS[18].fetch_add(1, Ordering::Relaxed);
             }
+        }
+        for (tlas, build_us, host) in checked {
+            check::named(tlas, build_us, host);
         }
         let mut rebuild = Vec::new();
         if !named.is_empty() {
@@ -1638,6 +1712,7 @@ impl HwRtManager {
         let cutoff = now.saturating_sub(idle);
         let mut gone: Vec<Arc<HostAs>> = Vec::new();
         let mut stale: Vec<Arc<HostAs>> = Vec::new();
+        let mut traced: Vec<(u64, u64)> = Vec::new();
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if may_evict {
@@ -1647,13 +1722,22 @@ impl HwRtManager {
                     .map(|(&va, _)| va)
                     .collect();
                 gone.extend(keys.iter().filter_map(|va| map.remove(va)));
+                for e in &gone {
+                    e.let_go.store(check::IDLE, Ordering::Relaxed);
+                }
             }
             for t in map.values() {
                 if t.kind != AsKind::Tlas {
                     continue;
                 }
+                if check_on() {
+                    traced.push((t.console_va, t.traced_us.load(Ordering::Relaxed)));
+                }
                 let mut held = t.graveyard.lock().unwrap_or_else(|e| e.into_inner());
                 if now.saturating_sub(t.seen_ms.load(Ordering::Relaxed)) > STALE_TLAS_MS {
+                    for e in held.iter() {
+                        e.let_go.store(check::STALE, Ordering::Relaxed);
+                    }
                     stale.append(&mut held);
                 } else {
                     held.extend(gone.iter().cloned());
@@ -1688,6 +1772,10 @@ impl HwRtManager {
         // Each retires its buffer past the submissions running now when its last holder goes.
         drop(gone);
         drop(stale);
+        if check_on() {
+            check::traced(&traced);
+            check::summary_now_and_then();
+        }
     }
 
     /// Looks up or decodes a Rockstar meshlet index buffer (`IndexFormat == 53`)
@@ -2535,16 +2623,20 @@ impl HwRtManager {
         // is held by this list until it has run; sampled addresses are read, idle
         // BLAS let go, and BLAS named again after being let go are built first.
         let now = now_ms();
+        let build_us = crate::host::now_us();
         let sampling = idle_ms() > 0;
         if sampling {
             {
                 let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-                if let Some(t) = map.get(&b.dest_va)
-                    && t.kind == AsKind::Tlas
-                {
+                let prev = map.get(&b.dest_va).filter(|t| t.kind == AsKind::Tlas);
+                if check_on() {
+                    check::built(b.dest_va, build_us, prev.map_or(0, |t| t.traced_us.load(Ordering::Relaxed)));
+                }
+                if let Some(t) = prev {
                     let held =
                         std::mem::take(&mut *t.graveyard.lock().unwrap_or_else(|e| e.into_inner()));
                     for x in &held {
+                        x.let_go.store(check::NEXT_BUILD, Ordering::Relaxed);
                         list.keep(&x.buffer);
                     }
                 }
@@ -2616,7 +2708,7 @@ impl HwRtManager {
 
                 // Run GPU instance-VA remapping compute shader right before TLAS build.
                 // Every instance's BLAS address goes to `seen`; a sampled build copies them back.
-                let target = if sampling { self.sample_target(list, b.dest_va, n, now) } else { None };
+                let target = if sampling { self.sample_target(list, b.dest_va, n, now, build_us) } else { None };
                 let sample_rb = target.as_ref().and_then(|(_, rb)| rb.clone());
                 let params: [u32; 4] = [n, cap - 1, src_bias, u32::from(sample_rb.is_some())];
                 // SAFETY: live buffers.
@@ -2664,7 +2756,7 @@ impl HwRtManager {
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                         )]);
-                        list4.CopyBufferRegion(rb, 0, seen, 0, u64::from(n) * 8);
+                        list4.CopyBufferRegion(rb, 0, seen, 0, u64::from(n) * 16);
                         list4.ResourceBarrier(&[transition(
                             seen,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -3250,6 +3342,9 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
             && entry.kind == AsKind::Tlas
         {
             STATS[6].fetch_add(1, Ordering::Relaxed);
+            if check_on() {
+                entry.traced_us.fetch_max(crate::host::now_us(), Ordering::Relaxed);
+            }
             list.keep(&entry.buffer);
             return entry.gpu_va;
         }
@@ -3268,6 +3363,9 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
             && entry.kind == AsKind::Tlas
         {
             STATS[6].fetch_add(1, Ordering::Relaxed);
+            if check_on() {
+                entry.traced_us.fetch_max(crate::host::now_us(), Ordering::Relaxed);
+            }
             return Some((entry.gpu_va, entry.buffer.clone()));
         }
         STATS[7].fetch_add(1, Ordering::Relaxed);
@@ -3341,6 +3439,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         for va in keys {
             if let Some(entry) = map.remove(&va) {
                 blas_gone |= entry.kind == AsKind::Blas;
+                entry.let_go.store(check::TITLE, Ordering::Relaxed);
                 gone.push(entry);
             }
         }
@@ -3378,6 +3477,336 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     }
     drop(gone);
     drop(gone_ibs);
+}
+
+/// Whether a let-go BLAS named again is looked for (`VICTORY_HW_RT_CHECK=1`,
+/// off unless asked for; needs the liveness sampling, `VICTORY_HW_RT_IDLE_S`
+/// not 0): see [`check`].
+fn check_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| requested() && idle_ms() > 0 && crate::asked_for!("VICTORY_HW_RT_CHECK"))
+}
+
+/// What [`check`] has found so far, for the report of a removed device (empty
+/// with the check off).
+pub(crate) fn check_summary() -> String {
+    if check_on() { check::summary() } else { String::new() }
+}
+
+/// `VICTORY_HW_RT_CHECK=1`: whether a BLAS we let go is still named by a TLAS
+/// the title goes on tracing, found on the PC as the run goes instead of by
+/// running without letting go (`VICTORY_HW_RT_EVICT=0 VICTORY_HW_RT_IDLE_S=0`)
+/// until the device is lost or the card's memory runs out.
+///
+/// Why (memory-rt runs of 2026-11-30 and 12-01, RTX 4090 D): four removed
+/// devices 3 to 20 minutes in, no page fault and no breadcrumb in the
+/// device-removed data, no timeout in the system's log, while the structures
+/// were let go 3,000 to 12,000 times and one TLAS was traced 1.47 million
+/// times. A trace through a TLAS whose build named a BLAS whose memory went
+/// since walks freed memory on the RT cores.
+///
+/// How: every TLAS build has the host address the remap shader wrote for each
+/// instance copied back (16 bytes an instance beside the console address the
+/// liveness sampling reads), so what a build named is what the card was given,
+/// not what the table offered. Every BLAS leaves a tombstone when its last
+/// holder lets it go (its buffer is retired past the submissions running then),
+/// with why: idle, the title released its buffer, outgrown, a stale TLAS's
+/// graveyard, or held by the next build's list. Each list that binds a TLAS
+/// for tracing stamps the TLAS ([`tlas_gpu_va`]; a descriptor-heap view only
+/// when the descriptor is written). Two findings, each logged as an error:
+/// - a build named a BLAS let go before the build was recorded (the table or
+///   the remap is wrong: the card builds over freed memory);
+/// - a build named a BLAS, the BLAS was let go, and the TLAS was bound for
+///   tracing again before its next build: by how long after (`lag_ms`). The
+///   buffer outlives the drop by the submissions then running and about two
+///   frames (`retire_resource`, `bury_lag`); a lag past that is a trace into
+///   freed memory.
+///
+/// shortcut: times are when lists are recorded, which threads of ours do out
+/// of the card's order; a short lag is a near miss to weigh, not a proof.
+mod check {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// Why a BLAS left the map ([`HostAs::let_go`]).
+    pub(super) const IDLE: u8 = 1;
+    pub(super) const TITLE: u8 = 2;
+    pub(super) const REPLACED: u8 = 3;
+    pub(super) const STALE: u8 = 4;
+    pub(super) const NEXT_BUILD: u8 = 5;
+    const REASONS: [&str; 6] = [
+        "otherwise",
+        "idle, let go by the sweep",
+        "the title released its buffer",
+        "outgrown or changed, replaced by a new one",
+        "held for a TLAS not built for 10 s, let go with it",
+        "idle, held by the list of its TLAS's next build",
+    ];
+    /// Readback slots in flight with the check on (every build is copied back).
+    pub(super) const SLOTS: usize = 160;
+    /// Builds of a TLAS remembered.
+    const BUILDS: usize = 24;
+    /// TLAS addresses remembered.
+    const TLASES: usize = 256;
+    /// How long a tombstone is kept.
+    const TOMB_US: u64 = 180_000_000;
+
+    struct Tomb {
+        at_us: u64,
+        /// When a new structure got the same address (0: none yet).
+        reused_us: u64,
+        console_va: u64,
+        size: u64,
+        reason: u8,
+    }
+
+    struct Build {
+        at_us: u64,
+        /// The last bind for tracing while this was the TLAS's newest build.
+        traced_us: u64,
+        /// The host BLAS addresses the card was given (sorted), once copied back.
+        named: Option<Vec<u64>>,
+        /// Addresses already reported for this build.
+        said: Vec<u64>,
+        /// Superseded by a newer build: `traced_us` is final.
+        done: bool,
+    }
+
+    #[derive(Default)]
+    struct State {
+        tombs: HashMap<u64, Tomb>,
+        tlas: HashMap<u64, VecDeque<Build>>,
+        builds: u64,
+        checked: u64,
+        unsampled: u64,
+        /// Named after being let go, by reason.
+        named_gone: [u64; 6],
+        /// Traced after being let go, by reason, and the longest lag of each (us).
+        traced_gone: [u64; 6],
+        worst_lag_us: [u64; 6],
+        said: u64,
+        last_prune_us: u64,
+        last_summary_us: u64,
+    }
+
+    fn state() -> std::sync::MutexGuard<'static, State> {
+        static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+        STATE.get_or_init(|| {
+            tracing::info!(
+                "hwrt check (VICTORY_HW_RT_CHECK=1): every TLAS build's BLAS addresses are copied back and checked against the BLAS let go"
+            );
+            Mutex::new(State::default())
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A BLAS's last holder let it go.
+    pub(super) fn buried(gpu_va: u64, console_va: u64, size: u64, reason: u8) {
+        let now = crate::host::now_us();
+        let mut s = state();
+        s.tombs.insert(gpu_va, Tomb { at_us: now, reused_us: 0, console_va, size, reason: reason.min(5) });
+        if now.saturating_sub(s.last_prune_us) > 5_000_000 {
+            s.last_prune_us = now;
+            s.tombs.retain(|_, t| now.saturating_sub(t.at_us) < TOMB_US);
+        }
+    }
+
+    /// A new structure at `gpu_va`: a tombstone there is of an earlier one.
+    pub(super) fn reborn(gpu_va: u64) {
+        let now = crate::host::now_us();
+        if let Some(t) = state().tombs.get_mut(&gpu_va)
+            && t.reused_us == 0
+        {
+            t.reused_us = now;
+        }
+    }
+
+    /// A build of a TLAS readback slots were all busy for, or whose copy had not
+    /// landed when it was read: not checked.
+    pub(super) fn unsampled() {
+        state().unsampled += 1;
+    }
+
+    /// A build of `tlas` is recorded at `at_us`; `traced_us`: its host
+    /// structure's last bind for tracing, which closes the build before.
+    pub(super) fn built(tlas: u64, at_us: u64, traced_us: u64) {
+        let mut s = state();
+        s.builds += 1;
+        if !s.tlas.contains_key(&tlas) && s.tlas.len() >= TLASES {
+            let oldest = s.tlas.iter().min_by_key(|(_, b)| b.back().map_or(0, |b| b.at_us)).map(|(&va, _)| va);
+            if let Some(va) = oldest {
+                s.tlas.remove(&va);
+            }
+        }
+        let mut builds = s.tlas.remove(&tlas).unwrap_or_default();
+        if let Some(prev) = builds.back_mut() {
+            prev.traced_us = prev.traced_us.max(traced_us);
+            prev.done = true;
+            evaluate(&mut s, tlas, prev);
+        }
+        if builds.len() >= BUILDS {
+            builds.pop_front();
+        }
+        builds.push_back(Build { at_us, traced_us: 0, named: None, said: Vec::new(), done: false });
+        s.tlas.insert(tlas, builds);
+    }
+
+    /// The host BLAS addresses the build of `tlas` at `at_us` gave the card.
+    pub(super) fn named(tlas: u64, at_us: u64, mut host: Vec<u64>) {
+        host.sort_unstable();
+        host.dedup();
+        let mut s = state();
+        s.checked += 1;
+        let Some(mut builds) = s.tlas.remove(&tlas) else { return };
+        if let Some(b) = builds.iter_mut().find(|b| b.at_us == at_us) {
+            b.named = Some(host);
+            evaluate(&mut s, tlas, b);
+        }
+        s.tlas.insert(tlas, builds);
+    }
+
+    /// Once a second: each TLAS's last bind for tracing, for its newest build.
+    pub(super) fn traced(stamps: &[(u64, u64)]) {
+        let mut s = state();
+        for &(tlas, traced_us) in stamps {
+            let Some(mut builds) = s.tlas.remove(&tlas) else { continue };
+            if let Some(b) = builds.back_mut()
+                && traced_us > b.at_us
+            {
+                b.traced_us = b.traced_us.max(traced_us);
+                evaluate(&mut s, tlas, b);
+            }
+            s.tlas.insert(tlas, builds);
+        }
+    }
+
+    fn evaluate(s: &mut State, tlas: u64, b: &mut Build) {
+        let Some(named) = &b.named else { return };
+        for &va in named {
+            if b.said.contains(&va) {
+                continue;
+            }
+            let Some(t) = s.tombs.get(&va) else { continue };
+            // A new structure at the address before the build: it named that one.
+            if t.reused_us != 0 && t.reused_us <= b.at_us {
+                continue;
+            }
+            let why = usize::from(t.reason);
+            let (kind, lag_us) = if t.at_us < b.at_us {
+                s.named_gone[why] += 1;
+                ("a TLAS build named a BLAS let go before the build was recorded", b.at_us - t.at_us)
+            } else if b.traced_us > t.at_us {
+                s.traced_gone[why] += 1;
+                let lag = b.traced_us - t.at_us;
+                s.worst_lag_us[why] = s.worst_lag_us[why].max(lag);
+                ("a TLAS was bound for tracing after a BLAS its build named was let go", lag)
+            } else {
+                continue;
+            };
+            b.said.push(va);
+            s.said += 1;
+            if s.said <= 40 || s.said.is_power_of_two() {
+                tracing::error!(
+                    times = s.said,
+                    tlas = format_args!("{tlas:#x}"),
+                    blas = format_args!("{:#x}", t.console_va),
+                    host_va = format_args!("{va:#x}"),
+                    size = t.size,
+                    why = REASONS[why],
+                    reused = t.reused_us != 0,
+                    lag_ms = lag_us as f64 / 1000.0,
+                    build_ago_ms = crate::host::now_us().saturating_sub(b.at_us) as f64 / 1000.0,
+                    superseded = b.done,
+                    "hwrt check: {kind}"
+                );
+            }
+        }
+    }
+
+    /// The counts so far, one line.
+    pub(super) fn summary() -> String {
+        let s = state();
+        let by = |counts: &[u64; 6], lags: Option<&[u64; 6]>| {
+            let parts: Vec<String> = (0..6)
+                .filter(|&i| counts[i] > 0)
+                .map(|i| match lags {
+                    Some(l) => format!("{} {} (longest lag {:.1} ms)", counts[i], REASONS[i], l[i] as f64 / 1000.0),
+                    None => format!("{} {}", counts[i], REASONS[i]),
+                })
+                .collect();
+            if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }
+        };
+        format!(
+            "hwrt check: {} TLAS builds, {} checked, {} not checked (no slot or the copy had not landed); {} BLAS let go remembered; named after being let go: {}; traced after being let go: {}",
+            s.builds,
+            s.checked,
+            s.unsampled,
+            s.tombs.len(),
+            by(&s.named_gone, None),
+            by(&s.traced_gone, Some(&s.worst_lag_us)),
+        )
+    }
+
+    /// The summary in the log every 10 s (from the sweep, once a second).
+    pub(super) fn summary_now_and_then() {
+        let now = crate::host::now_us();
+        {
+            let mut s = state();
+            if now.saturating_sub(s.last_summary_us) < 10_000_000 {
+                return;
+            }
+            s.last_summary_us = now;
+        }
+        tracing::info!("{}", summary());
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::check;
+
+    fn pause() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    /// A trace after a BLAS its build named was let go, and a build naming one
+    /// let go before it, are counted with why; one whose address a new structure
+    /// took before the build is not.
+    #[test]
+    fn the_check_finds_blas_let_go_and_named_again() {
+        let now = crate::host::now_us;
+        // Addresses nothing else here uses.
+        let (tlas, other_tlas) = (0x7e57_0000_0000u64, 0x7e57_0100_0000u64);
+        let (blas, reused) = (0x7e57_1000_0000u64, 0x7e57_2000_0000u64);
+        let first = now();
+        check::built(tlas, first, 0);
+        check::named(tlas, first, vec![blas]);
+        pause();
+        check::buried(blas, 0x1234_0000, 4096, check::IDLE);
+        pause();
+        check::traced(&[(tlas, now())]);
+        let said = check::summary();
+        assert!(said.contains("traced after being let go: 1 idle, let go by the sweep"), "{said}");
+
+        // Let go, then its address taken by a new structure, then named: the new one.
+        check::buried(reused, 0x5678_0000, 4096, check::TITLE);
+        pause();
+        check::reborn(reused);
+        pause();
+        let built = now();
+        check::built(other_tlas, built, 0);
+        check::named(other_tlas, built, vec![reused]);
+        pause();
+        check::traced(&[(other_tlas, now())]);
+
+        let second = now();
+        check::built(tlas, second, now());
+        check::named(tlas, second, vec![blas]);
+        let said = check::summary();
+        assert!(said.contains("named after being let go: 1 idle, let go by the sweep;"), "{said}");
+        assert!(!said.contains("the title released its buffer"), "{said}");
+    }
 }
 
 #[cfg(test)]
