@@ -396,33 +396,45 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_moves);
     for ((shadow, _), copy) in dirty.iter().zip(&copies) {
         if !copy.runs.is_empty() {
-            let mapping = shadow.own_card_data();
-            let from = mapping.as_ptr() as usize;
-            pins.push(mapping);
-            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+            let mut current: Option<crate::shadow::OwnedCpuMapping> = None;
+            for &(a, to, n) in &copy.runs {
+                if !current.as_ref().is_some_and(|m| m.covers(a, n))
+                    && let Some(prev) = current.replace(shadow.own_card_data_range(a, n))
+                {
+                    pins.push(prev);
+                }
+                let src = current.as_ref().unwrap().ptr_at(a) as usize;
+                moves.push((src, memory.data + to as usize, n));
+            }
+            if let Some(last) = current {
+                pins.push(last);
+            }
         }
     }
     let work: Vec<_> = chunk_plans
         .into_iter()
         .map(|(dirty_idx, start, end, rel_bytes)| {
             let (shadow, ranges) = &dirty[dirty_idx];
-            let mapping = shadow.card_data();
             let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
-            (mapping, &ranges[start..end], to)
+            (shadow, &ranges[start..end], to)
         })
         .collect();
     let run_scatter = |i: usize| {
-        let (ref mapping, ranges, to) = work[i];
-        let from = mapping.as_ptr() as usize;
+        let (shadow, ranges, to) = work[i];
+        let mut mapping: Option<crate::shadow::CpuMapping<'_>> = None;
         let mut to = to as *mut [u32; 2];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
+            if !mapping.as_ref().is_some_and(|m| m.covers(a, b - a)) {
+                mapping = Some(shadow.card_data_range(a, b - a));
+            }
+            let base = mapping.as_ref().unwrap();
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
                 // ranges) and inside the memory, which has room for every
                 // pair, a piece of work's behind the last one's.
                 unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
+                    let word = base.ptr_at(offset).cast::<u32>().read_unaligned();
                     to.write([offset as u32, word]);
                     to = to.add(1);
                 }

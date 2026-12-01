@@ -7152,7 +7152,7 @@ impl Host {
                                     list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                                 }
                             } else {
-                                let upload = self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges);
+                                let upload = self.snapshot_shadow_ranges(list, shadow, ranges);
                                 fallback_uploads.push(upload);
                             }
                         }
@@ -7529,6 +7529,7 @@ impl Host {
     /// # Safety
     /// The list is open, ranges are nonempty and within both buffers, and the
     /// caller keeps the destination and the returned upload alive through retirement.
+    #[cfg(test)]
     unsafe fn snapshot_private_ranges(&self, list: &ID3D12GraphicsCommandList, destination: &ID3D12Resource,
         source: crate::shadow::CpuMapping<'_>, ranges: &[(usize, usize)]) -> ID3D12Resource {
         let bytes = ranges.iter().map(|&(a, b)| b - a).sum::<usize>();
@@ -7541,6 +7542,34 @@ impl Host {
             unsafe {
                 std::ptr::copy_nonoverlapping(source.as_ptr().add(a), mapped.add(offset), b - a);
                 list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
+            }
+            offset += b - a;
+        }
+        upload
+    }
+
+    /// Snapshots dirty `ranges` from a shadow's CPU mirror into a fresh upload
+    /// buffer using chunked sub-window mappings so large mirrors stay in cache.
+    ///
+    /// # Safety
+    /// The list is open, ranges are nonempty and within the shadow, and the
+    /// caller keeps the shadow and the returned upload alive through retirement.
+    unsafe fn snapshot_shadow_ranges(&self, list: &ID3D12GraphicsCommandList,
+        shadow: &crate::shadow::Shadow, ranges: &[(usize, usize)]) -> ID3D12Resource {
+        let bytes = ranges.iter().map(|&(a, b)| b - a).sum::<usize>();
+        let (upload, mapped) = self.upload_buffer(bytes as u64).unwrap_or_else(|| {
+            fail(format_args!("could not snapshot {bytes} dirty bytes from a private CPU mirror"))
+        });
+        let mut mapping: Option<crate::shadow::CpuMapping<'_>> = None;
+        let mut offset = 0;
+        for &(a, b) in ranges {
+            if !mapping.as_ref().is_some_and(|m| m.covers(a, b - a)) {
+                mapping = Some(shadow.card_data_range(a, b - a));
+            }
+            // SAFETY: the ranges are inside the mirror and the new mapping fits their sum.
+            unsafe {
+                std::ptr::copy_nonoverlapping(mapping.as_ref().unwrap().ptr_at(a), mapped.add(offset), b - a);
+                list.CopyBufferRegion(&shadow.buffer, a as u64, &upload, offset as u64, (b - a) as u64);
             }
             offset += b - a;
         }
@@ -11905,13 +11934,13 @@ impl Split {
 /// line, in every build: what its submissions spent where (the parts add up
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
-fn submit_split_line(frames: f64) {
+fn submit_split_line(frames: f64) -> (f64, f64, f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
-        return;
+        return (0.0, 0.0, 0.0);
     }
     tracing::info!(
         "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
@@ -11969,6 +11998,7 @@ fn submit_split_line(frames: f64) {
              {again:.1} begun again after a wait for flights"
         );
     }
+    (all + after, ms[6], ms[4])
 }
 
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
@@ -13758,25 +13788,28 @@ pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::at
 /// and 99th percentile and the longest interval between presents, and how
 /// many took over 50 and over 100 ms (a frame rate of 30 with every frame
 /// at 33 ms plays smoothly; one with frames of 20 and 80 ms stutters).
-fn frame_times_line(intervals: &mut Vec<f32>) {
+fn frame_times_line(intervals: &mut Vec<f32>) -> Option<(usize, f32, f32, f32, f32)> {
     if intervals.is_empty() {
-        return;
+        return None;
     }
     intervals.sort_unstable_by(f32::total_cmp);
     let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
     let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
+    let count = intervals.len();
+    let (p50, p95, p99, max) = (at(0.5), at(0.95), at(0.99), intervals[count - 1]);
     tracing::info!(
         target: "victory_gpu::frame_times",
         "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
-        intervals.len(),
-        at(0.5),
-        at(0.95),
-        at(0.99),
-        intervals[intervals.len() - 1],
+        count,
+        p50,
+        p95,
+        p99,
+        max,
         over(50.0),
         over(100.0)
     );
     intervals.clear();
+    Some((count, p50, p95, p99, max))
 }
 
 struct Meter {
@@ -13968,7 +14001,7 @@ impl Meter {
         }
         #[cfg(feature = "diagnostics")]
         self.each.add(&self.intervals);
-        frame_times_line(&mut self.intervals);
+        let ft = frame_times_line(&mut self.intervals);
         self.report_budget();
         static TRACE_MEMORY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var_os("VICTORY_MEMORY_TRACE").is_some_and(|v| v == "1")
@@ -14027,7 +14060,38 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
-        submit_split_line(frames);
+        let (cpu_submit_ms, refreshes_ms, card_copies_ms) = submit_split_line(frames);
+        if let Some((n, p50, p95, p99, max)) = ft {
+            let gpu_util_pct = if p50 > 0.0 {
+                ((gpu / f64::from(p50)) * 100.0).min(100.0)
+            } else {
+                0.0
+            };
+            let bottleneck = if cpu_submit_ms >= gpu * 1.15 {
+                "cpu_submit"
+            } else if gpu >= cpu_submit_ms * 1.15 {
+                "gpu"
+            } else {
+                "balanced"
+            };
+            tracing::info!(
+                target: "victory_gpu::perf",
+                frames = n,
+                fps = format_args!("{fps:.1}"),
+                ft_p50_ms = format_args!("{p50:.1}"),
+                ft_p95_ms = format_args!("{p95:.1}"),
+                ft_p99_ms = format_args!("{p99:.1}"),
+                ft_max_ms = format_args!("{max:.1}"),
+                cpu_submit_ms = format_args!("{cpu_submit_ms:.1}"),
+                refreshes_ms = format_args!("{refreshes_ms:.1}"),
+                card_copies_ms = format_args!("{card_copies_ms:.1}"),
+                cpu_back_ms = format_args!("{back_ms:.1}"),
+                gpu_busy_ms = format_args!("{gpu:.1}"),
+                gpu_util_pct = format_args!("{gpu_util_pct:.0}"),
+                bottleneck,
+                "perf summary"
+            );
+        }
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);

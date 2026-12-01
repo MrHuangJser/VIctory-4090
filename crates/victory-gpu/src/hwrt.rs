@@ -367,6 +367,7 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     if addr == 0 || max_bytes == 0 {
         return 0;
     }
+    let _vq_timer = PerfTimer::start(3);
     // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
     // placeholders to Windows until something touches them: make them
     // mappings of the host's before asking about the pages, as every touch
@@ -427,6 +428,7 @@ fn decode_rockstar_meshlet_ib(
     flip_winding: bool,
     stage: &mut Vec<u8>,
 ) -> Option<(u64, u32)> {
+    let _mib_timer = PerfTimer::start(2);
     let ib = ib_va & !3;
     let req_tris = icount / 3;
     if ib == 0 || req_tris == 0 || vertex_count == 0 || !title_readable(ib, 12) {
@@ -541,6 +543,7 @@ fn decode_rockstar_quant24_vb(
     stride: u64,
     stage: &mut Vec<u8>,
 ) -> Option<(u64, [f32; 3], [f32; 3], u32, [f32; 3])> {
+    let _q24_timer = PerfTimer::start(1);
     let actual_stride = (stride & 0x7FFF).max(8);
     if vb_va < 0x20 || vcount == 0 || !title_readable(vb_va - 0x20, 0x20) {
         return None;
@@ -1144,6 +1147,28 @@ static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 // being idle, 17: built again from a kept build, 18: samples read, 19: sampled
 // instances naming a structure we did not have
 
+/// Per-window (5 s) microsecond accumulators for `hwrt perf` summaries:
+/// 0: blas_prep_us, 1: q24_us, 2: mib_us, 3: vq_us, 4: table_us, 5: tlas_us.
+static PERF_US: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static PERF_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_REMAP_MISSED: AtomicU64 = AtomicU64::new(0);
+
+struct PerfTimer(usize, std::time::Instant);
+
+impl PerfTimer {
+    #[inline]
+    fn start(slot: usize) -> Self {
+        Self(slot, std::time::Instant::now())
+    }
+}
+
+impl Drop for PerfTimer {
+    #[inline]
+    fn drop(&mut self) {
+        PERF_US[self.0].fetch_add(self.1.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
 fn create_default_buffer(
     device: &ID3D12Device,
     bytes: u64,
@@ -1706,6 +1731,7 @@ impl HwRtManager {
         cap: u32,
         dst_ptr: *mut [u64; 2],
     ) {
+        let _table_timer = PerfTimer::start(4);
         let ver = self.as_map_version.load(Ordering::Acquire);
         let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
         if cached.version != ver || cached.cap != cap || cached.entries.len() != cap as usize {
@@ -2143,6 +2169,75 @@ impl HwRtManager {
             check::traced(&traced);
             check::summary_now_and_then();
         }
+        self.report_perf(now);
+    }
+
+    /// Every 5 s: emits a single structured `hwrt perf` summary covering the
+    /// last window's CPU preparation timings and current AS residency.
+    fn report_perf(&self, now: u64) {
+        let prev = PERF_LAST_MS.load(Ordering::Relaxed);
+        if prev == 0 {
+            let _ = PERF_LAST_MS.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+            return;
+        }
+        if now.saturating_sub(prev) < 5000 {
+            return;
+        }
+        if PERF_LAST_MS
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let blas_prep_us = PERF_US[0].swap(0, Ordering::Relaxed);
+        let q24_us = PERF_US[1].swap(0, Ordering::Relaxed);
+        let mib_us = PERF_US[2].swap(0, Ordering::Relaxed);
+        let vq_us = PERF_US[3].swap(0, Ordering::Relaxed);
+        let table_us = PERF_US[4].swap(0, Ordering::Relaxed);
+        let tlas_us = PERF_US[5].swap(0, Ordering::Relaxed);
+
+        let (live_as, live_mb, graveyard_as, graveyard_mb) = {
+            let blas_map = self.submitted_blas_map.read().unwrap_or_else(|e| e.into_inner());
+            let tlas_map = self.tlas_map.read().unwrap_or_else(|e| e.into_inner());
+            let mut seen = HashSet::with_capacity(blas_map.len() + tlas_map.len());
+            let mut bytes = 0u64;
+            for entry in blas_map.values().chain(tlas_map.values()) {
+                if seen.insert(entry.gpu_va) {
+                    bytes += entry.size;
+                }
+            }
+            let mut gy_seen = HashSet::new();
+            let mut gy_bytes = 0u64;
+            for t in tlas_map.values() {
+                let hold = t.hold.lock().unwrap_or_else(|e| e.into_inner());
+                for entry in hold.graveyard.values() {
+                    if !seen.contains(&entry.gpu_va) && gy_seen.insert(entry.gpu_va) {
+                        gy_bytes += entry.size;
+                    }
+                }
+            }
+            (
+                blas_map.len() + tlas_map.len(),
+                bytes >> 20,
+                gy_seen.len(),
+                gy_bytes >> 20,
+            )
+        };
+        tracing::info!(
+            target: "victory_gpu::hwrt",
+            blas_prep_ms = format_args!("{:.1}", blas_prep_us as f64 / 1000.0),
+            q24_ms = format_args!("{:.1}", q24_us as f64 / 1000.0),
+            mib_ms = format_args!("{:.1}", mib_us as f64 / 1000.0),
+            vq_ms = format_args!("{:.1}", vq_us as f64 / 1000.0),
+            table_ms = format_args!("{:.1}", table_us as f64 / 1000.0),
+            tlas_ms = format_args!("{:.1}", tlas_us as f64 / 1000.0),
+            live_as,
+            live_mb,
+            graveyard_as,
+            graveyard_mb,
+            remap_missed = LAST_REMAP_MISSED.load(Ordering::Relaxed),
+            "hwrt perf"
+        );
     }
 
     /// Looks up or decodes a Rockstar meshlet index buffer (`IndexFormat == 53`)
@@ -2983,7 +3078,9 @@ impl HwRtManager {
             }
         }
         self.flush_blas_batch(list, &list4, &mut stage, &mut prepared);
-        STATS[12].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let us = started.elapsed().as_micros() as u64;
+        STATS[12].fetch_add(us, Ordering::Relaxed);
+        PERF_US[0].fetch_add(us, Ordering::Relaxed);
     }
 
     fn execute_build(
@@ -3151,7 +3248,9 @@ impl HwRtManager {
                             dest_for_submit.traced_us.load(Ordering::Relaxed),
                         );
                     }
-                    STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    let us = t0.elapsed().as_micros() as u64;
+                    STATS[13].fetch_add(us, Ordering::Relaxed);
+                    PERF_US[5].fetch_add(us, Ordering::Relaxed);
                 }) else {
                     if let Some(old_tlas) = replaced_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
                         retire(old_tlas);
@@ -3325,7 +3424,9 @@ impl HwRtManager {
                 }
             }
             self.emit_postbuild(list, &list4, dest_as.gpu_va, &b.postbuild);
-            STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let us = started.elapsed().as_micros() as u64;
+            STATS[13].fetch_add(us, Ordering::Relaxed);
+            PERF_US[5].fetch_add(us, Ordering::Relaxed);
             let tlas_n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
             if tlas_n <= 5 || tlas_n.is_multiple_of(600) {
                 let (remap_matched, remap_missed, first_missed_blas) = {
@@ -3374,6 +3475,7 @@ impl HwRtManager {
                             list4.CopyBufferRegion(rb, 0, &pool.stats, 0, 16);
                             list4.ResourceBarrier(&[to_uav]);
                         }
+                        LAST_REMAP_MISSED.store(u64::from(missed), Ordering::Relaxed);
                         (matched, missed, miss_va)
                     } else {
                         (0, 0, 0)

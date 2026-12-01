@@ -2,18 +2,23 @@
 //! still reads each submission's immutable upload snapshot. The file is never
 //! imported into D3D12. Nothing here copies title bytes or adds traffic on the bus.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS};
 
 const ALIGN: u64 = 64 << 10; // Windows file-view offset granularity
+const CHUNK: u64 = 4 << 20; // 4 MiB sub-window chunk for large shadows
+pub(super) const CHUNK_BYTES: usize = CHUNK as usize;
+const SPAN_TAG: u64 = 1u64 << 63;
+const SHARDS: usize = 16;
 const BLOCK: u64 = 256 << 20;
 const LIMIT: u64 = 16 << 30;
 const MIN: u64 = 256 << 10;
@@ -21,6 +26,13 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 static FILE_ID: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static HITS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static OVERSIZE_BYPASSES: AtomicU64 = AtomicU64::new(0);
+static EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static MAP_NS: AtomicU64 = AtomicU64::new(0);
+static UNMAP_NS: AtomicU64 = AtomicU64::new(0);
+static CLOCK: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn set_dir(dir: PathBuf) {
     let _ = DIR.set(dir);
@@ -122,69 +134,184 @@ fn extent(pool: &Mutex<Pool>, dir: &Path, size: u64) -> Option<(Arc<Arena>, u64)
 pub(crate) struct MappingLease(Arc<Mapping>);
 struct Mapping {
     address: usize,
+    base: u64,
     size: u64,
+    last_used: AtomicU64,
     _arena: Arc<Arena>,
 }
 
 impl MappingLease {
-    fn open(arena: &Arc<Arena>, offset: u64, size: u64) -> Option<Self> {
+    fn open(arena: &Arc<Arena>, arena_offset: u64, base: u64, size: u64) -> Option<Self> {
+        let t0 = Instant::now();
         // SAFETY: the extent belongs to this section, starts on 64 KiB and never moves.
         let address = unsafe { MapViewOfFile(arena.section.as_raw_handle(), FILE_MAP_WRITE,
-            (offset >> 32) as u32, offset as u32, size.try_into().ok()?) }.Value as usize;
+            (arena_offset >> 32) as u32, arena_offset as u32, size.try_into().ok()?) }.Value as usize;
+        MAP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         if address == 0 { return None; }
         MAPPED.fetch_add(size, Relaxed);
-        Some(Self(Arc::new(Mapping { address, size, _arena: arena.clone() })))
+        let stamp = CLOCK.fetch_add(1, Relaxed) + 1;
+        Some(Self(Arc::new(Mapping {
+            address,
+            base,
+            size,
+            last_used: AtomicU64::new(stamp),
+            _arena: arena.clone(),
+        })))
     }
 
     pub(super) fn data(&self) -> *mut u8 { self.0.address as *mut u8 }
+    pub(super) fn base(&self) -> usize { self.0.base as usize }
+    pub(super) fn len(&self) -> usize { self.0.size as usize }
 }
 
 impl Drop for Mapping {
     fn drop(&mut self) {
+        let t0 = Instant::now();
         // SAFETY: all outstanding leases for this view have been released.
         unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.address as *mut _ }); }
+        UNMAP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         MAPPED.fetch_sub(self.size, Relaxed);
     }
 }
 
+fn total_physical_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status.dwLength` is initialised to the struct size.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    ok.then_some(status.ullTotalPhys)
+}
+
+fn parse_view_limit(raw: Option<&str>, total_ram: Option<u64>) -> u64 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    if s.eq_ignore_ascii_case("auto") {
+        const GIB: u64 = 1 << 30;
+        let ram = total_ram.unwrap_or(32 * GIB);
+        let mb = if ram < 24 * GIB {
+            128
+        } else if ram <= 48 * GIB {
+            256
+        } else {
+            512
+        };
+        return mb << 20;
+    }
+    s.parse::<u64>().ok().and_then(|n| n.checked_mul(1 << 20)).unwrap_or(0)
+}
+
 // `VICTORY_SHADOW_VIEW_CACHE_MB`: retain at most this much mapped capacity
-// between accesses. Unset or zero pins each view for the lifetime of its shadow.
+// between accesses (`auto` scales 128/256/512 MiB by physical RAM). Unset or
+// zero pins each view for the lifetime of its shadow.
 static VIEW_LIMIT: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-    std::env::var("VICTORY_SHADOW_VIEW_CACHE_MB").ok().and_then(|s| s.trim().parse::<u64>().ok())
-        .and_then(|n| n.checked_mul(1 << 20)).unwrap_or(0)
+    let raw = std::env::var("VICTORY_SHADOW_VIEW_CACHE_MB").ok();
+    parse_view_limit(raw.as_deref(), total_physical_ram())
 });
 static MAPPED: AtomicU64 = AtomicU64::new(0);
 static NEXT_VIEW: AtomicU64 = AtomicU64::new(0);
-static CACHE: std::sync::LazyLock<Arc<Mutex<Cache>>> = std::sync::LazyLock::new(Arc::default);
+static CACHE: std::sync::LazyLock<Arc<Cache>> = std::sync::LazyLock::new(|| Arc::new(Cache::new()));
+
+#[inline]
+fn shard_index(id: u64, key: u64) -> usize {
+    let mut h = id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ key.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 30;
+    (h as usize) & (SHARDS - 1)
+}
+
+#[inline]
+fn touch_hit(lease: &MappingLease) {
+    let h = HITS.fetch_add(1, Relaxed);
+    let cur = if h & 63 == 0 {
+        CLOCK.fetch_add(1, Relaxed) + 1
+    } else {
+        CLOCK.load(Relaxed)
+    };
+    if lease.0.last_used.load(Relaxed) != cur {
+        lease.0.last_used.store(cur, Relaxed);
+    }
+}
 
 #[derive(Default)]
-struct Cache {
-    // Monotonic use stamps keep lookup and oldest-first eviction logarithmic.
-    stamps: std::collections::HashMap<u64, u64>,
-    entries: std::collections::BTreeMap<u64, (u64, MappingLease)>,
-    clock: u64,
+struct Shard {
+    entries: HashMap<(u64, u64), MappingLease>,
     bytes: u64,
 }
 
-impl Cache {
-    fn remove(&mut self, id: u64) -> Option<MappingLease> {
-        let stamp = self.stamps.remove(&id)?;
-        let (_, lease) = self.entries.remove(&stamp).expect("a cached view has a mapping");
+impl Shard {
+    fn remove_key(&mut self, full_key: (u64, u64), total: &AtomicU64) -> Option<MappingLease> {
+        let lease = self.entries.remove(&full_key)?;
         self.bytes -= lease.0.size;
+        total.fetch_sub(lease.0.size, Relaxed);
         Some(lease)
     }
 
-    fn insert(&mut self, id: u64, lease: MappingLease) {
-        self.clock += 1;
-        self.bytes += lease.0.size;
-        self.stamps.insert(id, self.clock);
-        self.entries.insert(self.clock, (id, lease));
+    fn evict_oldest(&mut self, skip: Option<(u64, u64)>, total: &AtomicU64) -> Option<MappingLease> {
+        let victim = self
+            .entries
+            .iter()
+            .filter(|&(&k, _)| Some(k) != skip)
+            .min_by_key(|(_, lease)| lease.0.last_used.load(Relaxed))
+            .map(|(&k, _)| k)?;
+        EVICTIONS.fetch_add(1, Relaxed);
+        self.remove_key(victim, total)
+    }
+}
+
+struct Cache {
+    shards: [RwLock<Shard>; SHARDS],
+    cached_bytes: AtomicU64,
+}
+
+impl Cache {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(Shard::default())),
+            cached_bytes: AtomicU64::new(0),
+        }
     }
 
-    fn take(&mut self, id: u64) -> Option<MappingLease> {
-        let lease = self.remove(id)?;
-        self.insert(id, lease.clone());
-        Some(lease)
+    fn bytes(&self) -> u64 {
+        self.cached_bytes.load(Relaxed)
+    }
+
+    fn remove_view_keys(&self, id: u64, keys: &mut HashSet<u64>) {
+        let mut expired = Vec::new();
+        for key in keys.drain() {
+            let shard = &self.shards[shard_index(id, key)];
+            let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(lease) = guard.remove_key((id, key), &self.cached_bytes) {
+                expired.push(lease);
+            }
+        }
+        // Drop leases outside all shard locks so `UnmapViewOfFile` never blocks readers.
+        drop(expired);
+    }
+
+    fn trim_over_limit(&self, limit: u64, start_shard: usize, skip: (u64, u64), expired: &mut Vec<MappingLease>) {
+        while self.cached_bytes.load(Relaxed) > limit {
+            let mut evicted_any = false;
+            for step in 1..=SHARDS {
+                if self.cached_bytes.load(Relaxed) <= limit {
+                    return;
+                }
+                let idx = (start_shard + step) & (SHARDS - 1);
+                let mut guard = self.shards[idx].write().unwrap_or_else(|e| e.into_inner());
+                if guard.entries.is_empty() {
+                    continue;
+                }
+                if let Some(lease) = guard.evict_oldest(Some(skip), &self.cached_bytes) {
+                    expired.push(lease);
+                    evicted_any = true;
+                }
+            }
+            if !evicted_any {
+                break;
+            }
+        }
     }
 }
 
@@ -194,8 +321,9 @@ pub(super) struct View {
     size: u64,
     id: u64,
     pinned: Option<MappingLease>,
-    cache: Arc<Mutex<Cache>>,
+    cache: Arc<Cache>,
     limit: u64,
+    keys: Mutex<HashSet<u64>>,
 }
 
 impl View {
@@ -203,37 +331,117 @@ impl View {
         Self::map_in(pool, dir, size, *VIEW_LIMIT, CACHE.clone())
     }
 
-    fn map_in(pool: &Mutex<Pool>, dir: &Path, size: u64, limit: u64, cache: Arc<Mutex<Cache>>) -> Option<Self> {
+    fn map_in(pool: &Mutex<Pool>, dir: &Path, size: u64, limit: u64, cache: Arc<Cache>) -> Option<Self> {
         let (arena, offset) = extent(pool, dir, size)?;
-        let pinned = if limit == 0 { Some(MappingLease::open(&arena, offset, size)?) } else { None };
+        let pinned = if limit == 0 { Some(MappingLease::open(&arena, offset, 0, size)?) } else { None };
         LIVE.fetch_add(size, Relaxed);
-        let view = Self { arena, offset, size, pinned, id: NEXT_VIEW.fetch_add(1, Relaxed), cache, limit };
+        let view = Self {
+            arena,
+            offset,
+            size,
+            pinned,
+            id: NEXT_VIEW.fetch_add(1, Relaxed),
+            cache,
+            limit,
+            keys: Mutex::new(HashSet::new()),
+        };
         // Failure before publication takes the existing alternate backing path.
-        if limit != 0 { view.try_lease()?; }
+        // Probe only the first chunk so large views never bypass the cache on creation.
+        if limit != 0 {
+            view.try_lease_range(0, size.min(CHUNK))?;
+        }
         Some(view)
     }
 
-    fn try_lease(&self) -> Option<MappingLease> {
-        if let Some(pinned) = &self.pinned { return Some(pinned.clone()); }
-        let lock = || self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(lease) = lock().take(self.id) { return Some(lease); }
-        let mapped = MappingLease::open(&self.arena, self.offset, self.size)?;
-        if self.size > self.limit { return Some(mapped); }
-        let mut cache = lock();
-        if let Some(lease) = cache.take(self.id) { return Some(lease); }
-        let mut expired = Vec::new();
-        while cache.bytes > self.limit - self.size {
-            let id = cache.entries.first_key_value().expect("nonempty view cache").1.0;
-            expired.push(cache.remove(id).unwrap());
+    fn try_lease_range(&self, offset: u64, len: u64) -> Option<MappingLease> {
+        if let Some(pinned) = &self.pinned {
+            return Some(pinned.clone());
         }
-        cache.insert(self.id, mapped.clone());
-        drop(cache);
+        if self.size == 0 {
+            return None;
+        }
+        let off = offset.min(self.size.saturating_sub(1));
+        let end = offset.saturating_add(len).min(self.size).max(off + 1).min(self.size);
+        let chunk_idx = off / CHUNK;
+        let chunk_base = chunk_idx * CHUNK;
+        let chunk_end = (chunk_base + CHUNK).min(self.size);
+        let (key, win_base, win_size) = if end <= chunk_end {
+            (chunk_idx, chunk_base, chunk_end - chunk_base)
+        } else {
+            let win_base = off & !(ALIGN - 1);
+            let win_end = end.next_multiple_of(ALIGN).min(self.size);
+            let win_size = win_end - win_base;
+            (SPAN_TAG | (win_base / ALIGN), win_base, win_size)
+        };
+
+        let s_idx = shard_index(self.id, key);
+        let shard = &self.cache.shards[s_idx];
+        {
+            let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(lease) = guard.entries.get(&(self.id, key))
+                && lease.0.base <= off
+                && end <= lease.0.base + lease.0.size
+            {
+                touch_hit(lease);
+                return Some(lease.clone());
+            }
+        }
+
+        CACHE_MISSES.fetch_add(1, Relaxed);
+        let mapped = MappingLease::open(&self.arena, self.offset + win_base, win_base, win_size)?;
+        if win_size > self.limit {
+            OVERSIZE_BYPASSES.fetch_add(1, Relaxed);
+            return Some(mapped);
+        }
+
+        let shard_target = (self.limit / SHARDS as u64).max(CHUNK.min(self.limit));
+        let mut expired = Vec::new();
+        let inserted = {
+            let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.entries.get(&(self.id, key))
+                && existing.0.base <= off
+                && end <= existing.0.base + existing.0.size
+            {
+                touch_hit(existing);
+                let found = existing.clone();
+                drop(guard);
+                drop(mapped);
+                return Some(found);
+            }
+            if let Some(prev) = guard.remove_key((self.id, key), &self.cache.cached_bytes) {
+                expired.push(prev);
+            }
+            while !guard.entries.is_empty()
+                && (guard.bytes + win_size > shard_target
+                    || self.cache.cached_bytes.load(Relaxed) + win_size > self.limit)
+            {
+                let Some(lease) = guard.evict_oldest(None, &self.cache.cached_bytes) else {
+                    break;
+                };
+                expired.push(lease);
+            }
+            guard.bytes += win_size;
+            self.cache.cached_bytes.fetch_add(win_size, Relaxed);
+            guard.entries.insert((self.id, key), mapped.clone());
+            true
+        };
+        if inserted {
+            self.keys.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        }
+        if self.cache.cached_bytes.load(Relaxed) > self.limit {
+            self.cache.trim_over_limit(self.limit, s_idx, (self.id, key), &mut expired);
+        }
         drop(expired);
         Some(mapped)
     }
 
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn lease(&self) -> MappingLease {
-        self.try_lease().unwrap_or_else(|| crate::host::fail(format_args!("cannot map the CPU mirror's existing backing file: {}", io::Error::last_os_error())))
+        self.lease_range(0, self.size)
+    }
+
+    pub(super) fn lease_range(&self, offset: u64, len: u64) -> MappingLease {
+        self.try_lease_range(offset, len).unwrap_or_else(|| crate::host::fail(format_args!("cannot map the CPU mirror's existing backing file: {}", io::Error::last_os_error())))
     }
 
     #[cfg(test)]
@@ -245,8 +453,8 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         if self.pinned.is_none() {
-            let removed = self.cache.lock().unwrap_or_else(|e| e.into_inner()).remove(self.id);
-            drop(removed);
+            let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+            self.cache.remove_view_keys(self.id, &mut keys);
         }
         LIVE.fetch_sub(self.size, Relaxed);
     }
@@ -272,10 +480,32 @@ pub(super) fn report() {
         used += b.next;
     }
     drop(held);
-    let cached = CACHE.lock().unwrap_or_else(|e| e.into_inner()).bytes;
-    tracing::info!(live_bytes = LIVE.load(Relaxed), mapped_bytes = MAPPED.load(Relaxed), cached_bytes = cached,
-        view_cache_limit_bytes = *VIEW_LIMIT, arenas, file_capacity_bytes = capacity,
-        assigned_or_spent_bytes = used, fallbacks = MISSES.load(Relaxed), "file-backed CPU shadow views");
+    let hits = HITS.swap(0, Relaxed);
+    let misses = CACHE_MISSES.swap(0, Relaxed);
+    let oversize_bypasses = OVERSIZE_BYPASSES.swap(0, Relaxed);
+    let evictions = EVICTIONS.swap(0, Relaxed);
+    let map_ms = MAP_NS.swap(0, Relaxed) as f64 / 1_000_000.0;
+    let unmap_ms = UNMAP_NS.swap(0, Relaxed) as f64 / 1_000_000.0;
+    let total = hits + misses;
+    let hit_pct = if total == 0 { 100.0 } else { hits as f64 * 100.0 / total as f64 };
+    tracing::info!(
+        live_mb = LIVE.load(Relaxed) >> 20,
+        mapped_mb = MAPPED.load(Relaxed) >> 20,
+        cached_mb = CACHE.bytes() >> 20,
+        limit_mb = *VIEW_LIMIT >> 20,
+        hits,
+        misses,
+        oversize_bypasses,
+        evictions,
+        hit_pct = format_args!("{hit_pct:.1}"),
+        map_ms = format_args!("{map_ms:.1}"),
+        unmap_ms = format_args!("{unmap_ms:.1}"),
+        arenas,
+        file_capacity_mb = capacity >> 20,
+        assigned_mb = used >> 20,
+        fallbacks = MISSES.load(Relaxed),
+        "file-backed CPU shadow views"
+    );
 }
 
 #[cfg(test)]
@@ -288,7 +518,7 @@ mod tests {
     fn a_queued_worker_keeps_the_evicted_mapping_across_reset() {
         let dir = tempfile::tempdir().unwrap();
         let pool = Mutex::new(Pool::default());
-        let cache = Arc::new(Mutex::new(Cache::default()));
+        let cache = Arc::new(Cache::new());
         let map = || View::map_in(&pool, dir.path(), ALIGN, ALIGN, cache.clone()).unwrap();
         let original = map();
         let send = original.lease();
@@ -301,7 +531,7 @@ mod tests {
             unsafe { (send.data().add(3).read(), send.data().add(9).read()) }
         });
         let other = map();
-        assert_eq!(cache.lock().unwrap().bytes, ALIGN);
+        assert_eq!(cache.bytes(), ALIGN);
         let remapped = original.lease();
         // SAFETY: same file extent at a new address. No worker access until signalled.
         unsafe {
@@ -310,11 +540,67 @@ mod tests {
             assert_eq!(other.lease().data().add(3).read(), 0);
         }
         drop((original, other, remapped));
-        assert_eq!(cache.lock().unwrap().bytes, 0);
+        assert_eq!(cache.bytes(), 0);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         signal.send(()).unwrap();
         assert_eq!(worker.join().unwrap(), (91, 27));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn large_view_uses_chunked_subwindows_without_oversize_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Mutex::new(Pool::default());
+        let cache = Arc::new(Cache::new());
+        // 12 MiB shadow under an 8 MiB view-cache budget: whole-view mapping
+        // would bypass the cache every time, whereas 4 MiB chunks stay cached.
+        let size = 3 * CHUNK;
+        let limit = 2 * CHUNK;
+        let view = View::map_in(&pool, dir.path(), size, limit, cache.clone()).unwrap();
+        assert_eq!(cache.bytes(), CHUNK);
+
+        let before_bypass = OVERSIZE_BYPASSES.load(Relaxed);
+        let c0 = view.lease_range(128, 4096);
+        assert_eq!(c0.base(), 0);
+        assert_eq!(c0.len(), CHUNK as usize);
+        // SAFETY: offset 128 lies inside chunk 0.
+        unsafe { c0.data().add(128).write(0x5A) };
+
+        let c2 = view.lease_range(2 * CHUNK + 64, 4096);
+        assert_eq!(c2.base(), (2 * CHUNK) as usize);
+        assert_eq!(c2.len(), CHUNK as usize);
+        // SAFETY: offset 64 lies inside chunk 2.
+        unsafe { c2.data().add(64).write(0xA5) };
+        assert_eq!(cache.bytes(), 2 * CHUNK);
+
+        // Touching chunk 1 evicts the older chunk while keeping total <= limit.
+        let c1 = view.lease_range(CHUNK + 32, 4096);
+        assert_eq!(c1.base(), CHUNK as usize);
+        assert!(cache.bytes() <= limit);
+        assert_eq!(OVERSIZE_BYPASSES.load(Relaxed), before_bypass);
+
+        // Re-reading chunk 0 and chunk 2 preserves written bytes across remaps.
+        let r0 = view.lease_range(128, 4096);
+        let r2 = view.lease_range(2 * CHUNK + 64, 4096);
+        // SAFETY: offsets lie inside the mapped chunks.
+        unsafe {
+            assert_eq!(r0.data().add(128).read(), 0x5A);
+            assert_eq!(r2.data().add(64).read(), 0xA5);
+        }
+        drop((c0, c1, c2, r0, r2, view));
+        assert_eq!(cache.bytes(), 0);
+    }
+
+    #[test]
+    fn parse_view_limit_handles_auto_numeric_and_unset() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(parse_view_limit(None, Some(32 * GIB)), 0);
+        assert_eq!(parse_view_limit(Some("0"), Some(32 * GIB)), 0);
+        assert_eq!(parse_view_limit(Some("64"), Some(32 * GIB)), 64 * MIB);
+        assert_eq!(parse_view_limit(Some("auto"), Some(16 * GIB)), 128 * MIB);
+        assert_eq!(parse_view_limit(Some("AUTO"), Some(32 * GIB)), 256 * MIB);
+        assert_eq!(parse_view_limit(Some("auto"), Some(64 * GIB)), 512 * MIB);
     }
 
     /// Run alone on a disk-backed volume. Both mirrors have identical capacity

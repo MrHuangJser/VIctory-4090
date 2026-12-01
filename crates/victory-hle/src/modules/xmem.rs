@@ -809,13 +809,118 @@ fn trace_sections() -> bool {
     *ON
 }
 
+fn total_physical_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx;
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status.dwLength` is initialised to the struct size.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    ok.then_some(status.ullTotalPhys)
+}
+
+fn parse_section_cache_bytes(raw: Option<&str>, total_ram: Option<u64>) -> usize {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    if s.eq_ignore_ascii_case("auto") {
+        const GIB: u64 = 1 << 30;
+        let ram = total_ram.unwrap_or(32 * GIB);
+        let mb = if ram < 24 * GIB {
+            128
+        } else if ram <= 48 * GIB {
+            256
+        } else {
+            512
+        };
+        return mb * MIB;
+    }
+    s.parse::<usize>().ok().and_then(|n| n.checked_mul(MIB)).unwrap_or(0)
+}
+
 /// `VICTORY_SECTION_CACHE_MB`: for file-backed pages, retain this many MiB of
-/// CPU mappings across all sections. Zero/unset keeps the whole-section view.
-/// Active readers hold their own references and can outlive cache eviction.
+/// CPU mappings across all sections (`auto` scales 128/256/512 MiB by physical
+/// RAM). Zero/unset keeps the whole-section view. Active readers hold their own
+/// references and can outlive cache eviction.
 fn section_cache_bytes() -> usize {
-    static BYTES: LazyLock<usize> = LazyLock::new(|| std::env::var("VICTORY_SECTION_CACHE_MB").ok()
-        .and_then(|v| v.trim().parse::<usize>().ok()?.checked_mul(MIB)).unwrap_or(0));
+    static BYTES: LazyLock<usize> = LazyLock::new(|| {
+        let raw = std::env::var("VICTORY_SECTION_CACHE_MB").ok();
+        parse_section_cache_bytes(raw.as_deref(), total_physical_ram())
+    });
     *BYTES
+}
+
+const XMEM_CACHE_SHARDS: usize = 16;
+static XMEM_CACHE_CLOCK: AtomicU64 = AtomicU64::new(1);
+static XMEM_HITS: AtomicU64 = AtomicU64::new(0);
+static XMEM_MISSES: AtomicU64 = AtomicU64::new(0);
+static XMEM_OVERSIZE: AtomicU64 = AtomicU64::new(0);
+static XMEM_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static XMEM_LIVE_VIEWS: AtomicUsize = AtomicUsize::new(0);
+static XMEM_MAP_NS: AtomicU64 = AtomicU64::new(0);
+static XMEM_UNMAP_NS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn xmem_shard_index(handle: usize, first: usize) -> usize {
+    let mut h = (handle as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (first as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 30;
+    (h as usize) & (XMEM_CACHE_SHARDS - 1)
+}
+
+#[inline]
+fn xmem_touch_hit(ext: &FileExtent) -> u64 {
+    let h = XMEM_HITS.fetch_add(1, Ordering::Relaxed);
+    let cur = if h & 63 == 0 {
+        XMEM_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        XMEM_CACHE_CLOCK.load(Ordering::Relaxed)
+    };
+    if ext.last_used.load(Ordering::Relaxed) != cur {
+        ext.last_used.store(cur, Ordering::Relaxed);
+    }
+    h
+}
+
+fn report_section_cache_if_due(budget: usize) {
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = START.elapsed().as_millis() as u64;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 5000
+        || LAST_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let hits = XMEM_HITS.swap(0, Ordering::Relaxed);
+    let misses = XMEM_MISSES.swap(0, Ordering::Relaxed);
+    let oversize = XMEM_OVERSIZE.swap(0, Ordering::Relaxed);
+    let evictions = XMEM_EVICTIONS.swap(0, Ordering::Relaxed);
+    let map_ms = XMEM_MAP_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+    let unmap_ms = XMEM_UNMAP_NS.swap(0, Ordering::Relaxed) as f64 / 1_000_000.0;
+    let total = hits + misses;
+    let hit_pct = if total == 0 {
+        100.0
+    } else {
+        hits as f64 * 100.0 / total as f64
+    };
+    tracing::info!(
+        target: "victory_hle::xmem",
+        hits,
+        misses,
+        oversize,
+        evictions,
+        hit_pct = format_args!("{hit_pct:.1}"),
+        cached_mb = FILE_WINDOWS.bytes.load(Ordering::Relaxed) >> 20,
+        budget_mb = budget >> 20,
+        live_views = XMEM_LIVE_VIEWS.load(Ordering::Relaxed),
+        map_ms = format_args!("{map_ms:.1}"),
+        unmap_ms = format_args!("{unmap_ms:.1}"),
+        "xmem section cache"
+    );
 }
 
 /// A writable view onto the file itself, with no staging copy. A view keeps the
@@ -826,80 +931,288 @@ struct FileExtent {
     first: usize,
     pages: usize,
     at: usize,
+    last_used: AtomicU64,
 }
 
 impl Drop for FileExtent {
     fn drop(&mut self) {
+        let t0 = std::time::Instant::now();
         // SAFETY: the final reference to this independently mapped view.
         unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at as *mut _ }) };
+        XMEM_UNMAP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        XMEM_LIVE_VIEWS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 #[derive(Default)]
-struct FileWindows {
-    // Oldest first. Only the references here count toward the retention budget.
-    views: Vec<Arc<FileExtent>>,
+struct FileWindowShard {
+    aligned: HashMap<(usize, usize), Arc<FileExtent>>,
+    spans: Vec<Arc<FileExtent>>,
     bytes: usize,
 }
-static FILE_WINDOWS: LazyLock<Mutex<FileWindows>> = LazyLock::new(Mutex::default);
+
+impl FileWindowShard {
+    fn is_empty(&self) -> bool {
+        self.aligned.is_empty() && self.spans.is_empty()
+    }
+
+    fn evict_oldest(
+        &mut self,
+        skip: Option<(usize, usize)>,
+        total: &AtomicUsize,
+    ) -> Option<Arc<FileExtent>> {
+        let aligned_victim = self
+            .aligned
+            .iter()
+            .filter(|&(&k, _)| Some(k) != skip)
+            .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
+            .map(|(&k, v)| (k, v.last_used.load(Ordering::Relaxed)));
+        let span_victim = self
+            .spans
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| Some((v.section, v.first)) != skip)
+            .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
+            .map(|(i, v)| (i, v.last_used.load(Ordering::Relaxed)));
+
+        let view = match (aligned_victim, span_victim) {
+            (Some((ak, ats)), Some((si, sts))) => {
+                if ats <= sts {
+                    self.aligned.remove(&ak)?
+                } else {
+                    self.spans.swap_remove(si)
+                }
+            }
+            (Some((ak, _)), None) => self.aligned.remove(&ak)?,
+            (None, Some((si, _))) => self.spans.swap_remove(si),
+            (None, None) => return None,
+        };
+        let len = view.pages * PAGE;
+        self.bytes -= len;
+        total.fetch_sub(len, Ordering::Relaxed);
+        XMEM_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+        Some(view)
+    }
+}
+
+struct FileWindows {
+    shards: [RwLock<FileWindowShard>; XMEM_CACHE_SHARDS],
+    bytes: AtomicUsize,
+}
+
+impl Default for FileWindows {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static FILE_WINDOWS: LazyLock<FileWindows> = LazyLock::new(FileWindows::new);
 
 impl FileWindows {
-    fn take(&mut self, handle: usize, first: usize, end: usize) -> Option<Arc<FileExtent>> {
-        let pos = self.views.iter().enumerate().filter(|(_, v)| {
-            v.section == handle && v.first <= first && end <= v.first + v.pages
-        }).min_by_key(|(_, v)| v.pages)?.0;
-        let view = self.views.remove(pos);
-        self.views.push(view.clone());
-        Some(view)
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(FileWindowShard::default())),
+            bytes: AtomicUsize::new(0),
+        }
+    }
+
+    fn find_in_shard(
+        shard: &FileWindowShard,
+        handle: usize,
+        first: usize,
+        index: usize,
+        end: usize,
+        is_aligned: bool,
+    ) -> Option<Arc<FileExtent>> {
+        if is_aligned {
+            if let Some(v) = shard.aligned.get(&(handle, first))
+                && v.first <= index
+                && end <= v.first + v.pages
+            {
+                return Some(v.clone());
+            }
+            return None;
+        }
+        shard
+            .spans
+            .iter()
+            .filter(|v| v.section == handle && v.first <= index && end <= v.first + v.pages)
+            .min_by_key(|v| v.pages)
+            .cloned()
+    }
+
+    fn trim_over_limit(
+        &self,
+        budget: usize,
+        start_shard: usize,
+        skip: (usize, usize),
+        evicted: &mut Vec<Arc<FileExtent>>,
+    ) {
+        while self.bytes.load(Ordering::Relaxed) > budget {
+            let mut evicted_any = false;
+            for step in 1..=XMEM_CACHE_SHARDS {
+                if self.bytes.load(Ordering::Relaxed) <= budget {
+                    return;
+                }
+                let idx = (start_shard + step) & (XMEM_CACHE_SHARDS - 1);
+                let mut guard = self.shards[idx].write().unwrap_or_else(|e| e.into_inner());
+                if guard.is_empty() {
+                    continue;
+                }
+                if let Some(view) = guard.evict_oldest(Some(skip), &self.bytes) {
+                    evicted.push(view);
+                    evicted_any = true;
+                }
+            }
+            if !evicted_any {
+                break;
+            }
+        }
     }
 
     /// Map outside the cache lock. Concurrent misses for the same extent share
     /// the first insertion. Eviction unmaps only after the last reader finishes.
-    fn get(cache: &Mutex<Self>, section: &Section, index: usize, n: usize, budget: usize) -> Option<Window> {
+    fn get(cache: &Self, section: &Section, index: usize, n: usize, budget: usize) -> Option<Window> {
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         let end = index.checked_add(n)?;
         if n == 0 || end > section.pages { return None; }
         let handle = section.handle as usize;
         let lease = |v: Arc<FileExtent>| Window::Cached(v.at + (index - v.first) * PAGE, v);
-        let mut locked = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(view) = locked.take(handle, index, end) { return Some(lease(view)); }
-        drop(locked);
-        let chunk = (budget.min(8 * MIB) / PAGE).max(1);
+
+        // 2 MiB chunks (32 * 64 KiB pages) give 64-256 cached slots under
+        // 128-512 MiB budgets instead of the previous 4 x 8 MiB slots.
+        let chunk = (budget.min(2 * MIB) / PAGE).max(1);
         let aligned = index / chunk * chunk;
-        let first = if end - aligned <= chunk { aligned } else { index };
+        let is_aligned = end - aligned <= chunk;
+        let first = if is_aligned { aligned } else { index };
+        let s_idx = xmem_shard_index(handle, first);
+        let shard = &cache.shards[s_idx];
+
+        if n <= chunk {
+            let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(view) = Self::find_in_shard(&guard, handle, first, index, end, is_aligned) {
+                let h = xmem_touch_hit(&view);
+                drop(guard);
+                if h & 4095 == 0 {
+                    report_section_cache_if_due(budget);
+                }
+                return Some(lease(view));
+            }
+        }
+
+        XMEM_MISSES.fetch_add(1, Ordering::Relaxed);
         let pages = chunk.max(n).min(section.pages - first);
         let offset = (first * PAGE) as u64;
         let len = pages * PAGE;
+        let t0 = std::time::Instant::now();
         // SAFETY: the range lies within a live file section and starts at a 64 KiB boundary.
         let at = unsafe { MapViewOfFile(section.handle, FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, len) };
+        XMEM_MAP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if at.Value.is_null() { return None; }
-        let made = Arc::new(FileExtent { section: handle, first, pages, at: at.Value as usize });
-        if n > chunk { return Some(lease(made)); }
-        let mut locked = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(view) = locked.take(handle, index, end) { return Some(lease(view)); }
-        let mut evicted = Vec::new();
-        while locked.bytes > budget - len {
-            let view = locked.views.remove(0);
-            locked.bytes -= view.pages * PAGE;
-            evicted.push(view);
+        XMEM_LIVE_VIEWS.fetch_add(1, Ordering::Relaxed);
+        let stamp = XMEM_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed) + 1;
+        let made = Arc::new(FileExtent {
+            section: handle,
+            first,
+            pages,
+            at: at.Value as usize,
+            last_used: AtomicU64::new(stamp),
+        });
+        if n > chunk || len > budget {
+            XMEM_OVERSIZE.fetch_add(1, Ordering::Relaxed);
+            report_section_cache_if_due(budget);
+            return Some(lease(made));
         }
-        locked.bytes += len;
-        locked.views.push(made.clone());
-        drop(locked);
+
+        let shard_target = (budget / XMEM_CACHE_SHARDS).max(chunk * PAGE).min(budget);
+        let mut evicted = Vec::new();
+        {
+            let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(view) = Self::find_in_shard(&guard, handle, first, index, end, is_aligned) {
+                xmem_touch_hit(&view);
+                drop(guard);
+                drop(made);
+                report_section_cache_if_due(budget);
+                return Some(lease(view));
+            }
+            while !guard.is_empty()
+                && (guard.bytes + len > shard_target
+                    || cache.bytes.load(Ordering::Relaxed) + len > budget)
+            {
+                let Some(view) = guard.evict_oldest(None, &cache.bytes) else {
+                    break;
+                };
+                evicted.push(view);
+            }
+            if is_aligned {
+                if let Some(prev) = guard.aligned.insert((handle, first), made.clone()) {
+                    let prev_len = prev.pages * PAGE;
+                    guard.bytes -= prev_len;
+                    cache.bytes.fetch_sub(prev_len, Ordering::Relaxed);
+                    evicted.push(prev);
+                }
+            } else {
+                guard.spans.push(made.clone());
+            }
+            guard.bytes += len;
+            cache.bytes.fetch_add(len, Ordering::Relaxed);
+        }
+        if cache.bytes.load(Ordering::Relaxed) > budget {
+            cache.trim_over_limit(budget, s_idx, (handle, first), &mut evicted);
+        }
         drop(evicted);
+        report_section_cache_if_due(budget);
         Some(lease(made))
     }
 
-    fn forget(&mut self, handle: usize) -> Vec<Arc<FileExtent>> {
+    fn forget(&self, handle: usize) -> Vec<Arc<FileExtent>> {
         let mut removed = Vec::new();
-        for i in (0..self.views.len()).rev() {
-            if self.views[i].section == handle {
-                let view = self.views.remove(i);
-                self.bytes -= view.pages * PAGE;
-                removed.push(view);
+        for shard in &self.shards {
+            let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<(usize, usize)> = guard
+                .aligned
+                .keys()
+                .copied()
+                .filter(|&(h, _)| h == handle)
+                .collect();
+            for k in keys {
+                if let Some(view) = guard.aligned.remove(&k) {
+                    let len = view.pages * PAGE;
+                    guard.bytes -= len;
+                    self.bytes.fetch_sub(len, Ordering::Relaxed);
+                    removed.push(view);
+                }
+            }
+            for i in (0..guard.spans.len()).rev() {
+                if guard.spans[i].section == handle {
+                    let view = guard.spans.swap_remove(i);
+                    let len = view.pages * PAGE;
+                    guard.bytes -= len;
+                    self.bytes.fetch_sub(len, Ordering::Relaxed);
+                    removed.push(view);
+                }
             }
         }
         removed
+    }
+
+    #[cfg(test)]
+    fn test_summary(&self) -> (usize, usize, Option<usize>) {
+        let mut count = 0usize;
+        let mut first = None;
+        for shard in &self.shards {
+            let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+            count += guard.aligned.len() + guard.spans.len();
+            if first.is_none() {
+                first = guard
+                    .aligned
+                    .values()
+                    .chain(guard.spans.iter())
+                    .next()
+                    .map(|v| v.first);
+            }
+        }
+        (count, self.bytes.load(Ordering::Relaxed), first)
     }
 }
 
@@ -1082,7 +1395,7 @@ impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
         if self.backing.is_some() && section_cache_bytes() != 0 {
-            let removed = FILE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).forget(self.handle as usize);
+            let removed = FILE_WINDOWS.forget(self.handle as usize);
             drop(removed);
         }
         if let Some(&base) = self.window.get()
@@ -4387,7 +4700,7 @@ mod tests {
     fn file_backed_cache_pins_active_io_across_eviction() {
         let dir = tempfile::tempdir().unwrap();
         let section = Arc::new(Section::new(48 * PAGE, 48, Some(dir.path())).unwrap());
-        let cache = Mutex::new(FileWindows::default());
+        let cache = FileWindows::new();
         let budget = 16 * PAGE;
         let lease = |index, n| FileWindows::get(&cache, &section, index, n, budget).unwrap();
         let mut active = PageWindow { view: lease(5, 2), within: PAGE - 2, len: 4 };
@@ -4398,20 +4711,33 @@ mod tests {
             scope.spawn(|| {
                 let _replacement = lease(32, 1);
                 let wide = lease(0, 32);
-                let c = cache.lock().unwrap();
-                assert_eq!((c.views.len(), c.bytes, c.views[0].first), (1, budget, 32));
-                drop(c);
+                assert_eq!(cache.test_summary(), (1, budget, Some(32)));
                 // SAFETY: active is held by the waiting thread. This view covers the same bytes.
                 unsafe { ((wide.address() + 6 * PAGE) as *mut u8).write(b'X') };
             }).join().unwrap();
         });
         assert_eq!(active.bytes(), b"abXd");
         assert!(FileWindows::get(&cache, &section, 47, 2, budget).is_none());
+        let removed = cache.forget(section.handle as usize);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(cache.test_summary(), (0, 0, None));
+        drop(removed);
         drop(cache);
         drop(section);
         assert_eq!(active.bytes(), b"abXd");
         drop(active);
         assert_eq!(files_in(dir.path()), 0);
+    }
+
+    #[test]
+    fn parse_section_cache_bytes_handles_auto_numeric_and_unset() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(parse_section_cache_bytes(None, Some(32 * GIB)), 0);
+        assert_eq!(parse_section_cache_bytes(Some("0"), Some(32 * GIB)), 0);
+        assert_eq!(parse_section_cache_bytes(Some("64"), Some(32 * GIB)), 64 * MIB);
+        assert_eq!(parse_section_cache_bytes(Some("auto"), Some(16 * GIB)), 128 * MIB);
+        assert_eq!(parse_section_cache_bytes(Some("AUTO"), Some(32 * GIB)), 256 * MIB);
+        assert_eq!(parse_section_cache_bytes(Some("auto"), Some(64 * GIB)), 512 * MIB);
     }
 
     #[test]

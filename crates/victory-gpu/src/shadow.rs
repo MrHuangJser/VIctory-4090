@@ -31,8 +31,12 @@ pub fn use_shadow_file_dir(dir: std::path::PathBuf) { file_cpu::set_dir(dir); }
 
 /// The CPU-side address can be used while this guard is held. Shared/private
 /// allocations borrow the shadow; a file view is pinned through cache eviction.
+/// When created via [`Shadow::card_data_range`], `data` starts at byte offset
+/// `base` inside the shadow and covers `len` bytes.
 pub(crate) struct CpuMapping<'a> {
     data: usize,
+    base: usize,
+    len: usize,
     file: Option<file_cpu::MappingLease>,
     shadow: std::marker::PhantomData<&'a Shadow>,
 }
@@ -40,22 +44,44 @@ pub(crate) struct CpuMapping<'a> {
 impl<'a> CpuMapping<'a> {
     #[cfg(test)]
     pub(crate) fn from_test_slice(slice: &'a mut [u8]) -> Self {
-        Self { data: slice.as_mut_ptr() as usize, file: None, shadow: std::marker::PhantomData }
+        Self { data: slice.as_mut_ptr() as usize, base: 0, len: slice.len(), file: None, shadow: std::marker::PhantomData }
     }
 
-    pub(crate) fn as_ptr(&self) -> *mut u8 { self.data as *mut u8 }
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn as_ptr(&self) -> *mut u8 {
+        debug_assert_eq!(self.base, 0);
+        self.data as *mut u8
+    }
+
+    pub(crate) fn ptr_at(&self, offset: usize) -> *mut u8 {
+        debug_assert!(offset >= self.base && offset <= self.base.saturating_add(self.len));
+        (self.data + (offset - self.base)) as *mut u8
+    }
+
+    pub(crate) fn covers(&self, offset: usize, len: usize) -> bool {
+        offset >= self.base && offset.saturating_add(len) <= self.base.saturating_add(self.len)
+    }
 }
 
 /// Pin for work that may outlive its caller: a file view owns its arena;
 /// any other mapping stays alive through the shadow's resource or CPU side.
 pub(crate) struct OwnedCpuMapping {
     data: usize,
+    base: usize,
+    len: usize,
     _file: Option<file_cpu::MappingLease>,
     _shadow: Option<Arc<Shadow>>,
 }
 
 impl OwnedCpuMapping {
-    pub(crate) fn as_ptr(&self) -> *const u8 { self.data as *const u8 }
+    pub(crate) fn ptr_at(&self, offset: usize) -> *const u8 {
+        debug_assert!(offset >= self.base && offset <= self.base.saturating_add(self.len));
+        (self.data + (offset - self.base)) as *const u8
+    }
+
+    pub(crate) fn covers(&self, offset: usize, len: usize) -> bool {
+        offset >= self.base && offset.saturating_add(len) <= self.base.saturating_add(self.len)
+    }
 }
 
 /// A title buffer's host copy.
@@ -1182,7 +1208,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             continue;
         };
         let written: std::collections::HashMap<usize, u64> = written.into_iter().collect();
-        let mapping = shadow.card_data();
+        let mut mapping: Option<CpuMapping<'_>> = None;
         let copied: Vec<u64> = shadow.copied.iter().map(|a| a.load(Ordering::Acquire)).collect();
         for (i, &at) in copied.iter().enumerate() {
             let page = start / PAGE + i;
@@ -1195,9 +1221,12 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
                 continue;
             }
             done += hi - lo;
+            if !mapping.as_ref().is_some_and(|m| m.covers(lo - start, hi - lo)) {
+                mapping = Some(shadow.card_data_range(lo - start, hi - lo));
+            }
             // SAFETY: inside the mapping; nothing is in the air and the
             // submission lock is held.
-            let held = unsafe { std::slice::from_raw_parts(mapping.as_ptr().add(lo - start).cast_const(), hi - lo) };
+            let held = unsafe { std::slice::from_raw_parts(mapping.as_ref().unwrap().ptr_at(lo - start).cast_const(), hi - lo) };
             if held == title {
                 continue;
             }
@@ -6091,13 +6120,12 @@ impl Shadow {
             // bytes for the title's.
             let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-            let mapping = self.card_data();
             let held = if self.card.is_some() {
-                mapping.as_ptr() as usize
+                0
             } else {
                 before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
             };
-            if held == 0 {
+            if self.card.is_none() && held == 0 {
                 note_stale(3);
                 return true;
             }
@@ -6253,9 +6281,11 @@ impl Shadow {
                 return Ok(None);
             }
             let at = lo - self.start as usize;
-            // SAFETY: the caller's.
-            let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
             if self.card.is_some() {
+                let mapping = self.card_data_range(at, n);
+                // SAFETY: `mapping` covers `[at, at + n)` and the caller holds
+                // the merge locks keeping other writers out of these bytes.
+                let held = unsafe { std::slice::from_raw_parts_mut(mapping.ptr_at(at), n) };
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
                 let words_under = crate::host::words_under();
@@ -6279,6 +6309,8 @@ impl Shadow {
                 }
                 return Ok(Some((runs, bytes)));
             }
+            // SAFETY: the caller's (`held` is the `before` snapshot for non-card copies).
+            let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
             let runs = changed_runs(title, held);
             let mut bytes = 0u64;
             for &(r, m) in &runs {
@@ -6563,15 +6595,18 @@ impl Shadow {
         static DIFFERING: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
         static SAID: AtomicU64 = AtomicU64::new(0);
         let start = self.start as usize;
-        let mapping = self.card_data();
+        let mut mapping: Option<CpuMapping<'_>> = None;
         let mut title = [0u8; SAMPLE];
         let mut at = from;
         while at < to {
             let n = SAMPLE.min(to - at);
             if crate::host::read_into(at as *const u8, &mut title[..n]) {
+                if !mapping.as_ref().is_some_and(|m| m.covers(at - start, n)) {
+                    mapping = Some(self.card_data_range(at - start, n));
+                }
                 // SAFETY: `[from, to)` lies inside the buffer (`update`),
                 // so these bytes are inside the copy's mapping.
-                let copy = unsafe { std::slice::from_raw_parts(mapping.as_ptr().add(at - start).cast_const(), n) };
+                let copy = unsafe { std::slice::from_raw_parts(mapping.as_ref().unwrap().ptr_at(at - start).cast_const(), n) };
                 let mut map = DIFFERING.lock().unwrap_or_else(|e| e.into_inner());
                 let map = map.get_or_insert_with(Default::default);
                 if copy == &title[..n] {
@@ -6772,7 +6807,7 @@ impl Shadow {
         }
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
         let (mut echo_same, mut echo_diff) = (0u64, 0u64);
-        let mapping = self.card_data();
+        let mut mapping: Option<CpuMapping<'_>> = None;
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -6786,10 +6821,13 @@ impl Shadow {
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                     let title = &title[at - from..next - from];
+                    if !mapping.as_ref().is_some_and(|m| m.covers(at - start, next - at)) {
+                        mapping = Some(self.card_data_range(at - start, next - at));
+                    }
                     // SAFETY: inside the mapping of the copy's CPU side, which
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(mapping.as_ptr().add(at - start), next - at) };
+                    let held = unsafe { std::slice::from_raw_parts_mut(mapping.as_ref().unwrap().ptr_at(at - start), next - at) };
                     if title == held {
                         echo_same += (next - at) as u64;
                     } else {
@@ -6831,7 +6869,7 @@ impl Shadow {
             }
             return self.copy(from, to);
         };
-        let mapping = self.card_data();
+        let mut mapping: Option<CpuMapping<'_>> = None;
         let whole = !known && card.before.get().is_none();
         let start = self.start as usize;
         let upcheck = crate::host::upcheck::on();
@@ -6845,11 +6883,14 @@ impl Shadow {
                 let title = &mut title[..n];
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                if !mapping.as_ref().is_some_and(|m| m.covers(at - start, n)) {
+                    mapping = Some(self.card_data_range(at - start, n));
+                }
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
-                let held = unsafe { std::slice::from_raw_parts_mut(mapping.as_ptr().add(at - start), n) };
+                let held = unsafe { std::slice::from_raw_parts_mut(mapping.as_ref().unwrap().ptr_at(at - start), n) };
                 let was = upcheck.then(|| held.to_vec());
                 if whole {
                     held.copy_from_slice(title);
@@ -6901,18 +6942,28 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
-        let mapping = self.card_data();
-        let at = unsafe { mapping.as_ptr().add(from - start) };
-        if self.card.is_some() && from < to && crate::host::upcheck::on() {
-            for_pieces_of(from - start, to - start, |a, b| {
-                let was = self.card_held(a, b - a);
-                // SAFETY: inside the mapping, as above.
-                crate::host::copy_mapped(unsafe { mapping.as_ptr().add(a) }, (start + a) as *const u8, b - a, false);
-                crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
-            });
-        } else {
-            crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        if from >= to {
+            return 0;
+        }
+        let mut pos = from;
+        while pos < to {
+            let off = pos - start;
+            // Align step end to a file-view chunk boundary so large copies
+            // stay inside cached 4 MiB sub-windows instead of bypassing cache.
+            let next_chunk = (off / file_cpu::CHUNK_BYTES + 1) * file_cpu::CHUNK_BYTES;
+            let step_end = (start + next_chunk).min(to);
+            let step_len = step_end - pos;
+            let mapping = self.card_data_range(off, step_len);
+            if self.card.is_some() && crate::host::upcheck::on() {
+                for_pieces_of(off, off + step_len, |a, b| {
+                    let was = self.card_held(a, b - a);
+                    crate::host::copy_mapped(mapping.ptr_at(a), (start + a) as *const u8, b - a, false);
+                    crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
+                });
+            } else {
+                crate::host::copy_mapped(mapping.ptr_at(off), pos as *const u8, step_len, false);
+            }
+            pos = step_end;
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
@@ -6987,9 +7038,10 @@ impl Shadow {
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
+            let mapping = self.card_data_range(from, bytes.len());
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.card_data().as_ptr().add(from), bytes.len()) };
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.ptr_at(from), bytes.len()) };
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // SAFETY: the snapshot's allocation holds the copy's length.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
@@ -6997,18 +7049,38 @@ impl Shadow {
         self.changed(from, to);
     }
 
-    /// Of a copy in the card's memory: where its CPU side is.
-    pub(crate) fn own_card_data(self: &Arc<Self>) -> OwnedCpuMapping {
-        let CpuMapping { data, file, .. } = self.card_data();
-        OwnedCpuMapping { data, _shadow: file.is_none().then(|| self.clone()), _file: file }
+    /// Of a copy in the card's memory: where its CPU side is for `[offset, offset + len)`.
+    pub(crate) fn own_card_data_range(self: &Arc<Self>, offset: usize, len: usize) -> OwnedCpuMapping {
+        let CpuMapping { data, base, len: mapped_len, file, .. } = self.card_data_range(offset, len);
+        OwnedCpuMapping { data, base, len: mapped_len, _shadow: file.is_none().then(|| self.clone()), _file: file }
     }
 
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn card_data(&self) -> CpuMapping<'_> {
         let file = match self.card.as_ref().map(|card| &card.staging) {
             Some(CardCpu::File { _view: view }) => Some(view.lease()),
             _ => None,
         };
-        CpuMapping { data: file.as_ref().map_or(self.data, file_cpu::MappingLease::data) as usize, file, shadow: std::marker::PhantomData }
+        let (data, base, len) = match &file {
+            Some(lease) => (lease.data() as usize, lease.base(), lease.len()),
+            None => (self.data as usize, 0, self.len as usize),
+        };
+        CpuMapping { data, base, len, file, shadow: std::marker::PhantomData }
+    }
+
+    /// Maps at least `[offset, offset + len)` of the copy's CPU side, using a
+    /// cached 4 MiB chunk for file-backed mirrors so large shadows never bypass
+    /// the view cache.
+    pub(crate) fn card_data_range(&self, offset: usize, len: usize) -> CpuMapping<'_> {
+        let file = match self.card.as_ref().map(|card| &card.staging) {
+            Some(CardCpu::File { _view: view }) => Some(view.lease_range(offset as u64, len as u64)),
+            _ => None,
+        };
+        let (data, base, mapped_len) = match &file {
+            Some(lease) => (lease.data() as usize, lease.base(), lease.len()),
+            None => (self.data as usize, 0, self.len as usize),
+        };
+        CpuMapping { data, base, len: mapped_len, file, shadow: std::marker::PhantomData }
     }
 
     /// Diagnostics: of a copy in the card's memory, what its CPU side holds
@@ -7018,9 +7090,10 @@ impl Shadow {
         if self.card.is_none() || at >= to {
             return Vec::new();
         }
+        let mapping = self.card_data_range(at, to - at);
         // SAFETY: inside the mapping; the caller holds the submission lock,
         // under which it is written but for what is being landed.
-        unsafe { std::slice::from_raw_parts(self.card_data().as_ptr().add(at).cast_const(), to - at) }.to_vec()
+        unsafe { std::slice::from_raw_parts(mapping.ptr_at(at).cast_const(), to - at) }.to_vec()
     }
 
     /// Diagnostics: the offsets whose bytes have not gone to the card's side
@@ -7183,8 +7256,8 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
-        let mapping = self.card_data();
-        let old = unsafe { std::slice::from_raw_parts_mut(mapping.as_ptr().add(at), gpu.len()) };
+        let mapping = self.card_data_range(at, gpu.len());
+        let old = unsafe { std::slice::from_raw_parts_mut(mapping.ptr_at(at), gpu.len()) };
         let Some(first) = first_difference(gpu, old) else {
             return 0;
         };
@@ -7257,8 +7330,8 @@ impl Shadow {
         // range declared and not done with, which no refresh writes; what
         // does write it (the title's bytes put in under shader writes)
         // holds the lock held here.
-        let mapping = self.card_data();
-        let held = unsafe { std::slice::from_raw_parts_mut(mapping.as_ptr().add(at), gpu.len()) };
+        let mapping = self.card_data_range(at, gpu.len());
+        let held = unsafe { std::slice::from_raw_parts_mut(mapping.ptr_at(at), gpu.len()) };
         let Some(first) = first_difference(gpu, held) else {
             return 0;
         };
@@ -7379,10 +7452,13 @@ impl Shadow {
         let skip = if skip.is_empty() { skip } else { joined(skip) };
         let mut parts: Vec<(usize, usize)> = Vec::new();
         let mut put = 0;
-        let mapping = self.card_data();
+        let mut mapping: Option<CpuMapping<'_>> = None;
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
+            }
+            if !mapping.as_ref().is_some_and(|m| m.covers(lo, hi - lo)) {
+                mapping = Some(self.card_data_range(lo, hi - lo));
             }
             let slice: &[(usize, usize)] = if skip.is_empty() {
                 &[(0, hi - lo)]
@@ -7396,7 +7472,7 @@ impl Shadow {
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
             let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, mapping.as_ptr().add(lo), slice, true, notes, self) };
+                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, mapping.as_ref().unwrap().ptr_at(lo), slice, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.check_gpu_ro_merge(self.start as usize + lo, hi - lo, "land_card");
