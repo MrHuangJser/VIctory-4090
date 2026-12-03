@@ -6,6 +6,31 @@ VIctory-NVIDIA runs an Xbox Series X|S title's **own x86-64 executable natively 
 
 Rule #1, before anything else: **nothing from the game is ever committed** — no assets, no executable bytes, no disassembly, no shader dumps, no screenshots (`docs/asset-policy.md:3-15`). The repository is text-only, enforced statically by `cargo xtask policy` and at run time by `victory_core::ensure_outside_repo`.
 
+## AI Operations & Progress Logging
+
+- **Every AI agent operation, investigation, test run, and progress milestone MUST be recorded with a local documentation audit trail.** Keep the relevant tracked Markdown journal in `docs/` (for this worktree, `docs/memory-rt-journal.md`) updated whenever significant root-cause findings, code changes, measurements, regressions, or next steps occur, so work can be resumed and audited without relying on ephemeral chat context.
+- Record concrete dates/log identifiers, hypotheses tested (including eliminated ones), exact modified files/symbols, verification commands/results, and remaining open issues.
+- **Strictly obey Rule #1 (`docs/asset-policy.md`) in all tracked local docs**: never include game assets, executable bytes, shader disassembly, raw dumps, screenshots, or machine-local game paths — run `cargo xtask policy` after updating documentation.
+
+## Online Research & External Verification
+
+- **Search online proactively for both bug root-causing AND performance optimization strategies.** Before guessing undocumented D3D12/DXR/DXIL/RDNA2/Win32 behaviour, repeating trial-and-error edits after >= 2 unsuccessful attempts, or plateauing on CPU/GPU/memory bottlenecks, use your web-search and web-fetch tools to gather proven solutions, architectural patterns, and primary specifications.
+- **High-value external references by area** (full lookup matrix and query templates in `docs/ai-research-guide.md`):
+  - **D3D12, DXR 1.1 & Agility SDK (`victory-gpu`)**: Microsoft Learn, `microsoft/DirectX-Specs` (Enhanced Barriers, Raytracing, HLSL SM 6.6 `ResourceDescriptorHeap`, DRED, Residency), `HRESULT` / `DXGI_ERROR_*` and Debug Layer message IDs, Agility SDK release notes.
+  - **Performance Optimization Patterns (CPU / GPU / Memory / Shader)**: NVIDIA DX12 & RTX Best Practices ("Do's and Don'ts", `CopyDescriptors` staging/batching, BLAS refit vs. rebuild, Enhanced Barrier splitting, VGPR/register-spilling & occupancy tuning), AMD GPUOpen optimization guides, multi-chiplet cache-line / lock-sharding / write-combined (WC) upload patterns, and Win32 `GetWriteWatch`/page-guard/virtual-memory tuning.
+  - **DXIL & RDNA2/GFX10 ISA (`victory-shader`)**: `microsoft/DirectXShaderCompiler` (`DxilConstants.h`, `DXIL.rst` opcodes/bitcode metadata, LLVM optimization passes, `RayQuery` state-machine rules), LLVM 3.7 bitcode docs, AMD RDNA2/GFX10 ISA guides, GPUOpen Wave32/Wave64 and quad/helper-lane notes.
+  - **Vendor SDKs & Driver Quirks**: `NVIDIA-RTX/Streamline`, `NVIDIA/DLSS`, `GPUOpen-LibrariesAndSDKs/FidelityFX-SDK`, NVIDIA/AMD driver release notes, HAGS/WDDM/TDR (`4101`) and copy-queue preemption (`Xid 109`-class) notes.
+  - **Windows Internals, Rust & Upstream Forks (`victory-hle`, `victory-loader`)**: Microsoft Win32 virtual-memory/commit/sparse-file/`GetWriteWatch` docs, `docs.rs/windows`, and public commits/PRs/issues/benchmarks in upstream & sister VIctory forks (`Marvisak/VIctory`, `readmet3xt-lab/foxhound`, `trustno1-coder/VIctory-NVIDIA`, `dakisback2/VIctory-Nvidia-Linux`, `Leslie-d-a/VIctory-NVIDIA-HWRT`, `fxceless/victory-fork`, `DexNom/VIctory`, `Belobug/VIctory-Belobug-AMD`).
+- **Verify against primary specs and controlled benchmarks**: Treat blog posts, forum answers, and sister-fork code as leads, never ground truth — sister forks can harbour spec bugs (such as swapped DXIL `RayQuery` opcodes) or hardware-specific regressions (e.g., Windows vs. Proton queue/scheduler differences). Cross-check against official specs and confirm locally with `dxil.dll`, WARP, D3D12 Debug Layer, unit tests, and matched A/B measurements.
+- **Rule #1 (`docs/asset-policy.md`) applies to search queries**: Never include game assets, executable bytes, proprietary offsets/symbols, shader dumps, disassembly, screenshots, or machine-local game paths in web queries or external fetches. Query strictly using generic API names, error codes, DXIL/ISA instructions, performance symptoms, or optimization patterns, and record useful external URLs/spec clauses in your `docs/` journal and module `//!` comments.
+
+## Subagent Video & Visual QA Verification
+
+- **Capture gameplay clips outside the repo with hardware NVENC + offline `ffmpeg`:** For end-to-end visual/flicker/stutter QA covering stationary holds, randomized movement, and camera panning, record using `ffmpeg` desktop duplication (`ddagrab` / `gdigrab` + hardware `h264_nvenc` CQ ~`20–24`) stored strictly outside the repository (under an off-repo `VICTORY_HOME` / scratch volume); compress and run frame extraction offline after the title exits, keeping pure FPS benchmarks separate when needed.
+- **Triage full clips with a persistent `flash` `research` subagent:** Delegate 30s+ `.mp4` review to a `research` subagent (`Model: "flash"`) via `invoke_subagent`, asking for exact `mm:ss–mm:ss` timestamps of visual glitches, HUD FPS drops/freezes, and top drill-down windows. Reuse the same subagent via `send_message` across consecutive runs so it compares candidate videos directly against the baseline clip in context.
+- **Bridge the 1-fps `.mp4` sampling & read-only subagent limits:** Calling `read_file` on a `.mp4` samples at ~1 fps (missing single/alternate-frame flicker), and `research` subagents cannot run shell/`ffmpeg` commands. The parent must run `ffmpeg` pre-extraction (`mpdecimate` / native-FPS slices, 8×8 tile diff metrics, or cropped ROI contact sheets) on stationary segments and on the exact `mm:ss–mm:ss` windows flagged by the subagent before inspecting frame strips via `read_file`.
+- **Correlate timestamps & obey Rule #1:** Match subagent-reported `mm:ss` stutter/artifact windows against `victory` log timestamps (`perf summary`, pipeline builds, `hwrt`), prune old off-repo recordings regularly, and never put videos, screenshots, or machine-local paths into tracked docs (`docs/ai-research-guide.md`, Section 7).
+
 ## Architecture & Data Flow
 
 ```
@@ -80,7 +105,8 @@ Running a title: `victory run <exe> --console series-s|series-x --execute`, or t
 
 | File | Why it matters |
 |---|---|
-| `docs/architecture.md` | the authoritative 99-line overview; read it before any cross-crate change |
+| `docs/architecture.md` | concise cross-crate architecture overview; read it before any cross-crate change |
+| `docs/ai-research-guide.md` | external spec matrix, sanitized web-search patterns, and subagent video/visual QA workflow |
 | `docs/asset-policy.md`, `xtask/src/policy.rs` | what may exist in the repo — the policy source is the authority |
 | `apps/victory/src/main.rs` | the clap `Command` enum (`:198`); doc comments are the `--help` text |
 | `crates/victory-core/src/config.rs` | `Config::load`: env > `victory.toml` (`VICTORY_CONFIG`) > defaults |

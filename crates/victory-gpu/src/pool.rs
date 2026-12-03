@@ -28,6 +28,11 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
+/// Device-local UAV buffer pool block size (16 MiB) and max pooled item size (4 MiB).
+const BUF_BLOCK: u64 = 16 << 20;
+const BUF_MAX_ITEM: u64 = 4 << 20;
+const BUF_ALIGN: u64 = 64 << 10;
+const BUF_SPARE_KEPT: usize = 1;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -42,6 +47,7 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 // their allocation path. Publish these even if a pool is busy during room().
 static STAGING_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 static BUFFER_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+static LOCAL_UAV_SPARES: AtomicUsize = AtomicUsize::new(BUF_SPARE_KEPT);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
@@ -56,6 +62,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
+    let local_uav_limit = if pressure || host_low || critical { 0 } else { BUF_SPARE_KEPT };
+    LOCAL_UAV_SPARES.store(local_uav_limit, Ordering::Relaxed);
+    let local_uav_cap = if pressure || host_low || critical {
+        0u64
+    } else if limit >= SPARE_KEPT {
+        128 << 20
+    } else {
+        32 << 20
+    };
+    crate::host::trim_spare_local_uavs_to(local_uav_cap);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
@@ -63,6 +79,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         if let Ok(mut pool) = textures.try_lock() {
             pool.reclaim(tick, texture_limit, true);
         }
+    }
+    if let Ok(mut pool) = LOCAL_UAVS.try_lock() {
+        pool.reclaim(tick, local_uav_limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         pool.reclaim(tick, staging_limit, true);
@@ -152,7 +171,7 @@ pub(crate) fn spares_now() -> usize {
 /// Milliseconds until a piece given back is used again. (It was three
 /// frames, a tenth of a second while the title shows a loading screen at 30
 /// a second, with up to 18 submissions in the air.)
-const REST: u64 = 2500;
+const REST: u64 = 500;
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -298,6 +317,8 @@ struct Block<B> {
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
+    /// Size of each heap/buffer block in bytes (`BLOCK` or `BUF_BLOCK`).
+    block_size: u64,
     /// Bytes in the free ranges of retained blocks.
     free_bytes: u64,
     /// Pieces given back, and when each may be used again.
@@ -318,7 +339,11 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_budget(most: usize, budget: &'static AtomicUsize) -> Pool<B> {
-        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, making_ahead: 0 }
+        Self::with_budget_and_block(most, budget, BLOCK)
+    }
+
+    const fn with_budget_and_block(most: usize, budget: &'static AtomicUsize, block_size: u64) -> Pool<B> {
+        Pool { blocks: Vec::new(), block_size, free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, making_ahead: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -370,7 +395,7 @@ impl<B: Clone> Pool<B> {
     fn cut(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<Option<(usize, u64)>> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if len == 0 || len > if ripe.ahead > 0 { self.block_size } else { self.block_size / 2 } {
             return None;
         }
         self.rested(now);
@@ -427,7 +452,7 @@ impl<B: Clone> Pool<B> {
     fn short_ahead(&self, now: u64, ripe: Ripe) -> bool {
         ripe.ahead > 0
             && self.may_grow(now)
-            && self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count() + self.making_ahead < ripe.ahead
+            && self.blocks.iter().flatten().filter(|b| b.free.whole(self.block_size)).count() + self.making_ahead < ripe.ahead
     }
 
     /// The piece cut at `start` of block `i`, its memory, and whether it was
@@ -454,8 +479,8 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms(), held: 0 });
-        self.free_bytes += BLOCK;
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.block_size), used_to: 0, made, since: crate::host::now_ms(), held: 0 });
+        self.free_bytes += self.block_size;
         i
     }
 
@@ -479,7 +504,7 @@ impl<B: Clone> Pool<B> {
                 block.free.give(piece.start, piece.len);
                 self.free_bytes += piece.len;
                 block.held = block.held.saturating_sub(piece.len);
-                any |= block.free.whole(BLOCK);
+                any |= block.free.whole(self.block_size);
             }
         }
         // (Without a piece given back too, once there is less room.)
@@ -488,13 +513,13 @@ impl<B: Clone> Pool<B> {
         if sweep || any || most < previous {
             let mut spare = 0;
             for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                if block.as_ref().is_some_and(|b| b.free.whole(self.block_size)) {
                     spare += 1;
                     if spare > most {
                         *block = None;
-                        self.free_bytes -= BLOCK;
+                        self.free_bytes -= self.block_size;
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
-                        LET_GO[1].fetch_add(BLOCK, Ordering::Relaxed);
+                        LET_GO[1].fetch_add(self.block_size, Ordering::Relaxed);
                     }
                 }
             }
@@ -511,7 +536,7 @@ impl<B: Clone> Pool<B> {
         let mut c = Census::default();
         for block in self.blocks.iter().flatten() {
             c.blocks += 1;
-            c.empty += u64::from(block.free.whole(BLOCK));
+            c.empty += u64::from(block.free.whole(self.block_size));
             let mut free = 0;
             for &len in block.free.0.values() {
                 free += len;
@@ -523,7 +548,7 @@ impl<B: Clone> Pool<B> {
             }
             c.free += free;
             // (Pieces that rest count as taken: they are not free yet.)
-            c.full[((BLOCK - free) * 4 / BLOCK).min(3) as usize] += 1;
+            c.full[((self.block_size - free) * 4 / self.block_size).min(3) as usize] += 1;
         }
         c.resting = self.resting.iter().map(|(_, piece)| piece.len).sum();
         c
@@ -605,6 +630,62 @@ fn pool_for(alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, b
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES));
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
 static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
+/// 16 MiB device-local buffer heaps for internal UAV scratch / hash / budget buffers.
+static LOCAL_UAVS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget_and_block(BUF_SPARE_KEPT, &LOCAL_UAV_SPARES, BUF_BLOCK));
+
+/// Allocates a device-local `ALLOW_UNORDERED_ACCESS` buffer (`<= 4 MiB`)
+/// placed inside a pooled 16 MiB `ALLOW_ONLY_BUFFERS` heap, avoiding both
+/// per-buffer driver allocations and synchronous `host::mapped()` stalls.
+pub(crate) fn local_uav_buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
+    if !on() || size == 0 || size > BUF_MAX_ITEM {
+        return None;
+    }
+    let alloc = size.next_multiple_of(BUF_ALIGN);
+    let (piece, heap, _) = take_from(&LOCAL_UAVS, alloc, BUF_ALIGN, || Ripe::ALL, || {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BUF_BLOCK,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation of a non-bindless device-local buffer heap.
+        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, bytes = BUF_BLOCK, "no block of local buffer memory");
+            return None;
+        }
+        heap
+    })?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: `piece` is exclusively owned, 64 KiB aligned inside `heap`, and
+    // `heap` stays alive while any placed resource exists on it.
+    let result = unsafe {
+        device.CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+    };
+    match (result, made) {
+        (Ok(()), Some(made)) => {
+            give_back_to(&made, piece, 0, &LOCAL_UAVS);
+            Some(made)
+        }
+        _ => {
+            lock(&LOCAL_UAVS).give(piece, now());
+            None
+        }
+    }
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())

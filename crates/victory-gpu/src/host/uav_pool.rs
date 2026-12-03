@@ -109,7 +109,7 @@ pub(super) fn take_uav(host: &Host, size: u64) -> Option<ID3D12Resource> {
         return Some(buffer);
     }
     UAV_SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
-    host.uav_buffer(size)
+    host.uav_buffer_local(size)
 }
 
 /// Returns `COMMON`-state UAV buffers whose GPU work has completed to

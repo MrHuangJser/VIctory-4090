@@ -360,13 +360,29 @@ impl<W: Work> Lane<W> {
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> Result<(), Reason> {
-        // Each queue's first entry, oldest first.
+        // Each queue's first entry up through the earliest pending Present,
+        // oldest first.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
         let mut folded = false;
+        // Frame-epoch barrier (ported from VIctory-Nvidia-Linux 6b440b8): once
+        // a Present is queued at `present_at`, do not dispatch or coalesce
+        // later-frame entries (`e.number > present_at`) on other queues ahead
+        // of it. Skipping over a Present while its frame's last list finishes
+        // translating causes a Period-2 sawtooth (~1.6f / ~0.4f split, 100 ms+
+        // alternating-second spikes).
+        let mut present_at: Option<u64> = None;
         {
             let state = self.lock();
             for e in state.items.iter().take_while(|e| e.number < limit) {
+                if let Some(p) = present_at
+                    && e.number > p
+                {
+                    break;
+                }
+                if present_at.is_none() && e.what.shows() {
+                    present_at = Some(e.number);
+                }
                 if !heads.iter().any(|h| h.1 == e.queue) {
                     heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
                     folded |= e.what.folded();
@@ -384,10 +400,10 @@ impl<W: Work> Lane<W> {
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
             None => {
-                // Nothing is free to run. With a present in the line the
-                // oldest goes on regardless: a wait is not kept across
-                // frames (`super::present`). (Not while there is work whose
-                // parts are not known: it may be what is waited for.)
+                // Nothing before `present_at` is free to run. While any
+                // current-frame folded list is still translating, wait for it
+                // rather than jumping ahead to Frame N+1 or forcing waits
+                // (unless `VICTORY_FOLD_FORCE_MS` expired).
                 let blocked = || {
                     #[cfg(feature = "diagnostics")]
                     let tracing = crate::timeline::on();
@@ -405,15 +421,41 @@ impl<W: Work> Lane<W> {
                     };
                     (present, true)
                 } else {
-                    let state = self.lock();
-                    if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
+                    let Some(p) = present_at else {
                         return Err(blocked());
+                    };
+                    // Frame N has no translating lists and is blocked on an
+                    // unmet Wait/Value. Before forcing `first`, check other
+                    // queues past `present_at` in case a sibling thread queued
+                    // the matching cross-queue Signal after Present(N).
+                    let mut after_heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
+                    let mut after_folded = false;
+                    {
+                        let state = self.lock();
+                        for e in state.items.iter().take_while(|e| e.number < limit) {
+                            if e.number <= p {
+                                continue;
+                            }
+                            if !heads.iter().any(|h| h.1 == e.queue) && !after_heads.iter().any(|h| h.1 == e.queue) {
+                                after_heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
+                                after_folded |= e.what.folded();
+                            }
+                        }
                     }
-                    (first, true)
+                    if let Some(&(n, ..)) = after_heads.iter().find(|(_, _, ask, shows)| match ask {
+                        Some(ask) => W::met(ask),
+                        None => !shows,
+                    }) {
+                        (n, false)
+                    } else if after_folded || !super::forces() {
+                        return Err(blocked());
+                    } else {
+                        (first, true)
+                    }
                 }
             }
         };
-        let mut entry = {
+        let (mut entry, join_limit) = {
             let mut state = self.lock();
             let Some(at) = state.items.iter().position(|e| e.number == number) else {
                 return Err(Reason::Unknown);
@@ -421,9 +463,18 @@ impl<W: Work> Lane<W> {
             let Some(entry) = state.items.remove(at) else {
                 return Err(Reason::Unknown);
             };
+            // Cap `take_along` strictly before the first pending Present after
+            // `entry.number` so a queue never coalesces next-frame work into an
+            // earlier frame.
+            let join_limit = state
+                .items
+                .iter()
+                .take_while(|e| e.number < limit)
+                .find(|e| e.number > entry.number && e.what.shows())
+                .map_or(limit, |e| e.number);
             state.stuck = None;
             state.running = Some(entry.queue);
-            entry
+            (entry, join_limit)
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
         // The highest mark of what it is made of (`crate::heap_marks`).
@@ -446,12 +497,12 @@ impl<W: Work> Lane<W> {
             self.moved.notify_all();
             return Ok(());
         }
-        // What follows it in its queue, if that can go with it. (Nobody else
-        // takes anything out, and what comes in goes to the end.)
+        // What follows it in its queue, strictly before any pending Present so
+        // another queue never coalesces next-frame work into an earlier frame.
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
+                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < join_limit);
                 at.and_then(|at| Some((at, state.items.remove(at)?)))
             };
             let Some((at, next)) = next else {
@@ -564,6 +615,9 @@ impl Work for Job {
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
         let jobs = jobs_of(queue as This, &lists);
+        for r in recordings.iter() {
+            r.return_back();
+        }
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -1401,5 +1455,55 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    /// A pending Present forms a frame-epoch barrier: ready next-frame entries
+    /// on other queues neither jump over Present while a current-frame list is
+    /// still translating nor coalesce into current-frame entries across Present.
+    #[test]
+    fn present_epoch_barrier_blocks_next_frame_jump_and_coalesce() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        let group = |name| T::Group(vec![name], log.clone(), Vec::new());
+
+        lane.push(2, [group("f1_q2")]);
+        lane.push(1, [T::Folded(f, 1, vec![T::Run("f1_q1", log.clone())]), T::Present("present_1", log.clone())]);
+        lane.push(2, [group("f2_q2")]);
+        lane.push(3, [T::Run("f2_q3", log.clone())]);
+
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["f1_q2"]);
+
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["f1_q2", "f1_q1", "present_1", "f2_q2", "f2_q3"]);
+        let state = lane.lock();
+        assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
+    }
+
+    /// When Frame 1 has no translating folded lists and is blocked on an unmet
+    /// cross-queue fence `Wait`, a matching `Signal` queued after `Present(1)`
+    /// on another queue unblocks it cleanly with zero forced waits.
+    #[test]
+    fn pre_present_wait_unblocked_by_post_present_other_queue_signal() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        let run = |name| T::Run(name, log.clone());
+        let forced_before = FORCED_HERE.get();
+
+        lane.push(1, [T::Wait(f, 1), run("frame1_final"), T::Present("present_1", log.clone())]);
+        lane.push(1, [run("frame2_q1")]);
+        lane.push(2, [run("async_compute_n"), T::Signal(f, 1, log.clone())]);
+
+        look(&lane);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["async_compute_n", "signal 1", "frame1_final", "present_1", "frame2_q1"]
+        );
+        assert_eq!(FORCED_HERE.get(), forced_before, "cross-queue wait must be unblocked, not forced");
+        let state = lane.lock();
+        assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
     }
 }

@@ -96,7 +96,7 @@ fn big_cache_of(sets: &[(u32, u8)], caches: &[(usize, u32)]) -> Vec<u32> {
 }
 
 /// The ids of `sets` (id, class, logical processor, core index) under the largest of `caches` (mask, bytes) and the others,
-/// where all cores are of one class and that part has 16 or more and no fewer than the rest (3D V-Cache).
+/// where all cores are of one class and that part has 12 or more and no fewer than the rest (3D V-Cache: 7900X3D 12+12, 7950X3D/9950X3D 16+16).
 fn split(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Vec<u32>, Vec<u32>)> {
     let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
     if !fast_of(&classes).is_empty() {
@@ -105,7 +105,7 @@ fn split(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Vec<u32
     let places: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.2)).collect();
     let big = big_cache_of(&places, caches);
     let rest: Vec<u32> = places.iter().map(|p| p.0).filter(|id| !big.contains(id)).collect();
-    (big.len() >= 16 && big.len() >= rest.len()).then_some((big, rest))
+    (big.len() >= 12 && big.len() >= rest.len()).then_some((big, rest))
 }
 
 /// How the submitting thread is placed on a dual-CCD V-Cache processor
@@ -139,6 +139,74 @@ fn carve_core(sets: &[(u32, u8, u8, u8)], group: &[u32]) -> Option<(u32, Vec<u32
     (!others.is_empty()).then_some((primary_id, others))
 }
 
+/// Splits the last physical core (its primary logical processor's CPU set id
+/// and logical bitmask) out of `group` (removing both SMT siblings of that
+/// physical core from the remainder).
+fn carve_last_core(sets: &[(u32, u8, u8, u8)], group: &[u32]) -> Option<(u32, usize, Vec<u32>, usize)> {
+    let core_idx = sets.iter().filter(|s| group.contains(&s.0)).map(|s| s.3).max()?;
+    let &(primary_id, _, primary_lp, _) =
+        sets.iter().filter(|s| group.contains(&s.0) && s.3 == core_idx).min_by_key(|s| s.2)?;
+    let others: Vec<u32> = sets
+        .iter()
+        .filter(|s| group.contains(&s.0) && s.3 != core_idx)
+        .map(|s| s.0)
+        .collect();
+    let others_mask = sets
+        .iter()
+        .filter(|s| others.contains(&s.0) && u32::from(s.2) < usize::BITS)
+        .fold(0usize, |m, s| m | (1usize << s.2));
+    let submit_mask = if u32::from(primary_lp) < usize::BITS { 1usize << primary_lp } else { 0 };
+    (!others.is_empty()).then_some((primary_id, submit_mask, others, others_mask))
+}
+
+/// Splits the first physical core (its primary logical processor's CPU set id
+/// and logical bitmask) out of `group` (removing both SMT siblings of that
+/// physical core from the remainder).
+fn carve_first_core_with_mask(sets: &[(u32, u8, u8, u8)], group: &[u32]) -> Option<(u32, usize, Vec<u32>, usize)> {
+    let &(primary_id, _, primary_lp, core_idx) = sets
+        .iter()
+        .filter(|s| group.contains(&s.0))
+        .min_by_key(|s| (s.3, s.2))?;
+    let others: Vec<u32> = sets
+        .iter()
+        .filter(|s| group.contains(&s.0) && s.3 != core_idx)
+        .map(|s| s.0)
+        .collect();
+    let others_mask = sets
+        .iter()
+        .filter(|s| others.contains(&s.0) && u32::from(s.2) < usize::BITS)
+        .fold(0usize, |m, s| m | (1usize << s.2));
+    let submit_mask = if u32::from(primary_lp) < usize::BITS { 1usize << primary_lp } else { 0 };
+    (!others.is_empty()).then_some((primary_id, submit_mask, others, others_mask))
+}
+
+/// How VIctory's Rust worker threads are isolated onto the non-V-Cache CCD
+/// (`VICTORY_OFF_TITLE_CCD`):
+/// - `1`: title gets 100% of V-Cache CCD, `victory-submit` owns last physical
+///   core on worker CCD, other Rust workers use remaining worker-CCD cores.
+/// - `vcache`: `victory-submit` owns a dedicated physical core on the V-Cache
+///   CCD (zero SMT sibling, keeping 96 MB L3 hot with title memory), the title
+///   gets the remaining V-Cache cores (`0xffc` on 7900X3D), and ALL Rust worker
+///   threads (`victory-list-*`, `victory-wide`, `victory-relay`, `victory-land`,
+///   `victory-heap-sync`, `victory-send`, pipelines, DirectStorage, D3D compiles)
+///   get 100% of the other CCD (`0xfff000`, 6C/12T @ 5.6 GHz) without demoting
+///   `victory-list-*` to `BELOW_NORMAL`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OffTitleCcd {
+    Off,
+    WorkerCcd,
+    VcacheSubmit,
+}
+
+fn off_title_ccd_mode() -> OffTitleCcd {
+    static MODE: std::sync::OnceLock<OffTitleCcd> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_OFF_TITLE_CCD").ok().as_deref().map(str::trim) {
+        Some("1") => OffTitleCcd::WorkerCcd,
+        Some("vcache") | Some("vcache_submit") => OffTitleCcd::VcacheSubmit,
+        _ => OffTitleCcd::Off,
+    })
+}
+
 /// This PC's [`split`].
 fn halves() -> Option<&'static (Vec<u32>, Vec<u32>)> {
     static HALVES: std::sync::OnceLock<Option<(Vec<u32>, Vec<u32>)>> = std::sync::OnceLock::new();
@@ -149,6 +217,10 @@ fn halves() -> Option<&'static (Vec<u32>, Vec<u32>)> {
 static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Reserved CPU set id for `victory-submit` when [`submit_core_mode`] carves a dedicated core.
 static SUBMIT_SET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Hard affinity bitmask for `victory-submit` under `VICTORY_OFF_TITLE_CCD=1`.
+static SUBMIT_MASK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Worker CPU sets on the non-title CCD (excluding `victory-submit`'s dedicated core).
+static OFF_TITLE_SETS: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
 /// Default CPU sets actually given to the process (for tests).
 static PROCESS_SETS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
 
@@ -156,22 +228,78 @@ static PROCESS_SETS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
 /// with `VICTORY_CACHE_CORES=1` (off by default), unless the process was started with an
 /// affinity mask.
 ///
-/// Off by default: on a 9950X3D with an RTX 5080 (Series X, 1440p, DLSS Performance, RT off,
-/// `main` at `923e38c`, the prologue's cutscenes then a minute on Jason's boat, runs
-/// alternating in one afternoon), placed: median 27.9 / 28.8 / 24.9 fps, cutscenes 36.2 / 40.2 /
-/// 34.9, the boat 43.2 / 43.2 / 41.1; not placed: median 38.8 / 37.9, cutscenes 53.1 / 54.0, the
-/// boat 39.3 / 39.0. The boat gains about 9 %, the rest loses more: the title's threads, which
-/// stream and animate in cutscenes, are short of processors on one half.
+/// With `VICTORY_OFF_TITLE_CCD=1` on a dual-CCD V-Cache CPU (e.g. Ryzen 9 7900X3D
+/// 12C/24T), the process default runs on 100% of the V-Cache CCD (CCD0, all 6
+/// physical cores / 12 threads), `victory-submit` gets its own dedicated physical
+/// core on CCD1 (no SMT sibling), and all other Victory Rust workers run on the
+/// remaining CCD1 cores — eliminating all cross-CCD thrashing and guest/worker
+/// preemption.
 pub(crate) fn place_process() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some((big, rest)) = halves() else {
-            tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
+            tracing::info!("no larger cache on a part of 12 logical processors or more: the process is not placed");
             carve_submit_core_alone();
             return;
         };
         let sets = cpu_sets();
+        match off_title_ccd_mode() {
+            OffTitleCcd::WorkerCcd | OffTitleCcd::VcacheSubmit => {
+                let mode = off_title_ccd_mode();
+                let every = sets.iter().fold(0usize, |m, s| m | (1usize << s.2));
+                let (mut ours, mut all) = (0usize, 0usize);
+                // SAFETY: this process's own masks.
+                let masked = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut all) } != 0
+                    && (ours & every) != every;
+                if masked {
+                    tracing::warn!(mask = %format!("{ours:#x}"), "the process was started with an affinity mask: off-title-CCD isolation skipped");
+                    return;
+                }
+                let plan = match mode {
+                    OffTitleCcd::WorkerCcd => carve_last_core(&sets, rest).map(|(sub_id, sub_mask, w_sets, w_mask)| {
+                        let t_mask = sets.iter().filter(|s| big.contains(&s.0)).fold(0usize, |m, s| m | (1usize << s.2));
+                        (big.clone(), t_mask, sub_id, sub_mask, w_sets, w_mask)
+                    }),
+                    OffTitleCcd::VcacheSubmit => carve_first_core_with_mask(&sets, big).map(|(sub_id, sub_mask, t_sets, t_mask)| {
+                        let w_mask = sets.iter().filter(|s| rest.contains(&s.0)).fold(0usize, |m, s| m | (1usize << s.2));
+                        (t_sets, t_mask, sub_id, sub_mask, rest.clone(), w_mask)
+                    }),
+                    OffTitleCcd::Off => None,
+                };
+                if let Some((proc_sets, title_mask, sub_id, sub_mask, workers_sets, workers_mask)) = plan {
+                    // SAFETY: our own process and a list of the system's own set ids.
+                    if unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), proc_sets.as_ptr(), proc_sets.len() as u32) } != 0 {
+                        let _ = PROCESS_SETS.set(proc_sets);
+                        let _ = OFF_TITLE_SETS.set((workers_sets, workers_mask));
+                        SUBMIT_SET.store(sub_id, std::sync::atomic::Ordering::Release);
+                        SUBMIT_MASK.store(sub_mask, std::sync::atomic::Ordering::Release);
+                        SUBMIT_ALONE.store(true, std::sync::atomic::Ordering::Release);
+                        PLACED.store(true, std::sync::atomic::Ordering::Release);
+                        tracing::info!(
+                            mode = ?mode,
+                            title_ccd = %format!("{title_mask:#x}"),
+                            worker_ccd = %format!("{workers_mask:#x}"),
+                            submit_core = %format!("{sub_mask:#x}"),
+                            submit_set = sub_id,
+                            "dual-CCD isolation active (VICTORY_OFF_TITLE_CCD): title on V-Cache CCD, Rust workers on other CCD, victory-submit on dedicated core"
+                        );
+                        let watch = std::thread::Builder::new().name("victory-cores".to_owned()).spawn(|| {
+                            keep_off_the_frames_cores("victory-cores");
+                            loop {
+                                keep_runtime_compiles_off_the_frames_cores();
+                                std::thread::sleep(std::time::Duration::from_secs(2));
+                            }
+                        });
+                        if let Err(error) = watch {
+                            tracing::warn!(%error, "the runtime's background compiles stay on the frames' cores");
+                        }
+                        return;
+                    }
+                }
+            }
+            OffTitleCcd::Off => {}
+        }
         let mode = submit_core_mode();
         let (proc_sets, carved) = match mode {
             SubmitCore::VcacheCore => match carve_core(&sets, big) {
@@ -186,6 +314,7 @@ pub(crate) fn place_process() {
         let on = format!("{lps:#x}");
         if std::env::var_os("VICTORY_CACHE_CORES").is_none_or(|v| v != "1") {
             tracing::info!(on, "the process is not put on the logical processors under the larger cache (VICTORY_CACHE_CORES=1: it is)");
+            carve_submit_core_alone();
             return;
         }
         let (mut ours, mut all) = (0usize, 0usize);
@@ -234,6 +363,31 @@ pub(crate) fn place_process() {
 /// (and never with `VICTORY_SUBMIT_CORE=0`): on that laptop, median fps 19.0 with it against 19.6
 /// without (one run each, inside the run-to-run noise of about 1.5 fps), 20.2-20.5 with it and
 /// `VICTORY_WAIT_SPIN=500`; not shown to help yet.
+/// Pure core-selection logic for [`carve_submit_core_alone`].
+/// On a dual-CCD V-Cache CPU (`vcache` is `Some(big)`), picks the last physical
+/// core on the V-Cache CCD (avoiding core 0 interrupts while keeping `victory-submit`
+/// on the 96 MB 3D V-Cache) and returns ALL other cores across BOTH CCDs as
+/// `others`, so the title and workers are never starved on a 6-core CCD.
+/// On a uniform CPU (`vcache` is `None`), picks the last physical core overall.
+fn pick_submit_core_alone(
+    sets: &[(u32, u8, u8, u8)],
+    vcache: Option<&[u32]>,
+) -> Option<(u8, u32, usize, Vec<u32>)> {
+    let mut cores: Vec<u8> = sets.iter().map(|s| s.3).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    if cores.len() < 6 || sets.len() < cores.len() * 2 {
+        return None;
+    }
+    let core = vcache
+        .and_then(|big| sets.iter().filter(|s| big.contains(&s.0)).map(|s| s.3).max())
+        .unwrap_or_else(|| *cores.last().expect("six cores or more"));
+    let &(id, _, primary_lp, _) = sets.iter().filter(|s| s.3 == core).min_by_key(|s| s.2)?;
+    let others: Vec<u32> = sets.iter().filter(|s| s.3 != core).map(|s| s.0).collect();
+    let mask = if u32::from(primary_lp) < usize::BITS { 1usize << primary_lp } else { 0 };
+    (!others.is_empty()).then_some((core, id, mask, others))
+}
+
 fn carve_submit_core_alone() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
     if submit_core_mode() == SubmitCore::Off || std::env::var_os("VICTORY_SUBMIT_CORE_ALONE").is_none_or(|v| v != "1") {
@@ -245,16 +399,11 @@ fn carve_submit_core_alone() {
     if !fast_of(&classes).is_empty() {
         return;
     }
-    let mut cores: Vec<u8> = sets.iter().map(|s| s.3).collect();
-    cores.sort_unstable();
-    cores.dedup();
-    if cores.len() < 6 || sets.len() < cores.len() * 2 {
-        tracing::info!(cores = cores.len(), logical = sets.len(), "no core kept for the submitting thread: fewer than six cores, or no SMT");
+    let vcache = halves().map(|(big, _)| big.as_slice());
+    let Some((core, id, mask, others)) = pick_submit_core_alone(&sets, vcache) else {
+        tracing::info!(logical = sets.len(), "no core kept for the submitting thread: fewer than six cores, or no SMT");
         return;
-    }
-    let core = *cores.last().expect("six cores or more");
-    let Some(&(id, ..)) = sets.iter().filter(|s| s.3 == core).min_by_key(|s| s.2) else { return };
-    let others: Vec<u32> = sets.iter().filter(|s| s.3 != core).map(|s| s.0).collect();
+    };
     let every = sets.iter().fold(0usize, |m, s| m | 1 << s.2);
     let (mut ours, mut all) = (0usize, 0usize);
     // SAFETY: this process's own masks.
@@ -269,8 +418,15 @@ fn carve_submit_core_alone() {
     }
     let _ = PROCESS_SETS.set(others);
     SUBMIT_SET.store(id, std::sync::atomic::Ordering::Release);
+    SUBMIT_MASK.store(mask, std::sync::atomic::Ordering::Release);
     SUBMIT_ALONE.store(true, std::sync::atomic::Ordering::Release);
-    tracing::info!(core, set = id, "a physical core kept for the submitting thread alone, every other thread off it (VICTORY_SUBMIT_CORE_ALONE=1)");
+    tracing::info!(
+        core,
+        set = id,
+        mask = %format!("{mask:#x}"),
+        vcache = vcache.is_some(),
+        "a physical core kept for the submitting thread alone, every other thread across all remaining cores (VICTORY_SUBMIT_CORE_ALONE=1)"
+    );
 }
 
 /// Whether [`carve_submit_core_alone`] kept a core for the submitting thread.
@@ -288,7 +444,13 @@ fn keep_runtime_compiles_off_the_frames_cores() {
         THREAD_SET_LIMITED_INFORMATION,
     };
     static MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let Some((_, rest)) = placed() else { return };
+    let rest: &[u32] = if let Some((workers, _)) = OFF_TITLE_SETS.get() {
+        workers.as_slice()
+    } else if let Some((_, rest)) = placed() {
+        rest.as_slice()
+    } else {
+        return;
+    };
     let mut moved = 0;
     // SAFETY: a snapshot of our own, walked with a sized entry; handles opened here are closed, names freed as asked.
     unsafe {
@@ -334,7 +496,18 @@ fn placed() -> Option<&'static (Vec<u32>, Vec<u32>)> {
 /// Asks the system to run the calling thread, one below the frame's in priority (a pipeline maker, DirectStorage's), on
 /// the half the process was not put on ([`place_process`]); nothing where it was not. Parking goes before it.
 pub(crate) fn keep_off_the_frames_cores(what: &str) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadAffinityMask, SetThreadSelectedCpuSets,
+    };
+    if let Some((workers, mask)) = OFF_TITLE_SETS.get() {
+        // SAFETY: our own thread and valid system CPU set ids / mask on the worker CCD.
+        let _ = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), workers.as_ptr(), workers.len() as u32) };
+        if *mask != 0 {
+            // SAFETY: our own thread and valid host CPU bitmask.
+            let _ = unsafe { SetThreadAffinityMask(GetCurrentThread(), *mask) };
+        }
+        return;
+    }
     let Some((_, rest)) = placed() else { return };
     // SAFETY: our own thread and a list of the system's own set ids.
     if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
@@ -411,8 +584,8 @@ fn stage() -> u32 {
 /// `VICTORY_SUBMIT_PRIORITY` overrides it).
 pub(crate) fn keep_submit_core(what: &str) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
-        THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, SetThreadAffinityMask, SetThreadPriority, SetThreadSelectedCpuSets,
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
     };
     keep_on_fast_cores(what);
     let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
@@ -428,11 +601,17 @@ pub(crate) fn keep_submit_core(what: &str) {
     // SAFETY: our own thread.
     unsafe { SetThreadPriority(GetCurrentThread(), prio) };
     let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
+    let mask = SUBMIT_MASK.load(std::sync::atomic::Ordering::Acquire);
     if id != 0 {
         let ids = [id];
         // SAFETY: our own thread and a valid system CPU set id.
-        if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } != 0 {
-            tracing::info!(what, set = id, priority = prio, "submitting thread placed on dedicated core (VICTORY_SUBMIT_CORE)");
+        let set_ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } != 0;
+        if mask != 0 {
+            // SAFETY: our own thread and dedicated submit-core bitmask.
+            let _ = unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
+        }
+        if set_ok {
+            tracing::info!(what, set = id, mask = %format!("{mask:#x}"), priority = prio, "submitting thread placed on dedicated core (VICTORY_SUBMIT_CORE)");
         } else {
             tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not pin submitting thread to dedicated core");
         }
@@ -472,17 +651,45 @@ fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: O
     }
 }
 
+/// Whether command-list translators (`victory-list-*`) should run on the
+/// non-V-Cache CCD (`VICTORY_LIST_CCD=other` or `1`) when the process is placed
+/// on the V-Cache CCD (`VICTORY_CACHE_CORES=1`). Unlike `VICTORY_OFF_TITLE_CCD`,
+/// this keeps `victory-wide`, `victory-relay`, `victory-land`, and `victory-send`
+/// on the V-Cache CCD alongside `victory-submit` and the title (avoiding cross-CCD
+/// `GUARDS`/`Shadow` cache bouncing) while offloading ~250 thread-ms/frame of
+/// independent command-list translation onto the idle 6C/12T frequency CCD.
+fn list_on_other_ccd() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("VICTORY_LIST_CCD").ok().as_deref().map(str::trim),
+            Some("1") | Some("other") | Some("ccd1")
+        )
+    })
+}
+
 /// Priority and core selection for command-list translators (`victory-list-*`).
-/// When placed on one V-Cache CCD, inherits its CPU sets and yields via `BELOW_NORMAL`.
+/// When placed on one V-Cache CCD, inherits its CPU sets and yields via `BELOW_NORMAL`,
+/// unless `VICTORY_LIST_CCD=other` isolates them onto the other CCD at full priority.
 pub(crate) fn keep_list_worker(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-    select_fast_cores(what, 3);
+    let isolated_other = list_on_other_ccd() && placed().is_some() && OFF_TITLE_SETS.get().is_none();
+    if isolated_other {
+        keep_off_the_frames_cores(what);
+    } else {
+        select_fast_cores(what, 3);
+    }
     let env = std::env::var("VICTORY_LIST_PRIORITY").ok();
-    let placed_now = PLACED.load(std::sync::atomic::Ordering::Acquire);
-    if let Some(priority) = list_priority_for(placed_now, env.as_deref(), helper_priority()) {
+    // Only demote list translators to BELOW_NORMAL when they share the title's
+    // V-Cache CCD; when isolated onto the worker CCD (`OFF_TITLE_SETS` or
+    // `VICTORY_LIST_CCD=other`), they never preempt title threads and should
+    // keep full helper priority.
+    let shares_title_ccd =
+        PLACED.load(std::sync::atomic::Ordering::Acquire) && OFF_TITLE_SETS.get().is_none() && !isolated_other;
+    if let Some(priority) = list_priority_for(shares_title_ccd, env.as_deref(), helper_priority()) {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
-        tracing::debug!(what, priority, set, "list translator priority (VICTORY_LIST_PRIORITY)");
+        tracing::debug!(what, priority, set, isolated_other, "list translator priority (VICTORY_LIST_PRIORITY)");
     }
 }
 
@@ -509,7 +716,20 @@ fn ask(what: &str, from: u32) {
 }
 
 fn select_fast_cores(what: &str, from: u32) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadAffinityMask, SetThreadSelectedCpuSets,
+    };
+    if what != "victory-submit"
+        && let Some((workers, mask)) = OFF_TITLE_SETS.get()
+    {
+        // SAFETY: our own thread and valid system CPU set ids / mask on the worker CCD.
+        let _ = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), workers.as_ptr(), workers.len() as u32) };
+        if *mask != 0 {
+            // SAFETY: our own thread and valid worker-CCD bitmask.
+            let _ = unsafe { SetThreadAffinityMask(GetCurrentThread(), *mask) };
+        }
+        return;
+    }
     if stage() < from {
         return;
     }
@@ -708,12 +928,13 @@ mod tests {
         assert!(big_cache_of(&sets[..2], &[(0b11, 96 << 20)]).is_empty());
         assert!(big_cache_of(&sets, &[]).is_empty());
         assert!(big_cache_of(&[], &[(0b11, 96 << 20)]).is_empty());
-        // 16 of 32 like logical processors under the larger cache: two halves; 12 of 24, or 8 of 32: none.
+        // 16 of 32 or 12 of 24 like logical processors under the larger cache: two halves; 8 of 24 or 8 of 32: none.
         let like = |n: u8| (0..n).map(|i| (256 + u32::from(i), 0u8, i, i / 2)).collect::<Vec<_>>();
         let low = |n: u8| (1usize << n) - 1;
         let two = |big: u8, all: u8| [(low(big), 96 << 20), (low(all) & !low(big), 32 << 20)];
         assert_eq!(split(&like(32), &two(16, 32)).map(|h| (h.0.len(), h.1.len())), Some((16, 16)));
-        assert_eq!(split(&like(24), &two(12, 24)), None);
+        assert_eq!(split(&like(24), &two(12, 24)).map(|h| (h.0.len(), h.1.len())), Some((12, 12)));
+        assert_eq!(split(&like(24), &two(8, 24)), None);
         assert_eq!(split(&like(32), &two(8, 32)), None);
         assert_eq!(split(&like(32), &[(low(32), 32 << 20)]), None);
         let mut hybrid = like(32);
@@ -763,6 +984,31 @@ mod tests {
         assert_eq!(list_priority_for(true, Some("9"), Some(1)), Some(2));
         assert_eq!(list_priority_for(true, Some("-9"), Some(1)), Some(-2));
         assert_eq!(list_priority_for(true, Some("bad"), Some(1)), Some(THREAD_PRIORITY_BELOW_NORMAL));
+    }
+
+    #[test]
+    fn submit_core_alone_picks_last_vcache_core_and_leaves_all_other_cores_free() {
+        // 12C/24T dual-CCD (e.g. Ryzen 9 7900X3D): CCD0 cores 0..6 (LPs 0..12),
+        // CCD1 cores 6..12 (LPs 12..24).
+        let sets: Vec<(u32, u8, u8, u8)> = (0..24u8)
+            .map(|lp| (256 + u32::from(lp), 0, lp, lp / 2))
+            .collect();
+        let big: Vec<u32> = (0..12u32).map(|lp| 256 + lp).collect();
+        let (core, id, mask, others) = pick_submit_core_alone(&sets, Some(&big)).expect("carved");
+        // Last physical core on CCD0 (core 5, primary LP 10, avoiding core 0 interrupts).
+        assert_eq!(core, 5);
+        assert_eq!(id, 256 + 10);
+        assert_eq!(mask, 1usize << 10);
+        // All 11 other physical cores (22 LPs across CCD0 + CCD1) stay free.
+        assert_eq!(others.len(), 22);
+        assert!(!others.contains(&(256 + 10)));
+        assert!(!others.contains(&(256 + 11)));
+        // Uniform CPU (no V-Cache split) falls back to last physical core (core 11).
+        let (u_core, u_id, u_mask, u_others) = pick_submit_core_alone(&sets, None).expect("carved");
+        assert_eq!(u_core, 11);
+        assert_eq!(u_id, 256 + 22);
+        assert_eq!(u_mask, 1usize << 22);
+        assert_eq!(u_others.len(), 22);
     }
 
     /// Stand-ins for the title's threads beside the cost tests after this one: `VICTORY_TEST_LOAD=<n>` (none

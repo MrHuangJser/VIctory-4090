@@ -143,7 +143,11 @@ pub(super) unsafe fn send(
             let bounce = slot.bounce().unwrap();
             slot.allocator.Reset()?;
             slot.list.Reset(&slot.allocator, None)?;
+            #[cfg(feature = "diagnostics")]
+            let wbi_tok = crate::host::wbi_copy_begin(3, &slot.list, || format!("upq_copy bytes={total}"));
             slot.list.CopyBufferRegion(bounce, 0, source, 0, total);
+            #[cfg(feature = "diagnostics")]
+            crate::host::wbi_copy_end(3, &slot.list, wbi_tok);
             slot.list.Close()?;
             let list = slot.list.cast()?;
             q.queue.ExecuteCommandLists(&[Some(list)]);

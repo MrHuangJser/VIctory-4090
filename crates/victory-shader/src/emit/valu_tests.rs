@@ -2829,4 +2829,292 @@ fn sdwa_16bit_dst_unused_sext_sign_extends_word0() {
     }
 }
 
+/// Hair compute shaders (and bindless ray-tracing material resolves) fetch a
+/// descriptor slot index dynamically from `RootType::ResourceHeap` and read it
+/// with both `s_buffer_load_dword` and `buffer_load_*` / `tbuffer_load_format_*`.
+/// On NVIDIA (`raw_views() == 0`), there are no raw descriptor twins: a slot
+/// can hold a raw `ByteAddressBuffer` (`stride != 0`), a `CBuffer`
+/// (`VIEW_CONSTANT`), or a null/texture view (`0`, e.g. `null_view` `Texture2D`).
+/// Verify that all three slot kinds execute cleanly on hardware GPU and WARP
+/// without cross-type hardware descriptor dereferences or device removal.
+#[test]
+fn resource_heap_cbv_and_null_slots_never_mismatch_raw_buffer_loads() {
+    let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let build_heap_cs = |body: &[u32]| -> HostShader {
+        let mut words = Vec::new();
+        words.push(s_mov_b32(1, 0x80)); // s1 = 0 (high half of ResourceHeap address)
+        words.push(s_mov_b32(5, 0x80)); // s5 = 0 (high half of Table address)
+        words.extend_from_slice(body);
+        words.push(S_ENDPGM);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 12,
+            layout: vec![
+                RootParam {
+                    root: RootType::ResourceHeap,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 1,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1, // s0..s4
+                threads: [1, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        let shader = HostShader {
+            tlas_srvs: lowered.tlas_srvs,
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    };
+
+    // Read shader: loads descriptor s[8:11] from ResourceHeap[s2], then reads:
+    //   v1     = s_buffer_load_dword(offset 0)
+    //   v[2:3] = buffer_load_dwordx2(offset 4, offen v7=0)
+    //   v4     = buffer_load_ushort(offset 14, offen v7=0)
+    //   v[5:6] = tbuffer_load_format_xy(BUF_FMT_32_32_UINT=62, offset 16, offen v7=0)
+    // and stores v1..v6 into the table's raw UAV (s[12:15]).
+    let mut read_body = Vec::new();
+    // s6 = s2 << 5 (SOP2 s_lshl_b32 op 0x1e: sdst=6, src1=0x85 (5), src0=2)
+    read_body.push(2 << 30 | 0x1e << 23 | 6 << 16 | 0x85 << 8 | 2);
+    // s_load_dwordx4 s[8:11], s[0:1], s6
+    read_body.extend_from_slice(&[0x3D << 26 | 0x02 << 18 | 8 << 6, 6 << 25]);
+    // s_load_dwordx4 s[12:15], s[4:5], 0
+    read_body.extend_from_slice(&s_load_dwordx4_off(12, 4, 0));
+    // s_buffer_load_dword s7, s[8:11], 0
+    read_body.extend_from_slice(&[
+        0x3D << 26 | 0x08 << 18 | 7 << 6 | (8 >> 1),
+        125 << 25,
+    ]);
+    // v1 = s7, v7 = 0
+    read_body.push(vop1(0x001, 1, 7));
+    read_body.push(vop1(0x001, 7, 0x80));
+    // buffer_load_dwordx2 v[2:3], v7, s[8:11], 0 offen offset:4 (MUBUF op 0x0d)
+    read_body.extend_from_slice(&[
+        0x38 << 26 | 0x0d << 18 | 1 << 12 | 4,
+        0x80 << 24 | (8 >> 2) << 16 | (2 << 8) | 7,
+    ]);
+    // buffer_load_ushort v4, v7, s[8:11], 0 offen offset:14 (MUBUF op 0x0a)
+    read_body.extend_from_slice(&[
+        0x38 << 26 | 0x0a << 18 | 1 << 12 | 14,
+        0x80 << 24 | (8 >> 2) << 16 | (4 << 8) | 7,
+    ]);
+    // tbuffer_load_format_xy v[5:6], v7, s[8:11], 0 offen offset:16 fmt:62 (32_32_UINT)
+    read_body.extend_from_slice(&[
+        0x3A << 26 | 62 << 19 | 1 << 16 | 1 << 12 | 16,
+        0x80 << 24 | (8 >> 2) << 16 | (5 << 8) | 7,
+    ]);
+    // Store v[1:4] at 0, v[5:6] at 16 into s[12:15] (MUBUF store_dwordx4 op 0x1e, store_dwordx2 op 0x1d)
+    read_body.extend_from_slice(&[
+        0x38 << 26 | 0x1e << 18 | 1 << 12,
+        0x80 << 24 | (12 >> 2) << 16 | (1 << 8) | 7,
+    ]);
+    read_body.extend_from_slice(&[
+        0x38 << 26 | 0x1d << 18 | 1 << 12 | 16,
+        0x80 << 24 | (12 >> 2) << 16 | (5 << 8) | 7,
+    ]);
+    super::shader::RAW_VIEWS_HERE.set(Some(0));
+    let read_shader = build_heap_cs(&read_body);
+    assert!(
+        read_shader.root_srvs.contains(&super::SLOT_STRIDES),
+        "ResourceHeap shader must bind SLOT_STRIDES"
+    );
+
+    // Write/atomic shader: executes buffer_store_dword + buffer_atomic_add(glc)
+    // on ResourceHeap[s2] and stores the atomic's old value to table[0].
+    let mut write_body = Vec::new();
+    write_body.push(2 << 30 | 0x1e << 23 | 6 << 16 | 0x85 << 8 | 2);
+    write_body.extend_from_slice(&[0x3D << 26 | 0x02 << 18 | 8 << 6, 6 << 25]);
+    write_body.extend_from_slice(&s_load_dwordx4_off(12, 4, 0));
+    write_body.push(vop1(0x001, 7, 0x80)); // v7 = 0 (offset)
+    write_body.push(vop1(0x001, 1, 0x87)); // v1 = 7 (value)
+    // buffer_store_dword v1, v7, s[8:11], 0 offen offset:0 (op 0x1c)
+    write_body.extend_from_slice(&[
+        0x38 << 26 | 0x1c << 18 | 1 << 12,
+        0x80 << 24 | (8 >> 2) << 16 | (1 << 8) | 7,
+    ]);
+    // buffer_atomic_add v1, v7, s[8:11], 0 offen glc offset:0 (op 0x32, glc bit 14)
+    write_body.extend_from_slice(&[
+        0x38 << 26 | 0x32 << 18 | 1 << 14 | 1 << 12,
+        0x80 << 24 | (8 >> 2) << 16 | (1 << 8) | 7,
+    ]);
+    // Store v1 (old value from atomic) to table[0] at offset 0.
+    write_body.extend_from_slice(&[
+        0x38 << 26 | 0x1c << 18 | 1 << 12,
+        0x80 << 24 | (12 >> 2) << 16 | (1 << 8) | 7,
+    ]);
+    let write_shader = build_heap_cs(&write_body);
+    super::shader::RAW_VIEWS_HERE.set(None);
+
+    let mut payload = [0u32; 64]; // 256-byte CBV / raw buffer
+    payload[0] = 0x1122_3344;
+    payload[1] = 0x5566_7788;
+    payload[2] = 0x99AA_BBCC;
+    payload[3] = 0xCAFE_1234;
+    payload[4] = 0xDEAD_BEEF;
+    payload[5] = 0x0123_4567;
+    let texels = [[0.25f32, 0.5, 0.75, 1.0]; 16];
+    let want_data = [
+        0x1122_3344,
+        0x5566_7788,
+        0x99AA_BBCC,
+        0x0000_CAFE,
+        0xDEAD_BEEF,
+        0x0123_4567,
+    ];
+
+    for (backend, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (r_root, r_pso) = host
+            .compute_pipeline(&read_shader)
+            .unwrap_or_else(|e| panic!("{backend}: read pipeline failed: {e}"));
+        let (w_root, w_pso) = host
+            .compute_pipeline(&write_shader)
+            .unwrap_or_else(|e| panic!("{backend}: write pipeline failed: {e}"));
+
+        // Heap layout:
+        //   slot 0: Texture2D SRV (stride = 0; simulates fill_null's null_view)
+        //   slot 1: Raw ByteAddressBuffer SRV (stride = 1)
+        //   slot 2: CBuffer CBV (stride = VIEW_CONSTANT)
+        //   slot 3: Raw UAV target for write/atomic test (stride = 1)
+        //   slot 4: Raw UAV output buffer for table[0] (stride = 1)
+        let views = [
+            View::Texture(4, 4, &texels),
+            View::Buffer {
+                data: &payload,
+                stride: super::host::Stride::Raw,
+            },
+            View::Cbv(&payload),
+            View::RawUav(4),
+            View::RawUav(6),
+        ];
+        let strides = vec![0u32, 1, super::VIEW_CONSTANT, 1, 1];
+
+        let make_ud = |shader: &HostShader, slot_idx: u32| -> Vec<u32> {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                match (u.root, u.slot) {
+                    (RootType::Constants, 0) => ud[u.index as usize] = slot_idx,
+                    (RootType::Table, 1) => ud[u.index as usize] = 4 * 32,
+                    _ => {}
+                }
+            }
+            ud
+        };
+
+        for (label, slot_idx, expected) in [
+            ("raw SRV", 1u32, want_data),
+            ("CBV", 2u32, want_data),
+            ("null/Texture2D", 0u32, [0u32; 6]),
+        ] {
+            let out = host
+                .dispatch(
+                    &r_root,
+                    &r_pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(make_ud(&read_shader, slot_idx))),
+                            (1, Root::View { srv: true, data: strides.clone() }),
+                        ],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{backend} {label}: read dispatch failed: {e}"));
+            // out[0] is slot 3 (RawUav(4)), out[1] is slot 4 (RawUav(6)).
+            assert_eq!(out[1], expected, "{backend} {label}: readback mismatch");
+        }
+
+        // Write/atomic on Raw UAV (slot 3: stores 7, then atomics +7 -> 14, old = 7)
+        // and on Texture2D/null (slot 0: safely skipped, old = 7 preserved).
+        for (label, slot_idx, want_target0, want_old) in [
+            ("raw UAV", 3u32, 14u32, 7u32),
+            ("null/Texture2D", 0u32, 0u32, 7u32),
+        ] {
+            let out = host
+                .dispatch(
+                    &w_root,
+                    &w_pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(make_ud(&write_shader, slot_idx))),
+                            (1, Root::View { srv: true, data: strides.clone() }),
+                        ],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{backend} {label}: write dispatch failed: {e}"));
+            assert_eq!(out[0][0], want_target0, "{backend} {label}: UAV target mismatch");
+            assert_eq!(out[1][0], want_old, "{backend} {label}: atomic old value mismatch");
+        }
+        // SAFETY: plain device health query.
+        let reason = unsafe { host.device.GetDeviceRemovedReason() };
+        assert!(reason.is_ok(), "{backend}: device removed ({reason:?})");
+    }
+}
+
 mod cost_checks;

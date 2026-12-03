@@ -133,12 +133,52 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
             assert_eq!(u.root, RootType::Table, "{u:?}");
             ud[u.index as usize] = 0;
         }
+        let mut roots = vec![(0, Root::Constants(ud))];
+        let mut root_views: Vec<(u8, bool)> = shader.root_cbvs.iter().map(|&s| (s, false)).collect();
+        root_views.extend(shader.root_srvs.iter().map(|&s| (s, true)));
+        root_views.sort_unstable();
+        if !root_views.is_empty() {
+            let strides: Vec<u32> = views
+                .iter()
+                .map(|v| match *v {
+                    View::RawUav(_) => 1,
+                    View::HalfUav(_) => 8,
+                    View::TypedUav { elem_bytes, .. } => elem_bytes,
+                    View::Cbv(_) => super::VIEW_CONSTANT,
+                    View::Buffer { stride, .. } => match stride {
+                        super::host::Stride::Raw => 1,
+                        super::host::Stride::Typed => 16,
+                        super::host::Stride::Structured(s) => s,
+                        super::host::Stride::Format(f, bytes) => {
+                            let kind = match f.0 as u32 {
+                                3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => {
+                                    super::VIEW_INTEGER
+                                }
+                                4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => {
+                                    super::VIEW_INTEGER | super::VIEW_SIGNED
+                                }
+                                _ => 0,
+                            };
+                            bytes | kind
+                        }
+                    },
+                    _ => 0,
+                })
+                .collect();
+            for (n, (slot, srv)) in root_views.into_iter().enumerate() {
+                assert!(
+                    srv && (slot == super::SLOT_STRIDES || slot == super::SLOT_TABLE_STRIDES),
+                    "{label}: unexpected root view ({slot}, srv={srv})"
+                );
+                roots.push((1 + n as u32, Root::View { srv: true, data: strides.clone() }));
+            }
+        }
         let words = host
             .dispatch(
                 &root,
                 &pso,
                 &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
+                    roots,
                     views,
                     samplers: &samplers,
                     groups: [1, 1, 1],

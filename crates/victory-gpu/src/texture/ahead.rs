@@ -13,7 +13,8 @@
 //! it as any texture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use Ordering::Relaxed;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -100,7 +101,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         None
     };
     let copy = crate::resource::host_copy(resource)?;
-    if copy.ahead.load(Relaxed) == PENDING {
+    if copy.ahead.load(Ordering::Acquire) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
@@ -118,7 +119,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     {
         return turned_down();
     }
-    if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
+    if copy.ahead.compare_exchange(NONE, PENDING, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return turned_down();
     }
     super::PICKING.set(Some(there));
@@ -127,7 +128,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let Some(staging) = staging.filter(|s| {
         !s.on_demand && !s.is_gpu() && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
-        copy.ahead.store(LISTED, Relaxed);
+        copy.ahead.store(LISTED, Ordering::Release);
         return turned_down();
     };
     if super::no_wait() && super::fill_unlocked() {
@@ -171,7 +172,7 @@ pub(crate) fn drain() -> usize {
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
 pub(crate) fn listed(copy: &HostTexture) {
-    if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
+    if copy.ahead.compare_exchange(NONE, LISTED, Ordering::AcqRel, Ordering::Acquire) != Err(PENDING) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
@@ -204,7 +205,7 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     .ok()?
             };
             for n in 0..2 {
-                let worker = Worker::new(&host.device, queue.clone()).ok()?;
+                let worker = Worker::new(n, &host.device, queue.clone()).ok()?;
                 std::thread::Builder::new()
                     .name(format!("uploads ahead {n}"))
                     .spawn(move || {
@@ -220,6 +221,8 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
 }
 
 struct Worker {
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    id: usize,
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
@@ -230,14 +233,14 @@ struct Worker {
 unsafe impl Send for Worker {}
 
 impl Worker {
-    fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
+    fn new(id: usize, device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
         // SAFETY: plain object creation.
         unsafe {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
-            Ok(Worker { queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })
+            Ok(Worker { id, queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })
         }
     }
 
@@ -260,6 +263,8 @@ impl Worker {
             }
             value += 1;
             if let Err(e) = self.copy(&jobs, value) {
+                #[cfg(feature = "diagnostics")]
+                crate::host::wbi_probe_host_detail("tex_ahead_err", || format!("w={} err={e}", self.id));
                 tracing::warn!(error = %e, "uploads ahead did not run");
             }
             finish(jobs);
@@ -270,20 +275,39 @@ impl Worker {
         for job in jobs {
             job.staging.refresh();
         }
+        #[cfg(feature = "diagnostics")]
+        let (total_bytes, first_tex) = (
+            jobs.iter().map(|j| j.staging.read as u64).sum::<u64>(),
+            jobs.first().map_or(0usize, |j| j.copy.texture.as_raw() as usize),
+        );
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
+            #[cfg(feature = "diagnostics")]
+            let wbi_tok = crate::host::wbi_copy_begin(1 + self.id, &self.list, || {
+                format!("tex_ahead_{} jobs={}", self.id, jobs.len())
+            });
             for job in jobs {
                 job.record(&self.list);
             }
+            #[cfg(feature = "diagnostics")]
+            crate::host::wbi_copy_end(1 + self.id, &self.list, wbi_tok);
             self.list.Close()?;
             crate::host::before_send(&self.queue);
+            #[cfg(feature = "diagnostics")]
+            crate::host::wbi_probe_host_detail("tex_ahead_before", || {
+                format!("w={} jobs={} bytes={total_bytes} first_tex={first_tex:#x}", self.id, jobs.len())
+            });
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            #[cfg(feature = "diagnostics")]
+            crate::host::wbi_probe_host_detail("tex_ahead_after", || {
+                format!("w={} jobs={} bytes={total_bytes}", self.id, jobs.len())
+            });
         }
         Ok(())
     }
@@ -321,7 +345,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        job.copy.ahead.store(DONE, Ordering::Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     for job in &jobs {
@@ -359,7 +383,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {
-    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
+    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Ordering::Acquire) == DONE)
 }
 
 /// The state of [`HostTexture::ahead`] of a new host copy.

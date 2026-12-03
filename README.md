@@ -1,616 +1,442 @@
-# VIctory on NVIDIA
+# VIctory-4090
 
-> **Reporting a problem?** Please attach **both** logs from the run that went
-> wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
-> bar of File Explorer for the default paths below. With `VICTORY_HOME` set,
-> look for `logs` there. `victory.exe config` shows the active `data_dir` for crash logs.
->
-> 1. **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
->    `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or
->    `victory-nvidia-<date>-<time>.log` (from the script launcher). The window
->    shows its path at the start, on the line `Log: ...`.
-> 2. **The crash log**: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and,
->    if there is one from that run, the newest `victory-<date>-<time>-<number>.crash.log`
->    in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
->
-> Also say which GPU, Windows version (10 or 11) and release you used.
->
-> Many errors already have an answer in
-> [docs/troubleshooting.md](docs/troubleshooting.md): look there first.
+> **语言 / Language**：**简体中文** | [English](README_EN.md)
 
-## Frame generation: what your card supports
+> **合规与版权声明摘要**：本仓库为开源的 Xbox Series X|S → Windows 原生兼容层与图形转译研究项目，**不包含任何受版权保护的游戏文件、可执行程序、密钥、美术/音频/着色器资源或反汇编转储**。运行所需的目标文件须由用户从合法渠道自行准备并置于仓库目录之外。详见文末 [版权声明与法律风险规避](#版权声明与法律风险规避) 与 [docs/asset-policy.md](docs/asset-policy.md)。
 
-| Your card | Frame generation | Limits |
-| --- | --- | --- |
-| GeForce RTX 40 and RTX 50 | **DLSS frame generation** | 2x on RTX 40; more than 2x (up to 6x) needs an RTX 50 |
-| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation**, or **DLSS multi frame generation (MFG) through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod** (F1, MFG UNLOCKER; see [below](#mfg-unlocker)) | FSR 3: **2x at most**. MFG Unlocker: a third-party mod, not made or supported by NVIDIA or by this fork; NVIDIA itself offers DLSS frame generation only on RTX 40 and later. DLSS upscaling works on these cards either way, so the Series X profile is fine |
-| Other cards (no DLSS) | **None** | FSR 3 frame generation needs DLSS upscaling on, on both consoles |
+---
 
-- **At every start the game tells you** which one your card runs, and why
-  not if it can't, at the top of the picture for the first 30 seconds (and
-  in the console window).
-- **F1 menu, FRAME GEN TYPE**: AUTO (DLSS where the card has it, else FSR 3),
-  DLSS, or FSR 3 (also on an RTX 40/50, if you prefer it). FRAME GENERATION
-  switches it off or on.
-- FSR 3 needs DLSS upscaling on, on both consoles (so does a Series S picture
-  other than 1280x720; with DLSS off the start says what was turned off).
-- FSR 3 needs AMD's FidelityFX DLLs (`amd_fidelityfx_loader_dx12.dll` and
-  `amd_fidelityfx_framegeneration_dx12.dll`, about 30 MB). They are AMD's and
-  not part of this program. On a card without DLSS frame generation (or with
-  FSR 3 chosen in F1) the first start of `victory.exe` asks once whether to
-  download them from AMD's own GitHub (the FidelityFX SDK);
-  `victory.exe get-fsr` does it later, and `Get-AMD-FSR.cmd` does it for the
-  script launcher. Each file is checked against the copy this fork was tested
-  with, and only loaded with AMD's valid signature. A `fidelityfx` folder next
-  to `victory.exe`, or `VICTORY_FIDELITYFX_DIR`, works too.
+## 目录
 
-## Quick start: how to run it
+- [项目来源与定位](#项目来源与定位)
+- [核心特性与本分支优化](#核心特性与本分支优化)
+- [运行环境要求](#运行环境要求)
+- [预编译方式](#预编译方式)
+  - [1. 从源码编译 `victory.exe`](#1-从源码编译-victoryexe)
+  - [2. 获取第三方运行时 SDK（按需）](#2-获取第三方运行时-sdk按需)
+  - [3. 离线预编译着色器与管线缓存](#3-离线预编译着色器与管线缓存)
+- [启动方式](#启动方式)
+  - [方式一：PowerShell 主力启动脚本（推荐）](#方式一powershell-主力启动脚本推荐)
+  - [方式二：32 GB 内存 + 硬件光追专用脚本](#方式二32-gb-内存--硬件光追专用脚本)
+  - [方式三：一键批处理启动器](#方式三一键批处理启动器)
+  - [方式四：单文件 `victory.exe` / CLI 直接运行](#方式四单文件-victoryexe--cli-直接运行)
+  - [方式五：通过 Steam 启动（手柄 / Steam Input）](#方式五通过-steam-启动手柄--steam-input)
+- [启动参数与环境变量参考](#启动参数与环境变量参考)
+  - [`play-foxhound.ps1` / `play-nvidia.ps1` 参数](#play-foxhoundps1--play-nvidiaps1-参数)
+  - [`play-memory-rt.ps1` 专属参数](#play-memory-rtps1-专属参数)
+  - [`victory.exe` 核心子命令](#victoryexe-核心子命令)
+  - [常用 `VICTORY_*` 环境变量开关](#常用-victory_-环境变量开关)
+- [运行内快捷键与交互说明](#运行内快捷键与交互说明)
+- [延伸文档](#延伸文档)
+- [上游项目与社区致谢](#上游项目与社区致谢)
+- [版权声明与法律风险规避](#版权声明与法律风险规避)
+- [开源许可](#开源许可)
 
-**The easy way: one file, nothing to build**
+---
 
-1. Download `victory.exe` from the
-   [latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest).
-2. Put it into the folder of **your own dump** of the title's Xbox Series
-   build v1.0.2.1, next to `game_scarlett_master.exe`.
-3. Double-click it. Windows may say the publisher is unknown (the file is not
-   signed): "More info", then "Run anyway".
+## 项目来源与定位
 
-Prompts follow the F1 settings only, nothing is detected: Xbox button prompts
-by default, keyboard keys when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on.
-Animated hold prompts keep their original icons. A custom mouse-and-keyboard
-bindings file keeps the gamepad pictures.
+**VIctory-4090** 是一个面向 Windows 平台（重点针对 **NVIDIA GeForce RTX 40/50 系列，特别是 RTX 4090 / 4090 D 24 GB + 32 GB 内存 + AMD Ryzen 3D V-Cache 多核平台**）持续调优的 Xbox Series X|S 原生兼容层分支。
 
-- The first start asks once whether to download NVIDIA's DLSS and frame
-  generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
-  and are not part of this program; say no and the game still runs, with its
-  own upscaling and no frame generation.
-- Settings, saves, caches, logs and NVIDIA's and AMD's files are kept under
-  `%LOCALAPPDATA%\victory`. The one exception is on Windows 10. Its own Direct3D 12
-  stops at shader model 6.5, and the game's translated shaders need 6.6. Without
-  6.6 the game shows a black screen and closes within seconds. So the first start
-  there offers to fetch Microsoft's newer Direct3D 12 runtime (the D3D12 Agility
-  SDK, `D3D12Core.dll`, about 22 MB from nuget.org). It goes into a `D3D12`
-  folder beside `victory.exe`. `victory.exe get-d3d12` does the same by hand,
-  `Get-D3D12.cmd` does it for a build of your own (into `target\release\D3D12`),
-  and `scripts\play-foxhound.ps1` (with `play-nvidia.ps1` and `PLAY_FRAMEGEN.cmd`)
-  runs it when that folder is missing and no device runs shader model 6.6.
-  The file is checked against Microsoft's signature and the tested SHA-256.
-  Windows 11 keeps using its own runtime. A `D3D12` folder that is already
-  there, for example from a repack or another guide (1.618, 1.620), is used
-  at the version of its `D3D12Core.dll`. Before v2026.11.27.6 that version
-  had to be 1.614, or Windows refused Direct3D 12 with `0x887E0003` (the
-  fix in .4 and .5 did not take effect).
-- To use another drive, set `$env:VICTORY_HOME = 'E:\VIctory Data'` in
-  PowerShell, then run `.\victory.exe config` in that window to check the cache
-  and save directories. For future launches, run `setx VICTORY_HOME "E:\VIctory Data"`
-  and open a fresh terminal from Start. Use an absolute path outside the repository.
-  VIctory creates missing directories. Existing files stay in their original location.
-  To keep using existing saves, copy the `data` folder with the game closed or
-  point `VICTORY_DATA_DIR` at the existing folder.
-- `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` each override the corresponding
-  `[paths]` entry in `victory.toml`. Those entries take precedence over the
-  `cache` and `data` defaults under `VICTORY_HOME`. The Pareto launcher uses
-  `cache-pareto` unless `VICTORY_CACHE_DIR` is set. GPU drivers and third-party
-  SDKs manage their own internal caches separately.
-- You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
-  GeForce RTX card with a recent driver. This repository and its releases
-  contain no game files.
-- **The first start of each new version makes every shader first.** A new
-  `victory.exe`, with DLSS frame generation on, runs at about 14 fps on its first
-  start and normally from then on. So the first start translates and builds
-  every shader before the game's first frame, says so on the console, and then
-  plays at the usual frame rate. It takes a while, and it doesn't happen again
-  for that version (a mark is kept in `%LOCALAPPDATA%\victory\warmed`). The
-  older behaviour, play ten seconds and start the game again, is still there:
-  `--set VICTORY_WARMUP_RESTART=10`.
-- <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation
-  (MFG) works through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
-  mod.** The fork supports loading it, but the mod is someone else's: it is not
-  made or supported by NVIDIA (whose DLSS frame generation is for RTX 40 and
-  later) or by this fork, and we have not tested it on an RTX 20 or 30
-  ourselves. It is an option, off by default: **F1, MFG UNLOCKER, ON**, then
-  restart. On, the next start
-  downloads it by itself from the mod's own GitHub release (v1.7.2, about 5 MB,
-  checked against the SHA-256 its author published) into
-  `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start loads it. Nothing is
-  renamed or copied. The script launcher loads it too
-  (`scripts\play-foxhound.ps1`, and Steam through it): before, only
-  `victory play` did, so a start from the script carried the switch and no mod.
-  What it unlocks is DLSS frame generation, so **DLSS has to be on and FRAME
-  GENERATION at 2X or more**; with frame generation off, or FSR 3 picked, the
-  mod is left out rather than loaded for nothing, and the start says so.
-  Generated frames appear only in the game itself, with its window focused —
-  not on the title screen or while loading. The start's notice then reads
-  `FRAME GEN: DLSS, UNLOCKED BY A MOD`. On an RTX 20 or 30 the first start also asks once (No unless
-  you type y). `victory.exe get-mfg` downloads it by hand. The mod writes its own
-  `RTXMFG-...` logs and settings beside `victory.exe`, and Backspace opens its
-  menu. The start's notice says "UNLOCKED BY A MOD" and the log says it was
-  loaded. If the game crashes or frame generation fails, turn it off in F1 (or
-  add `VICTORY_MFG_UNLOCKER=` to `%LOCALAPPDATA%\victory\victory-settings.txt`).
-  FSR 3 frame generation (2x) is the fully supported way on those cards. A
-  `winmm.dll` copy of the mod beside `victory.exe` still works too.
-- RTX 20 and 30 cards can also run
-  [DLSS Enabler](https://www.nexusmods.com/site/mods/757) (not ours either;
-  tried on an RTX 2080 with the script launcher): frame generation from 2x to
-  6x by Streamline's count. It takes four steps of set-up and has known faults,
-  in [docs/dlss.md](docs/dlss.md#rtx-20-and-30-cards-dlss-enabler-a-mod-not-ours).
+其技术路线采用**无 CPU 模拟的原生执行架构**：
 
-**Choosing a GPU on a PC with more than one**
-
-If VIctory picks a different GPU than you intended, open PowerShell in the
-folder containing `victory.exe`. Set `VICTORY_ADAPTER` and launch from the same
-window.
-
-```powershell
-$env:VICTORY_ADAPTER = 'RTX 5070 Ti'
-.\victory.exe
+```text
+用户本地 x86-64 目标可执行文件
+        │
+        ▼  victory-loader（PE 准备 / 内存映射 / 导入绑定 / TLS 重定向）
+   原生 x86-64 执行
+        │
+        ├──► victory-hle（主机系统 API / 内存管理 / 音频 / 存储 / 输入 HLE）
+        │
+        └──► victory-gpu（D3D12.X → 主机 Direct3D 12、DXR 1.1 HWRT、DLSS / FSR 3）
+                   │
+                   ▼  管线创建时按字节实时转译
+             victory-shader（RDNA2 / GFX10 ISA → PC DXIL SM 6.6）◄──► 内容寻址缓存
 ```
 
-Replace `RTX 5070 Ti` with a distinctive part of your GPU's name. VIctory
-uses the first hardware adapter whose name contains that text, ignoring case.
-If no name matches, it uses its default selection. Check the `adapter` field
-on the `host device on the card` line in the play log to see which GPU it chose.
+本项目建立在开源社区多个先驱项目之上（完整脉络见 [上游项目与社区致谢](#上游项目与社区致谢)）：
 
-**In the game**
+- 源头为 **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)**（加载器、HLE 服务、D3D12 后端与 RDNA2→DXIL 重编译器）；
+- 架构基底采用 **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** 与 **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**（NVIDIA RTX 适配、F1 菜单、F3 统计面板、DLSS 与帧生成集成）；
+- 结合 **[dakisback2/VIctory-Nvidia-Linux](https://github.com/dakisback2/VIctory-Nvidia-Linux)** 与 **[Leslie-d-a/VIctory-NVIDIA-HWRT](https://github.com/Leslie-d-a/VIctory-NVIDIA-HWRT)** 等社区分支的硬件光追与性能优化经验，在 Windows 环境下进行实测验证、Bug 根因修复与 32 GB 内存防爆调优。
 
-In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save and restart to apply it. Auto keeps the mixed input behavior. Keyboard uses keyboard gamepad emulation. Mouse capture remains a separate setting for Auto and Keyboard. Gamepad accepts XInput and uses native Sony HID when XInput is unavailable. DualSense (Native) reads the original DualSense and DualSense Edge over USB or Bluetooth, even if a virtual XInput pad is present.
+---
 
-- **F1** brings up the settings menu (arrow keys pick and change, Enter does
-  it): DLSS, frame generation, frame rate cap, `VEHICLE AUTO-CENTER`, and more.
-- For controller navigation in F1, set `VICTORY_MENU_PAD=menu` before
-  launch. Open F1 with the keyboard or a spare controller button mapped
-  to F1 in your input software. On the physical pad in slot 0, D-pad
-  up/down picks a row, left/right changes its value, A (Cross) activates it
-  and B (Circle) goes back. Select **STATS PANEL (F3)** to toggle F3.
-- To also open or close F1 with L3+R3, use `VICTORY_MENU_PAD=1`. Press the
-  two sticks within 250 ms of each other while they overlap. Release both
-  to rearm. When the game uses that pad, both clicks reach it on their original samples,
-  so this shortcut can also trigger a game binding. Use `menu` with a
-  dedicated F1 binding if the game uses that combination.
-- Controller navigation is off by default. It takes only fresh navigation
-  presses while F1 is open, focused and has no controller toggle pending.
-  A consumed press stays held back until release or focus loss. In the
-  background the full pad passes through. Other controller slots, analog
-  sticks and triggers pass through.
-- In mouse and keyboard mode, the menu can still read the slot-zero XInput
-  pad while the game keeps its keyboard and mouse input. In **Key Bindings**,
-  select a row with A, then press the keyboard key or mouse button to assign.
-  B cancels a pending assignment or returns to Settings.
-- **F3** shows the stats panel (frame rate, frame generation, draws, GPU and
-  memory numbers).
-- **Pads**: Xbox (XInput) pads, PlayStation 4 and 5 pads, and generic HID
-  pads (DirectInput pads), such as the no-name USB pads sold as "PC
-  Controller" or "USB Gamepad" (tested with a DragonRise "PC Controller",
-  0079:0126). An Xbox pad, while one is connected, is read instead of them.
-  Generic pads do not rumble. Their buttons follow the PlayStation
-  look-alike layout (Logitech and Nintendo pads get those makers' usual
-  numbering, not tested here). A flight stick or a wheel is read as a pad
-  too; if one moves the camera by itself, turn generic pads off (below). If
-  yours comes out wrong, run `victory.exe pads` in a command prompt and
-  press each button: it shows the number each one sends. Then add a line
-  `VICTORY_PAD_BUTTONS=` to `%LOCALAPPDATA%\victory\victory-settings.txt`,
-  with the numbers for A,B,X,Y,LB,RB,LT,RT,View,Menu,LS,RS (A is the bottom
-  button). The default is `VICTORY_PAD_BUTTONS=3,2,4,1,5,6,7,8,9,10,11,12`.
-  `VICTORY_GENERIC_PADS=0` turns generic pads off (`VICTORY_DUALSENSE=0`
-  turns off only the PlayStation pads).
-- **F8** toggles vehicle camera auto-center bypass live (bypassed by default;
-  `VICTORY_VEHICLE_AUTO_CENTER=1` or **F1 > VEHICLE AUTO-CENTER** re-enables it).
-- **F9** manually toggles mouse cursor capture; **`[`** / **`]`** step mouse
-  sensitivity down/up by 15%.
-- **Native 1:1 mouse aiming & keyboard controls** (`VICTORY_NATIVE_MOUSE=1` by
-  default; `=0` falls back to `VICTORY_MOUSE_CAPTURE`):
-  - **Camera & menus**: raw mouse deltas drive 1:1 camera radians with native
-    ADS/zoom scaling, and automatically release/restore the cursor on the Pause
-    menu, Map, Shop/Modal UI, and the **F1** overlay (click back in to re-lock
-    without firing).
-  - **On foot / aircraft**: `WASD` move/pitch, `LMB` = RT (fire), `RMB` = LT
-    (aim), `MMB` / `H` / `Ctrl` = R3, `Shift` / `F` = L3, `Space` / `Enter` = A,
-    `R` / `Backspace` = B, `X` / `Y`, `Q` = LB, `E` = RB, `Esc` = Menu,
-    `Tab` = View, Arrow keys = D-pad (when no controller is attached, `IJKL` and
-    `Z`/`C` also drive the stand-in right stick and triggers).
-  - **Radial wheel (`Q`)**: moving the mouse selects sectors; scrolling the
-    mouse wheel cycles sub-slot items via `RT` / `LT` (`VICTORY_WHEEL_SCROLL_INVERT=1`
-    inverts wheel direction).
-  - **Driving (non-aircraft vehicles)**: `W` = RT (throttle), `S` = LT
-    (brake/reverse), `A`/`D` steer, `LShift`/`LCtrl` pitch forward/back
-    (bikes/boats), `Space` = A, `E` = RB (handbrake), `F` = L3 (horn), `MMB` = R3
-    (look behind), and when the radial wheel is closed `RMB` = LB / `LMB` = RB.
-  - **Tuning env vars**: `VICTORY_MOUSE_SENS` (default `0.0015`),
-    `VICTORY_MOUSE_INVERT_Y=1`, `VICTORY_WHEEL_SENS` (default `0.008`),
-    `VICTORY_WHEEL_SCROLL_INVERT=1`, `VICTORY_VEHICLE_AUTO_CENTER=1`,
-    `VICTORY_NATIVE_MOUSE=0`. With native aiming disabled, the existing
-    **F1 > MOUSE AND KEYBOARD** mode uses the custom keys and sensitivity in
-    `bindings.ini`.
+## 核心特性与本分支优化
 
-**Building it yourself instead**
+- **原生 DXR 1.1 硬件光线追踪（`VICTORY_HW_RT=1`）**：修复 DXIL `RayQuery` 矩阵操作码与 Committed 状态保护，强化 BLAS/TLAS 生命周期与延迟回收，支持在 RTX 显卡 RT Core 上直接执行硬件光追。
+- **32 GB 内存受控运行**：引入按需页文件/虚拟视图缓存、64 MiB GPU 复用的 `LOOSE_SPARE` 缓冲池与 `VICTORY_CARD_CPU_HEAP` 可分页镜像，在原生 `2560x1440` + HWRT 场景下可将进程峰值提交内存稳定控制在 **30 GB 以内**（实测约 `29.3–29.5 GB`），避免 32 GB 物理内存主机发生 OOM。
+- **刷新闪烁与可见性修复**：修复 `refresh_front` 与 `flush_one` 跨提交/跨写入边界的悬空同步缺陷，消除室外观景/窗口植被闪烁。
+- **CPU 提交与数据通路加速**：
+  - `HostList::close()` 并行构建 `DeferredSummary` 与 `non_refresh` 索引，大幅削减 `card_steps` 与 `run_deferred` 扫描开销；
+  - 拆分 `LIST_VIEWS_TEX_GEN` 与缓冲视图代号，扩大 `ListViews` 容量，避免纹理换出误清缓冲描述符缓存；
+  - `texture::digest` 采用 8 路 AES-NI 128 字节硬件哈希；
+  - `victory-formats` 集成 Zen 4/5 AVX-512 BCPack 与 XMA 解码加速；
+  - `VICTORY_SUBMIT_CORE_ALONE=1` 在双 CCD 3D V-Cache 处理器（如 Ryzen 9 7900X3D/7950X3D）上优先为 `victory-submit` 保留独立 V-Cache 物理核，同时释放其余全部物理核心供主程序与工作线程使用。
+- **NVIDIA DLSS 与多后端帧生成**：按需动态加载 NVIDIA Streamline（DLSS Super Resolution + RTX 40/50 DLSS Frame Generation 2x–6x）或 AMD FidelityFX FSR 3 帧生成（2x，支持 RTX 20/30 等无 DLSS FG 显卡）。
+- **开箱即用的控制与观测**：内置 **F1** 实时设置菜单、**F3** 帧率/提交/显存/内存监测面板、原生 1:1 键鼠视角控制与 Xbox / DualSense / 通用 HID 手柄支持。
 
-Install [Rust](https://rustup.rs) and the
-[Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
-with "Desktop development with C++", then in PowerShell:
+---
+
+## 运行环境要求
+
+| 项目 | 最低 / 推荐要求 |
+| --- | --- |
+| 操作系统 | Windows 10 (22H2，需拉取 D3D12 Agility SDK 以支持 SM 6.6) 或 **Windows 11 x64（推荐）** |
+| CPU | 支持 AVX2 的 64 位处理器（推荐 8 核以上 / 支持 AVX-512 或 3D V-Cache 处理器） |
+| 内存 | **32 GB 及以上**（建议配合 SSD 页面文件，32 GB 主机请开启内存优化参数） |
+| 显卡 | 支持 Direct3D 12 Shader Model 6.6 与 Mesh Shader（`D3D12_OPTIONS7`）的 **NVIDIA GeForce RTX 20/30/40/50 系列**（推荐 **RTX 4090 / 4090 D 24 GB**；DLSS 帧生成需 RTX 40+ 并开启 HAGS，3x–6x MFG 需 RTX 50） |
+| 存储 | 高速 NVMe SSD（用于着色器/管线缓存与目标内容读取） |
+| 编译工具（仅源码构建） | [Rust](https://rustup.rs)（工具链版本由 `rust-toolchain.toml` 自动固定）+ [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)（勾选“使用 C++ 的桌面开发”） |
+
+---
+
+## 预编译方式
+
+> **强烈建议**：将日志、着色器缓存和存档重定向到仓库外的独立高速盘目录（不要占用系统 C 盘，也**严禁**将缓存或目标文件放入本仓库目录内）：
+>
+> ```powershell
+> # 当前 PowerShell 会话生效
+> $env:VICTORY_HOME = 'D:\victory-data'
+> # 如需永久生效（设置后重开终端）
+> setx VICTORY_HOME "D:\victory-data"
+> ```
+>
+> 也可复制 `victory.example.toml` 为 `victory.toml`（已被 `.gitignore` 忽略），配置 `game_dir`、`cache_dir`、`data_dir`。所有路径必须位于仓库目录之外。
+
+### 1. 从源码编译 `victory.exe`
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
+git clone git@github.com:MrHuangJser/VIctory-4090.git
+cd VIctory-4090
+
+# 编译正式发布版（日常游玩与性能测试，输出到 target\release\victory.exe）
+cargo build --release --locked -p victory
+
+# 可选：编译诊断版（开启 DRED、抓帧回放、细粒度性能统计，输出到 target\diag\victory.exe）
+cargo build --locked --profile diag -p victory --features diagnostics
+```
+
+> 校验代码健康与资产合规（开发者推荐）：
+> ```powershell
+> cargo xtask policy
+> cargo clippy --workspace --all-targets --locked -- -D warnings
+> cargo test --workspace --locked
+> ```
+
+### 2. 获取第三方运行时 SDK（按需）
+
+由于许可证限制，本仓库不包含任何 NVIDIA、AMD 或 Microsoft 的闭源二进制 DLL；编译阶段也不依赖它们。运行时按需执行一次对应脚本即可从官方渠道拉取并校验哈希/签名：
+
+```powershell
+# 拉取 NVIDIA Streamline / DLSS / DLSS Frame Generation（约 70 MB → nvidia-sdk\）
 .\Get-NVIDIA-DLSS.cmd
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+
+# 按需：拉取 AMD FidelityFX FSR 3 帧生成 DLL（约 30 MB → amd-sdk\，适用于 RTX 20/30 或偏好 FSR 3）
+.\Get-AMD-FSR.cmd
+
+# 按需：仅 Windows 10 需要，拉取 Microsoft D3D12 Agility SDK（约 22 MB → target\release\D3D12\）
+.\Get-D3D12.cmd
 ```
 
-Put the path to **your** `game_scarlett_master.exe` in the last line. The
-first start builds the layer, which takes a few minutes.
+也可直接通过 `victory.exe` 内置命令拉取：`victory.exe get-dlss`、`victory.exe get-fsr`、`victory.exe get-d3d12`。
 
-**Starting it through Steam (controller support)**
+### 3. 离线预编译着色器与管线缓存
 
-Steam's *Add a Non-Steam Game* browser lists `.exe` files only, so
-`play-foxhound.ps1` cannot be picked there — and a game started outside Steam
-gets neither Steam's overlay nor Steam Input, which is what a Stadia controller
-needs (over Bluetooth it is a generic HID pad, not XInput, and Steam Input is
-what turns it into the virtual Xbox pad the title reads).
+每次**首次运行新版本、更新显卡驱动或修改着色器翻译开关**后，驱动编译新管线会造成明显卡顿。推荐提前离线预编译并写入内容寻址缓存：
 
-`scripts\play-foxhound.exe` is that script as a program Steam takes: it starts
-Windows PowerShell with `play-foxhound.ps1` beside it and hands every argument
-on, so the launch options are the script's own.
-
-1. Build it once (Rust is needed for this repository anyway):
-
-   ```powershell
-   scripts\build-steam-launcher.cmd
-   ```
-
-2. Steam, **Games → Add a Non-Steam Game → Browse** → the
-   `scripts\play-foxhound.exe` that step 1 built, then **Add Selected
-   Programs**. Rename it if you like (right-click, Properties).
-
-3. Right-click it, **Properties → Launch Options**, and put the path of **your
-   own** `game_scarlett_master.exe` there — nothing else:
-
-   ```
-   "D:\Games\MyDump\game_scarlett_master.exe"
-   ```
-
-   A first argument that is not a switch is taken as the title and gets `-Exe`
-   in front of it; the script's options work as well, e.g.
-   `"D:\Games\MyDump\game_scarlett_master.exe" -FrameGen -Dlss balanced`.
-   Or write the same lines into `scripts\play-args.txt` (one argument a line,
-   `#` for comments) and leave the launch options empty.
-
-   Switches the script takes through `-More` work here too, as `NAME=VALUE`
-   (a hashtable cannot be written on a command line): several of them
-   comma-separated, in one argument —
-   `-More VICTORY_GAMEPAD_LOG=1,VICTORY_AMBIENT=0.8`. `NAME=` unsets a switch.
-
-4. Controllers: Steam, **Settings → Controller** — turn on **Steam Input for
-   Xbox/PlayStation controllers** and **Generic Gamepad Configuration Support**
-   (a Stadia controller is a generic pad, so that second one is what makes
-   Steam Input answer for it). Start the game from Steam and, in its controller
-   settings, pick a gamepad template.
-
-   The game has to be started from Steam for this: Steam Input only reaches a
-   game Steam itself started. Pair the controller first (Stadia: hold
-   **Stadia** + **Y** until the light flashes; Windows, Settings, Bluetooth),
-   and check under Settings → Controller that Steam lists it.
-
-   If nothing answers in the game, start it once with
-   `... -More VICTORY_GAMEPAD_LOG=1`: the log
-   (`%LOCALAPPDATA%\victory\logs`, the file the console names on its `Log:`
-   line) then says, per pad slot, which XInput path answered and what the pad
-   sent, or that no pad answered it at all.
-
-   **F1's MOUSE AND KEYBOARD (`VICTORY_MNK=1`) turns the pad reader off
-   altogether** — the mouse and the keyboard stand in for the pad instead, and
-   then neither the Stadia controller nor Steam Input's virtual pad is read.
-   For a controller, switch MOUSE AND KEYBOARD off in F1 (the console line
-   `mouse/keyboard on: ...` at the start says when it is on).
-
-- The whole chain is what Steam started (its PowerShell, the script,
-  `victory.exe`, the title), so Steam counts the game as running and keeps its
-  overlay and Steam Input on it until the game window closes.
-- The F1 menu's saved settings stay where the script keeps them
-  (`victory-settings.txt` in this folder), because this runs the same script.
-- **Release download instead:** if `victory.exe` sits in your dump's folder, add
-  *that* to Steam with no launch options — started with no arguments it plays
-  the title beside it. Its switches are the built-in launcher's own, though,
-  and its F1 menu saves to `%LOCALAPPDATA%\victory\victory-settings.txt`.
-
-Options, requirements in full and the details are under
-[How to run it](#how-to-run-it).
-
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files **you** supply,
-tuned for **NVIDIA RTX** cards.
-
-> **This repository contains no game files, code or assets.** You need your
-> own legally obtained copy of the title. It is not affiliated with or endorsed
-> by the title's developer or publisher, nor by NVIDIA. See
-> [docs/asset-policy.md](docs/asset-policy.md).
-
-## Built from many projects, and from running every one of them
-
-This repository did not come from one place, and the base it stands on today
-is the end of a long comparison, not the start of the work.
-We built, ran and measured many projects on the same NVIDIA PC: Leonida,
-[Marvisak's VIctory](https://github.com/Marvisak/VIctory),
-[fxceless's fork](https://github.com/fxceless/victory-fork),
-[the 7900 XTX fork](https://github.com/avatarmanz/VIctory-7900XTX),
-[Belobug's](https://github.com/Belobug/VIctory-Belobug-AMD),
-[DexNom's](https://github.com/DexNom/VIctory),
-[CGBJ's cool_fox](https://github.com/codec-d/cool_fox), Kelvaroq's, Neptune,
-xcl (another layer for the same title) and then
-[foxhound](https://github.com/readmet3xt-lab/foxhound). On each we found what
-stopped it on an RTX card, fixed or worked around it, measured the result, and
-carried what we learned to the next. Every pull request sent here was built
-and run on the same card before it was merged. No single project got here
-alone, and choosing the base that runs best was only one result of that work.
-
-### What this fork brings
-
-Not one fix but a long line of them: days of work, much of it around the clock,
-across every one of those codebases, more than 300 measured runs on the same
-RTX PC, and each fault chased towards its cause before the next build. In rendering, in
-speed, in the picture and in simply being able to play it:
-
-**Rendering fixes**
-
-- **Draws no longer skipped on NVIDIA.** NVIDIA caps the view heap below what
-  the title asks for; thousands of draws a frame were dropped, the screen
-  rarely updated and the character jumped from place to place. The pool of
-  descriptor slots was reworked until almost none were.
-- **Menus, loading screens and subtitles on Series S**, black until then (the
-  interface plane laid over the game), and **faces that move** (their network
-  carried through as integers): ported from fxceless's pull requests 1189 and
-  927 and made to work on this card.
-- **The intro video without flicker**: its frames came out of order.
-- **Black blobs gone**: a single bad number from a shader, spread by blur and
-  the upscaler into patches on faces and in the air, is caught where it is
-  written.
-- **White, hazy rooms explained and tamed**: the title's ray tracing was
-  running with its structure builder off, so every ray missed. Which passes
-  can be left out without filling the picture with rainbow glitter was worked
-  out pass by pass.
-- **The ray-tracing structure builder running on NVIDIA**, on CGBJ's renderer:
-  the draws dropped for it went from thousands a frame to one.
-- **White-outs with black holes further into the game** followed up in frames
-  captured in play: thousands of draws a frame were being dropped there for
-  that same missing structure.
-
-**Speed**
-
-- **Memory compares moved to the card**: 11 to about 22 frames a second on the
-  base of the time.
-- **Settings measured, not guessed**: one switch at a time, on the same scene,
-  run after run.
-- **The base itself chosen by measurement**: the same rooms went from 15-17
-  frames a second to 26-30, at a higher resolution.
-- **The 30 frames a second were the title's own frame interval**, not the
-  layer's limit: found, and lifted.
-
-**Picture and frames**
-
-- **DLSS in place of the title's upscaler**, with its model and mode to choose.
-- **DLSS frame generation with up to six frames shown for each one rendered**,
-  switched and changed while playing, without a restart, once it was on at the
-  start or made ready with `-FrameGenReady` (foxhound's is 2x, set at the start). By Streamline's own count it shows exactly 2, 4 and 6.
-- **Why frame generation showed nothing on a full 12 GB card**, found and
-  fixed: the card's memory is now shared out so that it has room.
-- **The frame rate at the top left of the picture**: frames rendered a second
-  and, with frame generation, frames shown (`FPS: 28.4  FG: 170.4`).
-
-**Playing it**
-
-- **The F1 settings menu**, in every build: DLSS, frame generation, frame rate
-  cap, console profile, picture size, the light estimates and the main speed
-  switches, saved to `victory-settings.txt` and applied at the next start
-  ("SAVE AND RESTART NOW" does that for you, "SAVE AND CLOSE GAME" saves and
-  closes the game; lines marked LIVE change at once).
-- **The F3 stats panel**, in every build: frame rate and frame time, frames
-  shown with frame generation, draws, how busy the GPU and the submitting
-  thread are, copies, RAM and VRAM. The menu switches it too.
-- **Open water without dark blocks.** Two of the title's water light programs
-  run on 32-lane cards only in a form that left whole tiles of the sea dark
-  (around boats, along shores, under bridges) and cost about 15 ms of the
-  card a frame. They are left out there: no blocks and 30 fps instead of 25
-  on the first boat ride (RTX 5070), with water that is darker and bluer.
-  WATER LIGHT in the menu (`VICTORY_WATER_LIGHT=1`) runs them again.
-  `--set VICTORY_WATER_VOLUME_PORTALS=1` separately enables an experimental
-  lowering for the volume-portals compute shader on 32-lane hosts. An explicit
-  `VICTORY_WAVE_WIDE` setting takes precedence.
-- **The screen stays on with a pad in hand.** The title's pad input arrives
-  through GameInput's synthetic pad, which the system's activity timer never
-  counts, so Windows turned the picture off mid-session on its display
-  timeout. A display and sleep request is now held for the whole run
-  (`VICTORY_KEEP_AWAKE=0` leaves the power plan alone).
-- **One command to play**: the launcher builds the layer the first time and
-  applies what the menu saved.
-- **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
-  70 MB, taken out of NVIDIA's 263 MB release without downloading the rest.
-  NVIDIA's licence does not let a repository carry them, so they come from
-  NVIDIA.
-
-**Tested, not assumed**
-
-- Every pull request sent here was read line by line and, where it touched the
-  game, built and run on this card before it was merged: ten so far.
-
-Where each of these is today: this fork's own code in this tree is the F1
-menu, the stats panel in every build, the water light switch, frame
-generation from 2x to 6x with its live switching and memory handling, the
-lifted frame rate cap, the frame rate line, the launcher and the NVIDIA file
-fetcher. The foxhound line carries the descriptor slots, the
-compares on the card, the interface plane and the face network in its own
-form. The black-blob scrub, the graphics card picker and the ray-tracing
-builder path are in this repository's history, and come over as this base
-turns out to need them.
-
-### The base since 2026-11-26: foxhound
-
-On 2026-11-26 this fork moved onto
-[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)
-(`02fc18a`, GPL-3.0-or-later). On the same PC it ran the same rooms at close to
-twice the frame rate of what this fork had, at a higher resolution, so its
-tree is now this one's, with its history kept, and this fork's own additions
-are on top. What foxhound is and how it got there is in its own README, kept as
-[docs/README-foxhound.md](docs/README-foxhound.md); its measurements are in
-[docs/findings.md](docs/findings.md).
-
-What foxhound brings:
-
-- the Series X profile at a native 2560x1440;
-- DLSS Super Resolution and DLSS Frame Generation through NVIDIA Streamline,
-  loaded when the game runs (nothing of NVIDIA's is needed to build);
-- an estimate of indirect light and of reflections in place of the title's ray
-  tracing, and fewer stalls at scene cuts.
-
-What this fork has on top of it is under
-[What this fork brings](#what-this-fork-brings) above.
-
-## Where it stands
-
-Tested on one PC: Windows 11, Ryzen 7 9800X3D, 64 GB RAM, **GeForce RTX 5070
-12 GB**; the title's Xbox Series build v1.0.2.1, Series X profile, 2560x1440
-output, DLSS Quality. Frame rates are the layer's own count, in the opening
-rooms.
-
-| | |
-|---|---|
-| Opening rooms | mostly 26-30 frames a second rendered (33-38 ms a frame) |
-| Frame generation | 2x to 6x on top of that: by Streamline's own count, exactly 2, 4 and 6 frames shown for each one rendered |
-| Device losses, crashes | none in the measured runs |
-| Before this base (Series S, 720p to 1080p by DLSS) | 15-17 frames a second in the same rooms |
-
-foxhound's own measurements, on an RTX 4070 SUPER, are in its README.
-
-What is known to be wrong:
-
-- **No ray tracing.** The title's own is off (`VICTORY_BVH_BUILDER=1`, or the
-  menu's RAY TRACING, turns it on: slow and with a broken picture on this
-  base). An estimate stands in for indirect light and reflections.
-- **Frame generation needs room in the card's memory.** The layer fills the
-  card with textures up to its budget; with frame generation on from the start
-  the launcher holds a fifth of the budget back (a little less while it is only
-  ready), so a few more textures can come late. Switched on from the menu on a
-  full 12 GB card it can still say that memory is past the budget; it then
-  runs, perhaps unevenly.
-- **Frames are only generated while the game's window has the focus**, and
-  about a second passes after a change before they come.
-- **The first run of every new build stutters** while the driver compiles
-  pipelines (foxhound's README, *Warming up*, says how to make them ahead).
-- "SAVE AND RESTART NOW" can leave the old game's process behind without a
-  window; it goes when the PC restarts.
-- What foxhound lists as wrong (the heat-haze pass left out, hitches in
-  cutscenes) applies here too.
-
-## How to run it
-
-You need Windows 10 or 11 (x64), a CPU with AVX2, 32 GB of RAM or more, an
-SSD, an NVIDIA GeForce RTX card with a recent driver (RTX 40 or later for frame
-generation, with hardware-accelerated GPU scheduling on; more than 2x needs an
-RTX 50), [Rust](https://rustup.rs) (the toolchain is pinned), the Visual Studio
-Build Tools with "Desktop development with C++", and **your own dump** of the
-title's Xbox Series build v1.0.2.1 (the folder with
-`game_scarlett_master.exe`).
-
-The translated shaders need a D3D12 runtime and GPU driver that support Shader
-Model 6.6 with directly indexed descriptor heaps. Parts of the world drawn with
-mesh shaders also require GPU support (`D3D12_OPTIONS7`). GeForce RTX 20 series
-and later have this feature. GeForce GTX 10 series cards lack it even with the
-Agility SDK installed.
+#### 方法 A：通过 PowerShell 脚本一键预编译（推荐，自动带入当前启动开关）
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
-copy victory.example.toml victory.toml      # then set game_dir to your dump's folder, outside this one
-.\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
-.\Get-D3D12.cmd                              # once, Windows 10 only: Microsoft's newer Direct3D 12 runtime, about 22 MB
-scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+# 仅离线预编译着色器 + 历史运行过的管线，完成后自动退出（不启动窗口）
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -PreloadOnly
+
+# 预编译全部已知管线（覆盖最全面，首次耗时较长，支持中断后断点续传）
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -PreloadOnly -PreloadAll
+
+# 如同时使用硬件光追，请加上 -HwRt 确保按 HWRT 对应的开关生成缓存
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -HwRt -PreloadOnly
+
+# 预编译完成后直接进入运行
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -Preload
+
+# 仅重新预热历史运行记录过的管线（换驱动后极速恢复）
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -WarmUsed
 ```
 
-The first start builds the layer (a few minutes). `Get-NVIDIA-DLSS.cmd` gets
-NVIDIA's files from
-[NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline) into
-`nvidia-sdk\` (git-ignored). They are NVIDIA's, under NVIDIA's licences, which
-are saved beside them; this repository does not carry them and may not. Nothing
-is downloaded unless you run that file; `VICTORY_STREAMLINE_DIR` names another
-folder if you have the Streamline SDK already.
+#### 方法 B：使用 `victory.exe` 独立 CLI 预编译
 
-`scripts\play-nvidia.ps1` is `scripts\play-foxhound.ps1` under the name this
-fork has always had; its options:
+```powershell
+# 1. 离线将 RDNA2/GFX10 着色器全部转译为 PC DXIL 并写入 cache_dir
+.\target\release\victory.exe shaders 'D:\MyContent' --jobs 16
 
-| Option | What |
-|---|---|
-| *(none)* | Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation ready but off |
-| `-FrameGen`, `-FrameGenX 4` | frame generation on from the start, 2 to 6 frames shown for each one rendered |
-| `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
-| `-Fps 60` | a frame rate cap (30 is the title's own) |
-| `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
-| `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
-| `-FrameGenReady` | frame generation made ready but off, so the F1 menu can switch it while playing (costs frame rate: ready, frames go through Streamline's swap chain; without it, a change in F1 takes effect at the next start) |
-| `-FgType auto` / `dlss` / `fsr` | which frame generation (see the top of this page); FSR 3's DLLs from `VICTORY_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
-| `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with a progress window over the title's own splash screen: the step, how far it is, about how long is left, and Skip (or Esc) to start the game at once |
-| `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\victory\splash`) / the preload's progress in the console only |
-| `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
-| `-More @{VICTORY_X='1'}`, `-More VICTORY_X=1` | add or override any switch (the second form where a hashtable cannot be written: Steam's launch options, `play-args.txt`) |
+# 2. 根据历史记录的管线清单预编译 D3D12 驱动 PSO 缓存（--used 仅预热实际绘制过的管线）
+.\target\release\victory.exe warm --used --jobs 12
 
-The script reads F1 settings from `victory-settings.txt` in `VICTORY_HOME`
-when set, or in the repository folder by default. Rename that file to restore
-the script defaults. To switch to full screen, start the game and run
-`.\scripts\fullscreen.ps1` in another window. Alt+Enter toggles borderless
-full screen; exclusive full screen isn't used. The launcher prints its
-log path at startup. Run `victory.exe config` to see the active save directory.
+# 3. 组合命令：依次执行 shaders + warm（等价于脚本的 -PreloadOnly）
+.\target\release\victory.exe preload 'D:\MyContent' --used --jobs 12
+# 或预热全部已知管线：
+.\target\release\victory.exe preload 'D:\MyContent' --all --jobs 12
 
-`Play-MyRig.cmd` (`scripts\play-rig.ps1`) is a wrapper around `victory.exe play`
-that checks the PC first (commit room, a game process left behind, fast and slow
-cores, the card's memory) and picks the settings for it. Its `-Summary` turns a
-run's log into frame rate, stalls and memory numbers, so settings can be compared.
-See [docs/rig-launcher.md](docs/rig-launcher.md).
+# 4. 开发者验证：使用 dxil.dll 校验转译产物的 DXIL 合法性
+.\target\release\victory.exe translate 'D:\MyContent' --validate --jobs 16
 
-If the menu works but loading a scene closes the game, see the
-[Windows memory troubleshooting guide](docs/windows-memory.md). It shows how
-to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
+# 5. 清空着色器与管线缓存（保留设置、存档与日志）
+.\target\release\victory.exe clear-shaders
+```
 
-## How it works, and the findings
+> **提示**：预编译缓存按翻译器指纹、显卡与驱动版本隔离；如仅需释放空间或排查异常，可执行 `victory.exe clear-shaders`（或在 F1 菜单选择 `CLEAR SHADER CACHE`）。
 
-- [docs/README-foxhound.md](docs/README-foxhound.md): foxhound's own README
-  (set-up by hand, warming up, its switches).
-- [docs/troubleshooting.md](docs/troubleshooting.md): common errors and what
-  to do about them.
-- [docs/architecture.md](docs/architecture.md): the layer's parts.
-- [docs/findings.md](docs/findings.md): measurements behind the choices.
-- [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
-- [docs/linux-proton.md](docs/linux-proton.md): building on Linux and first
-  runs under Proton (experimental).
-- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing
-  and the light estimate.
-- [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this
-  repository.
-- [docs/crash-addresses.md](docs/crash-addresses.md): the stops seen most often,
-  by their address in `crashes.log`, with what is known of each.
+---
 
-## Credits
+## 启动方式
 
-A tree of other people's work with a little on top; the history is kept.
+> 请在**普通权限**终端窗口中运行，勿以管理员权限盲目启动，避免路径与输入权限异常。
 
-- **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
-  readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**,
-  **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**,
-  **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)**,
-  **[DexNom/VIctory](https://github.com/DexNom/VIctory)**,
-  **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**
-  and the others foxhound's README names.
-- Everyone who sent pull requests to this fork before the move; that work is
-  in the history, on the branch that was `main` until then.
-- Testing save sharing (F1 > EXPORT SAVE / IMPORT SAVE) with their own saves, in
-  [discussion #520](https://github.com/trustno1-coder/VIctory-NVIDIA/discussions/520):
-  [DueTonight](https://github.com/DueTonight) and
-  [mikan123pro](https://github.com/mikan123pro).
-- NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time
-  from a folder you supply.
-- Much of this fork's code was written with
-  [Claude Code](https://claude.com/claude-code).
+### 方式一：PowerShell 主力启动脚本（推荐）
 
-## License
+`scripts\play-foxhound.ps1`（与 `scripts\play-nvidia.ps1` 为同一启动器）是功能最全的启动入口，若尚未编译 `victory.exe` 会在首次运行时自动触发 `cargo build`：
 
-GPL-3.0-or-later, as VIctory and foxhound. See [LICENSE](LICENSE); the one file
-that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+```powershell
+# 1. 默认启动：Series X 配置，原生 2560x1440，DLSS Quality，不锁帧
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe'
+
+# 2. 开启 DLSS 质量 + DLSS 帧生成（RTX 40 支持 2x；RTX 50 支持 2x-6x）
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -Dlss quality -FrameGen -FrameGenX 2
+
+# 3. 原生 1440p + 硬件光线追踪（DXR 1.1），关闭 DLSS（纯原生画质）
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -Res 1440 -Dlss off -HwRt
+
+# 4. RTX 4090 / 32 GB RAM + 3D V-Cache 推荐高性能原生 HWRT 启动命令
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -Res 1440 -Dlss off -HwRt -NoMenu -More @{
+    VICTORY_SUBMIT_SPLIT      = '1'
+    VICTORY_OFF_LINE          = '1'
+    VICTORY_ASK_FIRST         = '1'
+    VICTORY_SWEEP_AHEAD       = '1'
+    VICTORY_TABLE_SAME        = '1'
+    VICTORY_INDIRECT_BATCH    = '3'
+    VICTORY_CARD_STEPS_JOIN   = '256'
+    VICTORY_PLACED_FILLS      = '1'
+    VICTORY_NARROW_BARRIERS   = '1'
+    VICTORY_LAND_SKIP         = '1'
+    VICTORY_SEND_BAR          = '1'
+    VICTORY_SNAP_BESIDE       = '1'
+    VICTORY_WC_BAR            = '1'
+    VICTORY_WINDOWS_BAR_MB    = '6144'
+    VICTORY_CARD_CPU_HEAP     = '1'
+    VICTORY_WINDOW_KB         = '1024'
+    VICTORY_WINDOW_TAILS      = '1'
+    VICTORY_WAIT_SPIN         = '250'
+    VICTORY_THIN_COALESCE     = '1'
+    VICTORY_DUE_INDEX         = '1'
+    VICTORY_CLOSE_LEAN        = '2'
+    VICTORY_HW_RT_TUNE_FLAGS  = '1'
+    VICTORY_SUBMIT_CORE_ALONE = '1'
+    VICTORY_THIN_THREADS      = '8'
+}
+
+# 5. Series S 轻量配置（内部 1280x720，更低显存占用）
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -SeriesS -Dlss balanced
+```
+
+### 方式二：32 GB 内存 + 硬件光追专用脚本
+
+`scripts\play-memory-rt.ps1` 封装了 `play-foxhound.ps1`，默认开启硬件 DXR 光追与文件映射分页内存控制（未设置 `VICTORY_HOME` 时默认写入 `%LOCALAPPDATA%\victory\memory-rt`）：
+
+```powershell
+# 默认：Series X 4K 输出 + DLSS Performance + 2x 帧生成 + HWRT + 内存优化
+.\scripts\play-memory-rt.ps1 -Exe 'D:\MyContent\target.exe'
+
+# 原生 1440p + 关闭 DLSS/帧生成 + 保留 HWRT 与内存优化
+.\scripts\play-memory-rt.ps1 -Exe 'D:\MyContent\target.exe' -Res 1440 -Dlss off -NoFrameGen
+
+# 诊断模式（使用 diag 构建 + DRED 设备丢失面包屑定位）
+.\scripts\play-memory-rt.ps1 -Exe 'D:\MyContent\target.exe' -Dred
+```
+
+### 方式三：一键批处理启动器
+
+- **`PLAY_FRAMEGEN.cmd`**：交互式 1–6 模式菜单（自动查找目标目录或读取仓库内 `game_dir.txt`，自动校验备份存档与拉取 SDK）。
+  - `PLAY_FRAMEGEN.cmd check`：仅检查环境与路径是否就绪。
+  - `PLAY_FRAMEGEN.cmd 1`：直接以模式 1（Series X 1440p + DLSS Quality + 帧生成）启动。
+- **`Play-MyRig.cmd`**（调用 `scripts\play-rig.ps1`）：自动检测本机提交内存、CPU 拓扑与显存并匹配参数；传入 `-Summary` 可直接解析日志输出帧率、卡顿与内存摘要。
+
+### 方式四：单文件 `victory.exe` / CLI 直接运行
+
+```powershell
+# 1. 将 target\release\victory.exe 复制到目标目录中双击（等价于 victory.exe play）
+# 2. 或在命令行显式运行：
+.\target\release\victory.exe play --exe 'D:\MyContent\target.exe'
+
+# 3. 底层原始启动（无预设包装，适合精细调试）：
+.\target\release\victory.exe run 'D:\MyContent\target.exe' --console series-x --execute
+
+# 4. 查看当前生效的缓存/存档/数据目录配置：
+.\target\release\victory.exe config
+```
+
+### 方式五：通过 Steam 启动（手柄 / Steam Input）
+
+若需要 Steam 覆盖层或 Steam Input 虚拟手柄映射：
+
+1. 编译 Steam 包装器：`scripts\build-steam-launcher.cmd`（生成 `scripts\play-foxhound.exe`）；
+2. 在 Steam 中选择 **添加非 Steam 游戏 → 浏览**，选中 `scripts\play-foxhound.exe`；
+3. 在属性 → 启动选项中填入目标路径及参数，例如：
+   ```text
+   "D:\MyContent\target.exe" -HwRt -Dlss quality -FrameGen
+   ```
+   （也可写入 `scripts\play-args.txt`，每行一个参数；传递多个环境变量用逗号分隔：`-More VICTORY_GAMEPAD_LOG=1,VICTORY_AMBIENT=0`）。
+
+---
+
+## 启动参数与环境变量参考
+
+### `play-foxhound.ps1` / `play-nvidia.ps1` 参数
+
+| 参数 | 可选值 / 默认值 | 说明 |
+| --- | --- | --- |
+| `-Exe <路径>` | **必填** | 用户自备目标可执行文件的完整路径 |
+| `-Build` | `release`（默认） / `diag` | 选择发布版或诊断版 `victory.exe`（`diag` 包含抓帧、时间线与 DRED 能力但略慢） |
+| `-SeriesS` | 开关（默认关闭） | 切换为 Series S 配置文件（内部 1280x720，资源占用更低） |
+| `-Res` | `1440`（默认） / `1080to1440` / `4k` | Series X 分辨率模式：原生 `2560x1440` / 内部 `1080p` 放大至 `1440p` / 原生 `3840x2160` |
+| `-Dlss` | `quality`（默认） / `off` / `dlaa` / `balanced` / `performance` / `ultraperformance` | DLSS 超分辨率档位；`off` 为关闭 DLSS（使用原始渲染/原生放大） |
+| `-HwRt` | 开关（默认关闭） | 开启原生 DXR 1.1 硬件光线追踪（`VICTORY_HW_RT=1`，同时关闭近似环境光 `VICTORY_AMBIENT=0`） |
+| `-FrameGen` | 开关（默认关闭） | 启动时即开启帧生成（需同时开启 DLSS） |
+| `-FrameGenX` | `2`–`6`（默认 `2`） | 帧生成倍率（RTX 40 原生最高 `2`；`3`–`6` 需 RTX 50） |
+| `-FrameGenReady` | 开关（默认关闭） | 启动时初始化 Streamline 交换链但不输出插帧，便于在 F1 菜单内热切换（会略有帧率代价） |
+| `-FgType` | `auto`（默认） / `dlss` / `fsr` | 选择帧生成后端：`auto` 在 RTX 40/50 用 DLSS FG、旧卡回退 AMD FSR 3；`fsr` 强制 FSR 3（最高 2x） |
+| `-Fps` | `1`–`1000`（默认 `1000`） | 目标帧率上限；`1000` 表示解除帧率限制（并自动同步模拟步长），`30` 为主机原生速率 |
+| `-FixedStep` | 开关（默认关闭） | 仅修改框架时钟（`VICTORY_FRAME_INTERVAL_US`）而不修改模拟步长 |
+| `-Preload` | 开关 | 启动前执行 `victory preload` 预编译着色器与管线，完成后自动进入运行 |
+| `-PreloadOnly` | 开关 | 仅执行预编译并退出，不启动主程序 |
+| `-PreloadAll` | 开关 | 与 `-Preload` / `-PreloadOnly` 联用，预热全部已知管线（而不只是历史绘制过的管线） |
+| `-WarmUsed` | 开关 | 仅运行 `victory warm --used` 预热历史用到的管线并退出 |
+| `-Splash <文件或URL>` / `-NoPreloadWindow` | 字符串 / 开关 | 自定义预编译进度窗口背景图 / 关闭图形进度窗仅在控制台输出 |
+| `-NoMenu` | 开关 | 忽略 `victory-settings.txt` 中 F1 菜单保存的配置，严格使用本次命令行参数（适合 A/B 基准测试） |
+| `-More` | Hashtable 或 `NAME=VAL,...` | 追加或覆盖任意 `VICTORY_*` 环境变量；留空值（`NAME=`）可清除该开关 |
+
+### `play-memory-rt.ps1` 专属参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `-NoHwRt` | 关闭硬件光线追踪（用于 A/B 对照） |
+| `-NoMemory` | 关闭文件映射分页与自适应视图缓存策略（用于 A/B 对照） |
+| `-Dred` | 自动切换到 `diag` 构建并开启 `VICTORY_D3D12_DRED=1` 与同步日志，用于定位 GPU 设备丢失 |
+| `-NoRtEvict` | 禁用 HWRT 空闲结构驱逐（`VICTORY_HW_RT_EVICT=0`） |
+| `-RtCheck` | 开启 BLAS/TLAS 生命周期自检（`VICTORY_HW_RT_CHECK=1`） |
+| `-SubmitSplit` | 开启双线程提交准备/发送分离（`VICTORY_SUBMIT_SPLIT=1`） |
+| `-PortConstants` | 开启 32 位原地常量堆（实验项，硬件光追下默认关闭） |
+| `-NoCardStepsJoin` | 禁用常量环 GPU→GPU 拷贝合并 |
+
+### `victory.exe` 核心子命令
+
+| 子命令 | 用途 |
+| --- | --- |
+| `victory play` | 以内置预设启动当前目录或指定路径的目标程序（双击 `victory.exe` 的默认动作） |
+| `victory run <exe> --execute [--console series-x\|series-s]` | 准备、映射、绑定并执行目标程序 |
+| `victory preload [paths...] [--used \| --all] [--jobs N]` | 离线转译着色器并预编译 D3D12 驱动管线缓存 |
+| `victory shaders [paths...] [--jobs N]` | 仅离线转译着色器至内容寻址缓存 |
+| `victory warm [--used] [--jobs N] [--limit N] [--again]` | 根据管线记录表预热驱动 PSO 缓存 |
+| `victory translate [paths...] [--validate] [--pipelines] [--jobs N]` | 批量测试着色器转译并用 `dxil.dll` 验证 |
+| `victory clear-shaders` | 清除已生成的着色器与管线缓存 |
+| `victory config` | 打印并校验当前生效的目录配置（`VICTORY_HOME` / `victory.toml`） |
+| `victory get-dlss` / `get-fsr` / `get-d3d12` / `get-mfg` | 按需从官方上游拉取并校验运行时组件 |
+| `victory upscaler-check [--validate] [--validate-framegen]` | 脱离目标程序单独验证本机 DLSS / Frame Generation 工作状态 |
+| `victory pads [--seconds N]` | 实时打印已连接手柄与按键编号，辅助配置 `VICTORY_PAD_BUTTONS` |
+| `victory inspect <file>` / `victory census` | 检查 PE 镜像结构、导入表与 HLE 覆盖率 |
+
+### 常用 `VICTORY_*` 环境变量开关
+
+> 所有 `VICTORY_*` 开关在启动时读取一次并缓存（标有 `LIVE` 的 F1 菜单项除外）。
+
+| 分类 | 环境变量 | 推荐 / 典型值 | 说明 |
+| --- | --- | --- | --- |
+| **目录与显卡** | `VICTORY_HOME` | `D:\victory-data` | 统一指定日志、缓存、存档与配置的根目录（必须在仓库外） |
+| | `VICTORY_CONFIG` | `D:\victory-data\victory.toml` | 指定自定义配置文件路径 |
+| | `VICTORY_CACHE_DIR` / `VICTORY_DATA_DIR` / `VICTORY_GAME_DIR` | 绝对路径 | 分别覆盖着色器缓存、存档数据与目标文件目录 |
+| | `VICTORY_ADAPTER` | `RTX 4090` | 多显卡环境下按名称子串指定 GPU 适配器 |
+| **画质与光追** | `VICTORY_NATIVE_1440P` / `VICTORY_RENDER_1080P` | `1` | 原生 2560x1440 / 1080p 渲染放大至 1440p |
+| | `VICTORY_HW_RT` / `VICTORY_AMBIENT` | `1` / `0` | 开启 DXR 1.1 硬件光追并关闭假环境光近似 |
+| | `VICTORY_DLSS` / `VICTORY_DLSS_MODE` | `1` / `quality` | 开启 DLSS 及档位（`dlaa` / `quality` / `balanced` / `performance` / `ultraperformance`） |
+| | `VICTORY_FRAMEGEN` / `VICTORY_FRAMEGEN_X` | `1` / `2`–`6` | 开启 DLSS 帧生成及倍率 |
+| | `VICTORY_FSR_FRAMEGEN` | `1` | 开启 AMD FSR 3 帧生成（2x） |
+| | `VICTORY_FRAME_INTERVAL_MS` / `VICTORY_TITLE_FPS` | `0` / `59` | 解除 30 FPS 间隔限制并同步模拟帧率 |
+| **内存与性能** | `VICTORY_CARD_CPU_HEAP` | `1` | 将双侧 Shadow CPU 镜像放入可分页进程内存，大幅降低 32 GB 主机内存压力 |
+| | `VICTORY_FILE_BACKED_PAGES` / `VICTORY_SHADOW_FILE` | `native` / `1` | 启用文件支持物理页与稀疏文件镜像（低内存/大场景防 OOM） |
+| | `VICTORY_WINDOW_KB` / `VICTORY_WINDOW_TAILS` | `1024` / `1` | 使用 1 MiB 窗口粒度与尾部切分，显著缩减虚拟内存占用 |
+| | `VICTORY_WC_BAR` / `VICTORY_SEND_BAR` / `VICTORY_WINDOWS_BAR_MB` | `1` / `1` / `6144` | 利用 RTX 4090 大容量 ReBAR / `GPU_UPLOAD` 显存加速写入与上传 |
+| | `VICTORY_SUBMIT_SPLIT` / `VICTORY_ASK_FIRST` / `VICTORY_CARD_STEPS` | `1` / `1` / `2` | 异步提交拆分、写监视并行预询问、GPU 端常量环直拷 |
+| | `VICTORY_SUBMIT_CORE_ALONE` / `VICTORY_THIN_THREADS` | `1` / `8` | 7900X3D/7950X3D 为提交线程保留独立 V-Cache 物理核 + 8 线程命令列表转译 |
+| | `VICTORY_WAIT_SPIN` | `250` | 工作线程池短自旋等待（微秒），减少提交线程唤醒抖动 |
+| **输入与调试** | `VICTORY_NATIVE_MOUSE` / `VICTORY_MOUSE_SENS` | `1` / `0.0015` | 原生 1:1 鼠标视角控制与灵敏度 |
+| | `VICTORY_MENU_PAD` | `menu` 或 `1` | 允许手柄十字键操作 F1 菜单（`1` 额外支持 `L3+R3` 呼出） |
+| | `VICTORY_KEEP_AWAKE` | `1`（默认） / `0` | 防止仅用手柄游玩时 Windows 自动息屏 |
+| | `VICTORY_D3D12_DRED` / `VICTORY_LOG` | `1` / `info` | 开启 D3D12 DRED 崩溃诊断（需 `diag` 构建）与日志级别 |
+
+---
+
+## 运行内快捷键与交互说明
+
+| 按键 | 功能 |
+| --- | --- |
+| **F1** | 打开/关闭内置设置菜单（方向键选择、`Enter` 确认，设置保存在 `victory-settings.txt`） |
+| **F3** | 显示/隐藏实时性能与内存统计面板（FPS、帧生成倍率、提交耗时、GPU 占用、内存/显存） |
+| **F8** | 实时切换载具视角自动回正绕过 |
+| **F9** | 手动切换鼠标光标捕获 |
+| **`[` / `]`** | 实时降低 / 提高 15% 鼠标灵敏度 |
+| **`Alt + Enter`** | 切换无边框全屏（不使用独占全屏） |
+
+---
+
+## 延伸文档
+
+- [docs/architecture.md](docs/architecture.md)：跨 crate 架构与数据流总览
+- [docs/asset-policy.md](docs/asset-policy.md)：第一准则——零游戏资产仓库策略与静态检查规则
+- [docs/dlss.md](docs/dlss.md)：DLSS、帧生成与 Streamline 详细开关说明
+- [docs/memory-rt-journal.md](docs/memory-rt-journal.md)：本分支 32 GB 内存优化、DXR 硬件光追与性能迭代实验日志
+- [docs/troubleshooting.md](docs/troubleshooting.md)：常见报错与排查指引
+- [docs/windows-memory.md](docs/windows-memory.md)：32 GB 内存 / 8 GB 显存系统排查指南
+- [docs/README-foxhound.md](docs/README-foxhound.md) / [docs/findings.md](docs/findings.md)：上游 foxhound 原版说明与历史实测数据
+
+---
+
+## 上游项目与社区致谢
+
+本项目站在大量优秀开源工作与社区贡献者的肩膀上，保留完整 Git 提交历史，在此向以下所有上游项目与贡献者致以诚挚感谢：
+
+- **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)**（Marvisak 及全体贡献者）：奠定了加载器、HLE 运行时服务、Direct3D 12 后端与 RDNA2→DXIL 着色器重编译器的核心架构。
+- **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)**：提供了高性能 NVIDIA 基底、Series X 1440p 路径、Streamline/DLSS 集成以及大量关键架构重构。
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**：提供了 Windows NVIDIA 生态封装、F1 菜单、F3 统计面板、多倍帧生成、一键启动器与持续 PR 验证。
+- **[dakisback2/VIctory-Nvidia-Linux](https://github.com/dakisback2/VIctory-Nvidia-Linux)** 与 **[Leslie-d-a/VIctory-NVIDIA-HWRT](https://github.com/Leslie-d-a/VIctory-NVIDIA-HWRT)**：提供了原生 DXR 1.1 硬件光追、着色器优化、AVX-512 格式解码与大量 CPU/GPU/内存优化思路及参考实现。
+- 社区姊妹分支与先驱项目：**[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**、**[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**、**[codec-d/cool_fox](https://github.com/codec-d/cool_fox)**、**[DexNom/VIctory](https://github.com/DexNom/VIctory)**、**[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)** 及各上游 PR / Issue 贡献者。
+- 第三方运行时技术栈（均归各自厂商所有，未包含在本仓库内，运行时由用户按官方许可自行获取）：
+  - **NVIDIA Streamline / DLSS / Reflex**（NVIDIA Corporation）
+  - **AMD FidelityFX SDK / FSR 3**（Advanced Micro Devices, Inc.）
+  - **Microsoft DirectX 12 Agility SDK & DirectX Shader Compiler (DXC)**（Microsoft Corporation）
+
+---
+
+## 版权声明与法律风险规避
+
+请在使用、编译、分发或二次开发本项目前仔细阅读并严格遵守以下声明：
+
+1. **零受版权保护内容政策（Rule #1）**：
+   - 本仓库仅包含开源兼容层源代码、构建脚本与技术文档。
+   - 本仓库及任何构建/发布产物**绝不包含、不托管、不分发**任何受版权保护的游戏可执行文件、加密密钥、固件、模型、纹理、音频、视频、文本、着色器转储、反汇编代码或运行截图。
+   - 仓库通过 `.githooks` 与 `cargo xtask policy` 对文件类型、体积、二进制魔数与长十六进制/Base64 片段进行强制静态校验（详见 [docs/asset-policy.md](docs/asset-policy.md)）。
+2. **合法来源与独立研究用途**：
+   - 本项目仅供**软件互操作性、图形 API（D3D12 / DXR）转译、着色器编译技术与系统性能优化的学术学习与技术研究**之用。
+   - 用户必须自行合法持有目标软件副本，且不得借助本项目规避任何合法的版权保护措施或从事任何侵犯知识产权的行为。项目维护者不提供、亦不会协助获取任何受版权保护的文件。
+3. **第三方闭源 SDK 隔离**：
+   - 本仓库不随源码分发 NVIDIA（Streamline / DLSS）、AMD（FidelityFX FSR 3）、Microsoft（Agility SDK `D3D12Core.dll`）或第三方 Mod 的二进制文件。用户通过附带脚本自行从对应官方仓库下载上述组件时，须自行阅读并遵守各厂商对应的最终用户许可协议（EULA）。
+4. **无隶属与商标声明**：
+   - 本项目为独立开源项目，与任何游戏发行商、开发商、Microsoft / Xbox、NVIDIA、AMD 或任何其他硬件/软件公司均无任何隶属、合作、授权或背书关系。文中提及的所有产品名称、品牌及商标均归其各自合法所有者所有，仅作技术兼容性描述之用。
+5. **免责与例外说明**：
+   - 本软件按“现状（AS IS）”提供，不附带任何明示或暗示的担保（包括但不限于适销性、特定用途适用性及不侵权担保）；任何因使用本软件引发的数据损失、硬件异常或法律责任均由使用者自行承担。
+   - 关于 `crates/victory-formats/src/bcpack-tables.bin` 的历史例外声明，请参阅 [docs/asset-policy.md](docs/asset-policy.md)；该文件不属于本仓库 GPL 许可代码范围。
+
+---
+
+## 开源许可
+
+本项目沿用上游 VIctory 与 foxhound 的 **[GPL-3.0-or-later](LICENSE)** 开源许可证发布（[docs/asset-policy.md](docs/asset-policy.md) 中列明的唯一例外文件除外）。

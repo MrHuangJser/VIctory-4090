@@ -271,7 +271,371 @@ measured `142826.log` hotspots:
 
 ---
 
+## Milestone 5.4: Streaming-Area `0x887A0005` Triage — HWRT Residency, Queue/Publish Ordering, `GeometryIndex()` Alignment & Per-List WBI Isolation
+
+### Problem & Evidence
+- Subsequent full-HWRT runs (`131941`, `133334`, `142816`, `180617`, `191824`) still hit silent `0x887A0005` (`DXGI_ERROR_DEVICE_REMOVED`, `PageFaultVA == 0`, empty DRED breadcrumbs) ~`1.5-3.5` minutes in when entering populated streaming areas.
+- Diagnostics added (`VICTORY_WBI_TRACE=1`, GPU `WriteBufferImmediate` markers + 4-channel `COPY`-queue ring counters) proved across `131941`, `133334`, `180617`, and `191824` that all async `COPY` queues (`relay_copy`, `tex_ahead_0`, `tex_ahead_1`) were idle (`in == out`) at removal time.
+- D3D12 Debug Layer run (`133334`) caught two distinct host-side hazards previously masked by `ID`-only log rate-limiting:
+  - `id=538` (`INVALID_SUBRESOURCE_STATE`): `card_check` bound buffers still in `COPY_DEST` (promoted from `COMMON` earlier in the same `ExecuteCommandLists` batch).
+  - `id=1047` (`OBJECT_ACCESSED_WHILE_STILL_IN_USE`): `HostList::prelude` emitted `DIRECT`-queue transition/aliasing barriers on textures still being written by `uploads ahead` on the `COPY` queue.
+- `180617` (`1m47s`, `frame=14120`) crashed during a 15-second HWRT streaming burst (`live_as 2,714 -> 3,776`, `366 -> 480 MiB`). After fixing HWRT residency/queue/publish ordering, `191824` doubled survival to `3m27s` (`frame=28891`) and crashed `7 µs` after `hwrt: failed to decode Rockstar meshlet IB; skipping geometry` on multi-geometry BLASes.
+
+### Fixes Implemented
+1. **DXIL `RayQuery` `RayDesc` Sanitization** (`crates/victory-shader/src/emit/rayquery.rs`):
+   - Added `Lower::sanitize_ray_desc` at `TraceRayInline` sites so NaN/Inf origins/directions or negative `TMin` / `TMax < TMin` are clamped to a clean zero-length miss ray instead of risking RT-core hardware faults.
+   - Path-sensitive constant-PHI CFG reachability audit across all 20 lifted `RayQuery` compute shaders confirmed 0 dynamically reachable uninitialized `RayQuery` handles.
+2. **HWRT Buffer Residency & Page-Table Mapping** (`crates/victory-gpu/src/hwrt.rs`, `crates/victory-gpu/src/host.rs`):
+   - Updated `create_default_buffer` to allocate with `host::not_resident()`, wait on `host::resident_soon(device, &res, true)` (`mapped()`), and mark `host::hot(device, &res)`.
+   - Updated `cached_meshlet_ib` to allocate with `host::not_resident()`, `host::resident`, and `host::mapped`, and released `self.pool` across `create_default_buffer` in `ensure_scratch` / `ensure_instances`.
+   - Added missing `before_send(&self.queue)` in `Host::send_published`.
+3. **Persistent `COMPUTE` `InitQueue` & Submission-Ordered TLAS/BLAS Publishing** (`crates/victory-gpu/src/hwrt.rs`):
+   - Replaced per-reallocation temporary `DIRECT` `CreateCommandQueue` (hooked by Streamline) + CPU spin-wait in `init_empty_tlas_buffer` with a single persistent `COMPUTE` `InitQueue` created once in `HwRtManager::new`.
+   - Stopped spurious TLAS reallocations during concurrent `VICTORY_THIN=1` worker recording (`!existing.shared_copy`), added submission-ordered `publish_tlas` (keeping `tlas_map` and `refresh_tlas_views` in true submission order), and synced `as_map` alongside `submitted_blas_map` in `publish_blas_batch`.
+4. **Multi-Geometry BLAS `GeometryIndex()` Preservation & `was_update_req` IB Cache Scope** (`crates/victory-gpu/src/hwrt.rs`):
+   - Replaced `continue;` skips inside `execute_blas_batch` with spec-compliant inactive geometry descriptors (`inactive_triangle_geom` / `inactive_aabb_geom`, `StartAddress = 0, VertexCount = 0`) so `host_geoms.len() == b.geometries.len()` always holds and `RayQuery::CommittedGeometryIndex()` never shifts onto a mismatched geometry's vertex/index/material table entry.
+   - Gated both `cached_meshlet_ib` and `validated_ibs.insert` strictly on `was_update_req` (instead of `!b.is_rehydrate`) so static streaming-arena BLAS builds decode meshlet IBs inline into batch staging and never serve stale cached indices on recycled addresses.
+5. **Cross-Queue Texture Sync, `card_check` Decay Boundary & `VICTORY_WBI_SYNC=1`** (`crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/texture/ahead.rs`):
+   - Added `texture::ahead::listed` synchronization in `HostList::prelude` for `syncs`, `uploads`, `aliased_prelude`, and `states` (fixing `id=1047`), and upgraded `HostTexture::ahead` atomics to `Acquire`/`Release`/`AcqRel`.
+   - Added an `ExecuteCommandLists` cut before `card.check` in `send_published` and `submit` so buffers decay `COPY_DEST -> COMMON` before `card_check` binds them as SRVs (fixing `id=538`), and updated `Host::log_messages` deduplication to key on `(id, severity, pointer-stripped signature)`.
+   - Upgraded `VICTORY_WBI_TRACE=1` with `VICTORY_WBI_SYNC=1` (synchronous per-list fence wait + immediate `GetDeviceRemovedReason()` check after every command list and around `card_sync` / `Present`), full pipeline-list logging, and recent list-ring output.
+
+### Verification
+- RTX 4090 D unit & DXR 1.1 GPU tests: `hwrt` (`10/10`, including `dxr11_out_of_order_tlas_and_blas_recording_publishes_in_submission_order` and `dxr11_multi_geometry_blas_preserves_geometry_index_when_earlier_geometry_is_skipped`), `wbi`, and `texture::ahead` (`2/2`).
+- Live verification in `victory-nvidia-20261202-200730.log` (`VICTORY_WBI_TRACE=1`, `VICTORY_WBI_SYNC=1`) reached `6m55s` (`46,910` submissions) and isolated the exact faulting command list in Milestone 5.5 below.
+
+---
+
+## Milestone 5.5: Exact Faulting List (`L701109`) Isolated — NVIDIA `raw_twins=false` Bindless `ResourceHeap` CBV/Null/Structured Descriptor-Type Mismatch Fix
+
+### Problem & Evidence
+- `victory-nvidia-20261202-200730.log` (`VICTORY_WBI_SYNC=1`) caught `0x887A0005` (`DXGI_ERROR_DEVICE_REMOVED`) synchronously on a single command list (`where_tag="submit" idx=0 total=2`, immediately after `L701790=[card_check]` completed cleanly, with all 3 async `COPY` queues idle at `in == out` and Streamline `Present` failing 183 ms later).
+- The faulting submission contained 1 compute command list (`L701109`, multi-frame hair/groom compute pass containing 32 compute shaders, none of which use `RayQuery`).
+- Cross-run `first bind` correlation across `180617`, `191824`, and `200730` showed that **the exact same 3 hair compute pipelines** bound for the very first time in the session `3.1-4.0 s` before the crash in all three runs (recorded into the multi-frame hair compute list and faulting the GPU the moment that list was submitted).
+- **Root Cause (Three Interlocking NVIDIA-Only `raw_views() == 0` / `raw_twins=false` Bugs)**:
+  1. **Cross-type bindless `ResourceHeap` buffer descriptor loads (`victory-shader/src/emit/{shader,mod,lower}.rs`)**: On NVIDIA (`MaxViewDescriptorHeapSize == 1_000_000` -> `raw_views() == 0`), there is no raw-SRV twin region in the descriptor heap; every `ResourceHeap` handle dereferences `ResourceDescriptorHeap[slot]` directly. `SLOT_STRIDES[slot]` previously encoded `0` for both `View::Constant` (`D3D12_CONSTANT_BUFFER_VIEW_DESC`) and null/unwritten/texture slots (`null_view` `Texture2D` SRV / `null_buffer_view` `Buffer` SRV). `Lower::smem` branched on `stride != 0 ? rawBufferLoad : cbufferLoadLegacy` (issuing `cbufferLoadLegacy` on `Texture2D`/`Buffer` SRVs whenever `stride == 0`), while `Lower::buffer` never checked `SLOT_STRIDES` at all for untyped/narrow/format loads (issuing unguarded `rawBufferLoad` on `CBuffer` and `Texture2D` hardware descriptors). In the faulting hair shaders, the exact same `ResourceHeap` descriptor slot was accessed by both `Lower::buffer` (unguarded `ByteAddressBuffer`) and `Lower::smem` (`stride == 0 -> CBuffer`), guaranteeing a hardware descriptor-type mismatch and GPU MMU fault whenever `stride == 0` (<= 64 KiB groom CBV or null slot `0`). Additionally, `Lower::slot_word` only matched `Source::Loaded`, leaving `Fetched`/`Phi`/`Select`/`Lanes`/`LanePhi` `ResourceHeap` descriptors unguarded.
+  2. **Bindless `View::Constant` mirroring & 256-byte alignment (`victory-gpu/src/descriptor/host.rs`)**: `View::Constant` reported `is_buffer() == true` (`later == true` in `mirror_inner`), but `view_stride_and_kind` returned `(None, 0)`, so non-tabled `View::Constant` slots were never tracked in `self.buffers`/`self.changed` or mirrored/refreshed by `heap_buffer_pass`, and `make_twinned` on NVIDIA refused 16-byte-aligned CBVs (`gpu % 256 != 0`, logged in `200730`) instead of allocating a 256-byte-aligned `shadow::exact` copy and clamping `SizeInBytes` to `room & !255`.
+  3. **Non-16-byte structured views & raw null UAVs (`victory-gpu/src/descriptor/host.rs`)**: When `raw_views() == 0`, `off_elements` allowed non-16-byte-aligned structured buffer views (e.g. stride `8` at offset `8`) to stay off 16 bytes so `raw_window` failed and left a `StructuredBuffer` SRV where translated shaders read `ByteAddressBuffer`; `null_for` emitted a typed `R32_UINT` null buffer UAV for raw/structured UAVs; and `mirror_inner` did not clear `SLOT_STRIDES[index]` when `!later && kept.is_none()`.
+
+### Fixes Implemented
+1. **Explicit `VIEW_CONSTANT` Bit in `SLOT_STRIDES`** (`crates/victory-shader/src/emit/{shader.rs,mod.rs,diff_tests.rs,waterfall_tests.rs}`):
+   - Narrowed `VIEW_STRIDE_BITS` to `(1 << 29) - 1` and added `VIEW_CONSTANT = 1 << 29` to distinguish live `View::Constant` CBV slots from null/unmade/texture slots (`0`).
+   - Updated `diff_tests` and `waterfall_tests::run` to bind `SLOT_STRIDES` and mark `View::Cbv` with `VIEW_CONSTANT`.
+2. **Guarded Bindless `ResourceHeap` Buffer Lowering** (`crates/victory-shader/src/emit/lower.rs`):
+   - Extended `Lower::slot_word` (when `!allow_table`) to support `Phi`/`Select`/`Fetched`/`Lanes`/`LanePhi` `ResourceHeap` sources in addition to `Source::Loaded`, and added `Lower::slot_buffer_kind` returning `(stride, is_buffer, is_cbv)`.
+   - Updated `Lower::smem` to run `cbufferLoadLegacy` only when `is_cbv` (`VIEW_CONSTANT`) is set (returning `0` on null/texture slots without touching the descriptor).
+   - Updated `Lower::buffer` (gated on `used.is_none() && raw_views() == 0`, preserving AMD raw-twin `raw_views() != 0` behavior) to guard untyped `buffer_load_dword*`, narrow `byte`/`short` loads, and `tbuffer_load_format_*` (via factored `format_total_bits`/`format_convert`) across `is_buffer` (`ByteAddressBuffer`) vs `is_cbv` (`CBuffer`, using 16-byte row stride when indexed), and guard typed loads, stores, and atomics on `is_buffer` so null/texture slots cleanly yield `0` / no-op without hardware descriptor mismatch.
+3. **Host Descriptor Alignment & Mirroring on `raw_views() == 0`** (`crates/victory-gpu/src/descriptor/host.rs`):
+   - Updated `view_stride_and_kind` to return `(Some(0), VIEW_CONSTANT)` for non-empty `View::Constant` (`(None, 0)` for null `View::Constant(0, 0)`), and `HostHeap::constant_at` to write `VIEW_CONSTANT`.
+   - Added shared `constant_home` used by both `make_twinned` and `buffer_copy` so non-256-byte-aligned or tail-crossing `View::Constant` slots on `raw_views() == 0` use a 256-byte-aligned `shadow::exact` copy with `SizeInBytes` clamped to `room & !255` (while tabled per-frame CBVs remain skipped in `heap_buffer_pass` via `copied_tabled`).
+   - Updated `off_elements` to route non-16-byte-aligned structured views (`stride % 4 == 0`) through `shadow::exact` when `raw_views() == 0`, zeroed `SLOT_STRIDES[index]` on failed `mirror_inner` (`!later && kept.is_none()`), and emitted raw `R32_TYPELESS | RAW` null buffer UAVs in `null_for` for non-typed buffer UAVs.
+
+### Verification
+- `cargo test --locked -p victory-shader --lib`: new hardware + WARP DXIL-validated regression test `emit::valu_tests::resource_heap_cbv_and_null_slots_never_mismatch_raw_buffer_loads` passed (verifying `s_buffer_load_dword`, `buffer_load_dwordx2`, `buffer_load_ushort`, `tbuffer_load_format_xy`, `buffer_store_dword`, and `buffer_atomic_add` across raw SRV, CBV, raw UAV, and `Texture2D` null slots with `GetDeviceRemovedReason() == S_OK`), `size_tests` (`9/9`), `diff_tests` (`4/4`), and full shader lib (`471+` prior passing tests).
+- `cargo test --locked -p victory-gpu --lib descriptor::host::tests` (`73/73`, including `constant_views_mark_view_constant_and_align_for_cbv_without_twins` and `views_off_their_elements_are_told`) and `hwrt::tests` (`8/8` on RTX 4090 D with SDK `dxcompiler.dll`).
+- `crates/victory-gpu/build.rs` hashes all `victory-shader/src/**` files into `VICTORY_TRANSLATOR`, automatically invalidating stale cached DXIL and pipeline-library entries on rebuild.
+- Live full-FPS verification runs on rebuilt `diag` binary (`213538`, `214900`) are documented in Milestone 5.6 below.
+
+---
+
+## Milestone 5.6: Post-M5.5 Cross-Log Forensics (`213538` Clean vs `214900` Fault), Deferred `SLOT_STRIDES` / Typed Null SRV Fixes & Full Pre/Post-List WBI Isolation
+
+### Problem & Evidence
+- Two live runs tested Milestone 5.5 (`VICTORY_HW_RT=1`, `VICTORY_WBI_TRACE=1`, without `VICTORY_WBI_SYNC`):
+  - **`victory-nvidia-20261202-213538.log` (`8m24s`)**: Exited cleanly on user window close (`0` crashes, `0` pipeline failures). Notably, only 1 of the 25 shaders common to `L701109` (`200730`) and `L870467` (`214900`) ever bound in this session, and the two late-binding hair compute shaders were never bound.
+  - **`victory-nvidia-20261202-214900.log` (`2m24s`)**: Still hit `0x887A0005` (`DXGI_ERROR_DEVICE_REMOVED`) `315 ms` after first bind of the same two hair compute pipelines (with `#47:L870467` inside the failed 52-list submission).
+- Intersecting `L701109` (`200730`, 32 CS) and `L870467` (`214900`, 27 CS) showed 25 common compute shaders: **23 of the 25 ran cleanly for `1.5-5` minutes (`1,000-1,400` frames) prior to crashing**, leaving only the two newly bound hair compute shaders as shared immediate precursors across all 6 crash logs (`131941`, `133334`, `180617`, `191824`, `200730`, `214900`), executing for `0.31-8.9 s` before removal.
+- Auditing post-M5.5 translated DXIL for those hair shaders confirmed Milestone 5.5's `SLOT_STRIDES` CBV/raw guards emitted properly, **but revealed two remaining `raw_twins=false` descriptor bugs plus a critical WBI diagnostic blind spot**:
+  1. **`mirror_inner` `SLOT_STRIDES` publication race & deferred-slot non-zero stride** (`crates/victory-gpu/src/descriptor/host.rs`): `note_buffer_inner` previously wrote `SLOT_STRIDES[index]` *before* `make_twinned` / `self.put(index)` (racing concurrent GPU shader reads) and left `SLOT_STRIDES[index]` **non-zero** even when `later == true` (`!for_draw && view.is_buffer()`) left a `null_for` stand-in in `self.at(index)`. Because one of the two hair compute shaders also reads a dynamically indexed `TypedBuffer<4xF32>` (`bufferLoad.f32`) gated on `SLOT_STRIDES[slot] & VIEW_STRIDE_BITS != 0`, a deferred or racing buffer slot could pass the shader guard while its hardware descriptor slot still held a null stand-in or old view.
+  2. **Typed vs raw null buffer SRV mismatch** (`crates/victory-gpu/src/descriptor/host.rs`): `null_for` already distinguished typed vs raw null buffer UAVs, but unconditionally emitted a raw (`R32_TYPELESS | RAW`) null buffer SRV for all `View::Shader` / `View::Placed` buffer SRVs — including typed buffer SRVs.
+  3. **`6/6` WBI `op_in == op_out` / `list_in == list_out` anomaly** (`crates/victory-gpu/src/host.rs`): In all 6 crash logs (`131941`, `133334`, `180617`, `191824`, `200730`, `214900`), `wbi::report()` recorded `op_in == op_out` and `list_in == list_out` (in `200730`, even with `VICTORY_WBI_SYNC=1`, `list_in` stayed on the prior `card_check` list and never updated to `L701109`). Without a pre-`ExecuteCommandLists` removal check, explicit per-list `list_tag` (`prelude` vs `title` vs `card_check`), per-list recorded `ops`, `hwrt::InitQueue` checks, and immediate D3D12 Debug Layer flush at removal time, a device removal triggered between lists (e.g. on another queue or host API call) could not be separated from an instant fault inside `lists[0]`.
+
+### Fixes & Diagnostics Implemented
+1. **Atomic Ordering & Deferred-Slot `SLOT_STRIDES` Fix** (`crates/victory-gpu/src/descriptor/host.rs`):
+   - Added `publish_stride: bool` to `note_buffer_inner` returning `(stale, stride_word)` (keeping `note_buffer` publishing immediately for existing callers/tests).
+   - Updated `mirror_inner` to zero `SLOT_STRIDES[index]` *before* overwriting the GPU descriptor slot and publish `stride_word` **strictly after** `self.put(index)` and **only when `kept.is_some()`** — so deferred (`later == true`) buffer slots remain tracked in `self.buffers` for materialization while keeping `SLOT_STRIDES[index] == 0` until `for_draw = true` places the real descriptor.
+2. **Typed Buffer Null SRV Stand-In** (`crates/victory-gpu/src/descriptor/host.rs`):
+   - Added `null_typed_buffer_view` (`DXGI_FORMAT_R32_UINT`, non-raw buffer SRV) and routed typed `View::Shader` / `View::Placed` buffer SRVs to it in `null_for`, matching the typed/raw split used for buffer UAVs.
+3. **Zero-Ambiguity Pre/Post-List WBI Sync & Multi-Queue Removal Probes** (`crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/hwrt.rs`):
+   - Added `wbi::before_list` (`GetDeviceRemovedReason()` check immediately *before* `ExecuteCommandLists(&lists[i..i+1])`), explicit `list_tags` (`prelude(L...)`, `title(L...)`, `card_check`, `stamp_*`, `span_*`), per-list `HostList::wbi_ops` capture (up to 512 ordered ops under `VICTORY_WBI_SYNC=1`), and automatic `host.log_messages()` Debug Layer flush inside `wbi::before_list`, `wbi::after_list`, and `wbi::check_sync_point`.
+   - Added `wbi::check_removed` / `wbi_check_host_removed` checks around `card_sync`, `relay_copy`, and `hwrt::InitQueue::init_empty_tlas` (`hwrt_init_before` / `hwrt_init_after`).
+
+### Verification
+- `cargo test --locked -p victory-gpu --features diagnostics --lib descriptor::host::tests`: `74/74` passed, including new regression test `deferred_buffer_mirror_keeps_stride_zero_until_materialized_and_typed_null_srv`.
+- `cargo test --locked -p victory-gpu --features diagnostics --lib wbi`: `1/1` passed.
+- `cargo test --locked -p victory-gpu --features diagnostics --lib hwrt::tests`: `8/8` passed on RTX 4090 D with Windows SDK `dxcompiler.dll`.
+- `cargo clippy --locked -p victory-gpu --all-targets --no-deps` and `--all-features --no-deps`: `0` new warnings; `cargo build --locked --profile diag -p victory --features diagnostics` succeeded.
+- **Live verification (`victory-nvidia-20261202-223732.log`, `5m54s`, `VICTORY_HW_RT=1`, `VICTORY_WBI_TRACE=1`, `VICTORY_WBI_SYNC=1`, `VICTORY_D3D12_DEBUG=1`, `VICTORY_LOG_SYNC=1`)**:
+  - **0 crashes, clean window-close exit (`14:43:28.631Z`)** — `3,920` unique pipelines bound (`373` after `frame=7570`), peak HWRT `live_as=3,334` (`417 MiB`), `graveyard=0 MiB`, `0` HWRT warnings/errors, `buffer views left null = 0`, `raw view clamp = [0, 0, 0, 0]`.
+  - **Controlled A/B vs `200730.log` (both with `VICTORY_WBI_SYNC=1`)**: All 6 previously suspect hair compute shaders bound at `frame=7570-7571` (`14:41:37`) and `frame=7714` (`14:42:11`) and executed cleanly for **`1m51s` (`452+` frames)** through user exit (whereas `200730.log`, also under `VICTORY_WBI_SYNC=1`, crashed `3.1 s` after binding them, and all 6 prior crashes died `0.31-8.9 s` after binding them).
+  - **D3D12 Debug Layer audit (`23,785` messages)**: Confirmed `0` texture `id=1047` hazards (100% fixed; the only `52x` `id=1047` messages were all on one unnamed buffer across the 3 queues — the disjoint-slot WBI marker buffer itself) and `0` `card_check` `id=538` hazards (100% fixed). The only remaining `severity <= 1` messages were pre-existing `id=538` state transitions (`DrawInstanced` depth-read `0xC0` vs `0x20` and `CopyBufferRegion` `COPY_DEST` vs `COPY_SOURCE` on card buffers); `0` RT, descriptor, UAV/SRV, or corruption errors occurred.
+  - Frame rate was `~5.0-5.9 FPS` solely due to synchronous per-list GPU fence waits (`VICTORY_WBI_SYNC=1`), full D3D12 Debug Layer validation, and synchronous log flushes.
+  - **Next verification**: Full-speed async run (`225415.log`) is documented in Milestone 5.7 below.
+
+---
+
+## Milestone 5.7: Full-Speed Async Crash Forensics (`225415.log`), Eliminated Hypotheses & Submission-Order WBI Upgrade
+
+### Problem & Evidence
+- **`victory-nvidia-20261202-225415.log` (`1m29s`, `12.5-14.5 FPS`, `VICTORY_HW_RT=1`, `VICTORY_WBI_TRACE=1`, `WBI_SYNC=0`)**:
+  - Still hit `0x887A0005` (`DXGI_ERROR_DEVICE_REMOVED`) at `frame=12837` (`14:55:43.960944Z`), proving the crash was **not** eliminated by Milestone 5.5/5.6 and that `223732.log` (`5m54s`, `5 FPS`, stopped at `frame=8022`) had not yet reached the dense streaming progression (`frame=12837-14557`) where the fault triggers.
+- **Key Hypotheses Eliminated by `225415.log` & Cross-Log Audit (17 post-M5.3 runs)**:
+  1. **Hair compute shaders (`b2b782b5d732607d` / `5da83868971acee9`) ruled out**: Both bound at `frame=12517-12519` (`14:55:20.910Z`) and executed cleanly at full speed for **`23.0 s` (`258+` frames)** before the crash; the failed 46-list submission (`#0:L412042..#45:L412278`) contained no hair compute shaders at all.
+  2. **Individual large compute shader hashes ruled out**: `a2d880ad5dea1f45` and `b7a7fb5ba5934a89` (which bound 3-12 ms before the `200730`/`214900` crashes) bound at `14:55:20.229Z` in `225415.log` and ran cleanly for `23.7 s`; `380028daa2706e89`/`75cbdae3b2da61bf` (37 ms before `225415` crash) ran cleanly for 17 s in `223732.log`.
+  3. **HWRT `live_as == 4096` cap & `HostAs` drop/retire timing ruled out**: Clean `010236.log` reached `peak_as=4,185` (`665 MiB`, `14,869` recipes, `5,237` instances); code audit of `crates/victory-gpu/src/hwrt.rs` confirmed `HostAs::drop` routes through `retire_resource`, and `host::STARTED` increments at `host.rs:9938` prior to `list.run_deferred` (`SlotCommit::commit`).
+  4. **DLSS Frame Generation & `VICTORY_WBI_TRACE=1` ruled out**: Prior logs (`122418`, `122630`, `131941`, `133334`) crashed identically with `FG=0` (and `122418`/`122630` with `WBI_TRACE=0` on `release`).
+- **Diagnostic Root Causes of Previous WBI Blind Spots**:
+  1. `OP_RING` was only `16,384` entries (~1.5 frames) and `LIST_RING` only `1,024`, so under async flight (`13` submissions in flight), `op_in=6537024` / `op_out=6537038` in `225415.log` were overwritten before `wbi::report()` ran.
+  2. `recent_lists` printed **record-order** `list_seq` neighbors (`L412034..L412046`), which are scrambled by concurrent `VICTORY_THIN=1` worker threads and do not show what actually executed right after `L412040` on the GPU.
+  3. In all 6 async crashes (`131941`, `133334`, `180617`, `191824`, `214900`, `225415`), `wbi::log_failed_runs` logged the submission whose `queue.Signal()` failed `2-24 ms` *after* the GPU was already dead (`no shared/upload buffer 0x887A0005` fired earlier); meanwhile per-list `VICTORY_WBI_SYNC=1` forced ~210 GPU waits/frame (`2.8-5 FPS`), making long progression runs impractically slow.
+
+### Diagnostics Implemented (`crates/victory-gpu/src/host.rs`)
+- **Expanded Rings & Submission-Order `EXEC_RING`**:
+  - Increased `OP_RING` to `262,144` (`1 << 18`) and `LIST_RING` to `16,384` (`1 << 14`) so `op_in`/`op_out` are never evicted under async flights.
+  - Added `EXEC_RING` (`8,192` entries) tracking true GPU execution order `(exec_seq, sub_num, list_seq, tag)` across `submit`, `send_published`, `sync_submit`, `card_sync`, `card_check` (`CardPlan::check_wbi`), `prelude`, `Present` (`before_present`/`after_present`), and `hwrt_init`, plus `last_completed_exec` sampled from `flush_fence` and formatted via `wbi::format_exec_order`.
+- **Fast Per-Submission `VICTORY_WBI_SYNC=submit` Mode & Always-On Zero-Cost Boundary Checks**:
+  - Added `WbiSync::{Off, Submit, List}` (`VICTORY_WBI_SYNC=submit` / `2` waits **once per submission** — ~17/frame instead of ~210/frame — and keeps `ExecuteCommandLists` batched by `cuts` for playable speed).
+  - Enabled zero-cost `GetDeviceRemovedReason()` checks whenever `VICTORY_WBI_TRACE=1` (even without `WBI_SYNC`) at `before_submit`, `after_submit`, `before_card_sync`, `card_sync`, `after_relay_copy`, `mapped_before`/`mapped_after`, `hwrt_init_before`/`hwrt_init_after`, and `before_present`/`after_present`.
+
+### Verification
+- `cargo test --locked -p victory-gpu --features diagnostics --lib wbi`: passed (including new `format_exec_order` assertions).
+- `cargo clippy --locked -p victory-gpu --all-targets --no-deps` and `--all-features --no-deps`: `0` new warnings; `target\diag\victory.exe` rebuilt cleanly.
+
+---
+
+## Milestone 5.8: Breakthrough in `233049.log` (`WBI_SYNC=submit`) — Device Removed *Between* Submissions While Direct Queue Is Idle, Plus Cross-Thread `STAGE_RING` Probes
+
+### Breakthrough Findings (`victory-nvidia-20261202-233049.log`, `2m15s`, `7.1 FPS`, `VICTORY_WBI_TRACE=1`, `VICTORY_WBI_SYNC=submit`)
+- **The GPU died *between* submissions, NOT during a title shader list**:
+  - `S33230` (`E324284..E324290`, ending in `L453237 [card_check]`) finished **100% cleanly on the GPU**: `exec_fence=324290`, `op_in == op_out == 8557100`, `list_in == list_out == 453237`, and `wbi::after_submit(S33230)` waited on `flush_fence` and observed `GetDeviceRemovedReason() == S_OK`.
+  - Before `S33231` (`#0:L452691`, 14 compute pipelines) had even submitted `card_sync` (`L453279`) or `L452691` to `self.queue`, `wbi::check_removed(&self.device, "before_card_sync")` fired first (`15:33:03.794780Z`, `E324291`) with **`GetDeviceRemovedReason() == 0x887A0005` (`DXGI_ERROR_DEVICE_REMOVED`)** — ahead of `no shared buffer` (`03.794922Z`), `no upload buffer` (`03.794944Z`), and `dlfgPresent` (`03.796440Z`).
+  - At that exact boundary (`15:33:03.794780Z`):
+    - `self.queue` (`DIRECT`): 100% idle (`E324290` completed).
+    - `relay_copy`: 100% idle (`7304/7304`, `#7304` finished before `E324284`; `#7305` started only after `E324291`).
+    - `hwrt::InitQueue`: did not run (`hwrt_init_before`/`after` absent from `EXEC_RING`).
+    - `present_planes`: did not run (`before_present`/`after_present` absent after `E324284`; last Present was 76 ms earlier).
+    - `tiles` (`UpdateTileMappings`), `alias_rt`, `upq`, `awake`, `upcheck`, `gpudetile`: inactive / never ran in `233049.log`.
+    - `pipeline library`: idle for 872 ms; `sweep()`: idle for 228 ms.
+    - Windows Event Viewer (`System`, `Application`, `WerKernel`, `WER-Diag`): **0 `nvlddmkm` / `Display 4101` TDR events** around `23:33:03`.
+- **Cross-Log Verification (21 crash logs from `2026-11-30` to `2026-12-02`)**:
+  - `18/20` crash logs that emitted `when the host device went:` reported **`the submitting thread was preparing a submission (nothing of ours was running on the card)`** (and `20261201-202650.log` reported `between submissions (nothing of ours was running on the card)`).
+  - `10` of the crashes ran with `VICTORY_FRAMEGEN` unset (`framegen=false`), confirming DLSS Frame Generation is not the root cause.
+  - This explains the previously puzzling invariants across all WBI crash logs (`op_in == op_out`, `list_in == list_out`, DRED `PageFaultVA == 0`, empty DRED breadcrumbs, no TDR 4101): **every prior "failed submission" was merely the next submission discovering a device already removed between `after_submit(S_prev)` and `before_card_sync(S_next)`**.
+- **Remaining Candidate Buckets Narrowed to Exact Inter-Submission Window**:
+  1. **`texture/ahead.rs` (`tex_ahead_0` / `tex_ahead_1`, `VICTORY_UPLOAD_AHEAD=1`)**: active in `21/21` crash logs (~170 submissions/s on a shared `COPY` queue across two background threads), previously lacked `GetDeviceRemovedReason()` checks, and `wbi_copy_begin`/`end` had no DMA ordering barrier against `CopyTextureRegion` (so 4-byte `copy_end` can complete and show `in == out` even if `CopyTextureRegion` faults).
+  2. **CPU-side D3D12 API calls inside `Host::submit(S_next)` before `before_card_sync` or on concurrent worker threads** (`card_steps`, `run_deferred`, `hwrt::publish_tlas`/`publish_blas_batch`, `card_take`, `card_record`, `CreateCommittedResource`, `MakeResident`, `host::mapped`, `with_copy_queue_sync`).
+
+### Diagnostics Implemented
+- **`crates/victory-gpu/src/host.rs`**:
+  - Added cross-thread `STAGE_RING` (`128` entries storing `(seq, us, tid, stage, detail, ok)`) inside `WbiTracker` plus `wbi::probe`, `wbi::probe_detail`, `wbi::format_stages`, and `wbi_probe_host_detail`; `wbi::report()` now appends chronological `stage_trace` with microsecond deltas (`-NNNus [tid=...] stage (detail) OK|REMOVED`) alongside `exec_order`.
+  - Instrumented every inter-submission sub-step and async queue with zero-GPU-sync `GetDeviceRemovedReason()` probes: `submit_enter`, `submit_after_card_steps`, `submit_after_settle`, `submit_after_sweep`, `submit_after_watch`, `submit_after_refresh_front`, `submit_after_run_deferred`, `submit_after_flush`, `submit_after_snapshots`, `card_before_enter`, `card_take_after`, `card_record_after_reset`, `card_record_after_own`, `card_record_after_close`, `before_card_sync`, `card_sync`, `submit_after_card_before`, `submit_after_heaps`, `before_submit`, `after_submit`, `submit_after_signal`, `relay_copy_before`/`after_relay_copy`, `relay_direct_before`/`after_relay_direct`, `card_back_before`/`card_back_after`, `mapped_before`/`mapped_after`, `copy_sync_before`/`copy_sync_after`, `make_resident_before`/`make_resident_after`, plus `create_readback_err` / `create_upload_err` / `create_shared_err`.
+- **`crates/victory-gpu/src/texture/ahead.rs`**:
+  - Added `tex_ahead_before` (worker id, job count, total bytes, first texture pointer), `tex_ahead_after`, and `tex_ahead_err` probes around `Worker::copy` (`ExecuteCommandLists` + `SetEventOnCompletion`).
+- **`crates/victory-gpu/src/hwrt.rs`**:
+  - Added `hwrt_create_buf_err`, `hwrt_publish_tlas`, and `hwrt_publish_blas` probes (in addition to existing `hwrt_init_before`/`after`).
+
+### Verification
+- `cargo test --locked -p victory-gpu --features diagnostics --lib wbi`: passed (including new `format_stages` chronological wrap-around & delta assertions).
+- `cargo clippy --locked -p victory-gpu --all-targets --no-deps` and `--all-features --no-deps`: `0` new warnings.
+- `cargo build --locked --profile diag -p victory --features diagnostics`: succeeded (`target\diag\victory.exe` updated).
+
+---
+
+## Milestone 5.9: `000826.log` Cross-Thread `STAGE_RING` Capture — All Async Queues 100% Eliminated, `card_sync` 4.42 ms Stall Without Writing `list_in`, Plus DRED Page-Fault / HWRT VA Book Coverage
+
+### Key Findings (`victory-nvidia-20261203-000826.log`, `98 s`, `11.1 FPS`, `VICTORY_WBI_TRACE=1`, `VICTORY_WBI_SYNC=submit`, `STAGE_RING` Active)
+- **Every auxiliary async queue in the process is now 100% eliminated** (confirmed by chronological `stage_trace` and full `CreateCommandQueue`/`ExecuteCommandLists` codebase audit):
+  - `tex_ahead_0` / `tex_ahead_1` (`VICTORY_UPLOAD_AHEAD=1`): `0` invocations in the last 10+ ms (`13562/13562`, `12872/12872`, absent from `stage_trace`).
+  - `relay_copy`: `0` invocations in the last 10+ ms (`5145/5145`, absent from `stage_trace`).
+  - `hwrt::InitQueue`: did not run (`0` entries).
+  - `Present` / `Streamline` (`DLFG`): last `presentCommon` was 50 ms earlier (and 3 earlier crashes had `framegen=false`).
+  - `tiles`, `alias_rt`, `upq`, `awake`, `upcheck`, `gpudetile`, `stamps`, `inplace::Rig`: inactive / test-only; `pipeline library` idle 185 ms; `sweep` idle 713 ms.
+  - Windows Event Log (`System` & `Application`): `0` `nvlddmkm` / `Display 4101` TDR events around the crash.
+- **Exact Microsecond Timeline of the Crash (`000826.log`, `STAGE_RING`)**:
+  - `-9999 us .. -9626 us`: `S47307` (`L462839`, 18 compute pipelines) executed on `self.queue` and completed cleanly in `373 us` (`exec_fence=363658`, `list_in == list_out == 462839`, `GetDeviceRemovedReason() == S_OK`).
+  - `-9060 us .. -4629 us`: `S47308` (`46` lists) prepared through `card_before_enter`, `card_take_after (dirty=11 decl=31 own=true)`, `card_record_after_reset`, `card_record_after_own`, `card_record_after_close`, and `before_card_sync` — **all `S_OK`**.
+  - `-4629 us`: `tid=33872` executed `card_sync` (`L463534`, `E363660`) on `self.queue` and blocked in `wait_flush_fence(363660)`.
+  - `-4569 us .. -2072 us` (`2.56 ms` *after* `card_sync` was submitted): `card_sync` (normally `~0.12 ms`) still had not finished, while `VICTORY_THIN` worker threads (`tid=25420`, `tid=30352`, `tid=1156`) completed `11` total `MakeResident` + `mapped` (`ASIDE` `COPY` queue) cycles over the preceding 8 ms and still observed `GetDeviceRemovedReason() == S_OK` at `-2072 us`.
+  - `-209 us` (`4.42 ms` after submitting `card_sync`): `wait_flush_fence(363660)` woke up and `card_sync` (`E363660`) returned **`0x887A0005` (`DXGI_ERROR_DEVICE_REMOVED`)**, yet **`list_in` stayed on `L462839` (`S47307`) and never wrote `L463534`**, and `exec_fence` stayed at `363658/363660`.
+- **Cross-Check Across All 3 Synchronous `WBI_SYNC` Crashes (`200730`, `233049`, `000826`) & `223732.log` (`D3D12_DEBUG=1`)**:
+  - In all 3 synchronous `WBI_SYNC` crashes (`200730` at `L701109` after `card_check`, `233049` at `before_card_sync` before any list submitted, `000826` at `card_sync` after 4.42 ms stall), **no new command list on `self.queue` ever retired its command-#0 `list_in` marker**; `000826.log` lacked `VICTORY_D3D12_DRED=light` (`no breadcrumbs (0x887A0004)`), and `hwrt.rs` had never named or registered its GPU buffers in `book::made`.
+  - Audit of `223732.log` (`VICTORY_D3D12_DEBUG=1`, 6 min clean, `6,000` TLAS builds, `13,579` BLAS builds, `55,069` BLAS refits, `267` `>= 55 KB` compute first binds) confirmed **0 HWRT/DXR validation errors** and **0 descriptor/corruption errors**, and ruled out VRAM/RAM exhaustion (`223732.log` used more VRAM `16,716 MB` and private RAM `33,985 MB` without crashing).
+
+### Diagnostics Implemented (DRED + HWRT VA Book + Caller-Tagged `MakeResident`)
+- **`crates/victory-gpu/src/hwrt.rs`**:
+  - Added `label` parameter to `create_default_buffer` and wired `crate::host::name(...)` (which automatically registers GPU VAs in `crate::book::made` when `VICTORY_D3D12_DRED` is set) across every HWRT resource: BLAS, TLAS, empty TLAS, scratch, instances, `seen`, `postbuild`, `stats`, `stats_rb`, `sample_readback`, `cached_meshlet_ib`, and `InitQueue` scratch/list.
+- **`crates/victory-gpu/src/host.rs` & `crates/victory-gpu/src/host/send.rs`**:
+  - Updated `Host::removal_data` to explicitly log `page fault VA=0` or `GetPageFaultAllocationOutput1` errors (instead of silently omitting them) and attach command-list debug names to every DRED breadcrumb progress node.
+  - Wired immediate `h.removal_data(&[])` (DRED `PageFaultVA` + `book::at_loss(va)` + `shadow::near` + `near_heaps` + `GetAutoBreadcrumbsOutput`) directly into all `wbi` first-removal logs (`probe_detail`, `before_submit`, `after_submit`, `before_list`, `after_list`, `check_removed`, `check_sync_point`).
+  - Split `Signal()` error vs `GetDeviceRemovedReason()` + `wait_us` + `fence_val` in `wbi::after_submit` and `wbi::check_sync_point`.
+  - Added D3D12 debug names for `victory aside mapped copy`, `victory prelude list N`, `victory card_sync list`, `victory card_check list`, `victory card_back list`; registered `mapped_card_buffer` in `book::made`; enriched `make_resident_before`/`after` with resource dimension/size/flags (`buf=...` / `tex=...` / `heap=...`) and `card_record_after_close` with `own_bytes`.
+
+### Verification
+- Verified via `cargo clippy --locked -p victory-gpu --all-targets --no-deps`, `--all-features --no-deps`, `cargo test --locked -p victory-gpu --features diagnostics --lib wbi`, `cargo build --locked --profile diag -p victory --features diagnostics`, and `cargo xtask policy`.
+- Next capture command (`VICTORY_D3D12_DRED=light` + `VICTORY_WBI_TRACE=1` + `VICTORY_WBI_SYNC=submit`, near full speed): immediately yields exact `PageFaultVA`, live/freed allocation name (including every HWRT BLAS/TLAS/scratch/IB), DRED breadcrumb op, and exact resource types behind the `make_resident` bursts.
+
+---
+
+## Milestone 5.10: Instrumentation Audit, Release-Mode Probe Gating, and Upstream HWRT / Xid-109 Review (2026-12-03)
+
+### Instrumentation & Release-Mode Audit
+- **Prior `-Dred` evidence check**: Across all 5 earlier `-Dred` crash runs on this RTX 4090 D (`20261201-101237`, `105842`, `170806`, `182025`, `183425`), DRED already reported `PageFaultVA == 0` and empty `breadcrumbs (done/count, list) []`. Running another slow `VICTORY_WBI_SYNC=submit` + `VICTORY_D3D12_DRED=light` capture without addressing the NVIDIA Copy-queue preemption suspect below has low marginal yield (and `VICTORY_LOG_SYNC=1` is not automatically set when using `-More @{ VICTORY_D3D12_DRED='light' }` instead of `-Dred`).
+- **Release vs `diag` build visibility**:
+  - Plain `release` builds (`target\release\victory.exe`, last built `2026-12-02 02:48` before M5.4–M5.9) compile out `mod wbi` (`VICTORY_WBI_TRACE`/`VICTORY_WBI_SYNC`), `dred_on`/`dred_light`/`dred_faults`, `book`, and `debug!`/`trace!` (`crates/victory-core/src/logging.rs` caps `CAP = LevelFilter::INFO`), keeping only `INFO/WARN/ERROR` telemetry (`perf summary`, `hwrt perf`, `trail_on()` `when the host device went:`, `VICTORY_HW_RT_CHECK=1`).
+  - `[profile.diag]` inherits `"release"` (`Cargo.toml:78-79`), so `diag` codegen is full release speed; the `7–11 FPS` drop in `233049`/`000826` came from `VICTORY_WBI_SYNC=submit` (~17 GPU fence waits/frame), not the `diag` profile itself.
+
+### Upstream Review (`dakisback2/VIctory-Nvidia-Linux` & `Leslie-d-a/VIctory-NVIDIA-HWRT`)
+- **`dakisback2/VIctory-Nvidia-Linux` (HEAD `f2617c2`, 2026-12-02)**:
+  - **Top stability match (`f2617c2`: `fix(gpu): prevent Xid 109 via NORMAL Copy queues and safe HWRT BLAS lifetime`)**:
+    - Downgraded all `D3D12_COMMAND_LIST_TYPE_COPY` queues (`relay_copying`, `aside` `mapped()`, `DemandPuller`) from `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` to `D3D12_COMMAND_QUEUE_PRIORITY_NORMAL` because high-priority Copy queues trigger NVIDIA GR/DXR hardware context-switch preemption timeouts (`Xid 109` on Linux — matching our silent `0x887A0005` + `PageFaultVA=0` + empty breadcrumbs + `0` TDR `4101`).
+    - Confirmed our local `crates/victory-gpu/src/host.rs:8961-8965` (`Host::relay_copying`) still creates `D3D12_COMMAND_LIST_TYPE_COPY` with `D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0`, and `VICTORY_RELAY_COPY=1` was active in `15/15` recent crash logs.
+    - Added `BLAS_POOL_REUSE_LAG = 128` (~3 frames minimum lag before reusing/freeing pooled BLAS buffers) and conservative LRU eviction (`>= 85%` VRAM, `1–1.5 GiB` target, `5 min` idle, gated on every live TLAS being rebuilt within that window).
+  - **Coalesced `mapped()` & reduced `MakeResident` churn (`1583113`, `6b440b8`)**:
+    - Upstream `hwrt` uses `D3D12_HEAP_FLAG_NONE` + power-of-2 `BlasPool` (`64 KiB–16 MiB`, `128 MiB` idle cap) instead of per-BLAS `CREATE_NOT_RESIDENT + MakeResident + mapped()`, and `host::mapped()` coalesces concurrent callers via batch tickets (directly addressing the 11 back-to-back `MakeResident + mapped()` convoys observed in `000826.log`).
+  - **HWRT CPU/GPU optimizations (`b475d6c`, `3ef380d`, `1583113`, `9e23162`, `905f89a`, `6b440b8`)**:
+    - Persistent versioned `TableRing` + incremental `O(k)` `TableDelta` BLAS remap table (85–95% TLAS reuse with zero `plane_upload` / WC `memcpy`).
+    - Stage-scoped Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`) for BLAS/TLAS builds instead of pipeline-wide legacy `UAV` barriers.
+    - Batched `emit_postbuild_batch` (2 barriers/wave instead of `2N`), parallel BLAS `Quant24`/`MeshletIb`/`StdIbMax` pre-decode (`land::each_under`), cached `tlas_prebuild_info` buckets, and zero-alloc `geom_keys_match`.
+    - Shader/RayQuery compiler speedups (`op_funcs` cache, `attrs` deduplication, VGPR recovery, `WrittenUavs`).
+  - **Local fixes that must be preserved when porting**: Both upstreams still carry swapped DXIL `RayQuery` opcodes (`187`/`188` in `victory-shader/src/emit/shader.rs`), and lack our M5.3 `Committed*` getter guards, M5.4 `RayDesc` sanitization, inactive-descriptor `GeometryIndex()` preservation, submission-ordered BLAS/TLAS publishing, and M5.5/M5.6 NVIDIA `raw_twins=false` `VIEW_CONSTANT` / deferred `SLOT_STRIDES` fixes.
+- **`Leslie-d-a/VIctory-NVIDIA-HWRT` (HEAD `c52656d9`, 2026-12-01)**:
+  - No newer HWRT core changes beyond `93d25392` and `a204fb3b` (`5485daf7`, already integrated here). Minor non-RT CPU wins available for P3: lock-free `descriptor::host::keep_ref` hint (`810679f6`), per-thread descriptor shape cache + single-lock `copy_simple` (`05054212`), and `VICTORY_TEXTURE_HASH_EVERY=64` (`d7a926de`).
+
+---
+
+## Milestone 5.11: Porting Both Stability (Batch 1) and HWRT Performance (Batch 2) Upgrades While Preserving M5.1–M5.9 Fixes (2026-12-03)
+
+### Batch 1: Stability Fixes (Xid-109-Class Copy Preemption, Coalesced `mapped()`, Pooled BLAS & Safe Idle Eviction)
+- **`crates/victory-gpu/src/host.rs`**:
+  - Downgraded `Host::relay_copying()` COPY queue priority from `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` to `D3D12_COMMAND_QUEUE_PRIORITY_NORMAL` (eliminating the sole `PRIORITY_HIGH` queue in `victory-gpu`, matching `dakisback2/VIctory-Nvidia-Linux` `f2617c2` to prevent NVIDIA GR/DXR context-switch preemption timeouts).
+  - Refactored `ensure_aside` (`D3D12_COMMAND_QUEUE_PRIORITY_NORMAL`) and implemented batch-ticket coalesced `mapped(device)` (`BATCH: (Mutex<BatchState>, Condvar)` + `FlushGuard`) so concurrent `VICTORY_THIN` worker threads share a single COPY queue fence round-trip instead of issuing serial `mapped()` bursts (`000826.log` showed 11 back-to-back calls in 8 ms). Preserved `wbi::check_removed_quiet` and `with_copy_queue_sync` probes.
+  - Added batched `pub(crate) fn retire_resources(Vec<ID3D12Resource>)` and exposed `pub(crate) fn bury_lag() -> u64`.
+- **`crates/victory-gpu/src/hwrt.rs`**:
+  - Switched `create_default_buffer` and `cached_meshlet_ib` from `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT + MakeResident + mapped()` to plain `D3D12_HEAP_FLAG_NONE` (preserving `host::name` / `book::made` registration and WBI error probes).
+  - Added power-of-2 `BlasPool` (`64 KiB ..= 16 MiB`, `BLAS_POOL_MAX_BYTES = 128 MiB`, `BLAS_POOL_REUSE_LAG = 128` submissions monotonic FIFO lag, VRAM pressure trimming to `32 MiB` at `>= 85%` usage) + `BVH_BYTES` / `BVH_POOL_BYTES` / `DECODED_IB_BYTES` atomic trackers.
+  - Raised default `VICTORY_HW_RT_IDLE_S` from `30` s to `300` s (5 min), gated idle BLAS eviction on VRAM pressure (`>= 85%` / `1024–1536 MiB` BVH headroom) and live-TLAS age (`oldest_tlas_age < idle`, unless `VICTORY_HW_RT_IDLE_S` is explicitly set), and bounded `decoded_ibs` (`4096` / `32 MiB`) and `validated_ibs` (`8192`).
+
+### Batch 2: HWRT CPU & GPU Performance Upgrades
+- **`crates/victory-gpu/src/hwrt.rs`**:
+  - **Persistent Versioned `TableRing` + Incremental `O(k)` `TableDelta`**: Replaced per-TLAS `plane_upload` allocation and full `submitted_blas_map` walk/WC `memcpy` with a 64-slot persistent `TableRing` (`TABLE_RING_MIN_CAP = 16,384` entries/slot) and a leaf-locked `TableDelta` updated under `submitted_blas_map.write()`. Unchanged `as_map_version` TLAS builds reuse the resident GPU slot with zero upload (`STATS[20]` `tbl_hits` vs `STATS[21]` `tbl_ups`); `REMAP_HLSL` (`cs_5_1` via built-in `D3DCompile`, zero `dxcompiler.dll` runtime dependency) reads `(table_base, table_mask)` from an 8-byte `list.scratch(16)` `g_meta` SRV written atomically at submission time, and gates `gs_matched`/`g_stats` atomics on log frames (`flags & 1`) while preserving `g_seen` (`flags & 2`) graveyard pruning.
+  - **Stage-Scoped Enhanced Barriers (`VICTORY_HW_RT_ENHANCED_BARRIERS`, default on unless `0`)**: Probed `D3D12_FEATURE_DATA_D3D12_OPTIONS12::EnhancedBarriersSupported` + `ID3D12GraphicsCommandList7::Barrier`; uses `COMMON` initial state for `scratch`/`instances`/`seen`/`stats` and targeted `BUILD_RAYTRACING_ACCELERATION_STRUCTURE` / `COMPUTE_SHADING` / `COPY` / `SYNC_AS_READ` buffer & global barriers instead of pipeline-wide legacy `UAV` barriers (with full legacy fallback retained).
+  - **Batched Postbuild Readbacks (`emit_postbuild_batch`)**: Enlarged `postbuild` buffer `4 KiB -> 64 KiB` (`4096` slots) and batched postbuild copies per BLAS wave (2 barriers per chunk instead of `2N`).
+  - **Parallel BLAS Pre-Decode & Fast Quant24**: Swizzle-hoisted `decode_rockstar_quant24_vb` + `scan_std_ib_max` executed in parallel across `crate::land::each_under` when a batch has `>= 4` decode/scan jobs, strictly preserving `was_update_req` IB cache safety and `GeometryIndex()` inactive-descriptor parity.
+  - **Refit & TLAS Prebuild Caching**: Added zero-alloc `geom_keys_match` on BLAS reuse/refit, power-of-2 stage upload rounding (`>= 64 KiB`), and monotonic `tlas_prebuild_bucket` caching (`64`-step `<= 256`, `256`-step above) for `GetRaytracingAccelerationStructurePrebuildInfo`.
+  - **Preserved all local M5.1–M5.9 fixes**: DXIL `RayQuery` opcodes (`187`/`188`), M5.3 `Committed*` guards, M5.4 `RayDesc` sanitization, inactive-descriptor `GeometryIndex()` preservation, submission-ordered `submitted_blas_map`/`publish_tlas`, `pending_replaced_tlases` graveyard, `InitQueue` COMPUTE queue, and M5.5/M5.6 NVIDIA `raw_twins=false` `VIEW_CONSTANT` / deferred `SLOT_STRIDES`.
+
+### Verification
+- **Clippy**: `cargo clippy --locked -p victory-gpu --all-targets --no-deps` and `--all-features --no-deps`: `0` warnings/errors in `hwrt.rs` or modified `host.rs` code.
+- **Unit & Live RTX 4090 D DXR 1.1 Tests** (4 new tests covering `tlas_table_cap_for` hysteresis, `tlas_prebuild_bucket`, `CachedBlasTable::apply_incremental` + `TableDelta` + `geom_keys_match`, `BlasPool` reuse lag/FIFO/cap/trim, and live `TableRing` hits + incremental update + batched postbuild + `RayQuery` tracing):
+  - Default features: `cargo test --locked -p victory-gpu --lib hwrt`: `14 passed; 0 failed` (`0.62 s`).
+  - D3D12 Debug Layer (`VICTORY_D3D12_DEBUG=1`, `--features diagnostics`, asserting `host.log_messages().is_none()`):
+    - Enhanced Barriers ON (`enhanced_barriers=true`, `info_queue=true`): `14 passed; 0 failed` (`0` D3D12 Debug Layer errors).
+    - Legacy fallback (`VICTORY_HW_RT_ENHANCED_BARRIERS=0`, `enhanced_barriers=false`, `info_queue=true`): `14 passed; 0 failed` (`0` D3D12 Debug Layer errors).
+  - Host / WBI / Descriptor regression suite (`cargo test --locked -p victory-gpu --features diagnostics --lib -- wbi descriptor::host::tests host::tests`): `95 passed; 0 failed` (`1.03 s`).
+- **Binaries Rebuilt**:
+  - `cargo build --release --locked -p victory` -> `target\release\victory.exe` (`16,766,976` bytes).
+  - `cargo build --locked --profile diag -p victory --features diagnostics` -> `target\diag\victory.exe` (`22,578,688` bytes).
+
+---
+
 ## Phase P3 Roadmap (CPU Bottleneck Reduction Toward 30-60 Native FPS)
 
 - With full-HWRT hardware GPU time at `27.7-30.5 ms` (`32-36 FPS` GPU headroom) and stability confirmed, the primary gate to 30+ native FPS is single-thread CPU submission (`37.9-48.8 ms/frame`, `refreshes_ms 13.5-19.8 ms`, `cpu_back_ms 14.1-14.8 ms`, and descriptor heap sync), alongside resolving the follow-up HWRT integration/rendering items above.
 - Focus P3 on reducing CPU refresh/copy-back/descriptor sync cost and streaming `VICTORY_THIN` spikes first, then profiling `cardmeter` GPU passes toward 40-60 native FPS.
+
+---
+
+## Documentation Update: Proactive Online Research & Optimization Lookup Guidance (2026-12-03)
+
+- Added and expanded `## Online Research & External Verification` and updated `## Important Files` in `AGENTS.md` to instruct AI assistants to proactively search primary online specifications, NVIDIA/AMD optimization guides, compiler sources, and public upstream/fork trackers for **both** fault/spec diagnosis and CPU/GPU/memory/shader performance optimization strategies, while strictly enforcing Rule #1 (`docs/asset-policy.md`) query sanitization and matched A/B + spec verification.
+- Created `docs/ai-research-guide.md` containing the trigger checklist, subsystem-to-source lookup matrix, dedicated performance-optimization research directions (command recording, descriptor pinning/batching, `GetWriteWatch`/WC memory, DXR 1.1 BLAS/TLAS/Enhanced Barriers, DXIL VGPR/occupancy, residency), sanitized query templates, and verification workflow, and linked it from `docs/architecture.md`.
+- Verified LF line endings and ran `cargo xtask policy` (`0` violations across all documentation files).
+
+---
+
+## Milestone 6: Native 2560x1440 HWRT Self-Verifying Benchmark Campaign (Iterations 0–12A, 2026-12-03)
+
+### Test Rig & Controlled Harness
+- **Hardware**: Dual-CCD 12C/24T desktop CPU (3D V-Cache), 24 GiB Ada-class NVIDIA GPU, 32 GiB physical host RAM, Windows 11.
+- **Target Profile**: Native `2560x1440` (`VICTORY_NATIVE_1440P=1`, `VICTORY_NATIVE_SIZE=2560x1440`), upscaler & frame generation OFF (`-Dlss off`), hardware ray tracing ON (`VICTORY_HW_RT=1`, `VICTORY_AMBIENT=0`), visible `WinSta0\Default` desktop session, automated menu advance + gameplay load detection (`hwrt: built native DXR TLAS`) + 25 s settle + 30 s seeded randomized `WASD` movement, 3 visual-inspection captures per run, clean `WM_CLOSE` teardown, telemetry parsed from release logs and frame CSVs.
+
+### Progression Summary (Iterations 0 through 12A)
+
+| Iter | Log ID (UTC/Local) | Avg FPS (min / max) | Frame Time p50 / p95 / max (ms) | `cpu_submit` / `refreshes` / `card_copies` / `back` (ms) | `gpu_busy` (ms) / GPU Util% | Peak Commit / Avg VRAM (MiB) | Key Result |
+|---|---|---|---|---|---|---|---|
+| `0` | `20261203-023921` | `16.76` (`5.7` / `21.4`) | `62.0` / — / — | `52.55` / `16.45` / — / — | `25.4–31.6` / — | `35,427` / `13,419` | Baseline; 1 OOM under 32 GiB RAM |
+| `9c` | `20261203-092612` | `22.90` (`17.8` / `31.6`) | `42.43` / `84.62` / `404.1` | `26.47` / `7.78` / `4.55` / — | `23.56` / `56.8%` | `31,893` / `10,567` | `SHARED_REFUSED`, 64-shard `SHARED_TABLES`, Wave M2 lag, 4 KiB `parts_written`, `ListViews=16384`; 0 errs |
+| `10b` | `20261203-095233` | `22.69` (`17.1` / `27.9`) | `43.53` / `85.56` / `181.7` | `24.27` / `7.09` / `4.10` / — | `23.26` / `54.1%` | `31,651` / `10,686` | `cpu_submit` cut to `24.27 ms`, max spike cut `404 -> 181.7 ms`; 0 errs |
+| `11a` | `20261203-101443` | `24.82` (`18.8` / `27.6`) | `40.32` / `68.91` / `135.4` | `25.26` / `7.90` / `3.86` / `9.91` | `24.03` / `60.14%` | `31,856` / `10,695` | `DynamicPinRing` + `SEEDS_NONEMPTY` + `with_listed_entry`; **visual check caught compute texture UAV bug** |
+| `11b` | `20261203-102753` | `22.75`* (`27–31.9` steady, `34–39.4` smooth frames) | `41.63` (`30.7–31.4` steady) / `114.75` / `1011.2`* | `26.41` (`22.8–25.3` steady) / `6.5–7.5` / `4.62` / `14.29` | `24.9` (`21.0–22.0` 256f avg) / `71–77%` | `31,796` / `10,538` | Fixed UAV bug (`buf_copy.is_some()`), TLS `LOOSE` + `LOOSE_CELLS`, `make_twinned_listed`; **100% crisp visuals**, 0 errs (*one 1 s streaming hitch) |
+| `11c` | `20261203-103123` | `20.30` (`12.7` / `26.9`) | `42.59` / `113.45` / `467.5` | `26.63` / `8.15` / `5.41` / `15.34` | `24.0` / `57.66%` | `32,435` / `10,489` | **Eliminated**: `VICTORY_THIN_THREADS=12` + `VICTORY_CARD_AWAKE=1` regressed FPS and commit |
+| `12a` | `20261203-104349` | `24.45` (`20.5` / `30.4`; `753` frames) | `39.07` / `75.23` / `150.0` | `27.54` / `7.80` / `5.19` / `14.20` | `26.91` (`Sync 0.3->1.9 ms`) / `69.87%` | `31,892` / `10,406` | **Eliminated `VICTORY_SEND_BAR=0`**: regressed GPU Sync `+1.6 ms`, `gpu_busy +2.0 ms`, shared RAM `+578 MiB`; keep `VICTORY_SEND_BAR=1` |
+
+### Key Code Changes Landed in Iterations 11A–11B
+- `crates/victory-gpu/src/texture.rs`: Added lock-free `SEEDS_NONEMPTY: AtomicBool` guard in `seed_pending`, removing global `SEEDS` mutex traffic on every texture SRV `readable_uav` across 16 recording threads.
+- `crates/victory-gpu/src/descriptor/host.rs`: Added 4-frame deduplicated `DynamicPinRing` + lock-free per-thread `DYNAMIC_PIN_TLS` + `HostHeap::pin_dynamic_ref` for dynamic slots (`index >= count`); added `with_listed_entry`, `view_home_exact` (zero `Arc::clone` on hit), `buffer_srv_copy`/`buffer_uav_copy` (drops redundant `GetDesc()`), `make_twinned_listed` (eliminates duplicate `shadow::find` on buffer cold misses), and `ListView::buf_copy`/`kept_ref`.
+- `crates/victory-gpu/src/draw.rs`: Added `readable_listed_uav`, upgraded `key_hit` and `listed` to `with_listed_entry` (`key_hit` dropped `40.3 -> 14.2 thread-ms/f`), and fixed the Iter 11A compute texture UAV corruption bug by taking the buffer-only fast path strictly when `buf_copy.is_some()` (since `is_texture_view` is false for `View::Unordered` textures).
+- `crates/victory-gpu/src/shadow.rs`: Added `LOOSE_CHANGED: AtomicU64`, extended TLS `FOUND` to cache both `BUFFERS` and `LOOSE` (including `unsized_ask`), added 512-slot TLS `LOOSE_CELLS` 1 MiB direct-mapped cache, switched `unsized_ask && tails()` from `LOOSE.write()` to `LOOSE.read()`, and invalidated `ListViews` when `let_go_idle()` evicts windows.
+- **Verification**: `VICTORY_D3D12_DEBUG=1 cargo test --locked -p victory-gpu --lib -- descriptor::host::tests shadow::tests` (`30/30` passed, 0 Debug Layer errors); `bind_tables` dropped `265 -> 171 thread-ms/f` and `bind_roots` dropped `33.3 -> 16.8 thread-ms/f`.
+
+### Root-Cause Proof & Online Spec Research (Next Bottleneck: `victory-submit` + `victory-land`)
+- **GPU Headroom Confirmed**: `iter11b` 256-frame `cardmeter` average is `21.0–22.0 ms` (`45.5–47.6 FPS` GPU capability at native 2K HWRT with zero upscaler/FG; `Sync` only `0.3 ms` under `VICTORY_SEND_BAR=1`). `queue::behind` shows the title finishes `5.0–7.4 ms` early and blocks on `victory-submit`, leaving the GPU idle `8.4–11.8 ms/frame` (`60–71%` GPU utilization).
+- **Measured CPU Bottlenecks**:
+  1. `victory-submit` (`24.8–26.5 ms/f`): `asking the write watch` (`4.6–5.1 ms` = `1.5 ms` `copy_spans` + `3.3–3.5 ms` idle wait in `first.wait()`; `278` `GetWriteWatch` calls/f), `refreshes` (`6.6–7.5 ms` wall; `take_landed = 6.7 thread-ms`, `WATCH_SUM glock+prot = 3.9 ms`), `card_take` (`3.7–4.7 ms`), `run_deferred` (`2.3 ms`), `card_steps` (`1.5–3.4 ms`).
+  2. `victory-land` (`14.3–15.1 ms` wall): lands `467` 64-KiB pieces/f (`2,366` 4-KiB pages = `9.2 MiB`/f into title RAM), spending `11.81 thread-ms` in guard open/close (`VirtualProtect`) and `4.34 ms` in `RELAY_RB(tex)` (`texback.rs` still holds `MAPPING`/`TICKETS` across tiling, always runs `read_into`, always uses `copy_mapped`/`VirtualProtect`, and `relay_land` calls `tex_backs_owned.clear()` instead of `back.recycle()`).
+- **External Research Verification (`docs/ai-research-guide.md`)**:
+  - Win32 `MEM_WRITE_WATCH` (`GetWriteWatch`) vs. `VirtualProtect` + VEH (Microsoft Learn `GetWriteWatch` / `VirtualAlloc`, multi-core TLB shootdown literature): high-frequency `VirtualProtect` cycles broadcast cross-core IPI TLB shootdowns across all 24 threads; furthermore, eager landing into write-watched title pages immediately dirties `GetWriteWatch` for the next submission. Deferring cold `>= 16 MiB` carded GPU-written buffers once with `PAGE_NOACCESS` (Stage C `VICTORY_LAZY_LAND=1`, steady-state zero `VirtualProtect`/frame) eliminates both the TLB shootdown storm and `take_landed` re-verification.
+  - D3D12 `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT` + synchronous `MakeResident` vs. `D3D12_HEAP_FLAG_NONE` (Microsoft Learn Residency docs): avoiding `CREATE_NOT_RESIDENT + resident() + mapped()` Copy-queue round-trips for pooled BAR send buffers (`mapped_card_buffer_local`) and L0 loose window reuse (`LOOSE_SPARE`) removes synchronous worker/submit stalls.
+- **Eliminated Switches (do not re-enable)**: `VICTORY_SEND_BAR=0`, `VICTORY_THIN_THREADS=12` + `VICTORY_CARD_AWAKE=1`, `VICTORY_GUARD_HOT=200`, `VICTORY_SEND_CHANGED=1`, `VICTORY_SLOT_HOLDS=0`, `VICTORY_SUBMIT_FRAMES=2`, `VICTORY_JOIN_PARTS=8`, `VICTORY_OFF_TITLE_CCD=1`, `VICTORY_CBV_ONCE=1`, `VICTORY_NEW_BATCH=1`, `VICTORY_FRONT_SIFT=1`, `VICTORY_FLUSH_SIFT=1`, `VICTORY_LAND_THREADS=8`, parallel `GetWriteWatch(RESET)`, `VICTORY_INDIRECT_MERGE=1`.
+- **Two-Stage Execution Plan**:
+  - **Iteration 12B**: Port clean non-lazy-land CPU/relay/barrier wins (`texback.rs` `fully_covered` + `views::beside` + `notify_landed_beside` + `back.recycle()`, `mapped_card_buffer_local`, `LOOSE_SPARE`, `victory-check` async worker + per-resource `card_check` UAV barriers, reusable `PRELUDE_WORKER`, overlapped `card_done`, single-stripe `sync_heaps`, touching/contained `Step::Refresh` coalescing) and verify A/B live.
+  - **Iteration 13**: Port Stage C `VICTORY_LAZY_LAND=1` (`905f89a` + `6b440b8` + `f2617c2` `NORMAL` Copy queue on `DemandPuller`), verify full unit + D3D12 Debug suite, and benchmark live toward 40–60 FPS sustained.
+
+---
+
+## Documentation Update: Subagent Video Capture & Visual QA Workflow (2026-12-03)
+
+- Added `## Subagent Video & Visual QA Verification` to `AGENTS.md`, Section 7 (`Subagent Video Capture & Visual QA Workflow`) to `docs/ai-research-guide.md`, and updated cross-references in `AGENTS.md` (`## Important Files`) and `docs/architecture.md`.
+- Summarized the 3-phase NVENC `ffmpeg` capture + persistent `flash` `research` subagent triage (`send_message` baseline-vs-candidate A/B visual diffs) + parent `ffmpeg` high-FPS hotspot drill-down loop, explicitly addressing both the ~1-fps `read_file` MP4 sampling blind spot and the read-only tool constraint of `research` subagents while preserving strict off-repo storage (`docs/asset-policy.md`).
+- Verified LF line endings and ran `cargo xtask policy` (`0` violations across all documentation files).
+
+---
+
+## Wave 1–5A Summary: Flicker Fix, 32 GiB Peak Commit (< 30 GB), and CPU Submit / DXR HWRT Tuning (2026-12-03)
+
+### Scope & Platform
+- Hardware: Ryzen 9 7900X3D (dual-CCD 12C/24T: CCD0 6C/12T 96 MiB 3D V-Cache + CCD1 6C/12T 32 MiB L3), GeForce RTX 4090 D 24 GB, 32 GiB RAM, Windows 11.
+- Standardized 30 s open-world benchmark protocol (native `2560x1440`, `VICTORY_NATIVE_1440P=1`, `-Dlss off`, `VICTORY_HW_RT=1`, `VICTORY_AMBIENT=0`, seeded walking + 360° camera panning, off-repo logs/videos).
+
+### Root Causes Fixed & Code Changes
+1. **Wave 1 — Exterior/Window Foliage Flicker Fix, `LOOSE_SPARE`, `HAS_OWNED`, AVX-512 Formats**:
+   - `crates/victory-gpu/src/host.rs`: Fixed three interacting `refresh_front` / `flush_one` synchronization races (kept `front_given` submission-wide across joined parts, prevented `refresh_front` from hoisting post-write refreshes past `Step::Copy`/`Step::Placed`/`Step::Run`, and unconditionally cleared `self.ahead` + `self.last_ahead` in `flush_one`). Verified with `host::written_spans_tests` (3/3) and visual QA (0 flicker across outdoor & window views).
+   - `crates/victory-gpu/src/shadow.rs`: Removed redundant `invalidate_list_views()` from `let_go_idle()` and ported `LOOSE_SPARE` (64 MiB GPU-rested L0 buffer pool).
+   - `crates/victory-gpu/src/watch.rs`: Added lock-free `HAS_OWNED` fast-path guard ahead of `OWNED.read()`.
+   - `crates/victory-formats/src/{bcpack.rs, xma.rs}`: Ported Zen 4/5 AVX-512 BCPack and XMA decoders (`victory-formats` 87/87 tests pass).
+2. **Wave 2 & 3 — Parallel `DeferredSummary`, Split `LIST_VIEWS_TEX_GEN`, Dual-CCD V-Cache Core Isolation**:
+   - `crates/victory-gpu/src/host.rs`: Added `DeferredSummary` built in parallel inside `HostList::close()` and consumed by `Batch::copy_spans` (`find_ask_ms` `1.73 -> 0.9–1.1 ms`).
+   - `crates/victory-gpu/src/descriptor/{host.rs, ../descriptor.rs, ../tiles.rs}`: Split `LIST_VIEWS_TEX_GEN` (`invalidate_list_texture_views()`) from `LIST_VIEWS_GEN` and raised `ListViews::SLOTS` `16384 -> 32768`, cutting list translation cost `360 -> 183–228 thread-ms/f`.
+   - `crates/victory-gpu/src/cores.rs`: Added `pick_submit_core_alone` in `carve_submit_core_alone` (`VICTORY_SUBMIT_CORE_ALONE=1`) so dual-CCD 3D V-Cache CPUs dedicate the last physical core on CCD0 (96 MiB L3, avoiding Core 0 interrupts) to `victory-submit` while keeping all remaining cores across both CCDs free.
+3. **Wave 4–5A — `non_refresh` Indexing, Zero-Clone `refresh_front`, AES-NI `texture::digest`, `take_landed` Bitmask Fast-Path**:
+   - `crates/victory-gpu/src/host.rs` + `crates/victory-gpu/src/host/card_steps.rs`: Extended `DeferredSummary` with `has_copy`, `pure_refresh`, and `non_refresh: Vec<u32>` so `card_steps` (`FillsOnly` / `does_of`) and pre-write `run_deferred` skip ~35,000 `Step::Refresh` entries per frame; refactored `Batch::refresh_front` to operate on `(span_idx, from, to)` via reusable `Batch::front_work` (eliminating ~15,000 `Arc<Shadow>` clone/drop pairs/frame).
+   - `crates/victory-gpu/src/texture.rs`: Ported 8-lane AES-NI 128-byte `digest_aes` (`_mm_aesenc_si128`, from `dakisback2/VIctory-Nvidia-Linux` `9e23162`).
+   - `crates/victory-gpu/src/shadow.rs`: Added 64-bit bitmask fast-skip in `Shadow::take_landed` when no landing bits overlap `[from, to)`.
+   - `crates/victory-gpu/src/watch.rs`: Verified via A34–A36 that moving `guard_with_publishable` into `ask_once` creates a Windows kernel `AddressCreationLock`/VAD lock convoy with `GetWriteWatch` and `hwrt` `VirtualQuery` (`vq_ms` spiked 5.7×–47×); reverted `ask_once` pre-guarding while retaining Wave 2's `PROTECTED || VIEW_BLOCKS` skip and fixing parallel test isolation in `watch::tests`.
+   - Removed machine-local fallback paths from `apps/victory/src/main.rs` and `scripts/play-memory-rt.ps1`.
+
+### Benchmark Progression (Native `2560x1440`, `-Dlss off`, `VICTORY_HW_RT=1`, 30 s Open-World)
+
+| Run | Key Configuration / Code Wave | Avg FPS (`1st/2nd`) | `ft_p50` / `p95` (ms) | `cpu_submit` / `refreshes` / `card_copies` (ms) | `gpu_busy` (`cardmeter`) (ms) | Peak Commit (MB) | Outcome / Finding |
+|---|---|---|---|---|---|---|---|
+| A27 | Wave 1 clean baseline | `27.39` (`27.6/27.2`) | `35.65` / — | `29.13` / `10.17` / `3.50` | `22.62` (`21.57`) | `29,926` | Visual QA PASS (0 flicker) |
+| A28 | Wave 2 + over-threaded switches | `25.43` (`26.1/25.2`) | `37.58` / — | `30.55` / `10.40` / `4.45` | `22.62` (`21.77`) | `30,560` | Eliminated `WIDE=12`, `LAND=6`, `GPU_DETILE`, `SHARED_TABLES`, `RB_POOL` |
+| A29–A32 | `CACHE_CORES=1` / `OFF_TITLE_CCD=vcache` / `LIST_CCD=other` | `13.50–23.06` | `42.39–76.51` | `22.75–55.40` | `22.32–23.10` | `29,432–30,449` | Confirmed dedicated V-Cache submit core cuts submit `-6.66 ms`, but restricting 7-core title to 5 cores starves title; moving `wide`/`relay`/`land` off CCD0 spikes `glock` 10× |
+| A33 | Wave 2/3B + `WC_BAR=1` + `WAIT_SPIN=250` + `THIN_COALESCE=1` | **`28.46`** (`28.0/28.9`) | **`34.21`** / `59.64` | `27.94` / `10.31` / `3.22` | `21.62` (`20.6`) | `29,477` | `WC_BAR=1` moved 94 buffers to ReBAR VRAM; GPU headroom confirmed at ~48 FPS |
+| A34–A36 | Wave 4A/4.5 `ask_once` pre-guard (serial, overlap=1, overlap=0) | `26.46–27.05` | `36.19–38.06` | `25.73–28.57` / `7.20–7.50` | `21.94–23.38` | `29,268–29,503` | **Eliminated `ask_once` pre-guard**: concentrated `VirtualProtect` collides with `GetWriteWatch` & `hwrt` `VirtualQuery` on Windows VAD lock (`vq_ms` `32 -> 183–1520 ms`) |
+| A37 | Wave 5A + `GUARD_HOT=50` + `SUBMIT_CORE_ALONE=1` + `THIN_THREADS=8` | `26.18` (`24.7/27.6`) | `34.16` / `71.12` | `31.50` / `11.18` / `9.26` | `21.25` (`16.7`) | `29,383` | **Eliminated `GUARD_HOT=50`**: leaving hot blocks unguarded 50 ms added `+86 MB/f` re-copy (`card_copies 3.1 -> 9.26 ms`); all other buckets dropped `-6.0 ms` |
+| **A38** | **Wave 5A (no `GUARD_HOT`), `SUBMIT_CORE_ALONE=1`, `THIN_THREADS=8`** | `27.94` (`26.8/**29.01**`, peak `32.4`) | `35.68` / `61.51` | **`23.93`** (late `22.8`) / **`8.4–9.07`** / **`2.4–3.06`** | `23.20` (`21.2`) | `29,455` | **Best submit efficiency (`-7.1 ms` vs A33: `30.0 -> 22.9 ms`)**; `hwrt vq_ms` dropped to `14.6 ms`; `0` errors |
+| A39 | Wave 5A + `TITLE_AFFINITY=free` + `LATE_WAIT_LISTS=512` + `SUBMIT_FRAMES=2` | `26.47` (`26.3/26.6`) | `38.59` / `69.10` | `25.67` / `10.05` / `2.80` | `22.19` (`21.8`) | `29,841` | **Eliminated `TITLE_AFFINITY=free`**: letting title threads scatter across CCD0/CCD1 regressed `write_watch`, `refreshes`, `cpu_back`, and `hwrt vq_ms` |
+
+### Remaining Open Bottlenecks (Paused for Repository Cleanup & Push)
+- Even with `victory-submit` cut to `22.8–23.9 ms` (A38), `the card's clock` still records `~10.2 ms` of GPU idle time behind `victory-submit` while `TitleAffinity::Fast` maps Xbox core 5 onto LP 10 (colliding with `carve_submit_core_alone`). Next optimization steps when resumed: avoid LP collision between `TitleAffinity::Fast` and `SUBMIT_CORE_ALONE`, reduce intra-frame submit/GPU bubble (`land_before_remap` settles + submission batching), and evaluate `victory-shader` DXIL optimizations (`1583113`/`9e23162`/`6b440b8`) to bring native 1440p HWRT GPU time below `16–18 ms` alongside `cpu_submit <= 16 ms` for sustained 40–60 FPS.

@@ -323,11 +323,45 @@ impl Detached {
         self._state.tables_done(true);
     }
 
+    /// Drains this list's dynamic descriptor ranges into `out` so a relay wave
+    /// can coalesce and release all completed lists' slots in one batch.
+    pub(crate) fn take_tables(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+        self._state.take_tables(out, true);
+    }
+
     /// Gives the list's scratch chunks to the next lists once its submission has landed
     /// ([`crate::host::HostList::release_scratch`]), like [`Self::release_tables`].
     pub(crate) fn release_scratch(&self) {
         self.host.release_scratch();
     }
+}
+
+/// Sorts `(heap, id, first, count)` dynamic descriptor releases and merges
+/// strictly adjacent spans on the same `(heap, id)` so `HostHeap::release_batch`
+/// acquires locks once per contiguous run instead of once per slab/list.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn coalesce_dynamic_ranges(ranges: &mut Vec<(usize, u64, u32, u32)>) {
+    ranges.retain(|&(_, _, _, n)| n > 0);
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(heap, id, first, _)| (heap, id, first));
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (heap, id, first, n) = ranges[read];
+        let (p_heap, p_id, p_first, p_n) = ranges[write];
+        if p_heap == heap
+            && p_id == id
+            && p_first.checked_add(p_n) == Some(first)
+            && let Some(merged) = p_n.checked_add(n)
+        {
+            ranges[write].3 = merged;
+        } else {
+            write += 1;
+            ranges[write] = (heap, id, first, n);
+        }
+    }
+    ranges.truncate(write + 1);
 }
 
 /// A host list that has run and waits to be used again, the bytes of
@@ -357,7 +391,7 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// between them (a list keeps scratch chunks over a reset only while lists
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
 /// For the memory bench (`crate::host::membench`): the host lists idle in
 /// [`IDLE`] and the scratch bytes they keep.
@@ -458,8 +492,44 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| match h.new_list() {
+            Ok(list) => Some(list),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host command list");
+                None
+            }
+        }),
     }
+}
+
+/// Returns an unused, already-completed (or never-submitted) host list to
+/// [`IDLE`] so dropping an overflow backing list in `list/thin` never destroys
+/// a warm `HostList` and its pooled VRAM buffers.
+#[cfg(all(windows, not(test)))]
+pub(super) fn return_idle_host(host: crate::host::HostList) {
+    if !pools() {
+        return;
+    }
+    let has_room = {
+        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        idle.0.len() < IDLE_MOST.0
+    };
+    if !has_room {
+        return;
+    }
+    host.reset();
+    let bytes = host.scratch_kept();
+    let overflow = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            idle.1 += bytes;
+            idle.0.push(Idle(host, bytes, crate::host::now_ms()));
+            None
+        } else {
+            Some(host)
+        }
+    };
+    drop(overflow);
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -840,13 +910,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: (!thin).then(fresh_list).flatten(),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -943,8 +1007,15 @@ extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     check_put(&[this], "Close");
     #[cfg(windows)]
-    if let Some(host) = host_list(this) {
-        host.close();
+    {
+        if !this.is_null() {
+            // SAFETY: the title passes our lists.
+            let list = unsafe { &*this.cast::<List>() };
+            list.state.lock().unwrap_or_else(|e| e.into_inner()).trim_dynamic_slab();
+        }
+        if let Some(host) = host_list(this) {
+            host.close();
+        }
     }
     S_OK
 }
@@ -1254,6 +1325,38 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     }
 }
 
+/// Batched version of [`ensure_state`]: submits all needed texture transitions
+/// in a single `ResourceBarrier` call (flushing early if the same host texture
+/// appears more than once).
+#[cfg(windows)]
+pub(crate) fn ensure_states(list: &crate::host::HostList, items: &[(This, u32)]) {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES as State};
+    use windows::core::Interface;
+    if items.is_empty() {
+        return;
+    }
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(items.len());
+    let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(items.len());
+    for &(resource, state) in items {
+        if let Some((texture, before)) = list.transition(resource, state) {
+            let raw = texture.as_raw();
+            if seen.contains(&raw) {
+                // SAFETY: an open list and live textures.
+                unsafe { crate::barstat::rb(&list.list, &barriers) };
+                barriers.clear();
+                seen.clear();
+            }
+            seen.push(raw);
+            let after = crate::host::legal_state(texture, state);
+            barriers.push(crate::host::transition(texture, State(before as i32), State(after as i32)));
+        }
+    }
+    if !barriers.is_empty() {
+        // SAFETY: an open list and live textures.
+        unsafe { crate::barstat::rb(&list.list, &barriers) };
+    }
+}
+
 #[cfg(windows)]
 const COPY_DEST: u32 = 0x400;
 #[cfg(windows)]
@@ -1402,9 +1505,15 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             if crate::texture::title_written(from) {
                 crate::texture::upload(list, src, from);
             }
-            // Depth textures shaders also write: what they wrote, first.
-            list.twin_use(dst, false, true);
-            list.twin_use(src, false, false);
+            // Depth textures shaders also write: whole-resource copy overwrites
+            // `dst` completely (skip copying stale twin data into `dst` first).
+            if !same {
+                list.twin_overwrite(dst);
+                list.twin_use(src, false, false);
+            } else {
+                list.twin_use(dst, false, true);
+                list.twin_use(src, false, false);
+            }
             // A destination made level by level gets its levels' memory
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
@@ -1422,8 +1531,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
-            ensure_state(list, dst, COPY_DEST);
-            ensure_state(list, src, COPY_SOURCE);
+            ensure_states(list, &[(dst, COPY_DEST), (src, COPY_SOURCE)]);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
@@ -1856,8 +1964,7 @@ extern "system" fn resolve(
         list.twin_use(src, false, false);
         // As for a copy (`crate::tiles`).
         crate::texture::card_writes(list, dst, to, Some(dst_sub));
-        ensure_state(list, dst, RESOLVE_DEST);
-        ensure_state(list, src, RESOLVE_SOURCE);
+        ensure_states(list, &[(dst, RESOLVE_DEST), (src, RESOLVE_SOURCE)]);
         crate::texture::host_written(dst);
         crate::texture::host_write_listed(list, dst);
         #[cfg(feature = "diagnostics")]
@@ -2008,9 +2115,28 @@ extern "system" fn clear_dsv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
-        // A depth texture shaders also write: what they wrote, first (the
-        // clear may be of one slice or of some rectangles).
-        list.twin_use(record.resource, false, true);
+        // A depth texture shaders also write: skip copying stale twin data into
+        // `depth` when this clear overwrites the entire single-subresource
+        // texture and every plane represented by its twin.
+        let whole_clear = rects.is_none()
+            && crate::resource::has_twin(record.resource)
+            && crate::resource::twin(record.resource).is_some_and(|twin| {
+                // SAFETY: live host texture.
+                let desc = unsafe { texture.GetDesc() };
+                if desc.MipLevels != 1 || desc.DepthOrArraySize != 1 {
+                    return false;
+                }
+                if twin.through.is_some() {
+                    (flags & 2 != 0) && (twin.plane.is_none() || (flags & 1 != 0))
+                } else {
+                    flags & 1 != 0
+                }
+            });
+        if whole_clear {
+            list.twin_overwrite(record.resource);
+        } else {
+            list.twin_use(record.resource, false, true);
+        }
         ensure_state(list, record.resource, DEPTH_WRITE);
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2703,7 +2829,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_set_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_set_state(this, |list, s| s.set_targets(list, handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2980,6 +3106,9 @@ impl ValueWait {
         }
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
+        if crate::watch::has_demand_in(self.address as usize, bytes) {
+            crate::watch::pull_demand_range(self.address as usize, bytes);
+        }
         if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
             return true;
         }

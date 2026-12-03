@@ -25,6 +25,7 @@ pub use native::{
     HwStage, LooseMetadata, NativeProgram, ResourceType, RootParam, RootType, UsedResource,
     loose_compute, loose_metadata, native_programs,
 };
+pub use resource::{WrittenUavs, written_uavs};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {

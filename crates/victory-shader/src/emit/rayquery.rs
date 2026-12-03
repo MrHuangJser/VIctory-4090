@@ -6858,6 +6858,73 @@ fn only_feeds_loop(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet<usize>)
 // ---------------------------------------------------------------------------
 
 impl<'a> Lower<'a> {
+    /// Validates and sanitizes DXR 1.1 `RayDesc` inputs and `instance_mask` in
+    /// `blk` so `TraceRayInline` never sees NaN/Inf, a zero direction, `tMin < 0`,
+    /// or `tMin > tMax` (all DXR 1.1 UB). Invalid rays become a dummy finite unit
+    /// ray with `instance_mask = 0` and `(tMin, tMax) = (0, 0)`, immediately missing.
+    fn sanitize_ray_desc(
+        &mut self,
+        blk: usize,
+        instance_mask: V,
+        (origin_i32, origin): ([V; 3], [V; 3]),
+        (dir_i32, dir): ([V; 3], [V; 3]),
+        (tmin_i32, tmin): (Option<V>, V),
+        (tmax_i32, tmax): (V, V),
+    ) -> (V, V, [V; 3], V, [V; 3], V) {
+        let abs_mask = self.s.m.i32(0x7FFF_FFFF);
+        let inf_bits = self.s.m.i32(0x7F80_0000);
+        let zero = self.s.m.i32(0);
+        let f0 = self.s.m.f32(0.0f32.to_bits());
+        let f1 = self.s.m.f32(1.0f32.to_bits());
+        // Check NaN/Inf via integer bit masking so fast-math cannot fold away checks.
+        let finite = |m: &mut crate::emit::bitcode::Module, bits: V| {
+            let abs = m.bin(blk, Bin::And, bits, abs_mask);
+            m.cmp(blk, pred::IULT, abs, inf_bits)
+        };
+        let mut valid = finite(&mut self.s.m, origin_i32[0]);
+        for bits in [
+            origin_i32[1],
+            origin_i32[2],
+            dir_i32[0],
+            dir_i32[1],
+            dir_i32[2],
+        ] {
+            let ok = finite(&mut self.s.m, bits);
+            valid = self.s.m.bin(blk, Bin::And, valid, ok);
+        }
+        let d01 = self.s.m.bin(blk, Bin::Or, dir_i32[0], dir_i32[1]);
+        let d012 = self.s.m.bin(blk, Bin::Or, d01, dir_i32[2]);
+        let d_abs = self.s.m.bin(blk, Bin::And, d012, abs_mask);
+        let dir_nz = self.s.m.cmp(blk, pred::NE, d_abs, zero);
+        valid = self.s.m.bin(blk, Bin::And, valid, dir_nz);
+        if let Some(tv) = tmin_i32 {
+            let tv_fin = finite(&mut self.s.m, tv);
+            let ge0 = self.s.m.cmp(blk, pred::OGE, tmin, f0);
+            valid = self.s.m.bin(blk, Bin::And, valid, tv_fin);
+            valid = self.s.m.bin(blk, Bin::And, valid, ge0);
+        }
+        let tmax_abs = self.s.m.bin(blk, Bin::And, tmax_i32, abs_mask);
+        let tmax_not_nan = self.s.m.cmp(blk, pred::IULE, tmax_abs, inf_bits);
+        let t_order = self.s.m.cmp(blk, pred::OLE, tmin, tmax);
+        valid = self.s.m.bin(blk, Bin::And, valid, tmax_not_nan);
+        valid = self.s.m.bin(blk, Bin::And, valid, t_order);
+
+        let safe_mask = self.s.m.select(blk, valid, instance_mask, zero);
+        let safe_origin = [
+            self.s.m.select(blk, valid, origin[0], f0),
+            self.s.m.select(blk, valid, origin[1], f0),
+            self.s.m.select(blk, valid, origin[2], f0),
+        ];
+        let safe_dir = [
+            self.s.m.select(blk, valid, dir[0], f0),
+            self.s.m.select(blk, valid, dir[1], f0),
+            self.s.m.select(blk, valid, dir[2], f1),
+        ];
+        let safe_tmin = self.s.m.select(blk, valid, tmin, f0);
+        let safe_tmax = self.s.m.select(blk, valid, tmax, f0);
+        (valid, safe_mask, safe_origin, safe_tmin, safe_dir, safe_tmax)
+    }
+
     /// Emits DXIL `RayQuery` code for the lifted query whose header is `header_block`.
     pub(super) fn emit_ray_query(&mut self, header_block: usize) -> Result<(), Stop> {
         let qidx = self.rq.by_header[&header_block];
@@ -6928,21 +6995,25 @@ impl<'a> Lower<'a> {
         };
 
         // 3. Read ray parameters at `self.cur` (inside `header_block`).
+        let mut origin_i32 = [rq; 3];
+        let mut dir_i32 = [rq; 3];
         let mut origin = [rq; 3];
         let mut dir = [rq; 3];
         for c in 0..3 {
             let ov = self.i32_of(q.origin_vals[c]).map_err(fail)?;
             let dv = self.i32_of(q.dir_vals[c]).map_err(fail)?;
+            origin_i32[c] = ov;
+            dir_i32[c] = dv;
             origin[c] = self.as_float(ov);
             dir[c] = self.as_float(dv);
         }
         let tmax_i32 = self.i32_of(q.tmax_val).map_err(fail)?;
         let tmax = self.as_float(tmax_i32);
-        let tmin = match q.tmin {
-            TMin::Zero => self.s.m.f32(0.0f32.to_bits()),
+        let (tmin, tmin_i32) = match q.tmin {
+            TMin::Zero => (self.s.m.f32(0.0f32.to_bits()), None),
             TMin::Value(v) => {
                 let tv = self.i32_of(v).map_err(fail)?;
-                self.as_float(tv)
+                (self.as_float(tv), Some(tv))
             }
         };
         let entry_blk = self.cur;
@@ -7012,7 +7083,16 @@ impl<'a> Lower<'a> {
 
         let trace_c = self.cur;
 
-        // 4. Emit `dx.op.rayQuery_TraceRayInline`!
+        // 4. Sanitize `RayDesc` and emit `dx.op.rayQuery_TraceRayInline`!
+        let (ray_valid, safe_mask, safe_origin, safe_tmin, safe_dir, safe_tmax) = self
+            .sanitize_ray_desc(
+                trace_c,
+                instance_mask,
+                (origin_i32, origin),
+                (dir_i32, dir),
+                (tmin_i32, tmin),
+                (tmax_i32, tmax),
+            );
         let dyn_flags = match q.dyn_ray_flags {
             Some(df) => self.i32_of(df).map_err(fail)?,
             None => self.s.m.i32(0),
@@ -7022,11 +7102,11 @@ impl<'a> Lower<'a> {
             rq,
             tlas_handle,
             dyn_flags,
-            instance_mask,
-            origin,
-            tmin,
-            dir,
-            tmax,
+            safe_mask,
+            safe_origin,
+            safe_tmin,
+            safe_dir,
+            safe_tmax,
         );
 
         // 5. Emit the `while (rayQuery_Proceed(rq))` loop!
@@ -7405,7 +7485,8 @@ impl<'a> Lower<'a> {
         }
         let cached_t = needs_t.then(|| {
             let f = self.s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
-            self.as_int(f)
+            let t_i = self.as_int(f);
+            self.s.m.select(done_blk, ray_valid, t_i, tmax_i32)
         });
         let needs_hit_getters = needs_u || needs_v || needs_ff;
         let (cached_sent, cached_u, cached_v, cached_ff) = if needs_sent || needs_hit_getters {
@@ -8644,19 +8725,21 @@ mod tests {
             let h0 = heap.GetCPUDescriptorHandleForHeapStart().ptr;
             let cpu_at = |idx: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h0 + idx * step };
 
-            // Slot 5: rays_buf structured SRV (stride 512)
+            // Slot 5: rays_buf raw SRV (`ByteAddressBuffer`, stride 512 bytes in `strides_buf`).
+            // Translated shaders access untyped buffers via `rawBufferLoad`, and raw reads
+            // through structured views return zeros on NVIDIA (see `victory-gpu/src/descriptor/host.rs` `raw_window`).
             host.device.CreateShaderResourceView(
                 &rays_buf,
                 Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: DXGI_FORMAT_UNKNOWN,
+                    Format: DXGI_FORMAT_R32_TYPELESS,
                     ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                         Buffer: D3D12_BUFFER_SRV {
                             FirstElement: 0,
-                            NumElements: 32,
-                            StructureByteStride: 512,
-                            Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                            NumElements: 32 * 512 / 4,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                         },
                     },
                 }),
@@ -8680,20 +8763,21 @@ mod tests {
                 }),
                 cpu_at(16),
             );
-            // Slot 18: out_uav structured UAV (stride 8)
+            // Slot 18: out_uav raw UAV (`RWByteAddressBuffer`, stride 8 bytes in `strides_buf`).
+            // Translated shaders access untyped buffers via `rawBufferStore`, matching `raw_window`.
             host.device.CreateUnorderedAccessView(
                 &out_uav,
                 None,
                 Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: DXGI_FORMAT_UNKNOWN,
+                    Format: DXGI_FORMAT_R32_TYPELESS,
                     ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Buffer: D3D12_BUFFER_UAV {
                             FirstElement: 0,
-                            NumElements: 32,
-                            StructureByteStride: 8,
+                            NumElements: 32 * 8 / 4,
+                            StructureByteStride: 0,
                             CounterOffsetInBytes: 0,
-                            Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                         },
                     },
                 }),

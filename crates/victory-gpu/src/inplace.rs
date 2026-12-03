@@ -278,6 +278,175 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 // census needs them to say which view memory is one run of a section (one
 // placed buffer could show it) and which is scattered pages.
 
+/// Lock-free 2-level sparse table mapping each 64 KiB VA block to
+/// `((slot_id_1based as u64) << 40) | (section_offset / K64)` (`0` = unmapped
+/// or unindexed). Lets [`beside`] resolve physical-page views in O(1) without
+/// acquiring `VIEWS.read()` while `xmem` maps/unmaps.
+struct ViewTable([std::sync::atomic::AtomicPtr<ViewTablePiece>; crate::watch::Bits::PIECES]);
+
+type ViewTablePiece = [std::sync::atomic::AtomicU64; crate::watch::Bits::PIECE_BLOCKS];
+
+impl ViewTable {
+    const OFFSET_BITS: u32 = 40;
+    const OFFSET_MASK: u64 = (1u64 << Self::OFFSET_BITS) - 1;
+    const MAX_SLOT_ID: u32 = (1u32 << (64 - Self::OFFSET_BITS)) - 1;
+
+    const fn new() -> Self {
+        ViewTable([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; crate::watch::Bits::PIECES])
+    }
+
+    #[inline]
+    fn encode(slot_id: u32, offset_pages: u64) -> u64 {
+        debug_assert!(slot_id != 0 && slot_id <= Self::MAX_SLOT_ID);
+        debug_assert!(offset_pages <= Self::OFFSET_MASK);
+        (u64::from(slot_id) << Self::OFFSET_BITS) | (offset_pages & Self::OFFSET_MASK)
+    }
+
+    #[inline]
+    fn load(&self, block: usize) -> u64 {
+        let piece_idx = block / crate::watch::Bits::PIECE_BLOCKS;
+        let Some(place) = self.0.get(piece_idx) else {
+            return 0;
+        };
+        let ptr = place.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: non-null pieces are heap-allocated once and never freed.
+        unsafe { (&*ptr)[block % crate::watch::Bits::PIECE_BLOCKS].load(Ordering::Acquire) }
+    }
+
+    fn get_or_alloc_piece(&self, piece_idx: usize) -> Option<&ViewTablePiece> {
+        let place = self.0.get(piece_idx)?;
+        let ptr = place.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: non-null pieces are heap-allocated once and never freed.
+            return Some(unsafe { &*ptr });
+        }
+        let mut vec = Vec::with_capacity(crate::watch::Bits::PIECE_BLOCKS);
+        vec.resize_with(crate::watch::Bits::PIECE_BLOCKS, || AtomicU64::new(0));
+        let boxed: Box<ViewTablePiece> = vec
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("ViewTablePiece length matches Bits::PIECE_BLOCKS"));
+        let raw = Box::into_raw(boxed);
+        let chosen = match place.compare_exchange(std::ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => raw,
+            Err(existing) => {
+                // SAFETY: `raw` was just allocated by us and never published.
+                drop(unsafe { Box::from_raw(raw) });
+                existing
+            }
+        };
+        // SAFETY: non-null pieces are heap-allocated once and never freed.
+        Some(unsafe { &*chosen })
+    }
+
+    fn store_run(&self, first_block: usize, count: usize, slot_id: u32, first_offset_pages: u64) {
+        let last = first_block.saturating_add(count).min(crate::watch::Bits::MAX_BLOCKS);
+        let mut block = first_block;
+        while block < last {
+            let piece_idx = block / crate::watch::Bits::PIECE_BLOCKS;
+            let piece_end = ((piece_idx + 1) * crate::watch::Bits::PIECE_BLOCKS).min(last);
+            let Some(piece) = self.get_or_alloc_piece(piece_idx) else {
+                break;
+            };
+            while block < piece_end {
+                let off = first_offset_pages + (block - first_block) as u64;
+                let entry = if off <= Self::OFFSET_MASK { Self::encode(slot_id, off) } else { 0 };
+                piece[block % crate::watch::Bits::PIECE_BLOCKS].store(entry, Ordering::Release);
+                block += 1;
+            }
+        }
+    }
+
+    fn clear_range(&self, first_block: usize, count: usize) {
+        let last = first_block.saturating_add(count).min(crate::watch::Bits::MAX_BLOCKS);
+        let mut block = first_block;
+        while block < last {
+            let piece_idx = block / crate::watch::Bits::PIECE_BLOCKS;
+            let piece_end = ((piece_idx + 1) * crate::watch::Bits::PIECE_BLOCKS).min(last);
+            let Some(place) = self.0.get(piece_idx) else {
+                break;
+            };
+            let ptr = place.load(Ordering::Acquire);
+            if ptr.is_null() {
+                block = piece_end;
+                continue;
+            }
+            // SAFETY: non-null pieces are heap-allocated once and never freed.
+            let piece = unsafe { &*ptr };
+            while block < piece_end {
+                piece[block % crate::watch::Bits::PIECE_BLOCKS].store(0, Ordering::Release);
+                block += 1;
+            }
+        }
+    }
+}
+
+struct WholeEntry {
+    section: usize,
+    bytes: u64,
+    /// `None`: not mapped yet; `Some(base)`: mapped (`0` if OS refused).
+    whole: Option<usize>,
+    alive: bool,
+}
+
+/// Separate whole-section mapping registry indexed by monotonic 0-based slot
+/// (`slot_id - 1`), written only when sections are created, lazily mapped once,
+/// or destroyed — never contended by `xmem` view map/unmap (`VIEWS.write()`).
+/// Lock order: `VIEWS` -> `WHOLE_VIEWS` (strictly one-way).
+static WHOLE_VIEWS: std::sync::RwLock<Vec<WholeEntry>> = std::sync::RwLock::new(Vec::new());
+static VIEW_TABLE: ViewTable = ViewTable::new();
+static MAPPED_VIEWS: crate::watch::Bits = crate::watch::Bits::new();
+static ALIASED_BLOCKS: crate::watch::Bits = crate::watch::Bits::new();
+static PAGES_TWICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SUB_BLOCK_VIEWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn sync_aliased_bits(shown: &[usize]) {
+    let aliased = (2..=crate::watch::MANY_VIEWS).contains(&shown.len());
+    for &addr in shown {
+        if aliased {
+            ALIASED_BLOCKS.set(addr / K64);
+        } else {
+            ALIASED_BLOCKS.clear(addr / K64);
+        }
+    }
+}
+
+fn ensure_whole_mapped(slot_id: u32) -> Option<usize> {
+    let idx = slot_id.checked_sub(1)? as usize;
+    {
+        let wv = WHOLE_VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        let entry = wv.get(idx)?;
+        if !entry.alive {
+            return None;
+        }
+        if let Some(base) = entry.whole {
+            return (base != 0).then_some(base);
+        }
+    }
+    let mut wv = WHOLE_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    let entry = wv.get_mut(idx)?;
+    if !entry.alive {
+        return None;
+    }
+    let base = match entry.whole {
+        Some(base) => base,
+        None => {
+            // SAFETY: the whole of a section the runtime made; a view the
+            // title sees is of it, so its handle is open.
+            let base = unsafe { mem::MapViewOfFile(entry.section as _, mem::FILE_MAP_WRITE, 0, 0, entry.bytes as usize) }.Value as usize;
+            if base == 0 {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
+            }
+            entry.whole = Some(base);
+            base
+        }
+    };
+    (base != 0).then_some(base)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SectionIdentity {
     handle: usize,
@@ -301,10 +470,9 @@ struct Views {
     /// Sections by handle: bytes, whether native GPU imports are safe, and
     /// a generation that distinguishes a recycled numeric handle.
     sections: Vec<(usize, u64, bool, u64)>,
+    /// Slot IDs in `WHOLE_VIEWS` (1-based) by section handle.
+    slots: Vec<(usize, u32)>,
     next_generation: u64,
-    /// Our own view of a whole section, by its handle (0: the host gave
-    /// none), made when first asked for ([`beside`]) and kept.
-    whole: Vec<(usize, usize)>,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -315,8 +483,8 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages: BTreeMap::new(),
     pages_twice: 0,
     sections: Vec::new(),
+    slots: Vec::new(),
     next_generation: 0,
-    whole: Vec::new(),
 });
 
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
@@ -332,14 +500,32 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// In particular, disk-backed mappings under Wine are never eligible even
 /// when the host import API itself returns success.
 pub fn title_memory_section(section: usize, bytes: u64, native_importable: bool) {
-    let mut v = views_mut();
-    v.sections.retain(|s| s.0 != section);
-    // A handle's number given out again: keep old views tied to their old
-    // generation so they cannot inherit this section's eligibility.
-    v.whole.retain(|w| w.0 != section);
-    v.next_generation = v.next_generation.wrapping_add(1).max(1);
-    let generation = v.next_generation;
-    v.sections.push((section, bytes, native_importable, generation));
+    let old_base = {
+        let mut v = views_mut();
+        let mut wv = WHOLE_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+        let mut old = None;
+        if let Some(pos) = v.slots.iter().position(|s| s.0 == section) {
+            let prev_slot = v.slots.swap_remove(pos).1;
+            if let Some(entry) = prev_slot.checked_sub(1).and_then(|i| wv.get_mut(i as usize)) {
+                entry.alive = false;
+                old = entry.whole.take().filter(|&b| b != 0);
+            }
+        }
+        v.sections.retain(|s| s.0 != section);
+        v.next_generation = v.next_generation.wrapping_add(1).max(1);
+        let generation = v.next_generation;
+        v.sections.push((section, bytes, native_importable, generation));
+        let slot_id = u32::try_from(wv.len() + 1).ok().filter(|&id| id <= ViewTable::MAX_SLOT_ID).unwrap_or(0);
+        if slot_id != 0 {
+            wv.push(WholeEntry { section, bytes, whole: None, alive: true });
+            v.slots.push((section, slot_id));
+        }
+        old
+    };
+    if let Some(base) = old_base {
+        // SAFETY: a view of ours for a replaced section handle.
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
+    }
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -349,8 +535,16 @@ pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
-        let at = v.whole.iter().position(|w| w.0 == section);
-        at.map(|i| v.whole.swap_remove(i).1)
+        let mut wv = WHOLE_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+        v.slots
+            .iter()
+            .position(|s| s.0 == section)
+            .and_then(|pos| {
+                let slot_id = v.slots.swap_remove(pos).1;
+                let entry = wv.get_mut(slot_id.checked_sub(1)? as usize)?;
+                entry.alive = false;
+                entry.whole.take()
+            })
     };
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
@@ -381,12 +575,27 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
                 native_importable: false,
             });
         v.identities.insert(at, identity);
+        let slot_id = v.slots.iter().find(|s| s.0 == section).map_or(0, |s| s.1);
+        let aligned = at.is_multiple_of(K64) && len.is_multiple_of(K64) && offset.is_multiple_of(K64 as u64);
+        if !aligned {
+            SUB_BLOCK_VIEWS.store(true, Ordering::Release);
+        }
+        if len > 0 {
+            let first_blk = at / K64;
+            let count = len.div_ceil(K64);
+            if aligned && slot_id != 0 {
+                VIEW_TABLE.store_run(first_blk, count, slot_id, offset / K64 as u64);
+            }
+            MAPPED_VIEWS.set_range(first_blk, first_blk.saturating_add(count));
+        }
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
             let twice = shown.len() == 2;
+            sync_aliased_bits(shown);
             v.pages_twice += usize::from(twice);
         }
+        PAGES_TWICE.store(v.pages_twice, Ordering::Release);
     }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
@@ -412,20 +621,49 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             continue;
         };
         v.identities.remove(&base);
+        if bytes > 0 {
+            let first_blk = base / K64;
+            let count = bytes.div_ceil(K64);
+            VIEW_TABLE.clear_range(first_blk, count);
+            MAPPED_VIEWS.clear_all(first_blk, first_blk.saturating_add(count));
+        }
         for k in 0..bytes.div_ceil(K64) {
             let key = (section, offset + (k * K64) as u64);
+            let page = base + k * K64;
+            ALIASED_BLOCKS.clear(page / K64);
             if let Some(pages) = v.pages.get_mut(&key) {
-                let page = base + k * K64;
                 let before = pages.len();
                 pages.retain(|&shown| shown != page);
                 let after = pages.len();
                 if after == 0 {
                     v.pages.remove(&key);
+                } else {
+                    sync_aliased_bits(pages);
                 }
                 v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
             }
         }
     }
+    PAGES_TWICE.store(v.pages_twice, Ordering::Release);
+}
+
+/// Lock-free check whether any `(at, len)` span overlaps a multi-mapped
+/// (aliased) 64 KiB physical page.
+#[inline]
+pub(crate) fn any_aliased_spans(spans: &[(usize, usize)]) -> bool {
+    if PAGES_TWICE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    spans.iter().any(|&(at, len)| {
+        len > 0 && ALIASED_BLOCKS.any(at / K64, at.saturating_add(len).div_ceil(K64))
+    })
+}
+
+/// Lock-free check whether 64 KiB block `block` is currently mapped by a
+/// registered physical-page view.
+#[inline]
+pub(crate) fn has_mapped_block(block: usize) -> bool {
+    MAPPED_VIEWS.any(block, block + 1)
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other
@@ -435,17 +673,31 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     shown_elsewhere_in([(start, end)])
 }
 
-/// Resolves all of a landing job's spans under one view-table read lock.
+/// Resolves all of a landing job's spans under one view-table read lock,
+/// fast-rejecting lock-free via `PAGES_TWICE` and `ALIASED_BLOCKS` whenever
+/// none of `spans` touch a multi-mapped physical page.
 pub(crate) fn shown_elsewhere_in(spans: impl IntoIterator<Item = (usize, usize)>) -> Vec<(usize, Vec<usize>)> {
+    if PAGES_TWICE.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        if start >= end {
+            continue;
+        }
+        if ALIASED_BLOCKS.any(start / K64, end.div_ceil(K64)) {
+            hits.push((start, end));
+        }
+    }
+    if hits.is_empty() {
+        return Vec::new();
+    }
     let v = views();
     let mut out = Vec::new();
     if v.pages_twice == 0 {
         return out;
     }
-    for (start, end) in spans {
-        if start >= end {
-            continue;
-        }
+    for (start, end) in hits {
         let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
         for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
             let from = start.max(base) & !(K64 - 1);
@@ -558,7 +810,20 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
 /// kind). The runtime's own record of what it mapped: no question to the
 /// host.
 pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
+    if len == 0 {
+        return None;
+    }
     let end = at.saturating_add(len);
+    if !SUB_BLOCK_VIEWS.load(Ordering::Acquire) {
+        let first_blk = at / K64;
+        let last_blk = end.div_ceil(K64);
+        if !MAPPED_VIEWS.any(first_blk, last_blk) {
+            return None;
+        }
+        if MAPPED_VIEWS.all(first_blk, last_blk) {
+            return Some((end - at) as u64);
+        }
+    }
     let v = views();
     let first = v.views.range(..=at).next_back();
     let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
@@ -628,6 +893,13 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
+    if !SUB_BLOCK_VIEWS.load(Ordering::Acquire) {
+        let first_blk = at / K64;
+        let last_blk = at.saturating_add(len.max(1)).div_ceil(K64);
+        if !MAPPED_VIEWS.any(first_blk, last_blk) {
+            return Cover::None;
+        }
+    }
     cover_in(&views().views, at, len)
 }
 
@@ -741,35 +1013,58 @@ pub(crate) fn native_stretch(at: usize, len: usize) -> Option<NativeStretch> {
 /// `crate::watch::title_memory_reading`: until it lets go the title sees
 /// the same pages at `at`.
 pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
-    let known = {
+    // Defense-in-depth for Stage C (`VICTORY_LAZY_LAND=1`): never hand out an
+    // unguarded whole-section alias over an armed `PAGE_NOACCESS` demand block
+    // so no reader/writer can silently observe stale pre-GPU bytes.
+    if crate::watch::has_demand_in(at, len.max(1)) {
+        return None;
+    }
+    beside_raw(at, len)
+}
+
+/// Internal variant of [`beside`] used ONLY by `watch::demand::materialize_demand_block`
+/// to land GPU bytes into the section's whole-section view while the title VA
+/// remains `PAGE_NOACCESS` (preventing sibling threads from seeing partial bytes).
+pub(crate) fn beside_raw(at: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if !SUB_BLOCK_VIEWS.load(Ordering::Acquire) {
+        let end = at.checked_add(len)?;
+        let first_blk = at / K64;
+        let last_blk = end.div_ceil(K64);
+        let e0 = VIEW_TABLE.load(first_blk);
+        if e0 == 0 {
+            return None;
+        }
+        let slot_id = (e0 >> ViewTable::OFFSET_BITS) as u32;
+        let off0 = e0 & ViewTable::OFFSET_MASK;
+        let mut contiguous = true;
+        for blk in (first_blk + 1)..last_blk {
+            let expected = ViewTable::encode(slot_id, off0 + (blk - first_blk) as u64);
+            if VIEW_TABLE.load(blk) != expected {
+                contiguous = false;
+                break;
+            }
+        }
+        if contiguous {
+            let base = ensure_whole_mapped(slot_id)?;
+            let byte_off = (off0 as usize).checked_mul(K64)?.checked_add(at % K64)?;
+            return Some(base + byte_off);
+        }
+        // Fast path proved not a contiguous run of a registered section.
+        return None;
+    }
+    let (slot_id, offset) = {
         let v = views();
         let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
             return None;
         };
-        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1, offset))
+        let slot_id = v.slots.iter().find(|s| s.0 == section).map(|s| s.1)?;
+        (slot_id, offset)
     };
-    if let Some((base, offset)) = known {
-        return (base != 0).then(|| base + offset as usize);
-    }
-    let mut v = views_mut();
-    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
-        return None;
-    };
-    let base = match v.whole.iter().find(|w| w.0 == section) {
-        Some(w) => w.1,
-        None => {
-            let &(_, bytes, _, _) = v.sections.iter().find(|s| s.0 == section)?;
-            // SAFETY: the whole of a section the runtime made; a view the
-            // title sees is of it, so its handle is open.
-            let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
-            if base == 0 {
-                tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
-            }
-            v.whole.push((section, base));
-            base
-        }
-    };
-    (base != 0).then(|| base + offset as usize)
+    let base = ensure_whole_mapped(slot_id)?;
+    Some(base + offset as usize)
 }
 
 /// Our own address of the 64 KiB page the title sees at `page` ([`beside`]),
@@ -777,27 +1072,22 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
 /// in no view of a section, or in very many. While the caller holds
 /// `crate::watch::title_memory_reading`.
 pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
-    for asked in [false, true] {
-        {
-            let v = views();
-            let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
-            let within = page.wrapping_sub(base);
-            if within >= bytes || !within.is_multiple_of(K64) {
-                return None;
-            }
-            let offset = offset + within as u64;
-            if let Some(whole) = v.whole.iter().find(|w| w.0 == section) {
-                let mut shown = [0; 8];
-                let all = v.pages.get(&(section, offset))?;
-                shown.get_mut(..all.len())?.copy_from_slice(all);
-                return (whole.1 != 0).then(|| (whole.1 + offset as usize, shown));
-            }
-        }
-        if asked || beside(page, K64).is_none() {
+    let (slot_id, offset, shown) = {
+        let v = views();
+        let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
+        let within = page.wrapping_sub(base);
+        if within >= bytes || !within.is_multiple_of(K64) {
             return None;
         }
-    }
-    None
+        let offset = offset + within as u64;
+        let slot_id = v.slots.iter().find(|s| s.0 == section).map(|s| s.1)?;
+        let mut shown = [0; 8];
+        let all = v.pages.get(&(section, offset))?;
+        shown.get_mut(..all.len())?.copy_from_slice(all);
+        (slot_id, offset, shown)
+    };
+    let base = ensure_whole_mapped(slot_id)?;
+    Some((base + offset as usize, shown))
 }
 
 /// Whether `[at, at + len)` is private memory, all committed and

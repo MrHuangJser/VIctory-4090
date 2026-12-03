@@ -929,45 +929,140 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 /// How the title's thread affinities are applied (`VICTORY_TITLE_AFFINITY`):
 /// `fast` (the default) maps the title's processor numbers onto the host's
 /// fastest processors first, `free` leaves the title's threads to the host's
-/// scheduler, `keep` applies them as asked.
+/// scheduler, `keep` applies them as asked, `1ccd` pins all title threads onto
+/// the largest last-level cache CCD (e.g. CCD0 3D V-Cache on Ryzen 7900X3D /
+/// 7950X3D / 9950X3D) in physical-core-first order, and `mask:<hex>` pins all
+/// title threads into that explicit logical-CPU bitmask (physical cores first).
 ///
 /// The title pins its threads by processor number, as on the console's eight
 /// cores that are all alike: its busiest workers (at "highest") to 0-7, one
 /// thread at "time critical" to 13 alone. On a processor with two kinds of
 /// core those numbers are a mix: on an Intel Core Ultra 7 265K the fast
 /// cores are 0, 1, 6-9, 18 and 19, so 0-7 held four slow ones and 13 is a
-/// slow one (thread dump in the prison cell, 2026-11-27). With `fast` the
-/// title's 0-7 are the eight fast cores there; where all cores are alike the
-/// order is the host's own and nothing changes.
+/// slow one (thread dump in the prison cell, 2026-11-27). On a dual-CCD
+/// Ryzen 7900X3D (12C/24T, 6 cores/12 threads per CCD), `fast` leaves 0-7 on
+/// 4 physical cores (SMT fighting) and puts the "time critical" thread on CPU
+/// 13 (CCD1, cross-CCD cache-line thrashing). `1ccd` maps 0-5 across all 6
+/// physical 3D V-Cache cores first and wraps 13 onto CCD0.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TitleAffinity {
     Fast,
     Free,
     Keep,
+    Mask(usize),
+}
+
+#[cfg(windows)]
+fn largest_l3_ccd_mask() -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{
+        CACHE_RELATIONSHIP, GetLogicalProcessorInformationEx, RelationCache,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut bytes)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let (start, bytes) = (buffer.as_ptr().cast::<u8>(), bytes as usize);
+    let body = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+    let mut caches: Vec<(u8, usize, u32)> = Vec::new();
+    let mut at = 0usize;
+    while at + body <= bytes {
+        // SAFETY: a record's relationship and size, inside the buffer.
+        let (relationship, size) = unsafe {
+            (
+                start.add(at).cast::<i32>().read_unaligned(),
+                start.add(at + 4).cast::<u32>().read_unaligned() as usize,
+            )
+        };
+        if size == 0 || at + size > bytes {
+            break;
+        }
+        if relationship == RelationCache && size >= body + size_of::<CACHE_RELATIONSHIP>() {
+            // SAFETY: a cache's record, whole inside the buffer; its first mask.
+            let (cache, mask) = unsafe {
+                let cache = start
+                    .add(at + body)
+                    .cast::<CACHE_RELATIONSHIP>()
+                    .read_unaligned();
+                (cache, cache.Anonymous.GroupMask)
+            };
+            if mask.Group == 0 && mask.Mask != 0 {
+                caches.push((cache.Level, mask.Mask, cache.CacheSize));
+            }
+        }
+        at += size;
+    }
+    let last_level = caches.iter().map(|c| c.0).max()?;
+    let last_caches: Vec<(usize, u32)> = caches
+        .into_iter()
+        .filter(|c| c.0 == last_level)
+        .map(|c| (c.1, c.2))
+        .collect();
+    if last_caches.len() < 2 {
+        return None;
+    }
+    // Prefer the largest L3 CCD (3D V-Cache); if equal (symmetric dual-CCD),
+    // pick the first CCD (`min_by_key` on mask lowest bit).
+    let best = last_caches
+        .iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.trailing_zeros().cmp(&a.0.trailing_zeros())))?;
+    Some(best.0)
+}
+
+fn parse_title_affinity(spec: Option<&str>, auto_1ccd: Option<usize>) -> TitleAffinity {
+    match spec.map(str::trim) {
+        Some("free") => TitleAffinity::Free,
+        Some("keep") => TitleAffinity::Keep,
+        Some("1ccd") => match auto_1ccd {
+            Some(mask) if mask != 0 => TitleAffinity::Mask(mask),
+            _ => TitleAffinity::Fast,
+        },
+        Some(s) if s.starts_with("mask:") => {
+            let hex = s.trim_start_matches("mask:").trim_start_matches("0x").trim_start_matches("0X");
+            match usize::from_str_radix(hex, 16) {
+                Ok(mask) if mask != 0 => TitleAffinity::Mask(mask),
+                _ => TitleAffinity::Fast,
+            }
+        }
+        _ => TitleAffinity::Fast,
+    }
 }
 
 fn title_affinity() -> TitleAffinity {
     static MODE: std::sync::OnceLock<TitleAffinity> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        match std::env::var("VICTORY_TITLE_AFFINITY")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some("free") => TitleAffinity::Free,
-            Some("keep") => TitleAffinity::Keep,
-            _ => TitleAffinity::Fast,
+        let env = std::env::var("VICTORY_TITLE_AFFINITY").ok();
+        #[cfg(windows)]
+        let auto_1ccd = if env.as_deref().map(str::trim) == Some("1ccd") {
+            largest_l3_ccd_mask()
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let auto_1ccd = None;
+        let mode = parse_title_affinity(env.as_deref(), auto_1ccd);
+        if let TitleAffinity::Mask(mask) = mode {
+            tracing::info!(
+                mask = %format!("{mask:#x}"),
+                "title threads pinned to single CCD mask (VICTORY_TITLE_AFFINITY)"
+            );
         }
+        mode
     })
 }
 
-/// The host's logical processors of group 0, fastest first: by efficiency
-/// class (higher is faster), then by number. `None` if they could not be
-/// read.
+/// Logical processors in group 0: `(logical_processor, efficiency_class, core_index)`.
 #[cfg(windows)]
-fn fast_first() -> Option<&'static [u8]> {
-    static ORDER: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
-    ORDER
+fn group0_processors() -> Option<Vec<(u8, u8, u8)>> {
+    static PROCS: std::sync::OnceLock<Option<Vec<(u8, u8, u8)>>> = std::sync::OnceLock::new();
+    PROCS
         .get_or_init(|| {
             use windows_sys::Win32::System::SystemInformation::{
                 GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
@@ -1015,13 +1110,94 @@ fn fast_first() -> Option<&'static [u8]> {
                 // SAFETY: the record's type is CpuSet (the only one there is).
                 let set = unsafe { &info.Anonymous.CpuSet };
                 if set.Group == 0 {
-                    cores.push((set.LogicalProcessorIndex, set.EfficiencyClass));
+                    cores.push((
+                        set.LogicalProcessorIndex,
+                        set.EfficiencyClass,
+                        set.CoreIndex,
+                    ));
                 }
                 at += info.Size as usize;
             }
-            Some(order_fast_first(&cores))
+            Some(cores)
+        })
+        .clone()
+}
+
+/// The host's logical processors of group 0, fastest first: by efficiency
+/// class (higher is faster), then by number. `None` if they could not be
+/// read.
+#[cfg(windows)]
+fn fast_first() -> Option<&'static [u8]> {
+    static ORDER: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    ORDER
+        .get_or_init(|| {
+            let procs = group0_processors()?;
+            let pairs: Vec<(u8, u8)> = procs.into_iter().map(|(lp, eff, _)| (lp, eff)).collect();
+            Some(order_fast_first(&pairs))
         })
         .as_deref()
+}
+
+/// Logical processors within `mask`, ordered primary physical core first and
+/// SMT siblings second (so console threads 0..N spread across distinct physical
+/// cores before sharing SMT siblings).
+fn order_mask_physical_first(procs: &[(u8, u8, u8)], mask: usize) -> Vec<u8> {
+    let mut in_mask: Vec<(u8, u8)> = procs
+        .iter()
+        .filter(|&&(lp, _, _)| (lp as u32) < usize::BITS && (mask & (1usize << lp)) != 0)
+        .map(|&(lp, _, core)| (lp, core))
+        .collect();
+    in_mask.sort_by_key(|&(lp, _)| lp);
+    let mut primary = Vec::with_capacity(in_mask.len());
+    let mut siblings = Vec::new();
+    let mut seen_cores = Vec::new();
+    for (lp, core) in in_mask {
+        if seen_cores.contains(&core) {
+            siblings.push(lp);
+        } else {
+            seen_cores.push(core);
+            primary.push(lp);
+        }
+    }
+    primary.extend(siblings);
+    primary
+}
+
+#[cfg(windows)]
+fn mask_order(mask: usize) -> Vec<u8> {
+    static CACHED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if let Some(procs) = group0_processors() {
+                let ordered = order_mask_physical_first(&procs, mask);
+                if !ordered.is_empty() {
+                    return ordered;
+                }
+            }
+            (0..usize::BITS as u8)
+                .filter(|&i| (mask & (1usize << i)) != 0)
+                .collect()
+        })
+        .clone()
+}
+
+/// Remaps `mask` strictly inside `order` (wrapping processor index modulo
+/// `order.len()` so high console CPU indices like 13 stay on the target CCD).
+fn remap_mask_wrapped(mask: usize, order: &[u8]) -> usize {
+    if order.is_empty() {
+        return mask;
+    }
+    let mut out = 0usize;
+    for i in 0..usize::BITS as usize {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let to = order[i % order.len()] as usize;
+        if to < usize::BITS as usize {
+            out |= 1 << to;
+        }
+    }
+    out
 }
 
 /// Logical processor numbers ordered fastest first (stable by number), from
@@ -1074,16 +1250,60 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a valid affinity to read.
     let mut asked = unsafe { *affinity };
-    if asked.Group == 0
-        && let Some(order) = fast_first()
-    {
-        let mapped = remap_mask(asked.Mask, order);
-        if mapped != 0 {
-            asked.Mask = mapped;
+    if asked.Group == 0 {
+        match mode {
+            TitleAffinity::Mask(ccd_mask) => {
+                let order = mask_order(ccd_mask);
+                let mapped = remap_mask_wrapped(asked.Mask, &order);
+                if mapped != 0 {
+                    asked.Mask = mapped;
+                }
+            }
+            TitleAffinity::Fast => {
+                if let Some(order) = fast_first() {
+                    let mapped = remap_mask(asked.Mask, order);
+                    if mapped != 0 {
+                        asked.Mask = mapped;
+                    }
+                }
+            }
+            TitleAffinity::Free | TitleAffinity::Keep => {}
         }
     }
     // SAFETY: the title's thread handle and out pointer, our copy of its affinity.
     unsafe { host_set(thread, &asked, previous) }
+}
+
+/// [`title_affinity`] for callers using `SetThreadAffinityMask`.
+#[cfg(windows)]
+pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    use windows_sys::Win32::System::Threading::{
+        GetThreadGroupAffinity, SetThreadAffinityMask as host_set,
+    };
+    let mode = title_affinity();
+    if mask == 0 || mode == TitleAffinity::Keep {
+        // SAFETY: the title's arguments, as given.
+        return unsafe { host_set(thread, mask) };
+    }
+    if mode == TitleAffinity::Free {
+        let mut prev = windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY::default();
+        // SAFETY: the title's thread handle and our stack struct.
+        if unsafe { GetThreadGroupAffinity(thread, &mut prev) } != 0 && prev.Mask != 0 {
+            return prev.Mask;
+        }
+        return mask;
+    }
+    let mapped = match mode {
+        TitleAffinity::Mask(ccd_mask) => {
+            let order = mask_order(ccd_mask);
+            remap_mask_wrapped(mask, &order)
+        }
+        TitleAffinity::Fast => fast_first().map_or(mask, |order| remap_mask(mask, order)),
+        TitleAffinity::Free | TitleAffinity::Keep => mask,
+    };
+    let effective = if mapped != 0 { mapped } else { mask };
+    // SAFETY: the title's thread handle and our remapped affinity mask.
+    unsafe { host_set(thread, effective) }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1130,6 +1350,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetThreadPriority),
             #[cfg(windows)]
             hle_export!(SetThreadGroupAffinity),
+            #[cfg(windows)]
+            hle_export!(SetThreadAffinityMask),
         ],
     }
 }
@@ -1458,6 +1680,25 @@ mod tests {
         }
         // Past the host's processors a bit stays where it is.
         assert_eq!(remap_mask(1 << 40, &order), 1 << 40);
+    }
+
+    /// `1ccd` / `mask:<hex>` orders physical cores first within the V-Cache CCD
+    /// and wraps high console CPU numbers (like 13) back inside that CCD.
+    #[test]
+    fn single_ccd_mask_orders_physical_cores_first_and_wraps() {
+        // 7900X3D topology: 12 physical cores x 2 SMT siblings = 24 logical CPUs.
+        let procs: Vec<(u8, u8, u8)> = (0..24u8).map(|lp| (lp, 0, lp / 2)).collect();
+        let ccd0 = 0x0FFFusize;
+        assert_eq!(parse_title_affinity(Some("1ccd"), Some(ccd0)), TitleAffinity::Mask(ccd0));
+        assert_eq!(parse_title_affinity(Some("mask:0x0fff"), None), TitleAffinity::Mask(ccd0));
+        let order = order_mask_physical_first(&procs, ccd0);
+        assert_eq!(order, [0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11]);
+        // Console's 0..5 land on all 6 distinct physical V-Cache cores.
+        assert_eq!(remap_mask_wrapped(0x3F, &order), (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 8) | (1 << 10));
+        // Console's time-critical CPU 13 wraps onto CCD0 (CPU 2, physical core 1).
+        let mapped_13 = remap_mask_wrapped(1 << 13, &order);
+        assert_eq!(mapped_13, 1 << 2);
+        assert_eq!(mapped_13 & !ccd0, 0);
     }
 
     /// A title image the host loader never saw is found by an address in it.

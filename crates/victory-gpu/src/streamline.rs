@@ -1001,7 +1001,7 @@ pub fn highest_shader_model() -> Option<(u32, u32)> {
     // on a laptop, or with the monitor on the board's outputs, that one is the integrated GPU,
     // and its answer stopped `victory play` before a card that runs 6.6 was ever asked (#1035:
     // 6.5 with Microsoft's runtime in place, on Windows 11 and an RTX 5060).
-    let (adapter, _) = game_adapter()?;
+    let (_adapter, _) = game_adapter()?;
     // SAFETY: a plain D3D12 call with an owned result.
     let device = unsafe {
         let mut device: Option<ID3D12Device> = None;
@@ -1925,7 +1925,12 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    #[cfg(feature = "diagnostics")]
+    let wbi_tok = host.wbi_begin(|| format!("dlss_eval id={id}"));
+    let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id);
+    #[cfg(feature = "diagnostics")]
+    host.wbi_end(wbi_tok);
+    let recorded = match recorded {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
@@ -3686,7 +3691,7 @@ mod framegen_tests {
         // Multi-frame generation (up to 6X) presents up to 5 synthesized frames per engine
         // frame. In DXGI flip-discard mode, at least 8 swap chain buffers are required so that
         // the GPU and compositor never run out of back buffers while presenting.
-        assert!(
+        const _: () = assert!(
             crate::host::BUFFERS >= 8,
             "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation"
         );

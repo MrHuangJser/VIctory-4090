@@ -591,15 +591,7 @@ enum Console {
     SeriesS,
 }
 
-/// This local build's folder for settings, logs, caches and saves when
-/// `VICTORY_HOME` is not set: kept apart from other builds' caches and saves.
-const LOCAL_HOME: &str = r"F:\GTA_6\victory-data\memory-rt";
-
 fn main() -> Result<()> {
-    if std::env::var_os("VICTORY_HOME").is_none_or(|v| v.is_empty()) {
-        // SAFETY: first statement of `main`, before any thread of ours exists.
-        unsafe { std::env::set_var("VICTORY_HOME", LOCAL_HOME) };
-    }
     #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]

@@ -29,6 +29,12 @@ pub(crate) fn compile_compute(name: &str, source: &str) -> windows::core::Result
     compile_compute_by(name, source).map(|(code, _)| code)
 }
 
+/// Compiles an SM 6.0 compute shader `source` (entry `main`, e.g. using wave
+/// intrinsics) directly with DXC (`cs_6_0`, `-O3`), skipping `D3DCompile`.
+pub(crate) fn compile_compute_sm6(name: &str, source: &str) -> windows::core::Result<Vec<u8>> {
+    dxc_compile(name, source)
+}
+
 /// [`compile_compute`], saying which compiler made the code.
 pub(crate) fn compile_compute_by(
     name: &str,

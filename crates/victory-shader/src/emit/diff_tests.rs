@@ -1319,6 +1319,7 @@ fn translated_compute_matches_pc() {
                         bytes | kind
                     }
                 },
+                View::Cbv(_) => super::VIEW_CONSTANT,
                 _ => 0,
             })
             .collect();

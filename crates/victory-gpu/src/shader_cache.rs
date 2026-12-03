@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, CacheKey, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
@@ -49,7 +49,6 @@ pub(crate) fn counts() -> (u64, u64) {
 /// change no translation: the tests check each of them.
 const KEYED: [&str; 46] = [
     "VICTORY_WAVE_WIDE",
-    "VICTORY_SCALAR_SPLITS",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
     "VICTORY_WAVE_OWN_BITS",
@@ -94,6 +93,7 @@ const KEYED: [&str; 46] = [
     "VICTORY_WAVE_PAIR_NOT",
     "VICTORY_MINMAX_NONZERO",
     "VICTORY_MED3_CLAMP",
+    "VICTORY_MESH_EARLY_STORES",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -988,12 +988,6 @@ mod tests {
             "VICTORY_SHADER_SOURCE_HASH",
             "VICTORY_SHADER_SWITCHES",
             "VICTORY_REQUIRE_HW_GPU",
-            // The differential fuzzer's (oracle_tests.rs): how many programs, from
-            // which seed, which shapes it leaves out, where it writes its cases.
-            "VICTORY_ORACLE_RUNS",
-            "VICTORY_ORACLE_SEED",
-            "VICTORY_ORACLE_AVOID",
-            "VICTORY_ORACLE_OUT",
             // Hardware RT's lifting: why a query stayed a software walk, and
             // where its tests find a pipeline cache's programs and which.
             "VICTORY_HW_RT_WHY",

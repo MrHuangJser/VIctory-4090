@@ -42,7 +42,13 @@ pub const SLOT_TLAS_BASE: u8 = 232;
 /// Last root SRV slot in [`ROOT_CBV_SPACE`] reserved for TLAS bindings.
 pub const SLOT_TLAS_MAX: u8 = 243;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 29) - 1;
+/// In a [`SLOT_STRIDES`] dword: a constant buffer view (`View::Constant`),
+/// read through a `CBuffer` handle when raw twins are absent (`raw_views == 0`).
+/// A slot with neither a stride nor this bit is null, unmade, or a texture
+/// view, so bindless buffer accesses skip it and read zeros instead of
+/// dereferencing a mismatched hardware descriptor.
+pub const VIEW_CONSTANT: u32 = 1 << 29;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)
@@ -314,6 +320,14 @@ pub fn raw_views() -> u32 {
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Mesh/vertex output stores moved to their values ([`Shader::finish`]): on
+/// unless `VICTORY_MESH_EARLY_STORES=0` (automatically keyed in the shader
+/// cache via `victory-shader/build.rs`).
+fn mesh_early_stores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_MESH_EARLY_STORES").is_ok_and(|v| v.trim() == "0"))
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -353,6 +367,9 @@ pub(crate) struct Shader {
     /// Of those, the program's own (the first ones; ours follow).
     pub title_lds_dwords: u32,
     lds: Option<V>,
+    /// Cache `name` (without `"dx.op."`) -> declared [`V::Func`], skipping
+    /// `params` vec + `format!` + type interning on repeated intrinsic calls.
+    op_funcs: std::collections::HashMap<Box<str>, V>,
     main: V,
     pub entry: usize,
 }
@@ -408,6 +425,7 @@ impl Shader {
             lds_dwords: 0,
             title_lds_dwords: 0,
             lds: None,
+            op_funcs: std::collections::HashMap::new(),
             main,
             entry,
         }
@@ -435,15 +453,23 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
-        let mut params = vec![self.t.i32];
-        params.extend(args.iter().map(|&a| self.m.type_of(a)));
-        let fty = self.m.func_ty(ret, params);
-        self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![self.m.i32(opcode)];
-        all.extend(args);
+        let f = if let Some(&f) = self.op_funcs.get(name) {
+            f
+        } else {
+            let mut params = Vec::with_capacity(1 + args.len());
+            params.push(self.t.i32);
+            params.extend(args.iter().map(|&a| self.m.type_of(a)));
+            let fty = self.m.func_ty(ret, params);
+            self.m.ptr(fty);
+            let f = self
+                .m
+                .function(&format!("dx.op.{name}"), fty, Some(attr), false);
+            self.op_funcs.insert(name.into(), f);
+            f
+        };
+        let mut all = Vec::with_capacity(1 + args.len());
+        all.push(self.m.i32(opcode));
+        all.extend_from_slice(args);
         self.m.call(block, f, all)
     }
 
@@ -835,6 +861,31 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+        }
+        // Vertex outputs stored where their values are made, not at the
+        // console's export ([`super::bitcode::Module::hoist_vertex_stores`]);
+        // only where every lane is a vertex (mesh `t[0] <= max_vertices` or
+        // vertex stage), so a lane writes only its own in-bounds vertex.
+        // `VICTORY_MESH_EARLY_STORES=0` keeps the stores at the export.
+        let early_stores_moved = if let (Some(mesh), Some(t)) = (self.mesh, self.threads)
+            && t[0] <= mesh.max_vertices
+            && mesh_early_stores()
+        {
+            self.m.hoist_vertex_stores()
+        } else if self.mesh.is_none()
+            && self.geometry.is_none()
+            && self.threads.is_none()
+            && !self.pixel
+            && mesh_early_stores()
+        {
+            self.m.hoist_vs_output_stores()
+        } else {
+            0
+        };
+        if early_stores_moved > 0 && passes & super::bitcode::opt::DEAD != 0 {
+            self.m.drop_dead();
+        }
+        if passes != 0 {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

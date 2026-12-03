@@ -136,9 +136,18 @@ fn bucket_capacity(size: u64) -> Option<u64> {
     size.max(POOL_MIN).checked_next_power_of_two()
 }
 
+/// Idle byte cap when host RAM is pressured (keeps active ocean readbacks pooled).
+const POOL_CAP_PRESSURED: u64 = 8 << 20;
+
 fn pool_cap(pooled: bool, pressured: bool, limited_ram: bool) -> u64 {
-    if !pooled || pressured {
+    if !pooled {
         0
+    } else if pressured {
+        if crate::residency::critical_commit() {
+            0
+        } else {
+            POOL_CAP_PRESSURED
+        }
     } else if limited_ram {
         POOL_CAP_LIMITED
     } else {
@@ -199,7 +208,7 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
     let pooled = readback_pool();
     let capacity = if pooled { bucket_capacity(size)? } else { size.max(1) };
     if pooled
-        && !crate::residency::pressured()
+        && !crate::residency::critical_commit()
         && let Some(raw) = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(capacity)
     {
         POOL_HITS.fetch_add(1, Ordering::Relaxed);
@@ -295,12 +304,12 @@ struct Ticket {
     valid: AtomicBool,
 }
 
-static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
+static TICKETS: std::sync::RwLock<Vec<Weak<Ticket>>> = std::sync::RwLock::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
-    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Relaxed);
@@ -311,7 +320,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
-    TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
+    TICKETS.write().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
@@ -416,12 +425,45 @@ fn footprints_of(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<Ar
     Some(cache.entry(key).or_insert_with(|| built).clone())
 }
 
+/// Whether `layout` with `mips` / `subresources` tiles every single byte of
+/// `[0, size)` with zero uncovered subresources, mip-tail gaps, or alignment
+/// padding slack — letting [`land`] skip the 512 KiB title-RAM pre-read.
+fn fully_covered(layout: &victory_formats::texture::Layout, mips: u32, subresources: usize, size: usize) -> bool {
+    let d = &layout.desc;
+    if d.dimension == victory_formats::texture::Dimension::Tex3d
+        || !layout.addressable()
+        || size == 0
+        || layout.size != size as u64
+        || mips != layout.mips.len() as u32
+        || subresources != layout.mips.len().saturating_mul(layout.slices as usize)
+    {
+        return false;
+    }
+    let elem = u64::from(d.element_bytes);
+    let mut covered = 0u64;
+    for m in &layout.mips {
+        if m.pitch != m.width || m.rows != m.height || m.tail.is_some() {
+            return false;
+        }
+        let Some(sub) = u64::from(m.width)
+            .checked_mul(u64::from(m.height))
+            .and_then(|v| v.checked_mul(u64::from(m.depth)))
+            .and_then(|v| v.checked_mul(elem))
+        else {
+            return false;
+        };
+        covered = covered.saturating_add(sub);
+    }
+    covered.checked_mul(u64::from(layout.slices)) == Some(size as u64)
+}
+
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ReadBack,
     footprints: Arc<Footprints>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    fully_covered: bool,
 }
 
 impl Back {
@@ -452,6 +494,7 @@ impl Back {
             footprints: Arc::new(Footprints { subresources: Vec::new(), mips: 1, total: 0 }),
             layout: tex.planes.into_iter().next().expect("single plane").layout,
             ticket: track(0, at, end),
+            fully_covered: false,
         }
     }
 }
@@ -484,7 +527,9 @@ fn record_texture(
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, layout, ticket })
+    let size = ticket.end.saturating_sub(ticket.at);
+    let covered = fully_covered(&layout, footprints.mips, footprints.subresources.len(), size);
+    Some(Back { buffer, footprints, layout, ticket, fully_covered: covered })
 }
 
 /// Records a host copy from a texture already in COPY_SOURCE.
@@ -518,29 +563,83 @@ fn with_tiled_scratch<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     })
 }
 
+/// Returns the half-open 4 KiB page range `[first, last)` covering `[at, at + size)`.
+#[inline]
+fn page_range(at: usize, size: usize) -> (usize, usize) {
+    const PAGE: usize = 4096;
+    if size == 0 {
+        return (0, 0);
+    }
+    let first = at / PAGE;
+    let last = at.saturating_add(size).div_ceil(PAGE);
+    (first, last)
+}
+
+/// Notifies `watch::landed_beside` of a direct `inplace::beside` write covering
+/// `[at, at + size)`, using a stack buffer for textures up to 512 KiB (covering
+/// standard ocean texture readbacks without heap allocation).
+fn notify_landed_beside(at: usize, size: usize) {
+    let (first, last) = page_range(at, size);
+    let count = last.saturating_sub(first);
+    if count == 0 {
+        return;
+    }
+    let spans = [(at, size)];
+    if count <= 128 {
+        let mut stack = [0usize; 128];
+        for (i, slot) in stack[..count].iter_mut().enumerate() {
+            *slot = first + i;
+        }
+        let _ = crate::watch::landed_beside(&stack[..count], &spans);
+    } else {
+        let pages: Vec<usize> = (first..last).collect();
+        let _ = crate::watch::landed_beside(&pages, &spans);
+    }
+}
+
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !back.ticket.valid.load(Ordering::Acquire) {
+    let note_stale = || {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
             tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
         }
+    };
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        note_stale();
         return;
     }
     let (at, end) = back.range();
     let size = end - at;
     let data = back.buffer.data();
     let capacity = back.buffer.capacity() as usize;
-    let landed = with_tiled_scratch(size, |tiled| {
-        // Keep title bytes the subresources do not cover.
-        if !crate::host::read_into(at as *const u8, tiled) {
-            return false;
+    let want_same = same();
+    let outcome = with_tiled_scratch(size, |tiled| -> Option<Option<(usize, usize)>> {
+        // Phase 1: snapshot title bytes only when subresources do not bijectively
+        // overwrite every byte of `[at, end)` or `VICTORY_TEXBACK_SAME=1` diffs
+        // against prior title contents. Full-coverage readbacks skip the locks
+        // and title-RAM read entirely.
+        let mut title = None;
+        if !back.fully_covered || want_same {
+            if crate::watch::has_demand_in(at, size) {
+                crate::watch::pull_demand_range(at, size);
+            }
+            let _mapping = crate::watch::title_memory_reading();
+            let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
+            if !back.ticket.valid.load(Ordering::Acquire) {
+                note_stale();
+                return None;
+            }
+            if !crate::host::read_into(at as *const u8, tiled) {
+                return None;
+            }
+            if want_same {
+                title = Some(tiled.to_vec());
+            }
         }
-        let title = same().then(|| tiled.to_vec());
+        // Phase 2: tile from the persistently-mapped readback buffer outside all locks.
         for (i, (footprint, rows)) in back.footprints.subresources.iter().enumerate() {
             let mips = back.footprints.mips;
             let (mip, slice) = (i as u32 % mips, i as u32 / mips);
@@ -549,7 +648,7 @@ pub(crate) fn land(back: &Back) {
             let len = pitch * (*rows as usize) * (f.Depth as usize);
             let offset = footprint.Offset as usize;
             if offset.saturating_add(len) > capacity {
-                return false;
+                return None;
             }
             // SAFETY: persistently mapped `D3D12_HEAP_TYPE_READBACK` buffer of
             // `capacity` bytes, written by the GPU list whose fence has completed.
@@ -557,7 +656,7 @@ pub(crate) fn land(back: &Back) {
             if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * (*rows as usize)) {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-                return false;
+                return None;
             }
         }
         // With `same`: only from the first to the last byte that differs from
@@ -569,27 +668,133 @@ pub(crate) fn land(back: &Back) {
             },
             None => (0, size),
         };
-        if to > from {
-            crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
+        // Phase 3: re-verify ticket validity under both locks and prefer direct
+        // `inplace::beside` copy for physical-page views (zero `VirtualProtect`,
+        // zero `ReadProcessMemory`, zero `GUARDS` lock).
+        if to > from && crate::watch::has_demand_in(at + from, to - from) {
+            crate::watch::pull_demand_range(at + from, to - from);
+        }
+        let mut wrote_beside = None;
+        {
+            let _mapping = crate::watch::title_memory_reading();
+            let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
+            if !back.ticket.valid.load(Ordering::Acquire) {
+                note_stale();
+                return None;
+            }
+            if to > from {
+                let dst = at + from;
+                let len = to - from;
+                if let Some(beside_addr) = crate::inplace::beside(dst, len) {
+                    // SAFETY: `[beside_addr, beside_addr + len)` is a committed
+                    // writable whole-section view valid while `_mapping` is held;
+                    // `tiled` is a thread-local buffer disjoint from section memory.
+                    unsafe { std::ptr::copy_nonoverlapping(tiled[from..].as_ptr(), beside_addr as *mut u8, len) };
+                    wrote_beside = Some((dst, len));
+                } else {
+                    crate::host::copy_mapped(dst as *mut u8, tiled[from..].as_ptr(), len, true);
+                }
+            }
         }
         PUT.fetch_add((to - from) as u64, Ordering::Relaxed);
         if to == from {
             SAME.fetch_add(1, Ordering::Relaxed);
         }
-        true
+        Some(wrote_beside)
     });
-    if !landed {
+    let Some(wrote_beside) = outcome else {
         return;
+    };
+    if let Some((dst, len)) = wrote_beside {
+        notify_landed_beside(dst, len);
     }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        if same() {
+        if want_same {
             let (put, unchanged) = (PUT.load(Ordering::Relaxed), SAME.load(Ordering::Relaxed));
             tracing::info!(copied, bytes = size, unchanged, put_mb = put as f64 / 1e6, "texture readback landed (VICTORY_TEXBACK_SAME=1)");
         } else {
             tracing::info!(copied, bytes = size, "texture readback landed");
         }
     }
+}
+
+/// Lands a batch of texture readbacks in chronological order before the title
+/// is told of their completion: non-overlapping targets run in parallel on the
+/// landing pool, and earlier full-texture readbacks superseded by a later valid
+/// readback of the exact same texture allocation are skipped.
+pub(crate) fn land_batch(backs: &[Back]) {
+    if backs.is_empty() {
+        return;
+    }
+    if backs.len() == 1 {
+        land(&backs[0]);
+        return;
+    }
+    let mut groups: Vec<(usize, usize, Vec<&Back>)> = Vec::with_capacity(backs.len());
+    for back in backs {
+        let (at, end) = back.range();
+        let mut target: Option<usize> = None;
+        let mut i = 0;
+        while i < groups.len() {
+            if groups[i].0 < end && at < groups[i].1 {
+                if let Some(first) = target {
+                    let (ga, ge, mut items) = groups.remove(i);
+                    groups[first].0 = groups[first].0.min(ga);
+                    groups[first].1 = groups[first].1.max(ge);
+                    groups[first].2.append(&mut items);
+                    continue;
+                } else {
+                    groups[i].0 = groups[i].0.min(at);
+                    groups[i].1 = groups[i].1.max(end);
+                    target = Some(i);
+                }
+            }
+            i += 1;
+        }
+        match target {
+            Some(idx) => groups[idx].2.push(back),
+            None => groups.push((at, end, vec![back])),
+        }
+    }
+    let work: Vec<Vec<&Back>> = groups
+        .into_iter()
+        .map(|(_, _, mut items)| {
+            if items.len() > 1 {
+                let mut seen: Vec<(usize, usize, usize)> = Vec::new();
+                let mut keep = vec![true; items.len()];
+                for (i, back) in items.iter().enumerate().rev() {
+                    let key = (back.ticket.owner, back.ticket.at, back.ticket.end);
+                    if seen.contains(&key) {
+                        keep[i] = false;
+                    } else if back.ticket.valid.load(Ordering::Acquire) {
+                        seen.push(key);
+                    }
+                }
+                let mut idx = 0;
+                items.retain(|_| {
+                    let k = keep[idx];
+                    idx += 1;
+                    k
+                });
+            }
+            items
+        })
+        .filter(|items| !items.is_empty())
+        .collect();
+    if work.len() <= 1 || !crate::land::on() {
+        for group in &work {
+            for &back in group {
+                land(back);
+            }
+        }
+        return;
+    }
+    crate::land::each(work.len(), &|g| {
+        for &back in &work[g] {
+            land(back);
+        }
+    });
 }
 
 /// Bytes put into title memory, and landings that put none.
@@ -676,7 +881,7 @@ mod tests {
 
         assert_eq!(pool_cap(true, false, false), 64 << 20);
         assert_eq!(pool_cap(true, false, true), 32 << 20);
-        assert_eq!(pool_cap(true, true, false), 0);
+        assert_eq!(pool_cap(true, true, false), POOL_CAP_PRESSURED);
         assert_eq!(pool_cap(false, false, false), 0);
 
         // Scratch <= 4 MiB stays retained across calls; > 4 MiB is released immediately after use.
@@ -1039,5 +1244,16 @@ mod tests {
             med_us(&unpooled_cpu) / med_us(&pooled_cpu),
         );
         assert_eq!(host.log_messages(), None);
+    }
+
+    #[test]
+    fn page_range_covers_aligned_and_unaligned_readback_spans() {
+        assert_eq!(page_range(0x10000, 0), (0, 0));
+        assert_eq!(page_range(0x10000, 1), (0x10, 0x11));
+        assert_eq!(page_range(0x10000, 4096), (0x10, 0x11));
+        assert_eq!(page_range(0x10000, 4097), (0x10, 0x12));
+        assert_eq!(page_range(0x10fff, 2), (0x10, 0x12));
+        assert_eq!(page_range(0x1_0000_0000, 512 << 10), (0x10_0000, 0x10_0080));
+        assert_eq!(page_range(0x1_0000_0000, 1 << 20), (0x10_0000, 0x10_0100));
     }
 }

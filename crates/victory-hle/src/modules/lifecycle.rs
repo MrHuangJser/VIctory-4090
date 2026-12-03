@@ -333,6 +333,36 @@ fn is_alt_enter(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     }
 }
 
+/// Detaches the Windows IME context from the game window so CJK input methods
+/// do not hijack WASD / gameplay keys with a composition popup. Opt out with
+/// `VICTORY_IME_ALLOW=1`.
+fn disable_ime(hwnd: HWND) {
+    if std::env::var_os("VICTORY_IME_ALLOW").is_some_and(|v| v == "1") {
+        return;
+    }
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    static FN: std::sync::OnceLock<Option<unsafe extern "system" fn(HWND, isize) -> isize>> =
+        std::sync::OnceLock::new();
+    let assoc = *FN.get_or_init(|| {
+        // SAFETY: `imm32.dll` is a standard Windows system DLL; `ImmAssociateContext`
+        // matches `HIMC ImmAssociateContext(HWND, HIMC)`.
+        unsafe {
+            let imm32 = LoadLibraryW(w!("imm32.dll"));
+            if imm32.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(imm32, c"ImmAssociateContext".as_ptr().cast())?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(HWND, isize) -> isize>(proc))
+        }
+    });
+    if let Some(imm_associate) = assoc {
+        // SAFETY: `hwnd` is the game's top-level window on its own thread; HIMC=0 disables IME.
+        unsafe {
+            imm_associate(hwnd, 0);
+        }
+    }
+}
+
 fn english_input() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
     if !enabled("VICTORY_IME_ENGLISH") {
@@ -626,6 +656,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if wm::GetParent(hwnd).is_null() && !offscreen() {
             fullscreen(hwnd, orig_w, orig_h);
+            disable_ime(hwnd);
             english_input();
             super::icon::start(hwnd);
             super::theme::apply(hwnd);
@@ -655,7 +686,20 @@ extern "system" fn window_proc(
         return 1;
     }
     if message == wm::WM_SETFOCUS {
+        disable_ime(hwnd);
         english_input();
+    }
+    // Suppress CJK IME composition/UI popups on the console game window unless opted out.
+    const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
+    const WM_IME_COMPOSITION: u32 = 0x010F;
+    const WM_IME_SETCONTEXT: u32 = 0x0281;
+    const WM_IME_NOTIFY: u32 = 0x0282;
+    if matches!(
+        message,
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_SETCONTEXT | WM_IME_NOTIFY
+    ) && !std::env::var_os("VICTORY_IME_ALLOW").is_some_and(|v| v == "1")
+    {
+        return 0;
     }
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {
@@ -1000,6 +1044,13 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// Whether `message` is a key, character, raw-input or mouse message (`WM_INPUT`, `WM_KEYFIRST`
+/// to `WM_KEYLAST`, `WM_MOUSEFIRST` to `WM_MOUSELAST`).
+#[cfg(windows)]
+fn keys_or_mouse(message: u32) -> bool {
+    message == 0x00FF || (0x0100..=0x0109).contains(&message) || (0x0200..=0x020E).contains(&message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1285,11 +1336,4 @@ mod tests {
             assert_eq!(close_request(message, wm::SC_CLOSE as usize, true), None);
         }
     }
-}
-
-/// Whether `message` is a key, character, raw-input or mouse message (`WM_INPUT`, `WM_KEYFIRST`
-/// to `WM_KEYLAST`, `WM_MOUSEFIRST` to `WM_MOUSELAST`).
-#[cfg(windows)]
-fn keys_or_mouse(message: u32) -> bool {
-    message == 0x00FF || (0x0100..=0x0109).contains(&message) || (0x0200..=0x020E).contains(&message)
 }

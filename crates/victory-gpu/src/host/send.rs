@@ -66,7 +66,7 @@ cbuffer Part : register(b0) { uint at; uint count; };
 ByteAddressBuffer pairs : register(t0);
 RWByteAddressBuffer card : register(u0);
 [RootSignature(RS)]
-[numthreads(64, 1, 1)]
+[numthreads(256, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= count) return;
     uint2 p = pairs.Load2(at + id.x * 8u);
@@ -150,29 +150,42 @@ fn make_pass(device: &ID3D12Device) -> Option<Pass> {
     }
 }
 
-/// Memory a submission's sends come from, mapped.
+/// Memory a submission's sends come from, mapped (either SysRAM `UPLOAD` or
+/// device-local ReBAR `GPU_UPLOAD` when `on_card` is true).
 pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    on_card: bool,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
-/// What submissions that have run gave back.
-static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if self.on_card {
+            BAR_SEND_BYTES.fetch_sub(self.size, Ordering::Relaxed);
+        }
+    }
+}
 
-/// At most this much is kept (of the card's memory, with [`on_card`]); a
-/// fraction of it on a small host: these sit in L0, and with under 24 GiB of
-/// RAM the L0 caches of ours add up past the 8 GiB Windows gives the card
-/// (issue #1520).
+/// What submissions that have run gave back (SysRAM `UPLOAD` heap).
+static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+/// What submissions that have run gave back (`GPU_UPLOAD` ReBAR VRAM heap).
+static SPARE_BAR: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+/// Live VRAM bytes across all active and pooled `GPU_UPLOAD` BAR send buffers.
+static BAR_SEND_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const BAR_POOL_MOST: u64 = 384 << 20;
+
+/// At most this much SysRAM upload memory is kept; a fraction of it on a small
+/// host: these sit in L0, and with under 24 GiB of RAM the L0 caches of ours
+/// add up past the 8 GiB Windows gives the card (issue #1520).
 fn kept() -> u64 {
-    match (on_card(), crate::residency::small_host_ram()) {
-        (true, true) => 64 << 20,
-        (true, false) => 256 << 20,
-        (false, true) => 128 << 20,
-        (false, false) => 768 << 20,
+    if crate::residency::small_host_ram() {
+        128 << 20
+    } else {
+        768 << 20
     }
 }
 
@@ -181,10 +194,18 @@ fn kept() -> u64 {
 /// in `host.rs`). The sweep calls this with the others.
 pub(super) fn trim() {
     let floor = if crate::residency::critical_commit() { 0 } else { 16 << 20 };
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
-        spare.remove(0);
+    let mut evicted = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
+            evicted.push(spare.remove(0));
+        }
     }
+    if crate::residency::critical_commit() {
+        let mut bar = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
+        evicted.append(&mut *bar);
+    }
+    drop(evicted);
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -212,7 +233,64 @@ fn writeback() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
 }
 
+fn bar_room_available(host: &Host, alloc: u64) -> bool {
+    // BAR `GPU_UPLOAD` lives in discrete VRAM (not host RAM), so using it when
+    // VRAM has headroom actually relieves host RAM pressure. Only gate on our
+    // VRAM pool cap and live DXGI VRAM budget (< 82%).
+    if BAR_SEND_BYTES.load(Ordering::Relaxed).saturating_add(alloc) > BAR_POOL_MOST {
+        return false;
+    }
+    host.video_memory()
+        .is_none_or(|[budget, used, ..]| budget == 0 || u128::from(used + alloc) * 100 < u128::from(budget) * 82)
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
+    const SEND_ALLOC_CAP: u64 = 512 << 20;
+    if size > SEND_ALLOC_CAP {
+        return None;
+    }
+    if on_card() {
+        // Power-of-two BAR buckets starting at 1 MiB let 20+ in-flight
+        // submissions reuse pooled VRAM with zero churn.
+        let alloc = size.max(1 << 20).next_power_of_two();
+        let max_reuse = alloc.saturating_mul(4);
+        {
+            let mut spare = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
+            let fit = spare
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.size >= size && m.size <= max_reuse)
+                .min_by_key(|(_, m)| m.size)
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    (BAR_SEND_BYTES.load(Ordering::Relaxed).saturating_add(alloc) > BAR_POOL_MOST)
+                        .then(|| {
+                            spare
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, m)| m.size >= size)
+                                .min_by_key(|(_, m)| m.size)
+                                .map(|(i, _)| i)
+                        })
+                        .flatten()
+                });
+            if let Some(i) = fit {
+                return Some(spare.swap_remove(i));
+            }
+        }
+        if bar_room_available(host, alloc)
+            && let Some((buffer, data)) = host.mapped_card_buffer_local(alloc, false)
+        {
+            BAR_SEND_BYTES.fetch_add(alloc, Ordering::Relaxed);
+            name(&buffer, || format!("bytes a submission sends up (BAR {alloc:#x})"));
+            return Some(Memory {
+                buffer,
+                data: data as usize,
+                size: alloc,
+                on_card: true,
+            });
+        }
+    }
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
@@ -220,33 +298,45 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => {
-            let (b, d, _) = host.upload_buffer_maybe_wb(size, writeback())?;
-            (b, d)
-        }
+    // By doubles up to 64 MiB so steady-state submissions reuse spares; above
+    // 64 MiB round to 8 MiB multiples to avoid doubling temporary commit.
+    let size = if size <= (64 << 20) {
+        size.max(8 << 20).next_power_of_two()
+    } else {
+        size.next_multiple_of(8 << 20)
     };
+    let (buffer, data, _) = host.upload_buffer_maybe_wb(size, writeback())?;
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,
         data: data as usize,
         size,
+        on_card: false,
     })
 }
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let mut evicted = Vec::new();
+    if memory.on_card {
+        let mut spare = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        let mut total: u64 = spare.iter().map(|m| m.size).sum();
+        while total > BAR_POOL_MOST && !spare.is_empty() {
+            let old = spare.remove(0);
+            total = total.saturating_sub(old.size);
+            evicted.push(old);
+        }
+    } else {
+        let limit = kept();
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        while spare.iter().map(|m| m.size).sum::<u64>() > limit {
+            evicted.push(spare.remove(0));
+        }
     }
+    drop(evicted);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -420,6 +510,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         })
         .collect();
     let run_scatter = |i: usize| {
+        #[repr(align(64))]
+        struct PairStage([[u32; 2]; 512]);
+        let mut stage = PairStage([[0u32; 2]; 512]);
+        let mut staged = 0usize;
         let (shadow, ranges, to) = work[i];
         let mut mapping: Option<crate::shadow::CpuMapping<'_>> = None;
         let mut to = to as *mut [u32; 2];
@@ -429,15 +523,26 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             }
             let base = mapping.as_ref().unwrap();
             for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = base.ptr_at(offset).cast::<u32>().read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+                // SAFETY: inside the copy's CPU-side mapping; staging into a
+                // 64-byte-aligned 4 KiB L1 stack buffer bursts full cache lines
+                // into Write-Combined `UPLOAD`/`GPU_UPLOAD` memory.
+                let word = unsafe { base.ptr_at(offset).cast::<u32>().read_unaligned() };
+                stage.0[staged] = [offset as u32, word];
+                staged += 1;
+                if staged == stage.0.len() {
+                    // SAFETY: `to` has exact reserved room for all pairs in `ranges`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(stage.0.as_ptr(), to, staged);
+                        to = to.add(staged);
+                    }
+                    staged = 0;
                 }
+            }
+        }
+        if staged > 0 {
+            // SAFETY: `to` has exact reserved room for the remaining `staged` pairs.
+            unsafe {
+                std::ptr::copy_nonoverlapping(stage.0.as_ptr(), to, staged);
             }
         }
     };
@@ -497,6 +602,12 @@ impl Own {
         (&self.memory.buffer, self.used)
     }
 
+    /// Used byte count without synchronizing background copy threads.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn used_bytes(&self) -> u64 {
+        self.used
+    }
+
     /// Waits for the long runs still being copied into the memory; its time
     /// is counted with taking them.
     pub(super) fn copied(&self) {
@@ -527,13 +638,19 @@ impl Own {
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
+        let mut has_runs = false;
+        let mut has_pairs = false;
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+            if !copy.runs.is_empty() {
+                has_runs = true;
+            }
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
+                has_pairs = true;
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
                 }
@@ -546,6 +663,13 @@ impl Own {
             {
                 last.push(transition(&shadow.buffer, was, read));
             }
+        }
+        // `GPU_UPLOAD` BAR buffers start in `COMMON` (not `GENERIC_READ` like
+        // `UPLOAD` buffers): after implicit promotion to `COPY_SOURCE` by
+        // `CopyBufferRegion`, transition explicitly to `NON_PIXEL_SHADER_RESOURCE`
+        // before `SCATTER` reads pairs from the same buffer.
+        if from.is_none() && self.memory.on_card && has_runs && has_pairs {
+            first.push(transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, read));
         }
         // SAFETY: the caller's; live objects.
         unsafe {
@@ -560,14 +684,14 @@ impl Own {
                 list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
-                    const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                    const MOST: u32 = 256 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
                     let mut done = 0;
                     while done < words {
                         let n = (words - done).min(MOST);
                         let constants = [at as u32 + done * 8, n];
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(64), 1, 1);
+                        list.Dispatch(n.div_ceil(256), 1, 1);
                         done += n;
                     }
                 }

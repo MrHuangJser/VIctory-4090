@@ -1,7 +1,7 @@
 # Starts the title with hardware DXR ray tracing (VICTORY_HW_RT, from dakisback2/VIctory-Nvidia-Linux with
 # Leslie-d-a's Windows fixes) and the bounded memory settings measured on a 32 GB machine (file-backed title pages
 # and CPU shadow twins), through scripts\play-foxhound.ps1. Everything of ours (settings, logs, caches, saves) goes
-# to VICTORY_HOME, F:\GTA_6\victory-data\memory-rt unless set.
+# to VICTORY_HOME, %LOCALAPPDATA%\victory\memory-rt unless set.
 #
 #   .\scripts\play-memory-rt.ps1 -Exe <exe>              Series X, 4K output, DLSS Performance (1080p scene), frame gen 2x
 #   .\scripts\play-memory-rt.ps1 -NoHwRt                 the same without hardware ray tracing (A/B)
@@ -45,7 +45,7 @@ param(
     [switch]$NoCardStepsJoin,
     [hashtable]$More = @{}
 )
-if (-not $env:VICTORY_HOME) { $env:VICTORY_HOME = 'F:\GTA_6\victory-data\memory-rt' }
+if (-not $env:VICTORY_HOME) { $env:VICTORY_HOME = Join-Path $env:LOCALAPPDATA 'victory\memory-rt' }
 if (-not $Exe) { Write-Error 'Give -Exe or set VICTORY_GAME_DIR.'; exit 2 }
 New-Item -ItemType Directory -Force -Path $env:VICTORY_HOME | Out-Null
 $switches = @{}

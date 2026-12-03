@@ -151,6 +151,10 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
+    /// Whether the shader's code can store to image/texture UAVs.
+    pub(crate) image_stores: bool,
+    /// Per-`UsedResource` / per-root-slot UAV write mask (sound over-approximation).
+    pub(crate) written_uavs: victory_shader::WrittenUavs,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
     /// Whether it can store anywhere a later command may read, textures
@@ -278,15 +282,39 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         _ => None,
     });
     let writes = stores || programs.iter().any(writes);
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
+    let primary_idx = programs.iter().position(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+        )
+    });
+    let written_uavs = match primary_idx {
+        Some(idx) if programs.len() == 1 => victory_shader::written_uavs(&programs[idx]),
+        Some(idx) => {
+            // Multiple native programs in one container: use exact primary analysis
+            // only if the other programs have no buffer/image writes at all.
+            let mut w = victory_shader::written_uavs(&programs[idx]);
+            for (i, other) in programs.iter().enumerate() {
+                if i != idx {
+                    let ow = victory_shader::written_uavs(other);
+                    if ow.any_buffer_write() {
+                        w.all_buffer_uavs = true;
+                        w.buffer_uavs.clear();
+                        w.root_buffer_uav_slots.clear();
+                    }
+                    if ow.any_image_write() {
+                        w.all_image_uavs = true;
+                        w.image_uavs.clear();
+                    }
+                }
+            }
+            w
+        }
+        None => victory_shader::WrittenUavs::all(),
+    };
+    let image_stores = written_uavs.any_image_write();
+    let used = primary_idx
+        .map(|idx| programs.into_iter().nth(idx).map(|p| p.used).unwrap_or_default())
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     let mesh_requires_link = host.stage == HwStage::Ms
@@ -299,6 +327,8 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         used,
         tables,
         stores,
+        image_stores,
+        written_uavs,
         stores_by_address,
         writes,
         picks: Default::default(),
@@ -836,11 +866,13 @@ pub(crate) extern "system" fn create_compute_x(
 
 /// The largest part of a console pipeline that is believed (the biggest seen
 /// is 127 KiB of code).
+#[allow(dead_code)]
 const MAX_LOOSE_PART: usize = 16 << 20;
 
 /// A container holding one `ACCC` part: an `FSPX` of `entries` (kind, data), as
 /// the console compiler stores a compute program that another compiler made
 /// (`victory_shader::native::fspx_program` reads it back).
+#[allow(dead_code)]
 fn fspx_container(entries: &[(u32, &[u8])]) -> Vec<u8> {
     let mut fspx = b"FSPX".to_vec();
     fspx.extend(1u32.to_le_bytes());
@@ -880,6 +912,7 @@ fn fspx_container(entries: &[(u32, &[u8])]) -> Vec<u8> {
 ///
 /// # Safety
 /// Every pair names bytes of the title that are mapped.
+#[allow(dead_code)]
 unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
     let part = |at: usize| -> Option<&[u8]> {
         let (address, size) = (desc[at], desc[at + 1] as usize);
@@ -893,6 +926,7 @@ unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
 /// Device method 0x218 `(this, description, iid, out)`: a compute pipeline
 /// whose console parts come loose, not in a container. They are put into one
 /// and the pipeline goes on as any other.
+#[allow(dead_code)]
 pub(crate) extern "system" fn create_loose_compute(
     _: This,
     desc: *const [u64; 11],

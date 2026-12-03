@@ -448,6 +448,10 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Whether the graphics pipeline's depth-stencil state can write depth.
+    pub(crate) writes_depth: bool,
+    /// Whether the graphics pipeline's depth-stencil state can write stencil.
+    pub(crate) writes_stencil: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -708,12 +712,23 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                writes_depth: false,
+                writes_stencil: false,
                 state: String::new(),
             });
         }
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
+        let face_writes = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+            f.StencilFailOp.0 != D3D12_STENCIL_OP_KEEP.0
+                || f.StencilDepthFailOp.0 != D3D12_STENCIL_OP_KEEP.0
+                || f.StencilPassOp.0 != D3D12_STENCIL_OP_KEEP.0
+        };
+        let writes_depth = g.depth.DepthEnable.as_bool() && g.depth.DepthWriteMask.0 != 0;
+        let writes_stencil = g.depth.StencilEnable.as_bool()
+            && g.depth.StencilWriteMask != 0
+            && (face_writes(&g.depth.FrontFace) || face_writes(&g.depth.BackFace));
         let depth_bounds = if g.depth_bounds {
             if host.depth_bounds() {
                 true
@@ -788,6 +803,8 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                writes_depth,
+                writes_stencil,
                 state: String::new(),
             });
         }
@@ -908,6 +925,8 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            writes_depth,
+            writes_stencil,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1900,6 +1919,12 @@ mod tests {
             used: Vec::new(),
             tables: crate::draw::TablePlan::new(&[], &[]),
             stores,
+            image_stores: stores,
+            written_uavs: if stores {
+                victory_shader::WrittenUavs::all()
+            } else {
+                victory_shader::WrittenUavs::none()
+            },
             stores_by_address: false,
             writes: stores,
             picks: Default::default(),

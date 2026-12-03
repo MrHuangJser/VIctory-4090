@@ -233,6 +233,17 @@ pub(crate) struct Module {
     redirect: HashMap<usize, usize>,
 }
 
+/// One unique-slot same-block wave64 half-wave LDS exchange (`exchange_halves`),
+/// eligible for same-block barrier batching.
+#[derive(Debug, Clone)]
+pub(super) struct ExchangeSite {
+    pub block: usize,
+    pub stores: Vec<u32>,
+    pub read_barrier: u32,
+    pub loads: Vec<u32>,
+    pub trail_barrier: u32,
+}
+
 impl Module {
     /// Remap mesh signature IDs after linking and erase stores to unconsumed outputs.
     pub(super) fn link_signature_ops(
@@ -367,6 +378,79 @@ impl Module {
         }
     }
 
+    /// The raw IEEE-754 bits of an `f32` constant (direct or bitcast from `i32`);
+    /// `None` for anything else.
+    pub fn float_k(&self, v: V) -> Option<u32> {
+        let (v, cast) = match v {
+            V::Inst(i) => match self.insts.get(i as usize)?.op {
+                Op::Cast(Cast::Bitcast, x) => (x, true),
+                _ => return None,
+            },
+            _ => (v, false),
+        };
+        let V::Const(i) = v else { return None };
+        match &self.consts.get(i as usize)?.1 {
+            Const::Float(bits) if !cast => Some(*bits),
+            Const::Int(_) if cast => {
+                let (bits, x) = self.int_k(v)?;
+                (bits == 32).then_some(x as u32)
+            }
+            _ => None,
+        }
+    }
+
+    /// For a float that is a number and not an infinity whatever the program
+    /// reads: a power of two its magnitude does not pass.
+    pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
+        if let Some(bits) = self.float_k(v) {
+            let k = f32::from_bits(bits);
+            return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
+        }
+        let V::Inst(i) = v else { return None };
+        let depth = depth.checked_sub(1)?;
+        let of = |v: V| self.bounded(v, depth);
+        let held = |b: f32| (b < 126.0).then_some(b);
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
+            Op::Cast(Cast::Bitcast, x) => match *x {
+                V::Inst(j) => match self.insts[j as usize].op {
+                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
+                    _ => None,
+                },
+                _ => None,
+            },
+            Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
+            Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
+            Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
+            Op::Call(_, args) => {
+                let (_, code) = self.int_k(*args.first()?)?;
+                match (code, &args[1..]) {
+                    (7, [_]) => Some(0.0),
+                    (6, [x]) => of(*x),
+                    (22 | 12 | 13, [x]) => of(*x).map(|_| 0.0),
+                    (26..=29, [x]) => held(of(*x)? + 1.0),
+                    (35 | 36, [a, b]) => match (of(*a), of(*b)) {
+                        (Some(x), Some(y)) => Some(x.max(y)),
+                        _ => {
+                            let other = if code == 35 { 36 } else { 35 };
+                            let (inner, k) = if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
+                            let k = self.float_k(k).and_then(|_| of(k))?;
+                            let V::Inst(j) = inner else { return None };
+                            let Op::Call(_, inner) = &self.insts[j as usize].op else { return None };
+                            let (_, code) = self.int_k(*inner.first()?)?;
+                            let low = inner[1..].iter().find(|x| self.float_k(**x).is_some())?;
+                            (code == other).then_some(())?;
+                            Some(k.max(of(*low)?))
+                        }
+                    },
+                    (46, [a, b, c]) => held((of(*a)? + of(*b)?).max(of(*c)?) + 1.0),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn call_args<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [V]> {
         self.insts.iter().filter_map(move |inst| match &inst.op {
@@ -412,6 +496,304 @@ impl Module {
             }
             _ => None,
         }
+    }
+
+    /// Resolves any meet-redirect chain for `block`.
+    pub(super) fn resolved_block(&self, block: usize) -> usize {
+        self.follow(block)
+    }
+
+    /// The last instruction emitted into `block` (following redirects).
+    pub(super) fn last_inst(&self, block: usize) -> Option<u32> {
+        self.blocks[self.follow(block)].body.last().copied()
+    }
+
+    /// Batches independent unique-slot same-block wave64 half-wave LDS exchanges
+    /// under a single shared `read_barrier` (and shared `trail_barrier` when in
+    /// a loop). Must run before [`Self::prune_exchange_barriers`]; returns the
+    /// set of deleted `trail_barrier` instruction IDs so callers remove them
+    /// from the trailing-barrier candidate list.
+    pub(super) fn batch_exchange_barriers(
+        &mut self,
+        sites: &[ExchangeSite],
+    ) -> std::collections::HashSet<u32> {
+        let mut dropped_trails = std::collections::HashSet::new();
+        if sites.len() < 2 {
+            return dropped_trails;
+        }
+        let effects = self.effects();
+        let barrier_fn = self.func_ids.get("dx.op.barrier").copied();
+        let discard_fn = self.func_ids.get("dx.op.discard").copied();
+        let mut by_block: std::collections::BTreeMap<usize, Vec<&ExchangeSite>> =
+            std::collections::BTreeMap::new();
+        for s in sites {
+            by_block.entry(s.block).or_default().push(s);
+        }
+        let is_pure = |m: &Self, id: u32| -> bool {
+            match &m.insts[id as usize].op {
+                Op::Bin(op, ..) => !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem),
+                Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => true,
+                Op::Call(f, _) => effects[*f as usize] == opt::Effect::Pure,
+                _ => false,
+            }
+        };
+        let is_pure_or_lanes = |m: &Self, id: u32| -> bool {
+            is_pure(m, id)
+                || matches!(&m.insts[id as usize].op, Op::Call(f, _) if effects[*f as usize] == opt::Effect::Lanes)
+        };
+        for (b, mut group) in by_block {
+            if group.len() < 2 {
+                continue;
+            }
+            let pos_map = |body: &[u32]| -> HashMap<u32, usize> {
+                body.iter().enumerate().map(|(k, &id)| (id, k)).collect()
+            };
+            let mut pos = pos_map(&self.blocks[b].body);
+            group.retain(|s| pos.contains_key(&s.read_barrier));
+            if group.len() < 2 {
+                continue;
+            }
+            group.sort_by_key(|s| pos[&s.read_barrier]);
+
+            let mut leader = group[0];
+            for &cur in &group[1..] {
+                let (Some(&l_read_pos), Some(&c_read_pos)) =
+                    (pos.get(&leader.read_barrier), pos.get(&cur.read_barrier))
+                else {
+                    leader = cur;
+                    continue;
+                };
+                // Keep batching local (<= 48 insts) so we never hoist exchange
+                // loads across large ALU spans and inflate VGPR live ranges.
+                const MAX_EXCHANGE_BATCH_SPAN: usize = 48;
+                if c_read_pos <= l_read_pos || c_read_pos - l_read_pos > MAX_EXCHANGE_BATCH_SPAN {
+                    leader = cur;
+                    continue;
+                }
+                let blocked_between = self.blocks[b].body[l_read_pos + 1..c_read_pos]
+                    .iter()
+                    .any(|&id| {
+                        if id == leader.trail_barrier {
+                            return false;
+                        }
+                        matches!(
+                            &self.insts[id as usize].op,
+                            Op::Call(f, _) if Some(*f) == barrier_fn || Some(*f) == discard_fn
+                        )
+                    });
+                if blocked_between {
+                    leader = cur;
+                    continue;
+                }
+                let mut hoist_set: std::collections::HashSet<u32> = Default::default();
+                let mut work: Vec<u32> = Vec::new();
+                let mut ok = true;
+                for &st in &cur.stores {
+                    if let Some(&p) = pos.get(&st)
+                        && p > l_read_pos
+                        && p < c_read_pos
+                    {
+                        if hoist_set.insert(st) {
+                            work.push(st);
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                while ok && let Some(u) = work.pop() {
+                    for_each_operand(&self.insts[u as usize].op, |v| {
+                        if !ok {
+                            return;
+                        }
+                        if let V::Inst(dep) = v
+                            && let Some(&dp) = pos.get(&dep)
+                            && dp > l_read_pos
+                        {
+                            if dp >= c_read_pos {
+                                ok = false;
+                                return;
+                            }
+                            if !cur.stores.contains(&dep) && !is_pure_or_lanes(self, dep) {
+                                ok = false;
+                                return;
+                            }
+                            if hoist_set.insert(dep) {
+                                work.push(dep);
+                            }
+                        }
+                    });
+                }
+                if !ok {
+                    leader = cur;
+                    continue;
+                }
+                let mut load_set: std::collections::HashSet<u32> = Default::default();
+                work.clear();
+                for &ld in &cur.loads {
+                    if let Some(&p) = pos.get(&ld)
+                        && p > c_read_pos
+                    {
+                        if load_set.insert(ld) {
+                            work.push(ld);
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                while ok && let Some(u) = work.pop() {
+                    for_each_operand(&self.insts[u as usize].op, |v| {
+                        if !ok {
+                            return;
+                        }
+                        if let V::Inst(dep) = v
+                            && let Some(&dp) = pos.get(&dep)
+                            && dp > l_read_pos
+                            && !hoist_set.contains(&dep)
+                        {
+                            if !is_pure(self, dep) {
+                                ok = false;
+                                return;
+                            }
+                            if load_set.insert(dep) {
+                                work.push(dep);
+                            }
+                        }
+                    });
+                }
+                if !ok {
+                    leader = cur;
+                    continue;
+                }
+
+                let mut hoist_ordered: Vec<u32> = hoist_set.iter().copied().collect();
+                hoist_ordered.sort_by_key(|id| pos[id]);
+                let mut load_ordered: Vec<u32> = load_set.iter().copied().collect();
+                load_ordered.sort_by_key(|id| pos[id]);
+
+                let old = std::mem::take(&mut self.blocks[b].body);
+                let mut new_body = Vec::with_capacity(old.len());
+                for id in old {
+                    if id == leader.read_barrier {
+                        new_body.extend_from_slice(&hoist_ordered);
+                        new_body.push(id);
+                        new_body.extend_from_slice(&load_ordered);
+                    } else if id == cur.read_barrier
+                        || id == cur.trail_barrier
+                        || hoist_set.contains(&id)
+                        || load_set.contains(&id)
+                    {
+                        continue;
+                    } else {
+                        new_body.push(id);
+                    }
+                }
+                self.blocks[b].body = new_body;
+                dropped_trails.insert(cur.trail_barrier);
+                pos = pos_map(&self.blocks[b].body);
+            }
+        }
+        dropped_trails
+    }
+
+    /// Removes trailing LDS-reuse barriers from unique-slot wave64 half-wave
+    /// exchanges whenever no barrier-free CFG path can reach the site's store
+    /// again. Each candidate is `(store_block, store_inst, barrier_block, barrier_inst)`.
+    pub(super) fn prune_exchange_barriers(&mut self, candidates: &[(usize, u32, usize, u32)]) -> usize {
+        if candidates.is_empty() {
+            return 0;
+        }
+        let Some(barrier_fn) = self.func_ids.get("dx.op.barrier").copied() else {
+            return 0;
+        };
+        let cand_set: std::collections::HashSet<u32> =
+            candidates.iter().map(|&(_, _, _, b)| b).collect();
+        let is_mandatory_sync = |inst_id: u32| -> bool {
+            if cand_set.contains(&inst_id) {
+                return false;
+            }
+            let Op::Call(f, args) = &self.insts[inst_id as usize].op else {
+                return false;
+            };
+            *f == barrier_fn
+                && args
+                    .get(1)
+                    .and_then(|&v| self.int_value(v))
+                    .is_some_and(|m| m & 1 != 0)
+        };
+        let n = self.blocks.len();
+        let mut to_remove: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut visited = vec![false; n];
+        let mut stack = Vec::new();
+        for &(_store_block, store_inst, barrier_block, barrier_inst) in candidates {
+            let Some(pos) = self.blocks[barrier_block]
+                .body
+                .iter()
+                .position(|&id| id == barrier_inst)
+            else {
+                continue;
+            };
+            let mut reachable = false;
+            let mut synced_in_block = false;
+            for &id in &self.blocks[barrier_block].body[pos + 1..] {
+                if id == store_inst {
+                    reachable = true;
+                    break;
+                }
+                if is_mandatory_sync(id) {
+                    synced_in_block = true;
+                    break;
+                }
+            }
+            if !reachable && !synced_in_block {
+                visited.fill(false);
+                stack.clear();
+                for &s in successors(self.blocks[barrier_block].term).iter() {
+                    if !visited[s] {
+                        visited[s] = true;
+                        stack.push(s);
+                    }
+                }
+                while let Some(b) = stack.pop() {
+                    let mut synced = false;
+                    for &id in &self.blocks[b].body {
+                        if id == store_inst {
+                            reachable = true;
+                            break;
+                        }
+                        if is_mandatory_sync(id) {
+                            synced = true;
+                            break;
+                        }
+                    }
+                    if reachable {
+                        break;
+                    }
+                    if !synced {
+                        for &s in successors(self.blocks[b].term).iter() {
+                            if !visited[s] {
+                                visited[s] = true;
+                                stack.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+            if !reachable {
+                to_remove.insert(barrier_inst);
+            }
+        }
+        if to_remove.is_empty() {
+            return 0;
+        }
+        let mut removed = 0;
+        for block in &mut self.blocks {
+            let before = block.body.len();
+            block.body.retain(|id| !to_remove.contains(id));
+            removed += before - block.body.len();
+        }
+        removed
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
@@ -727,6 +1109,358 @@ impl Module {
             Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, redirect(t), redirect(f))),
             other => other,
         };
+    }
+
+    /// Moves a mesh program's vertex output stores (`dx.op.storeVertexOutput.*`)
+    /// from where the console exports them (the end of the program, under the
+    /// export's condition) to where the values they store are made, and returns
+    /// how many moved.
+    ///
+    /// The console holds what it exports in its registers until the export;
+    /// NVIDIA's compiler does the same with the stores at the end, which in
+    /// the title's mesh programs takes 206 to 255 registers a thread (17%
+    /// occupancy). Storing each channel where its value is made frees the
+    /// register immediately (79 to 143 registers, -24% to -49% mesh GPU time on NVIDIA).
+    ///
+    /// Caller must ensure `threads[0] <= mesh.max_vertices`, so every lane writes
+    /// only its own in-bounds vertex (never observed by another lane or by a
+    /// culled vertex). Stores never precede `setMeshOutputCounts` or
+    /// `flattenedThreadIdInGroup` in block 0, and are never hoisted into a loop.
+    pub fn hoist_vertex_stores(&mut self) -> usize {
+        self.hoist_output_stores(true)
+    }
+
+    /// Moves a vertex shader's output stores (`dx.op.storeOutput.*`) from the
+    /// console's export block to where the values they store are made, freeing
+    /// output attribute registers early on NVIDIA (`ASTORE`).
+    pub fn hoist_vs_output_stores(&mut self) -> usize {
+        self.hoist_output_stores(false)
+    }
+
+    fn hoist_output_stores(&mut self, mesh: bool) -> usize {
+        if self.blocks.is_empty() {
+            return 0;
+        }
+        let named = |m: &Self, name: &str| m.func_ids.get(name).copied();
+        let store_names = if mesh {
+            ["dx.op.storeVertexOutput.f32", "dx.op.storeVertexOutput.i32"]
+        } else {
+            ["dx.op.storeOutput.f32", "dx.op.storeOutput.i32"]
+        };
+        let stores: Vec<u32> = store_names.iter().filter_map(|n| named(self, n)).collect();
+        if stores.is_empty() {
+            return 0;
+        }
+        fn call_of(m: &Module, i: u32) -> Option<(u32, &[V])> {
+            match &m.insts[i as usize].op {
+                Op::Call(f, args) => Some((*f, args.as_slice())),
+                _ => None,
+            }
+        }
+        let (flat, floor_entry): (Option<u32>, usize) = if mesh {
+            let (Some(counts), Some(flat)) = (
+                named(self, "dx.op.setMeshOutputCounts"),
+                named(self, "dx.op.flattenedThreadIdInGroup.i32"),
+            ) else {
+                return 0;
+            };
+            let mut counted = false;
+            let mut floor = None::<usize>;
+            for (k, &i) in self.blocks[0].body.iter().enumerate() {
+                if let Some((f, _)) = call_of(self, i)
+                    && (f == counts || f == flat)
+                {
+                    if f == counts {
+                        counted = true;
+                    }
+                    floor = Some(floor.map_or(k, |x| x.max(k)));
+                }
+            }
+            if !counted {
+                return 0;
+            }
+            let Some(floor) = floor else {
+                return 0;
+            };
+            (Some(flat), floor + 1)
+        } else {
+            (None, 0)
+        };
+        let pure_calls: Vec<u32> = ["dx.op.legacyF16ToF32", "dx.op.legacyF32ToF16"]
+            .iter()
+            .filter_map(|n| named(self, n))
+            .collect();
+        let reached = self.reached();
+        // Where each reachable instruction is: (block, index in body), phis at usize::MAX.
+        let mut at: HashMap<u32, (usize, usize)> = HashMap::new();
+        let mut preds = vec![Vec::new(); self.blocks.len()];
+        let mut uses = vec![0u32; self.insts.len()];
+        let expected_args = if mesh { 6 } else { 5 };
+        let mut found: Vec<(usize, usize, u32, Vec<V>)> = Vec::new();
+        let mut channels: HashMap<(V, V, V), usize> = HashMap::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &s in successors(blk.term).iter() {
+                preds[s].push(b);
+            }
+            for &i in &blk.phis {
+                at.insert(i, (b, usize::MAX));
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] = uses[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            for (k, &i) in blk.body.iter().enumerate() {
+                at.insert(i, (b, k));
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] = uses[u as usize].saturating_add(1);
+                    }
+                });
+                if let Some((f, args)) = call_of(self, i)
+                    && stores.contains(&f)
+                    && args.len() == expected_args
+                {
+                    *channels.entry((args[1], args[2], args[3])).or_default() += 1;
+                    found.push((b, k, i, args.to_vec()));
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                uses[c as usize] = uses[c as usize].saturating_add(1);
+            }
+        }
+        let is_entry_flat = |m: &Self, v: V| match (flat, v) {
+            (Some(flat_f), V::Inst(i)) => {
+                call_of(m, i).is_some_and(|(f, _)| f == flat_f)
+                    && at.get(&i).is_some_and(|&(fb, k)| fb == 0 && k < floor_entry)
+            }
+            _ => false,
+        };
+        // Blocks on a cycle: reachable from one of their successors.
+        let mut cycle_cache: Vec<Option<bool>> = vec![None; self.blocks.len()];
+        let mut on_cycle = |m: &Self, b: usize| -> bool {
+            if let Some(c) = cycle_cache[b] {
+                return c;
+            }
+            let mut seen = vec![false; m.blocks.len()];
+            let mut work: Vec<usize> = successors(m.blocks[b].term).to_vec();
+            let mut hit = false;
+            while let Some(x) = work.pop() {
+                if x == b {
+                    hit = true;
+                    break;
+                }
+                if !std::mem::replace(&mut seen[x], true) {
+                    work.extend(successors(m.blocks[x].term).iter());
+                }
+            }
+            cycle_cache[b] = Some(hit);
+            hit
+        };
+        // Insertions before body index k of block b (k = len: at the end).
+        let mut inserts: BTreeMap<(usize, usize), Vec<u32>> = BTreeMap::new();
+        let mut removed: std::collections::HashSet<u32> = Default::default();
+        let mut moved = 0;
+        for (b, k_store, store, args) in found {
+            if channels[&(args[1], args[2], args[3])] != 1 {
+                continue;
+            }
+            if !args[..4].iter().all(|a| matches!(a, V::Const(_))) {
+                continue;
+            }
+            if mesh && !is_entry_flat(self, args[5]) {
+                continue;
+            }
+            // The conversion from the stored value back to the one value it is made of.
+            let mut chain: Vec<u32> = Vec::new();
+            let mut roots: Vec<V> = Vec::new();
+            let mut work = vec![args[4]];
+            while let Some(v) = work.pop() {
+                let V::Inst(i) = v else { continue };
+                if chain.contains(&i) || roots.contains(&v) {
+                    continue;
+                }
+                let local = at.get(&i).is_some_and(|&(bb, k)| bb == b && k != usize::MAX);
+                let pure = match &self.insts[i as usize].op {
+                    Op::Bin(op, ..) => !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem),
+                    Op::Cast(..) | Op::Extract(..) => true,
+                    Op::Call(f, _) => pure_calls.contains(f),
+                    _ => false,
+                };
+                if local && pure {
+                    chain.push(i);
+                    for_each_operand(&self.insts[i as usize].op, |o| work.push(o));
+                } else if mesh && is_entry_flat(self, v) {
+                } else {
+                    roots.push(v);
+                }
+            }
+            if roots.len() != 1 {
+                continue;
+            }
+            chain.sort_by_key(|i| at[i].1);
+            // Where the value is final: (value, block, insert before index).
+            let mut places: Vec<(V, usize, usize)> = Vec::new();
+            #[allow(clippy::too_many_arguments)]
+            fn plan(
+                m: &Module,
+                v: V,
+                depth: u32,
+                at: &HashMap<u32, (usize, usize)>,
+                floor_entry: usize,
+                preds: &[Vec<usize>],
+                on_cycle: &mut dyn FnMut(&Module, usize) -> bool,
+                out: &mut Vec<(V, usize, usize)>,
+            ) -> bool {
+                let V::Inst(i) = v else { return false };
+                let Some(&(b, k)) = at.get(&i) else {
+                    return false;
+                };
+                if k != usize::MAX {
+                    if on_cycle(m, b) {
+                        return false;
+                    }
+                    let pos = if b == 0 {
+                        (k + 1).max(floor_entry)
+                    } else {
+                        k + 1
+                    };
+                    out.push((v, b, pos));
+                    return true;
+                }
+                let Op::Phi(inc) = &m.insts[i as usize].op else {
+                    return false;
+                };
+                if depth == 0 || on_cycle(m, b) || inc.len() != preds[b].len() {
+                    return false;
+                }
+                let made: Vec<&(V, usize)> = inc
+                    .iter()
+                    .filter(|(x, _)| !matches!(x, V::Const(_)))
+                    .collect();
+                let direct = |from: usize| matches!(m.blocks[from].term, Some(Term::Br(t)) if t == b);
+                let end_of = |from: usize| {
+                    let end = m.blocks[from].body.len();
+                    if from == 0 {
+                        end.max(floor_entry)
+                    } else {
+                        end
+                    }
+                };
+                if made.len() != 1 {
+                    if !inc.iter().all(|&(_, from)| direct(from) && !on_cycle(m, from)) {
+                        return false;
+                    }
+                    for &(x, from) in inc {
+                        let k = match x {
+                            V::Inst(i) => match at.get(&i) {
+                                Some(&(bb, k)) if bb == from && k != usize::MAX => {
+                                    if from == 0 {
+                                        (k + 1).max(floor_entry)
+                                    } else {
+                                        k + 1
+                                    }
+                                }
+                                _ => end_of(from),
+                            },
+                            _ => end_of(from),
+                        };
+                        out.push((x, from, k));
+                    }
+                    return true;
+                }
+                for &(x, from) in inc {
+                    if let V::Const(_) = x {
+                        if !direct(from) || on_cycle(m, from) {
+                            return false;
+                        }
+                        out.push((x, from, end_of(from)));
+                    }
+                }
+                plan(m, made[0].0, depth - 1, at, floor_entry, preds, on_cycle, out)
+            }
+            if !plan(
+                self,
+                roots[0],
+                4,
+                &at,
+                floor_entry,
+                &preds,
+                &mut on_cycle,
+                &mut places,
+            ) {
+                continue;
+            }
+            // Skip pure no-op moves within the same block.
+            let earliest_orig = chain.first().map_or(k_store, |c| at[c].1);
+            if places.len() == 1 && places[0].1 == b && places[0].2 >= earliest_orig {
+                continue;
+            }
+            // Emit a copy of the conversion chain and store at each planned site.
+            for (value, pb, pk) in places {
+                let mut map: HashMap<V, V> = HashMap::new();
+                map.insert(roots[0], value);
+                let mut made = Vec::with_capacity(chain.len() + 1);
+                for &c in &chain {
+                    let mut inst = self.insts[c as usize].clone();
+                    opt::map_operands(&mut inst.op, |o| *map.get(&o).unwrap_or(&o));
+                    let n = self.insts.len() as u32;
+                    self.insts.push(inst);
+                    map.insert(V::Inst(c), V::Inst(n));
+                    made.push(n);
+                }
+                let mut inst = self.insts[store as usize].clone();
+                opt::map_operands(&mut inst.op, |o| *map.get(&o).unwrap_or(&o));
+                let n = self.insts.len() as u32;
+                self.insts.push(inst);
+                made.push(n);
+                inserts.entry((pb, pk)).or_default().extend(made);
+            }
+            fn drop_inst(
+                i: u32,
+                removed: &mut std::collections::HashSet<u32>,
+                insts: &[Inst],
+                uses: &mut [u32],
+            ) {
+                removed.insert(i);
+                for_each_operand(&insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v {
+                        uses[j as usize] = uses[j as usize].saturating_sub(1);
+                    }
+                });
+            }
+            drop_inst(store, &mut removed, &self.insts, &mut uses);
+            // Later links first: a conversion only dropped links read goes too.
+            for &c in chain.iter().rev() {
+                if uses[c as usize] == 0 {
+                    drop_inst(c, &mut removed, &self.insts, &mut uses);
+                }
+            }
+            moved += 1;
+        }
+        if moved == 0 {
+            return 0;
+        }
+        for (b, blk) in self.blocks.iter_mut().enumerate() {
+            let old = std::mem::take(&mut blk.body);
+            let mut body = Vec::with_capacity(old.len());
+            for (k, &i) in old.iter().enumerate() {
+                if let Some(add) = inserts.get(&(b, k)) {
+                    body.extend(add);
+                }
+                if !removed.contains(&i) {
+                    body.push(i);
+                }
+            }
+            if let Some(add) = inserts.get(&(b, old.len())) {
+                body.extend(add);
+            }
+            blk.body = body;
+        }
+        moved
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {

@@ -1359,6 +1359,10 @@ pub(crate) struct HostTexture {
     /// physical page footprint used to emit D3D12 aliasing barriers only on
     /// cross-resource write handoffs.
     pub(crate) aliased_rt: Option<crate::alias_rt::AliasFootprint>,
+    /// Created with D3D12 relaxed format casting (`CreateCommittedResource3`)
+    /// including `DXGI_FORMAT_R9G9B9E5_SHAREDEXP` so placed `R9G9B9E5` aliases
+    /// can share this texture zero-copy.
+    pub(crate) castable_r9g9b9e5: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1410,6 +1414,9 @@ struct Hosted {
     slot_returned: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
+    /// `made` currently shares its target/UAV source's castable [`HostTexture`]
+    /// zero-copy; cleared if that source is replaced or released.
+    shared_alias: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1877,13 +1884,119 @@ pub(crate) fn host_waits(this: This) -> bool {
 }
 
 /// The host side of title texture `this`: made now if it is not there and
+/// Placed `R9G9B9E5` alias textures currently zero-copy sharing a source
+/// target/UAV's castable [`HostTexture`], keyed by the source `Resource` address.
+#[cfg(windows)]
+static SHARED_ALIASES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, Vec<usize>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Whether `R32_UINT`/`R32_TYPELESS` UAV textures are created with D3D12 relaxed
+/// format casting (`DXGI_FORMAT_R9G9B9E5_SHAREDEXP`) so placed `R9G9B9E5` aliases
+/// share the source resource zero-copy instead of bouncing through a staging buffer
+/// (`VICTORY_CASTABLE_ALIAS=0` disables). (Ported from `dakisback2/VIctory-Nvidia-Linux` `1266f92`.)
+#[cfg(windows)]
+fn castable_alias_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CASTABLE_ALIAS").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+fn castable_alias_format(source_format: u32, placed_format: u32) -> bool {
+    const R32_TYPELESS: u32 = 39;
+    const R32_UINT: u32 = 42;
+    const R9G9B9E5_SHAREDEXP: u32 = 67;
+    matches!(pc_format(source_format), R32_TYPELESS | R32_UINT)
+        && pc_format(placed_format) == R9G9B9E5_SHAREDEXP
+}
+
+/// Clears `made` on placed textures that were zero-copy sharing a source
+/// texture which has just been replaced or released. Caller must NOT hold
+/// `TEXTURES`, `TARGETS_AT`, or `SHARED_ALIASES`.
+#[cfg(windows)]
+fn detach_shared_aliases(placed: &[usize]) {
+    use std::sync::atomic::Ordering::AcqRel;
+    if placed.is_empty() {
+        return;
+    }
+    let live = textures();
+    for &p in placed {
+        if !live.contains(&p) {
+            continue;
+        }
+        let r = resource(p as This);
+        if r.host.shared_alias.swap(false, AcqRel) {
+            *r.host.made.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
+/// A texture's PC DXGI format; `None` for buffers.
+#[cfg(windows)]
+pub(crate) fn texture_format(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    (r.desc.dimension != BUFFER).then(|| pc_format(r.desc.format))
+}
+
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Relaxed, Release};
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
+    }
+    {
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if made.is_some() {
+            let now = crate::host::moment();
+            if r.host.used.load(Relaxed) != now {
+                r.host.used.store(now, Relaxed);
+            }
+            return made.clone();
+        }
+        if !make || r.host.refused.load(Relaxed) {
+            return None;
+        }
+    }
+    // Zero-copy relaxed format casting: if `this` is a placed `R9G9B9E5` alias
+    // over a castable `R32_UINT`/`R32_TYPELESS` UAV target, share `source`'s
+    // `HostTexture` directly instead of allocating a duplicate texture and
+    // copying every subresource through a staging buffer.
+    if r.host.placed.load(Relaxed)
+        && castable_alias_enabled()
+        && let Some(source) = alias_of(this)
+        && castable_alias_format(resource(source.get()).desc.format, r.desc.format)
+        && let Some((src_copy, _)) = hosted(source.get(), true)
+        && src_copy.castable_r9g9b9e5
+    {
+        let shared_now = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let installed = if made.is_none() {
+                *made = Some((src_copy, None));
+                r.host.shared_alias.store(true, Release);
+                true
+            } else {
+                false
+            };
+            let now = crate::host::moment();
+            if r.host.used.load(Relaxed) != now {
+                r.host.used.store(now, Relaxed);
+            }
+            (installed, made.clone())
+        };
+        if shared_now.0 {
+            SHARED_ALIASES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(source.get() as usize)
+                .or_default()
+                .push(this as usize);
+            crate::descriptor::texture_made(this as usize);
+        }
+        return shared_now.1;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
@@ -1921,7 +2034,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _)| t) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, ..)| t) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1945,11 +2058,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
-        let (texture, aliased_rt) = match texture {
-            Some(texture) => (Some(texture), None),
+        let (texture, aliased_rt, castable_r9g9b9e5, init_state_override) = match texture {
+            Some(texture) => (Some(texture), None, false, None),
             None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias) {
-                Some((t, aliased_rt)) => (Some(t), aliased_rt),
-                None => (None, None),
+                Some((t, aliased_rt, castable, state_override)) => (Some(t), aliased_rt, castable, state_override),
+                None => (None, None, false, None),
             },
         };
         let Some(texture) = texture else {
@@ -1957,12 +2070,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             return None;
         };
         r.host.twin_tried.store(false, Relaxed);
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        let state = init_state_override
+            .unwrap_or_else(|| crate::host::legal_state(&texture, crate::host::texture_state(r.host.state)));
         let mut host = match (tiled, aliased_rt) {
             (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
             (None, Some(fp)) => HostTexture::new_aliased_rt(texture, state, fp),
             (None, None) => HostTexture::new(texture, state),
         };
+        host.castable_r9g9b9e5 = castable_r9g9b9e5;
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -2385,7 +2500,7 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|mb| mb.min(8192) << 20)
     });
-    let most = requested.unwrap_or_else(|| match memory {
+    let most = requested.unwrap_or(match memory {
         Some([budget, ..]) if budget <= (8u64 << 30) => 2560 << 20,
         _ => 3072 << 20,
     });
@@ -3570,7 +3685,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     for at in oldest_covering(copies, need) {
         // (A slot another thread was making is not waited for, as this
         // holds the table: the texture is in use then, and stays.)
-        let (reset, busy) = crate::descriptor::evict_slots(at, &slots[&at]);
+        let (reset, _busy) = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
         let outcome = {
             let all = textures();
@@ -3924,6 +4039,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
+            castable_r9g9b9e5: false,
         }
     }
 
@@ -3951,6 +4067,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: Some(footprint),
+            castable_r9g9b9e5: false,
         }
     }
 
@@ -3977,6 +4094,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
+            castable_r9g9b9e5: false,
         }
     }
 }
@@ -4067,11 +4185,12 @@ fn host_texture(
     state: u32,
     clear: *const c_void,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
+    host_texture_as(desc, state, clear, false, None).map(|(t, ..)| t)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+/// tiles level by level (`crate::tiles`). Returns `(resource, aliased_rt,
+/// castable_r9g9b9e5, initial_state_override)`.
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
@@ -4079,8 +4198,15 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     alias: Option<(usize, u64)>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::alias_rt::AliasFootprint>)> {
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    Option<crate::alias_rt::AliasFootprint>,
+    bool,
+    Option<u32>,
+)> {
     use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::Interface;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
         return None;
@@ -4153,7 +4279,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some((t, None));
+        return Some((t, None, false, None));
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
@@ -4175,7 +4301,85 @@ fn host_texture_as(
             crate::host::name(&t, || {
                 format!("aliased RT {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
             });
-            return Some((t, Some(fp)));
+            return Some((t, Some(fp), false, None));
+        }
+    }
+    // Relaxed format casting for `R32_UINT` / `R32_TYPELESS` UAV textures:
+    // packed `R9G9B9E5` radiance written into `R32_UINT` UAVs and sampled via
+    // placed `R9G9B9E5_SHAREDEXP` SRVs shares one resource zero-copy instead of
+    // copying through staging buffers every frame.
+    const R32_TYPELESS: u32 = 39;
+    const R32_UINT: u32 = 42;
+    if !reserved
+        && host.relaxed_format_casting()
+        && castable_alias_enabled()
+        && d.sample_count <= 1
+        && d.flags & DEPTH == 0
+        && d.flags & UNORDERED != 0
+        && d.flags & DENY_SHADER_RESOURCE == 0
+        && matches!(d.format, R32_TYPELESS | R32_UINT)
+        && let Ok(device10) = host.device.cast::<ID3D12Device10>()
+    {
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
+            Alignment: d.alignment,
+            Width: d.width,
+            Height: d.height,
+            DepthOrArraySize: d.depth_or_array_size,
+            MipLevels: d.mip_levels,
+            Format: DXGI_FORMAT(d.format as i32),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: d.sample_count,
+                Quality: d.sample_quality,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT(d.layout as i32),
+            Flags: D3D12_RESOURCE_FLAGS(d.flags as i32),
+            SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+        };
+        let formats: &[DXGI_FORMAT] = if d.format == R32_TYPELESS {
+            &[
+                DXGI_FORMAT_R32_UINT,
+                DXGI_FORMAT_R32_FLOAT,
+                DXGI_FORMAT_R32_SINT,
+                DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            ]
+        } else {
+            &[DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP]
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: valid `D3D12_RESOURCE_DESC1`, heap properties, castable formats, and output pointer.
+        let made = unsafe {
+            device10.CreateCommittedResource3(
+                &heap,
+                crate::host::fresh(0),
+                &desc1,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                None::<&ID3D12ProtectedResourceSession>,
+                Some(formats),
+                &mut texture,
+            )
+        };
+        match made {
+            Ok(()) => {
+                if let Some(t) = texture {
+                    if let Err(e) = crate::host::resident_soon(&host.device, &t, true) {
+                        tracing::warn!(error = %e, desc = ?d, "castable host texture is not resident");
+                        return None;
+                    }
+                    crate::host::name(&t, || {
+                        format!("texture {}x{} f{} flags {:#x} (castable)", d.width, d.height, d.format, d.flags)
+                    });
+                    crate::host::hot(&host.device, &t);
+                    return Some((t, None, true, Some(0)));
+                }
+            }
+            Err(e) => {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(error = %e, desc = ?d, "CreateCommittedResource3 castable texture failed; falling back to alias copy");
+                });
+            }
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
@@ -4239,7 +4443,7 @@ fn host_texture_as(
             crate::host::hot(&host.device, t);
         }
     }
-    texture.map(|t| (t, None))
+    texture.map(|t| (t, None, false, None))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -4394,6 +4598,7 @@ fn hand_out_resource(
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
+            shared_alias: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -4404,10 +4609,19 @@ fn hand_out_resource(
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             TARGET_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            TARGETS_AT
+            let old = TARGETS_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
+            if let Some(old) = old
+                && old != at
+                && let Some(detached) = SHARED_ALIASES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&old)
+            {
+                detach_shared_aliases(&detached);
+            }
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -4432,10 +4646,19 @@ impl Drop for Resource {
             textures().remove(&address);
             if !fills(&self.desc) {
                 TARGET_TEXTURES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-                let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
+                {
+                    let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                    let at = self.data() as u64;
+                    if targets.get(&at) == Some(&address) {
+                        targets.remove(&at);
+                    }
+                }
+                if let Some(detached) = SHARED_ALIASES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&address)
+                {
+                    detach_shared_aliases(&detached);
                 }
             }
         }

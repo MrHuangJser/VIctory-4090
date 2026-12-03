@@ -31,7 +31,7 @@ impl Lower<'_> {
         if host_rdna() & super::super::rdna::MAX_MIN != 0 {
             return r;
         }
-        let nonzero = |m: &Module, v: V| m.float_k(v).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0);
+        let nonzero = |m: &Module, v: V| m.float_k(v).is_some_and(|k| k & 0x7FFF_FFFF != 0);
         if cost::on(Rewrite::MinMaxNonzero) && (nonzero(&self.s.m, a) || nonzero(&self.s.m, b)) {
             return r;
         }
@@ -52,10 +52,27 @@ impl Lower<'_> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     pub(super) fn med3(&mut self, a: V, b: V, third: V) -> V {
+        // Exact fast path when any two operands are finite constants:
+        // `med3(x, +0.0, 1.0)` is identically `Saturate(x)` (including `NaN -> +0.0`).
+        // Other non-zero normal clamps are handled by `med3_clamp` below, while
+        // `rdna::MED3` handles signed-zero cases on RDNA hardware.
+        let fin_const = |v: V| {
+            self.s
+                .m
+                .float_k(v)
+                .filter(|&bits| (bits & 0x7F80_0000) != 0x7F80_0000)
+        };
+        for (c1, c2, x) in [(a, b, third), (a, third, b), (b, third, a)] {
+            if let (Some(b1), Some(b2)) = (fin_const(c1), fin_const(c2))
+                && ((b1 == 0 && b2 == 1.0f32.to_bits()) || (b2 == 0 && b1 == 1.0f32.to_bits()))
+            {
+                return self.unary(7, x);
+            }
+        }
         let c = self.cur;
         // Between two constants in order: the lower one for a NaN either way.
         if host_rdna() & super::super::rdna::MED3 != 0 {
-            let k = [a, b, third].map(|x| self.s.m.float_k(x));
+            let k = [a, b, third].map(|x| self.s.m.float_k(x).map(f32::from_bits));
             let ordered = match k {
                 [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
                 [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
@@ -111,7 +128,7 @@ impl Lower<'_> {
     /// hardware, on any host: that form stays first, and takes the bounds
     /// this one leaves.
     fn med3_clamp(&mut self, a: V, b: V, third: V) -> Option<V> {
-        let k = [a, b, third].map(|v| self.s.m.float_k(v).map(f32::to_bits));
+        let k = [a, b, third].map(|v| self.s.m.float_k(v));
         let (x, c1, c2) = match k {
             [None, Some(p), Some(q)] => (a, p, q),
             [Some(p), None, Some(q)] => (b, p, q),

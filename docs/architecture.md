@@ -101,3 +101,15 @@ the lanes take, from structurisation), and accessed with a non-uniform heap
 index in one pass. `victory translate`
 runs every shader it finds (containers, SGD5 files) through these and
 lists what they cannot handle yet.
+
+## External specs & AI research
+
+- See [AGENTS.md](../AGENTS.md) for repository conventions, online research,
+  and subagent visual QA rules, [docs/ai-research-guide.md](ai-research-guide.md)
+  for the subsystem-to-spec lookup matrix (Microsoft Learn, `DirectX-Specs`,
+  `DirectXShaderCompiler`, AMD RDNA2 ISA, NVIDIA DX12/RTX & Streamline,
+  FidelityFX, and public upstream forks), performance-optimization research
+  patterns (CPU recording/memory/DXR/DXIL), and the 3-phase `ffmpeg` +
+  `flash` subagent video verification workflow, plus
+  [docs/asset-policy.md](asset-policy.md) for query-sanitization and capture
+  storage boundaries.

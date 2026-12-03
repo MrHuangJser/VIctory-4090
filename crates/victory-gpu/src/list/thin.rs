@@ -274,7 +274,9 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
-/// Lists of ours nobody uses, closed.
+/// Lists of ours nobody uses, closed (capped so loading spikes return surplus
+/// backing `List`s and their pooled `HostList`s rather than growing without bound).
+const BACKS_CAP: usize = 512;
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
@@ -345,6 +347,20 @@ impl Recording {
     /// The list of ours it went to (null: it was never begun).
     pub(crate) fn back(&self) -> This {
         held(&self.inner).back as This
+    }
+
+    /// Returns this recording's backing list to [`BACKS`] once its host list has
+    /// been detached by submission unfolding, without waiting for the title to
+    /// reset its front list and drop the `Arc<Recording>`.
+    pub(crate) fn return_back(&self) {
+        let back = {
+            let mut inner = held(&self.inner);
+            if inner.back == 0 || !inner.closed {
+                return;
+            }
+            std::mem::replace(&mut inner.back, 0)
+        };
+        recycle_back(back);
     }
 
     /// Translates what there is.
@@ -457,7 +473,29 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            let back = std::mem::replace(&mut inner.back, 0);
+            recycle_back(back);
+        }
+    }
+}
+
+/// Puts a closed backing list back in [`BACKS`] up to [`BACKS_CAP`]; beyond
+/// that, returns any warm `HostList` it holds to `list::IDLE` and frees the
+/// `Box<List>`.
+fn recycle_back(back: usize) {
+    let mut backs = held(&BACKS);
+    if backs.len() < BACKS_CAP {
+        backs.push(back);
+        return;
+    }
+    drop(backs);
+    #[cfg(not(test))]
+    {
+        // SAFETY: `back` was created by `Box::into_raw(super::boxed(...))` in
+        // `back_list` and is no longer referenced by any `Recording` or `BACKS`.
+        let mut boxed = unsafe { Box::from_raw(back as *mut List) };
+        if let Some(host) = boxed.host.take() {
+            super::return_idle_host(host);
         }
     }
 }
@@ -555,9 +593,63 @@ pub(crate) fn line(frames: f64) {
         in_order(),
         REPEATS.swap(0, Relaxed) as f64 / frames
     );
+    if crate::asked_for!("VICTORY_PROF_REFRESH") {
+        let p: Vec<f64> = THIN_PROF.iter().map(|a| a.swap(0, Relaxed) as f64 / 1000.0 / frames).collect();
+        let c: Vec<f64> = THIN_PROF_N.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "thin_prof/f (thread-ms / calls): draw={:.1}ms/{:.0} dispatch={:.1}ms/{:.0} indirect={:.1}ms/{:.0} bind={:.1}ms/{:.0} reset_close={:.1}ms/{:.0} hwrt={:.1}ms/{:.0} other={:.1}ms/{:.0}",
+            p[0], c[0], p[1], c[1], p[2], c[2], p[3], c[3], p[4], c[4], p[5], c[5], p[6], c[6]
+        );
+        crate::draw::prof_line(frames);
+    }
     #[cfg(feature = "diagnostics")]
     if repeat::on() {
         repeat::line(frames);
+    }
+}
+
+/// Per-op-category thread-us and call counts when `VICTORY_PROF_REFRESH=1`:
+/// 0=draw/mesh, 1=dispatch, 2=indirect, 3=bind/state/barrier, 4=reset/close, 5=hwrt, 6=other.
+static THIN_PROF: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static THIN_PROF_N: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+#[inline]
+fn prof_bucket(op: u64) -> usize {
+    if op == Plain::DRAW as u64
+        || op == Plain::DRAW_INDEXED as u64
+        || op == Plain::DISPATCH_MESH as u64
+        || op == Plain::DISPATCH_MESH_X as u64
+    {
+        0
+    } else if op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64 {
+        1
+    } else if op == Plain::EXECUTE_INDIRECT as u64 {
+        2
+    } else if op == Plain::SET_PIPELINE as u64
+        || op == Plain::COMPUTE_TABLE as u64
+        || op == Plain::GRAPHICS_TABLE as u64
+        || op == Plain::COMPUTE_VIEW as u64
+        || op == Plain::GRAPHICS_VIEW as u64
+        || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        || op == COMPUTE_CONSTANTS
+        || op == GRAPHICS_CONSTANTS
+        || op == TARGETS
+        || op == HEAPS
+        || op == BARRIER
+        || op == BARRIER_GROUPS
+        || op == VIEWPORTS
+        || op == SCISSORS
+        || op == INDEX_BUFFER
+        || op == VERTEX_BUFFERS
+    {
+        3
+    } else if op == RESET || op == CLOSE {
+        4
+    } else if op == HWRT {
+        5
+    } else {
+        6
     }
 }
 
@@ -979,6 +1071,9 @@ extern "system" fn copy_texture_region_x(
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    let prof = crate::asked_for!("VICTORY_PROF_REFRESH");
+    let mut local_ns = [0u64; 7];
+    let mut local_n = [0u64; 7];
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -987,118 +1082,122 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if calls % 64 == 0 {
             skip = left();
         }
+        let t0 = prof.then(std::time::Instant::now);
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
-            continue;
-        }
-        if op == EXTERNAL {
+        } else if op == EXTERNAL {
             // SAFETY: made by `put_external`, named once.
             let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
             // (A recording let go of drops it unrun.)
             if !skip {
                 super::run_external(list, work);
             }
-            continue;
-        }
-        if op == HWRT {
+        } else if op == HWRT {
             // SAFETY: boxed by `record_hwrt`, consumed once.
             let hw = *unsafe { Box::from_raw(w[0] as *mut crate::hwrt::HwRtOp) };
             if !skip {
                 super::with_state(list, |host, state| crate::hwrt::execute_op(host, state, hw));
             }
-            continue;
-        }
-        if skip && op != CLOSE && op != RESET {
-            continue;
-        }
-        if run_plain(op, list, w) {
-            continue;
-        }
-        let n = w.first().map_or(0, |&n| n as usize);
-        match op {
-            RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
-            }
-            CLOSE => {
-                super::close(list);
-                closed = true;
-            }
-            BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
-            }
-            BARRIER_GROUPS => {
-                if w[0] & (1u64 << 63) != 0 {
-                    super::replay_narrow_barrier_groups(list, (w[0] & 0xFFFF_FFFF) as usize, at_or(w, 1));
-                } else {
-                    super::barrier_groups(list, n as u32, std::ptr::null());
+        } else if !(skip && op != CLOSE && op != RESET) && !run_plain(op, list, w) {
+            let n = w.first().map_or(0, |&n| n as usize);
+            match op {
+                RESET => {
+                    // (Only whether there is an allocator is looked at.)
+                    let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                    super::reset(list, allocator, w[0] as This);
                 }
-            }
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
-            VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
-            TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
+                CLOSE => {
+                    super::close(list);
+                    closed = true;
+                }
+                BARRIER => {
+                    super::barrier(list, n as u32, at_or(w, 1));
+                }
+                BARRIER_GROUPS => {
+                    if w[0] & (1u64 << 63) != 0 {
+                        super::replay_narrow_barrier_groups(list, (w[0] & 0xFFFF_FFFF) as usize, at_or(w, 1));
+                    } else {
+                        super::barrier_groups(list, n as u32, std::ptr::null());
                     }
                 }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
+                SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
+                BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
+                HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+                COMPUTE_CONSTANTS => {
+                    state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                }
+                GRAPHICS_CONSTANTS => {
+                    state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                }
+                INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+                VERTEX_BUFFERS => {
+                    let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
+                    state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
+                }
+                TARGETS => {
+                    let mut handles = [0u64; 8];
+                    let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                    for (k, h) in handles.iter_mut().enumerate().take(n) {
+                        if w[1] >> k & 1 != 0 {
+                            *h = place(k);
+                        }
+                    }
+                    let depth = if w[2] != 0 { place(n) } else { 0 };
+                    state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                }
+                CLEAR_RTV => {
+                    super::clear_rtv(
+                        list,
+                        w[1..].as_ptr() as u64,
+                        at_or(w, 1 + RECORD),
+                        n as u32,
+                        at(w, 1 + RECORD + 2, n),
+                    );
+                }
+                CLEAR_DSV => {
+                    super::clear_dsv(
+                        list,
+                        w[3..].as_ptr() as u64,
+                        w[1] as u32,
+                        Word::unword(w[2]),
+                        (w[1] >> 32) as u8,
+                        n as u32,
+                        at(w, 3 + RECORD, n),
+                    );
+                }
+                COPY_TEXTURE => {
+                    let step = size_of::<CopyLocation>().div_ceil(8);
+                    let boxed = (w[1] >> 32) as usize;
+                    super::copy_texture_region(
+                        list,
+                        at_or(w, 2),
+                        w[0] as u32,
+                        (w[0] >> 32) as u32,
+                        w[1] as u32,
+                        at_or(w, 2 + step),
+                        at(w, 2 + 2 * step, boxed),
+                    );
+                }
+                _ => {}
             }
-            CLEAR_RTV => {
-                super::clear_rtv(
-                    list,
-                    w[1..].as_ptr() as u64,
-                    at_or(w, 1 + RECORD),
-                    n as u32,
-                    at(w, 1 + RECORD + 2, n),
-                );
+        }
+        if let Some(t0) = t0 {
+            let b = prof_bucket(op);
+            local_ns[b] += t0.elapsed().as_nanos() as u64;
+            local_n[b] += 1;
+        }
+    }
+    if prof {
+        for b in 0..7 {
+            if local_n[b] > 0 {
+                THIN_PROF[b].fetch_add(local_ns[b] / 1000, Relaxed);
+                THIN_PROF_N[b].fetch_add(local_n[b], Relaxed);
             }
-            CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
-            }
-            COPY_TEXTURE => {
-                let step = size_of::<CopyLocation>().div_ceil(8);
-                let boxed = (w[1] >> 32) as usize;
-                super::copy_texture_region(
-                    list,
-                    at_or(w, 2),
-                    w[0] as u32,
-                    (w[0] >> 32) as u32,
-                    w[1] as u32,
-                    at_or(w, 2 + step),
-                    at(w, 2 + 2 * step, boxed),
-                );
-            }
-            _ => {}
         }
     }
     (calls, closed)
