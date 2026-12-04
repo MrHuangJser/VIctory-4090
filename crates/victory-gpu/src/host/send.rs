@@ -22,11 +22,6 @@
 use super::*;
 use crate::shadow::Shadow;
 
-pub(crate) fn own() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
-}
-
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 
@@ -38,26 +33,7 @@ fn short(at: usize, len: usize) -> bool {
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
 /// is no copy command of its own, but pairs of one dispatch.
 pub(crate) fn goes_as_words(at: usize, len: usize) -> bool {
-    own() && short(at, len)
-}
-
-/// Whether the title's bytes that go in under flights' writes
-/// (`Shadow::merge_under_writes`) go in by whole words
-/// (`VICTORY_UNDER_WORDS=0`: by the bytes that changed, as before).
-///
-/// By bytes nearly every run (a float's three low bytes) was a copy command
-/// of its own, and a submission with more than 4,096 of them stood until the
-/// flights had landed: 4 to 14 ms of a steady frame (session play-1125-0203:
-/// "more changed runs than a submission sends up"), for some 20 KB. Whole
-/// words are pairs of one dispatch, and are not counted.
-///
-/// A word is taken to be the title's or the shaders', not shared: where the
-/// title changed a byte of a word of which a flight's shader writes another
-/// byte, that byte is as it was before the flight. The landing rests on the
-/// same ([`crate::shadow::exact_back`]).
-pub(crate) fn words_under() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| own() && std::env::var_os("VICTORY_UNDER_WORDS").is_none_or(|v| v != "0"))
+    short(at, len)
 }
 
 const SCATTER: &str = r#"
@@ -79,49 +55,9 @@ struct Pass {
     pso: ID3D12PipelineState,
 }
 
-/// Whether the submitting thread leaves the pass to a thread of its own
-/// (`VICTORY_SEND_PASS_AWAY=1`, or `VICTORY_SEND_PASS_ASIDE=1`, which asks
-/// for the same; off by default): until it is made, the changed words go up
-/// as copies, as with `VICTORY_SEND_OWN=0`.
-///
-/// Made by the submitting thread at its first use, the create can wait in
-/// the driver for its shader cache while pipeline workers compile, longer
-/// than 30 s in a run with an empty cache. The title's present waits on
-/// the submitting thread (`Lane::wait_presents`), so its watchdog ends the
-/// run.
-fn away() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        ["VICTORY_SEND_PASS_AWAY", "VICTORY_SEND_PASS_ASIDE"].iter().any(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
-    })
-}
-
 fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    if !away() {
-        return PASS.get_or_init(|| make_pass(&host.device)).as_ref();
-    }
-    if let Some(made) = PASS.get() {
-        return made.as_ref();
-    }
-    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        let device = host.device.clone();
-        let began = std::time::Instant::now();
-        let spawned = std::thread::Builder::new()
-            .name("victory-send-pass".into())
-            .spawn(move || {
-                PASS.get_or_init(|| make_pass(&device));
-                tracing::info!(
-                    ms = began.elapsed().as_millis() as u64,
-                    "the pass for changed words is made (VICTORY_SEND_PASS_AWAY)"
-                );
-            });
-        if spawned.is_err() {
-            return PASS.get_or_init(|| make_pass(&host.device)).as_ref();
-        }
-    }
-    None
+    PASS.get_or_init(|| make_pass(&host.device)).as_ref()
 }
 
 fn make_pass(device: &ID3D12Device) -> Option<Pass> {
@@ -224,15 +160,6 @@ fn on_card() -> bool {
     })
 }
 
-/// Whether submission send buffers use CPU write-back (`L0`) memory instead of
-/// write-combined upload memory (`VICTORY_SEND_WB=1`; off by default). Large
-/// send buffers (16–64 MiB) can evict hotter CPU working sets from L3 when
-/// write-back cached, so write-combined upload memory remains the default.
-fn writeback() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
-}
-
 fn bar_room_available(host: &Host, alloc: u64) -> bool {
     // BAR `GPU_UPLOAD` lives in discrete VRAM (not host RAM), so using it when
     // VRAM has headroom actually relieves host RAM pressure. Only gate on our
@@ -305,7 +232,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     } else {
         size.next_multiple_of(8 << 20)
     };
-    let (buffer, data, _) = host.upload_buffer_maybe_wb(size, writeback())?;
+    let (buffer, data, _) = host.upload_buffer_maybe_wb(size, false)?;
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,
@@ -352,28 +279,10 @@ struct Copy {
 
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
-    // Field order matters on cancellation: join first, release the sources,
-    // and only then unmap the destination.
-    copying: std::sync::Mutex<Option<SendCopies>>,
     memory: Memory,
     copies: Vec<Copy>,
     #[cfg(feature = "diagnostics")]
     used: u64,
-}
-
-struct SendCopies {
-    work: crate::shadow::Beside,
-    _sources: Vec<crate::shadow::OwnedCpuMapping>,
-}
-
-/// Whether a submission's long runs are copied into its memory on the kept
-/// threads while the submitting thread records the list that sends them,
-/// and waited for before that list is handed to the card or the memory is
-/// read (`VICTORY_SEND_BESIDE=1`; off by default: copied before the list is
-/// recorded).
-fn beside() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_BESIDE"))
 }
 
 /// Runs whose pairs are one piece of work.
@@ -388,9 +297,8 @@ const PARALLEL_COPY_MIN_RUNS: usize = 64;
 /// Minimum bytes for the many-small-runs path to create at least two tasks.
 const PARALLEL_COPY_SMALL_BYTES: u64 = COPY_TASK_BYTES as u64 + 1;
 
-fn parallel_copy_work(beside: bool, moves: usize, total_run_bytes: u64, scatter: bool) -> bool {
-    !beside
-        && moves > 0
+fn parallel_copy_work(moves: usize, total_run_bytes: u64, scatter: bool) -> bool {
+    moves > 0
         && (scatter
             || total_run_bytes >= PARALLEL_COPY_MIN_BYTES
             || (moves >= PARALLEL_COPY_MIN_RUNS && total_run_bytes >= PARALLEL_COPY_SMALL_BYTES))
@@ -549,9 +457,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     };
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    let beside = beside();
-    let parallelize_copies = parallel_copy_work(beside, moves.len(), total_run_bytes, !work.is_empty());
-    let mut copying = None;
+    let parallelize_copies = parallel_copy_work(moves.len(), total_run_bytes, !work.is_empty());
     if parallelize_copies {
         let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
         let n_scatter = work.len();
@@ -581,15 +487,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
                 run_scatter(0);
             }
         }
-        if beside {
-            copying = Some(SendCopies { work: crate::shadow::copy_beside(moves), _sources: pins });
-        } else {
-            for &(from, to, len) in &moves {
-                // SAFETY: inside the CPU-side mapping and `memory.data`.
-                unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
-            }
+        for &(from, to, len) in &moves {
+            // SAFETY: inside the CPU-side mapping and `memory.data`.
+            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
         }
     }
+    drop(pins);
     STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own {
@@ -597,28 +500,14 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         copies,
         #[cfg(feature = "diagnostics")]
         used: at,
-        copying: std::sync::Mutex::new(copying),
     })
 }
 
 impl Own {
-    /// Used extent, including the packed scatter pairs, for the copy queue
-    /// (the long runs copied first, [`Own::copied`]).
-    /// Used byte count without synchronizing background copy threads.
+    /// Used byte count for diagnostics.
     #[cfg(feature = "diagnostics")]
     pub(super) fn used_bytes(&self) -> u64 {
         self.used
-    }
-
-    /// Waits for the long runs still being copied into the memory; its time
-    /// is counted with taking them.
-    pub(super) fn copied(&self) {
-        let copying = self.copying.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(copying) = copying {
-            let began = std::time::Instant::now();
-            copying.work.join();
-            STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
     }
 
     /// Records the sends into `list`; the copies that `looked` says are in
@@ -705,7 +594,6 @@ impl Own {
 
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
-        self.copied();
         self.memory
     }
 }
@@ -720,26 +608,22 @@ mod tests {
     #[test]
     fn parallel_copy_threshold_requires_multiple_tasks() {
         assert!(!parallel_copy_work(
-            false,
             PARALLEL_COPY_MIN_RUNS,
             COPY_TASK_BYTES as u64,
             false
         ));
         assert!(parallel_copy_work(
-            false,
             PARALLEL_COPY_MIN_RUNS,
             PARALLEL_COPY_SMALL_BYTES,
             false
         ));
         assert!(!parallel_copy_work(
-            false,
             PARALLEL_COPY_MIN_RUNS - 1,
             PARALLEL_COPY_SMALL_BYTES,
             false
         ));
-        assert!(parallel_copy_work(false, 1, PARALLEL_COPY_MIN_BYTES, false));
-        assert!(parallel_copy_work(false, 1, 0, true));
-        assert!(!parallel_copy_work(true, PARALLEL_COPY_MIN_RUNS, u64::MAX, true));
+        assert!(parallel_copy_work(1, PARALLEL_COPY_MIN_BYTES, false));
+        assert!(parallel_copy_work(1, 0, true));
     }
 
     #[test]

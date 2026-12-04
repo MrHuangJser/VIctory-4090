@@ -452,32 +452,6 @@ fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize 
     pushed_at.take_while(|&t| now.saturating_sub(t) > max_age).count()
 }
 
-/// Whether host lists that have run are used again (on by default;
-/// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
-#[cfg(windows)]
-fn pools() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
-}
-
-/// Whether a submitted list is left without a host list until the title
-/// resets it (`VICTORY_LIST_LAZY=1`; off: it gets a new one at once, as
-/// before). Every title list held one at all times, recording or not, each
-/// with two command allocators that keep their largest recording over a
-/// reset. Left without one, the lists the title keeps and does not reset
-/// for a while hold nothing, and the pool ([`IDLE_MOST`]) caps the rest.
-#[cfg(windows)]
-fn lazy() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_LIST_LAZY").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("submitted lists keep no host list until their reset (VICTORY_LIST_LAZY)");
-        }
-        on
-    })
-}
-
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
@@ -507,9 +481,6 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// a warm `HostList` and its pooled VRAM buffers.
 #[cfg(all(windows, not(test)))]
 pub(super) fn return_idle_host(host: crate::host::HostList) {
-    if !pools() {
-        return;
-    }
     let has_room = {
         let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         idle.0.len() < IDLE_MOST.0
@@ -538,14 +509,6 @@ pub(super) fn return_idle_host(host: crate::host::HostList) {
 /// kept for [`fresh_list`].
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    if !pools() {
-        for &i in ran {
-            if let Some(item) = lists.get(i) {
-                item.host.recycle_read_backs();
-            }
-        }
-        return;
-    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
@@ -693,17 +656,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let spare = if lazy() {
-            None
-        } else {
-            let Some(fresh) = fresh_list() else {
-                continue;
-            };
-            // A new host list is open; the title's next call on its list is a
-            // reset, which finds it so (or wants it closed).
-            fresh.leave_open();
-            Some(fresh)
+        let Some(fresh) = fresh_list() else {
+            continue;
         };
+        // A new host list is open; the title's next call on its list is a
+        // reset, which finds it so (or wants it closed).
+        fresh.leave_open();
+        let spare = Some(fresh);
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -772,17 +731,13 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let spare = if lazy() {
-            None
-        } else {
-            let Some(fresh) = fresh_list() else {
-                continue;
-            };
-            // A new host list is open; the title's next call on its list is a
-            // reset, which finds it so (or wants it closed).
-            fresh.leave_open();
-            Some(fresh)
+        let Some(fresh) = fresh_list() else {
+            continue;
         };
+        // A new host list is open; the title's next call on its list is a
+        // reset, which finds it so (or wants it closed).
+        fresh.leave_open();
+        let spare = Some(fresh);
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
@@ -1025,11 +980,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     let _called = crate::timeline::span("the title's list Reset");
     check_put(&[this], "Reset");
-    // A wait recorded and never submitted goes with the recording.
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|&(list, _)| list != this as usize);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -1869,10 +1819,6 @@ fn read_back(
     use windows::Win32::Graphics::Direct3D12::D3D12_BOX;
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_READ_BACK").is_none_or(|v| v != "0")) {
-        return Err("switched off");
-    }
     if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
         return Err("not a texture subresource into a placed footprint");
     }
@@ -3098,12 +3044,6 @@ impl ValueWait {
         if self.address == 0 {
             return true;
         }
-        static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ASK.get_or_init(|| std::env::var_os("VICTORY_WAIT_ASK").is_some_and(|v| v == "1"))
-            && !crate::texture::committed(self.address as *const u8, bytes)
-        {
-            return true;
-        }
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
         if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
@@ -3145,49 +3085,6 @@ impl ValueWait {
 }
 
 /// The waits lists recorded since their last reset, by list.
-static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
-
-/// The waits of the submitted `lists` that are not met yet (taken from
-/// them): what the console's GPU would stop at. The title orders work
-/// between its queues this way (the title: the compute queue's
-/// lighting passes wait for a value the graphics queue's depth pass writes
-/// at the bottom of the pipe; run at once, they read a cleared depth
-/// buffer and nothing was lit).
-/// shortcut: a wait holds its whole list (and submission) back, not only
-/// the commands after it.
-pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
-    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut unmet = Vec::new();
-    waits.retain(|&(list, wait)| {
-        if !lists.iter().any(|&l| l as usize == list) {
-            return true;
-        }
-        if !wait.met() {
-            unmet.push(wait);
-        }
-        false
-    });
-    unmet
-}
-
-/// The waits each of the submitted `lists` recorded (taken from them),
-/// met or not, at the list's first place in the submission.
-#[cfg(windows)]
-pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
-    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut by = vec![Vec::new(); lists.len()];
-    waits.retain(|&(list, wait)| {
-        match lists.iter().position(|&l| l as usize == list) {
-            Some(i) => {
-                by[i].push(wait);
-                false
-            }
-            None => true,
-        }
-    });
-    by
-}
-
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
     let wait = ValueWait {
         address,
@@ -3217,14 +3114,9 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     }
     // The list is cut here, and the wait stands before what follows.
     #[cfg(windows)]
-    if crate::queue::cuts() {
-        cut(this, wait);
-        return;
-    }
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((this as usize, wait));
+    cut(this, wait);
+    #[cfg(not(windows))]
+    let _ = (this, wait);
 }
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
     wait_for(this, address, comparison, reference, false);
@@ -3913,34 +3805,6 @@ fn value_written(this: This, address: u64, value: u64) {
             crate::capture::op(std::ptr::from_ref(host) as usize, || {
                 format!("WRITE VALUE at {address:#x} value {value:#x}")
             });
-        }
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WRITES").is_some_and(|v| v == "1"))
-            || !crate::queue::cuts()
-        {
-            return;
-        }
-        // SAFETY: the title passes one of our lists; a list is recorded by
-        // one thread at a time and is not submitted while it records.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(current) = list.host.as_ref() else {
-            return;
-        };
-        let Some(fresh) = fresh_list() else {
-            return;
-        };
-        current.close();
-        if let Some(done) = list.host.replace(fresh) {
-            // The part so far keeps its waits; nothing stands before the
-            // next one but this part itself.
-            let waits = std::mem::take(&mut list.gate);
-            list.earlier.push(Part { waits, host: done });
-        }
-        if let Some(host) = list.host.as_ref() {
-            list.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .replay(host);
         }
     }
     #[cfg(not(windows))]

@@ -41,10 +41,7 @@ const JOB: usize = 256 << 10;
 
 /// See the file.
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_LAND").is_none_or(|v| v != "0") && crate::safecopy::on() && crate::shadow::exact_back()
-    })
+    crate::safecopy::on() && crate::shadow::exact_back()
 }
 
 /// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`).
@@ -54,12 +51,6 @@ fn threads() -> usize {
         let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
         asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
     })
-}
-
-/// Whether views of the title's pages are written through one of ours.
-fn beside_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BESIDE").is_none_or(|v| v != "0"))
 }
 
 /// Whether pieces an earlier fetch holds as they are now are left out
@@ -137,10 +128,9 @@ pub(crate) fn log(frames: f64) {
     if t[0] > 0.0 {
         tracing::info!(
             "blocks landed in beside the guards per frame: {:.0}, {:.0} of them held by the copy they were landed through, which takes \
-             them no more (VICTORY_LAND_TAKEN={})",
+             them no more",
             t[0],
             t[1],
-            u8::from(taken()),
         );
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -150,12 +140,11 @@ pub(crate) fn log(frames: f64) {
     let ms = |i: usize| s[i] / 1000.0;
     let mb = |v: f64| v / (1 << 20) as f64;
     tracing::info!(
-        "landing per frame (VICTORY_LAND={}, {} threads): which pieces to fetch {:.2} ms, then the fetches (the relay's line); \
+        "landing per frame ({} threads): which pieces to fetch {:.2} ms, then the fetches (the relay's line); \
          looking through copies in the PC's memory {:.2} ms beside them and {:.2} ms more; merging what was fetched {:.2} ms \
          ({:.2} ms on all threads, {:.0} jobs), merging the others {:.2} ms ({:.2} on all threads); of the threads' time \
          {:.2} ms waiting for the title's bytes going in, {:.2} ms opening or noting guards; then ranges done with {:.2} ms, \
          read-backs and lists {:.2}, the title told {:.2}, the rest {:.2}",
-        u8::from(on()),
         threads(),
         ms(stat::GATHER),
         ms(stat::SCAN_BESIDE),
@@ -174,8 +163,8 @@ pub(crate) fn log(frames: f64) {
     );
     tracing::info!(
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
-         {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours \
-         (VICTORY_LAND_BESIDE={}), {:.0} through the title's; {:.0} pages not there; asked for twice in a landing {:.1} MB; \
+         {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours, \
+         {:.0} through the title's; {:.0} pages not there; asked for twice in a landing {:.1} MB; \
          held already by an earlier fetch {:.0} pieces {:.1} MB (VICTORY_LAND_SKIP={})",
         s[stat::PIECES],
         s[stat::NEW_PIECES],
@@ -185,7 +174,6 @@ pub(crate) fn log(frames: f64) {
         mb(s[stat::NEW_BLOCKS] * 32.0),
         mb(s[stat::DWORDS] * 4.0),
         s[stat::BESIDE],
-        u8::from(beside_on()),
         s[stat::DIRECT],
         s[stat::MISSING],
         mb(s[stat::TWICE]),
@@ -495,11 +483,6 @@ impl Had {
 /// there), so the change is one of other memory, or one the title makes of
 /// memory its shaders are writing at that moment, which it may not (its
 /// fences are signalled after the landing).
-fn anytime() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_ANYTIME").is_none_or(|v| v != "0"))
-}
-
 /// What a job wrote into title memory, to be noted ([`Notes::flush`]).
 #[derive(Default)]
 pub(crate) struct Notes {
@@ -535,11 +518,6 @@ unsafe impl Send for Notes {}
 /// after the block's last noted write and no write was to be noted (the
 /// block's bit, `crate::watch::block_published`), and the landing put the
 /// same bytes into both. Only where one copy alone landed in the block.
-fn taken() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_TAKEN").is_none_or(|v| v != "0"))
-}
-
 /// Since the last frame-rate line: blocks landed in beside the guards, and
 /// those of them the copy was noted as up to date with.
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -555,17 +533,15 @@ impl Notes {
         if !self.pages.is_empty() {
             let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
             TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
-            if taken() {
-                for (block, before) in blocks {
-                    let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                    let Some(copy) = through.next() else {
-                        continue;
-                    };
-                    if !copy.is_null() && through.all(|other| other == copy) {
-                        // SAFETY: the job holds its copies until this is done.
-                        let copy = unsafe { &*copy };
-                        TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
-                    }
+            for (block, before) in blocks {
+                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
+                let Some(copy) = through.next() else {
+                    continue;
+                };
+                if !copy.is_null() && through.all(|other| other == copy) {
+                    // SAFETY: the job holds its copies until this is done.
+                    let copy = unsafe { &*copy };
+                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
                 }
             }
             self.pages.clear();
@@ -599,7 +575,7 @@ pub(crate) unsafe fn piece(
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
     // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    unsafe { piece_at(title, now, held, parts, take, notes, true, copy) }
 }
 
 /// [`piece`], and whether a view of ours is looked for.
@@ -625,7 +601,7 @@ unsafe fn piece_at(
     // a change is under way, what the record of the views says now does
     // ([`anytime`]), or the title's own address.
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
-    let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    let beside = if beside { crate::inplace::beside(title, end) } else { None };
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard

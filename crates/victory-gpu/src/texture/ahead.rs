@@ -295,7 +295,6 @@ impl Worker {
             #[cfg(feature = "diagnostics")]
             crate::host::wbi_copy_end(1 + self.id, &self.list, wbi_tok);
             self.list.Close()?;
-            crate::host::before_send(&self.queue);
             #[cfg(feature = "diagnostics")]
             crate::host::wbi_probe_host_detail("tex_ahead_before", || {
                 format!("w={} jobs={} bytes={total_bytes} first_tex={first_tex:#x}", self.id, jobs.len())

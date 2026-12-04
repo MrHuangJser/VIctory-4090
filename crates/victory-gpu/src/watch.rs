@@ -3567,69 +3567,6 @@ impl Guards {
 
 static GUARDS: [Mutex<Guards>; GUARD_SHARDS] = [const { Mutex::new(Guards::new()) }; GUARD_SHARDS];
 
-/// The 4 KiB pages of title memory that what shaders wrote was put into,
-/// and the frame it last was: in pieces made when first needed and never let
-/// go. Some 20,000 pages a frame are noted by the relay and the landing
-/// threads: in a map behind one lock that was 309 waits for it and 280 looks
-/// at its table in the 40 s of a profile, as many as all else of the landings'
-/// notes (run faults-5).
-struct Landed([std::sync::atomic::AtomicPtr<LandedPiece>; Landed::PIECES]);
-
-/// Of 256 MiB: the frame (its low 31 bits and one), 0 for never.
-type LandedPiece = [std::sync::atomic::AtomicU32; Landed::PAGES];
-
-impl Landed {
-    const PAGES: usize = 1 << 16;
-    /// 128 TiB, what a process has.
-    const PIECES: usize = 1 << 19;
-
-    fn stamp(frame: u64) -> u32 {
-        (frame as u32 & 0x7fff_ffff) + 1
-    }
-
-    fn note(&self, page: usize, frame: u64) {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
-        let Some(place) = self.0.get(page / Landed::PAGES) else {
-            return;
-        };
-        let mut piece = place.load(Acquire);
-        if piece.is_null() {
-            let made: Box<LandedPiece> = Box::new([const { std::sync::atomic::AtomicU32::new(0) }; Landed::PAGES]);
-            let made = Box::into_raw(made);
-            piece = match place.compare_exchange(std::ptr::null_mut(), made, AcqRel, Acquire) {
-                Ok(_) => made,
-                Err(there) => {
-                    // SAFETY: made just now, and another thread's is there.
-                    drop(unsafe { Box::from_raw(made) });
-                    there
-                }
-            };
-        }
-        // SAFETY: a piece, which is never freed.
-        let at = unsafe { &(&*piece)[page % Landed::PAGES] };
-        let stamp = Landed::stamp(frame);
-        // (Most are noted several times a frame: no write then.)
-        if at.load(Relaxed) != stamp {
-            at.store(stamp, Relaxed);
-        }
-    }
-
-    /// Whether `page` was noted in a frame from `since` on, up to `now`.
-    fn since(&self, page: usize, since: u64, now: u64) -> bool {
-        let Some(place) = self.0.get(page / Landed::PAGES) else {
-            return false;
-        };
-        // SAFETY: null, or a piece, which is never freed.
-        let Some(piece) = (unsafe { place.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
-            return false;
-        };
-        let stamp = piece[page % Landed::PAGES].load(std::sync::atomic::Ordering::Relaxed);
-        stamp != 0 && u64::from(Landed::stamp(now).wrapping_sub(stamp) & 0x7fff_ffff) <= now.saturating_sub(since)
-    }
-}
-
-static LANDED: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
-
 /// A page's number, spread.
 #[derive(Default)]
 struct PageHash(u64);
@@ -3651,37 +3588,8 @@ impl std::hash::Hasher for PageHash {
     }
 }
 
-/// Whether per-4 KiB `LANDED` frame stamps need to be recorded. Only read by
-/// `landed_lately` under opt-in `VICTORY_FILL_TITLE=1` (and unit tests);
-/// skipping it in default runs avoids ~25,000 atomic touches/frame across
-/// landing threads.
-#[inline]
-fn track_landed() -> bool {
-    #[cfg(test)]
-    {
-        true
-    }
-    #[cfg(not(test))]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"))
-    }
-}
-
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
-    if track_landed() {
-        let frame = crate::frame::current();
-        let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
-        (first..=last).for_each(|page| LANDED.note(page, frame));
-        for (block, others) in elsewhere(at, len) {
-            let block = block / KERNEL_PAGE;
-            let here = first.max(block)..=last.min(block + BLOCK / KERNEL_PAGE - 1);
-            for other in others {
-                here.clone().for_each(|page| LANDED.note(page - block + other / KERNEL_PAGE, frame));
-            }
-        }
-    }
     writing(at, len);
 }
 
@@ -3707,23 +3615,6 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     // The same pages at other addresses: copies of the memory there have not
     // what was put in either.
     let elsewhere = elsewhere_in(spans.iter().copied());
-    if track_landed() {
-        let frame = crate::frame::current();
-        for &page in pages {
-            LANDED.note(page, frame);
-        }
-        for (block, others) in &elsewhere {
-            let first = block / KERNEL_PAGE;
-            let end = first + BLOCK / KERNEL_PAGE;
-            let start_idx = pages.partition_point(|&p| p < first);
-            for &page in &pages[start_idx..] {
-                if page >= end {
-                    break;
-                }
-                others.iter().for_each(|other| LANDED.note(page - first + other / KERNEL_PAGE, frame));
-            }
-        }
-    }
     // Fold sorted 4 KiB pages into `(64 KiB block, 16-bit part mask)` outside
     // the global `JOURNAL` write lock to minimize hold time.
     let mut blocks: Vec<(usize, u16)> = Vec::with_capacity(spans.len());
@@ -3835,37 +3726,6 @@ pub(crate) fn landed_direct_range(at: usize, len: usize) {
 /// the journal ([`PUBLISHED`]).
 pub(crate) fn block_published(block: usize) -> bool {
     published(block * BLOCK, (block + 1) * BLOCK)
-}
-
-/// Whether shaders' writes went into a page of `[at, at + len)` in the last
-/// `frames` frames.
-pub(crate) fn landed_lately(at: usize, len: usize, frames: u64) -> bool {
-    let now = crate::frame::current();
-    (at / 4096..=(at + len.max(1) - 1) / 4096).any(|page| LANDED.since(page, now.saturating_sub(frames), now))
-}
-
-/// Whether every block of `[at, at + len)` is view memory written since a
-/// host copy last took it: guarded then, and the guard is off. (Written by
-/// the title, or by us putting a flight's shader writes into it, if not
-/// beside the guard, [`landed_beside`].) Not for
-/// blocks no copy ever took, which were never guarded: the caller's range
-/// lies in a copy a flight was given, which took all of it. (Nor for blocks
-/// read-only by way of another view of their page: whether they were written
-/// since is not known.)
-pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
-    if len == 0 {
-        return false;
-    }
-    let (mut cur, last) = (at / BLOCK, (at + len - 1) / BLOCK + 1);
-    while cur < last {
-        let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
-        let g = guard_lock(guard_shard(cur));
-        if !(cur..to).all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b)) {
-            return false;
-        }
-        cur = to;
-    }
-    true
 }
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
@@ -7041,24 +6901,6 @@ mod tests {
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
-    /// The frames pages were last landed in.
-    #[test]
-    fn landed_pages_are_known_by_their_frame() {
-        static LANDED: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
-        let landed = &LANDED;
-        for page in [0, 5, Landed::PAGES - 1, Landed::PAGES, 7 * Landed::PAGES + 3] {
-            assert!(!landed.since(page, 0, 100));
-            landed.note(page, 100);
-            assert!(landed.since(page, 100, 100) && landed.since(page, 0, 100) && landed.since(page, 90, 110));
-            assert!(!landed.since(page, 101, 110));
-            landed.note(page, 0x1_0000_0005);
-            assert!(landed.since(page, 0x1_0000_0000, 0x1_0000_0007) && !landed.since(page, 0x1_0000_0006, 0x1_0000_0007));
-            assert!(!landed.since(page + 1, 0, 0x1_0000_0007));
-        }
-        landed.note(usize::MAX / 4096, 1);
-        assert!(!landed.since(usize::MAX / 4096, 0, 1));
-    }
-
     /// The set of blocks against another of the same.
     #[test]
     fn blocks_are_a_set() {
@@ -7125,7 +6967,6 @@ mod tests {
             assert_eq!(guard(one, one + BLOCK), Some(vec![page]), "the kernel may be writing it");
             assert!(writable(two));
         }
-        assert!(!written_since_taken(one, 8), "by whom is not known");
         drop(writing);
         assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
         assert!(!writable(two));
@@ -7149,7 +6990,6 @@ mod tests {
         landed_beside(&[one / 4096 + 3], &[(one + 3 * 4096, 16)]);
         let (_, told) = writes(two, two + BLOCK, true).expect("a view");
         assert!(told.iter().any(|w| w.0 == two / PAGE && w.1 > before), "{told:?} after {before}");
-        assert!(landed_lately(two + 3 * 4096, 16, 1) && !landed_lately(two + 4 * 4096, 16, 1));
         drop_views(section, &[one, two], BLOCK);
     }
 

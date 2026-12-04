@@ -1044,11 +1044,6 @@ pub(crate) fn take_dropped() -> u64 {
     let all = DROPPED.load(Ordering::Relaxed);
     all.saturating_sub(DROPPED_TAKEN.swap(all, Ordering::Relaxed))
 }
-
-/// Draws, mesh dispatches and dispatches dropped since the start.
-pub(crate) fn dropped_all() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
-}
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
@@ -3590,22 +3585,16 @@ impl State {
         }
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
-        if crate::host::aside::on() {
-            let at = std::ptr::from_ref(heap) as usize;
-            list.refreshes_coming(move || {
-                crate::descriptor::with_heap(at, |heap| {
-                    // The list retains the original stride buffer. A newly
-                    // allocated heap at the same CPU address has another one.
-                    heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame))
-                })
-                    .flatten()
-                    .unwrap_or_default()
-            });
-        } else {
-            for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
-                shadow.refresh(list, from, to - from);
-            }
-        }
+        let at = std::ptr::from_ref(heap) as usize;
+        list.refreshes_coming(move || {
+            crate::descriptor::with_heap(at, |heap| {
+                // The list retains the original stride buffer. A newly
+                // allocated heap at the same CPU address has another one.
+                heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame))
+            })
+                .flatten()
+                .unwrap_or_default()
+        });
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");

@@ -564,7 +564,6 @@ fn twin_texture(
         return None;
     };
     let _ = crate::host::resident_soon(&host.device, &texture, false);
-    crate::host::hot(&host.device, &texture);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -626,7 +625,6 @@ fn twin_texture(
         }
         texture.map(|texture| {
             let _ = crate::host::resident_soon(&host.device, &texture, false);
-            crate::host::hot(&host.device, &texture);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -4307,7 +4305,6 @@ fn host_texture_as(
                     crate::host::name(&t, || {
                         format!("texture {}x{} f{} flags {:#x} (castable)", d.width, d.height, d.format, d.flags)
                     });
-                    crate::host::hot(&host.device, &t);
                     return Some((t, true, Some(0)));
                 }
             }
@@ -4376,9 +4373,6 @@ fn host_texture_as(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
-        if !reserved && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
-            crate::host::hot(&host.device, t);
-        }
     }
     texture.map(|t| (t, false, None))
 }

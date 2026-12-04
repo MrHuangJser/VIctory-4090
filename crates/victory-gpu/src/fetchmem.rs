@@ -19,15 +19,7 @@
 //! `VICTORY_FETCH_STEPDOWN=0` goes back to the one 16 MiB try and the end of
 //! the run when it fails.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-/// Whether a fetch buffer steps down and a fetch may be skipped
-/// (`VICTORY_FETCH_STEPDOWN`, on).
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FETCH_STEPDOWN").is_none_or(|v| v != "0"))
-}
 
 /// The sizes to try for a fetch buffer of `total` bytes, in order: the usual
 /// (rounded up to 16 MiB, so the next fetches fit) unless `tight`, then
@@ -50,17 +42,13 @@ static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// A buffer for a fetch of `total` bytes: `make` is given each size in turn
 /// ([`sizes`]) and then, after `pause`, the least once more. The buffer and
 /// its size; `None` only when not even the least could be made (the caller
-/// skips the fetch, [`skipped`]). With the switch off, the usual size once.
+/// skips the fetch, [`skipped`]).
 pub(crate) fn buffer<T>(
     total: u64,
     tight: bool,
     mut make: impl FnMut(u64) -> Option<T>,
     pause: impl FnOnce(),
 ) -> Option<(T, u64)> {
-    if !on() {
-        let size = total.next_multiple_of(16 << 20);
-        return make(size).map(|b| (b, size));
-    }
     let tries = sizes(total, tight);
     let usual = tries[0];
     for &size in &tries {

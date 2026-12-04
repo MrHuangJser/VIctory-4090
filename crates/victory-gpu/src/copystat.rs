@@ -158,14 +158,10 @@ pub(crate) enum C {
     BatchArgsWritten,
     /// Full waits with nothing written since the last one (`crate::draw::State::wait_needed`).
     WaitsQuiet,
-    /// Read-back buffers made, given again from the pool, and the bytes
-    /// of those made, after rounding (`Host::read_back_buffer`).
+    /// Read-back buffers made, and the bytes
+    /// of those made (`Host::read_back_buffer`).
     ReadBacksMade,
-    ReadBacksReused,
     ReadBacksMadeBytes,
-    /// Constant views that found a copy of their bytes made for another
-    /// (`VICTORY_CBV_ONCE`).
-    CbvShared,
     /// Tables that found no dynamic slots and read a run another list made
     /// this frame from the same records at another table, and their slots
     /// (`VICTORY_SAME_TABLES`).

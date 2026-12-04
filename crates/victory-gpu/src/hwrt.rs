@@ -1973,7 +1973,6 @@ impl InitQueue {
             );
             self.list.Close()?;
             let cl: ID3D12CommandList = self.list.cast()?;
-            crate::host::before_send(&self.queue);
             #[cfg(feature = "diagnostics")]
             crate::host::wbi_check_host_removed("hwrt_init_before");
             self.queue.ExecuteCommandLists(&[Some(cl)]);

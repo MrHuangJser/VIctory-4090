@@ -111,13 +111,6 @@ float4 ps_single(V v) : SV_Target {
 }
 "#;
 
-/// Whether the composer's clamp keeps a NaN from coming out black
-/// (`VICTORY_COMPOSE_NAN=0`: plain `saturate`, as before).
-fn clean() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPOSE_NAN").is_none_or(|v| v != "0"))
-}
-
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -131,7 +124,7 @@ unsafe impl Send for Composer {}
 unsafe impl Sync for Composer {}
 
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
-    let source = format!("#define CLEAN {}\n{SOURCE}", u8::from(clean()));
+    let source = format!("#define CLEAN 1\n{SOURCE}");
     // The system's compiler, then DXC (`crate::hlsl::compile_for`).
     // SAFETY: both are NUL-terminated literals of our own.
     let (entry, target) = unsafe { (entry.to_string().unwrap_or_default(), target.to_string().unwrap_or_default()) };
@@ -278,7 +271,6 @@ impl Composer {
                         },
                     },
                 };
-                crate::host::settle();
                 host.device.CreateShaderResourceView(resource, Some(&desc), at);
             }
             let rtv = host.rtv(Some(back), None);

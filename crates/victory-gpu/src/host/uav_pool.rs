@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use super::*;
 
@@ -60,16 +60,13 @@ pub(crate) static UAV_SPARE_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }
 static TEST_POOL_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Whether [`HostList`] shares device-local scratch UAV buffers through
-/// [`UAV_SPARE`] (`VICTORY_UAV_POOL=0` disables pooling for A/B comparisons).
+/// [`UAV_SPARE`] (always on in production; tests may toggle via `TEST_POOL_MODE`).
 pub(super) fn uav_pool() -> bool {
     #[cfg(test)]
-    match TEST_POOL_MODE.load(Ordering::Relaxed) {
-        1 => return false,
-        2 => return true,
-        _ => {}
+    if TEST_POOL_MODE.load(Ordering::Relaxed) == 1 {
+        return false;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_POOL").is_none_or(|v| v != "0"))
+    true
 }
 
 pub(super) fn uav_spare_limit() -> u64 {

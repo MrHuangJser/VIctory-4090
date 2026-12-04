@@ -410,7 +410,7 @@ impl<W: Work> Lane<W> {
         let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
             Some(ask) => W::met(ask),
             // A present comes behind everything given before it.
-            None => !shows || *number == first || !super::forces(),
+            None => !shows || *number == first,
         });
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
@@ -462,7 +462,7 @@ impl<W: Work> Lane<W> {
                         None => !shows,
                     }) {
                         (n, false)
-                    } else if after_folded || !super::forces() {
+                    } else if after_folded {
                         return Err(blocked());
                     } else {
                         (first, true)
@@ -920,8 +920,8 @@ pub(super) fn leave() {
 fn started() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !crate::host::late_free_present() || !super::cuts() {
-            tracing::warn!("VICTORY_ASYNC_SUBMIT=1 needs the relay and lists cut at their waits: submissions are prepared by the thread that makes them");
+        if !crate::host::late_free_present() {
+            tracing::warn!("VICTORY_ASYNC_SUBMIT=1 needs the relay: submissions are prepared by the thread that makes them");
             return false;
         }
         let worker = || {

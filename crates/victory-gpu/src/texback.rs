@@ -615,14 +615,11 @@ pub(crate) fn land(back: &Back) {
     let size = end - at;
     let data = back.buffer.data();
     let capacity = back.buffer.capacity() as usize;
-    let want_same = same();
     let outcome = with_tiled_scratch(size, |tiled| -> Option<(Option<(usize, usize)>, Option<(usize, usize)>)> {
         // Phase 1: snapshot title bytes only when subresources do not bijectively
-        // overwrite every byte of `[at, end)` or `VICTORY_TEXBACK_SAME=1` diffs
-        // against prior title contents. Full-coverage readbacks skip the locks
-        // and title-RAM read entirely.
-        let mut title = None;
-        if !back.fully_covered || want_same {
+        // overwrite every byte of `[at, end)`. Full-coverage readbacks skip the
+        // locks and title-RAM read entirely.
+        if !back.fully_covered {
             let _mapping = crate::watch::title_memory_reading();
             let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
             if !back.ticket.valid.load(Ordering::Acquire) {
@@ -631,9 +628,6 @@ pub(crate) fn land(back: &Back) {
             }
             if !crate::host::read_into(at as *const u8, tiled) {
                 return None;
-            }
-            if want_same {
-                title = Some(tiled.to_vec());
             }
         }
         // Phase 2: tile from the persistently-mapped readback buffer outside all locks.
@@ -656,15 +650,6 @@ pub(crate) fn land(back: &Back) {
                 return None;
             }
         }
-        // With `same`: only from the first to the last byte that differs from
-        // title memory, and nothing when none does.
-        let (from, to) = match &title {
-            Some(title) => match tiled.iter().zip(title).position(|(a, b)| a != b) {
-                Some(first) => (first, size - tiled.iter().zip(title).rev().position(|(a, b)| a != b).unwrap_or(0)),
-                None => (0, 0),
-            },
-            None => (0, size),
-        };
         // Phase 3: re-verify ticket validity under both locks and prefer direct
         // `inplace::beside` copy for physical-page views (zero `VirtualProtect`,
         // zero `ReadProcessMemory`, zero `GUARDS` lock).
@@ -677,24 +662,18 @@ pub(crate) fn land(back: &Back) {
                 note_stale();
                 return None;
             }
-            if to > from {
-                let dst = at + from;
-                let len = to - from;
-                if let Some(beside_addr) = crate::inplace::beside(dst, len) {
-                    // SAFETY: `[beside_addr, beside_addr + len)` is a committed
+            if size > 0 {
+                if let Some(beside_addr) = crate::inplace::beside(at, size) {
+                    // SAFETY: `[beside_addr, beside_addr + size)` is a committed
                     // writable whole-section view valid while `_mapping` is held;
                     // `tiled` is a thread-local buffer disjoint from section memory.
-                    unsafe { std::ptr::copy_nonoverlapping(tiled[from..].as_ptr(), beside_addr as *mut u8, len) };
-                    wrote_beside = Some((dst, len));
+                    unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), beside_addr as *mut u8, size) };
+                    wrote_beside = Some((at, size));
                 } else {
-                    crate::host::copy_mapped(dst as *mut u8, tiled[from..].as_ptr(), len, true);
-                    wrote_direct = Some((dst, len));
+                    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+                    wrote_direct = Some((at, size));
                 }
             }
-        }
-        PUT.fetch_add((to - from) as u64, Ordering::Relaxed);
-        if to == from {
-            SAME.fetch_add(1, Ordering::Relaxed);
         }
         Some((wrote_beside, wrote_direct))
     });
@@ -708,12 +687,7 @@ pub(crate) fn land(back: &Back) {
     }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        if want_same {
-            let (put, unchanged) = (PUT.load(Ordering::Relaxed), SAME.load(Ordering::Relaxed));
-            tracing::info!(copied, bytes = size, unchanged, put_mb = put as f64 / 1e6, "texture readback landed (VICTORY_TEXBACK_SAME=1)");
-        } else {
-            tracing::info!(copied, bytes = size, "texture readback landed");
-        }
+        tracing::info!(copied, bytes = size, "texture readback landed");
     }
 }
 
@@ -793,18 +767,6 @@ pub(crate) fn land_batch(backs: &[Back]) {
             land(back);
         }
     });
-}
-
-/// Bytes put into title memory, and landings that put none.
-static PUT: AtomicU64 = AtomicU64::new(0);
-static SAME: AtomicU64 = AtomicU64::new(0);
-
-/// Whether a landing puts only the bytes that differ from title memory
-/// (`VICTORY_TEXBACK_SAME=1`; off by default). Each landing is tiled and
-/// written before the title is told its submission ran.
-fn same() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXBACK_SAME"))
 }
 
 

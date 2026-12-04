@@ -50,12 +50,12 @@ static BUFFER_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 static LOCAL_UAV_SPARES: AtomicUsize = AtomicUsize::new(BUF_SPARE_KEPT);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+/// [`SPARE_KEPT`] below 85 %, else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
-    let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
+    let limit = if host_low { SPARE } else { spares(memory, !pressure) };
     let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
     SPARES.store(texture_limit, Ordering::Relaxed);
     let critical = crate::residency::critical_commit();

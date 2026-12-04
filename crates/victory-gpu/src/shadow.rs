@@ -227,7 +227,7 @@ pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl CardCpu {
     fn cpu_only() -> bool {
-        crate::host::own_sends() && !crate::host::upcheck::on()
+        !crate::host::upcheck::on()
     }
 
     /// `VICTORY_SHADOW_FILE=1`: CPU-only twins can take sparse file-backed
@@ -6473,7 +6473,6 @@ impl Shadow {
                 return Ok(Some((Vec::new(), 0)));
             }
             let at = lo - self.start as usize;
-            let words_under = crate::host::words_under();
             let mut all_runs: Vec<(usize, usize)> = Vec::new();
             let mut total_bytes = 0u64;
             if self.card.is_some() {
@@ -6489,21 +6488,14 @@ impl Shadow {
                         return Ok(None);
                     }
                     let held_slice = &mut held_full[off..off + s_len];
-                    let runs = if words_under {
-                        word_runs(s_lo, title_slice, held_slice)
-                    } else {
-                        changed_runs(title_slice, held_slice)
-                    };
+                    let runs = word_runs(s_lo, title_slice, held_slice);
                     if runs.is_empty() {
                         continue;
                     }
-                    let copies = if words_under {
-                        runs.iter()
-                            .filter(|&&(r, m)| !crate::host::goes_as_words(at + off + r, m))
-                            .count() as i64
-                    } else {
-                        runs.len() as i64
-                    };
+                    let copies = runs
+                        .iter()
+                        .filter(|&&(r, m)| !crate::host::goes_as_words(at + off + r, m))
+                        .count() as i64;
                     if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
                         return Err(());
                     }

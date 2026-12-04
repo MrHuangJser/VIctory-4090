@@ -117,63 +117,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether queues wait for fences. `VICTORY_QUEUE_WAIT=0`: they do not,
-/// and every submission runs when it is made (as before).
-#[cfg(windows)]
-fn waits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_WAIT").is_none_or(|v| v != "0"))
-}
-
-/// Whether a submission is held list by list: the lists before the first
-/// one whose wait for a memory value is not met run at once, and each list
-/// that waits is held with the lists after it, behind its own waits.
-/// Holding a submission whole made the title's queues wait for each other:
-/// a graphics submission was held for a value a compute list writes, and
-/// that compute list for a value an earlier list of the same graphics
-/// submission writes. Nothing moved until the present forced it, and the
-/// title reached its present only after waiting about 2.5 s, every frame
-/// (runs 27-30: 2.4-2.9 s from the last submission to the present call,
-/// 13-32 ms before waits were honoured; the frame's main graphics
-/// submissions, 88 lists, ran forced, the compute lists before them).
-/// On by default; `VICTORY_SPLIT_WAITS=0` holds whole submissions, as
-/// before.
-#[cfg(windows)]
-fn split() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_WAITS").is_none_or(|v| v != "0"))
-}
-
-/// Whether a list is cut into host lists at its waits for memory values
-/// (`crate::list::cut`), and a queue runs a submission part by part: it
-/// stands at each wait until the value is in memory, with everything
-/// recorded before the wait run and its bottom-of-pipe writes done, as on
-/// the console. Held list by list ([`split`]) a wait still held its whole
-/// list: the title's lists are chains of jobs, each behind a wait for a
-/// value another queue's list writes in the middle of its own chain
-/// (frame 858 of run 33: a compute list of 433 commands with 13 waits;
-/// graphics lists of the form "341 dispatches, wait, draws"), so two lists
-/// each waited for a write behind the other's wait and only the present
-/// moved them, in the wrong order.
-/// On by default where waits are honoured list by list;
-/// `VICTORY_CUT_WAITS=0` holds whole lists, as before.
-#[cfg(windows)]
-pub(crate) fn cuts() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    waits() && split() && *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WAITS").is_none_or(|v| v != "0"))
-}
-
-/// Whether a present runs what queues still hold (on by default: a wait
-/// is not kept across frames). `VICTORY_WAIT_FORCE=0` keeps it held: for
-/// finding out whether the title's waits reach across its presents; a
-/// wait nothing ever meets then stops the title for good.
-#[cfg(windows)]
-fn forces() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_FORCE").is_none_or(|v| v != "0"))
-}
-
-/// A submission to a queue whose lists are cut at their waits ([`cuts`]).
+/// A submission to a queue whose lists are cut at their waits.
 /// The lists before the first one that waits run at once if the queue
 /// holds nothing; the rest goes behind what the queue holds, part by part
 /// (`crate::list::detach_parts`): the waits of a part, then its host
@@ -253,91 +197,6 @@ fn submit_cut(this: This, lists: &[This]) {
     release_held(false);
 }
 
-/// A submission to a queue that honours waits, list by list ([`split`]).
-/// shortcut: a wait still holds its whole list, not only the commands
-/// after it; and lists named twice among those held stay in one piece.
-#[cfg(windows)]
-fn submit_split(this: This, lists: &[This]) {
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    let by = crate::list::waits_by_list(lists);
-    // Behind what the queue already holds, nothing runs now.
-    let cut = if lock(&queue(this).held.commands).is_empty() {
-        (0..lists.len())
-            .find(|&i| by[i].iter().any(|w| !w.met()))
-            .unwrap_or(lists.len())
-    } else {
-        0
-    };
-    #[cfg(feature = "diagnostics")]
-    crate::capture::op(this as usize, || {
-        let named: Vec<String> = lists
-            .iter()
-            .map(|&l| match crate::list::host_list(l) {
-                Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
-                None => format!("title {l:?}"),
-            })
-            .collect();
-        format!(
-            "SUBMIT queue kind {:?} held {} lists {named:?} (the first {cut} run at once)",
-            Some(queue(this).kind),
-            cut < lists.len()
-        )
-    });
-    if cut > 0 {
-        let now: Vec<_> = lists[..cut]
-            .iter()
-            .filter_map(|&l| crate::list::host_list(l))
-            .collect();
-        host.execute(&now);
-        // They have run: their descriptor tables' slots are free again, as
-        // in `submit_cut` (which does this after the same call, for the
-        // same reason: the lists are not detached here, so nothing else
-        // gives their fresh tables' dynamic slots back before the title
-        // resets them).
-        crate::list::tables_done(&lists[..cut]);
-    }
-    if cut < lists.len() {
-        static SEEN: AtomicU64 = AtomicU64::new(0);
-        if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-            tracing::info!(
-                kind = queue(this).kind,
-                lists = lists.len(),
-                run_at_once = cut,
-                waits = ?by[cut],
-                "lists of a submission are held for a memory value"
-            );
-        }
-        let rest = &lists[cut..];
-        // A list's host side can be taken once.
-        let twice = rest.iter().enumerate().any(|(i, l)| rest[..i].contains(l));
-        let mut pieces: Vec<Held> = Vec::new();
-        let mut from = cut;
-        while from < lists.len() {
-            // Up to the next list that waits for anything (met or not: it
-            // is looked at again when its turn comes).
-            let to = if twice {
-                lists.len()
-            } else {
-                (from + 1..lists.len())
-                    .find(|&i| !by[i].is_empty())
-                    .unwrap_or(lists.len())
-            };
-            let waits: Vec<crate::list::ValueWait> = by[from..to].concat();
-            pieces.extend(waits.into_iter().map(Held::Value));
-            let (taken, order) = crate::list::detach(&lists[from..to]);
-            pieces.push(Held::Run(taken, order));
-            from = to;
-        }
-        lock(&queue(this).held.commands).extend(pieces);
-        register(this);
-    }
-    // What ran may be what another queue waits for, and what was just held
-    // may be free to run already.
-    release_held(false);
-}
-
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
 /// for a fence): whether it was added.
 #[cfg(windows)]
@@ -385,9 +244,6 @@ fn progress(q: usize) -> u64 {
 /// a title waiting for that queue's fence is not held up for good.
 #[cfg(windows)]
 fn release_at_present(this: This) {
-    if !forces() {
-        return;
-    }
     let presenting = !this.is_null() && !lock(&queue(this).held.commands).is_empty();
     if presenting {
         release_held(true);
@@ -555,7 +411,7 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
 pub(crate) fn force_held() {
     if behind::on() {
         behind::wake();
-    } else if forces() {
+    } else {
         release_held(true);
     }
 }
@@ -774,47 +630,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             behind::submit(this, lists);
             return;
         }
-        if cuts() && !this.is_null() {
+        if !this.is_null() {
             submit_cut(this, lists);
-            return;
-        }
-        if waits() && split() && !this.is_null() {
-            submit_split(this, lists);
-            return;
-        }
-        // A list that waits for a memory value not there yet: the queue
-        // holds the submission, as it does behind a fence.
-        if waits() && !this.is_null() {
-            let unmet = crate::list::unmet_waits(lists);
-            if !unmet.is_empty() {
-                static SEEN: AtomicU64 = AtomicU64::new(0);
-                if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-                    tracing::info!(kind = queue(this).kind, ?unmet, "a submission is held for a memory value");
-                }
-                lock(&queue(this).held.commands).extend(unmet.into_iter().map(Held::Value));
-                register(this);
-            }
-        }
-        let kept = hold(this, || {
-            let (taken, order) = crate::list::detach(lists);
-            Held::Run(taken, order)
-        });
-        // Diagnostics: the order submissions are made in, next to the
-        // commands of the frame's `ops` file (which are in recording order).
-        #[cfg(feature = "diagnostics")]
-        crate::capture::op(this as usize, || {
-            let kind = (!this.is_null()).then(|| queue(this).kind);
-            // The lists as the frame's other lines name them (their host sides).
-            let named: Vec<String> = lists
-                .iter()
-                .map(|&l| match crate::list::host_list(l) {
-                    Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
-                    None => format!("title {l:?}"),
-                })
-                .collect();
-            format!("SUBMIT queue kind {kind:?} held {kept} lists {named:?}")
-        });
-        if kept {
             return;
         }
         let host_lists: Vec<_> = lists
@@ -1007,14 +824,14 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        if behind::on() && waits() {
+        if behind::on() {
             behind::wait(this, fence, value);
             return S_OK;
         }
         let behind = {
             let mut held = lock(&queue(this).held.commands);
             let behind = !held.is_empty() || now < value;
-            if behind && waits() {
+            if behind {
                 held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
@@ -1026,12 +843,10 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                     kind = queue(this).kind,
                     now,
                     value,
-                    held = waits(),
+                    held = true,
                     "a queue waits for a fence not reached yet"
                 );
             }
-        }
-        if behind && waits() {
             register(this);
             // The fence may have got there meanwhile.
             release_held(false);
@@ -1490,65 +1305,11 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
-    if held(what.frame) {
-        return;
-    }
     let shown = host.present_placed(texture, state, overlay, what.placement, what.frame, what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (shown, what.resource);
-}
-
-/// Whether frame `frame` is not shown, so the last frame shown stays on
-/// screen: draws were dropped since then (their pipelines not made yet) and
-/// that frame had none. On a library that lacks the title's pipelines such
-/// frames came out black. At most
-/// `VICTORY_HOLD_DROPPED_MS` (2 s) of frames in a row are held; after that
-/// they are shown with what they have, as before, until a whole one comes.
-/// A run that drops no draw shows every frame as before.
-/// Counted since the last frame shown, not per frame: with `VICTORY_THIN`
-/// the next frame's lists can be translated before this one is shown, so
-/// their drops may hold a whole frame, but a frame with drops is never
-/// taken for a whole one. A dispatch the title runs once stays dropped
-/// (`VICTORY_PIPELINE_COMPUTE_WAIT`). `VICTORY_HOLD_DROPPED=1`: on.
-#[cfg(windows)]
-fn held(frame: u64) -> bool {
-    use std::time::{Duration, Instant};
-    static MOST: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
-        std::env::var_os("VICTORY_HOLD_DROPPED").is_some_and(|v| v == "1").then(|| {
-            let millis = std::env::var("VICTORY_HOLD_DROPPED_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2_000);
-            tracing::info!(millis, "frames with dropped draws are held after a whole one");
-            Duration::from_millis(millis)
-        })
-    });
-    let Some(most) = most else {
-        return false;
-    };
-    // Drops counted so far, whether the last frame shown had none, and
-    // when the frames held in a row began and how many.
-    static LAST: std::sync::Mutex<(u64, bool, Option<(Instant, u64)>)> = std::sync::Mutex::new((0, false, None));
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let all = crate::draw::dropped_all();
-    let dropped = all - last.0;
-    last.0 = all;
-    if dropped == 0 || !last.1 {
-        if let Some((began, frames)) = last.2.take() {
-            tracing::info!(frame, frames, ms = began.elapsed().as_millis() as u64, whole = dropped == 0, "frames with dropped draws held");
-        }
-        last.1 = dropped == 0;
-        return false;
-    }
-    let (began, frames) = last.2.get_or_insert((Instant::now(), 0));
-    if began.elapsed() < most {
-        *frames += 1;
-        return true;
-    }
-    tracing::info!(frame, frames = *frames, ms = began.elapsed().as_millis() as u64, "frames with dropped draws held to the limit; shown again as they are");
-    last.2 = None;
-    last.1 = false;
-    false
 }
 
 /// Diagnostics: logs a presented frame that is black after one that was
@@ -1606,53 +1367,13 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
-/// Whether what the queues' line holds and is free to run is run from the
-/// caller's thread before each of the title's page-mapping copies
-/// (`VICTORY_REMAP_SYNC=1`; off). Without it, a submission the title made
-/// just before such a copy may still stand in the line ([`behind`], with
-/// `VICTORY_ASYNC_SUBMIT=1` or `VICTORY_THIN=1`) when the pages are mapped.
-///
-/// Ported from Steenax6/VIctory-NVID 9e7edae, df2c40c and b63c115, where it
-/// was a stop-gap for a day for the host device lost at the open world's
-/// entry, where the title maps pages by the thousand (removal reason: hung):
-/// 34 of 115 entries lost without it, 1 of about 65 with it. Why it helped is
-/// not known. It is not the order of the reads and the remap: with the line
-/// run behind the remap none of 13 entries was lost, and with the
-/// submissions that stood reading the pages mapped before by their physical
-/// place 4 of 18 were. What the forms that held had in common is that the
-/// caller does not go on until the line is empty. That fork turned it off
-/// again for what it costs where the player moves and the title maps pages
-/// nearly every frame: 41 ms a frame of the title's two streaming threads
-/// stood in it, single calls up to 345 ms, more with list calls only written
-/// down (`crate::list::thin`: the line waits for the translation too). Since
-/// its texture slots show a new texture only once the texture's upload has
-/// run on the card (here `crate::descriptor::host::show_after` and
-/// `show_new_later`), 16 entries without it lost none (no proof: the rate
-/// was low). If the device is lost at the world's entry, this switch is the
-/// first thing to turn on.
-///
-/// That fork, after the line, also lands the flights in the air whose
-/// shaders may write the pages before it maps them, and every count above
-/// was taken with that. Here too ([`crate::host::land_before_remap`], from
-/// Steenax6/VIctory-NVID 20315a5), with or without this switch, unless
-/// `VICTORY_LAND_BEFORE_REMAP=0`: so what the line sends here lands before
-/// the remap if its shaders may write the pages. Neither is run in the game
-/// here; what the switch does here is not measured.
-#[cfg(windows)]
-fn remap_sync() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_SYNC").is_some_and(|v| v == "1"))
-}
-
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
 /// one constant page or of unmapped pages). Done at once, once the flights
 /// sent ahead whose shaders may write the pages have landed
-/// ([`crate::host::land_before_remap`]): every earlier submission has run,
-/// but for those that stand in the queues' line ([`remap_sync`] runs them
-/// first).
+/// ([`crate::host::land_before_remap`]).
 /// shortcut: a submission a queue still holds behind a wait that is not
 /// met runs after the remap, where the console runs it before when it was
 /// sent first (fxceless/victory-fork #1131).
@@ -1676,11 +1397,6 @@ extern "system" fn copy_page_mappings(
         std::env::var_os("VICTORY_REMAP_TIMING").is_some_and(|v| v == "1")
     });
     let started = TRACE_REMAP.then(std::time::Instant::now);
-    // With the switch: what the title sent before runs first (see above).
-    #[cfg(windows)]
-    if remap_sync() {
-        before_sync();
-    }
     let synced = started.map(|_| std::time::Instant::now());
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.

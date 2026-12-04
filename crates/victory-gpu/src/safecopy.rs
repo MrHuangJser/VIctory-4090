@@ -420,16 +420,11 @@ pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
     all
 }
 
-/// Whether copies are made here and not by the kernel.
+/// Ensures the VEH handler for in-process safe copies is installed and returns `true`.
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_SAFE_COPY").is_none_or(|v| v != "0");
-        if on {
-            crate::watch::install();
-        }
-        on
-    })
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(crate::watch::install);
+    true
 }
 
 /// Copies `len` bytes. False if a page of the source cannot be read or one
