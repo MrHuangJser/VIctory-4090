@@ -11585,7 +11585,7 @@ static LIST_VIEWS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// rebuilds every frame.
 static LIST_VIEWS_TEX_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Cold-miss breakdown in [`FreshTableBatch::stage_listed`] when
+/// Cold-miss breakdown in [`FreshTableBatch::stage_listed_with`] when
 /// `VICTORY_PROF_REFRESH=1`: `[obj_tex, obj_buf, pl_tex, pl_buf]`.
 pub(crate) static LIST_COLD_KIND: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -11602,7 +11602,7 @@ pub(crate) fn invalidate_list_texture_views() {
 #[inline]
 fn list_views_generation(frame: u64) -> (u64, u64, u64) {
     (
-        frame >> 3,
+        frame >> 5,
         crate::shadow::GROWN[0].load(std::sync::atomic::Ordering::Acquire),
         LIST_VIEWS_GEN.load(std::sync::atomic::Ordering::Acquire),
     )
@@ -11704,7 +11704,7 @@ struct ListViews {
 }
 
 impl ListViews {
-    const SLOTS: u32 = 32768;
+    const SLOTS: u32 = 65536;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -11770,8 +11770,7 @@ pub(crate) fn with_listed_view<R>(
 
 /// Runs `f` with a shared borrow of the cached `View` and optional pre-resolved
 /// buffer shadow slice plus a mutable borrow of `Listed` in a single thread-local
-/// `LIST_VIEWS` lookup (updating `Listed` in place without a second `note_listed`
-/// hash lookup). Caller must not re-enter `LIST_VIEWS` from `f`.
+/// `LIST_VIEWS` lookup. Caller must not re-enter `LIST_VIEWS` from `f`.
 pub(crate) fn with_listed_entry<R>(
     words: [u32; 3],
     f: impl FnOnce(
@@ -11796,12 +11795,11 @@ pub(crate) fn with_listed_entry<R>(
     })
 }
 
-/// Outcome of staging one fresh-table slot via [`FreshTableBatch::stage_listed`].
+/// Outcome of staging one fresh-table slot via [`FreshTableBatch::stage_listed_with`].
 pub(crate) enum ListedOutcome {
     /// Descriptor staged from thread-local `ListViews` (or copied on raw-twin
-    /// heaps); stride and `kept` are already updated. Second field is `true` on
-    /// cache hit, `false` on cold insertion.
-    Hit(Listed, bool),
+    /// heaps); stride, `kept`, and `on_hit` are already updated.
+    Hit,
     /// View is not cached in `ListViews` (e.g. `View::Constant`, RTAS, or
     /// `ListViews` full), returned directly so the caller skips a second
     /// `VIEW_SHARDS` lookup.
@@ -11929,14 +11927,16 @@ impl FreshTableBatch<'_> {
     }
 
     /// Stages slot `index` from thread-local `ListViews` if `words` is cacheable,
-    /// returning [`ListedOutcome::Direct`] with the already-resolved [`View`]
-    /// for constants/RTAS so the caller avoids a second `VIEW_SHARDS` lock.
-    pub(crate) fn stage_listed(
+    /// running `on_hit` directly on the cached or freshly created `(view, buf_copy, listed, was_hit)`
+    /// inside the single `LIST_VIEWS` borrow so callers skip follow-up `LIST_VIEWS`
+    /// hash lookups.
+    pub(crate) fn stage_listed_with(
         &mut self,
         recording: u64,
         words: [u32; 3],
         index: u32,
         retired: &mut Vec<ID3D12Resource>,
+        on_hit: impl FnOnce(&View, Option<&(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>, &mut Listed, bool),
     ) -> ListedOutcome {
         if self.host.sampler {
             return ListedOutcome::Empty;
@@ -11967,22 +11967,27 @@ impl FreshTableBatch<'_> {
                 views.recording = recording;
             }
             let tex_gen = LIST_VIEWS_TEX_GEN.load(std::sync::atomic::Ordering::Acquire);
-            if let Some(made) = views.made.get(&words)
+            let (heap_start, heap_step) = (views.start, views.step);
+            let slot_at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap_start + i as usize * heap_step };
+            if let Some(made) = views.made.get_mut(&words)
                 && made.valid_for(frame, tex_gen)
             {
+                let at = made.at;
+                let twin = made.twin;
+                let stride_word = made.stride_word;
                 if batched {
-                    self.push_src(index, views.slot(made.at));
+                    self.push_src(index, slot_at(at));
                 } else {
                     self.flush();
-                    self.host.copy_from(index, views.slot(made.at));
-                    if made.twin && twins {
-                        self.host.copy_from(self.host.raw + index, views.slot(made.at + 1));
+                    self.host.copy_from(index, slot_at(at));
+                    if twin && twins {
+                        self.host.copy_from(self.host.raw + index, slot_at(at + 1));
                         self.host.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                     } else if twins {
                         self.host.clear_twin(index);
                     }
                 }
-                self.host.write_stride(index, made.stride_word);
+                self.host.write_stride(index, stride_word);
                 let kept_ref = made.kept_ref();
                 if index >= self.host.count {
                     if let Some(res) = kept_ref {
@@ -11991,7 +11996,8 @@ impl FreshTableBatch<'_> {
                 } else {
                     self.host.keep_ref_batched(index, kept_ref, retired);
                 }
-                return ListedOutcome::Hit(made.listed, true);
+                on_hit(&made.view, made.buf_copy.as_ref(), &mut made.listed, true);
+                return ListedOutcome::Hit;
             }
             let Some(view) = super::view_at(words[1], words[2]) else {
                 return ListedOutcome::Empty;
@@ -12028,7 +12034,7 @@ impl FreshTableBatch<'_> {
                 LIST_COLD_KIND[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let cross_frame = is_buf || matches!(view, View::Shader(..) | View::Unordered(..));
-            let listed = Listed {
+            let mut listed = Listed {
                 kind: crate::draw::view_kind(&view),
                 texture,
                 is_buffer_srv: is_buf && is_buffer_srv_view(&view),
@@ -12061,6 +12067,7 @@ impl FreshTableBatch<'_> {
             } else {
                 self.host.keep_ref_batched(index, kept_ref, retired);
             }
+            on_hit(&view, buf_copy.as_ref(), &mut listed, false);
             views.made.insert(
                 words,
                 ListView {
@@ -12077,7 +12084,7 @@ impl FreshTableBatch<'_> {
                     listed,
                 },
             );
-            ListedOutcome::Hit(listed, false)
+            ListedOutcome::Hit
         })
     }
 
@@ -12175,17 +12182,6 @@ impl Drop for FreshTableBatch<'_> {
     fn drop(&mut self) {
         self.flush();
     }
-}
-
-/// Notes what is known of the record `words` in `recording`.
-pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
-    LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
-        {
-            made.listed = listed;
-        }
-    });
 }
 
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:
@@ -12323,14 +12319,14 @@ mod zero_alloc_tests {
     }
 
     #[test]
-    fn list_views_generation_groups_eight_frames_and_invalidates_on_bump() {
-        let g0 = list_views_generation(8);
-        let g1 = list_views_generation(15);
-        let g2 = list_views_generation(16);
+    fn list_views_generation_groups_thirty_two_frames_and_invalidates_on_bump() {
+        let g0 = list_views_generation(32);
+        let g1 = list_views_generation(63);
+        let g2 = list_views_generation(64);
         assert_eq!(g0, g1);
         assert_ne!(g1, g2);
         invalidate_list_views();
-        assert_ne!(list_views_generation(8), g0);
+        assert_ne!(list_views_generation(32), g0);
     }
 }
 

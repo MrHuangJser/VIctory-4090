@@ -1430,59 +1430,141 @@ pub(crate) fn first() -> bool {
     *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
 }
 
+/// Persistent zero-allocation handoff slot between `victory-submit` and
+/// `victory-ask` for [`ask_first`]. Avoids per-submission `mpsc`, `Box`,
+/// `Arc<(Mutex, Condvar)>`, and `Vec` allocations, and uses bounded spinning
+/// before parking so short submissions avoid kernel scheduler wakeup latency.
+struct AskSlot {
+    state: Mutex<Vec<(usize, usize)>>,
+    req_cv: Condvar,
+    done_cv: Condvar,
+    req_seq: std::sync::atomic::AtomicU64,
+    done_seq: std::sync::atomic::AtomicU64,
+    worker_parked: std::sync::atomic::AtomicBool,
+    waiter_parked: std::sync::atomic::AtomicBool,
+}
+
+impl AskSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(Vec::new()),
+            req_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+            req_seq: std::sync::atomic::AtomicU64::new(0),
+            done_seq: std::sync::atomic::AtomicU64::new(0),
+            worker_parked: std::sync::atomic::AtomicBool::new(false),
+            waiter_parked: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn wait_for(&self, target: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if target == 0 || self.done_seq.load(SeqCst) >= target {
+            return;
+        }
+        // `victory-submit` typically owns a dedicated core (`VICTORY_SUBMIT_CORE_ALONE=1`),
+        // so bounded spinning avoids Condvar sleep/wakeup latency (~50-80 us per submission).
+        let spin_us = crate::shadow::wait_spin().max(500);
+        crate::shadow::spin_for(spin_us, || self.done_seq.load(SeqCst) >= target);
+        if self.done_seq.load(SeqCst) >= target {
+            return;
+        }
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while self.done_seq.load(SeqCst) < target {
+            self.waiter_parked.store(true, SeqCst);
+            if self.done_seq.load(SeqCst) >= target {
+                self.waiter_parked.store(false, SeqCst);
+                break;
+            }
+            g = self.done_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            self.waiter_parked.store(false, SeqCst);
+        }
+    }
+}
+
+fn ask_slot() -> Option<&'static AskSlot> {
+    static SLOT: std::sync::OnceLock<Option<&'static AskSlot>> = std::sync::OnceLock::new();
+    *SLOT.get_or_init(|| {
+        let slot: &'static AskSlot = Box::leak(Box::new(AskSlot::new()));
+        let spawned = std::thread::Builder::new()
+            .name("victory-ask".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+                crate::cores::keep_on_fast_cores("victory-ask");
+                // (The submitting thread waits for it.)
+                let mut priority = crate::cores::Priority::new();
+                let mut work_ranges: Vec<(usize, usize)> = Vec::new();
+                let mut seen = 0u64;
+                loop {
+                    // Brief hot spin for tight back-to-back submissions before parking.
+                    crate::shadow::spin_for(150, || slot.req_seq.load(Acquire) > seen);
+                    let target = {
+                        let mut g = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while slot.req_seq.load(Acquire) <= seen {
+                            slot.worker_parked.store(true, Relaxed);
+                            g = slot.req_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                        slot.worker_parked.store(false, Relaxed);
+                        let target = slot.req_seq.load(Acquire);
+                        std::mem::swap(&mut work_ranges, &mut *g);
+                        target
+                    };
+                    priority.keep();
+                    // (However it ends, the submission that waits goes on: where no
+                    // asking stands it makes its own.)
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&work_ranges)));
+                    seen = target;
+                    slot.done_seq.store(target, SeqCst);
+                    if slot.waiter_parked.load(SeqCst) {
+                        let _g = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                        slot.done_cv.notify_all();
+                    }
+                }
+            })
+            .is_ok();
+        spawned.then_some(slot)
+    })
+}
+
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
-pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
+pub(crate) struct AskedFirst(u64);
 
 impl AskedFirst {
     /// Until that asking is made (or has given up: [`ask_more`] finds out).
     pub(crate) fn wait(self) {
-        let done = &*self.0;
-        let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
-        while !*made {
-            made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
+        if self.0 != 0
+            && let Some(slot) = ask_slot()
+        {
+            slot.wait_for(self.0);
         }
     }
 }
 
 /// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]);
 /// here and now if there is no such thread.
-pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
-    type Job = Box<dyn FnOnce() + Send>;
-    static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
-    let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
-    let told = done.clone();
-    let job: Job = Box::new(move || {
-        // (However it ends, the submission that waits goes on: where no
-        // asking stands it makes its own.)
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
-        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        told.1.notify_all();
-    });
-    let thread = THREAD.get_or_init(|| {
-        let (send, jobs) = std::sync::mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("victory-ask".into())
-            .spawn(move || {
-                crate::cores::keep_on_fast_cores("victory-ask");
-                // (The submitting thread waits for it.)
-                let mut priority = crate::cores::Priority::new();
-                jobs.into_iter().for_each(|job| {
-                    priority.keep();
-                    job()
-                })
-            })
-            .ok()
-            .map(|_| Mutex::new(send))
-    });
-    match thread {
-        Some(send) => {
-            if let Err(job) = send.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
-                (job.0)();
-            }
-        }
-        None => job(),
+pub(crate) fn ask_first(ranges: &[(usize, usize)]) -> AskedFirst {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let Some(slot) = ask_slot() else {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(ranges)));
+        return AskedFirst(0);
+    };
+    // Ensure any previous unawaited request finished consuming `slot.state` before reusing it.
+    let prev = slot.req_seq.load(Acquire);
+    if slot.done_seq.load(Acquire) < prev {
+        slot.wait_for(prev);
     }
-    AskedFirst(done)
+    let (target, wake) = {
+        let mut g = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.clear();
+        g.extend_from_slice(ranges);
+        let target = slot.req_seq.fetch_add(1, Release) + 1;
+        let wake = slot.worker_parked.load(Relaxed);
+        (target, wake)
+    };
+    if wake {
+        slot.req_cv.notify_one();
+    }
+    AskedFirst(target)
 }
 
 /// After [`ask_first`] was waited for: asks about what of `ranges` the
@@ -6266,7 +6348,7 @@ mod tests {
         let (p, q) = (fresh(), fresh());
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
-        ask_first(vec![(p, p + 4 * PAGE)]).wait();
+        ask_first(&[(p, p + 4 * PAGE)]).wait();
         assert!(journal().written.contains_key(&(p / PAGE + 1)), "the first asking did not note the page written");
         // SAFETY: committed pages of ours.
         unsafe { ((q + 2 * PAGE) as *mut u8).write_volatile(1) };
@@ -6274,7 +6356,7 @@ mod tests {
         assert!(journal().written.contains_key(&(q / PAGE + 2)), "the asking for more did not note the page written");
         ask_once_end();
         // An empty asking is waited for like any other.
-        ask_first(Vec::new()).wait();
+        ask_first(&[]).wait();
         ask_once_end();
         // SAFETY: our allocations.
         unsafe {

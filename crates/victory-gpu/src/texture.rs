@@ -2212,6 +2212,13 @@ impl Staging {
         (self.memory as usize, self.read)
     }
 
+    /// Whether [`Self::refresh`] queries the write watch for this staging buffer
+    /// (false for `once`-pinned textures whose bytes are taken only once).
+    #[inline]
+    pub(crate) fn asks_watch(&self) -> bool {
+        !self.once.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The title's level and the array slice of the staging buffer's part
     /// `i`.
     fn part(&self, i: usize) -> (u32, u32) {

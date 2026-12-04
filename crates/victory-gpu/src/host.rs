@@ -5405,9 +5405,24 @@ struct DeferredSummary {
     /// Pre-write `Step::Texture` stagings with their `(from, to)` title-memory span.
     textures: Vec<(std::sync::Arc<crate::texture::Staging>, usize, usize)>,
     /// Indices into `Deferred::copies` of every step other than `Step::Refresh`,
-    /// built in parallel during `HostList::close()` so `card_steps` and pre-write
+    /// built in parallel during `HostList::close()` so `card_steps` and
     /// `run_deferred` skip scanning ~35,000 `Step::Refresh` entries per frame.
     non_refresh: Vec<u32>,
+    /// Pre-coalesced `(span_idx, from, to)` for every `Step::Refresh` in this
+    /// list that occurs before any local `Copy`/`Placed`/`Run` and before any
+    /// local `GpuWrite` of the same shadow. Once `batch.post_write` is true in
+    /// `run_deferred`, calling `batch.add` once per unique `hoist_spans` entry
+    /// replaces scanning thousands of individual `Step::Refresh` steps.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    hoist_spans: Vec<(usize, usize, usize)>,
+    /// Populated only when `has_local_post_refresh` is true: exact indices in
+    /// order of all non-refresh steps plus only those `Step::Refresh` steps
+    /// blocked by an earlier local `Copy`/`Placed`/`Run` or same-shadow
+    /// `GpuWrite`.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    post_steps: Vec<u32>,
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    has_local_post_refresh: bool,
     has_copy: bool,
     has_placed: bool,
     has_run: bool,
@@ -5464,6 +5479,9 @@ impl Deferred {
                 title_writes: Vec::new(),
                 textures: Vec::new(),
                 non_refresh: Vec::new(),
+                hoist_spans: Vec::new(),
+                post_steps: Vec::new(),
+                has_local_post_refresh: false,
                 has_copy: false,
                 has_placed: false,
                 has_run: false,
@@ -5473,12 +5491,15 @@ impl Deferred {
         }
         let mut at_map: ByCopy<usize> = ByCopy::default();
         let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, usize, usize, bool)> = Vec::new();
+        let mut hoist_bounds: Vec<(usize, usize)> = Vec::new();
         let mut gpu_writes_set: ByCopy<()> = ByCopy::default();
         let mut gpu_writes: Vec<usize> = Vec::new();
         let mut title_writes: Vec<(usize, usize)> = Vec::new();
         let mut textures_seen: ByCopy<()> = ByCopy::default();
         let mut textures: Vec<(std::sync::Arc<crate::texture::Staging>, usize, usize)> = Vec::new();
         let mut non_refresh: Vec<u32> = Vec::new();
+        let mut post_steps: Vec<u32> = Vec::new();
+        let mut has_local_post_refresh = false;
         let mut has_copy = false;
         let mut has_placed = false;
         let mut has_run = false;
@@ -5498,6 +5519,7 @@ impl Deferred {
                                 let i = spans.len();
                                 v.insert(i);
                                 spans.push((shadow.clone(), from, to, usize::MAX, 0, gpu_writes_set.contains_key(&key)));
+                                hoist_bounds.push((usize::MAX, 0));
                                 i
                             }
                         }
@@ -5514,10 +5536,28 @@ impl Deferred {
                             s.4 = s.4.max(to);
                         }
                     }
+                    // A `Step::Refresh` is safe to hoist to the start of this
+                    // list iff no local `Copy`/`Placed`/`Run` (which can write
+                    // title memory or 64 KiB aliases and flush all refreshes)
+                    // and no local `GpuWrite` to this same shadow preceded it.
+                    if has_copy || has_placed || has_run || gpu_writes_set.contains_key(&key) {
+                        if !has_local_post_refresh {
+                            has_local_post_refresh = true;
+                            post_steps = non_refresh.clone();
+                        }
+                        post_steps.push(step_idx as u32);
+                    } else {
+                        let hb = &mut hoist_bounds[idx];
+                        hb.0 = hb.0.min(from);
+                        hb.1 = hb.1.max(to);
+                    }
                 }
                 Step::GpuWrite(shadow, ..) => {
                     pure_refresh = false;
                     non_refresh.push(step_idx as u32);
+                    if has_local_post_refresh {
+                        post_steps.push(step_idx as u32);
+                    }
                     let key = std::sync::Arc::as_ptr(shadow) as usize;
                     if let Some(&idx) = at_map.get(&key) {
                         spans[idx].5 = true;
@@ -5530,6 +5570,9 @@ impl Deferred {
                     pure_refresh = false;
                     has_copy = true;
                     non_refresh.push(step_idx as u32);
+                    if has_local_post_refresh {
+                        post_steps.push(step_idx as u32);
+                    }
                     if len > 0 && !has_run {
                         title_writes.push((dst, dst.saturating_add(len)));
                     }
@@ -5538,6 +5581,9 @@ impl Deferred {
                     pure_refresh = false;
                     has_placed = true;
                     non_refresh.push(step_idx as u32);
+                    if has_local_post_refresh {
+                        post_steps.push(step_idx as u32);
+                    }
                     if !has_run && p.len > 0 {
                         title_writes.push((p.dst, p.dst.saturating_add(p.len)));
                     }
@@ -5546,10 +5592,16 @@ impl Deferred {
                     pure_refresh = false;
                     has_run = true;
                     non_refresh.push(step_idx as u32);
+                    if has_local_post_refresh {
+                        post_steps.push(step_idx as u32);
+                    }
                 }
                 Step::Texture(staging) => {
                     pure_refresh = false;
                     non_refresh.push(step_idx as u32);
+                    if has_local_post_refresh {
+                        post_steps.push(step_idx as u32);
+                    }
                     if !has_run {
                         let key = std::sync::Arc::as_ptr(staging) as usize;
                         if textures_seen.insert(key, ()).is_none() {
@@ -5564,9 +5616,18 @@ impl Deferred {
                 _ => {
                     pure_refresh = false;
                     non_refresh.push(step_idx as u32);
+                    if has_local_post_refresh {
+                        post_steps.push(step_idx as u32);
+                    }
                 }
             }
         }
+        let hoist_spans: Vec<(usize, usize, usize)> = hoist_bounds
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, (from, _))| from != usize::MAX)
+            .map(|(idx, (from, to))| (idx, from, to))
+            .collect();
         self.summary = Some(DeferredSummary {
             copies_len: self.copies.len(),
             spans,
@@ -5574,6 +5635,9 @@ impl Deferred {
             title_writes,
             textures,
             non_refresh,
+            hoist_spans,
+            post_steps,
+            has_local_post_refresh,
             has_copy,
             has_placed,
             has_run,
@@ -11520,11 +11584,15 @@ impl Host {
         // below; it is waited for where it was made before.
         let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
             batch.copy_spans(runs, parts);
-            let Batch { spans, ranges, .. } = &mut batch;
+            let Batch { spans, ranges, pre_front_due, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            ranges.extend(pre_front_due.iter().filter(|t| t.asks_watch()).filter_map(|t| {
+                let (at, len) = t.memory();
+                (len > 0).then(|| (at, at.saturating_add(len)))
+            }));
             SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
-            let first = crate::watch::ask_first(batch.ranges.clone());
+            let first = crate::watch::ask_first(&batch.ranges);
             ahead.part(0);
             first
         });
@@ -11696,9 +11764,13 @@ impl Host {
                 }
             } else {
                 batch.copy_spans(runs, &parts);
-                let Batch { spans, ranges, .. } = &mut batch;
+                let Batch { spans, ranges, pre_front_due, .. } = &mut batch;
                 ranges.clear();
                 ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+                ranges.extend(pre_front_due.iter().filter(|t| t.asks_watch()).filter_map(|t| {
+                    let (at, len) = t.memory();
+                    (len > 0).then(|| (at, at.saturating_add(len)))
+                }));
             }
             if behind && cross::on() {
                 cross_plan = cross::plan(&batch, runs);
@@ -15435,9 +15507,11 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
-        let mut resume_from: usize = 0;
         let mut run_one = |i: usize, step: &Step, batch: &mut Batch| {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
+                if matches!(step, Step::Copy(..)) {
+                    batch.post_write = true;
+                }
                 return;
             }
             let (started, copied) = match step {
@@ -15589,30 +15663,37 @@ impl HostList {
             us += started.elapsed();
             bytes += copied as u64;
         };
-        // While `batch.front && !batch.post_write`, every `Step::Refresh` up to
-        // the first write step was already brought up to date by `refresh_front`,
-        // so walk only `summary.non_refresh` until a write flips `post_write`.
+        // Use the precomputed summary built during `HostList::close`:
+        // - Before any write in the submission (`batch.front && !batch.post_write`),
+        //   every `hoist_spans` refresh is already covered by `batch.ahead`.
+        // - Once `batch.post_write` is true (or without `refresh_front`), emit
+        //   one coalesced `batch.add` per unique `hoist_spans` shadow instead of
+        //   scanning thousands of individual `Step::Refresh` entries, then run
+        //   only `non_refresh` (or `post_steps` when this list has refreshes
+        //   blocked by a local `Copy`/`Placed`/`Run` or same-shadow `GpuWrite`).
         #[cfg(not(feature = "diagnostics"))]
-        let fast_indices = if batch.front && !batch.post_write {
-            def.non_refresh_fast()
-        } else {
-            None
-        };
+        let summary = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len());
         #[cfg(feature = "diagnostics")]
-        let fast_indices: Option<&[u32]> = None;
-        if let Some(indices) = fast_indices {
-            resume_from = def.copies.len();
-            for &idx_u32 in indices {
-                let i = idx_u32 as usize;
-                run_one(i, &def.copies[i], batch);
-                if batch.post_write {
-                    resume_from = i + 1;
-                    break;
+        let summary: Option<&DeferredSummary> = None;
+        if let Some(s) = summary {
+            if !batch.front || batch.post_write {
+                for &(span_idx, from, to) in &s.hoist_spans {
+                    batch.add(&s.spans[span_idx].0, from, to - from);
                 }
             }
-        }
-        for (off, step) in def.copies[resume_from..].iter().enumerate() {
-            run_one(resume_from + off, step, batch);
+            let steps = if s.has_local_post_refresh {
+                s.post_steps.as_slice()
+            } else {
+                s.non_refresh.as_slice()
+            };
+            for &idx_u32 in steps {
+                let i = idx_u32 as usize;
+                run_one(i, &def.copies[i], batch);
+            }
+        } else {
+            for (i, step) in def.copies.iter().enumerate() {
+                run_one(i, step, batch);
+            }
         }
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
@@ -22290,6 +22371,60 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // and with overlapping shader writes still in `line.written` -> None.
         assert_eq!(late_met_in(&in_hand, std::iter::empty(), &[], &wait), Some(true));
         assert_eq!(late_met_in(&in_hand, std::iter::empty(), &[(addr, addr + 4)], &wait), None);
+    }
+
+    #[test]
+    fn deferred_summary_hoist_spans_and_post_steps_match_write_order() {
+        use super::{Deferred, Step};
+        use crate::shadow::Shadow;
+
+        let mut buf_a = vec![0u8; 4096];
+        let mut buf_b = vec![0u8; 4096];
+        let a = Shadow::unbacked(0x10000, buf_a.as_mut_ptr(), 4096, false);
+        let b = Shadow::unbacked(0x20000, buf_b.as_mut_ptr(), 4096, false);
+
+        // Case 1: Only pre-write refreshes + GpuWrite(A) + Refresh(B) (B != A).
+        // Neither refresh is locally blocked -> `has_local_post_refresh == false`,
+        // `post_steps` is empty, `hoist_spans` coalesces A and B.
+        let mut d1 = Deferred::default();
+        d1.copies.push(Step::Refresh(a.clone(), 0x10000, 64));
+        d1.copies.push(Step::Refresh(a.clone(), 0x10100, 64));
+        d1.copies.push(Step::GpuWrite(a.clone(), 0x10000, 128));
+        d1.copies.push(Step::Refresh(b.clone(), 0x20000, 64));
+        d1.copies.push(Step::Refresh(b.clone(), 0x20200, 64));
+        d1.build_summary();
+        let s1 = d1.summary.as_ref().unwrap();
+        assert!(!s1.has_local_post_refresh);
+        assert!(s1.post_steps.is_empty());
+        assert_eq!(s1.non_refresh, vec![2]);
+        assert_eq!(s1.hoist_spans, vec![(0, 0x10000, 0x10140), (1, 0x20000, 0x20240)]);
+
+        // Case 2: Refresh(A) -> GpuWrite(A) -> Refresh(A) -> Refresh(B).
+        // Second Refresh(A) is blocked by local GpuWrite(A); Refresh(B) is not.
+        let mut d2 = Deferred::default();
+        d2.copies.push(Step::Refresh(a.clone(), 0x10000, 64));
+        d2.copies.push(Step::GpuWrite(a.clone(), 0x10000, 64));
+        d2.copies.push(Step::Refresh(a.clone(), 0x10040, 64));
+        d2.copies.push(Step::Refresh(b.clone(), 0x20000, 64));
+        d2.build_summary();
+        let s2 = d2.summary.as_ref().unwrap();
+        assert!(s2.has_local_post_refresh);
+        assert_eq!(s2.non_refresh, vec![1]);
+        assert_eq!(s2.post_steps, vec![1, 2]);
+        assert_eq!(s2.hoist_spans, vec![(0, 0x10000, 0x10040), (1, 0x20000, 0x20040)]);
+
+        // Case 3: Refresh(A) -> Copy -> Refresh(B) (even non-overlapping B might
+        // alias a 64 KiB physical page, so Copy blocks all later refreshes).
+        let mut d3 = Deferred::default();
+        d3.copies.push(Step::Refresh(a.clone(), 0x10000, 64));
+        d3.copies.push(Step::Copy(0x30000, 0x40000, 64));
+        d3.copies.push(Step::Refresh(b.clone(), 0x20000, 64));
+        d3.build_summary();
+        let s3 = d3.summary.as_ref().unwrap();
+        assert!(s3.has_local_post_refresh);
+        assert_eq!(s3.non_refresh, vec![1]);
+        assert_eq!(s3.post_steps, vec![1, 2]);
+        assert_eq!(s3.hoist_spans, vec![(0, 0x10000, 0x10040)]);
     }
 }
 

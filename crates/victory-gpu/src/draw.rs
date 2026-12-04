@@ -6142,6 +6142,13 @@ impl State {
             };
             let heap_key = (std::ptr::from_ref(heap) as usize, key);
             let shared_shard = SharedTables::shard_of(key.2);
+            let (dyn_buf_writes, dyn_img_writes) = if !selected.is_empty() {
+                group.dynamic_uav_writes(written)
+            } else {
+                (false, false)
+            };
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("tables.key", &mut mark);
             if shared_tables()
                 && !self.fresh_tables.contains_key(&key)
                 && let Some(first) = SharedTables::find(heap_key, host.id())
@@ -6152,13 +6159,6 @@ impl State {
                 self.shared.push((heap_key.0, host.id(), first, shared_shard));
                 self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             }
-            let (dyn_buf_writes, dyn_img_writes) = if !selected.is_empty() {
-                group.dynamic_uav_writes(written)
-            } else {
-                (false, false)
-            };
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::stage("tables.key", &mut mark);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 if prof {
                     TABLES_PROF_N[1].fetch_add(1, Ordering::Relaxed);
@@ -6390,6 +6390,7 @@ impl State {
             let mut stage_cold_ns = 0u64;
             let mut rd_run_ns = 0u64;
             let mut tabled_ns = 0u64;
+            let tabled_reread = crate::descriptor::host::tabled_reread();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -6403,8 +6404,12 @@ impl State {
                 let direct_view = if list_views
                     && let Some(words) = crate::descriptor::record_at(at)
                 {
-                    match batch.stage_listed(recording, words, index, &mut retired) {
-                        crate::descriptor::host::ListedOutcome::Hit(mut listed, hit) => {
+                    let outcome = batch.stage_listed_with(
+                        recording,
+                        words,
+                        index,
+                        &mut retired,
+                        |view, buf_copy, listed, hit| {
                             if let Some(t) = slot_t {
                                 let ns = t.elapsed().as_nanos() as u64;
                                 if hit {
@@ -6418,7 +6423,6 @@ impl State {
                                 .entry(k)
                                 .map(|u| u.kind)
                                 .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
-                            let mut tabled_changed = false;
                             if let Some(kind) = kind {
                                 let tested = TESTED_DEPTH.get();
                                 let buf_epoch = if kind == ResourceType::Srv && listed.is_buffer_srv {
@@ -6461,37 +6465,22 @@ impl State {
                                         }
                                         let _ = crate::residency::take_staging_deferred();
                                         TESTED_DEPTH.set((tested.0, false));
-                                        let _ = crate::descriptor::host::with_listed_entry(
-                                            words,
-                                            |view, buf_copy, entry| {
-                                                readable_listed_uav(
-                                                    list,
-                                                    kind,
-                                                    view,
-                                                    buf_copy,
-                                                    bw,
-                                                    iw,
+                                        readable_listed_uav(list, kind, view, buf_copy, bw, iw);
+                                        let depth = TESTED_DEPTH.get().1;
+                                        TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                        if !crate::residency::take_staging_deferred() {
+                                            if kind == ResourceType::Srv && listed.is_buffer_srv {
+                                                listed.ready_buf = list.write_epoch().wrapping_add(
+                                                    crate::shadow::GROWN[0]
+                                                        .load(Ordering::Relaxed)
+                                                        .rotate_left(32),
                                                 );
-                                                let depth = TESTED_DEPTH.get().1;
-                                                TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                                                if !crate::residency::take_staging_deferred() {
-                                                    if kind == ResourceType::Srv && entry.is_buffer_srv {
-                                                        entry.ready_buf = list.write_epoch().wrapping_add(
-                                                            crate::shadow::GROWN[0]
-                                                                .load(Ordering::Relaxed)
-                                                                .rotate_left(32),
-                                                        );
-                                                    } else if kind == ResourceType::Srv {
-                                                        entry.ready = (ready_epoch(), tested.0, depth);
-                                                    } else if kind == ResourceType::Uav
-                                                        && crate::host::declare_once()
-                                                    {
-                                                        entry.ready_uav = (ready_epoch(), bw, iw);
-                                                    }
-                                                }
-                                                listed = *entry;
-                                            },
-                                        );
+                                            } else if kind == ResourceType::Srv {
+                                                listed.ready = (ready_epoch(), tested.0, depth);
+                                            } else if kind == ResourceType::Uav && crate::host::declare_once() {
+                                                listed.ready_uav = (ready_epoch(), bw, iw);
+                                            }
+                                        }
                                         if let Some(rt) = rd_t {
                                             rd_run_ns += rt.elapsed().as_nanos() as u64;
                                         }
@@ -6505,14 +6494,13 @@ impl State {
                                 && listed.texture
                                 && (listed.tabled_rec != recording
                                     || listed.tabled != Some((title + k, kind.is_some()))
-                                    || (crate::descriptor::host::tabled_reread()
+                                    || (tabled_reread
                                         && kind.is_some()
                                         && host.texture_slot_queued(title + k)))
                             {
                                 let tb_t = prof.then(std::time::Instant::now);
                                 listed.tabled = Some((title + k, kind.is_some()));
                                 listed.tabled_rec = recording;
-                                tabled_changed = true;
                                 host.texture_slot_tabled(title + k, kind.is_some());
                                 if kind.is_some() {
                                     host.mirror_after(list, title + k, at);
@@ -6521,9 +6509,10 @@ impl State {
                                     tabled_ns += tt.elapsed().as_nanos() as u64;
                                 }
                             }
-                            if tabled_changed {
-                                crate::descriptor::host::note_listed(recording, words, listed);
-                            }
+                        },
+                    );
+                    match outcome {
+                        crate::descriptor::host::ListedOutcome::Hit => {
                             if let Some(t) = slot_t {
                                 listed_ns += t.elapsed().as_nanos() as u64;
                             }
