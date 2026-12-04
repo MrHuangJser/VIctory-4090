@@ -405,15 +405,19 @@ impl Module {
                 }
             }
             let mut post_changed = false;
-            if passes & REUSE != 0 {
-                post_changed |= self.hoist_handles();
-            }
-            if passes & LOADS != 0 {
-                post_changed |= self.coalesce_raw_buffer_loads();
-            }
-            if post_changed {
+            if passes & REUSE != 0 && self.hoist_handles() {
+                post_changed = true;
                 let _ = self.merge(passes);
             }
+            if passes & (FOLD | REUSE) == (FOLD | REUSE) && self.fuse_guarded_diamonds() {
+                post_changed = true;
+                let _ = self.merge(passes);
+            }
+            if passes & LOADS != 0 && self.coalesce_raw_buffer_loads() {
+                post_changed = true;
+                let _ = self.merge(passes);
+            }
+            let _ = post_changed;
             if passes & (FOLD | FACTS) == (FOLD | FACTS) && self.rebranch_guarded_clusters() {
                 let _ = self.merge(passes);
                 let _ = self.prune();
@@ -3131,6 +3135,86 @@ impl Module {
         }
     }
 
+    /// If `handle` is an immutable translator-managed root SRV in
+    /// `ROOT_CBV_SPACE` (`SLOT_STRIDES`, `SLOT_TABLE_STRIDES`, `SLOT_MEMORY`,
+    /// or `SLOT_VIEW_ADDRESSES`), returns its root register slot.
+    fn immutable_root_srv_slot(&self, mut handle: V) -> Option<u8> {
+        use super::super::shader::{
+            ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES,
+        };
+        if let V::Inst(hi) = handle
+            && let Op::Call(f, args) = &self.insts[hi as usize].op
+            && self.funcs[*f as usize].name == "dx.op.annotateHandle"
+            && args.len() >= 2
+        {
+            handle = args[1];
+        }
+        let V::Inst(ci) = handle else { return None };
+        let Op::Call(f, args) = &self.insts[ci as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize].name != "dx.op.createHandleFromBinding" || args.len() < 2 {
+            return None;
+        }
+        let V::Const(bind_id) = args[1] else {
+            return None;
+        };
+        let Const::Aggregate(fields) = &self.consts[bind_id as usize].1 else {
+            return None;
+        };
+        if fields.len() != 4 {
+            return None;
+        }
+        let (_, lower) = self.int_k(V::Const(fields[0]))?;
+        let (_, upper) = self.int_k(V::Const(fields[1]))?;
+        let (_, space) = self.int_k(V::Const(fields[2]))?;
+        let (_, class) = self.int_k(V::Const(fields[3]))?;
+        if lower != upper || space != u64::from(ROOT_CBV_SPACE) || class != 0 {
+            return None;
+        }
+        let slot = u8::try_from(lower).ok()?;
+        matches!(
+            slot,
+            SLOT_STRIDES | SLOT_TABLE_STRIDES | SLOT_MEMORY | SLOT_VIEW_ADDRESSES
+        )
+        .then_some(slot)
+    }
+
+    /// True when instruction `i` is a `dx.op.rawBufferLoad.*` from an immutable
+    /// translator-managed root SRV (`SLOT_STRIDES`, `SLOT_TABLE_STRIDES`,
+    /// `SLOT_MEMORY`, or `SLOT_VIEW_ADDRESSES`).
+    fn is_immutable_root_srv_load(&self, i: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.")
+            && args.len() >= 2
+            && self.immutable_root_srv_slot(args[1]).is_some()
+    }
+
+    /// True when instruction `i` is a provably in-bounds `dx.op.rawBufferLoad.*`
+    /// from an immutable translator-managed root SRV, safe to hoist out of loops.
+    fn is_hoistable_root_srv_load(&self, i: u32) -> bool {
+        use super::super::shader::{
+            MEMORY_PAGES, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES,
+        };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") || args.len() < 3 {
+            return false;
+        }
+        let Some(slot) = self.immutable_root_srv_slot(args[1]) else {
+            return false;
+        };
+        let limit = match slot {
+            SLOT_STRIDES | SLOT_TABLE_STRIDES => SLOT_STRIDES_COUNT * 4,
+            SLOT_MEMORY => MEMORY_PAGES * 8,
+            _ => return false,
+        };
+        self.max_u32_bound(args[2], 8) < limit
+    }
+
     /// What kind of instruction `i` is for merging.
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
@@ -3158,7 +3242,13 @@ impl Module {
                 Effect::Writes
             }
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => {
+                if self.is_immutable_root_srv_load(i) {
+                    Effect::Pure
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
     }
 
@@ -3728,7 +3818,7 @@ impl Module {
                     m.int_bits(inst.ty).is_some()
                         && !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem)
                 }
-                Op::Cast(..) | Op::Extract(..) => true,
+                Op::Cast(..) | Op::Extract(..) | Op::Cmp(..) | Op::Select(..) => true,
                 Op::Call(f, args) => {
                     let name = m.funcs[*f as usize].name.as_str();
                     if matches!(
@@ -3737,6 +3827,7 @@ impl Module {
                             | "dx.op.createHandleFromBinding"
                             | "dx.op.annotateHandle"
                     ) || name.starts_with("dx.op.cbufferLoadLegacy")
+                        || m.is_hoistable_root_srv_load(i)
                     {
                         true
                     } else if name == "dx.op.binary.i32" && args.len() == 3 {
@@ -3751,7 +3842,9 @@ impl Module {
         };
 
         // Find top-level loop handle roots (`annotateHandle`, or `createHandleFrom*`
-        // not solely feeding an `annotateHandle` in a cycle block) inside cycles.
+        // not solely feeding an `annotateHandle` in a cycle block) and hoistable
+        // immutable root SRV loads (`SLOT_STRIDES`, `SLOT_TABLE_STRIDES`, `SLOT_MEMORY`)
+        // inside cycles.
         let mut fed_to_annotate = vec![false; n_insts];
         for &b in &tree.order {
             if !on_cycle[b] {
@@ -3766,19 +3859,39 @@ impl Module {
                 }
             }
         }
-        let mut loop_roots: Vec<(u32, usize)> = Vec::new();
+        // `(inst_id, block, is_srv_load)`
+        let mut loop_roots: Vec<(u32, usize, bool)> = Vec::new();
         for &b in &tree.order {
             if !on_cycle[b] {
                 continue;
             }
             for &i in &self.blocks[b].body {
                 if is_handle_op(self, i) && !fed_to_annotate[i as usize] {
-                    loop_roots.push((i, b));
+                    loop_roots.push((i, b, false));
+                } else if self.is_hoistable_root_srv_load(i) {
+                    loop_roots.push((i, b, true));
                 }
             }
         }
         if loop_roots.is_empty() {
             return false;
+        }
+
+        // In-cycle user lists so hoisted `SLOT_STRIDES` loads can cascade their tiny
+        // `Extract -> Bitcast -> And -> Cmp` (`stride`, `is_buffer`, `is_cbv`) chain
+        // into the same preheader (shrinking loop live ranges to 1-bit predicates).
+        let mut cycle_users: Vec<Vec<u32>> = vec![Vec::new(); n_insts];
+        for &b in &tree.order {
+            if !on_cycle[b] {
+                continue;
+            }
+            for &i in &self.blocks[b].body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        cycle_users[u as usize].push(i);
+                    }
+                });
+            }
         }
 
         let mut dom_depth = vec![0usize; self.blocks.len()];
@@ -3787,11 +3900,13 @@ impl Module {
         }
 
         const MAX_HOISTED_HANDLES_PER_PREHEADER: usize = 4;
-        let mut hoisted_per_target = vec![0usize; self.blocks.len()];
+        const MAX_HOISTED_SRV_LOADS_PER_PREHEADER: usize = 6;
+        let mut hoisted_handles_per_target = vec![0usize; self.blocks.len()];
+        let mut hoisted_loads_per_target = vec![0usize; self.blocks.len()];
         let mut moved = vec![false; n_insts];
         let mut any_changed = false;
 
-        for (root, root_b) in loop_roots {
+        for (root, root_b, is_srv_load) in loop_roots {
             if moved[root as usize] {
                 continue;
             }
@@ -3840,7 +3955,11 @@ impl Module {
             if on_cycle[target] || !tree.dominates(req_dom, target) {
                 continue;
             }
-            if hoisted_per_target[target] >= MAX_HOISTED_HANDLES_PER_PREHEADER {
+            if is_srv_load {
+                if hoisted_loads_per_target[target] >= MAX_HOISTED_SRV_LOADS_PER_PREHEADER {
+                    continue;
+                }
+            } else if hoisted_handles_per_target[target] >= MAX_HOISTED_HANDLES_PER_PREHEADER {
                 continue;
             }
             // Verify every instruction in `slice` is dominated by `target` (or already moved).
@@ -3860,12 +3979,502 @@ impl Module {
                     any_changed = true;
                 }
             }
-            hoisted_per_target[target] += 1;
+            if is_srv_load {
+                hoisted_loads_per_target[target] += 1;
+                // Cascade pure in-cycle bit-decode consumers (`Extract`, `Cast`, `And`, `Cmp`)
+                // whose operands all dominate `target` (e.g. `stride`, `is_buffer`, `is_cbv`).
+                let mut fwd: Vec<u32> = vec![root];
+                let mut cascaded = 0usize;
+                while let Some(def) = fwd.pop() {
+                    if cascaded >= 12 {
+                        break;
+                    }
+                    for &u in &cycle_users[def as usize] {
+                        if cascaded >= 12 {
+                            break;
+                        }
+                        if moved[u as usize] || is_phi[u as usize] {
+                            continue;
+                        }
+                        let db = def_block[u as usize];
+                        if db == usize::MAX || !on_cycle[db] || !tree.dominates(target, db) {
+                            continue;
+                        }
+                        let inst = &self.insts[u as usize];
+                        let cascade_ok = match &inst.op {
+                            Op::Extract(..) | Op::Cast(..) | Op::Cmp(..) => true,
+                            Op::Bin(op, ..) => {
+                                self.int_bits(inst.ty).is_some()
+                                    && matches!(op, Bin::And | Bin::Or | Bin::Xor | Bin::LShr)
+                            }
+                            _ => false,
+                        };
+                        if !cascade_ok {
+                            continue;
+                        }
+                        let mut ops_ready = true;
+                        for_each_operand(&inst.op, |v| {
+                            if let V::Inst(op_u) = v {
+                                let odb = def_block[op_u as usize];
+                                if odb == usize::MAX
+                                    || on_cycle[odb]
+                                    || !tree.dominates(odb, target)
+                                {
+                                    ops_ready = false;
+                                }
+                            }
+                        });
+                        if ops_ready {
+                            moved[u as usize] = true;
+                            self.blocks[target].body.push(u);
+                            def_block[u as usize] = target;
+                            cascaded += 1;
+                            fwd.push(u);
+                        }
+                    }
+                }
+            } else {
+                hoisted_handles_per_target[target] += 1;
+            }
         }
         if any_changed {
             for &b in &tree.order {
                 if on_cycle[b] {
                     self.blocks[b].body.retain(|&i| !moved[i as usize]);
+                }
+            }
+        }
+        any_changed
+    }
+
+    /// Fuses consecutive same-condition guarded diamonds:
+    /// - 2-way: `if (c) { T1 } ; mid ; if (c) { T2 }` -> `if (c) { T1; T2 }`
+    /// - 3-way: `if (c1) { T1 } else if (c2) { M1 } ; mid ; if (c1) { T2 } else if (c2) { M2 }`
+    ///   -> `if (c1) { T1; T2 } else if (c2) { M1; M2 }`
+    ///
+    /// Eliminates back-to-back branches/joins across dynamic `ResourceHeap` buffer
+    /// loads and exposes adjacent scalar `rawBufferLoad` / `cbufferLoadLegacy` calls
+    /// to CSE and [`Self::coalesce_raw_buffer_loads`].
+    fn fuse_guarded_diamonds(&mut self) -> bool {
+        if self.blocks.len() < 4 {
+            return false;
+        }
+        let effects = self.effects();
+        let reached = self.reached();
+        let n_blocks = self.blocks.len();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+        for (b, &r) in reached.iter().enumerate() {
+            if !r {
+                continue;
+            }
+            for &s in successors(self.blocks[b].term).iter() {
+                preds[s].push(b);
+            }
+        }
+        let arm_safe = |m: &Self, b: usize| -> bool {
+            m.blocks[b].phis.is_empty()
+                && m.blocks[b].body.iter().all(|&i| match &m.insts[i as usize].op {
+                    Op::VolatileLoad(..) => false,
+                    Op::Call(f, _) => {
+                        if effects[*f as usize] == Effect::Lanes {
+                            return false;
+                        }
+                        let name = m.funcs[*f as usize].name.as_str();
+                        name != "dx.op.barrier"
+                            && name != "dx.op.discard"
+                            && !name.starts_with("dx.op.rayQuery_")
+                            && name != "dx.op.allocateRayQuery"
+                    }
+                    _ => true,
+                })
+        };
+        let is_pure_movable = |m: &Self, i: u32| -> bool {
+            let inst = &m.insts[i as usize];
+            match &inst.op {
+                Op::Bin(op, ..) => !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem),
+                Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => true,
+                Op::Call(..) => m.class(&effects, i) == Effect::Pure,
+                _ => false,
+            }
+        };
+        let has_exact_preds_2 = |ps: &[usize], x: usize, y: usize| -> bool {
+            ps.len() == 2 && ((ps[0] == x && ps[1] == y) || (ps[0] == y && ps[1] == x))
+        };
+        let has_exact_preds_3 = |ps: &[usize], x: usize, y: usize, z: usize| -> bool {
+            ps.len() == 3 && ps.contains(&x) && ps.contains(&y) && ps.contains(&z)
+        };
+        const MAX_FUSED_ARM_LEN: usize = 96;
+
+        let mut any_changed = false;
+        let mut dead = vec![false; n_blocks];
+        for a in 0..n_blocks {
+            if !reached[a] || dead[a] {
+                continue;
+            }
+            // Repeatedly fuse chains of consecutive diamonds starting at `a`.
+            loop {
+                // Try 2-way shape: `a: CondBr(c, t1, j1)`, `t1: Br(j1)`,
+                // `j1: CondBr(c, t2, j2)`, `t2: Br(j2)`.
+                let fused_2way = if let Some(Term::CondBr(c, t1, j1)) = self.blocks[a].term
+                    && matches!(c, V::Inst(_))
+                    && t1 != j1
+                    && t1 != a
+                    && j1 != a
+                    && !dead[t1]
+                    && !dead[j1]
+                    && preds[t1].len() == 1
+                    && preds[t1][0] == a
+                    && matches!(self.blocks[t1].term, Some(Term::Br(x)) if x == j1)
+                    && has_exact_preds_2(&preds[j1], a, t1)
+                    && let Some(Term::CondBr(c2, t2, j2)) = self.blocks[j1].term
+                    && c2 == c
+                    && t2 != j2
+                    && t2 != a
+                    && t2 != t1
+                    && t2 != j1
+                    && j2 != a
+                    && j2 != t1
+                    && j2 != j1
+                    && !dead[t2]
+                    && !dead[j2]
+                    && preds[t2].len() == 1
+                    && preds[t2][0] == j1
+                    && matches!(self.blocks[t2].term, Some(Term::Br(x)) if x == j2)
+                    && has_exact_preds_2(&preds[j2], j1, t2)
+                    && self.blocks[t1].body.len() + self.blocks[t2].body.len() <= MAX_FUSED_ARM_LEN
+                    && arm_safe(self, t1)
+                    && arm_safe(self, t2)
+                {
+                    let mut j1_phi_map: HashMap<u32, (V, V)> = HashMap::new();
+                    let mut phi_ok = true;
+                    for &p in &self.blocks[j1].phis {
+                        if let Op::Phi(inc) = &self.insts[p as usize].op
+                            && let (Some(&(vt, _)), Some(&(vd, _))) = (
+                                inc.iter().find(|&&(_, from)| from == t1),
+                                inc.iter().find(|&&(_, from)| from == a),
+                            )
+                        {
+                            j1_phi_map.insert(p, (vt, vd));
+                        } else {
+                            phi_ok = false;
+                            break;
+                        }
+                    }
+                    let mut hoist = Vec::new();
+                    let mut sink = Vec::new();
+                    let mut sunk_set: std::collections::HashSet<u32> = Default::default();
+                    let mut body_ok = phi_ok;
+                    if body_ok {
+                        for &id in &self.blocks[j1].body {
+                            if !is_pure_movable(self, id) {
+                                body_ok = false;
+                                break;
+                            }
+                            let mut depends_j1 = false;
+                            for_each_operand(&self.insts[id as usize].op, |v| {
+                                if let V::Inst(u) = v
+                                    && (j1_phi_map.contains_key(&u) || sunk_set.contains(&u))
+                                {
+                                    depends_j1 = true;
+                                }
+                            });
+                            if depends_j1 {
+                                sunk_set.insert(id);
+                                sink.push(id);
+                            } else {
+                                hoist.push(id);
+                            }
+                        }
+                    }
+                    // Reject if `t2` or `j2.phis` reads anything sunk from `j1.body`.
+                    if body_ok && !sunk_set.is_empty() {
+                        for &id in self.blocks[t2].body.iter().chain(&self.blocks[j2].phis) {
+                            for_each_operand(&self.insts[id as usize].op, |v| {
+                                if let V::Inst(u) = v && sunk_set.contains(&u) {
+                                    body_ok = false;
+                                }
+                            });
+                            if !body_ok {
+                                break;
+                            }
+                        }
+                    }
+                    if body_ok {
+                        let t2_body = std::mem::take(&mut self.blocks[t2].body);
+                        for &id in &t2_body {
+                            map_operands(&mut self.insts[id as usize].op, |v| match v {
+                                V::Inst(u) => j1_phi_map.get(&u).map_or(v, |&(vt, _)| vt),
+                                _ => v,
+                            });
+                        }
+                        self.blocks[a].body.extend_from_slice(&hoist);
+                        self.blocks[a].term = Some(Term::CondBr(c, t1, j2));
+                        self.blocks[t1].body.extend(t2_body);
+                        self.blocks[t1].term = Some(Term::Br(j2));
+                        for &p in &self.blocks[j2].phis {
+                            if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                                for (val, from) in inc.iter_mut() {
+                                    if *from == t2 {
+                                        *from = t1;
+                                        if let V::Inst(u) = *val
+                                            && let Some(&(vt, _)) = j1_phi_map.get(&u)
+                                        {
+                                            *val = vt;
+                                        }
+                                    } else if *from == j1 {
+                                        *from = a;
+                                        if let V::Inst(u) = *val
+                                            && let Some(&(_, vd)) = j1_phi_map.get(&u)
+                                        {
+                                            *val = vd;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let j1_phis = std::mem::take(&mut self.blocks[j1].phis);
+                        let old_j2_phis = std::mem::take(&mut self.blocks[j2].phis);
+                        self.blocks[j2].phis.extend(j1_phis);
+                        self.blocks[j2].phis.extend(old_j2_phis);
+                        if !sink.is_empty() {
+                            let old_j2_body = std::mem::take(&mut self.blocks[j2].body);
+                            self.blocks[j2].body.extend(sink);
+                            self.blocks[j2].body.extend(old_j2_body);
+                        }
+                        self.blocks[j1].body.clear();
+                        self.blocks[j1].term = None;
+                        self.blocks[t2].term = None;
+                        dead[j1] = true;
+                        dead[t2] = true;
+                        preds[j1].clear();
+                        preds[t2].clear();
+                        preds[j2] = vec![a, t1];
+                        any_changed = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if fused_2way {
+                    continue;
+                }
+
+                // Try 3-way `else if` shape:
+                // `a: CondBr(c1, t1, k1)`, `t1: Br(j1)`, `k1: CondBr(c2, m1, j1)`, `m1: Br(j1)`
+                // followed by `j1: CondBr(c1, t2, k2)`, `t2: Br(j2)`,
+                // `k2: CondBr(c2, m2, j2)`, `m2: Br(j2)`.
+                let fused_3way = if let Some(Term::CondBr(c1, t1, k1)) = self.blocks[a].term
+                    && matches!(c1, V::Inst(_))
+                    && t1 != k1
+                    && t1 != a
+                    && k1 != a
+                    && !dead[t1]
+                    && !dead[k1]
+                    && preds[t1].len() == 1
+                    && preds[t1][0] == a
+                    && preds[k1].len() == 1
+                    && preds[k1][0] == a
+                    && self.blocks[k1].phis.is_empty()
+                    && self.blocks[k1].body.is_empty()
+                    && let Some(Term::CondBr(c2, m1, j1)) = self.blocks[k1].term
+                    && matches!(c2, V::Inst(_))
+                    && m1 != j1
+                    && m1 != a
+                    && m1 != t1
+                    && m1 != k1
+                    && j1 != a
+                    && j1 != t1
+                    && j1 != k1
+                    && !dead[m1]
+                    && !dead[j1]
+                    && preds[m1].len() == 1
+                    && preds[m1][0] == k1
+                    && matches!(self.blocks[t1].term, Some(Term::Br(x)) if x == j1)
+                    && matches!(self.blocks[m1].term, Some(Term::Br(x)) if x == j1)
+                    && has_exact_preds_3(&preds[j1], t1, m1, k1)
+                    && let Some(Term::CondBr(c1b, t2, k2)) = self.blocks[j1].term
+                    && c1b == c1
+                    && t2 != k2
+                    && !dead[t2]
+                    && !dead[k2]
+                    && preds[t2].len() == 1
+                    && preds[t2][0] == j1
+                    && preds[k2].len() == 1
+                    && preds[k2][0] == j1
+                    && self.blocks[k2].phis.is_empty()
+                    && self.blocks[k2].body.is_empty()
+                    && let Some(Term::CondBr(c2b, m2, j2)) = self.blocks[k2].term
+                    && c2b == c2
+                    && m2 != j2
+                    && !dead[m2]
+                    && !dead[j2]
+                    && preds[m2].len() == 1
+                    && preds[m2][0] == k2
+                    && matches!(self.blocks[t2].term, Some(Term::Br(x)) if x == j2)
+                    && matches!(self.blocks[m2].term, Some(Term::Br(x)) if x == j2)
+                    && has_exact_preds_3(&preds[j2], t2, m2, k2)
+                    && {
+                        let nine = [a, t1, k1, m1, j1, t2, k2, m2, j2];
+                        let mut distinct = true;
+                        for x in 0..nine.len() {
+                            for y in (x + 1)..nine.len() {
+                                if nine[x] == nine[y] {
+                                    distinct = false;
+                                }
+                            }
+                        }
+                        distinct
+                    }
+                    && self.blocks[t1].body.len() + self.blocks[t2].body.len() <= MAX_FUSED_ARM_LEN
+                    && self.blocks[m1].body.len() + self.blocks[m2].body.len() <= MAX_FUSED_ARM_LEN
+                    && arm_safe(self, t1)
+                    && arm_safe(self, m1)
+                    && arm_safe(self, t2)
+                    && arm_safe(self, m2)
+                {
+                    let mut j1_phi_map: HashMap<u32, (V, V, V)> = HashMap::new();
+                    let mut phi_ok = true;
+                    for &p in &self.blocks[j1].phis {
+                        if let Op::Phi(inc) = &self.insts[p as usize].op
+                            && let (Some(&(vt, _)), Some(&(vm, _)), Some(&(vd, _))) = (
+                                inc.iter().find(|&&(_, from)| from == t1),
+                                inc.iter().find(|&&(_, from)| from == m1),
+                                inc.iter().find(|&&(_, from)| from == k1),
+                            )
+                        {
+                            j1_phi_map.insert(p, (vt, vm, vd));
+                        } else {
+                            phi_ok = false;
+                            break;
+                        }
+                    }
+                    let mut hoist = Vec::new();
+                    let mut sink = Vec::new();
+                    let mut sunk_set: std::collections::HashSet<u32> = Default::default();
+                    let mut body_ok = phi_ok;
+                    if body_ok {
+                        for &id in &self.blocks[j1].body {
+                            if !is_pure_movable(self, id) {
+                                body_ok = false;
+                                break;
+                            }
+                            let mut depends_j1 = false;
+                            for_each_operand(&self.insts[id as usize].op, |v| {
+                                if let V::Inst(u) = v
+                                    && (j1_phi_map.contains_key(&u) || sunk_set.contains(&u))
+                                {
+                                    depends_j1 = true;
+                                }
+                            });
+                            if depends_j1 {
+                                sunk_set.insert(id);
+                                sink.push(id);
+                            } else {
+                                hoist.push(id);
+                            }
+                        }
+                    }
+                    if body_ok && !sunk_set.is_empty() {
+                        for &id in self.blocks[t2]
+                            .body
+                            .iter()
+                            .chain(&self.blocks[m2].body)
+                            .chain(&self.blocks[j2].phis)
+                        {
+                            for_each_operand(&self.insts[id as usize].op, |v| {
+                                if let V::Inst(u) = v && sunk_set.contains(&u) {
+                                    body_ok = false;
+                                }
+                            });
+                            if !body_ok {
+                                break;
+                            }
+                        }
+                    }
+                    if body_ok {
+                        let t2_body = std::mem::take(&mut self.blocks[t2].body);
+                        for &id in &t2_body {
+                            map_operands(&mut self.insts[id as usize].op, |v| match v {
+                                V::Inst(u) => j1_phi_map.get(&u).map_or(v, |&(vt, _, _)| vt),
+                                _ => v,
+                            });
+                        }
+                        let m2_body = std::mem::take(&mut self.blocks[m2].body);
+                        for &id in &m2_body {
+                            map_operands(&mut self.insts[id as usize].op, |v| match v {
+                                V::Inst(u) => j1_phi_map.get(&u).map_or(v, |&(_, vm, _)| vm),
+                                _ => v,
+                            });
+                        }
+                        self.blocks[a].body.extend_from_slice(&hoist);
+                        self.blocks[k1].term = Some(Term::CondBr(c2, m1, j2));
+                        self.blocks[t1].body.extend(t2_body);
+                        self.blocks[t1].term = Some(Term::Br(j2));
+                        self.blocks[m1].body.extend(m2_body);
+                        self.blocks[m1].term = Some(Term::Br(j2));
+                        for &p in &self.blocks[j2].phis {
+                            if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                                for (val, from) in inc.iter_mut() {
+                                    if *from == t2 {
+                                        *from = t1;
+                                        if let V::Inst(u) = *val
+                                            && let Some(&(vt, _, _)) = j1_phi_map.get(&u)
+                                        {
+                                            *val = vt;
+                                        }
+                                    } else if *from == m2 {
+                                        *from = m1;
+                                        if let V::Inst(u) = *val
+                                            && let Some(&(_, vm, _)) = j1_phi_map.get(&u)
+                                        {
+                                            *val = vm;
+                                        }
+                                    } else if *from == k2 {
+                                        *from = k1;
+                                        if let V::Inst(u) = *val
+                                            && let Some(&(_, _, vd)) = j1_phi_map.get(&u)
+                                        {
+                                            *val = vd;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let j1_phis = std::mem::take(&mut self.blocks[j1].phis);
+                        let old_j2_phis = std::mem::take(&mut self.blocks[j2].phis);
+                        self.blocks[j2].phis.extend(j1_phis);
+                        self.blocks[j2].phis.extend(old_j2_phis);
+                        if !sink.is_empty() {
+                            let old_j2_body = std::mem::take(&mut self.blocks[j2].body);
+                            self.blocks[j2].body.extend(sink);
+                            self.blocks[j2].body.extend(old_j2_body);
+                        }
+                        self.blocks[j1].body.clear();
+                        self.blocks[j1].term = None;
+                        self.blocks[t2].term = None;
+                        self.blocks[k2].term = None;
+                        self.blocks[m2].term = None;
+                        dead[j1] = true;
+                        dead[t2] = true;
+                        dead[k2] = true;
+                        dead[m2] = true;
+                        preds[j1].clear();
+                        preds[t2].clear();
+                        preds[k2].clear();
+                        preds[m2].clear();
+                        preds[j2] = vec![t1, m1, k1];
+                        any_changed = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !fused_3way {
+                    break;
                 }
             }
         }
@@ -3899,6 +4508,23 @@ impl Module {
                     u32::MAX
                 }
             }
+            Op::Bin(Bin::Shl, a, b) => {
+                if let Some((_, s)) = self.int_k(*b)
+                    && (1..32).contains(&s)
+                {
+                    let ma = self.max_u32_bound(*a, depth - 1);
+                    if ma <= (u32::MAX >> (s as u32)) {
+                        ma << (s as u32)
+                    } else {
+                        u32::MAX
+                    }
+                } else {
+                    u32::MAX
+                }
+            }
+            Op::Bin(Bin::Mul, a, b) => self
+                .max_u32_bound(*a, depth - 1)
+                .saturating_mul(self.max_u32_bound(*b, depth - 1)),
             Op::Bin(Bin::Add | Bin::Or, a, b) => self
                 .max_u32_bound(*a, depth - 1)
                 .saturating_add(self.max_u32_bound(*b, depth - 1)),
@@ -7767,6 +8393,300 @@ mod tests {
             0,
             "F_BOUNDED / 1e-25 can overflow to +Inf"
         );
+    }
+
+    #[test]
+    fn slot_strides_loads_cse_across_stores_and_hoist_out_of_loops() {
+        use crate::emit::shader::{
+            ROOT_CBV_SPACE, SLOT_STRIDES, SLOT_STRIDES_COUNT, VIEW_CONSTANT, VIEW_STRIDE_BITS,
+        };
+        let mut m = Module::default();
+        let i1_t = m.int(1);
+        let i8_t = m.int(8);
+        let i32_t = m.int(32);
+        let f32_t = m.float();
+        let void = m.void();
+        let i8p = m.ptr(i8_t);
+        let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
+        let props_t = m.named_struct("dx.types.ResourceProperties", vec![i32_t, i32_t]);
+        let bind_t = m.named_struct("dx.types.ResBind", vec![i32_t, i32_t, i32_t, i8_t]);
+        let res_ret_t = m.named_struct("dx.types.ResRet.f32", vec![f32_t, f32_t, f32_t, f32_t, i32_t]);
+
+        let ty_bind = m.func_ty(handle_t, vec![i32_t, bind_t, i32_t, i1_t]);
+        let ty_ann = m.func_ty(handle_t, vec![i32_t, handle_t, props_t]);
+        let ty_raw_load = m.func_ty(res_ret_t, vec![i32_t, handle_t, i32_t, i32_t, i8_t, i32_t]);
+        let ty_raw_store = m.func_ty(
+            void,
+            vec![i32_t, handle_t, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i8_t, i32_t],
+        );
+        let ty_bin_i32 = m.func_ty(i32_t, vec![i32_t, i32_t, i32_t]);
+        let ty_rd_i = m.func_ty(i32_t, vec![]);
+        let ty_rd_b = m.func_ty(i1_t, vec![]);
+
+        let f_bind = m.function("dx.op.createHandleFromBinding", ty_bind, Some(Attr::ReadNone), false);
+        let f_ann = m.function("dx.op.annotateHandle", ty_ann, Some(Attr::ReadNone), false);
+        let f_load = m.function("dx.op.rawBufferLoad.f32", ty_raw_load, Some(Attr::ReadOnly), false);
+        let f_store = m.function("dx.op.rawBufferStore.i32", ty_raw_store, Some(Attr::NoUnwind), false);
+        let f_bini = m.function("dx.op.binary.i32", ty_bin_i32, Some(Attr::ReadNone), false);
+        let rd_i = m.function("rd_i", ty_rd_i, None, false);
+        let rd_b = m.function("rd_b", ty_rd_b, None, false);
+
+        let entry = m.new_block();
+        let loop_b = m.new_block();
+        let exit = m.new_block();
+
+        let make_srv = |m: &mut Module, slot: u8, space: u32| -> V {
+            let r = m.i32(u32::from(slot));
+            let sp = m.i32(space);
+            let cls = m.i8(0);
+            let bind = m.aggregate(bind_t, &[r, r, sp, cls]);
+            let f = m.bool(false);
+            let op_b = m.i32(217);
+            let h = m.call(entry, f_bind, vec![op_b, bind, r, f]);
+            let p0 = m.i32(11);
+            let p1 = m.i32(0);
+            let props = m.aggregate(props_t, &[p0, p1]);
+            let op_a = m.i32(216);
+            m.call(entry, f_ann, vec![op_a, h, props])
+        };
+        let strides_h = make_srv(&mut m, SLOT_STRIDES, ROOT_CBV_SPACE);
+        let user_buf_h = make_srv(&mut m, 0, ROOT_CBV_SPACE);
+
+        let raw_idx = m.call(entry, rd_i, vec![]);
+        let iu = m.undef(i32_t);
+        let op_ld = m.i32(139);
+        let op_st = m.i32(140);
+        let op_umin = m.i32(40);
+        let mask1 = m.i8(1);
+        let align4 = m.i32(4);
+        let last = m.i32(SLOT_STRIDES_COUNT - 1);
+        let k2 = m.i32(2);
+        let k0 = m.i32(0);
+        let stride_bits = m.i32(VIEW_STRIDE_BITS);
+        let cbv_bit = m.i32(VIEW_CONSTANT);
+
+        // First SLOT_STRIDES read in entry, followed by a UAV store in entry:
+        // a second SLOT_STRIDES read inside the loop must CSE with entry's,
+        // while an ordinary user buffer load across the store MUST NOT CSE!
+        let u0 = m.call(entry, f_load, vec![op_ld, user_buf_h, k0, iu, mask1, align4]);
+        let u0f = m.extract(entry, u0, 0);
+        let u0i = m.cast(entry, Cast::Bitcast, u0f, i32_t);
+        m.call(entry, f_store, vec![op_st, user_buf_h, k0, iu, u0i, iu, iu, iu, mask1, align4]);
+        let u1 = m.call(entry, f_load, vec![op_ld, user_buf_h, k0, iu, mask1, align4]);
+        let u1f = m.extract(entry, u1, 0);
+        let u1i = m.cast(entry, Cast::Bitcast, u1f, i32_t);
+        m.call(entry, f_store, vec![op_st, user_buf_h, align4, iu, u1i, iu, iu, iu, mask1, align4]);
+
+        // Inside the loop: clamped SLOT_STRIDES load + stride/is_buffer/is_cbv decode
+        // AND a duplicate SLOT_STRIDES load after a UAV store.
+        m.terminate(entry, Term::Br(loop_b));
+        let slot_a = m.call(loop_b, f_bini, vec![op_umin, raw_idx, last]);
+        let byte_a = m.bin(loop_b, Bin::Shl, slot_a, k2);
+        let ld_a = m.call(loop_b, f_load, vec![op_ld, strides_h, byte_a, iu, mask1, align4]);
+        let fa = m.extract(loop_b, ld_a, 0);
+        let wa = m.cast(loop_b, Cast::Bitcast, fa, i32_t);
+        let stride = m.bin(loop_b, Bin::And, wa, stride_bits);
+        let cbv = m.bin(loop_b, Bin::And, wa, cbv_bit);
+        let is_buf = m.cmp(loop_b, pred::NE, stride, k0);
+        let is_cbv = m.cmp(loop_b, pred::NE, cbv, k0);
+        let packed = m.select(loop_b, is_buf, stride, k2);
+        let packed2 = m.select(loop_b, is_cbv, k0, packed);
+        m.call(loop_b, f_store, vec![op_st, user_buf_h, align4, iu, packed2, iu, iu, iu, mask1, align4]);
+        // Second identical SLOT_STRIDES load after the UAV store inside the loop:
+        let ld_b = m.call(loop_b, f_load, vec![op_ld, strides_h, byte_a, iu, mask1, align4]);
+        let fb = m.extract(loop_b, ld_b, 0);
+        let wb = m.cast(loop_b, Cast::Bitcast, fb, i32_t);
+        m.call(loop_b, f_store, vec![op_st, user_buf_h, k0, iu, wb, iu, iu, iu, mask1, align4]);
+        let cont = m.call(loop_b, rd_b, vec![]);
+        m.terminate(loop_b, Term::CondBr(cont, loop_b, exit));
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+
+        let V::Func(load_id) = f_load else { unreachable!() };
+        let loads_in = |b: usize, h: V| {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(&m.insts[id as usize].op, Op::Call(f, args) if *f == load_id && args[1] == h)
+                })
+                .count()
+        };
+        assert_eq!(
+            loads_in(entry, user_buf_h),
+            2,
+            "ordinary rawBufferLoad across UAV store must NOT CSE"
+        );
+        assert_eq!(
+            loads_in(loop_b, strides_h),
+            0,
+            "loop-invariant SLOT_STRIDES load must hoist out of loop"
+        );
+        assert_eq!(
+            loads_in(entry, strides_h),
+            1,
+            "both SLOT_STRIDES loads must CSE to a single hoisted load in entry"
+        );
+        let cmps_in_loop = m.blocks[loop_b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(..)))
+            .count();
+        assert_eq!(
+            cmps_in_loop, 0,
+            "is_buffer and is_cbv comparisons must cascade-hoist out of loop"
+        );
+        let _ = m.write();
+    }
+
+    #[test]
+    fn fuse_guarded_diamonds_merges_three_way_and_coalesces_raw_loads() {
+        let mut m = Module::default();
+        let i1_t = m.int(1);
+        let i8_t = m.int(8);
+        let i32_t = m.int(32);
+        let f32_t = m.float();
+        let void = m.void();
+        let i8p = m.ptr(i8_t);
+        let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
+        let props_t = m.named_struct("dx.types.ResourceProperties", vec![i32_t, i32_t]);
+        let res_ret_t = m.named_struct("dx.types.ResRet.f32", vec![f32_t, f32_t, f32_t, f32_t, i32_t]);
+        let cbuf_ret_t = m.named_struct("dx.types.CBufRet.i32", vec![i32_t, i32_t, i32_t, i32_t]);
+
+        let ty_heap = m.func_ty(handle_t, vec![i32_t, i32_t, i1_t, i1_t]);
+        let ty_ann = m.func_ty(handle_t, vec![i32_t, handle_t, props_t]);
+        let ty_raw = m.func_ty(res_ret_t, vec![i32_t, handle_t, i32_t, i32_t, i8_t, i32_t]);
+        let ty_cbuf = m.func_ty(cbuf_ret_t, vec![i32_t, handle_t, i32_t]);
+        let ty_rd_i = m.func_ty(i32_t, vec![]);
+        let ty_rd_b = m.func_ty(i1_t, vec![]);
+        let ty_wr_i = m.func_ty(void, vec![i32_t]);
+
+        let f_heap = m.function("dx.op.createHandleFromHeap", ty_heap, Some(Attr::ReadNone), false);
+        let f_ann = m.function("dx.op.annotateHandle", ty_ann, Some(Attr::ReadNone), false);
+        let f_raw = m.function("dx.op.rawBufferLoad.f32", ty_raw, Some(Attr::ReadOnly), false);
+        let f_cbuf = m.function("dx.op.cbufferLoadLegacy.i32", ty_cbuf, Some(Attr::ReadOnly), false);
+        let rd_i = m.function("rd_i", ty_rd_i, None, false);
+        let rd_b = m.function("rd_b", ty_rd_b, None, false);
+        let wr_i = m.function("wr_i", ty_wr_i, None, false);
+
+        let entry = m.new_block();
+        let slot = m.call(entry, rd_i, vec![]);
+        let raw_base = m.call(entry, rd_i, vec![]);
+        let k15 = m.i32(!15u32);
+        let base = m.bin(entry, Bin::And, raw_base, k15); // 16-byte aligned -> wrap-free +0,+4
+        let is_buf = m.call(entry, rd_b, vec![]);
+        let is_cbv = m.call(entry, rd_b, vec![]);
+
+        let iu = m.undef(i32_t);
+        let zero = m.i32(0);
+        let k4 = m.i32(4);
+        let op_heap = m.i32(218);
+        let op_ann = m.i32(216);
+        let op_raw = m.i32(139);
+        let op_cbuf = m.i32(59);
+        let b_false = m.bool(false);
+        let mask1 = m.i8(1);
+        let k11 = m.i32(11);
+        let k13 = m.i32(13);
+        let k64k = m.i32(0x1_0000);
+        let p_raw = m.aggregate(props_t, &[k11, zero]);
+        let p_cbv = m.aggregate(props_t, &[k13, k64k]);
+
+        // Emit two consecutive 3-way `if (is_buf) raw else if (is_cbv) cbv else 0`
+        // diamonds at `base + 0` and `base + 4` (with an intervening pure op in `j1`).
+        let t1 = m.new_block();
+        let k1 = m.new_block();
+        let m1 = m.new_block();
+        let j1 = m.new_block();
+        m.terminate(entry, Term::CondBr(is_buf, t1, k1));
+        let h1 = m.call(t1, f_heap, vec![op_heap, slot, b_false, b_false]);
+        let ha1 = m.call(t1, f_ann, vec![op_ann, h1, p_raw]);
+        let r1 = m.call(t1, f_raw, vec![op_raw, ha1, base, iu, mask1, k4]);
+        let f1 = m.extract(t1, r1, 0);
+        let v1 = m.cast(t1, Cast::Bitcast, f1, i32_t);
+        m.terminate(t1, Term::Br(j1));
+        m.terminate(k1, Term::CondBr(is_cbv, m1, j1));
+        let ch1 = m.call(m1, f_heap, vec![op_heap, slot, b_false, b_false]);
+        let cha1 = m.call(m1, f_ann, vec![op_ann, ch1, p_cbv]);
+        let cr1 = m.call(m1, f_cbuf, vec![op_cbuf, cha1, zero]);
+        let cv1 = m.extract(m1, cr1, 0);
+        m.terminate(m1, Term::Br(j1));
+        let phi1 = m.phi(j1, i32_t);
+        m.set_phi(phi1, vec![(v1, t1), (cv1, m1), (zero, k1)]);
+
+        // Pure address op (hoistable to `entry`) + pure post-op on `phi1` (sinkable to `j2`):
+        let addr2 = m.bin(j1, Bin::Add, base, k4);
+        let phi1_plus = m.bin(j1, Bin::Add, phi1, k4);
+        let t2 = m.new_block();
+        let k2 = m.new_block();
+        let m2 = m.new_block();
+        let j2 = m.new_block();
+        m.terminate(j1, Term::CondBr(is_buf, t2, k2));
+        let h2 = m.call(t2, f_heap, vec![op_heap, slot, b_false, b_false]);
+        let ha2 = m.call(t2, f_ann, vec![op_ann, h2, p_raw]);
+        let r2 = m.call(t2, f_raw, vec![op_raw, ha2, addr2, iu, mask1, k4]);
+        let f2 = m.extract(t2, r2, 0);
+        let v2 = m.cast(t2, Cast::Bitcast, f2, i32_t);
+        m.terminate(t2, Term::Br(j2));
+        m.terminate(k2, Term::CondBr(is_cbv, m2, j2));
+        let ch2 = m.call(m2, f_heap, vec![op_heap, slot, b_false, b_false]);
+        let cha2 = m.call(m2, f_ann, vec![op_ann, ch2, p_cbv]);
+        let cr2 = m.call(m2, f_cbuf, vec![op_cbuf, cha2, zero]);
+        let cv2 = m.extract(m2, cr2, 1);
+        m.terminate(m2, Term::Br(j2));
+        let phi2 = m.phi(j2, i32_t);
+        m.set_phi(phi2, vec![(v2, t2), (cv2, m2), (zero, k2)]);
+
+        let sum = m.bin(j2, Bin::Add, phi1_plus, phi2);
+        m.call(j2, wr_i, vec![sum]);
+        m.terminate(j2, Term::Ret);
+
+        m.optimise(ALL);
+
+        let V::Func(raw_id) = f_raw else { unreachable!() };
+        let V::Func(cbuf_id) = f_cbuf else { unreachable!() };
+        let V::Func(heap_id) = f_heap else { unreachable!() };
+        let reached = m.reached();
+        let cond_brs = m
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(b, blk)| reached[b] && matches!(blk.term, Some(Term::CondBr(..))))
+            .count();
+        let raw_loads: Vec<u64> = m
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(b, _)| reached[b])
+            .flat_map(|(_, blk)| blk.body.iter())
+            .filter_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(f, args) if *f == raw_id => m.int_k(args[4]).map(|(_, k)| k),
+                _ => None,
+            })
+            .collect();
+        let cbuf_loads = m
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(b, _)| reached[b])
+            .flat_map(|(_, blk)| blk.body.iter())
+            .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if *f == cbuf_id))
+            .count();
+        let heap_handles = m
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(b, _)| reached[b])
+            .flat_map(|(_, blk)| blk.body.iter())
+            .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if *f == heap_id))
+            .count();
+
+        assert_eq!(cond_brs, 2, "two 3-way diamonds must fuse into a single 3-way diamond (2 CondBr)");
+        assert_eq!(raw_loads, vec![3], "fused scalar rawBufferLoads must coalesce into mask=3");
+        assert_eq!(cbuf_loads, 1, "fused duplicate cbufferLoadLegacy calls must CSE to 1");
+        assert_eq!(heap_handles, 2, "one raw handle + one CBV handle total");
+        let _ = m.write();
     }
 
     #[test]

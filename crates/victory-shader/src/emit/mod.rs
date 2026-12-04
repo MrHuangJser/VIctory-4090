@@ -993,7 +993,15 @@ fn emit_strict(
                 // and the approximate ones, the program folded: foliage flickered from an
                 // empty shader cache with folding off and those forms taken (v2026.11.29.02).
                 // `VICTORY_WAVE_FOLDED=0` leaves this out.
-                if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+                // However, folding doubles console VGPRs (`2 * vgprs + 2`): when a compute
+                // shader already uses >112 console VGPRs (e.g. 129 VGPRs -> 260 folded VGPRs,
+                // exceeding NVIDIA's 255-VGPR physical ceiling), folding triggers massive
+                // local-memory register spilling (up to ~49 ms/frame on RTX 4090 D, verified
+                // in run a67a: gpu_busy 44.58 -> 21.33 ms, FPS 20.70 -> 27.59). Defer
+                // folding those high-VGPR shaders until after exact `deep` / `widen` forms
+                // (still folding them before any approximate form if exact widening fails).
+                let high_vgpr_defer_fold = native.vgprs > FOLD_BEFORE_WIDE_MAX_VGPRS;
+                if !high_vgpr_defer_fold && !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
                     let r = folded(c, native, why);
                     if why {
                         match &r {
@@ -1046,6 +1054,20 @@ fn emit_strict(
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
                         }
+                    }
+                }
+                // High-VGPR shaders that could not be lowered by exact `deep` or `widen`
+                // still fold here before falling through to approximate local waves.
+                if high_vgpr_defer_fold && !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+                    let r = folded(c, native, why);
+                    if why {
+                        match &r {
+                            Ok(_) => eprintln!("WAVE64-RETRY folded (after wave-wide): wave Some(32)"),
+                            Err(e) => eprintln!("WAVE64-RETRY folded (after wave-wide): {e}"),
+                        }
+                    }
+                    if let Ok(shader) = r {
+                        return Ok(shader);
                     }
                 }
                 if strict {
@@ -1195,18 +1217,29 @@ enum WidenMode {
     DriverLoop,
 }
 
+/// Console VGPR ceiling above which `folded (before wave-wide)` defers to exact
+/// `deep` / `widen` forms. At `> 112` console VGPRs, folding allocates
+/// `2 * vgprs + 2 >= 228` VGPRs, hitting or exceeding NVIDIA's 255-VGPR
+/// physical limit and spilling to local memory inside compute loops (run a67a:
+/// `gpu_busy 44.58 -> 21.33 ms`, `+33.3%` FPS).
+const FOLD_BEFORE_WIDE_MAX_VGPRS: u16 = 112;
+
 /// Checks whether widening `more` for exchanges in `needs` is deadlock-free for
 /// a single-wave64 group (`threads == 64`):
 /// 1. Every branch in `more` is strictly forward in RPO (never widens a loop latch).
 /// 2. Every natural loop (defined by a back-edge `latch -> header` with
-///    `rpo[header] <= rpo[latch]`) that contains any block in `needs` or `more`
-///    is reducible and has ONLY strictly uniform exits and back-edges
-///    (`Atom::Uniform` only, no `wave_any`, no `End`/`Indirect`).
+///    `rpo[header] <= rpo[latch]`) that contains any block in `needs`, `wide`, or
+///    `more` is reducible and every exit or back-edge is either strictly uniform
+///    (`Atom::Uniform` only, no `wave_any`, no `End`/`Indirect`) or itself a
+///    forward widened branch in `wide` / `more` (which exchanges ballots across
+///    both 32-lane halves so both halves exit or stay in lockstep; `lower::wave_wide`
+///    separately requires `all_lanes(u)` before lowering succeeds).
 fn safe_single_wave_widen(
     p: &ir::Program,
     st: &structure::Structured,
     rpo: &[usize],
     needs: &[usize],
+    wide: &std::collections::HashSet<usize>,
     more: &[usize],
     why: bool,
 ) -> bool {
@@ -1296,7 +1329,7 @@ fn safe_single_wave_widen(
                 }
             }
         }
-        let touches = needs.iter().chain(more.iter()).any(|&b| in_loop[b]);
+        let touches = needs.iter().chain(wide.iter()).chain(more.iter()).any(|&b| in_loop[b]);
         if !touches {
             continue;
         }
@@ -1319,9 +1352,11 @@ fn safe_single_wave_widen(
                 }
                 return false;
             }
-            // Any block exiting the loop or taking a back-edge must be strictly uniform.
+            // Any block exiting the loop or taking a back-edge must be strictly
+            // uniform or itself a forward wave-wide branch (`wide` / `more`, which
+            // Step 1 already guarantees contains no back-edges).
             let exits_or_back = succ[u].iter().any(|&t| !in_loop[t] || rpo[t] <= rpo[u]);
-            if exits_or_back && !is_strictly_uniform(u) {
+            if exits_or_back && !(is_strictly_uniform(u) || wide.contains(&u) || more.contains(&u)) {
                 if why {
                     let nm = p.blocks[u].insts.last().map_or("?", |i| i.name());
                     eprintln!(
@@ -1657,7 +1692,7 @@ fn widen(
             return r;
         }
         if let Some(rpo) = &rpo
-            && !safe_single_wave_widen(p, &st, rpo, &needs, &more, why)
+            && !safe_single_wave_widen(p, &st, rpo, &needs, &wide, &more, why)
         {
             return r;
         }

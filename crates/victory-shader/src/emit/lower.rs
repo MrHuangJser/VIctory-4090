@@ -5420,6 +5420,50 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
+    /// Starts a mutually-exclusive `if (cond_a) { ... } else if (cond_b) { ... } else { default }`
+    /// chain: lanes taking `cond_a` jump straight to `join`, skipping the second branch and phi.
+    fn begin_guarded_either(&mut self, cond_a: V, cond_b: V) -> (usize, usize, usize, V) {
+        let arm_a = self.s.m.new_block();
+        let check_b = self.s.m.new_block();
+        let arm_b = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        self.s.m.terminate(self.cur, Term::CondBr(cond_a, arm_a, check_b));
+        self.cur = arm_a;
+        (check_b, arm_b, join, cond_b)
+    }
+
+    /// Finishes the first arm of [`Self::begin_guarded_either`] and enters the second arm.
+    fn else_guarded_either(&mut self, state: (usize, usize, usize, V)) -> (usize, usize, usize) {
+        let (check_b, arm_b, join, cond_b) = state;
+        let end_a = self.cur;
+        self.s.m.terminate(end_a, Term::Br(join));
+        self.s.m.terminate(check_b, Term::CondBr(cond_b, arm_b, join));
+        self.cur = arm_b;
+        (end_a, check_b, join)
+    }
+
+    /// Finishes the second arm of [`Self::begin_guarded_either`]; each `(a, b, fallback)` becomes
+    /// a 3-way phi in `join`.
+    fn end_guarded_either(
+        &mut self,
+        state: (usize, usize, usize),
+        values: &[(V, V, V)],
+    ) -> Vec<V> {
+        let (end_a, check_b, join) = state;
+        let end_b = self.cur;
+        self.s.m.terminate(end_b, Term::Br(join));
+        self.cur = join;
+        values
+            .iter()
+            .map(|&(va, vb, vd)| {
+                let ty = self.s.m.type_of(va);
+                let phi = self.s.m.phi(join, ty);
+                self.s.m.set_phi(phi, vec![(va, end_a), (vb, end_b), (vd, check_b)]);
+                phi
+            })
+            .collect()
+    }
+
     /// Code that depends on the lane layout: wave operations, and in compute
     /// the console's wave size (lanes are thread ids in group order there).
     /// Pixel lanes match only within a quad.
@@ -7531,13 +7575,12 @@ impl<'a> Lower<'a> {
         };
         if let Some((_, is_buffer, is_cbv)) = picked {
             let zero = self.s.m.i32(0);
-            let at = self.begin_guarded(Some(is_buffer));
+            let either = self.begin_guarded_either(is_buffer, is_cbv);
             let h = self.handle(site, src, false, (11, 0))?;
             let mut raw = Vec::new();
             let wide = Self::wide_loads();
             if wide {
-                let dwords = self.raw_dwords(h, addr, count);
-                raw.extend(dwords.into_iter().map(|x| (x, zero)));
+                raw.extend(self.raw_dwords(h, addr, count));
             }
             for k in 0..if wide { 0 } else { count } {
                 let b = self.cur;
@@ -7555,10 +7598,9 @@ impl<'a> Lower<'a> {
                 );
                 let x = self.s.m.extract(b, r, 0);
                 let x = self.as_int(x);
-                raw.push((x, zero));
+                raw.push(x);
             }
-            let raw = self.end_guarded(at, &raw);
-            let at = self.begin_guarded(Some(is_cbv));
+            let either = self.else_guarded_either(either);
             // (Renderer port 5: the twin of a constant buffer's slot is a
             // raw view of its bytes, read as one.)
             let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
@@ -7572,8 +7614,12 @@ impl<'a> Lower<'a> {
             } else {
                 self.cbuffer_dwords(h, addr, raw.len() as u32)
             };
-            let both: Vec<(V, V)> = dwords.into_iter().zip(raw.iter().copied()).collect();
-            let both = self.end_guarded(at, &both);
+            let triples: Vec<(V, V, V)> = raw
+                .into_iter()
+                .zip(dwords)
+                .map(|(r, c)| (r, c, zero))
+                .collect();
+            let both = self.end_guarded_either(either, &triples);
             for (k, x) in both.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
@@ -13308,12 +13354,13 @@ impl<'a> Lower<'a> {
             u |= 0x4000;
         }
         let iu = self.s.m.undef(self.s.t.i32);
-        let and_guard = |l: &mut Self, cond: V| -> Option<V> {
-            Some(match guard {
+        let and_cond = |l: &mut Self, cond: V| -> V {
+            match guard {
                 Some(g) => l.s.m.bin(l.cur, Bin::And, g, cond),
                 None => cond,
-            })
+            }
         };
+        let and_guard = |l: &mut Self, cond: V| -> Option<V> { Some(and_cond(l, cond)) };
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and
@@ -13336,8 +13383,9 @@ impl<'a> Lower<'a> {
                 let align = self.s.m.i32(4);
                 if let Some((_, is_buffer, is_cbv)) = slot_info {
                     let zero = self.s.m.i32(0);
-                    let g = and_guard(self, is_buffer);
-                    let at = self.begin_guarded(g);
+                    let g_buf = and_cond(self, is_buffer);
+                    let g_cbv = and_cond(self, is_cbv);
+                    let either = self.begin_guarded_either(g_buf, g_cbv);
                     let h = self.handle(site, src, false, (11 | u, 0))?;
                     let raw = self.load_subword(byte, bits, signed, |l, at| {
                         let b = l.cur;
@@ -13352,9 +13400,7 @@ impl<'a> Lower<'a> {
                         let f = l.s.m.extract(b, r, 0);
                         l.as_int(f)
                     });
-                    let raw = self.end_guarded(at, &[(raw, zero)])[0];
-                    let g = and_guard(self, is_cbv);
-                    let at = self.begin_guarded(g);
+                    let either = self.else_guarded_either(either);
                     let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
                     let cbv_val = if as_raw {
                         let h = self.handle(site, src, false, (11, 0))?;
@@ -13375,7 +13421,7 @@ impl<'a> Lower<'a> {
                         let h = self.handle(site, src, false, (13, 0x1_0000))?;
                         self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at))
                     };
-                    let x = self.end_guarded(at, &[(cbv_val, raw)])[0];
+                    let x = self.end_guarded_either(either, &[(raw, cbv_val, zero)])[0];
                     self.write(inst, Reg::V(reg), x, guard);
                     return Ok(());
                 }
@@ -13606,17 +13652,12 @@ impl<'a> Lower<'a> {
                     off
                 };
                 let zero = self.s.m.i32(0);
-                let g = and_guard(self, is_buffer);
-                let at = self.begin_guarded(g);
+                let g_buf = and_cond(self, is_buffer);
+                let g_cbv = and_cond(self, is_cbv);
+                let either = self.begin_guarded_either(g_buf, g_cbv);
                 let h = self.handle(site, src, false, (11 | u, 0))?;
-                let raw: Vec<(V, V)> = self
-                    .raw_dwords(h, read_off, word_count)
-                    .into_iter()
-                    .map(|x| (x, zero))
-                    .collect();
-                let raw = self.end_guarded(at, &raw);
-                let g = and_guard(self, is_cbv);
-                let at = self.begin_guarded(g);
+                let raw = self.raw_dwords(h, read_off, word_count);
+                let either = self.else_guarded_either(either);
                 let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
                 let cbv_words = if as_raw {
                     let h = self.handle(site, src, false, (11, 0))?;
@@ -13625,8 +13666,12 @@ impl<'a> Lower<'a> {
                     let h = self.handle(site, src, false, (13, 0x1_0000))?;
                     self.cbuffer_dwords(h, read_off, word_count)
                 };
-                let both: Vec<(V, V)> = cbv_words.into_iter().zip(raw).collect();
-                let words = self.end_guarded(at, &both);
+                let triples: Vec<(V, V, V)> = raw
+                    .into_iter()
+                    .zip(cbv_words)
+                    .map(|(r, c)| (r, c, zero))
+                    .collect();
+                let words = self.end_guarded_either(either, &triples);
                 let mut xs = self.format_convert(off, f, count, &words)?;
                 if d16 {
                     xs = self.d16_channels(f, xs)?;
@@ -13715,8 +13760,9 @@ impl<'a> Lower<'a> {
             }
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
-            let g = and_guard(self, is_buffer);
-            let at = self.begin_guarded(g);
+            let g_buf = and_cond(self, is_buffer);
+            let g_cbv = and_cond(self, is_cbv);
+            let either = self.begin_guarded_either(g_buf, g_cbv);
             let h = self.handle(site, src, false, (11 | u, 0))?;
             let r = self.s.op(
                 self.cur,
@@ -13729,11 +13775,9 @@ impl<'a> Lower<'a> {
             let mut raw = Vec::with_capacity(count as usize);
             for k in 0..count {
                 let f = self.s.m.extract(self.cur, r, k);
-                raw.push((self.as_int(f), zero));
+                raw.push(self.as_int(f));
             }
-            let raw = self.end_guarded(at, &raw);
-            let g = and_guard(self, is_cbv);
-            let at = self.begin_guarded(g);
+            let either = self.else_guarded_either(either);
             let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
             let cbv_vals = if as_raw {
                 let h = self.handle(site, src, false, (11, 0))?;
@@ -13742,8 +13786,12 @@ impl<'a> Lower<'a> {
                 let h = self.handle(site, src, false, (13, 0x1_0000))?;
                 self.cbuffer_dwords(h, off, count)
             };
-            let both: Vec<(V, V)> = cbv_vals.into_iter().zip(raw).collect();
-            let vals = self.end_guarded(at, &both);
+            let triples: Vec<(V, V, V)> = raw
+                .into_iter()
+                .zip(cbv_vals)
+                .map(|(r, c)| (r, c, zero))
+                .collect();
+            let vals = self.end_guarded_either(either, &triples);
             for (k, x) in vals.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
