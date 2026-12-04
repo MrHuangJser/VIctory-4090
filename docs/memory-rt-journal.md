@@ -684,6 +684,7 @@ measured `142826.log` hotspots:
 | P2 Wave 2 (`a67a`) | High-VGPR (`>112`) wave64 fold deferral + widened loop exits | `27.59` (`27.29/27.87`) | `35.22` / `59.90` | `27.70` / `10.38` | `21.33` | `29,026` | `0` err (49 ms spill gone) |
 | Pre-cleanup (`a67c`) | Zero-alloc bounded-spin `AskSlot` (`ask_first`) | `28.27` (`26.57/29.85`) | `33.61` / `59.73` | `27.01` / `10.18` | `20.89` | `28,061` | `0` err (single-sided race unguarded) |
 | **Final (`a69g`)** | **Full single-sided + cross-shadow pooled `PreUpload` fix (clean baseline save)** | **`29.28`** (`28.81/**29.72**`) | **`32.98`** / **`55.00`** | **`25.35`** / **`9.13`** | **`20.69`** | **`28,488`** | **`0` err / `0` drops (`a69h`+`a69i` 2/2 PASS)** |
+| **Post-cleanup (`a70a`)** | **Milestone 8 cleanup (`-16,704` net LOC, 58 files, shader cache untouched)** | **`29.56`** (`28.32/**30.71**`) | **`33.18`** / **`52.32`** | **`25.80`** / **`9.28`** | **`21.51`** | **`28,699`** | **`0` err / `0` drops (`a70b` pier+walk PASS)** |
 
 ### 4. Falsified & Eliminated Hypotheses (Do Not Re-Enable)
 - `a41a`/`a41b`/`a61a`: Excluding `submit_core` (LP 10/11) from `TitleAffinity::Fast` (`mask:0x3ff`) starved title threads and regressed FPS (`26.95`/`25.98`/`24.36`).
@@ -723,4 +724,13 @@ measured `142826.log` hotspots:
 - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS (0 warnings)**.
 - `cargo test --workspace --locked` (with Windows Kits `dxil.dll`): **PASS** across all workspace crates (`victory` 80/80, `victory-gpu` 955/955, `victory-hle`, `victory-loader`, `victory-shader` 476/476); the only `xtask` test failure is the pre-existing untouched upstream `crates/victory-loader/src/heap_sites/frame_users.rs` policy exception.
 - `cargo test --locked -p victory-gpu --features diagnostics --lib -- hwrt wbi descriptor::host`: **PASS (100/100)**.
-- `cargo xtask policy --staged`: **PASS (0 violations across every cleanup commit)**; live 30 s street bench and 20 s pier flicker QA follow next.
+- `cargo xtask policy --staged`: **PASS (0 violations across every cleanup commit)**.
+
+### 3. Live Regression Verification (2026-12-04)
+- **`a70a-cleanup-rel30s`** (`release`, 30 s open-world walk, `-NoVideo`, warm shader cache `made=0`, `loaded=4048`, clean baseline save):
+  - **`fps_avg = 29.56 FPS`** (`1st = 28.32`, `2nd = 30.71`, min `23.3`, max `34.2`), **`ft_p50 = 33.18 ms`**, **`ft_p95 = 52.32 ms`**, **`ft_p99 = 64.11 ms`**, **`cpu_submit = 25.80 ms`** (`refreshes = 9.28 ms`, `card_copies = 3.46 ms`, `cpu_back = 10.40 ms`), **`gpu_busy = 21.51 ms`** (`gpu_util = 64.9%`), **`mem_committed_peak = 28,699 MB`** (VRAM peak `13,800 MB`), **`error_count = 0`**, `remap_missed = 0`, `0` pipeline failures.
+  - Beats pre-cleanup baseline `a69g` (`29.28 FPS`, `ft_p95 55.00 ms`) and `a67c` (`28.27 FPS`).
+- **`a70b-cleanup-pierqa`** (`diag`, 20 s pier + storefront/parking-lot QA with `popwatch` lossless PNG dump + 60 fps NVENC capture + `-AnalyzeFlicker` + independent `Video Visual QA Reviewer` subagent audit):
+  - **0 real errors / 0 panics** (the 6 harness grep hits are benign `diag`-build `copystat` backtrace lines containing `anyhow::Error` in `main`'s signature, identical to `a69h`/`a69i`).
+  - **Pier segment (`111` lossless frames)**: **0 `popwatch` blips, 0 3-frame reversals, 0 dips**; marina palms, distant island silhouettes, bridge, skyline, and water reflections 100% solid.
+  - **Storefront / parking-lot walk (`00:12–00:21`)**: **0 foliage/prop dropouts, 0 wall/shadow pops, 0 black flashes**; automated `scan_pngs` REV3 hits (`368..375`, `389..396`) and `f141..f148` strip were visually verified as smooth camera-orbit railing sweeps and post-cut fade-in/MIP sharpen. Subagent verdict: **PASS**.
