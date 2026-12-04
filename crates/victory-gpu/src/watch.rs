@@ -3140,6 +3140,7 @@ pub(crate) fn look_at_holes() {
 
 /// Whether a block of `[start, end)` is view memory read-only by our hand:
 /// the kernel keeps no written pages of it and would refuse an asking.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn guarded(start: usize, end: usize) -> bool {
     PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
 }

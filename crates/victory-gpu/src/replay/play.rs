@@ -89,8 +89,6 @@ pub struct Options {
     /// Milliseconds the sender waits after each submission, as a title does
     /// that prepares the next one meanwhile: the card stands idle.
     pub pace: f64,
-    /// The card kept awake meanwhile (`crate::host::awake`).
-    pub awake: bool,
     /// Run only these lists (by their place in the frame).
     pub only: Option<(u32, u32)>,
     /// The last command that runs (list, command); after it only barriers.
@@ -132,7 +130,6 @@ impl Default for Options {
             wait_all: false,
             wait_lists: false,
             pace: 0.0,
-            awake: false,
             only: None,
             until: None,
             skip_shaders: Vec::new(),
@@ -170,7 +167,6 @@ impl Options {
             one_submit: false,
             wait_all: false,
             wait_lists: false,
-            awake: false,
             only: None,
             skip_shaders: Vec::new(),
             ..self.clone()
@@ -3176,7 +3172,6 @@ impl Player {
     /// Runs the frame as the options say.
     pub fn run(&mut self, o: &Options) -> Result<Report> {
         let mut made = self.prepare(o)?;
-        let _awake = if o.awake { crate::host::awake::start(&self.device, || true) } else { None };
         let mut stamps = Vec::new();
         for _ in 0..o.loops.max(1) {
             stamps.push(self.once(o, &mut made)?);

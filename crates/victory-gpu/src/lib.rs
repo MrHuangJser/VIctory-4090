@@ -18,8 +18,6 @@
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
-mod alias_rt;
-#[cfg(windows)]
 mod barstat;
 mod ambient;
 #[cfg(windows)]
@@ -56,8 +54,6 @@ pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
-#[cfg(windows)]
-mod gpudetile;
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
@@ -153,7 +149,6 @@ pub mod streamline;
 #[cfg(windows)]
 pub mod upscale_fallback;
 mod switch;
-mod hot;
 // Also in builds with the `ab` feature alone (A/B in a release build).
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
 mod ab;
@@ -166,8 +161,6 @@ pub mod timeline;
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod facewatch;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]

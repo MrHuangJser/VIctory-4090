@@ -745,10 +745,6 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// Unset, it follows the card's budget ([`default_window_card_mb`]).
 fn window_card_most() -> u64 {
-    // `VICTORY_HOT_AB` file: read at each placement; windows already placed stay where they are.
-    if let Some(mb) = crate::hot::over("VICTORY_CARD_WINDOWS_MB").and_then(|v| v.trim().parse::<u64>().ok()) {
-        return mb << 20;
-    }
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         let asked = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
@@ -5462,8 +5458,6 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
-        #[cfg(feature = "diagnostics")]
-        crate::facewatch::asked(self.face_side(), address, len);
         list.defer_refresh(self, address as usize, len as usize);
         self.forward(address, len, |before, address, len| before.refresh(list, address, len));
     }
@@ -5499,18 +5493,6 @@ impl Shadow {
     /// With [`grow`]: whether a longer window took this one's place.
     pub(crate) fn is_taken_over(&self) -> bool {
         self.taken_over.load(Ordering::Relaxed)
-    }
-
-    #[cfg(feature = "diagnostics")]
-    fn face_side(&self) -> crate::facewatch::Side {
-        crate::facewatch::Side {
-            id: self.id,
-            in_place: self.place.is_some(),
-            window: self.window,
-            card: self.card.is_some(),
-            start: self.start,
-            len: self.len,
-        }
     }
 
     /// The bytes of the host buffer.
@@ -5587,8 +5569,6 @@ impl Shadow {
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
         self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));
-        #[cfg(feature = "diagnostics")]
-        crate::facewatch::wrote(self.face_side(), address, len);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -6065,8 +6045,6 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
-        #[cfg(feature = "diagnostics")]
-        crate::facewatch::landed(self.face_side(), ranges);
         if self.place.is_some() {
             return;
         }
@@ -6632,10 +6610,7 @@ impl Shadow {
     /// `published`, or `owned` read [`WRITTEN_EPOCHS`] lock-free without
     /// taking `JOURNAL.read()`, traversing `BTreeMap`, or allocating a `Vec`.
     pub(crate) fn update_with_ahead(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> usize {
-        let n = self.update_ranges(ahead, address, len);
-        #[cfg(feature = "diagnostics")]
-        crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.card_data().as_ptr().cast_const());
-        n
+        self.update_ranges(ahead, address, len)
     }
 
     fn update_ranges(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> usize {

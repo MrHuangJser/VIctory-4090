@@ -1052,10 +1052,6 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// against 4,579). Logs victory-nvidia-play-20261128-202800 and
 /// victory-nvidia-play-20261128-194556.
 fn small_placement() -> bool {
-    // `VICTORY_HOT_AB` file: new placements only (each piece keeps the alignment it was made with).
-    if let Some(v) = crate::hot::over("VICTORY_POOL_SMALL") {
-        return v != "0";
-    }
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
         return on;

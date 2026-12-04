@@ -357,6 +357,7 @@ pub(super) struct Own {
     copying: std::sync::Mutex<Option<SendCopies>>,
     memory: Memory,
     copies: Vec<Copy>,
+    #[cfg(feature = "diagnostics")]
     used: u64,
 }
 
@@ -591,17 +592,18 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     }
     STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies, used: at, copying: std::sync::Mutex::new(copying) })
+    Some(Own {
+        memory,
+        copies,
+        #[cfg(feature = "diagnostics")]
+        used: at,
+        copying: std::sync::Mutex::new(copying),
+    })
 }
 
 impl Own {
     /// Used extent, including the packed scatter pairs, for the copy queue
     /// (the long runs copied first, [`Own::copied`]).
-    pub(super) fn source(&self) -> (&ID3D12Resource, u64) {
-        self.copied();
-        (&self.memory.buffer, self.used)
-    }
-
     /// Used byte count without synchronizing background copy threads.
     #[cfg(feature = "diagnostics")]
     pub(super) fn used_bytes(&self) -> u64 {
@@ -631,9 +633,8 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         looked: impl Fn(&Shadow) -> bool,
-        from: Option<&ID3D12Resource>,
     ) {
-        let source = from.unwrap_or(&self.memory.buffer);
+        let source = &self.memory.buffer;
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -668,7 +669,7 @@ impl Own {
         // `UPLOAD` buffers): after implicit promotion to `COPY_SOURCE` by
         // `CopyBufferRegion`, transition explicitly to `NON_PIXEL_SHADER_RESOURCE`
         // before `SCATTER` reads pairs from the same buffer.
-        if from.is_none() && self.memory.on_card && has_runs && has_pairs {
+        if self.memory.on_card && has_runs && has_pairs {
             first.push(transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, read));
         }
         // SAFETY: the caller's; live objects.

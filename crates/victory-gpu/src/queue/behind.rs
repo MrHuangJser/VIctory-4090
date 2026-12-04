@@ -50,7 +50,29 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::This;
-use crate::host::gaps::{self, Change, Lane as Reason};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reason {
+    Unknown,
+    Recording,
+    Fence,
+    Value,
+}
+
+impl Reason {
+    fn heads(reasons: impl IntoIterator<Item = Reason>) -> Reason {
+        let mut best = Reason::Unknown;
+        for r in reasons {
+            match (best, r) {
+                (Reason::Recording, _) => break,
+                (_, Reason::Recording) => best = Reason::Recording,
+                (Reason::Unknown, other) => best = other,
+                _ => {}
+            }
+        }
+        best
+    }
+}
 
 /// One thing in the line: what it stands at, if it does, and what it does.
 pub(super) trait Work: Send {
@@ -219,7 +241,6 @@ impl<W: Work> Lane<W> {
             Self::put(&mut state, queue, what, mark);
         }
         state.asked += 1;
-        gaps::change(Change::Notify);
         drop(state);
         self.work.notify_one();
     }
@@ -235,7 +256,6 @@ impl<W: Work> Lane<W> {
             now();
         }
         state.asked += 1;
-        gaps::change(Change::Notify);
         drop(state);
         self.work.notify_one();
     }
@@ -247,7 +267,6 @@ impl<W: Work> Lane<W> {
             return;
         }
         state.asked += 1;
-        gaps::change(Change::Notify);
         drop(state);
         self.work.notify_one();
     }
@@ -263,7 +282,6 @@ impl<W: Work> Lane<W> {
             return;
         }
         state.asked += 1;
-        gaps::change(Change::Notify);
         let ticket = state.asked;
         self.work.notify_one();
         while state.served < ticket {
@@ -290,12 +308,10 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
-        let mut blocked = Reason::Unknown;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
-                    gaps::change(Change::Park(if state.items.is_empty() { Reason::NoEntries } else { blocked }));
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
@@ -309,10 +325,9 @@ impl<W: Work> Lane<W> {
                         }
                     }
                 }
-                gaps::change(Change::Resume);
                 (state.asked, state.next)
             };
-            blocked = self.look(limit);
+            let _ = self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -409,7 +424,7 @@ impl<W: Work> Lane<W> {
                     let tracing = crate::timeline::on();
                     #[cfg(not(feature = "diagnostics"))]
                     let tracing = false;
-                    if cfg!(test) || gaps::enabled() || tracing {
+                    if cfg!(test) || tracing {
                         Reason::heads(heads.iter().map(|h| h.2.as_ref().map_or(Reason::Unknown, W::reason)))
                     } else {
                         Reason::Unknown
@@ -560,9 +575,8 @@ enum Job {
     /// reference to the fence (the title may release it meanwhile), and drops
     /// it when the wait is passed or the job is thrown away.
     Wait(crate::fence::FenceRef, u64),
-    /// A part of a submission to the queue (its address) waits for a memory
-    /// value.
-    Value(usize, crate::list::ValueWait),
+    /// A part of a submission waits for a memory value.
+    Value(crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
     /// they run in.
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
@@ -599,7 +613,7 @@ impl Work for Job {
     fn ask(&self) -> Option<Ask> {
         match self {
             Job::Wait(fence, value) => Some(Ask::Wait(fence.clone(), *value)),
-            Job::Value(_, wait) => Some(Ask::Value(*wait)),
+            Job::Value(wait) => Some(Ask::Value(*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
@@ -648,7 +662,7 @@ impl Work for Job {
             return true;
         }
         match self {
-            Job::Value(_, wait) => wait.met(),
+            Job::Value(wait) => wait.met(),
             _ => true,
         }
     }
@@ -696,23 +710,18 @@ impl Work for Job {
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
-        let (queue, count, lists, signals) = match self {
+        let (_queue, count, lists, signals) = match self {
             Job::Run(queue, lists, order) => (*queue, 1, (&*lists, &*order), &[][..]),
             Job::Joined(queue, lists, order, parts, signals) => (*queue, 1 + parts.len(), (&*lists, &*order), &signals[..]),
             _ => return Err(next),
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
         match &next {
-            Job::Value(_, wait) => {
+            Job::Value(wait) => {
                 let met = wait.met();
                 let ahead = !met && crate::host::late_met_known(wait) == Some(true);
                 if !met && !ahead && !hosts().any(|list| crate::host::will_meet(list, wait)) {
                     return Err(next);
-                }
-                // Met by a flight in the air: on a queue of its own the
-                // submission would wait for it.
-                if ahead && crate::host::two_queues::on() && !hosts().any(|list| crate::host::will_meet(list, wait)) {
-                    crate::host::two_queues::value_passed(queue, wait);
                 }
             }
             Job::Wait(fence, value) => {
@@ -775,32 +784,25 @@ impl Work for Job {
         }
         match self {
             // (A folded one is unfolded, never done.)
-            Job::Wait(..) | Job::Lists(..) => {}
-            Job::Value(queue, wait) => {
-                if !forced {
-                    crate::host::two_queues::value_passed(queue, &wait);
-                }
-            }
-            Job::Run(queue, lists, order) => {
+            Job::Wait(..) | Job::Lists(..) | Job::Value(..) => {}
+            Job::Run(_queue, lists, order) => {
                 #[cfg(feature = "diagnostics")]
-                crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
-                let after = crate::host::two_queues::take_after(queue);
-                crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
+                crate::capture::op(_queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
+                match crate::host::host() {
                     Some(host) => host.execute_late(lists, order),
                     None => drop(lists),
-                });
+                }
                 QUEUED.fetch_sub(1, Relaxed);
             }
-            Job::Joined(queue, lists, order, parts, signals) => {
+            Job::Joined(_queue, lists, order, parts, signals) => {
                 #[cfg(feature = "diagnostics")]
-                crate::capture::op(queue, || {
+                crate::capture::op(_queue, || {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
-                let after = crate::host::two_queues::take_after(queue);
-                crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
+                match crate::host::host() {
                     Some(host) => host.execute_parts(lists, order, &parts),
                     None => drop(lists),
-                });
+                }
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
@@ -1032,8 +1034,7 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
             })
             .collect();
         format!(
-            "SUBMIT queue kind {:?} lists {named:?} to the line (the first {first} in one piece)",
-            super::kind_of(queue)
+            "SUBMIT queue {queue:#x} lists {named:?} to the line (the first {first} in one piece)"
         )
     });
     let mut jobs: Vec<Job> = Vec::new();
@@ -1043,7 +1044,7 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
     }
     if first < lists.len() {
         for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
-            jobs.extend(waits.into_iter().map(|wait| Job::Value(queue, wait)));
+            jobs.extend(waits.into_iter().map(Job::Value));
             jobs.push(Job::Run(queue, taken, order));
         }
     }
