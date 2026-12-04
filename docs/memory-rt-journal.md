@@ -639,3 +639,68 @@ measured `142826.log` hotspots:
 
 ### Remaining Open Bottlenecks (Paused for Repository Cleanup & Push)
 - Even with `victory-submit` cut to `22.8–23.9 ms` (A38), `the card's clock` still records `~10.2 ms` of GPU idle time behind `victory-submit` while `TitleAffinity::Fast` maps Xbox core 5 onto LP 10 (colliding with `carve_submit_core_alone`). Next optimization steps when resumed: avoid LP collision between `TitleAffinity::Fast` and `SUBMIT_CORE_ALONE`, reduce intra-frame submit/GPU bubble (`land_before_remap` settles + submission batching), and evaluate `victory-shader` DXIL optimizations (`1583113`/`9e23162`/`6b440b8`) to bring native 1440p HWRT GPU time below `16–18 ms` alongside `cpu_submit <= 16 ms` for sustained 40–60 FPS.
+
+---
+
+## Milestone 7: Cross-Shadow & Single-Sided Flicker Root-Cause Fix, P1 CPU Wins, and P2 High-VGPR Shader Fix (2026-12-04)
+
+### 1. Root Cause & Fix — Foliage / Building Dropout (`840019b6`, `1fcb7ebb`)
+- **Root cause (two interacting races under `VICTORY_LATE_WAIT=3`)**:
+  1. *Cross-shadow read-before-land*: A title submission writes GPU culling/skinning output through one `Arc<Shadow>` (174 MiB carded GPU heap, confirmed by `upcheck::reads` in `a58n`/`a58p`), while a subsequent submission refreshes a second overlapping `Arc<Shadow>` (`Step::Refresh`) before `victory-relay` has landed the first flight. Because `blocked_with` skips `Step::Refresh` and `stale_under_flights` only checks `writes_pending()` on the reader copy, the reader refreshes stale bytes and drops foliage for single frames proportional to relay landing latency (`a58m`: slowing `relay_land` `12.1 -> 31.9 ms` tripled drops `27 -> 92`).
+  2. *Single-sided (non-carded) live-read overwrite*: Under `VICTORY_WINDOWS_BAR_MB=6144` / `VICTORY_WC_BAR=1` / `<64 KiB` buffers / title views (`card == None`), `Shadow::data` **is** the live GPU-read `Shadow::buffer`. Submission `F2` prepared on CPU while `F1` was still executing on GPU (`host_done < F1.fence`) overwrote `F1`'s live GPU buffers mid-flight, causing massive entire-forest/building dropouts (`15` dropouts in 20 s on full 28-switch repro `a68t-full28`). Additionally, direct-title landings outside `VICTORY_LAND_BESIDE` could race `VICTORY_ASK_FIRST=1`, and `WriteEvent::Other` / `back_copy_ranges` needed explicit overlap tracking.
+- **Fix**:
+  - `crates/victory-gpu/src/host/cross.rs` (wired into `host.rs` and `host/card_steps.rs`, `VICTORY_CROSS_SHADOW_SYNC`, default on via `toggled!`):
+    - Tracks active `flight.back` writers and `WriteEvent::Other` non-`Back` writes (`back_copy_ranges`, `texture_back_ranges`, `card_steps` GPU copies, `Late::Write`) across `line.landing` and `line.line`, resolves chronological latest non-self writers (`resolve_latest_writers` / `query_latest_writers`, 6 unit tests), merges concurrent CPU writes into coalesced writer spans, and executes a standalone `cross_copy` command list (`CopyBufferRegion` + explicit `COMMON <-> COPY_DEST` barriers + 64 KiB `card_before` rehash) strictly after `card_sync` and before `own.list()` / title `runs` / `card_check`.
+    - Records zero-alloc, zero-`Arc::clone` `Flight::noncarded_reads` (`Arc<[(usize, usize, usize)]>`) and protects live single-sided buffers in `stage_noncarded_conflicts` + `stage_deferred_preuploads` using one pooled `UPLOAD` buffer per submission (`CROSS_UPLOADS`, `MAX_POOLED_UPLOADS = 8`, `<= 4 MiB`) covering Case A (front-only read-only shadows) and Case B (post-`Step::Copy` deferred shadows via `DeferredSummary::spans` bitflags and `Batch::deferred_preupload`), while Case C protects `Step::GpuWrite` shadows. Cuts `non-carded fence waits` to `0.00/f` and `gpu_wait_ms` to `1.10 ms`.
+  - `crates/victory-gpu/src/watch.rs`, `land.rs`, `shadow.rs`, `texback.rs`: added `watch::landed_direct` / `watch::landed_direct_range` (unit-tested) to close `VICTORY_ASK_FIRST=1` vs direct-title landing races, and `Shadow::dirty_free_runs` / `commit_dirty_runs` (`DirtyRuns`) so pooled pre-uploads copy only dirty non-pending pages once.
+  - `crates/victory-gpu/src/host.rs`: fixed newest-to-oldest evaluation in `late_met_in` / `late_met_by_in` (unit-tested), moved `detached.release_scratch()` after `overlap_work()` in `Host::relay_land`, added `back_copy_ranges` to `Line::joined`/`flight_touches`/`relay_land`, and kept `popwatch::take` (`#[cfg(feature = "diagnostics")]` only) hooked on two-plane composed backbuffers.
+- **Verification**:
+  - Full 28-switch repro causality proof (`a68t-full28` -> `a68x-pop-full28`): `15` forest/building dropouts -> **`0` dropouts**, `popwatch` `0/204` blips (`0` 16×16 blocks).
+  - Final codebase 2 consecutive 20 s pier/storefront lossless backbuffer QA passes (`a69h-pop1`: `0/161` `popwatch` blips, `0/200` 3D-frame reversals/dips; `a69i-pop2`: `0/202` `popwatch` blips, `0/256` 3D-frame reversals, 1 low-score dark-tile string-light shimmer visually confirmed false alarm): independent Video QA subagent verdict **PASS (0 tree/building dropouts)** on both runs.
+
+### 2. Kept CPU & Shader Wins (`0124af5c`, `831f10da`, `b906379e`)
+- **Lock-free watch/shadow & HWRT probe (`0124af5c`)**:
+  - `watch.rs` + `shadow.rs`: `WATCHED_BLOCKS` + `all_known_watched` initializes known write-watched shadows with `watched = 1` (`a64b`: `24.34 -> 25.34 FPS`, `p50 39.68 -> 38.40 ms`); `PageEpochs::any_after` lock-free fast path in `writes_since` (`a65h`).
+  - `shadow.rs`: flat RCU `BUFFERS_SNAP` / `LOOSE_SNAP` with 8-entry per-thread `TlsBufSnap` validity-interval MRU and `let_go_idle` read-lock fast path (`a65b` + `a66c`: `26.36 FPS`, `p50 36.48 ms`, `mem 28,873 MB`, 4 RCU unit tests); single-pass AVX2 `safecopy::changed` in `Shadow::take_landed` (`a65f`: `refreshes_ms 10.03 -> 9.70 ms`, unit-tested).
+  - `hwrt.rs`: user-space 4 KiB SEH `safecopy::copy` page probe in `readable_len` + tight meshlet `max_base_vi` bound (`a65g`: `24.59 -> 25.10 FPS`, `p50 42.17 -> 39.28 ms`, eliminates Windows VAD-lock `VirtualQuery` stalls, unit-tested).
+  - `descriptor.rs`: gated `watch::guarded` stat counter in `sync_heaps` under `#[cfg(feature = "diagnostics")]` (`a60e`/`a64a`).
+- **ListViews fusion, hoisted deferred refreshes, and `AskSlot` (`831f10da`)**:
+  - `descriptor/host.rs` + `draw.rs`: extended `ListViews` epoch (`frame >> 5`, `SLOTS = 65536`) and fused `FreshTableBatch::stage_listed_with` (`a65c`: `24.68 -> 26.57 FPS`, `cpu_submit 32.79 -> 29.09 ms`); removed unused `note_listed`.
+  - `host.rs` + `texture.rs`: pre-coalesced `DeferredSummary::{hoist_spans, post_steps, has_local_post_refresh}` (`a65d`: `cpu_submit 29.09 -> 27.44 ms`, `refreshes_ms 10.87 -> 10.03 ms`, unit-tested); folded `Staging::asks_watch()` pre-front textures into `ask_first` (`a65h`: `25.10 -> 25.65 FPS`, `2nd 28.03`).
+  - `watch.rs` + `host.rs`: persistent zero-alloc bounded-spin `AskSlot` for `ask_first(&[(usize, usize)])` (`a67c`: `27.59 -> 28.27 FPS`, `2nd 29.85`, `p50 33.61 ms`, `mem 28,061 MB`).
+- **DXIL shader optimizations & high-VGPR wave64 fold deferral (`b906379e`)**:
+  - `emit/bitcode/opt.rs` + `emit/lower.rs`: immutable root-SRV CSE/LICM (`MAX_HOISTED_SRV_LOADS_PER_PREHEADER = 6`), mutually-exclusive guarded buffer/CBV lowering (`begin_guarded_either`), and `fuse_guarded_diamonds` (`a63d`: `gpu_busy 22.96 -> 22.37 ms`, `24.46 -> 24.81 FPS`, 2 new unit tests).
+  - `emit/mod.rs`: fixed `FOLD_BEFORE_WIDE_MAX_VGPRS = 112` so `>112`-VGPR compute shaders (whose folded form exceeds NVIDIA's 255-VGPR limit and spills to local memory for ~49 ms/frame) defer folding until after exact `deep` / `widen`, and allowed forward widened loop exits in `safe_single_wave_widen` (`a67a`: `20.70 -> 27.59 FPS (+33.3%)`, `gpu_busy 44.58 -> 21.33 ms`, `victory-shader` 476/476 tests pass).
+
+### 3. Performance Progression (Native `2560x1440`, `-Dlss off`, `VICTORY_HW_RT=1`, 30 s Open-World)
+
+| Stage / Run | Key Change | Avg FPS (`1st/2nd`) | `ft_p50` / `p95` (ms) | `cpu_submit` / `refreshes` (ms) | `gpu_busy` (ms) | Peak Commit (MB) | Errors / Flicker |
+|---|---|---:|---:|---:|---:|---:|---|
+| Baseline (`A38`, `77090ca5`) | Pre-flicker-fix Wave 5A baseline | `27.94` (`26.80/29.01`) | `35.68` / `61.51` | `23.93` / `8.40–9.07` | `23.20` | `29,455` | `0` err / drops leaves |
+| Post-fix 1 (`a60e`) | Cross-shadow GPU sync (`cross.rs`, carded heap race) | `24.46` (`22.72/26.08`) | `40.73` / `69.46` | `27.02` / `10.04` | `22.96` | `29,165` | `0` err / `0` carded drops |
+| P2 Wave 1 (`a63d`) | Root-SRV LICM + guarded-either + diamond fusion | `24.81` (`24.49/25.11`) | `39.95` / `66.51` | `27.44` / `10.61` | `22.37` | `29,541` | `0` err |
+| P1 mid (`a64b` -> `a65d`) | `WATCHED_BLOCKS`, RCU snap, `ListViews` 32f/64k, `hoist_spans` | `26.23` (`24.96/27.42`) | `36.98` / `68.70` | `27.44` / `10.03` | `22.80` | `29,092` | `0` err |
+| P1 + RCU MRU (`a66c`) | AVX2 `take_landed`, HWRT `safecopy`, `any_after`, `TlsBufSnap` MRU | `26.36` (`25.32/27.33`) | `36.48` / `65.78` | `29.20` / `10.54` | `24.30` | `28,873` | `0` err |
+| P2 Wave 2 (`a67a`) | High-VGPR (`>112`) wave64 fold deferral + widened loop exits | `27.59` (`27.29/27.87`) | `35.22` / `59.90` | `27.70` / `10.38` | `21.33` | `29,026` | `0` err (49 ms spill gone) |
+| Pre-cleanup (`a67c`) | Zero-alloc bounded-spin `AskSlot` (`ask_first`) | `28.27` (`26.57/29.85`) | `33.61` / `59.73` | `27.01` / `10.18` | `20.89` | `28,061` | `0` err (single-sided race unguarded) |
+| **Final (`a69g`)** | **Full single-sided + cross-shadow pooled `PreUpload` fix (clean baseline save)** | **`29.28`** (`28.81/**29.72**`) | **`32.98`** / **`55.00`** | **`25.35`** / **`9.13`** | **`20.69`** | **`28,488`** | **`0` err / `0` drops (`a69h`+`a69i` 2/2 PASS)** |
+
+### 4. Falsified & Eliminated Hypotheses (Do Not Re-Enable)
+- `a41a`/`a41b`/`a61a`: Excluding `submit_core` (LP 10/11) from `TitleAffinity::Fast` (`mask:0x3ff`) starved title threads and regressed FPS (`26.95`/`25.98`/`24.36`).
+- `a44`–`a48d`, `a56b`–`a58k`: Flicker was NOT caused by Wave 1–5A switches, launcher flags, `VICTORY_HW_RT`, `VICTORY_WAVE_FOLDED`, `SLOT_STRIDES` eviction, `INDIRECT_BATCH`, cross-submission barriers, occlusion query latency, `card_steps` CBV fills, or Copy-Queue torn reads.
+- `a58p`: `VICTORY_CROSS_SHADOW_SYNC=small` (`<= 1 MiB` writers only) still dropped foliage (`28/317` reversals), proving the 174 MiB heap -> placed-buffer path is mandatory.
+- `a61b`/`a61c`: `VICTORY_NOT_ZEROED=2` and `VICTORY_LATE_WAIT_LISTS=512` increased peak commit (`29.5–30.2 GB`) without sustained FPS gain.
+- `a62a`/`a62b`: Unvalidated Wave 1 submission micro-tweaks and `pb` cache variant regressed FPS (`23.75`/`23.02`).
+- `a64d`: `BUF_SPANS` / `ANY_CELLS` shadow cache regressed (`24.62 FPS`).
+- `a65a`: Slicing `>= 8 MiB` spans inside `refresh_front` regressed (`24.69 FPS`).
+- `a65e`: `VICTORY_CARD_STEPS_JOIN=4096` regressed (`24.51 FPS`).
+- `a65i`: Lock-free CAS `Shadow::landed` + `copied.fetch_max` showed no `cpu_back` win (`10.81 -> 11.35 ms`, `23.56 FPS`); reverted.
+- `a66a`: Raising `AHEAD_GAP` to `32 MiB` regressed (`17.76 FPS`; Windows 11 microbench break-even is `7.2 MiB`); reverted to `8 MiB`.
+- `a66b`: Merging `land::Notes` across worker jobs showed no `cpu_back` win (`10.81 -> 11.46 ms`, `20.09 FPS`); reverted.
+- `a66d`: `draw.rs` `table_entry_resolved` + 64-slot stack word cache showed no `victory-thin` win vs `a65h` (`20.70 FPS`); reverted.
+- `a66e`: `wide_each_scoped` inside `send::take` regressed (`21.12 FPS`); reverted.
+- `a67d` (P1.10 disjoint large-shadow spans, `29.58 FPS`) & P1.11 (`SpanRef`): deferred/removed during repository cleanup; resume only after baseline regression sign-off.
+- `a68z`: Per-shadow transient `host.upload_buffer` allocations (`108/f`) and per-flight `shown_elsewhere_in` calls inflated commit `+1,054 MB` and added `9.7 ms` CPU; replaced by single pooled `CROSS_UPLOADS` buffer + lazy alias computation.
+- `a69b`: Unconditionally rejecting `PreUpload` via `front_title_writes` doubled non-carded fence waits (`1.43 -> 2.65/f`); replaced by Case A/B/C split + `stage_deferred_preuploads`.
+- `a69e`: Parallelizing `PreUpload` `copy_mapped` with `shadow::run_wide` added thread-wake contention (`+1.1 ms` in `card_copies_ms`); removed.
+- `a68z`–`a69f` monotonic commit/FPS drift (`29.6 -> 32.0 GB`): caused by cumulative in-game autosave progression across repeated walk benchmarks rather than code regression; restoring the clean baseline save slot before each walk run eliminated the drift (`a69g`: `28,488 MB`, `29.28 FPS`).
