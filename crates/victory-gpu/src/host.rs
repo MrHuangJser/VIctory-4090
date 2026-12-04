@@ -4,6 +4,12 @@
 //! shortcut: every submission is waited for, so CPU and GPU never overlap
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
+//!
+//! Diagnostics (`#[cfg(feature = "diagnostics")]`): `Host::present` also hooks
+//! `crate::popwatch::take` on two-plane composed backbuffers (when
+//! `VICTORY_POP_ALL=1` / `popwatch::on()`) so consecutive-frame flicker
+//! verification works on Series S two-plane composition regardless of display
+//! sleep state, with zero overhead in release builds.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -6071,6 +6077,10 @@ struct Sent {
     back: Vec<Declared>,
     /// What was taken off it to be done on the card.
     own: Option<card_steps::Taken>,
+    /// Cross-shadow GPU-to-GPU synchronisation work owned until landing.
+    cross: Option<cross::CrossWork>,
+    /// Title-memory ranges written when its deferred buffer readbacks land.
+    back_copy_ranges: Vec<(usize, usize)>,
     /// Title-memory ranges written when its shader textures are copied back.
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
@@ -6218,6 +6228,14 @@ struct Handoff {
     /// another part begins.
     firsts: Vec<usize>,
     parts: Vec<usize>,
+    /// Cross-shadow GPU copy ops recorded by `victory-send` off the submit path.
+    cross_ops: Vec<cross::CrossOp>,
+    /// Transient upload copies replacing CPU refreshes on conflicting non-carded buffers.
+    cross_uploads: Vec<cross::PreUpload>,
+    /// Ownership slot populated by `victory-send` when recording `cross_ops`.
+    cross_slot: Option<cross::CrossSlot>,
+    /// Dedicated fence value signalled right after `cross_copy` executes (`0` if none).
+    cross_fence_val: u64,
     take: Option<CardTake>,
     flown: bool,
     heaps: crate::descriptor::SyncedHeaps,
@@ -6336,6 +6354,9 @@ struct Flight {
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
+    /// Cross-shadow GPU-to-GPU synchronisation work owned until landing.
+    cross: Option<cross::CrossWork>,
+    back_copy_ranges: Vec<(usize, usize)>,
     texture_back_ranges: Vec<(usize, usize)>,
 }
 
@@ -7066,39 +7087,127 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
     wait.met()
 }
 
+/// Whether any shader or texture readback range of `flight` overlaps `[from, to)`.
+fn flight_touches(flight: &Flight, from: usize, to: usize) -> bool {
+    flight
+        .back
+        .iter()
+        .flat_map(|(_, ranges)| ranges.iter().copied())
+        .chain(flight.texture_back_ranges.iter().copied())
+        .any(|(lo, hi)| lo < to && from < hi)
+}
+
+/// View of a [`Late`] entry for pure evaluation of [`late_met_known`] and
+/// [`late_met_by`] (also exercised directly by unit tests).
+#[derive(Clone, Copy)]
+enum LateEntry {
+    Run { number: u64, touches_wait: bool },
+    Write(usize, crate::queue::Written, usize),
+    Signal,
+}
+
+/// Evaluates [`late_met_known`] against chronological `in_hand` writes followed
+/// by `items`, returning `Some(true)` if the latest write to `wait`'s slot
+/// satisfies it, `Some(false)` if no flight can meet it (or the latest write
+/// fails it), and `None` if an overlapping shader/texture write or unknown
+/// write leaves the final value undecided until settled.
+fn late_met_in(
+    in_hand: &[(usize, crate::queue::Written, usize)],
+    items: impl DoubleEndedIterator<Item = LateEntry>,
+    written: &[(usize, usize)],
+    wait: &crate::list::ValueWait,
+) -> Option<bool> {
+    let (address, bytes) = wait.place();
+    let end = address.saturating_add(bytes);
+    // Walk newest-to-oldest: the latest overlapping write or flight decides.
+    for item in items.rev() {
+        match item {
+            LateEntry::Write(at, what, n) if at < end && address < at.saturating_add(n) => {
+                return match what {
+                    crate::queue::Written::Value(v) if at == address && n >= bytes => {
+                        Some(wait.holds_for(v))
+                    }
+                    _ => None,
+                };
+            }
+            LateEntry::Run { touches_wait: true, .. } => return None,
+            _ => {}
+        }
+    }
+    // `line.written` still covers flights currently being landed (`in_hand`),
+    // whose relative order against `in_hand` writes is not retained separately.
+    if touches(written, address, end) {
+        return None;
+    }
+    for &(at, what, n) in in_hand.iter().rev() {
+        if at >= end || address >= at.saturating_add(n) {
+            continue;
+        }
+        return match what {
+            crate::queue::Written::Value(v) if at == address && n >= bytes => {
+                Some(wait.holds_for(v))
+            }
+            _ => None,
+        };
+    }
+    Some(false)
+}
+
+/// Evaluates [`late_met_by`] against chronological `items`: returns the flight
+/// number whose bottom-of-pipe write is the final overlapping write meeting
+/// `wait`, or `None` if no later-unoverwritten write meets it.
+fn late_met_by_in(items: impl Iterator<Item = LateEntry>, wait: &crate::list::ValueWait) -> Option<u64> {
+    let (address, bytes) = wait.place();
+    let end = address.saturating_add(bytes);
+    let mut flight = None;
+    let mut met_by = None;
+    for item in items {
+        match item {
+            LateEntry::Run { number, touches_wait } => {
+                flight = Some(number);
+                if touches_wait {
+                    met_by = None;
+                }
+            }
+            LateEntry::Write(at, what, n) if at < end && address < at.saturating_add(n) => {
+                met_by = match what {
+                    crate::queue::Written::Value(v)
+                        if at == address && n >= bytes && wait.holds_for(v) =>
+                    {
+                        flight
+                    }
+                    _ => None,
+                };
+            }
+            LateEntry::Write(..) | LateEntry::Signal => {}
+        }
+    }
+    met_by
+}
+
 /// [`late_met`] without a wait for the card; `None`: it has to be waited for.
 pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
     let (address, bytes) = wait.place();
-    {
+    let end = address.saturating_add(bytes);
+    let met = {
         let line = line();
         if line.line.is_empty() && line.in_hand.is_empty() {
             return Some(false);
         }
-        let mut unsure = touches(&line.written, address, address + bytes);
-        // (With the relay: first the writes of flights being landed.)
-        let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
-            Late::Write(at, what, n) => Some((at, what, n)),
-            _ => None,
-        }));
-        for (at, what, n) in writes {
-            if *at >= address + bytes || address >= *at + *n {
-                continue;
-            }
-            match what {
-                crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
-                    if wait.holds_for(*v) {
-                        LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
-                        return Some(true);
-                    }
-                }
-                _ => unsure = true,
-            }
-        }
-        if !unsure {
-            return Some(false);
-        }
+        let entries = line.line.iter().map(|item| match item {
+            Late::Run(f) => LateEntry::Run {
+                number: f.number,
+                touches_wait: flight_touches(f, address, end),
+            },
+            Late::Write(at, what, n) => LateEntry::Write(*at, *what, *n),
+            Late::Signal(..) => LateEntry::Signal,
+        });
+        late_met_in(&line.in_hand, entries, &line.written, wait)
+    };
+    if met == Some(true) {
+        LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
     }
-    None
+    met
 }
 
 /// The number of the flight in the air whose bottom-of-pipe write meets
@@ -7111,18 +7220,17 @@ pub(crate) fn late_met_by(wait: &crate::list::ValueWait) -> Option<u64> {
         return None;
     }
     let (address, bytes) = wait.place();
+    let end = address.saturating_add(bytes);
     let line = line();
-    let mut flight = None;
-    for item in &line.line {
-        match item {
-            Late::Run(f) => flight = Some(f.number),
-            Late::Write(at, crate::queue::Written::Value(v), n) if *at == address && *n >= bytes && wait.holds_for(*v) => {
-                return flight;
-            }
-            _ => {}
-        }
-    }
-    None
+    let entries = line.line.iter().map(|item| match item {
+        Late::Run(f) => LateEntry::Run {
+            number: f.number,
+            touches_wait: flight_touches(f, address, end),
+        },
+        Late::Write(at, what, n) => LateEntry::Write(*at, *what, *n),
+        Late::Signal(..) => LateEntry::Signal,
+    });
+    late_met_by_in(entries, wait)
 }
 
 /// Tiles were mapped on `queue`: counted for `two_queues` if it is the
@@ -7699,7 +7807,7 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                if card_steps::stage() > 0 {
+                if card_steps::stage() > 0 || cross::on() {
                     line.landing = card_steps::writers(&items);
                 }
                 break Ok(items);
@@ -7996,6 +8104,7 @@ fn late_line(frames: f64) {
     }
     place::log_narrow(frames);
     card_steps::log(frames);
+    cross::log(frames);
     crate::barstat::log(frames);
     crate::port::log(frames);
     crate::port_cbv::log(frames);
@@ -8020,6 +8129,7 @@ pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
 mod card_steps;
+mod cross;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
 #[cfg(feature = "diagnostics")]
@@ -10337,7 +10447,6 @@ impl Host {
                     for detached in &mut flight.lists {
                         detached.release_landed_slots();
                         detached.take_tables(&mut dynamic_ranges);
-                        detached.release_scratch();
                     }
                 }
                 // Release coalesced dynamic descriptor slots immediately so
@@ -10401,6 +10510,13 @@ impl Host {
                 // If `relay_card_back` had nothing to fetch, run the deferred
                 // landing work now (idempotent because vectors are drained).
                 overlap_work();
+                // Release scratch only after `own.landed()` has finished
+                // reading upload memory (`card_steps::late::landed_cpu`).
+                for flight in &mut flights {
+                    for detached in &mut flight.lists {
+                        detached.release_scratch();
+                    }
+                }
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
                 stage.next("landing: ranges done with");
@@ -10438,6 +10554,9 @@ impl Host {
                     let t_cd = prof.then(Instant::now);
                     if let Some(card) = flight.card {
                         self.card_done(card);
+                    }
+                    if let Some(cross) = flight.cross {
+                        cross::give_back(cross);
                     }
                     if let Some(t) = t_cd {
                         RELAY_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -10820,6 +10939,8 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
+                cross: sent.cross,
+                back_copy_ranges: sent.back_copy_ranges,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -10878,6 +10999,8 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
+                cross: sent.cross,
+                back_copy_ranges: sent.back_copy_ranges,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -10925,6 +11048,25 @@ impl Host {
                 h.list_ops.push(None);
             }
         }
+        let mut cross_cut: Option<usize> = None;
+        if let Some(slot) = h.cross_slot.take()
+            && let Some(cl) = cross::record_into(self, &h.cross_ops, std::mem::take(&mut h.cross_uploads), slot)
+        {
+            h.lists.insert(0, Some(cl));
+            #[cfg(feature = "diagnostics")]
+            if wbi_trace_on() {
+                h.list_tags.insert(0, "cross_copy".to_owned());
+                h.list_seqs.insert(0, 0);
+                h.list_ops.insert(0, None);
+            }
+            h.firsts.iter_mut().for_each(|first| *first += 1);
+            if let Some(c) = &mut check_cut {
+                *c += 1;
+            }
+            if h.cross_fence_val != 0 && h.lists.len() > 1 {
+                cross_cut = Some(1);
+            }
+        }
         // The plan goes with its flight before the card can reach it.
         if let Some(card) = card {
             let mut line = line();
@@ -10969,6 +11111,9 @@ impl Host {
                 h.list_ops.push(None);
             }
             h.firsts.iter_mut().for_each(|first| *first += 1);
+            if let Some(c) = &mut cross_cut {
+                *c += 1;
+            }
             if let Some(c) = &mut check_cut {
                 *c += 1;
             }
@@ -10988,11 +11133,20 @@ impl Host {
                 h.list_ops.push(None);
             }
             h.firsts.iter_mut().for_each(|first| *first += 1);
+            if let Some(c) = &mut cross_cut {
+                *c += 1;
+            }
             if let Some(c) = &mut check_cut {
                 *c += 1;
             }
         }
         let mut cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        if let Some(c) = cross_cut
+            && c > 0
+            && c < h.lists.len()
+        {
+            cuts.push(c);
+        }
         if let Some(c) = check_cut
             && c > 0
             && c < h.lists.len()
@@ -11044,6 +11198,10 @@ impl Host {
                 }
                 #[cfg(not(feature = "diagnostics"))]
                 self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                if h.cross_fence_val != 0 && cross_cut.is_none_or(|c| to == c) {
+                    cross::signal(&self.device, &self.queue, h.cross_fence_val);
+                    h.cross_fence_val = 0;
+                }
                 from = to;
             }
             #[cfg(feature = "diagnostics")]
@@ -11206,6 +11364,9 @@ impl Host {
                         }
                         if let Some(card) = flight.card {
                             self.card_done(card);
+                        }
+                        if let Some(cross) = flight.cross {
+                            cross::give_back(cross);
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
@@ -11490,7 +11651,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         wbi::probe(&self.device, "submit_after_sweep");
-        let behind = late && flying();
+        let mut behind = late && flying();
         next("submit: gathering what to ask about");
         // The helpers awake from here to the end (`VICTORY_PASSES_HOT`,
         // `crate::shadow::passes_hot_us`): this submission's passes find
@@ -11522,6 +11683,7 @@ impl Host {
         let mut settled = std::time::Duration::ZERO;
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
+        let mut cross_plan = cross::Plan::default();
         if crate::watch::once() {
             let mut extra_ranges: Vec<(usize, usize)> = Vec::new();
             if asked_first.is_some() {
@@ -11538,13 +11700,49 @@ impl Host {
                 ranges.clear();
                 ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
             }
+            if behind && cross::on() {
+                cross_plan = cross::plan(&batch, runs);
+                if !cross_plan.waits.is_empty() {
+                    cross::note_fallback_wait();
+                    let settling = std::time::Instant::now();
+                    if relay_exact() {
+                        let waits = std::mem::take(&mut cross_plan.waits);
+                        relay_wait(WHY_STALE, |line| cross::waits_cleared(line, &waits));
+                    } else {
+                        self.settle(&mut submitted, WHY_STALE);
+                    }
+                    settled += settling.elapsed();
+                    waited_for_flights = true;
+                    behind = late && flying();
+                    if behind {
+                        cross_plan = cross::plan(&batch, runs);
+                        if !cross_plan.waits.is_empty() {
+                            let settling = std::time::Instant::now();
+                            self.settle(&mut submitted, WHY_STALE);
+                            settled += settling.elapsed();
+                            behind = false;
+                            cross_plan.clear();
+                        }
+                    } else {
+                        cross_plan.clear();
+                    }
+                }
+                for &(lo, hi) in &cross_plan.extra_ask {
+                    if !batch.ranges.iter().any(|&(a, b)| a <= lo && hi <= b) {
+                        if asked_first.is_some() {
+                            extra_ranges.push((lo, hi));
+                        }
+                        batch.ranges.push((lo, hi));
+                    }
+                }
+            }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             next("submit: asking the write watch");
             match asked_first {
                 // Begun beside the first steps: waited for here. Made again,
                 // whole, if flights were waited for or settled since (what
                 // they landed is title memory written); else only what `own`
-                // added (if any) is checked via `ask_more`.
+                // and cross-shadow writers added (if any) is checked via `ask_more`.
                 Some(first) => {
                     first.wait();
                     ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
@@ -11569,16 +11767,70 @@ impl Host {
                     upcheck::reads(runs);
                 }
             }
-            let stale = if behind { batch.stale_under_flights() } else { Vec::new() };
+            let stale = if behind {
+                batch.stale_under_flights_with(&cross_plan.writers)
+            } else {
+                Vec::new()
+            };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
                 self.settle_stale(&mut submitted, runs, stale, &batch.ranges);
                 settled += settling.elapsed();
+                behind = late && flying();
+                if behind && cross::on() {
+                    cross_plan = cross::plan(&batch, runs);
+                    if !cross_plan.waits.is_empty() {
+                        let settling = std::time::Instant::now();
+                        self.settle(&mut submitted, WHY_STALE);
+                        crate::watch::ask_once(&batch.ranges);
+                        settled += settling.elapsed();
+                        behind = false;
+                        cross_plan.clear();
+                    }
+                } else {
+                    cross_plan.clear();
+                }
             }
-        } else if behind && !stale_under_flights(runs).is_empty() {
-            let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_STALE);
-            settled += settling.elapsed();
+        } else if behind {
+            if cross::on() {
+                batch.copy_spans(runs, &parts);
+                cross_plan = cross::plan(&batch, runs);
+                if !cross_plan.waits.is_empty() {
+                    cross::note_fallback_wait();
+                    let settling = std::time::Instant::now();
+                    self.settle(&mut submitted, WHY_STALE);
+                    settled += settling.elapsed();
+                    behind = false;
+                    cross_plan.clear();
+                }
+            }
+            if behind && !batch.stale_under_flights_with(&cross_plan.writers).is_empty() {
+                let settling = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_STALE);
+                settled += settling.elapsed();
+                behind = false;
+                cross_plan.clear();
+            }
+        }
+        if behind && cross::on()
+            && let Some((is_cross, wait_val)) = cross::stage_noncarded_conflicts(self, &mut batch, &mut cross_plan.uploads)
+        {
+            cross::note_noncarded_wait();
+            let waiting = std::time::Instant::now();
+            if publish {
+                wait_sent();
+            }
+            // Fallback wait only if a non-carded conflict could not be staged
+            // as a GPU-ordered transient upload copy.
+            if is_cross {
+                cross::wait_fence(&self.device, wait_val, self.event);
+            } else {
+                // SAFETY: `self.fence` and `self.event` are serialised under `submitted`.
+                unsafe { wait_host_fence(&self.fence, wait_val, self.event, "cross_noncarded") };
+            }
+            let waited = waiting.elapsed();
+            SUBMISSION_US[1].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+            settled += waited;
         }
         split.part(1);
         #[cfg(feature = "diagnostics")]
@@ -11898,6 +12150,22 @@ impl Host {
         wbi::probe(&self.device, "submit_after_run_deferred");
         batch.fill();
         next("submit: the last refreshes");
+        // If a cross-shadow writer finished `copy_back_done` on the relay thread
+        // after our `cross::plan` snapshot, update only the exact disjoint dirty
+        // source slices (never via `batch.add`, which collapses disjoint slices
+        // of a 174 MiB heap into a single full-heap bounding box).
+        if !cross_plan.writers.is_empty() {
+            if batch.ahead_snap.is_empty() && crate::watch::is_kept() {
+                crate::watch::ahead_snapshot_into(&mut batch.ahead_snap);
+            }
+            for &(ref writer, lo, hi) in &cross_plan.writers {
+                if !writer.writes_pending_in(lo, hi)
+                    && !(crate::watch::light() && writer.nothing_new_with(&batch.ahead_snap, lo, hi - lo))
+                {
+                    Batch::update_with(&batch.ahead_snap, writer, lo, hi);
+                }
+            }
+        }
         batch.flush();
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
@@ -11993,17 +12261,58 @@ impl Host {
                 &mut list_seqs,
             );
         }
+        let mut cross_work: Option<cross::CrossWork> = None;
+        let mut cross_slot: Option<cross::CrossSlot> = None;
+        let mut cross_cut: Option<usize> = None;
+        let mut cross_fence_val = 0u64;
+        if cross_plan.has_gpu_work() {
+            if publish {
+                if let Some((fval, work, slot)) = cross::prepare(self, &cross_plan.ops, &cross_plan.uploads) {
+                    cross_fence_val = fval;
+                    cross_work = Some(work);
+                    cross_slot = Some(slot);
+                }
+            } else if let Some((cl, fval, work)) =
+                cross::record(self, &cross_plan.ops, std::mem::take(&mut cross_plan.uploads))
+            {
+                lists.insert(0, Some(cl));
+                #[cfg(feature = "diagnostics")]
+                if wbi_trace_on() {
+                    list_tags.insert(0, "cross_copy".to_owned());
+                    list_seqs.insert(0, 0);
+                    list_ops.insert(0, None);
+                }
+                firsts.iter_mut().for_each(|first| *first += 1);
+                if let Some(c) = &mut check_cut {
+                    *c += 1;
+                }
+                if fval != 0 && lists.len() > 1 {
+                    cross_cut = Some(1);
+                }
+                cross_fence_val = fval;
+                cross_work = Some(work);
+            }
+        }
         split.part(4);
         if publish {
             // Its fence value now, under the lock: what is sent later, by
             // any thread, signals a higher one.
             *submitted += 1;
             let back = crate::picked::with(declared, &picked.written);
+            let mut back_copy_ranges = Vec::new();
             let mut texture_back_ranges = Vec::new();
+            let mut writes = Vec::new();
             for list in runs {
-                texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
+                let def = list.deferred();
+                for &(_, at, [row, rows, pitch]) in &def.backs {
+                    let end = at.saturating_add(rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row));
+                    if at < end {
+                        back_copy_ranges.push((at, end));
+                    }
+                }
+                texture_back_ranges.extend(def.texture_backs.iter().map(crate::texback::Back::range));
+                writes.extend(def.writes.iter().cloned());
             }
-            let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add(started.elapsed().saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -12014,6 +12323,10 @@ impl Host {
                 lists,
                 firsts,
                 parts,
+                cross_ops: cross_plan.ops,
+                cross_uploads: cross_plan.uploads,
+                cross_slot,
+                cross_fence_val,
                 take,
                 flown,
                 heaps: heaps_synced,
@@ -12030,6 +12343,8 @@ impl Host {
                 card: None,
                 back,
                 own,
+                cross: cross_work,
+                back_copy_ranges,
                 texture_back_ranges,
                 writes,
                 handoff: Some(Box::new(handoff)),
@@ -12068,6 +12383,9 @@ impl Host {
                 list_ops.push(None);
             }
             firsts.iter_mut().for_each(|first| *first += 1);
+            if let Some(c) = &mut cross_cut {
+                *c += 1;
+            }
             if let Some(c) = &mut check_cut {
                 *c += 1;
             }
@@ -12089,11 +12407,20 @@ impl Host {
                     list_ops.push(None);
                 }
                 firsts.iter_mut().for_each(|first| *first += 1);
+                if let Some(c) = &mut cross_cut {
+                    *c += 1;
+                }
                 if let Some(c) = &mut check_cut {
                     *c += 1;
                 }
             }
             let mut cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            if let Some(c) = cross_cut
+                && c > 0
+                && c < lists.len()
+            {
+                cuts.push(c);
+            }
             if let Some(c) = check_cut
                 && c > 0
                 && c < lists.len()
@@ -12155,6 +12482,10 @@ impl Host {
                     }
                     #[cfg(not(feature = "diagnostics"))]
                     self.queue.ExecuteCommandLists(&lists[from..to]);
+                    if cross_fence_val != 0 && cross_cut.is_none_or(|c| to == c) {
+                        cross::signal(&self.device, &self.queue, cross_fence_val);
+                        cross_fence_val = 0;
+                    }
                     from = to;
                 }
                 #[cfg(feature = "diagnostics")]
@@ -12184,11 +12515,20 @@ impl Host {
             }
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
+            let mut back_copy_ranges = Vec::new();
             let mut texture_back_ranges = Vec::new();
+            let mut writes = Vec::new();
             for list in runs {
-                texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
+                let def = list.deferred();
+                for &(_, at, [row, rows, pitch]) in &def.backs {
+                    let end = at.saturating_add(rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row));
+                    if at < end {
+                        back_copy_ranges.push((at, end));
+                    }
+                }
+                texture_back_ranges.extend(def.texture_backs.iter().map(crate::texback::Back::range));
+                writes.extend(def.writes.iter().cloned());
             }
-            let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -12198,6 +12538,8 @@ impl Host {
                 card,
                 back,
                 own,
+                cross: cross_work,
+                back_copy_ranges,
                 texture_back_ranges,
                 writes,
                 handoff: None,
@@ -12414,6 +12756,9 @@ impl Host {
         // their notes can go.
         if relay() {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        if let Some(work) = cross_work {
+            cross::give_back(work);
         }
         batch.give_back();
         working(was_working);
@@ -16348,9 +16693,33 @@ impl Batch {
 
     /// [`stale_under_flights`] of the submission's refreshes, from
     /// [`Batch::copy_spans`]: the copies shaders may be writing now, in the
-    /// order they first come, with the span of all their refreshes.
-    fn stale_under_flights(&self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-        stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect())
+    /// order they first come, with the span of all their refreshes, plus any
+    /// concurrent title CPU writes inside pre-coalesced cross-shadow sync
+    /// source ranges (`cross_writers`) before `cross_copy` reads them on the GPU.
+    fn stale_under_flights_with(
+        &self,
+        cross_writers: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+    ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> =
+            self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect();
+        for &(ref writer, lo, hi) in cross_writers {
+            if !writer.writes_pending_in(lo, hi) {
+                continue;
+            }
+            if spans.iter().any(|(s, a, b)| std::sync::Arc::ptr_eq(s, writer) && *a <= lo && hi <= *b) {
+                continue;
+            }
+            if let Some((_, a, b)) = spans
+                .iter_mut()
+                .find(|(s, a, b)| std::sync::Arc::ptr_eq(s, writer) && *a <= hi && lo <= *b)
+            {
+                *a = (*a).min(lo);
+                *b = (*b).max(hi);
+            } else {
+                spans.push((writer.clone(), lo, hi));
+            }
+        }
+        stale_of(spans)
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
@@ -18955,7 +19324,22 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             let watched = if composed {
-                None
+                if crate::popwatch::on() {
+                    crate::barstat::rb(list, &[transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    let taken = crate::popwatch::take(&self.device, list, &back);
+                    crate::barstat::rb(list, &[transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    taken
+                } else {
+                    None
+                }
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
@@ -21846,6 +22230,66 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert!(stage_report.contains("-1000us [tid=100] submit (after S10) OK"));
         assert!(stage_report.contains("-750us [tid=200] tex_ahead_before (w=0 jobs=1) OK"));
         assert!(stage_report.contains("-100us [tid=200] tex_ahead_after (w=0 jobs=1) REMOVED"));
+    }
+
+    #[test]
+    fn late_met_respects_latest_write_and_interleaved_flights() {
+        use super::{LateEntry, late_met_by_in, late_met_in};
+        use crate::list::ValueWait;
+        use crate::queue::Written;
+
+        let addr = 0x4000usize;
+        // comparison 3 == equal to 1 (32-bit).
+        let wait = ValueWait::for_test(addr as u64, 3, 1, false);
+
+        // Overwritten BOP value `[Value(1), Value(0)]`: latest write fails the wait.
+        let overwritten = [
+            LateEntry::Run { number: 1, touches_wait: false },
+            LateEntry::Write(addr, Written::Value(1), 4),
+            LateEntry::Run { number: 2, touches_wait: false },
+            LateEntry::Write(addr, Written::Value(0), 4),
+        ];
+        assert_eq!(late_met_in(&[], overwritten.iter().copied(), &[], &wait), Some(false));
+        assert_eq!(late_met_by_in(overwritten.iter().copied(), &wait), None);
+
+        // Shader write AFTER `Value(1)` leaves the final value undecided -> None.
+        let shader_after = [
+            LateEntry::Run { number: 1, touches_wait: false },
+            LateEntry::Write(addr, Written::Value(1), 4),
+            LateEntry::Run { number: 2, touches_wait: true },
+        ];
+        assert_eq!(late_met_in(&[], shader_after.iter().copied(), &[(addr, addr + 4)], &wait), None);
+        assert_eq!(late_met_by_in(shader_after.iter().copied(), &wait), None);
+
+        // Shader write BEFORE `Value(1)` (same flight) is superseded by the BOP write -> Some(true).
+        let shader_before = [
+            LateEntry::Run { number: 7, touches_wait: true },
+            LateEntry::Write(addr, Written::Value(1), 4),
+        ];
+        assert_eq!(late_met_in(&[], shader_before.iter().copied(), &[(addr, addr + 4)], &wait), Some(true));
+        assert_eq!(late_met_by_in(shader_before.iter().copied(), &wait), Some(7));
+
+        // Unknown write (timestamp) after `Value(1)` leaves final value undecided -> None.
+        let ts_after = [
+            LateEntry::Run { number: 3, touches_wait: false },
+            LateEntry::Write(addr, Written::Value(1), 4),
+            LateEntry::Write(addr, Written::GpuTimestamp, 8),
+        ];
+        assert_eq!(late_met_in(&[], ts_after.iter().copied(), &[], &wait), None);
+        assert_eq!(late_met_by_in(ts_after.iter().copied(), &wait), None);
+
+        // `in_hand` `Value(1)` superseded by newer `line` `Value(0)` -> Some(false).
+        let in_hand = [(addr, Written::Value(1), 4)];
+        let reset_in_line = [
+            LateEntry::Run { number: 4, touches_wait: false },
+            LateEntry::Write(addr, Written::Value(0), 4),
+        ];
+        assert_eq!(late_met_in(&in_hand, reset_in_line.iter().copied(), &[], &wait), Some(false));
+
+        // `in_hand` `Value(1)` alone without overlapping shader writes -> Some(true),
+        // and with overlapping shader writes still in `line.written` -> None.
+        assert_eq!(late_met_in(&in_hand, std::iter::empty(), &[], &wait), Some(true));
+        assert_eq!(late_met_in(&in_hand, std::iter::empty(), &[(addr, addr + 4)], &wait), None);
     }
 }
 

@@ -3140,6 +3140,11 @@ impl ValueWait {
             _ => true,
         }
     }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn for_test(address: u64, comparison: u32, reference: u64, wide: bool) -> Self {
+        Self { address, comparison, reference, wide }
+    }
 }
 
 /// The waits lists recorded since their last reset, by list.

@@ -331,10 +331,10 @@ pub(super) enum FillTo {
 /// (`None`: none, the bytes reach title memory when the flight lands), from,
 /// to, and whether it is the destination of a copy done here.
 pub(super) struct Writer {
-    shadow: Option<Arc<Shadow>>,
-    from: usize,
-    to: usize,
-    copy: bool,
+    pub(super) shadow: Option<Arc<Shadow>>,
+    pub(super) from: usize,
+    pub(super) to: usize,
+    pub(super) copy: bool,
 }
 
 /// What `items` of the line write.
@@ -351,16 +351,12 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         copy: false,
                     }));
                 }
-                for &i in &flight.order {
-                    for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
-                        out.push(Writer {
-                            shadow: None,
-                            from: at,
-                            to: at + rows.saturating_sub(1) * pitch + row,
-                            copy: false,
-                        });
-                    }
-                }
+                out.extend(flight.back_copy_ranges.iter().map(|&(from, to)| Writer {
+                    shadow: None,
+                    from,
+                    to,
+                    copy: false,
+                }));
                 out.extend(flight.texture_back_ranges.iter().map(|&(from, to)| Writer {
                     shadow: None,
                     from,
@@ -1664,6 +1660,10 @@ impl Taken {
     /// The fills done when the card gets to the submission ([`put_off`]).
     pub(super) fn put_off(&self) -> Vec<(usize, usize, usize)> {
         self.put_off.clone()
+    }
+
+    pub(super) fn copied_ranges(&self) -> &[(Arc<Shadow>, usize, usize)] {
+        &self.copied
     }
 
     fn copied(&self) -> impl Iterator<Item = Writer> {
@@ -3032,6 +3032,8 @@ mod tests {
             card: None,
             back: vec![(shadow.clone(), vec![(start, start + 4096)])],
             own: None,
+            cross: None,
+            back_copy_ranges: Vec::new(),
             texture_back_ranges: vec![(start + 256, start + 512)],
         })];
         let active = writers(&items);
