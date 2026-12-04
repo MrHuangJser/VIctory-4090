@@ -25,9 +25,6 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 mod file_cpu;
-mod lazy;
-
-pub(crate) use lazy::{lazy_stats, lazy_try_defer_piece};
 
 /// A validated, external directory for the CPU mirror files. Set before the title starts.
 pub fn use_shadow_file_dir(dir: std::path::PathBuf) { file_cpu::set_dir(dir); }
@@ -165,13 +162,6 @@ pub(crate) struct Shadow {
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
     /// takes `before`'s lock too. Taken ahead of that one.
     merging: RwLock<()>,
-    /// Serializes Stage C `lazy_try_defer_piece` (`try_read`, non-blocking)
-    /// against `Shadow::merge_under_writes` / `Shadow::placed_copy` (`write`,
-    /// taken strictly ahead of `merging.write()` and never touched by
-    /// `pull_demand_block`), preventing `PAGE_NOACCESS` arming while
-    /// `merging.write()` is held without creating a `merging <-> DEMAND_LOCKS`
-    /// cycle.
-    arm_gate: RwLock<()>,
     /// With snapshots kept ([`keeps`]): which 64 KiB pieces of the snapshot
     /// hold the copy's bytes as they are now, and whether the snapshot is
     /// counted in [`KEPT_BYTES`].
@@ -4629,7 +4619,6 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
-        lazy::on_shadow_drop(self.id);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -5099,7 +5088,6 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    lazy::lazy_sweep();
     if CardCpu::file_enabled() { file_cpu::report(); }
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
@@ -5527,7 +5515,6 @@ impl Shadow {
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
-            arm_gate: RwLock::default(),
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
             frames: Default::default(),
@@ -5937,9 +5924,6 @@ impl Shadow {
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
         }
-        if crate::watch::has_demand_in(start + at, n) {
-            crate::watch::pull_demand_range(start + at, n);
-        }
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let Some(before) = snapshot.as_mut() else {
             return 0;
@@ -6280,43 +6264,15 @@ impl Shadow {
             } else {
                 Vec::new()
             };
-            // Proactively materialize any Stage C `PAGE_NOACCESS` demand-guarded
-            // pages among the specific `stale` pages we are about to read, then
-            // acquire `self.arm_gate.write()` (blocking concurrent
-            // `lazy_try_defer_piece` without touching `DEMAND_LOCKS`) and re-check
-            // before taking `self.merging.write()`. Guarantees no stale page is
-            // armed or can become armed while `merging.write()` is held (zero
-            // VEH -> `merging.read()` deadlock and zero `merging <-> DEMAND_LOCKS`
-            // lock cycle), without pulling untouched cold blocks.
-            let (arm_gate, merging) = loop {
-                if crate::watch::title_memory_demand_active() {
-                    for &(page, _) in &stale {
-                        let va = page * PAGE;
-                        if crate::watch::has_demand_in(va, PAGE) {
-                            crate::watch::pull_demand_range(va, PAGE);
-                        }
-                    }
-                }
-                let arm_gate = self.arm_gate.write().unwrap_or_else(|e| e.into_inner());
-                let rearmed = crate::watch::title_memory_demand_active()
-                    && stale
-                        .iter()
-                        .any(|&(page, _)| crate::watch::has_demand_in(page * PAGE, PAGE));
-                if rearmed {
-                    drop(arm_gate);
-                    continue;
-                }
-                // The lock of the copy's reference (the snapshot, or the
-                // CPU's side of a copy in the card's memory), from before
-                // title memory is read until the title's bytes are in: with
-                // the copy-back on its own thread ([`relay`]) that thread
-                // puts what the card wrote into title memory and into the
-                // reference under the same lock, and a page read before
-                // such a merge and compared after it would take the card's
-                // bytes for the title's.
-                let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
-                break (arm_gate, merging);
-            };
+            // The lock of the copy's reference (the snapshot, or the
+            // CPU's side of a copy in the card's memory), from before
+            // title memory is read until the title's bytes are in: with
+            // the copy-back on its own thread ([`relay`]) that thread
+            // puts what the card wrote into title memory and into the
+            // reference under the same lock, and a page read before
+            // such a merge and compared after it would take the card's
+            // bytes for the title's.
+            let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
             let held = if self.card.is_some() {
                 0
@@ -6409,7 +6365,6 @@ impl Shadow {
             }
             drop(before);
             drop(merging);
-            drop(arm_gate);
             let mut pages_read = 0u64;
             let mut total_bytes = 0u64;
             {
@@ -6986,9 +6941,6 @@ impl Shadow {
         let t_nw = prof.then(std::time::Instant::now);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        if to > from && crate::watch::has_demand_in(from, to - from) {
-            crate::watch::pull_demand_range(from, to - from);
-        }
         self.copy(from, to);
         if let Some(t) = t_nw {
             REF_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -7283,13 +7235,6 @@ impl Shadow {
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
         const LONG: usize = 256 << 10;
         const PART: usize = 128 << 10;
-        if crate::watch::title_memory_demand_active() {
-            for &(from, to, _) in &runs {
-                if to > from && crate::watch::has_demand_in(from, to - from) {
-                    crate::watch::pull_demand_range(from, to - from);
-                }
-            }
-        }
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
@@ -7670,20 +7615,8 @@ impl Shadow {
         if from >= to || self.place.is_some() {
             return;
         }
-        let va = self.start as usize + from;
         let len = to - from;
-        let (_arm_gate, _merging) = loop {
-            if crate::watch::has_demand_in(va, len) {
-                crate::watch::pull_demand_range(va, len);
-            }
-            let arm_gate = self.arm_gate.write().unwrap_or_else(|e| e.into_inner());
-            if crate::watch::has_demand_in(va, len) {
-                drop(arm_gate);
-                continue;
-            }
-            let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
-            break (arm_gate, merging);
-        };
+        let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         let bytes = &bytes[self.start as usize + from - address..][..len];
         if self.card.is_some() {
             let mapping = self.card_data_range(from, bytes.len());
@@ -7902,9 +7835,6 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
-        if !gpu.is_empty() && crate::watch::has_demand_in(start + at, gpu.len()) {
-            crate::watch::pull_demand_range(start + at, gpu.len());
-        }
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let mapping = self.card_data_range(at, gpu.len());
@@ -7975,9 +7905,6 @@ impl Shadow {
         };
         if at + gpu.len() > self.len as usize {
             return 0;
-        }
-        if !gpu.is_empty() && crate::watch::has_demand_in(start + at, gpu.len()) {
-            crate::watch::pull_demand_range(start + at, gpu.len());
         }
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: inside the mapping (checked above). The offsets are in a
@@ -8092,21 +8019,6 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
-        // Materialize & disarm any Stage C demand blocks overlapping `pieces`
-        // strictly BEFORE acquiring `self.merging.read()` to prevent both
-        // same-thread RwLock re-entrancy deadlocks (when `merge_under_writes`
-        // waits on `merging.write()`) and stale `LAZY_BLOCKS` entries surviving
-        // an eager `inplace::beside` write.
-        if crate::watch::title_memory_demand_active() {
-            for &(lo, hi, _) in pieces {
-                if lo < hi && hi <= self.len as usize {
-                    let va = self.start as usize + lo;
-                    if crate::watch::has_demand_in(va, hi - lo) {
-                        crate::watch::pull_demand_range(va, hi - lo);
-                    }
-                }
-            }
-        }
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
@@ -8159,10 +8071,6 @@ impl Shadow {
     pub(crate) fn land_back(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
-        }
-        let va = self.start as usize + at;
-        if crate::watch::has_demand_in(va, n) {
-            crate::watch::pull_demand_range(va, n);
         }
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());

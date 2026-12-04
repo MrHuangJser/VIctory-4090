@@ -646,25 +646,6 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     PAGES_TWICE.store(v.pages_twice, Ordering::Release);
 }
 
-/// Lock-free check whether any `(at, len)` span overlaps a multi-mapped
-/// (aliased) 64 KiB physical page.
-#[inline]
-pub(crate) fn any_aliased_spans(spans: &[(usize, usize)]) -> bool {
-    if PAGES_TWICE.load(Ordering::Acquire) == 0 {
-        return false;
-    }
-    spans.iter().any(|&(at, len)| {
-        len > 0 && ALIASED_BLOCKS.any(at / K64, at.saturating_add(len).div_ceil(K64))
-    })
-}
-
-/// Lock-free check whether 64 KiB block `block` is currently mapped by a
-/// registered physical-page view.
-#[inline]
-pub(crate) fn has_mapped_block(block: usize) -> bool {
-    MAPPED_VIEWS.any(block, block + 1)
-}
-
 /// The 64 KiB pages of `[start, end)` that the title shows at other
 /// addresses too, in address order, each with those; not the ones it shows
 /// in very many views (`crate::watch::MANY_VIEWS`).
@@ -969,19 +950,6 @@ pub(crate) fn native_stretch(at: usize, len: usize) -> Option<NativeStretch> {
 /// `crate::watch::title_memory_reading`: until it lets go the title sees
 /// the same pages at `at`.
 pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
-    // Defense-in-depth for Stage C (`VICTORY_LAZY_LAND=1`): never hand out an
-    // unguarded whole-section alias over an armed `PAGE_NOACCESS` demand block
-    // so no reader/writer can silently observe stale pre-GPU bytes.
-    if crate::watch::has_demand_in(at, len.max(1)) {
-        return None;
-    }
-    beside_raw(at, len)
-}
-
-/// Internal variant of [`beside`] used ONLY by `watch::demand::materialize_demand_block`
-/// to land GPU bytes into the section's whole-section view while the title VA
-/// remains `PAGE_NOACCESS` (preventing sibling threads from seeing partial bytes).
-pub(crate) fn beside_raw(at: usize, len: usize) -> Option<usize> {
     if len == 0 {
         return None;
     }

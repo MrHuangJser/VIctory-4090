@@ -3106,9 +3106,6 @@ impl ValueWait {
         }
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
-        if crate::watch::has_demand_in(self.address as usize, bytes) {
-            crate::watch::pull_demand_range(self.address as usize, bytes);
-        }
         if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
             return true;
         }

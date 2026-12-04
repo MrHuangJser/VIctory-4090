@@ -7828,20 +7828,6 @@ impl RelayBack {
         let Some(found) = self.found else {
             return;
         };
-        // Stage C (`VICTORY_LAZY_LAND=1`): pre-pull any armed demand blocks
-        // overlapping non-carded `land_back` / `relay_merge` ranges strictly
-        // outside `shadow.merging` and `MAPPING.read()`.
-        if crate::watch::title_memory_demand_active() {
-            for (i, pieces) in found.iter().enumerate() {
-                let base = self.work[i].0.span().0 as usize;
-                for &(at, n) in pieces {
-                    let title = base + at;
-                    if n > 0 && crate::watch::has_demand_in(title, n) {
-                        crate::watch::pull_demand_range(title, n);
-                    }
-                }
-            }
-        }
         let merging = std::time::Instant::now();
         let mut written: Vec<u64> = Vec::new();
         if land::on() {
@@ -8018,18 +8004,6 @@ fn late_line(frames: f64) {
         }
     }
     crate::land::log(frames);
-    if lazy_land() {
-        let dem = crate::watch::demand_stats();
-        tracing::info!(
-            "stage-c demand watch (VICTORY_LAZY_LAND=1): {} blocks armed ({:.1} MB); total {} read faults, {} write faults, {} proactive pulls, {} disarms",
-            dem[0],
-            (dem[0] as f64) * 64.0 / 1024.0,
-            dem[1],
-            dem[2],
-            dem[3],
-            dem[4],
-        );
-    }
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         let constants = place::CONSTANTS.swap(0, Ordering::Relaxed) as f64 / frames;
@@ -8277,165 +8251,11 @@ pub(crate) fn walls_trace() -> bool {
 /// ([`late`]) did not, at any stage: the flights' lists were settled
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
-/// Whether Stage C lazy demand-paging shadow land is enabled
-/// (`VICTORY_LAZY_LAND=1`, opt-in). Cold interior 64 KiB blocks of `>= 16 MiB`
-/// carded shadows are armed `PAGE_NOACCESS` once instead of eagerly DMA-fetched
-/// and merged on every flight.
-pub(crate) fn lazy_land() -> bool {
-    crate::asked_for!("VICTORY_LAZY_LAND")
-}
-
-/// Private Copy-queue DMA puller for Stage C (`VICTORY_LAZY_LAND=1`)
-/// single-64 KiB on-demand GPU-to-CPU reads. Owns its own NORMAL-priority Copy
-/// queue, allocator, list, fence, event, and persistently mapped 64 KiB
-/// `READBACK` buffer behind a leaf mutex so VEH demand faults never touch
-/// `host.submitted`, `CARD_WORK`, `QUEUE_ORDER`, or `LINE`.
-struct DemandPuller {
-    queue: ID3D12CommandQueue,
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
-    fence: ID3D12Fence,
-    event: HANDLE,
-    sent: u64,
-    readback: ID3D12Resource,
-    ptr: *const u8,
-}
-
-// SAFETY: D3D12 COM objects are free-threaded; `event`, `sent`, `allocator`,
-// `list`, and `ptr` are exclusively serialized under `DEMAND_PULLER`.
-unsafe impl Send for DemandPuller {}
-
-impl DemandPuller {
-    const MAX_BYTES: usize = 64 << 10;
-
-    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
-        // SAFETY: plain creation of a private NORMAL-priority Copy queue,
-        // allocator, list, fence, event, and 64 KiB READBACK buffer.
-        // NORMAL priority avoids hardware GR/DXR context-switch preemption
-        // timeouts (`Xid 109` / `0x887A0005`).
-        unsafe {
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
-                ..Default::default()
-            })?;
-            let allocator: ID3D12CommandAllocator =
-                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-            let list: ID3D12GraphicsCommandList =
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.Close()?;
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-            let event = CreateEventW(None, false, false, None)?;
-            let mut readback: Option<ID3D12Resource> = None;
-            device.CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_READBACK,
-                    ..Default::default()
-                },
-                D3D12_HEAP_FLAG_NONE,
-                &D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: Self::MAX_BYTES as u64,
-                    Height: 1,
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                    ..Default::default()
-                },
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut readback,
-            )?;
-            let readback = readback.ok_or_else(windows::core::Error::empty)?;
-            let mut ptr = std::ptr::null_mut();
-            readback.Map(0, None, Some(&mut ptr))?;
-            if ptr.is_null() {
-                return Err(windows::core::Error::empty());
-            }
-            name(&readback, || "stage-c demand pull readback 64k".into());
-            Ok(Self {
-                queue,
-                allocator,
-                list,
-                fence,
-                event,
-                sent: 0,
-                readback,
-                ptr: ptr.cast::<u8>().cast_const(),
-            })
-        }
-    }
-}
-
-/// Synchronously pulls `dst.len()` bytes (`1..=65536`) from device-local buffer
-/// `buffer` at `offset` into `dst` over the private NORMAL-priority
-/// `DemandPuller` Copy queue. Safe to invoke from a VEH demand-fault handler:
-/// never acquires `host.submitted`, `CARD_WORK`, `QUEUE_ORDER`, or `LINE`.
-pub(crate) fn pull_card_slice(buffer: &ID3D12Resource, offset: u64, dst: &mut [u8]) -> bool {
-    if dst.is_empty() || dst.len() > DemandPuller::MAX_BYTES {
-        return false;
-    }
-    let Some(host) = host() else {
-        return false;
-    };
-    static DEMAND_PULLER: Mutex<Option<DemandPuller>> = Mutex::new(None);
-    let mut guard = DEMAND_PULLER.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        match DemandPuller::new(&host.device) {
-            Ok(puller) => *guard = Some(puller),
-            Err(e) => {
-                tracing::warn!(error = %e, "stage-c demand puller could not be created");
-                return false;
-            }
-        }
-    }
-    let Some(p) = guard.as_mut() else {
-        return false;
-    };
-    // SAFETY: `p` is exclusively held under `DEMAND_PULLER`, its previous Copy
-    // command has completed, `buffer` is live in `COMMON` (implicitly promotes
-    // to `COPY_SOURCE` on Copy queue), and `dst.len() <= MAX_BYTES`.
-    let ok = unsafe {
-        (|| -> windows::core::Result<()> {
-            p.allocator.Reset()?;
-            p.list.Reset(&p.allocator, None)?;
-            p.list.CopyBufferRegion(&p.readback, 0, buffer, offset, dst.len() as u64);
-            p.list.Close()?;
-            let cmd: ID3D12CommandList = p.list.cast()?;
-            p.queue.ExecuteCommandLists(&[Some(cmd)]);
-            p.sent += 1;
-            p.queue.Signal(&p.fence, p.sent)?;
-            if p.fence.GetCompletedValue() < p.sent {
-                p.fence.SetEventOnCompletion(p.sent, p.event)?;
-                WaitForSingleObject(p.event, INFINITE);
-            }
-            std::ptr::copy_nonoverlapping(p.ptr, dst.as_mut_ptr(), dst.len());
-            Ok(())
-        })()
-    };
-    if let Err(e) = ok {
-        tracing::warn!(error = %e, offset, len = dst.len(), "stage-c demand pull failed");
-        return false;
-    }
-    true
-}
-
 fn read_backs(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
-    }
-    if crate::watch::title_memory_demand_active() {
-        for &(_, at, [row, rows, pitch]) in &list.deferred().backs {
-            if rows > 0 && row > 0 {
-                let len = (rows - 1).saturating_mul(pitch).saturating_add(row);
-                if crate::watch::has_demand_in(at, len) {
-                    crate::watch::pull_demand_range(at, len);
-                }
-            }
-        }
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let stride = row.next_multiple_of(256);
@@ -8499,17 +8319,6 @@ fn hand_back(back: &[Declared]) {
         let found = crate::shadow::find_all(&work);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
-        if crate::watch::title_memory_demand_active() {
-            for ((shadow, ..), pieces) in work.iter().zip(&found) {
-                let base = shadow.span().0 as usize;
-                for &(at, n) in pieces {
-                    let title = base + at;
-                    if n > 0 && crate::watch::has_demand_in(title, n) {
-                        crate::watch::pull_demand_range(title, n);
-                    }
-                }
-            }
-        }
         for ((shadow, from, to), found) in work.iter().zip(found) {
             let written = shadow.copy_back_with(*from, to - from, Some(found));
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
@@ -8543,9 +8352,6 @@ fn hand_back(back: &[Declared]) {
             }
         }
         for (from, to) in spans {
-            if to > from && crate::watch::has_demand_in(from, to - from) {
-                crate::watch::pull_demand_range(from, to - from);
-            }
             let written = shadow.copy_back(from, to - from);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -9913,7 +9719,6 @@ impl Host {
         let gathering = std::time::Instant::now();
         let differs = CARD_SHARED.get().map(|s| (s.differs.1, (s.differs.2 / 4) as usize));
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
-        let mut piece_behind: Vec<u64> = Vec::new();
         let mut total = 0u64;
         if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
             fetch.had.landing(first);
@@ -9925,12 +9730,11 @@ impl Host {
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
-            let mut seen: std::collections::HashMap<(usize, usize, usize), usize> =
-                std::collections::HashMap::new();
+            let mut seen: std::collections::HashSet<(usize, usize, usize)> =
+                std::collections::HashSet::new();
             let mut fetched: Vec<(usize, u32)> = Vec::new();
             for (plan, behind) in &plans {
                 let behind = *behind;
-                let sent_as = plan.sent_as;
                 plan.picked_found(differs);
                 plan.check_gpu_ro(differs);
                 fetched.clear();
@@ -9959,11 +9763,7 @@ impl Host {
                     for &(_, piece) in flagged_in_range(&fetched, copy, r.span.first, r.span.pieces) {
                         let p = piece - r.span.first;
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo < hi {
-                            if let Some(&idx) = seen.get(&(copy, lo, hi)) {
-                                piece_behind[idx] = piece_behind[idx].max(sent_as);
-                                continue;
-                            }
+                        if lo < hi && seen.insert((copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
                                 land::count(land::stat::HAD, 1);
@@ -9975,28 +9775,13 @@ impl Host {
                             if upcheck::on() {
                                 upcheck::fetched(r.shadow.id(), lo);
                             }
-                            seen.insert((copy, lo, hi), pieces.len());
                             pieces.push((r.shadow.clone(), lo, hi, total));
-                            piece_behind.push(sent_as);
                             total += (hi - lo) as u64;
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
             }
-        }
-        // Stage C (`VICTORY_LAZY_LAND=1`): defer cold interior 64 KiB blocks of
-        // `>= 16 MiB` carded shadows by arming them `PAGE_NOACCESS` instead of
-        // eagerly DMA-fetching and CPU-merging them on every flight.
-        if lazy_land() && land::on() && !pieces.is_empty() {
-            let mut eager = Vec::with_capacity(pieces.len());
-            for ((shadow, lo, hi, _), sent_behind) in pieces.into_iter().zip(piece_behind) {
-                if crate::shadow::lazy_try_defer_piece(&shadow, lo, hi, sent_behind) {
-                    continue;
-                }
-                eager.push((shadow, lo, hi, 0));
-            }
-            pieces = eager;
         }
         if land::on() {
             // In the order they are landed, each byte of a copy once.
@@ -10198,19 +9983,6 @@ impl Host {
         }
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
-        // Stage C (`VICTORY_LAZY_LAND=1`): pre-pull any armed demand blocks
-        // overlapping eager `pieces` strictly outside `shadow.merging` and
-        // `MAPPING.read()`, preventing `inplace::beside` from bypassing an
-        // overlapping shadow's `PAGE_NOACCESS` block.
-        if crate::watch::title_memory_demand_active() {
-            for (shadow, lo, hi, _) in &pieces {
-                let title = shadow.span().0 as usize + *lo;
-                let len = *hi - *lo;
-                if len > 0 && crate::watch::has_demand_in(title, len) {
-                    crate::watch::pull_demand_range(title, len);
-                }
-            }
-        }
         let mut written = 0;
         if land::on() {
             let titles: Vec<(usize, usize)> =
@@ -10444,9 +10216,6 @@ impl Host {
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
-                    if bytes > 0 && crate::watch::has_demand_in(at, bytes) {
-                        crate::watch::pull_demand_range(at, bytes);
-                    }
                     what.write(at as *mut u8, bytes);
                     if bytes > 0 {
                         crate::watch::landed_direct_range(at, bytes);
@@ -10639,15 +10408,6 @@ impl Host {
             }
             let (_fetched_buf, fetched_data) = (fetched.clone(), *data);
             drop(work_guard);
-            if crate::watch::title_memory_demand_active() {
-                for &(i, lo, hi, _) in &pieces {
-                    let title = plan.ranges[i].shadow.span().0 as usize + lo;
-                    let len = hi - lo;
-                    if len > 0 && crate::watch::has_demand_in(title, len) {
-                        crate::watch::pull_demand_range(title, len);
-                    }
-                }
-            }
             if wide_merge() && pieces.len() >= 8 {
                 // The pieces are apart from one another (each its own bytes
                 // of its copy and of title memory): several at a time.
@@ -11204,9 +10964,6 @@ impl Host {
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => {
-                        if bytes > 0 && crate::watch::has_demand_in(at, bytes) {
-                            crate::watch::pull_demand_range(at, bytes);
-                        }
                         what.write(at as *mut u8, bytes);
                     }
                     Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
@@ -11686,68 +11443,6 @@ impl Host {
         };
         let mut prelude_jobs: Vec<(usize, usize, PreludePlan)> = Vec::new();
         let has_beside = !put_beside.is_empty();
-        // Stage C (`VICTORY_LAZY_LAND=1`): pre-pull any armed demand blocks
-        // read or written by CPU-executed steps (`Copy`, `Fill`, `Placed`,
-        // `Plane`, `Host`) BEFORE `run_deferred`, strictly outside `list.deferred`,
-        // `CARD_WORK`, `QUEUE_ORDER`, and `shadow` locks. `Step::Refresh` is
-        // skipped here because `Shadow::update` pulls only CPU-stale pages.
-        if crate::watch::title_memory_demand_active() {
-            let mut to_pull: Vec<(usize, usize)> = Vec::new();
-            for list in runs {
-                let own_bits = own.as_ref().and_then(|own| own.bits_for(list));
-                let d = list.deferred();
-                for (i, step) in d.copies.iter().enumerate() {
-                    if matches!(step, Step::Copy(..) | Step::Fill(..))
-                        && (own_bits
-                            .and_then(|bits| bits.get(i / 64))
-                            .is_some_and(|&w| (w >> (i % 64)) & 1 != 0)
-                            || (has_beside && beside::has(&put_beside, list, i)))
-                    {
-                        continue;
-                    }
-                    match step {
-                        &Step::Copy(dst, src, len) if len > 0 => {
-                            if crate::watch::has_demand_in(src, len) {
-                                to_pull.push((src, len));
-                            }
-                            if crate::watch::has_demand_in(dst, len) {
-                                to_pull.push((dst, len));
-                            }
-                        }
-                        &Step::Fill(_, src, len, _) if len > 0 => {
-                            if crate::watch::has_demand_in(src, len) {
-                                to_pull.push((src, len));
-                            }
-                        }
-                        Step::Placed(p) if p.len > 0 => {
-                            if crate::watch::has_demand_in(p.src, p.len) {
-                                to_pull.push((p.src, p.len));
-                            }
-                            if crate::watch::has_demand_in(p.dst, p.len) {
-                                to_pull.push((p.dst, p.len));
-                            }
-                        }
-                        &Step::Plane((at, len), _) if len > 0 => {
-                            if crate::watch::has_demand_in(at, len) {
-                                to_pull.push((at, len));
-                            }
-                        }
-                        &Step::Host(_, (from, to)) if from < to => {
-                            let len = to - from;
-                            if crate::watch::has_demand_in(from, len) {
-                                to_pull.push((from, len));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            for (at, len) in to_pull {
-                if crate::watch::has_demand_in(at, len) {
-                    crate::watch::pull_demand_range(at, len);
-                }
-            }
-        }
         for (n, list) in runs.iter().enumerate() {
             let own_bits = own.as_ref().and_then(|own| own.bits_for(list));
             list.run_deferred(&mut batch, &air, n, |i| {
@@ -12553,9 +12248,6 @@ impl Host {
             // may be what tells the title that they are there.
             read_backs(list);
             for &(at, what, bytes) in &list.deferred().writes {
-                if bytes > 0 && crate::watch::has_demand_in(at, bytes) {
-                    crate::watch::pull_demand_range(at, bytes);
-                }
                 what.write(at as *mut u8, bytes);
             }
         }
@@ -18583,19 +18275,6 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
-                let lazy = crate::shadow::lazy_stats();
-                if lazy[0] > 0 || lazy[1] > 0 || lazy[3] > 0 {
-                    tracing::info!(
-                        "stage-c lazy land (VICTORY_LAZY_LAND=1): {} blocks armed now; per frame: \
-                         {:.0} pieces deferred, {:.0} arm calls, {:.1} demand pulls; {} hot blocks, {} demoted shadows",
-                        lazy[0],
-                        lazy[1] as f64 / frames,
-                        lazy[2] as f64 / frames,
-                        lazy[3] as f64 / frames,
-                        lazy[4],
-                        lazy[5]
-                    );
-                }
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(

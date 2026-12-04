@@ -1619,28 +1619,7 @@ fn physical() -> Held {
 /// views taken and looked at again; if the change has to reach further now
 /// (the views changed in between), both go and it is taken again for all.
 /// Without the switch: the whole of title memory, as before.
-/// Bounded retries when a concurrent thread arms a Stage C `DEMAND` block in
-/// the narrow window between pre-pull and acquiring `title_memory_remapping()`.
-const DEMAND_REMAP_RETRIES: usize = 4;
-
-/// Coalesces consecutive `Slice`s into `(section_handle, byte_offset, byte_len)`
-/// tuples for Stage C demand pre-pull / re-check.
-fn section_runs_from_slices(slices: &[Option<Slice>]) -> Vec<(usize, u64, usize)> {
-    let mut runs: Vec<(usize, u64, usize)> = Vec::new();
-    for slice in slices.iter().flatten() {
-        let sec = slice.section.handle as usize;
-        let off = (slice.index * PAGE) as u64;
-        match runs.last_mut() {
-            Some((s, o, len)) if *s == sec && *o + *len as u64 == off => *len += PAGE,
-            _ => runs.push((sec, off, PAGE)),
-        }
-    }
-    runs
-}
-
-/// Acquires `title_memory_remapping` (or per-range `title_memory_remapping_of`)
-/// followed by [`PHYSICAL`], without Stage C pre-pulling.
-fn remapping_and_views_raw(wanted: &[(usize, usize)]) -> (victory_gpu::Remapping, Held) {
+fn remapping_and_views(wanted: &[(usize, usize)]) -> (victory_gpu::Remapping, Held) {
     if !victory_gpu::title_memory_by_range() {
         let changing = victory_gpu::title_memory_remapping();
         return (changing, physical());
@@ -1657,68 +1636,6 @@ fn remapping_and_views_raw(wanted: &[(usize, usize)]) -> (victory_gpu::Remapping
         drop(changing);
         ranges.extend(now);
     }
-}
-
-/// Like [`remapping_and_views`], additionally pre-pulling and re-checking any
-/// Stage C `DEMAND` blocks covering `wanted`, any containing views that `unmap`
-/// may split, `extra_ranges` (alias sources), and physical `sections` (including
-/// source sections discovered under [`PHYSICAL`] via `source_sections`).
-fn remapping_and_views_demand(
-    wanted: &[(usize, usize)],
-    extra_ranges: &[(usize, usize)],
-    sections: &[(usize, u64, usize)],
-    source_sections: impl Fn(&Physical) -> Vec<(usize, u64, usize)>,
-) -> (victory_gpu::Remapping, Held) {
-    if !victory_gpu::title_memory_demand_active() {
-        return remapping_and_views_raw(wanted);
-    }
-    let mut pending_ranges: Option<Vec<(usize, usize)>> = None;
-    let mut pending_sections: Vec<(usize, u64, usize)> = Vec::new();
-    for retry in 0..=DEMAND_REMAP_RETRIES {
-        if victory_gpu::title_memory_demand_active() {
-            if let Some(spans) = pending_ranges.take() {
-                victory_gpu::title_memory_pull_demand_ranges(&spans);
-            } else {
-                let touched = physical().touched(wanted);
-                victory_gpu::title_memory_pull_demand_ranges(&touched);
-            }
-            victory_gpu::title_memory_pull_demand_ranges(wanted);
-            if !extra_ranges.is_empty() {
-                victory_gpu::title_memory_pull_demand_ranges(extra_ranges);
-            }
-            if !sections.is_empty() {
-                victory_gpu::title_memory_pull_demand_sections(sections);
-            }
-            if !pending_sections.is_empty() {
-                victory_gpu::title_memory_pull_demand_sections(&pending_sections);
-                pending_sections.clear();
-            }
-        }
-        let (changing, held) = remapping_and_views_raw(wanted);
-        if retry < DEMAND_REMAP_RETRIES && victory_gpu::title_memory_demand_active() {
-            let view_spans = held.touched(wanted);
-            let src_secs = source_sections(&held);
-            if victory_gpu::title_memory_has_demand_ranges(&view_spans)
-                || victory_gpu::title_memory_has_demand_ranges(wanted)
-                || (!extra_ranges.is_empty() && victory_gpu::title_memory_has_demand_ranges(extra_ranges))
-                || (!sections.is_empty() && victory_gpu::title_memory_has_demand_sections(sections))
-                || (!src_secs.is_empty() && victory_gpu::title_memory_has_demand_sections(&src_secs))
-            {
-                drop(held);
-                drop(changing);
-                pending_ranges = Some(view_spans);
-                pending_sections = src_secs;
-                continue;
-            }
-        }
-        return (changing, held);
-    }
-    remapping_and_views_raw(wanted)
-}
-
-#[allow(dead_code)]
-fn remapping_and_views(wanted: &[(usize, usize)]) -> (victory_gpu::Remapping, Held) {
-    remapping_and_views_demand(wanted, &[], &[], |_| Vec::new())
 }
 
 thread_local! {
@@ -2009,13 +1926,6 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
-    if victory_gpu::title_memory_demand_active() {
-        let sections: Vec<(usize, u64, usize)> = runs
-            .iter()
-            .map(|(slice, n)| (slice.section.handle as usize, (slice.index * PAGE) as u64, n * PAGE))
-            .collect();
-        victory_gpu::title_memory_pull_demand_sections(&sections);
-    }
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
@@ -2080,13 +1990,6 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
-    if victory_gpu::title_memory_demand_active() {
-        victory_gpu::title_memory_pull_demand_sections(&[(
-            slice.section.handle as usize,
-            (slice.index * PAGE) as u64,
-            *n * PAGE,
-        )]);
-    }
     let view = match slice.section.window(slice.index, *n) {
         Some(view) => view,
         None => Window::Own(View::map(slice, *n)?),
@@ -2484,28 +2387,13 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, mut lazy: bool
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
-    // Resolve physical sections ahead of `title_memory_remapping` when Stage C
-    // demand blocks are active so alias views of the same physical pages are
-    // pulled deadlock-free outside `MAPPING.write()` and `PHYSICAL`.
-    let demand_sections: Vec<(usize, u64, usize)> = if victory_gpu::title_memory_demand_active()
-        && let Some(pages) = &pages
-    {
-        let slices: Vec<Option<Slice>> = {
-            let table = page_table();
-            pages.iter().map(|page| table.pages.get(page).cloned()).collect()
-        };
-        section_runs_from_slices(&slices)
-    } else {
-        Vec::new()
-    };
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`). Taken before
     // the views, as everywhere: a reader that holds it may fault into a
     // lazy view and need the views to make it real ([`materialize`]).
-    let (_changing, mut physical) =
-        remapping_and_views_demand(&[(base, n * PAGE)], &[], &demand_sections, |_| Vec::new());
+    let (_changing, mut physical) = remapping_and_views(&[(base, n * PAGE)]);
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
@@ -2629,15 +2517,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     let _busy = Busy::begin();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap (taken
     // before the views, as there).
-    let extra = if from != 0 && len > 0 { [(from, len)] } else { [(0, 0)] };
-    let extra_slice: &[(usize, usize)] = if from != 0 && len > 0 { &extra } else { &[] };
-    let (_changing, mut physical) = remapping_and_views_demand(&[(to, len)], extra_slice, &[], |p| {
-        if from == 0 || len == 0 {
-            return Vec::new();
-        }
-        let slices: Vec<Option<Slice>> = (0..len).step_by(PAGE).map(|k| p.slice_at(from + k)).collect();
-        section_runs_from_slices(&slices)
-    });
+    let (_changing, mut physical) = remapping_and_views(&[(to, len)]);
     // Every page of `to` shows what `from` shows there already: nothing to do
     // (`VICTORY_REMAP_SAME`).
     if from != 0
@@ -2850,18 +2730,7 @@ fn map_aliases_by_page(pages: &[(usize, Option<usize>)]) -> bool {
     for &(start, end) in &groups {
         let _busy = Busy::begin();
         let next: Vec<(usize, usize)> = pages[start..end].iter().map(|p| (p.0, PAGE)).collect();
-        let extra: Vec<(usize, usize)> = if victory_gpu::title_memory_demand_active() {
-            pages[start..end].iter().filter_map(|p| p.1.map(|from| (from, PAGE))).collect()
-        } else {
-            Vec::new()
-        };
-        let (_changing, mut physical) = remapping_and_views_demand(&next, &extra, &[], |p| {
-            let slices: Vec<Option<Slice>> = pages[start..end]
-                .iter()
-                .filter_map(|g| g.1.map(|from| p.slice_at(from)))
-                .collect();
-            section_runs_from_slices(&slices)
-        });
+        let (_changing, mut physical) = remapping_and_views(&next);
         let mut ops: Vec<Op> = Vec::with_capacity(end - start);
         for &(to, from) in &pages[start..end] {
             let slice = match from {
@@ -2934,22 +2803,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         let mut ops: Vec<Op> = Vec::new();
         // (The group's pages are among the next `GROUP`.)
         let next: Vec<(usize, usize)> = wanted[at..].iter().take(GROUP).map(|w| (w.0, PAGE)).collect();
-        let demand_sections: Vec<(usize, u64, usize)> = if victory_gpu::title_memory_demand_active() {
-            let slices: Vec<Option<Slice>> = {
-                let table = page_table();
-                wanted[at..]
-                    .iter()
-                    .take(GROUP)
-                    .filter(|&&(_, page)| page != 0)
-                    .map(|&(_, page)| table.pages.get(&page).cloned())
-                    .collect()
-            };
-            section_runs_from_slices(&slices)
-        } else {
-            Vec::new()
-        };
-        let (_changing, mut physical) =
-            remapping_and_views_demand(&next, &[], &demand_sections, |_| Vec::new());
+        let (_changing, mut physical) = remapping_and_views(&next);
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
@@ -4301,9 +4155,6 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use windows_sys::Win32::System::Memory::VirtualProtect;
     materialize_for(address as usize, size, Touch::TitleCall);
-    if size > 0 && victory_gpu::title_memory_demand_active() {
-        victory_gpu::title_memory_pull_demand_ranges(&[(address as usize, size)]);
-    }
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualProtect(address, size, protect, old) };
     if ok != 0 {

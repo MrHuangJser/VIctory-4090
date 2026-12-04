@@ -30,20 +30,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
-mod demand;
-pub use demand::{
-    title_memory_demand_active, title_memory_has_demand_ranges, title_memory_has_demand_sections,
-    title_memory_pull_demand_ranges, title_memory_pull_demand_sections,
-};
-pub(crate) use demand::{
-    arm_demand_blocks, demand_stats, disarm_demand_range, has_demand_in, pull_demand_range,
-    register_demand_handler,
-};
-use demand::{
-    DEMAND, demand_active, demand_ever_armed, disarm_demand_range_on_unmap,
-    materialize_demand_block, materialize_demand_range,
-};
-
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -2300,32 +2286,6 @@ impl Bits {
         self.piece(word).map_or(0, |piece| piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::SeqCst))
     }
 
-    #[inline]
-    pub(super) fn piece_present(&self, block: usize) -> bool {
-        self.piece(block / 64).is_some()
-    }
-
-    #[inline]
-    pub(super) fn word_load(&self, word: usize) -> u64 {
-        self.word(word)
-    }
-
-    /// Atomically clears `block` and returns whether it was set.
-    #[inline]
-    pub(super) fn fetch_clear(&self, block: usize) -> bool {
-        let word = block / 64;
-        let bit = 1u64 << (block % 64);
-        self.piece(word)
-            .is_some_and(|piece| piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0)
-    }
-
-    /// Atomically clears bits in `mask` of `word` and returns the bits that were cleared.
-    #[inline]
-    pub(super) fn fetch_clear_word(&self, word: usize, mask: u64) -> u64 {
-        self.piece(word)
-            .map_or(0, |piece| piece[word % Bits::WORDS].fetch_and(!mask, std::sync::atomic::Ordering::SeqCst) & mask)
-    }
-
     /// Whether it was set, and is no more.
     fn take(&self, block: usize) -> bool {
         self.any(block, block + 1) && {
@@ -3077,15 +3037,6 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     if !known_holes() {
-        if demand_active() {
-            let mut cur = first;
-            while cur < last {
-                let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
-                let _g = guard_lock(guard_shard(cur));
-                let _ = disarm_demand_range_on_unmap(cur, to, false);
-                cur = to;
-            }
-        }
         return;
     }
     VIEW_BLOCKS.clear_all(first, last);
@@ -3094,7 +3045,6 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     while cur < last {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
         let mut g = guard_lock(guard_shard(cur));
-        let _ = disarm_demand_range_on_unmap(cur, to, false);
         let blocks: Vec<usize> = g.held.range(cur..to).collect();
         for block in blocks {
             g.held.remove(block);
@@ -3941,7 +3891,6 @@ fn guard_with_publishable(start: usize, end: usize) -> Option<(Vec<usize>, Vec<u
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1)
             || VIEW_BLOCKS.any(first, first + 1)
-            || (demand_active() && DEMAND.any(first, first + 1))
             || {
                 let g = guard_lock_timed(guard_shard(first));
                 g.protected.contains(first) || g.absent.contains(first)
@@ -4018,14 +3967,7 @@ fn guard_with_publishable(start: usize, end: usize) -> Option<(Vec<usize>, Vec<u
         }
         let beside_w = BESIDE.word(w) & stripe_mask;
         let unsettled_w = (OPENING.word(w) | TOLD.word(w)) & stripe_mask;
-        // Blocks armed `PAGE_NOACCESS` for lazy GPU demand readback (`DEMAND`)
-        // are neither dirty CPU writes nor candidates for `PAGE_READONLY` guards.
-        let demand_w = if demand_active() {
-            DEMAND.word_load(w) & stripe_mask
-        } else {
-            0
-        };
-        let known_w = ((clean_w & !beside_w) | absent_w | demand_w) & !unsettled_w;
+        let known_w = ((clean_w & !beside_w) | absent_w) & !unsettled_w;
         let written_w = stripe_mask & !known_w;
         let mut pub_w = if light_on {
             ((clean_w & !beside_w) | (absent_w & g.held.word(w))) & !unsettled_w & !PUBLISHED.word(w)
@@ -4548,7 +4490,6 @@ fn unguard_set(set: &mut GuardSet, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
-    materialize_demand_range(at, len, true, true);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -4575,7 +4516,6 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
-    materialize_demand_range(at, len, true, true);
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -4673,30 +4613,6 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
-    if has_demand_in(at, len) {
-        // Post-write notification on an armed demand range: only disarm
-        // wholly-overwritten 64 KiB blocks; materialize partial leading /
-        // trailing edge blocks so GPU writes in untouched parts of a shared
-        // 64 KiB block are preserved.
-        let end = at.saturating_add(len);
-        let first_block = at / BLOCK;
-        let last_block = end.div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
-        let full_first = at.div_ceil(BLOCK).min(last_block);
-        let full_last = (end / BLOCK).min(last_block);
-        let lead_partial = first_block < full_first;
-        if lead_partial && DEMAND.any(first_block, first_block + 1) {
-            let _ = materialize_demand_block(first_block, true, true);
-        }
-        if full_first < full_last {
-            disarm_demand_range(full_first * BLOCK, (full_last - full_first) * BLOCK);
-        }
-        if full_last < last_block {
-            let trail = last_block - 1;
-            if !(lead_partial && trail == first_block) && DEMAND.any(trail, trail + 1) {
-                let _ = materialize_demand_block(trail, true, true);
-            }
-        }
-    }
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -4736,26 +4652,11 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover`]).
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
-    let vg = view_guard();
-    let demand = demand_active();
-    if !vg && !demand {
+    if !view_guard() {
         return;
     }
     let ranges = crate::inplace::views_of_section(section, offset, len);
-    let mut need_demand_disarm = false;
-    if demand {
-        if !CHANGING.get().0 {
-            for &(at, n) in &ranges {
-                materialize_demand_range(at, n, false, true);
-            }
-        } else {
-            need_demand_disarm = ranges.iter().any(|&(at, n)| {
-                DEMAND.any(at / BLOCK, at.saturating_add(n).div_ceil(BLOCK).min(Bits::MAX_BLOCKS))
-            });
-        }
-    }
-    let has_protected = vg && ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK)));
-    if !has_protected && !need_demand_disarm {
+    if !ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK))) {
         return;
     }
     let mut mask = 0u64;
@@ -4763,28 +4664,6 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
         mask |= shard_mask(at / BLOCK, (at + n).div_ceil(BLOCK));
     }
     let mut set = GuardSet::lock(mask, false);
-    if need_demand_disarm {
-        let mut forced = 0usize;
-        for &(at, n) in &ranges {
-            forced += disarm_demand_range_on_unmap(
-                at / BLOCK,
-                at.saturating_add(n).div_ceil(BLOCK),
-                true,
-            );
-        }
-        if forced > 0 {
-            tracing::warn!(
-                section,
-                offset,
-                len,
-                forced,
-                "alias view mapped under title_memory_remapping onto armed demand blocks; force-disarmed without pre-pull"
-            );
-        }
-    }
-    if !vg || !has_protected {
-        return;
-    }
     let mut blocks = Vec::new();
     for &(at, n) in &ranges {
         let (mut cur, last) = (at / BLOCK, (at + n).div_ceil(BLOCK));
@@ -5143,7 +5022,7 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::hwrt::invalidate_readable_cache();
     crate::texback::remapped(at, len);
-    title_memory_changed(at, len, true);
+    title_memory_changed(at, len);
     open_range(at, at.saturating_add(len), false);
 }
 
@@ -5165,7 +5044,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         }
         HAS_LEFT_ALONE.store(true, std::sync::atomic::Ordering::Release);
     }
-    title_memory_changed(at, len, false);
+    title_memory_changed(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     VIEW_BLOCKS.clear_all(first, last);
     WATCHED_BLOCKS.clear_all(first, last);
@@ -5217,7 +5096,6 @@ pub fn title_memory_freed(at: usize, len: usize) {
         while cur < end {
             let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(end);
             let mut g = guard_lock(guard_shard(cur));
-            let _ = disarm_demand_range_on_unmap(cur, to, true);
             if g.protected.range(cur..to).next().is_some() {
                 any_protected = true;
             }
@@ -5239,22 +5117,11 @@ pub fn title_memory_freed(at: usize, len: usize) {
         }
         return;
     } else {
-        let alloc_end = if demand_active() || WATCHED_BLOCKS.any(first, first + 1) {
-            allocation_end(at, at)
-        } else {
-            at
-        };
-        if alloc_end > at {
-            let d_end = alloc_end.div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
-            WATCHED_BLOCKS.clear_all(first, d_end);
-            if demand_active() {
-                let mut cur = first;
-                while cur < d_end {
-                    let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(d_end);
-                    let _g = guard_lock(guard_shard(cur));
-                    let _ = disarm_demand_range_on_unmap(cur, to, true);
-                    cur = to;
-                }
+        if WATCHED_BLOCKS.any(first, first + 1) {
+            let alloc_end = allocation_end(at, at);
+            if alloc_end > at {
+                let d_end = alloc_end.div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
+                WATCHED_BLOCKS.clear_all(first, d_end);
             }
         }
         let mut noted: Option<usize> = None;
@@ -5286,7 +5153,6 @@ pub fn title_memory_freed(at: usize, len: usize) {
     while cur < end {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(end);
         let mut g = guard_lock(guard_shard(cur));
-        let _ = disarm_demand_range_on_unmap(cur, to, true);
         let absent: Vec<usize> = g.absent.range(cur..to).collect();
         for block in absent {
             g.absent.remove(block);
@@ -5325,7 +5191,7 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 
 /// Tells what keeps track of what title memory shows; clears absent, foreign,
 /// aliased, and hot-opened guard state across touched shards.
-fn title_memory_changed(at: usize, len: usize, restore_demand_rw: bool) {
+fn title_memory_changed(at: usize, len: usize) {
     // A placed texture there arrives, goes or changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
     // The views the runtime told us of there are no longer what it shows.
@@ -5341,7 +5207,6 @@ fn title_memory_changed(at: usize, len: usize, restore_demand_rw: bool) {
     while cur < last {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
         let mut g = guard_lock(guard_shard(cur));
-        let _ = disarm_demand_range_on_unmap(cur, to, restore_demand_rw);
         let absent: Vec<usize> = g.absent.range(cur..to).collect();
         for block in absent {
             g.absent.remove(block);
@@ -5483,23 +5348,6 @@ pub(crate) fn install() {
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
         const WRITE: usize = 1;
-        // Stage C lazy demand-readback (`PAGE_NOACCESS`): intercept READ/WRITE
-        // faults (including `safecopy` reads) ahead of `safecopy`'s failing exit
-        // so GPU-authoritative blocks materialize transparently before any
-        // reader observes zeros. Single atomic load fast-skip when inactive.
-        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
-            && r.NumberParameters >= 2
-            && matches!(r.ExceptionInformation[0], READ | WRITE)
-            && demand_active()
-        {
-            let at = r.ExceptionInformation[1];
-            let block = at / BLOCK;
-            if DEMAND.any(block, block + 1)
-                && materialize_demand_block(block, r.ExceptionInformation[0] == WRITE, false)
-            {
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
-        }
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
@@ -5527,38 +5375,6 @@ pub(crate) fn install() {
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
         {
-            // Recover threads that trapped on a hardware READ of a Stage C
-            // `PAGE_NOACCESS` block right before another thread restored
-            // `PAGE_READWRITE` and dropped `DEMAND_ACTIVE` to 0 (or re-armed it).
-            if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
-                && r.NumberParameters >= 2
-                && r.ExceptionInformation[0] == READ
-                && demand_ever_armed()
-            {
-                let at = r.ExceptionInformation[1];
-                let block = at / BLOCK;
-                for _ in 0..8 {
-                    if DEMAND.any(block, block + 1)
-                        && materialize_demand_block(block, false, false)
-                    {
-                        return EXCEPTION_CONTINUE_EXECUTION;
-                    }
-                    if readable(at) {
-                        return EXCEPTION_CONTINUE_EXECUTION;
-                    }
-                    if !DEMAND.any(block, block + 1) {
-                        if readable(at) {
-                            return EXCEPTION_CONTINUE_EXECUTION;
-                        }
-                        if !DEMAND.any(block, block + 1) {
-                            break;
-                        }
-                    }
-                }
-                if readable(at) {
-                    return EXCEPTION_CONTINUE_EXECUTION;
-                }
-            }
             return match ours {
                 Some(exit) => fail(exit),
                 None if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
@@ -5648,14 +5464,8 @@ pub(crate) fn install() {
         // Another thread may have opened the block since this one faulted
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
-        // other reason) — or re-armed it `PAGE_NOACCESS` for Stage C demand.
+        // other reason).
         for n in 0..8 {
-            if demand_ever_armed()
-                && DEMAND.any(block, block + 1)
-                && materialize_demand_block(block, true, false)
-            {
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
             // Guarded no more: opened, and settled, since this thread
             // faulted. The write is made again, once, before Windows is
             // asked.
@@ -5687,15 +5497,11 @@ pub(crate) fn install() {
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
-            if !PROTECTED.any(block, block + 1)
-                && !(demand_ever_armed() && DEMAND.any(block, block + 1))
-            {
+            if !PROTECTED.any(block, block + 1) {
                 if writable(at) {
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
-                if !PROTECTED.any(block, block + 1)
-                    && !(demand_ever_armed() && DEMAND.any(block, block + 1))
-                {
+                if !PROTECTED.any(block, block + 1) {
                     break;
                 }
             }
@@ -5752,25 +5558,6 @@ fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
-}
-
-/// Whether `at` is committed readable memory now (`PAGE_READWRITE`,
-/// `PAGE_READONLY`, or their execute equivalents — excluding `PAGE_GUARD`).
-fn readable(at: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
-    };
-    // SAFETY: plain data filled in by the query.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-    n != 0
-        && info.State == MEM_COMMIT
-        && matches!(
-            info.Protect,
-            PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE
-        )
 }
 
 /// A runtime that keeps views in its books alone, for tests

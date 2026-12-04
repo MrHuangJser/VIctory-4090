@@ -1092,11 +1092,7 @@ fn mapped(from: usize, to: usize, known: &mut MappedPages) -> bool {
     (from / PAGE..to.div_ceil(PAGE)).all(|page| {
         known.contains(page) || {
             let addr = (page * PAGE).max(from);
-            // Stage C (`VICTORY_LAZY_LAND=1`): an armed `PAGE_NOACCESS` demand
-            // block is live committed title memory; treat it as mapped without
-            // triggering a premature demand pull or `ReadProcessMemory` failure.
-            let there = crate::watch::has_demand_in(addr, 1)
-                || read_into(addr as *const u8, &mut [0]);
+            let there = read_into(addr as *const u8, &mut [0]);
             if there {
                 known.insert(page);
             }

@@ -623,9 +623,6 @@ pub(crate) fn land(back: &Back) {
         // and title-RAM read entirely.
         let mut title = None;
         if !back.fully_covered || want_same {
-            if crate::watch::has_demand_in(at, size) {
-                crate::watch::pull_demand_range(at, size);
-            }
             let _mapping = crate::watch::title_memory_reading();
             let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
             if !back.ticket.valid.load(Ordering::Acquire) {
@@ -671,9 +668,6 @@ pub(crate) fn land(back: &Back) {
         // Phase 3: re-verify ticket validity under both locks and prefer direct
         // `inplace::beside` copy for physical-page views (zero `VirtualProtect`,
         // zero `ReadProcessMemory`, zero `GUARDS` lock).
-        if to > from && crate::watch::has_demand_in(at + from, to - from) {
-            crate::watch::pull_demand_range(at + from, to - from);
-        }
         let mut wrote_beside = None;
         let mut wrote_direct = None;
         {

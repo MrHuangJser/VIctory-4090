@@ -737,18 +737,6 @@ pub(crate) fn sync_heaps() {
                 }
             }
         }
-        // Stage C (`VICTORY_LAZY_LAND=1`): pre-pull any armed demand blocks
-        // covering dirty descriptor heap ranges before reading title memory.
-        if crate::watch::title_memory_demand_active() && !parts.is_empty() {
-            let (mut min_from, mut max_to) = (usize::MAX, 0usize);
-            for &(from, to) in &parts {
-                min_from = min_from.min(from);
-                max_to = max_to.max(to);
-            }
-            if min_from < max_to && crate::watch::has_demand_in(min_from, max_to - min_from) {
-                crate::watch::pull_demand_range(min_from, max_to - min_from);
-            }
-        }
         // The hooks' runs are short: more of them a job.
         let pages_a_job = if hooked { pages_a_job.max(parts.len() / 48) } else { pages_a_job };
         // A few pages a thread at a time: read, compared with what was last
