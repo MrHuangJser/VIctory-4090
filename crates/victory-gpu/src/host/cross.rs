@@ -866,19 +866,31 @@ pub(super) fn stage_noncarded_conflicts(
     let mut alias_writes: Option<Vec<(usize, usize)>> = None;
     let has_title_writes = !batch.front_title_writes.is_empty();
 
-    // 2. Inspect each unique conflicting shadow once; gather dirty runs to pack
-    // into a single pooled `UPLOAD` buffer for the entire submission.
-    struct Staged {
+    // 2. Classify each conflicting shadow quickly on this thread; run the
+    // read-only `dirty_free_runs` probes in parallel across `shadow::wide_each_scoped`
+    // when multiple shadows need inspection (`>= 4`), then pack into a single
+    // pooled `UPLOAD` buffer for the entire submission.
+    struct DirtyJob {
         idx: usize,
         key: usize,
         r_from: usize,
         r_to: usize,
+        u_from: usize,
+        u_to: usize,
         fence: u64,
-        dst: Arc<Shadow>,
-        dirty: crate::shadow::DirtyRuns,
+        only_front: bool,
+        is_case_a: bool,
     }
-    let mut to_stage: Vec<Staged> = Vec::new();
-    let mut total_upload_bytes = 0usize;
+    struct DirtySlots(Vec<std::cell::UnsafeCell<Option<crate::shadow::DirtyRuns>>>);
+    // SAFETY: each worker writes exclusively to its own index `i`.
+    unsafe impl Sync for DirtySlots {}
+    impl DirtySlots {
+        unsafe fn write(&self, index: usize, value: crate::shadow::DirtyRuns) {
+            // SAFETY: caller guarantees exclusive access to `index`.
+            unsafe { *self.0[index].get() = Some(value) };
+        }
+    }
+    let mut dirty_jobs: Vec<DirtyJob> = Vec::new();
     for &(idx, fence, f_lo_raw, f_hi_raw) in &merged {
         let (dst, r_from, r_to) = (&batch.spans[idx].0, batch.spans[idx].1, batch.spans[idx].2);
         let key = Arc::as_ptr(dst) as usize;
@@ -940,26 +952,17 @@ pub(super) fn stage_noncarded_conflicts(
             if !landing_touches && dst.nothing_new_with(&batch.ahead_snap, ov_lo, ov_hi - ov_lo) {
                 continue;
             }
-            let dirty = dst.dirty_free_runs(&batch.ahead_snap, u_from, u_to - u_from);
-            if dirty.runs.is_empty() {
-                batch.front_spans[idx] = (key, usize::MAX, 0);
-                batch.ahead.insert(key, (r_from, r_to));
-                continue;
-            }
-            if total_upload_bytes.saturating_add(dirty.bytes) <= MAX_SUBMISSION_UPLOAD_BYTES {
-                total_upload_bytes += dirty.bytes;
-                to_stage.push(Staged {
-                    idx,
-                    key,
-                    r_from,
-                    r_to,
-                    fence,
-                    dst: dst.clone(),
-                    dirty,
-                });
-                continue;
-            }
-            max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
+            dirty_jobs.push(DirtyJob {
+                idx,
+                key,
+                r_from,
+                r_to,
+                u_from,
+                u_to,
+                fence,
+                only_front: true,
+                is_case_a: true,
+            });
             continue;
         }
 
@@ -990,31 +993,97 @@ pub(super) fn stage_noncarded_conflicts(
             if dst.nothing_new_with(&batch.ahead_snap, ov_lo, ov_hi - ov_lo) {
                 continue;
             }
-            let dirty = dst.dirty_free_runs(&batch.ahead_snap, u_from, u_to - u_from);
-            if dirty.runs.is_empty() {
-                if only_front {
-                    batch.front_spans[idx] = (key, usize::MAX, 0);
-                    batch.ahead.insert(key, (r_from, r_to));
-                }
-                continue;
-            }
+            dirty_jobs.push(DirtyJob {
+                idx,
+                key,
+                r_from,
+                r_to,
+                u_from,
+                u_to,
+                fence,
+                only_front,
+                is_case_a: false,
+            });
+            continue;
         }
         max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
     }
     MERGED_TLS.with_borrow_mut(|m| *m = merged);
 
+    struct Staged {
+        idx: usize,
+        key: usize,
+        r_from: usize,
+        r_to: usize,
+        fence: u64,
+        dst: Arc<Shadow>,
+        dirty: crate::shadow::DirtyRuns,
+    }
+    let mut to_stage: Vec<Staged> = Vec::new();
+    let mut total_upload_bytes = 0usize;
+    if !dirty_jobs.is_empty() {
+        let slots = DirtySlots((0..dirty_jobs.len()).map(|_| std::cell::UnsafeCell::new(None)).collect());
+        let all_spans = &batch.spans;
+        let ahead_snap = &batch.ahead_snap;
+        let jobs_ref = &dirty_jobs;
+        let probe = |lo: usize, hi: usize| {
+            for i in lo..hi {
+                let job = &jobs_ref[i];
+                let dirty = all_spans[job.idx].0.dirty_free_runs(ahead_snap, job.u_from, job.u_to - job.u_from);
+                // SAFETY: each index `i` is written exclusively by this worker.
+                unsafe { slots.write(i, dirty) };
+            }
+        };
+        if dirty_jobs.len() >= 4 {
+            crate::shadow::wide_each_scoped(dirty_jobs.len(), 2, &probe);
+        } else {
+            probe(0, dirty_jobs.len());
+        }
+        for (job, cell) in dirty_jobs.into_iter().zip(slots.0) {
+            let Some(dirty) = cell.into_inner() else {
+                continue;
+            };
+            if job.is_case_a {
+                if dirty.runs.is_empty() {
+                    batch.front_spans[job.idx] = (job.key, usize::MAX, 0);
+                    batch.ahead.insert(job.key, (job.r_from, job.r_to));
+                    continue;
+                }
+                if total_upload_bytes.saturating_add(dirty.bytes) <= MAX_SUBMISSION_UPLOAD_BYTES {
+                    total_upload_bytes += dirty.bytes;
+                    to_stage.push(Staged {
+                        idx: job.idx,
+                        key: job.key,
+                        r_from: job.r_from,
+                        r_to: job.r_to,
+                        fence: job.fence,
+                        dst: batch.spans[job.idx].0.clone(),
+                        dirty,
+                    });
+                } else {
+                    max_host = Some(max_host.map_or(job.fence, |m| m.max(job.fence)));
+                }
+            } else if dirty.runs.is_empty() {
+                if job.only_front {
+                    batch.front_spans[job.idx] = (job.key, usize::MAX, 0);
+                    batch.ahead.insert(job.key, (job.r_from, job.r_to));
+                }
+            } else {
+                max_host = Some(max_host.map_or(job.fence, |m| m.max(job.fence)));
+            }
+        }
+    }
+
     if !to_stage.is_empty() {
         if let Some(upload) = take_pooled_upload(host, total_upload_bytes) {
             let mut items: Vec<(Arc<Shadow>, Vec<(usize, usize, usize)>)> = Vec::with_capacity(to_stage.len());
+            let mut copies: Vec<(usize, usize, usize)> = Vec::new();
             let mut off = 0usize;
             for s in to_stage {
                 let mut runs = Vec::with_capacity(s.dirty.runs.len());
                 for &(a, b) in &s.dirty.runs {
                     let len = b - a;
-                    // SAFETY: `upload.ptr` spans `upload.cap >= total_upload_bytes`,
-                    // and `off + len <= total_upload_bytes`.
-                    let dst_ptr = unsafe { upload.ptr.add(off) };
-                    crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                    copies.push((a, off, len));
                     runs.push((a, b, off));
                     off += len;
                 }
@@ -1022,6 +1091,24 @@ pub(super) fn stage_noncarded_conflicts(
                 batch.front_spans[s.idx] = (s.key, usize::MAX, 0);
                 batch.ahead.insert(s.key, (s.r_from, s.r_to));
                 items.push((s.dst, runs));
+            }
+            let base_ptr = upload.ptr as usize;
+            if total_upload_bytes >= (64 << 10) && copies.len() >= 2 {
+                let copies_ref = &copies;
+                crate::shadow::wide_each_scoped(copies_ref.len(), 4, &|lo, hi| {
+                    for &(a, dst_off, len) in &copies_ref[lo..hi] {
+                        // SAFETY: disjoint non-overlapping slices inside `upload.ptr`.
+                        let dst_ptr = unsafe { (base_ptr as *mut u8).add(dst_off) };
+                        crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                    }
+                });
+            } else {
+                for &(a, dst_off, len) in &copies {
+                    // SAFETY: `upload.ptr` spans `upload.cap >= total_upload_bytes`,
+                    // and `dst_off + len <= total_upload_bytes`.
+                    let dst_ptr = unsafe { (base_ptr as *mut u8).add(dst_off) };
+                    crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                }
             }
             STATS[6].fetch_add(items.len() as u64, Ordering::Relaxed);
             uploads.push(PreUpload { upload, items });

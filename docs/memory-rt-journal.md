@@ -734,3 +734,27 @@ measured `142826.log` hotspots:
   - **0 real errors / 0 panics** (the 6 harness grep hits are benign `diag`-build `copystat` backtrace lines containing `anyhow::Error` in `main`'s signature, identical to `a69h`/`a69i`).
   - **Pier segment (`111` lossless frames)**: **0 `popwatch` blips, 0 3-frame reversals, 0 dips**; marina palms, distant island silhouettes, bridge, skyline, and water reflections 100% solid.
   - **Storefront / parking-lot walk (`00:12–00:21`)**: **0 foliage/prop dropouts, 0 wall/shadow pops, 0 black flashes**; automated `scan_pngs` REV3 hits (`368..375`, `389..396`) and `f141..f148` strip were visually verified as smooth camera-orbit railing sweeps and post-cut fade-in/MIP sharpen. Subagent verdict: **PASS**.
+
+---
+
+## Milestone 9: 40 FPS Native 1440p HWRT Sprint (Daytime Downtown Golden Save, 2026-12-04)
+
+### 1. Fixed Read-Only Golden Save Baseline (`69a845de`)
+To eliminate cross-run autosave drift, the external benchmark harness now restores a read-only golden save snapshot before every run. This daytime downtown scene is significantly heavier than the Milestone 8 nighttime save (`7,409–9,241` draws/frame, `~58.5K` list calls/frame, `~14.9K` buffer refreshes/frame), exposing both the 32 GB RAM commit cliff and daytime CPU/GPU bottlenecks.
+
+- **`a72a-golden-base`** (`69a845de`, `release`, 30 s, native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, no `VICTORY_SHADOW_FILE`):
+  - **`fps_avg = 26.08 FPS`** (`1st = 26.39`, `2nd = 25.80`), `ft_p50 = 37.06 ms`, `ft_p95 = 57.18 ms`, `cpu_submit = 29.67 ms` (`refreshes = 9.57 ms`, `card_copies = 3.78 ms`), `gpu_busy = 23.26 ms` (`gpu_util = 62.97%`), `mem_committed_peak = 31,123 MB`, `error_count = 0`.
+- **Falsified — `a71b-p110-disjoint` (reverted)**: Splitting `>= 4 MiB` shadows into disjoint `1 MiB` sub-spans fragmented upload ranges from `13.6K` to `31.7K/frame`, increasing `copy_lock` / `ranged[0]` / `GetWriteWatch` contention (`25.12 FPS`, `cpu_submit = 29.32 ms`); fully reverted.
+
+### 2. P1.11 (`cb7abea7`) & P1.12 (`cross.rs` Parallel Conflict Staging + `file_cpu::MIN = 64 KiB`)
+- **P1.11 (`cb7abea7`)**: Added lock-free `Shadow::merge_under_writes_with` (fast-path `nothing_new_with` + `lockfree_known_epoch`/`for_each_written_epoch`), reused a single `batch.ahead_snap` across `stale_under_flights_with` / `stage_noncarded_conflicts` / `refresh_front`, and reused TLS scratch buffers in `cross::stage_noncarded_conflicts`.
+  - **`a72d-p111-warm`** (`VICTORY_SHADOW_FILE=1`, `VICTORY_SHADOW_VIEW_CACHE_MB=2048`, `made=1`): `25.76 FPS`, `cpu_submit = 28.08 ms` (`-1.59 ms` vs `a72a`), `mem_committed_peak = 30,586 MB` (`-1,149 MB` vs `a72e` without file backing at `31,735 MB`), `100.0%` view cache hit rate.
+- **P1.12 (`crates/victory-gpu/src/host/cross.rs`, `crates/victory-gpu/src/shadow/file_cpu.rs`)**:
+  - Parallelised read-only `dirty_free_runs` across `>= 4` dirty conflict jobs via `shadow::wide_each_scoped` and parallelised `copy_mapped` into the single pooled upload buffer when `total_upload_bytes >= 64 KiB && copies.len() >= 2`.
+  - Lowered `shadow::file_cpu::MIN` from `256 KiB` to `64 KiB` (matching `ALIGN = 64 KiB`), migrating `64–256 KiB` carded CPU mirrors onto sparse file-backed views to keep private commit under the `< 30,500 MB` budget.
+  - **`a72f-p112-cross-par`** (`release`, 30 s, warm `made=0`, `VICTORY_SHADOW_FILE=1`, `VICTORY_SHADOW_VIEW_CACHE_MB=2048`):
+    - **`fps_avg = 26.55 FPS`** (`1st = 26.64`, `2nd = 26.45`, min `22.9`, max `29.7`), `ft_p50 = 37.17 ms`, `ft_p95 = 54.78 ms`, `ft_max = 89.8 ms`.
+    - **`cpu_submit = 27.23 ms`** (`-0.85 ms` vs `a72d`, **`-2.44 ms`** vs `a72a`; `refreshes = 9.05 ms`, `card_copies = 3.55 ms`, `cpu_back = 10.76 ms`), `gpu_busy = 23.87 ms` (`gpu_util = 64.4%`).
+    - **`mem_committed_peak = 30,447 MB`** (avg `30,050 MB`, `< 30,500 MB` goal met; `file-backed` `hit_pct = 100.0%`, `evictions = 0`, `fallbacks = 0`, `cached_mb = 836–926 / 2048`).
+    - **`error_count = 0`**, `remap_missed = 0`.
+
