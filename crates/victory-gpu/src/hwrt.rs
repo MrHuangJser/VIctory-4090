@@ -611,6 +611,49 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
             return max_bytes;
         }
     }
+    // Avoid `VirtualQuery` in title big pools: on Windows, `VirtualQuery` walks
+    // page tables to the region's end under the process VAD lock (2-10 ms/call,
+    // spiking `vq_ms` to 1.9 s / 5 s during open-world streaming). Probing 1 byte
+    // per 4 KiB page via SEH-guarded `safecopy::copy` stays in user space with
+    // zero syscalls and zero VAD lock contention.
+    if crate::safecopy::on() {
+        const OS_PAGE: u64 = 4096;
+        #[cfg(not(test))]
+        let probe_start = cur;
+        while cur < end {
+            let mut byte = 0u8;
+            // SAFETY: `safecopy::on()` installed the VEH handler; a fault on an
+            // unmapped, `PAGE_NOACCESS`, or `PAGE_GUARD` page exits cleanly via
+            // `safecopy::failing_exit` returning `false`.
+            let ok = unsafe { crate::safecopy::copy(&mut byte, cur as *const u8, 1) };
+            if !ok {
+                break;
+            }
+            let next = (cur & !(OS_PAGE - 1)).saturating_add(OS_PAGE);
+            if next <= cur {
+                cur = end;
+                break;
+            }
+            cur = next.min(end);
+        }
+        #[cfg(not(test))]
+        if cur > probe_start && READABLE_EPOCH.load(Ordering::Acquire) == epoch_before {
+            let cache_lo = probe_start & !(OS_PAGE - 1);
+            let cache_hi = if cur == end {
+                (end.saturating_sub(1) & !(OS_PAGE - 1)).saturating_add(OS_PAGE)
+            } else {
+                cur & !(OS_PAGE - 1)
+            };
+            if cache_hi > cache_lo {
+                READABLE_CACHE.with(|c| {
+                    let mut cache = c.borrow_mut();
+                    cache.sync(epoch_before);
+                    cache.insert(cache_lo, cache_hi);
+                });
+            }
+        }
+        return cur.saturating_sub(addr);
+    }
     while cur < end {
         let mut mbi = MemBasicInfo::default();
         // SAFETY: plain VirtualQuery on a process VA.
@@ -693,16 +736,30 @@ fn decode_rockstar_meshlet_ib(
         return None;
     }
     let vi_addr = ib.checked_add(vertex_indices_off)?;
-    // A triangle reaches at most `base_vi` (17 bits) + a 7-bit local index:
-    // no further than that is asked about (and made a mapping of the host's).
-    let max_vi_u16s = readable_len(vi_addr, (0x1_FFFF + 0x7F + 1) * 2) / 2;
+    // Scan the already-verified meshlet headers (`[12, packed_tris_off)`) for the
+    // tight upper bound on `base_vi` instead of probing 256 KiB unconditionally
+    // past the end of small meshlet index buffers.
+    let base_ptr = ib as *const u8;
+    let mut max_base_vi = 0u32;
+    for m in 0..num_meshlets as usize {
+        // SAFETY: `title_readable(ib, vertex_indices_off)` covers `[12, packed_tris_off)`.
+        let (m0, m1) = unsafe {
+            let mp = base_ptr.add(12 + m * 16).cast::<u32>();
+            (mp.read_unaligned(), mp.add(1).read_unaligned())
+        };
+        let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
+        if base_vi > max_base_vi {
+            max_base_vi = base_vi;
+        }
+    }
+    let need_vi_bytes = u64::from(max_base_vi + 0x7F + 1) * 2;
+    let max_vi_u16s = readable_len(vi_addr, need_vi_bytes) / 2;
     if max_vi_u16s == 0 {
         return None;
     }
 
     let stage_off = align_stage(stage);
     stage.reserve((tris as usize) * 6);
-    let base_ptr = ib as *const u8;
     let packed_ptr = (ib + packed_tris_off) as *const u32;
     let vi_ptr = vi_addr as *const u16;
     let mut bad_tris = 0u32;
@@ -8403,5 +8460,33 @@ void main() {
         mgr.table_delta.lock().unwrap_or_else(|e| e.into_inner()).note_evict();
         mgr.as_map_version.fetch_add(1, Ordering::Release);
         let _ = (&verts_a, &verts_c, &pb_a, &pb_b, &inst_a, &inst_ac);
+    }
+
+    #[test]
+    fn readable_len_safecopy_probe_stops_at_uncommitted_page() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // Reserve 3 pages, commit only the first 2 so page 2 is guaranteed uncommitted.
+        // SAFETY: OS virtual memory reservation/commit, released before returning.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        // SAFETY: first 2 pages lie inside the reservation.
+        let committed = unsafe { VirtualAlloc(base, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        assert_eq!(committed, base);
+
+        let addr = base as u64;
+        assert_eq!(readable_len(addr, PAGE as u64), PAGE as u64);
+        assert_eq!(readable_len(addr + 123, (2 * PAGE - 123) as u64), (2 * PAGE - 123) as u64);
+        assert_eq!(readable_len(addr + 123, (3 * PAGE) as u64), (2 * PAGE - 123) as u64);
+        assert_eq!(readable_len(addr + (2 * PAGE) as u64, PAGE as u64), 0);
+        assert!(title_readable(addr, (2 * PAGE) as u64));
+        assert!(!title_readable(addr, (2 * PAGE + 1) as u64));
+
+        // SAFETY: releases the reservation allocated above.
+        unsafe {
+            let _ = VirtualFree(base, 0, MEM_RELEASE);
+        }
     }
 }

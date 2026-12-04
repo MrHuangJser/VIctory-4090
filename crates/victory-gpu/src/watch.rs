@@ -480,6 +480,45 @@ impl PageEpochs {
         true
     }
 
+    /// Lock-free check for whether any page in `[first, last)` has a recorded
+    /// write epoch strictly greater than `since`.
+    fn any_after(&self, first: usize, last: usize, since: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if first >= last || last > Self::MAX_PAGES {
+            return false;
+        }
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            if mid_ptr.is_null() {
+                page = l0_end;
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                while page < l1_end {
+                    if leaf[page & (Self::L2_LEN - 1)].load(Acquire) > since {
+                        return true;
+                    }
+                    page += 1;
+                }
+            }
+        }
+        false
+    }
+
     /// Visits every page in `[first, last)`, passing `(page, last_written_epoch)`
     /// with hoisted L0/L1 lookups so multi-page lock-free refreshes touch no
     /// locks and do zero heap allocations.
@@ -1016,6 +1055,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             else { WPROF[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed); WPROF[5].fetch_add(s.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
         }
         if failed {
+            WATCHED_BLOCKS.clear_all(first, last);
             if keep_refusals() {
                 near_bits(first * PAGE, last * PAGE, |word, bit| {
                     NEAR[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
@@ -1026,6 +1066,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             }
             return None;
         }
+        WATCHED_BLOCKS.set_range(first, last);
         #[cfg(feature = "diagnostics")]
         {
             tally(12, count as u64);
@@ -1735,6 +1776,12 @@ pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) 
 /// (`false`), so texture refreshes probe write-watch or view guards in one
 /// call instead of issuing a failing `writes_since(..., false)` first.
 pub(crate) fn writes_since_with_kind(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool, bool)> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if last <= PageEpochs::MAX_PAGES {
+        let (now, via_guard) = ensure_asked(start, end, guarded)?;
+        let _ = JOURNAL_COMMITTED.load(std::sync::atomic::Ordering::Acquire);
+        return Some((now, WRITTEN_EPOCHS.any_after(first, last, since), via_guard));
+    }
     writes_with_kind(start, end, guarded, |mut pages| pages.any(|(_, &w)| w > since))
 }
 
@@ -2307,6 +2354,25 @@ static PROTECTED: Bits = Bits::new();
 /// and lets `guard_with_publishable` skip `is_view` (`VirtualQuery`) and bridge
 /// `VirtualProtect` calls safely across already-protected view blocks.
 static VIEW_BLOCKS: Bits = Bits::new();
+
+/// Lock-free hint bitset of 64 KiB blocks previously confirmed as private
+/// `MEM_WRITE_WATCH` memory by a successful `GetWriteWatch` call. Lets newly
+/// created or recycled [`crate::shadow::Shadow`] copies start with `watched = 1`
+/// so `ask_first` coalesces them in one overlapped pass instead of issuing
+/// per-shadow `GetWriteWatch` calls (`kok`) and `Asking::hold` waits inside
+/// `refresh_front`. Cleared on every remap, unmap, free, view-guard, or
+/// `GetWriteWatch` failure.
+static WATCHED_BLOCKS: Bits = Bits::new();
+
+/// Whether every 64 KiB block of `[start, end)` was previously confirmed as
+/// `MEM_WRITE_WATCH` memory and is neither view-mapped nor read-only guarded.
+pub(crate) fn all_known_watched(start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    WATCHED_BLOCKS.all(first, last) && !VIEW_BLOCKS.any(first, last) && !PROTECTED.any(first, last)
+}
 
 /// The blocks the title's bytes were put in beside their guards
 /// ([`put_beside`]) and that no asking has told as written since. Such a
@@ -2941,6 +3007,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         return;
     }
     VIEW_BLOCKS.clear_all(first, last);
+    WATCHED_BLOCKS.clear_all(first, last);
     let mut cur = first;
     while cur < last {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
@@ -4145,6 +4212,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
         VIEW_BLOCKS.set_range(from, to);
+        WATCHED_BLOCKS.clear_all(from, to);
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
@@ -4941,6 +5009,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     title_memory_changed(at, len, false);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     VIEW_BLOCKS.clear_all(first, last);
+    WATCHED_BLOCKS.clear_all(first, last);
     let mut cur = first;
     while cur < last {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
@@ -4983,6 +5052,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let end = if len != 0 {
         let end = at.saturating_add(len).div_ceil(BLOCK);
         VIEW_BLOCKS.clear_all(first, end);
+        WATCHED_BLOCKS.clear_all(first, end);
         let mut cur = first;
         let mut any_protected = false;
         while cur < end {
@@ -5010,19 +5080,22 @@ pub fn title_memory_freed(at: usize, len: usize) {
         }
         return;
     } else {
-        let alloc_end = if demand_active() {
+        let alloc_end = if demand_active() || WATCHED_BLOCKS.any(first, first + 1) {
             allocation_end(at, at)
         } else {
             at
         };
         if alloc_end > at {
             let d_end = alloc_end.div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
-            let mut cur = first;
-            while cur < d_end {
-                let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(d_end);
-                let _g = guard_lock(guard_shard(cur));
-                let _ = disarm_demand_range_on_unmap(cur, to, true);
-                cur = to;
+            WATCHED_BLOCKS.clear_all(first, d_end);
+            if demand_active() {
+                let mut cur = first;
+                while cur < d_end {
+                    let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(d_end);
+                    let _g = guard_lock(guard_shard(cur));
+                    let _ = disarm_demand_range_on_unmap(cur, to, true);
+                    cur = to;
+                }
             }
         }
         let mut noted: Option<usize> = None;
@@ -5049,6 +5122,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         end
     };
     VIEW_BLOCKS.clear_all(first, end);
+    WATCHED_BLOCKS.clear_all(first, end);
     let mut cur = first;
     while cur < end {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(end);
@@ -5101,6 +5175,7 @@ fn title_memory_changed(at: usize, len: usize, restore_demand_rw: bool) {
     crate::inplace::title_memory_freeing(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     VIEW_BLOCKS.clear_all(first, last);
+    WATCHED_BLOCKS.clear_all(first, last);
     BESIDE.clear_all(first, last);
     let clear_hot = hot().is_some() || cfg!(test);
     let mut cur = first;
@@ -8186,5 +8261,53 @@ mod blocks_all_tests {
         }
         assert!(Blocks::new().all(5, 5));
         assert!(!Blocks::new().all(5, 6));
+    }
+
+    #[test]
+    fn watched_blocks_tracks_write_watch_and_excludes_views_and_frees() {
+        use super::{BLOCK, VIEW_BLOCKS, WATCHED_BLOCKS, all_known_watched, kernel_written, title_memory_freed};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let bytes = 2 * BLOCK;
+        // SAFETY: plain private write-watched allocation freed at the end of the test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let end = base + bytes;
+        let (first, last) = (base / BLOCK, end.div_ceil(BLOCK));
+        WATCHED_BLOCKS.clear_all(first, last);
+        assert!(!all_known_watched(base, end));
+        assert!(kernel_written(first, last).is_some());
+        assert!(all_known_watched(base, end));
+        // View or guarded blocks must never report known-watched.
+        VIEW_BLOCKS.set_range(first, first + 1);
+        assert!(!all_known_watched(base, end));
+        assert!(all_known_watched(base + BLOCK, end));
+        VIEW_BLOCKS.clear_all(first, last);
+        assert!(all_known_watched(base, end));
+        // Freeing clears the cached write-watch hint.
+        title_memory_freed(base, bytes);
+        assert!(!all_known_watched(base, end));
+        // SAFETY: frees the allocation made above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn page_epochs_any_after_matches_exact_boundaries() {
+        use super::PageEpochs;
+        let table = PageEpochs::new();
+        assert!(!table.any_after(0, 10000, 0));
+        assert!(!table.any_after(50, 50, 0));
+        table.set(5, 10);
+        table.set(1024 + 7, 25);
+        table.set(65536 + 3, 40);
+        assert!(table.any_after(0, 10, 9));
+        assert!(!table.any_after(0, 10, 10));
+        assert!(!table.any_after(6, 1031, 0));
+        assert!(table.any_after(6, 1032, 24));
+        assert!(!table.any_after(6, 1032, 25));
+        assert!(table.any_after(0, 70000, 39));
+        assert!(!table.any_after(0, 70000, 40));
     }
 }

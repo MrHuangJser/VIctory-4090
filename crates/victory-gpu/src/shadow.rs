@@ -1203,7 +1203,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
@@ -5073,56 +5073,89 @@ pub(crate) fn let_go_idle() {
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
     let gone: Vec<Arc<Shadow>> = {
-        // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
-        }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let card_ms = card_windows_idle_ms();
         // Classify the first condition that prevents eviction. Use the existing checks in
         // order so the census adds no COM reference queries or reads of GPU memory.
         let report = crate::asked_for!("VICTORY_WINDOW_SWEEP_STATS");
-        let mut bytes = [0u64; 4];
-        let mut candidates = Vec::new();
-        for (&key, s) in map.iter() {
-            let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
-            if crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES) {
-                candidates.push(key);
-            } else if report {
-                if Arc::strong_count(s) != 1 {
-                    bytes[0] += s.len;
-                } else {
-                    bytes[1] += s.len;
+        let evictable = |s: &Arc<Shadow>| {
+            Arc::strong_count(s) == 1
+                && crate::host::references(&s.buffer) == 1
+                && !s.card.as_ref().is_some_and(|c| c.staging.shared().is_some_and(|b| crate::host::references(b) != 1))
+        };
+        // Fast path under shared read lock: if no window is currently both old
+        // and unreferenced, avoid taking `LOOSE.write()` and avoid bumping
+        // `LOOSE_CHANGED` (which would invalidate every worker thread's RCU snapshot).
+        let maybe_evict: Vec<(u64, u64)> = {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            if map.is_empty() {
+                return;
+            }
+            let mut bytes = [0u64; 4];
+            let mut maybe = Vec::new();
+            for (&key, s) in map.iter() {
+                let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+                if crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES) {
+                    if evictable(s) {
+                        maybe.push(key);
+                        if report { bytes[3] += s.len; }
+                    } else if report {
+                        if Arc::strong_count(s) != 1 {
+                            bytes[0] += s.len;
+                        } else {
+                            bytes[2] += s.len;
+                        }
+                    }
+                } else if report {
+                    if Arc::strong_count(s) != 1 {
+                        bytes[0] += s.len;
+                    } else {
+                        bytes[1] += s.len;
+                    }
                 }
             }
-        }
-        let mut idle = Vec::new();
-        if !candidates.is_empty() {
-            // Bump before checking `strong_count` so TLS `LOOSE_CELLS`/`FOUND`
+            if report && maybe.is_empty() {
+                tracing::info!(windows = map.len(), idle_ms, shadow_ref_bytes = bytes[0], recent_bytes = bytes[1],
+                    resource_ref_bytes = bytes[2], evictable_bytes = bytes[3], "loose window eviction census");
+            }
+            maybe
+        };
+        if maybe_evict.is_empty() {
+            Vec::new()
+        } else {
+            // Held from the re-check to the removal: `loose` hands a copy out
+            // under the same lock, so none is handed out in between.
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            // Bump before re-checking `strong_count` so TLS `FOUND`/RCU snapshot
             // readers cannot upgrade an evicted window concurrently.
             LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
-            for key in candidates {
+            let mut idle = Vec::new();
+            for key in maybe_evict {
                 let Some(s) = map.get(&key) else { continue };
-                let reason = if Arc::strong_count(s) != 1 {
-                    0
-                } else if crate::host::references(&s.buffer) != 1
-                    || s.card.as_ref().is_some_and(|c| c.staging.shared().is_some_and(|b| crate::host::references(b) != 1))
-                {
-                    2
-                } else {
+                let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+                if crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES) && evictable(s) {
                     idle.push(key);
-                    3
-                };
-                if report { bytes[reason] += s.len; }
+                }
             }
+            if report {
+                let mut bytes = [0u64; 4];
+                for (&key, s) in map.iter() {
+                    let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+                    if !crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES) {
+                        bytes[usize::from(Arc::strong_count(s) == 1)] += s.len;
+                    } else if idle.contains(&key) {
+                        bytes[3] += s.len;
+                    } else if Arc::strong_count(s) != 1 {
+                        bytes[0] += s.len;
+                    } else {
+                        bytes[2] += s.len;
+                    }
+                }
+                tracing::info!(windows = map.len(), idle_ms, shadow_ref_bytes = bytes[0], recent_bytes = bytes[1],
+                    resource_ref_bytes = bytes[2], evictable_bytes = bytes[3], "loose window eviction census");
+            }
+            idle.into_iter().filter_map(|key| map.remove(&key)).collect()
         }
-        if report {
-            tracing::info!(windows = map.len(), idle_ms, shadow_ref_bytes = bytes[0], recent_bytes = bytes[1],
-                resource_ref_bytes = bytes[2], evictable_bytes = bytes[3], "loose window eviction census");
-        }
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     card_late_windows();
     if !gone.is_empty() {
@@ -5468,7 +5501,10 @@ impl Shadow {
             copied: (0..pages as usize).map(|_| AtomicU64::new(0)).collect(),
             ranged_seq: AtomicU64::new(0),
             ranged: [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; 2],
-            watched: AtomicU8::new(0),
+            watched: AtomicU8::new(u8::from(crate::watch::all_known_watched(
+                start as usize,
+                start.saturating_add(len) as usize,
+            ))),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
             flights: Mutex::default(),
@@ -7212,41 +7248,74 @@ impl Shadow {
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
         let (mut echo_same, mut echo_diff) = (0u64, 0u64);
         let mut mapping: Option<CpuMapping<'_>> = None;
-        TITLE.with_borrow_mut(|title| {
-            for (from, to, noted) in runs {
-                if !noted {
-                    self.copy(from, to);
-                    continue;
-                }
-                title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
-                let mut at = from;
-                while at < to {
-                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let title = &title[at - from..next - from];
-                    if !mapping.as_ref().is_some_and(|m| m.covers(at - start, next - at)) {
-                        mapping = Some(self.card_data_range(at - start, next - at));
+        #[cfg(feature = "diagnostics")]
+        let safe_changed = crate::safecopy::on() && crate::copystat::mode() == 0;
+        #[cfg(not(feature = "diagnostics"))]
+        let safe_changed = crate::safecopy::on();
+        for (from, to, noted) in runs {
+            if !noted {
+                self.copy(from, to);
+                continue;
+            }
+            let mut at = from;
+            while at < to {
+                let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                let len = next - at;
+                let held_ptr = match &mut mapping {
+                    Some(m) if m.covers(at - start, len) => m.ptr_at(at - start),
+                    slot => slot.insert(self.card_data_range(at - start, to - at)).ptr_at(at - start),
+                };
+                let mut already_changed = false;
+                if safe_changed && len == KERNEL_PAGE {
+                    let mut bits = [0u64; KERNEL_PAGE / 32 / 64];
+                    // SAFETY: `held_ptr` covers `KERNEL_PAGE` bytes of our CPU-side
+                    // mirror with exclusive access for this slice; `at` is title
+                    // memory whose faults exit via `safecopy::failing_exit`, and
+                    // `safecopy::on()` was called above.
+                    let ok = unsafe { crate::safecopy::changed(at as *const u8, held_ptr, KERNEL_PAGE / 32, &mut bits) };
+                    already_changed = (bits[0] | bits[1]) != 0;
+                    if ok {
+                        if !already_changed {
+                            echo_same += len as u64;
+                        } else {
+                            echo_diff += len as u64;
+                            let (lo, hi) = (at - start, next - start);
+                            match dirty_runs.last_mut() {
+                                Some((_, end)) if *end == lo => *end = hi,
+                                _ => dirty_runs.push((lo, hi)),
+                            }
+                        }
+                        at = next;
+                        continue;
                     }
+                }
+                TITLE.with_borrow_mut(|title| {
+                    if title.len() < len {
+                        title.resize(len, 0);
+                    }
+                    let buf = &mut title[..len];
+                    buf.fill(0);
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(buf.as_mut_ptr(), at as *const u8, len, false);
                     // SAFETY: inside the mapping of the copy's CPU side, which
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(mapping.as_ref().unwrap().ptr_at(at - start), next - at) };
-                    if title == held {
-                        echo_same += (next - at) as u64;
+                    let held = unsafe { std::slice::from_raw_parts_mut(held_ptr, len) };
+                    if !already_changed && buf == held {
+                        echo_same += len as u64;
                     } else {
-                        echo_diff += (next - at) as u64;
-                        held.copy_from_slice(title);
+                        echo_diff += len as u64;
+                        held.copy_from_slice(buf);
                         let (lo, hi) = (at - start, next - start);
                         match dirty_runs.last_mut() {
                             Some((_, end)) if *end == lo => *end = hi,
                             _ => dirty_runs.push((lo, hi)),
                         }
                     }
-                    at = next;
-                }
+                });
+                at = next;
             }
-        });
+        }
         if echo_same != 0 {
             ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
         }
@@ -8269,30 +8338,70 @@ pub(crate) fn changes() -> u64 {
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
 
-/// Per-cell loose-window answers a thread remembers (direct-mapped by window cell).
-const CELL_MOST: usize = 512;
+/// High bit of `Found::loose_gen` tagging a `find_any` (`holder`) answer so it
+/// never aliases a strict `find` (`named`) lookup when `fine() || take_longer()`.
+const ANY_BIT: u64 = 1u64 << 63;
 
 /// An ask `(address, bytes, buffers_gen, loose_gen, shadow)`. `loose_gen == 0`
 /// means the entry came from `BUFFERS` (does not need `note_loose_use`).
 type Found = (u64, u64, u64, u64, std::sync::Weak<Shadow>);
 
-/// A clean loose window cell `(cell_start, win_len, buffers_gen, loose_gen, shadow)`
-/// proven to have no overlapping entry in `BUFFERS`.
-type CellFound = (u64, u64, u64, u64, std::sync::Weak<Shadow>);
-
-thread_local! {
-    /// The last answers of [`lookup`] out of [`BUFFERS`] or [`LOOSE`], by a hash
-    /// of the ask: the same buffers and root views are asked about draw after
-    /// draw across 16 recording threads.
-    static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Direct-mapped cache of `LOOSE` windows proven free of overlapping
-    /// `BUFFERS` entries: serves the ~20k/frame unique-offset `View::Placed`
-    /// buffer lookups inside the same ~100 1 MiB loose windows without taking
-    /// either `BUFFERS.read()` or `LOOSE.read()`.
-    static LOOSE_CELLS: std::cell::RefCell<Vec<CellFound>> = const { std::cell::RefCell::new(Vec::new()) };
+/// Flat sorted RCU snapshot entry of [`BUFFERS`], ordered identically to
+/// `BTreeMap<(u64, usize), Entry>`. Stores `Weak<Shadow>` so snapshots never
+/// pin released or idle shadows.
+#[derive(Clone)]
+struct BufSnapEntry {
+    start: u64,
+    #[allow(dead_code)]
+    res: usize,
+    end: u64,
+    shadow: Option<std::sync::Weak<Shadow>>,
 }
 
-/// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
+/// Flat sorted RCU snapshot entry of [`LOOSE`], ordered identically to
+/// `BTreeMap<(u64, u64), Arc<Shadow>>`. Stores `Weak<Shadow>` so snapshots
+/// never inflate `Arc::strong_count` for [`let_go_idle`].
+#[derive(Clone)]
+struct LooseSnapEntry {
+    start: u64,
+    len: u64,
+    shadow: std::sync::Weak<Shadow>,
+}
+
+/// Lazily published flat RCU snapshots of [`BUFFERS`] and [`LOOSE`]. Workers
+/// clone the `Arc` once per generation change (`~5/frame` for `BUFFERS`,
+/// `< 1/s` for `LOOSE`) instead of taking cross-CCD `SRWLOCK`s ~150k/frame.
+static BUFFERS_SNAP: Mutex<Option<(u64, Arc<[BufSnapEntry]>)>> = Mutex::new(None);
+static LOOSE_SNAP: Mutex<Option<(u64, Arc<[LooseSnapEntry]>)>> = Mutex::new(None);
+
+/// Small per-thread MRU of exact validity intervals `(lo, hi, buf_end, idx)`
+/// inside [`TlsBufSnap::snap`]. Any query `(address, end)` with
+/// `lo <= address < hi && end <= buf_end` is guaranteed to resolve to
+/// `snap[idx]` identically to `snap_buf_find`, avoiding binary search,
+/// `FOUND` pollution, and cross-CCD `Arc::downgrade`/`Weak::drop` bounces on
+/// hot ring-buffer heaps.
+const HOT_BUFS: usize = 8;
+const HOT_EMPTY: (u64, u64, u64, usize) = (u64::MAX, 0, 0, 0);
+
+struct TlsBufSnap {
+    bgen: u64,
+    snap: Arc<[BufSnapEntry]>,
+    hot: [(u64, u64, u64, usize); HOT_BUFS],
+}
+
+thread_local! {
+    /// The last answers of [`lookup`] out of [`LOOSE`], by a hash of the ask:
+    /// the same loose windows and root views are asked about draw after draw
+    /// across recording threads (`BUFFERS` hits stay in [`TLS_BSNAP`]).
+    static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Thread-local handle to the latest [`BUFFERS_SNAP`] generation and its
+    /// [`HOT_BUFS`] validity-interval MRU.
+    static TLS_BSNAP: std::cell::RefCell<Option<TlsBufSnap>> = const { std::cell::RefCell::new(None) };
+    /// Thread-local handle to the latest [`LOOSE_SNAP`] generation.
+    static TLS_LSNAP: std::cell::RefCell<Option<(u64, Arc<[LooseSnapEntry]>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether [`FOUND`] and RCU snapshots are kept (`VICTORY_QUICK_FIND=0`: not).
 fn quick_find() -> bool {
     crate::toggled!("VICTORY_QUICK_FIND")
 }
@@ -8302,12 +8411,134 @@ fn found_at(address: u64, len: u64) -> usize {
     (h >> 54) as usize % FOUND_MOST
 }
 
+fn buffers_snap(want_bgen: u64) -> (u64, Arc<[BufSnapEntry]>) {
+    let mut guard = BUFFERS_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((g, ref snap)) = *guard
+        && g == want_bgen
+    {
+        return (g, snap.clone());
+    }
+    let map = buffers_read();
+    let cur_gen = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    if let Some((g, ref snap)) = *guard
+        && g == cur_gen
+    {
+        return (g, snap.clone());
+    }
+    let vec: Vec<BufSnapEntry> = map
+        .iter()
+        .map(|(&(start, res), e)| BufSnapEntry {
+            start,
+            res,
+            end: e.end,
+            shadow: e.shadow.as_ref().map(Arc::downgrade),
+        })
+        .collect();
+    drop(map);
+    let snap: Arc<[BufSnapEntry]> = vec.into();
+    *guard = Some((cur_gen, snap.clone()));
+    (cur_gen, snap)
+}
+
+fn loose_snap(want_lgen: u64) -> (u64, Arc<[LooseSnapEntry]>) {
+    let mut guard = LOOSE_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((g, ref snap)) = *guard
+        && g == want_lgen
+    {
+        return (g, snap.clone());
+    }
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let cur_gen = LOOSE_CHANGED.load(Ordering::SeqCst);
+    if let Some((g, ref snap)) = *guard
+        && g == cur_gen
+    {
+        return (g, snap.clone());
+    }
+    let vec: Vec<LooseSnapEntry> = map
+        .iter()
+        .map(|(&(start, len), s)| LooseSnapEntry {
+            start,
+            len,
+            shadow: Arc::downgrade(s),
+        })
+        .collect();
+    drop(map);
+    let snap: Arc<[LooseSnapEntry]> = vec.into();
+    *guard = Some((cur_gen, snap.clone()));
+    (cur_gen, snap)
+}
+
+/// Finds the innermost covering entry in `snap` identically to
+/// `BTreeMap::range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end)`,
+/// returning `(idx, lo, hi)` where any future query `(q_addr, q_end)` with
+/// `q_end > q_addr`, `lo <= q_addr < hi`, and `q_end <= snap[idx].end` is
+/// guaranteed to resolve to the same `idx`.
 #[inline]
-fn cell_at(cell_start: u64, win: u64) -> usize {
-    let shift = win.trailing_zeros();
-    let idx = cell_start >> shift;
-    let h = idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 55) as usize % CELL_MOST
+fn snap_buf_find_with_bounds(snap: &[BufSnapEntry], address: u64, end: u64) -> Option<(usize, u64, u64)> {
+    let pos = snap.partition_point(|e| e.start <= address);
+    let lo_idx = pos.saturating_sub(64);
+    let mut max_inner_end = 0u64;
+    for i in (lo_idx..pos).rev() {
+        let e = &snap[i];
+        if e.end >= end {
+            let last_start = snap[pos - 1].start;
+            let lo = e.start.max(max_inner_end).max(last_start);
+            let hi = snap.get(pos).map_or(u64::MAX, |n| n.start);
+            return Some((i, lo, hi));
+        }
+        if e.end > max_inner_end {
+            max_inner_end = e.end;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[inline]
+fn snap_buf_find(snap: &[BufSnapEntry], address: u64, end: u64) -> Option<&BufSnapEntry> {
+    let (idx, _, _) = snap_buf_find_with_bounds(snap, address, end)?;
+    Some(&snap[idx])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn snap_loose_find(
+    snap: &[LooseSnapEntry],
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    any: bool,
+    win: u64,
+    reach_bytes: u64,
+    use_tails: bool,
+    is_fine: bool,
+    use_take_longer: bool,
+) -> Option<&LooseSnapEntry> {
+    let (cell, _) = window_of(address, end, WINDOW);
+    let named = named_window(address, end, unsized_ask, win, reach_bytes);
+    let key = if unsized_ask && use_tails {
+        let lo = snap.partition_point(|e| e.start < cell);
+        let hi = lo + snap[lo..].partition_point(|e| e.start <= address);
+        let there = snap[lo..hi].iter().map(|e| (e.start, e.len));
+        longest_tail(there, address, end, reach_bytes).unwrap_or_else(|| tail_of(address, end, reach_bytes))
+    } else if any && (is_fine || use_take_longer) && !unsized_ask {
+        let lo = snap.partition_point(|e| e.start < cell);
+        let hi = lo + snap[lo..].partition_point(|e| e.start <= address);
+        let there = snap[lo..hi].iter().map(|e| (e.start, e.len));
+        let held = holder(there, address, end);
+        if !is_fine
+            && let Some(held) = held
+            && held != named
+            && snap.binary_search_by_key(&named, |e| (e.start, e.len)).is_err()
+        {
+            TAKEN[0].fetch_add(1, Ordering::Relaxed);
+            TAKEN[1].fetch_add(named.1, Ordering::Relaxed);
+        }
+        held.unwrap_or(named)
+    } else {
+        named
+    };
+    let idx = snap.binary_search_by_key(&key, |e| (e.start, e.len)).ok()?;
+    Some(&snap[idx])
 }
 
 #[inline]
@@ -8327,59 +8558,152 @@ fn note_loose_use(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
     if shadow.asked[1].load(Ordering::Relaxed) < end {
         shadow.asked[1].fetch_max(end, Ordering::Relaxed);
     }
-    if unsized_ask {
-        shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+    if unsized_ask && shadow.unsized_asks.load(Ordering::Relaxed) == 0 {
+        shadow.unsized_asks.store(1, Ordering::Relaxed);
     }
 }
 
-/// What this thread remembers of an ask, if nothing changed since.
-fn found(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Shadow>> {
+/// What this thread remembers of an ask, if nothing changed since, or via the
+/// lock-free flat RCU snapshots of `BUFFERS` and `LOOSE`.
+///
+/// Hot `BUFFERS` hits resolve directly from [`TLS_BSNAP`]'s [`HOT_BUFS`]
+/// validity-interval MRU without touching `LOOSE_CHANGED`, `FOUND`, or
+/// `remember()` (avoiding cross-CCD `Arc::downgrade`/`Weak::drop` bounces on
+/// shared ring-buffer heaps). `FOUND` caches `LOOSE` hits before falling back
+/// to binary searching `TLS_BSNAP` and `TLS_LSNAP`.
+fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Shadow>> {
+    enum BufRes {
+        Hit(u64, Arc<Shadow>),
+        Unmade,
+        Miss(u64),
+    }
     let bgen = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    // 1. O(1) hot-interval check inside `TLS_BSNAP` (covers dynamic ring buffers
+    //    even when every draw passes a unique offset inside the same heap).
+    let hot_res = TLS_BSNAP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let s = match &mut *slot {
+            Some(s) if s.bgen == bgen => s,
+            slot => {
+                let (sg, snap) = buffers_snap(bgen);
+                slot.insert(TlsBufSnap {
+                    bgen: sg,
+                    snap,
+                    hot: [HOT_EMPTY; HOT_BUFS],
+                })
+            }
+        };
+        for i in 0..HOT_BUFS {
+            let (lo, hi, buf_end, idx) = s.hot[i];
+            if address >= lo && address < hi && end <= buf_end {
+                if i != 0 {
+                    s.hot[..=i].rotate_right(1);
+                }
+                return match s.snap[idx].shadow.as_ref().and_then(std::sync::Weak::upgrade) {
+                    Some(shadow) => BufRes::Hit(s.bgen, shadow),
+                    None => BufRes::Unmade,
+                };
+            }
+        }
+        BufRes::Miss(s.bgen)
+    });
+    let snap_bgen = match hot_res {
+        BufRes::Hit(sg, shadow) => {
+            // Whoever takes the map to let a copy go finds it held now, or had
+            // counted before: then it is not handed out.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if BUFFERS_CHANGED.load(Ordering::SeqCst) == sg {
+                return Some(shadow);
+            }
+            return None;
+        }
+        BufRes::Unmade => return None,
+        BufRes::Miss(sg) => sg,
+    };
+
+    // 2. Per-thread `FOUND` cache for repeated `LOOSE` lookups (checked before
+    //    binary-searching `TLS_BSNAP` so hot loose views stay O(1)).
     let lgen = LOOSE_CHANGED.load(Ordering::SeqCst);
+    let want_any_loose = any && (fine() || take_longer()) && len > 1;
+    let lg_want = if want_any_loose { lgen | ANY_BIT } else { lgen };
     let hit = FOUND.with(|f| {
         let f = f.borrow();
         let (a, n, bg, lg, shadow) = f.get(found_at(address, len))?;
-        if *a == address && *n == len && *bg == bgen && (*lg == 0 || *lg == lgen) {
-            shadow.upgrade().map(|s| (s, *lg != 0))
+        if *a == address && *n == len && *bg == snap_bgen && *lg == lg_want {
+            shadow.upgrade()
         } else {
             None
         }
     });
-    if let Some((shadow, is_loose)) = hit {
-        // Whoever takes the map to let a copy go that nobody holds finds it held
-        // now, or had counted before: then it is not handed out.
+    if let Some(shadow) = hit {
         std::sync::atomic::fence(Ordering::SeqCst);
-        if BUFFERS_CHANGED.load(Ordering::SeqCst) == bgen
-            && (!is_loose || LOOSE_CHANGED.load(Ordering::SeqCst) == lgen)
+        if BUFFERS_CHANGED.load(Ordering::SeqCst) == snap_bgen
+            && LOOSE_CHANGED.load(Ordering::SeqCst) == lgen
         {
-            if is_loose {
-                note_loose_use(&shadow, address, end, len <= 1);
-            }
+            note_loose_use(&shadow, address, end, len <= 1);
             return Some(shadow);
         }
     }
-    if len > 1 && !(any && fine()) && !grow() && !fine() {
-        let win = window();
-        let cell_start = address & !(win - 1);
-        if end <= cell_start.saturating_add(win) {
-            let cell_hit = LOOSE_CELLS.with(|c| {
-                let c = c.borrow();
-                let (cs, w, bg, lg, shadow) = c.get(cell_at(cell_start, win))?;
-                if *cs == cell_start && *w == win && *bg == bgen && *lg == lgen {
-                    shadow.upgrade()
-                } else {
-                    None
+
+    // 3. Binary search flat RCU snapshot of `BUFFERS` and record its exact
+    //    validity interval in `hot` (never calling `remember()`).
+    let bres = TLS_BSNAP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(s) = slot.as_mut() else {
+            return BufRes::Miss(snap_bgen);
+        };
+        match snap_buf_find_with_bounds(&s.snap, address, end) {
+            Some((idx, lo, hi)) => {
+                let buf_end = s.snap[idx].end;
+                if lo < hi && lo < buf_end {
+                    s.hot.rotate_right(1);
+                    s.hot[0] = (lo, hi, buf_end, idx);
                 }
-            });
-            if let Some(shadow) = cell_hit {
-                std::sync::atomic::fence(Ordering::SeqCst);
-                if BUFFERS_CHANGED.load(Ordering::SeqCst) == bgen
-                    && LOOSE_CHANGED.load(Ordering::SeqCst) == lgen
-                {
-                    note_loose_use(&shadow, address, end, false);
-                    return Some(shadow);
+                match s.snap[idx].shadow.as_ref().and_then(std::sync::Weak::upgrade) {
+                    Some(shadow) => BufRes::Hit(s.bgen, shadow),
+                    None => BufRes::Unmade,
                 }
             }
+            None => BufRes::Miss(s.bgen),
+        }
+    });
+    let snap_bgen = match bres {
+        BufRes::Hit(sg, shadow) => {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if BUFFERS_CHANGED.load(Ordering::SeqCst) == sg {
+                return Some(shadow);
+            }
+            return None;
+        }
+        BufRes::Unmade => return None,
+        BufRes::Miss(sg) => sg,
+    };
+    if grow() {
+        return None;
+    }
+    // 4. Check lock-free flat RCU snapshot of `LOOSE`.
+    let lres = TLS_LSNAP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let cur_lgen = LOOSE_CHANGED.load(Ordering::SeqCst);
+        let (sg, snap) = match &mut *slot {
+            Some(entry) if entry.0 == cur_lgen => (entry.0, &entry.1),
+            slot => {
+                let entry = slot.insert(loose_snap(cur_lgen));
+                (entry.0, &entry.1)
+            }
+        };
+        snap_loose_find(snap, address, end, len <= 1, any, window(), reach(), tails(), fine(), take_longer())
+            .and_then(|e| e.shadow.upgrade().map(|s| (sg, s)))
+    });
+    if let Some((snap_lgen, shadow)) = lres {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if BUFFERS_CHANGED.load(Ordering::SeqCst) == snap_bgen
+            && LOOSE_CHANGED.load(Ordering::SeqCst) == snap_lgen
+        {
+            note_loose_use(&shadow, address, end, len <= 1);
+            let lg_store = if want_any_loose { snap_lgen | ANY_BIT } else { snap_lgen };
+            remember(address, len, snap_bgen, lg_store, &shadow);
+            return Some(shadow);
         }
     }
     None
@@ -8394,16 +8718,6 @@ fn remember(address: u64, len: u64, bgen: u64, lgen: u64, shadow: &Arc<Shadow>) 
             f.resize_with(FOUND_MOST, || (0, 0, 0, 0, std::sync::Weak::new()));
         }
         f[found_at(address, len)] = (address, len, bgen, lgen, Arc::downgrade(shadow));
-    });
-}
-
-fn remember_cell(cell_start: u64, win: u64, bgen: u64, lgen: u64, shadow: &Arc<Shadow>) {
-    LOOSE_CELLS.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.is_empty() {
-            c.resize_with(CELL_MOST, || (0, 0, 0, 0, std::sync::Weak::new()));
-        }
-        c[cell_at(cell_start, win)] = (cell_start, win, bgen, lgen, Arc::downgrade(shadow));
     });
 }
 
@@ -8430,7 +8744,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (which buffer a dropped program's root view names, and what a dispatch's root views touch for `VICTORY_BARRIER_STATS`).
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
+    buffers_read()
         .range(..=(address, usize::MAX))
         .rev()
         .take(64)
@@ -8571,45 +8885,24 @@ pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     let quick = quick_find();
-    if quick && let Some(shadow) = found(address, len, end, any) {
+    if quick && let Some(shadow) = found_lockfree(address, len, end, any) {
         return Some(shadow);
     }
-    let mut cache_cell: Option<(u64, u64, u64)> = None;
     let mut loose_bgen = 0u64;
     {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
-                if quick {
-                    // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), 0, shadow);
-                }
                 return Some(shadow.clone());
             }
             Some(_) => {}
             None => {
                 if quick {
-                    let bgen = BUFFERS_CHANGED.load(Ordering::SeqCst);
-                    loose_bgen = bgen;
-                    if len > 1 && !(any && fine()) && !grow() && !fine() {
-                        let win = window();
-                        let cell_start = address & !(win - 1);
-                        let cell_end = cell_start.saturating_add(win);
-                        if end <= cell_end
-                            && map.range((cell_start, 0)..(cell_end, 0)).next().is_none()
-                            && map
-                                .range(..(cell_start, 0))
-                                .rev()
-                                .take(64)
-                                .all(|(_, e)| e.end <= cell_start)
-                        {
-                            cache_cell = Some((cell_start, win, bgen));
-                        }
-                    }
+                    loose_bgen = BUFFERS_CHANGED.load(Ordering::SeqCst);
                 }
                 drop(map);
-                return loose_cached(address, len, end, len <= 1, any, loose_bgen, cache_cell);
+                return loose_cached(address, len, end, len <= 1, any, loose_bgen);
             }
         }
     }
@@ -8622,7 +8915,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose_cached(address, len, end, len <= 1, any, 0, None);
+        return loose_cached(address, len, end, len <= 1, any, 0);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -9109,7 +9402,6 @@ fn loose_cached(
     unsized_ask: bool,
     any: bool,
     bgen: u64,
-    cache_cell: Option<(u64, u64, u64)>,
 ) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = named_window(address, end, unsized_ask, window(), reach());
@@ -9118,12 +9410,25 @@ fn loose_cached(
     if grow() {
         return grown(address, end, unsized_ask, &note);
     }
+    let want_any_loose = any && (fine() || take_longer()) && !unsized_ask;
     // The window is there already (nearly always): readers share the lock.
-    if !(any && fine() && !unsized_ask) {
+    {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         let key = if unsized_ask && tails() {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
             longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
+        } else if want_any_loose {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            let held = holder(there, address, end);
+            if !fine()
+                && let Some(held) = held
+                && held != named
+                && !map.contains_key(&named)
+            {
+                TAKEN[0].fetch_add(1, Ordering::Relaxed);
+                TAKEN[1].fetch_add(named.1, Ordering::Relaxed);
+            }
+            held.unwrap_or(named)
         } else {
             named
         };
@@ -9131,15 +9436,8 @@ fn loose_cached(
             note(shadow);
             if bgen != 0 {
                 let lgen = LOOSE_CHANGED.load(Ordering::SeqCst);
-                if let Some((cs, win, cg)) = cache_cell
-                    && key == (cs, win)
-                    && shadow.start == cs
-                    && shadow.len == win
-                {
-                    remember_cell(cs, win, cg, lgen, shadow);
-                } else {
-                    remember(address, ask_len, bgen, lgen, shadow);
-                }
+                let lg = if want_any_loose { lgen | ANY_BIT } else { lgen };
+                remember(address, ask_len, bgen, lg, shadow);
             }
             return Some(shadow.clone());
         }
@@ -9148,7 +9446,7 @@ fn loose_cached(
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
-    } else if any && (fine() || take_longer()) && !unsized_ask {
+    } else if want_any_loose {
         // The windows that begin in the ask's cell at or below the ask (one
         // that begins in a cell below and reaches this far is passed over:
         // the ask then makes its own).
@@ -9168,17 +9466,10 @@ fn loose_cached(
     };
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
-        if bgen != 0 && !(any && fine()) {
+        if bgen != 0 {
             let lgen = LOOSE_CHANGED.load(Ordering::SeqCst);
-            if let Some((cs, win, cg)) = cache_cell
-                && (start, len) == (cs, win)
-                && shadow.start == cs
-                && shadow.len == win
-            {
-                remember_cell(cs, win, cg, lgen, shadow);
-            } else {
-                remember(address, ask_len, bgen, lgen, shadow);
-            }
+            let lg = if want_any_loose { lgen | ANY_BIT } else { lgen };
+            remember(address, ask_len, bgen, lg, shadow);
         }
         return Some(shadow.clone());
     }
@@ -10858,6 +11149,246 @@ mod arena_card_tests {
         assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
         assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
         assert!(!take_under(&windows, 1, 1 << 30));
+    }
+}
+
+#[cfg(test)]
+mod rcu_snap_tests {
+    use super::{
+        BufSnapEntry, Entry, HOT_BUFS, HOT_EMPTY, LooseSnapEntry, WINDOW, holder, longest_tail,
+        named_window, snap_buf_find, snap_buf_find_with_bounds, snap_loose_find, tail_of,
+        window_of,
+    };
+    use std::collections::BTreeMap;
+
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state
+    }
+
+    #[test]
+    fn snap_buf_find_matches_raw_btreemap_across_overlapping_buffers() {
+        let mut seed = 0x5EED_1234_5678_9ABCu64;
+        for trial in 0..40 {
+            let mut map: BTreeMap<(u64, usize), Entry> = BTreeMap::new();
+            map.insert((0, 0), Entry { end: 4096, shadow: None });
+            map.insert((100, 1), Entry { end: 1000, shadow: None });
+            map.insert((100, 2), Entry { end: 150, shadow: None });
+            if trial % 2 == 0 {
+                for i in 0..70u64 {
+                    let s = 2000 + i * 4;
+                    map.insert((s, i as usize + 10), Entry { end: s + 2, shadow: None });
+                }
+            }
+            for i in 0..50usize {
+                let s = (lcg(&mut seed) >> 32) % 3800;
+                let len = 1 + ((lcg(&mut seed) >> 32) % 600);
+                map.insert((s, 100 + i), Entry { end: s + len, shadow: None });
+            }
+            let snap: Vec<BufSnapEntry> = map
+                .iter()
+                .map(|(&(start, res), e)| BufSnapEntry {
+                    start,
+                    res,
+                    end: e.end,
+                    shadow: None,
+                })
+                .collect();
+            for _ in 0..1000 {
+                let addr = (lcg(&mut seed) >> 32) % 4100;
+                let len = 1 + ((lcg(&mut seed) >> 32) % 400);
+                let end = addr + len;
+                let expected = map
+                    .range(..=(addr, usize::MAX))
+                    .rev()
+                    .take(64)
+                    .find(|(_, e)| e.end >= end)
+                    .map(|(&(s, r), e)| (s, r, e.end));
+                let got = snap_buf_find(&snap, addr, end).map(|e| (e.start, e.res, e.end));
+                assert_eq!(got, expected, "trial {trial}: mismatch on [{addr}, {end})");
+            }
+        }
+    }
+
+    #[test]
+    fn snap_buf_hot_interval_cache_matches_raw_btreemap_across_overlapping_buffers() {
+        let mut seed = 0xD00D_F00D_9876_5432u64;
+        for trial in 0..40 {
+            let mut map: BTreeMap<(u64, usize), Entry> = BTreeMap::new();
+            // Outer giant heap plus nested, same-start, zero-len, and 64-deep inner buffers.
+            map.insert((0, 0), Entry { end: 10_000, shadow: None });
+            map.insert((100, 1), Entry { end: 1000, shadow: None });
+            map.insert((100, 2), Entry { end: 150, shadow: None });
+            map.insert((500, 3), Entry { end: 500, shadow: None });
+            if trial % 2 == 0 {
+                for i in 0..70u64 {
+                    let s = 2000 + i * 4;
+                    map.insert((s, i as usize + 10), Entry { end: s + 2, shadow: None });
+                }
+            }
+            for i in 0..60usize {
+                let s = (lcg(&mut seed) >> 32) % 9500;
+                let len = (lcg(&mut seed) >> 32) % 600;
+                map.insert((s, 100 + i), Entry { end: s + len, shadow: None });
+            }
+            let snap: Vec<BufSnapEntry> = map
+                .iter()
+                .map(|(&(start, res), e)| BufSnapEntry {
+                    start,
+                    res,
+                    end: e.end,
+                    shadow: None,
+                })
+                .collect();
+            let mut hot = [HOT_EMPTY; HOT_BUFS];
+            let mut hot_hits = 0usize;
+            for _ in 0..2000 {
+                let addr = (lcg(&mut seed) >> 32) % 10_200;
+                let len = 1 + ((lcg(&mut seed) >> 32) % 400);
+                let end = addr + len;
+                let expected = map
+                    .range(..=(addr, usize::MAX))
+                    .rev()
+                    .take(64)
+                    .find(|(_, e)| e.end >= end)
+                    .map(|(&(s, r), e)| (s, r, e.end));
+                let mut got_idx = None;
+                for i in 0..HOT_BUFS {
+                    let (lo, hi, buf_end, idx) = hot[i];
+                    if addr >= lo && addr < hi && end <= buf_end {
+                        if i != 0 {
+                            hot[..=i].rotate_right(1);
+                        }
+                        hot_hits += 1;
+                        got_idx = Some(idx);
+                        break;
+                    }
+                }
+                if got_idx.is_none()
+                    && let Some((idx, lo, hi)) = snap_buf_find_with_bounds(&snap, addr, end)
+                {
+                    let buf_end = snap[idx].end;
+                    if lo < hi && lo < buf_end {
+                        hot.rotate_right(1);
+                        hot[0] = (lo, hi, buf_end, idx);
+                    }
+                    got_idx = Some(idx);
+                }
+                let got = got_idx.map(|idx| {
+                    let e = &snap[idx];
+                    (e.start, e.res, e.end)
+                });
+                assert_eq!(got, expected, "trial {trial}: hot cache mismatch on [{addr}, {end})");
+            }
+            assert!(hot_hits > 0, "trial {trial}: expected hot interval cache hits");
+        }
+    }
+
+    #[test]
+    fn snap_loose_find_matches_raw_btreemap_across_fine_and_tail_modes() {
+        let mut seed = 0xCAFE_BABE_1357_2468u64;
+        let win = 1u64 << 20;
+        let reach_bytes = 2u64 << 20;
+        let step = 256u64 << 10;
+        for trial in 0..40 {
+            let mut map: BTreeMap<(u64, u64), ()> = BTreeMap::new();
+            for cell_idx in 1..=3u64 {
+                let cell = WINDOW * cell_idx;
+                for _ in 0..8 {
+                    let s = cell + (((lcg(&mut seed) >> 32) % 16) * step);
+                    let l = (1 + ((lcg(&mut seed) >> 32) % 24)) * step;
+                    map.insert((s, l), ());
+                }
+                map.insert((cell, win), ());
+                map.insert((cell + win, win), ());
+                map.insert((cell, WINDOW + reach_bytes), ());
+            }
+            let snap: Vec<LooseSnapEntry> = map
+                .keys()
+                .map(|&(start, len)| LooseSnapEntry {
+                    start,
+                    len,
+                    shadow: std::sync::Weak::new(),
+                })
+                .collect();
+            for _ in 0..500 {
+                let addr = WINDOW + ((lcg(&mut seed) >> 32) % (WINDOW * 3));
+                let unsized_ask = (lcg(&mut seed) & 3) == 0;
+                let any = (lcg(&mut seed) & 1) == 0;
+                let len = if unsized_ask { 1 } else { 64 + ((lcg(&mut seed) >> 32) % (2 << 20)) };
+                let end = addr + len;
+                let (cell, _) = window_of(addr, end, WINDOW);
+                let named = named_window(addr, end, unsized_ask, win, reach_bytes);
+                let expected_key = if unsized_ask {
+                    let there = map.range((cell, 0)..=(addr, u64::MAX)).map(|(&k, _)| k);
+                    longest_tail(there, addr, end, reach_bytes).unwrap_or_else(|| tail_of(addr, end, reach_bytes))
+                } else if any {
+                    let there = map.range((cell, 0)..=(addr, u64::MAX)).map(|(&k, _)| k);
+                    holder(there, addr, end).unwrap_or(named)
+                } else {
+                    named
+                };
+                let expected = map.contains_key(&expected_key).then_some(expected_key);
+                let got = snap_loose_find(&snap, addr, end, unsized_ask, any, win, reach_bytes, true, true, false)
+                    .map(|e| (e.start, e.len));
+                assert_eq!(got, expected, "trial {trial}: mismatch on [{addr:#x}, {end:#x}) unsized={unsized_ask} any={any}");
+            }
+        }
+    }
+
+    #[test]
+    fn take_landed_single_pass_matches_changed_and_unchanged_pages() {
+        use super::{KERNEL_PAGE, Shadow};
+
+        // Allocate 4 page-aligned 4 KiB pages for title memory and held CPU mirror.
+        const PAGES: usize = 4;
+        const BYTES: usize = PAGES * KERNEL_PAGE;
+        let layout = std::alloc::Layout::from_size_align(BYTES, KERNEL_PAGE).unwrap();
+        // SAFETY: non-zero aligned allocations, freed at end of test.
+        let (title_ptr, held_ptr) = unsafe {
+            let t = std::alloc::alloc_zeroed(layout);
+            let h = std::alloc::alloc_zeroed(layout);
+            assert!(!t.is_null() && !h.is_null());
+            (t, h)
+        };
+        // SAFETY: owned `BYTES` slices.
+        let (title, held) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(title_ptr, BYTES),
+                std::slice::from_raw_parts_mut(held_ptr, BYTES),
+            )
+        };
+        for i in 0..BYTES {
+            let v = ((i * 131 + 17) & 0xff) as u8;
+            title[i] = v;
+            held[i] = v;
+        }
+        // Page 0: unchanged echo. Page 1: 1 byte changed near the end.
+        // Page 2: unchanged echo. Page 3: first byte changed.
+        title[KERNEL_PAGE + KERNEL_PAGE - 3] ^= 0x5a;
+        title[3 * KERNEL_PAGE] ^= 0xa5;
+
+        let shadow = Shadow::unbacked(title_ptr as u64, held_ptr, BYTES as u64, true);
+        shadow.note_landing(0, BYTES);
+        let moved = shadow.take_landed(title_ptr as usize, title_ptr as usize + BYTES);
+        assert_eq!(moved, BYTES);
+        assert_eq!(held, title);
+        let dirty = shadow.card_dirty_now();
+        assert_eq!(dirty, vec![(KERNEL_PAGE, 2 * KERNEL_PAGE), (3 * KERNEL_PAGE, 4 * KERNEL_PAGE)]);
+
+        // Partial unaligned slice fallback path (not full KERNEL_PAGE):
+        title[100] ^= 0xff;
+        shadow.note_landing(0, KERNEL_PAGE);
+        let partial = shadow.take_landed(title_ptr as usize + 64, title_ptr as usize + 256);
+        assert_eq!(partial, 192);
+        assert_eq!(held[100], title[100]);
+
+        drop(shadow);
+        // SAFETY: matches allocations above.
+        unsafe {
+            std::alloc::dealloc(title_ptr, layout);
+            std::alloc::dealloc(held_ptr, layout);
+        }
     }
 }
 

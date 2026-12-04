@@ -783,7 +783,10 @@ pub(crate) fn sync_heaps() {
                     let whole =
                         unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
                     out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        out.views += u64::from(crate::watch::guarded(from, to));
+                    }
                     out.bytes += (to - from) as u64;
                     out.looked += count;
                     out.short += u64::from(!whole);
@@ -804,7 +807,10 @@ pub(crate) fn sync_heaps() {
                     // the guards.)
                     if !hooked {
                         out.pages += 1;
-                        out.views += u64::from(crate::watch::guarded(from, to));
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            out.views += u64::from(crate::watch::guarded(from, to));
+                        }
                     }
                     out.bytes += (to - from) as u64;
                     let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
