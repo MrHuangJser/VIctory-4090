@@ -407,22 +407,9 @@ pub(crate) fn has_twin(this: This) -> bool {
     if this.is_null() {
         return false;
     }
-    if !lazy_twins() {
-        // Made at the first question, so no sync into the twin is skipped
-        // (a twin made later started from stale content: block artifacts).
-        return ensure_twin(this).is_some();
-    }
-    let r = resource(this);
-    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    made.as_ref().is_some_and(|(_, twin)| twin.is_some())
-}
-
-/// `VICTORY_LAZY_TWINS=1`: a depth texture's colour twin is made only when a
-/// view first needs it, and syncs into it are skipped until then.
-#[cfg(windows)]
-fn lazy_twins() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TWINS").is_some_and(|v| v == "1"))
+    // Made at the first question, so no sync into the twin is skipped
+    // (a twin made later started from stale content: block artifacts).
+    ensure_twin(this).is_some()
 }
 
 /// Ensures title texture `this`'s depth-UAV colour twin is allocated if eligible.
@@ -513,22 +500,12 @@ fn twin_texture(
     if desc.dimension == BUFFER || desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED {
         return None;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_none_or(|v| v != "0")) {
-        return None;
-    }
     // R32G8X24 and R24G8 typeless: depth with a stencil plane, whose twin
     // is R8 typeless.
     const WITH_STENCIL: [u32; 2] = [19, 44];
     const R8_TYPELESS: u32 = 60;
     let typeless = family(pc_format(desc.format));
     let stencil = WITH_STENCIL.contains(&typeless);
-    static STENCIL_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let stencil_only = *STENCIL_ONLY
-        .get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_some_and(|v| v == "stencil"));
-    if !stencil && stencil_only {
-        return None;
-    }
     if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
         TWINS[1].fetch_add(1, Relaxed);
         return None;
@@ -599,10 +576,7 @@ fn twin_texture(
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
     // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
-    static NO_PLANE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let no_plane = *NO_PLANE
-        .get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_some_and(|v| v == "nodepth"));
-    let plane = if stencil && !no_plane {
+    let plane = if stencil {
         d.format = if (118..=120).contains(&desc.format) {
             53
         } else {
@@ -1423,10 +1397,7 @@ struct Hosted {
 /// bytes.
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
-    })
+    !crate::tiles::wanted()
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1546,7 +1517,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     // view's resource went black when the face came closer; ScarlettPort,
     // 2026-11-27). Kept; the copies into it make it whole first
     // (`crate::list`, [`placed_twins`]).
-    if placed_copied() && crate::texture::host_wrote(this as usize) {
+    if crate::texture::host_wrote(this as usize) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1659,22 +1630,15 @@ pub(crate) fn is_aliased(this: This) -> bool {
 #[cfg(windows)]
 fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
     use std::sync::atomic::Ordering::Relaxed;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if this.is_null()
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "0"))
-    {
+    if this.is_null() {
         return None;
     }
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole =
-        *WHOLE.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "1"));
     let r = resource(this);
     // A level count of 0 asks for a full chain: not counted here.
     let one = |d: &ResourceDesc| {
         d.dimension != BUFFER
             && d.mip_levels >= 1
             && d.depth_or_array_size >= 1
-            && (whole || (d.mip_levels == 1 && d.depth_or_array_size == 1))
             && d.sample_count <= 1
     };
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
@@ -1771,15 +1735,6 @@ fn placed_inside_target(address: u64, this: This) {
     }
 }
 
-/// Whether host copies are made on first use. On by default;
-/// `VICTORY_LAZY_TEXTURES=0` makes each when the title creates its texture,
-/// as before.
-#[cfg(windows)]
-fn lazy() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TEXTURES").is_none_or(|v| v != "0"))
-}
-
 /// Whether a texture described by `desc` takes its contents from title
 /// memory: one the host neither renders to nor writes (no target, depth or
 /// unordered access flag). Its host copy can be made again from that
@@ -1868,7 +1823,7 @@ pub(crate) fn made_with_its_view(this: This) -> bool {
 /// (`crate::descriptor::make_waiting`).
 #[cfg(windows)]
 pub(crate) fn host_waits(this: This) -> bool {
-    if this.is_null() || !lazy() {
+    if this.is_null() {
         return false;
     }
     let r = resource(this);
@@ -1884,16 +1839,10 @@ pub(crate) fn host_waits(this: This) -> bool {
 static SHARED_ALIASES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, Vec<usize>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// Whether `R32_UINT`/`R32_TYPELESS` UAV textures are created with D3D12 relaxed
+/// `R32_UINT`/`R32_TYPELESS` UAV textures are created with D3D12 relaxed
 /// format casting (`DXGI_FORMAT_R9G9B9E5_SHAREDEXP`) so placed `R9G9B9E5` aliases
-/// share the source resource zero-copy instead of bouncing through a staging buffer
-/// (`VICTORY_CASTABLE_ALIAS=0` disables). (Ported from `dakisback2/VIctory-Nvidia-Linux` `1266f92`.)
-#[cfg(windows)]
-fn castable_alias_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CASTABLE_ALIAS").is_none_or(|v| v != "0"))
-}
-
+/// share the source resource zero-copy instead of bouncing through a staging buffer.
+/// (Ported from `dakisback2/VIctory-Nvidia-Linux` `1266f92`.)
 #[cfg(windows)]
 fn castable_alias_format(source_format: u32, placed_format: u32) -> bool {
     const R32_TYPELESS: u32 = 39;
@@ -1960,7 +1909,6 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     // `HostTexture` directly instead of allocating a duplicate texture and
     // copying every subresource through a staging buffer.
     if r.host.placed.load(Relaxed)
-        && castable_alias_enabled()
         && let Some(source) = alias_of(this)
         && castable_alias_format(resource(source.get()).desc.format, r.desc.format)
         && let Some((src_copy, _)) = hosted(source.get(), true)
@@ -3038,16 +2986,11 @@ fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
-/// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     let flush = FLUSH_ASKED.swap(0, Relaxed);
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
-        return;
-    }
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
@@ -3108,7 +3051,7 @@ pub(crate) fn let_go_idle() {
     // 4.4 GB at most, three quarters held by nothing and idle 30 s and more,
     // while the sweep let go older copies still mapped and 9,224 of those were
     // made and uploaded again). A part of the table at each look.
-    if sweep_unmapped_on() {
+    {
         const PART: usize = 8192;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (mut looked, mut next) = (0, 0);
@@ -3173,15 +3116,12 @@ pub(crate) fn let_go_idle() {
         by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
-    // each look, the next one at the next: a play has over 100,000
-    // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
+    // each look, the next one at the next: a play has over 100,000.
     const PART: usize = 8192;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
-    } else if flush != 0 || whole || (idle_ms < 60_000 && !unmapped_only) {
+    } else if flush != 0 || (idle_ms < 60_000 && !unmapped_only) {
         usize::MAX
     } else {
         PART
@@ -3766,14 +3706,6 @@ pub(crate) static STREAMED_OUT: [std::sync::atomic::AtomicU64; 2] = [const { std
 const STREAMED_OUT_IDLE_MS: u64 = 6_000;
 
 /// Whether [`let_go_idle`] lets go of copies of streamed-out textures first,
-/// whatever the card's use (`VICTORY_SWEEP_UNMAPPED=0`: not, as before: by age
-/// alone and only past the line).
-#[cfg(windows)]
-fn sweep_unmapped_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_UNMAPPED").is_none_or(|v| v != "0"))
-}
-
 /// Whether a host copy is one to look at for [`let_go_idle`]'s first part,
 /// before its memory is asked about and its holders counted: of a placed
 /// texture the title fills, asked for once (`used` not 0) and not for a
@@ -4247,7 +4179,6 @@ fn host_texture_as(
     const R32_UINT: u32 = 42;
     if !reserved
         && host.relaxed_format_casting()
-        && castable_alias_enabled()
         && d.sample_count <= 1
         && d.flags & DEPTH == 0
         && d.flags & UNORDERED != 0
@@ -4553,9 +4484,6 @@ fn hand_out_resource(
             {
                 detach_shared_aliases(&detached);
             }
-        }
-        if !lazy() {
-            let _ = hosted(at as This, true);
         }
     }
     #[cfg(windows)]
@@ -4918,15 +4846,6 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether views placed over a title texture the host copied into read
-/// that texture, and copies into it reach the views placed there before
-/// (`VICTORY_PLACED_COPIED=0`: no, as before). Ported from ScarlettPort.
-#[cfg(windows)]
-pub(crate) fn placed_copied() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_COPIED").is_none_or(|v| v != "0"))
-}
-
 /// The resources [`texture_at`] made for views placed where title texture
 /// `this` lies, before the host copied into `this`, laid out alike: the same
 /// width, height and layers, the same bytes per element or block, and no
@@ -4938,7 +4857,7 @@ pub(crate) fn placed_copied() -> bool {
 /// console those are the same bytes.
 #[cfg(windows)]
 pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
-    if this.is_null() || !placed_copied() {
+    if this.is_null() {
         return Vec::new();
     }
     let Some((at, d)) = texture_memory(this) else {
@@ -4971,30 +4890,18 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // its stack held, and two views of one texture that differed only in
     // them each got a resource and a host copy of their own, on a card
     // that fills at world entry. They are not part of what a texture is.
-    // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Only the diagnostics-only filler-twins tracking below reads `raw`;
     // the functional cache key is `key` alone.
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let mut key = *desc;
-    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
-        key[1] = 0;
-        key[13] = 0;
-    }
+    key[1] = 0;
+    key[13] = 0;
     let desc = &key;
     // A title texture at that address that the host copied into, laid out
     // alike, is what the view reads: on the console the copy wrote this very
-    // memory. A resource of our own for the view was filled from title
-    // memory, which the copy never reached (`VICTORY_PLACED_COPIED=0`: as
-    // before). The decoration bake copies a character's make-up, stubble and
-    // beard into a new 256x256 BC7 texture, and the face samples it through
-    // such a view: the face showed zeros (no beard, no make-up) or another
-    // texture's bytes, a different face in every launch (ScarlettPort,
-    // 2026-11-27; VIctory-NVIDIA, the boat man's beard, 2026-11-28).
-    if placed_copied()
-        && let Some(written) = crate::texture::host_written_like(address, desc)
-    {
+    // memory.
+    if let Some(written) = crate::texture::host_written_like(address, desc) {
         return Some(written);
     }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
@@ -5055,9 +4962,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     drop(map);
     // Over a texture the host copied into, of another block format: its
     // levels from that texture, not from title memory.
-    if placed_copied()
-        && let Some(source) = crate::texture::host_written_block_like(address, desc)
-    {
+    if let Some(source) = crate::texture::host_written_block_like(address, desc) {
         crate::texture::seed_later(out as This, source);
     }
     crate::texture::placed_in_host_written(address, desc);

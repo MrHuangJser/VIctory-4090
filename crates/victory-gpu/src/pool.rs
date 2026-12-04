@@ -56,7 +56,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, !pressure) };
-    let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
+    let texture_limit = limit;
     SPARES.store(texture_limit, Ordering::Relaxed);
     let critical = crate::residency::critical_commit();
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
@@ -99,12 +99,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-/// Caps empty texture blocks by the DXGI budget only with VICTORY_SPARE_SCALE=1.
-fn spare_scale() -> bool {
-    static SCALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SCALE.get_or_init(|| std::env::var_os("VICTORY_SPARE_SCALE").is_some_and(|v| v == "1"))
-}
-
+#[cfg(test)]
 fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {
     match (memory, ripe_ahead) {
         (Some([budget, ..]), Some(ripe_ahead)) => {
@@ -190,17 +185,6 @@ const DEFAULT_RIPE_BLOCKS: usize = 12;
 /// every upload made a committed upload buffer of its own in system memory and
 /// waited for it to be resident: on a 16 GB PC 157,000-175,000 residency waits
 /// (52 s) against 31,000 (25 s) in the same room, 34.6 s of making staging
-/// buffers against 0.3 s, and 18,000-21,000 hard faults a second against 2,600
-/// (runs t1, t2, t4, 2026-11-29). The staging pool's pieces are only buffers;
-/// the aliasing of textures cut from blocks stays with [`on`].
-pub(crate) fn staging_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_STAGING_POOL").as_deref() {
-        Ok("0") => on(),
-        _ => true,
-    })
-}
-
 /// How many blocks of textures are made ahead, so that one has been there
 /// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
 /// 0: none, and new blocks are used at once, as before).
@@ -400,12 +384,9 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        // The fullest block with room first ([`fullest_first`]), else the
-        // first one with room.
+        // The fullest block with room first.
         let mut order: Vec<usize> = (0..self.blocks.len()).collect();
-        if fullest_first() {
-            order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
-        }
+        order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
         for i in order {
             if let Some(block) = self.blocks[i].as_mut()
                 && ripe.is(block)
@@ -570,14 +551,6 @@ impl<B: Clone> Pool<B> {
 /// (`VICTORY_POOL_FULLEST=0`: from the first one, as before). Cut from the
 /// first one, new textures filled the holes old ones left in every block, so
 /// that a block was seldom empty and let go: in run f-s1 the texture blocks
-/// held 9.3 GB with 0.6 to 1.9 GB of them free. Cut from the fullest, the
-/// sparse ones empty as their textures go and are let go
-/// ([`Pool::reclaim`]).
-fn fullest_first() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_none_or(|v| v != "0"))
-}
-
 /// A pool's blocks at one moment: how many there are and how many of them
 /// are empty; the bytes free in them now, in how many ranges, the largest of
 /// those, and the bytes in ranges of 1 MiB and more; the bytes of pieces
@@ -613,14 +586,6 @@ static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 /// black from their first frame, every time, and no line in the log. A probe
 /// on the card (RTX 4070 Ti SUPER) placed ten kinds of the title's small
 /// textures side by side at 4 KiB, eight of a kind and one of each, and all
-/// kept their own bytes: the card lays them out where they were placed. What is left is a small texture in the same 64 KiB of a
-/// block as a texture of 64 KiB multiples (the card maps a block's memory
-/// in pages of one size or the other); apart, none is.
-fn small_apart() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL_APART").is_none_or(|v| v != "0"))
-}
-
 /// The pool a texture of `alignment` is cut from, and whether it is the
 /// one of small textures.
 fn pool_for(alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, bool) {
@@ -941,9 +906,6 @@ impl Drop for StagingPiece {
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
-    if !staging_on() {
-        return None;
-    }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     let (piece, memory, again) = take_from_with_growth(&STAGING, bytes, 512, || Ripe::ALL, || {
@@ -1277,7 +1239,7 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    let (pool, _) = pool_for(info.Alignment.max(1), small_apart());
+    let (pool, _) = pool_for(info.Alignment.max(1), true);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
         let desc = D3D12_HEAP_DESC {

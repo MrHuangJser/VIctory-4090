@@ -55,11 +55,6 @@ enum Kind {
     Heap(Vec<u8>),
 }
 
-fn low() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_LOW").is_none_or(|v| v != "0"))
-}
-
 /// The first place of `n` free blocks side by side.
 fn gap(ends: &[usize], n: usize) -> Option<usize> {
     let mut free = 0;
@@ -281,9 +276,6 @@ impl Upload {
     }
 
     pub(crate) fn new(len: usize) -> Option<Upload> {
-        if !low() {
-            return Self::from_heap(len);
-        }
         let n = len.max(1).div_ceil(BLOCK);
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
         let found = arenas.iter().enumerate().find_map(|(a, arena)| Some((a, gap(&arena.ends, n)?)));

@@ -52,18 +52,10 @@ pub(crate) struct Pending {
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
-    /// A skinned mesh ([`GraphicsState::skinned`]): a person's skin, hair,
-    /// or body, waited for like a pass over the screen ([`character_wait`]).
-    character: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
-    /// A compute program known to take seconds to make ([`long_compute`]).
-    long: bool,
-    /// The last title frame a draw asked for it and found it not made
-    /// ([`newest`]).
-    asked_frame: AtomicU64,
     /// The worker thread making it now (its Windows thread id, and `1 << 32`
     /// for a worker of passes over the screen alone; 0: none), and how many
     /// draws are waiting for it this moment ([`boost`]).
@@ -79,22 +71,12 @@ pub(crate) struct Pending {
     /// The first frame whose draw of this pass over the screen was dropped
     /// after the whole wait (`u64::MAX`: none, or already drawn since).
     screen_dropped: AtomicU64,
-    /// Draws dropped while it was not made yet ([`most_dropped`]).
-    dropped_draws: AtomicU64,
-    /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
-    ran_out: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
     shaders
         .iter()
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
-}
-
-/// The compute programs that take 7 to 30 s each to make on a cold cache,
-/// before the slow list knows any of them ([`compute_first`]).
-fn long_compute(shaders: &[Arc<Shader>]) -> bool {
-    named(shaders, b"CS_RaytracingResolve") || named(shaders, b"CS_GatherRaymarchedLocalLights")
 }
 
 /// Compute shader classes that only feed or walk ray-tracing structures and
@@ -347,31 +329,18 @@ impl Pending {
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
-        let character = character_wait() && graphics.as_ref().is_some_and(|g| g.skinned());
-        if character {
-            let n = CHARACTERS.fetch_add(1, Ordering::Relaxed) + 1;
-            if n.is_power_of_two() {
-                tracing::info!(n, "skinned pipelines, waited for as passes over the screen (VICTORY_CHARACTER_WAIT)");
-            }
-        }
         let left_out = left_out(&shaders, dead_rt);
-        let long = long_compute(&shaders);
         Pending {
             screen,
-            character,
             scene_input,
             left_out,
-            long,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             was_unasked: AtomicBool::new(false),
             was_early_compute: AtomicBool::new(false),
-            asked_frame: AtomicU64::new(0),
             screen_dropped: AtomicU64::new(u64::MAX),
-            dropped_draws: AtomicU64::new(0),
-            ran_out: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -389,7 +358,7 @@ impl Pending {
     /// Whether it goes to the screen list and waits up to the screen's
     /// budget.
     fn waits_as_screen(&self) -> bool {
-        (self.screen || self.character) && screens_first()
+        self.screen && screens_first()
     }
 
     fn make(&self) {
@@ -533,30 +502,6 @@ fn screens_first() -> bool {
     !screen_budget().is_zero()
 }
 
-/// `VICTORY_CHARACTER_WAIT=1`: draws of skinned meshes wait for their
-/// pipeline as passes over the screen do, instead of being dropped past the
-/// frame's budget. On a cold library a character's body was missing for
-/// seconds while its pipeline was made. Off: they wait as other draws, as
-/// before.
-fn character_wait() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CHARACTER_WAIT").is_some_and(|v| v == "1"))
-}
-
-/// Skinned pipelines seen ([`character_wait`]).
-static CHARACTERS: AtomicU64 = AtomicU64::new(0);
-
-/// `VICTORY_SCREEN_EARLY=1`: a pass over the screen goes in the screen list
-/// when the title creates it, not only once a draw asks for it, so it is not
-/// queued behind the slow list or behind the requests of other draws. Screen
-/// passes had sat 104 s in the queue behind about 2,100 slow-list creates,
-/// their waits ran out 10 s at a time, and the title's 30 s watchdog killed
-/// it. Off by default.
-fn screen_early() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_EARLY").is_some_and(|v| v == "1"))
-}
-
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -588,12 +533,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         let frame = crate::frame::current();
-        p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if !p.retry_waits() {
-            if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+            if p.graphics.is_none() && compute_room(frame) {
                 // Made here, or waited for while a worker makes it.
                 let began = Instant::now();
                 p.make();
@@ -601,9 +545,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             } else {
                 let frame = crate::frame::current();
                 wait(p, frame);
-                if p.graphics.is_some() && p.made.get().is_none() {
-                    p.dropped_draws.fetch_add(1, Ordering::Relaxed);
-                }
                 if p.made.get().is_none() {
                     dropped(p, frame);
                 }
@@ -651,10 +592,6 @@ struct Dropped {
 }
 
 fn dropped(p: &Arc<Pending>, frame: u64) {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_DROP_LOG").is_none_or(|v| v != "0")) {
-        return;
-    }
     static DROPPED: Mutex<Option<Dropped>> = Mutex::new(None);
     let mut d = DROPPED.lock().unwrap_or_else(|e| e.into_inner());
     let d = d.get_or_insert_with(Dropped::default);
@@ -750,11 +687,6 @@ fn compute_spent(frame: u64, took: Duration) {
     }
 }
 
-fn compute_waits() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
-}
-
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
@@ -763,13 +695,6 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     }
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
-}
-
-/// `VICTORY_PIPELINE_PREFETCH=0`: the early list's pipelines are started only
-/// when the title creates them, as before.
-fn prefetch_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_PREFETCH").is_none_or(|v| v != "0"))
 }
 
 /// The early list's pipelines by key, made ready from the book of known
@@ -787,7 +712,7 @@ static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>
 /// (RTX 3060). Started from the book at the title's first pipeline, they
 /// are loaded during the logos and the menu.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
-    if !prefetch_on() || !super::library::wanted_early(&p.key) {
+    if !super::library::wanted_early(&p.key) {
         return Arc::new(p);
     }
     let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
@@ -798,9 +723,6 @@ pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
 /// from the book and started (once, on a thread of their own).
 fn prefetch() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if !prefetch_on() {
-        return;
-    }
     ONCE.call_once(|| {
         let Some(dir) = super::library::folder() else { return };
         let _ = std::thread::Builder::new().name("victory-pipeline-prefetch".into()).spawn(move || {
@@ -821,7 +743,7 @@ fn prefetch() {
                 described,
                 started,
                 ms = began.elapsed().as_millis() as u64,
-                "the early list's pipelines started from the book (VICTORY_PIPELINE_PREFETCH=0: not)"
+                "the early list's pipelines started from the book"
             );
         });
     });
@@ -839,42 +761,14 @@ fn early_start(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    let screen = p.screen && screens_first() && screen_early();
-    if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
+    if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
 }
 
-/// Whether the frame's budget is one for all threads together: a thread
-/// that waits takes what is left of it and gives back what it did not
-/// use. Counted only when a wait had ended, the budget was one per thread:
-/// each of the title's five recording threads began its first wait of a
-/// frame with nothing counted yet and waited the whole half second, 2.5 s
-/// of waiting in every frame in which pipelines were being made (runs
-/// 34-49: "2504 ms waiting for pipelines" in each such frame).
-/// On by default; `VICTORY_PIPELINE_WAIT_SHARED=0` counts as before.
-fn shared_budget() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
-}
-
 /// Workers raised to the title's priority for a waiting draw, since the start.
 static BOOSTED: AtomicU64 = AtomicU64::new(0);
-
-/// Whether the worker making a pipeline a draw waits for runs at the title's
-/// own priority while the draw waits. Workers run at the lowest priority
-/// (`VICTORY_PIPELINE_LOWEST`), below every title thread: at world entry the
-/// title keeps every core busy, and a recording thread waiting for a
-/// pipeline (up to `VICTORY_PIPELINE_WAIT_MS` of its frame) can stall behind
-/// a starved worker for what a library load does in milliseconds. The waiting
-/// thread does nothing meanwhile, so the worker takes its share; the priority
-/// goes back when the wait ends, or at the worker's next pipeline. On by
-/// default; `VICTORY_PIPELINE_BOOST=0`: as before.
-fn boosting() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOST").is_none_or(|v| v != "0"))
-}
 
 /// A worker's own priority between boosts.
 fn base_priority(screens_only: bool) -> i32 {
@@ -890,9 +784,6 @@ fn boost(p: &Pending, up: bool) {
     use windows_sys::Win32::System::Threading::{
         OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION,
     };
-    if !boosting() {
-        return;
-    }
     let maker = p.maker.load(Ordering::SeqCst);
     if maker == 0 {
         return;
@@ -972,52 +863,18 @@ fn held_room() -> Option<Duration> {
 }
 
 /// Whether a draw waits only for a pipeline a worker can make now: one
-/// being made, or one queued while a worker is free. On a cold driver cache
-/// the world's first 25 s had every worker in a driver compile of about
-/// 10 s, 250 requested pipelines queued behind them, and each new one met
-/// took the frame's whole 500 ms before its draws were dropped: 2 to 3 fps.
-/// Its draws are dropped from the first frame on, as they were after the
-/// wait. Passes over the screen keep waiting.
-/// `VICTORY_PIPELINE_WAIT_FREE=1`: on. Off by default.
-fn wait_free_only() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_FREE").is_some_and(|v| v == "1"))
-}
-
-/// Whether a pass over the screen whose wait ran out once is not waited for
-/// again: its draws are dropped until a worker has made it, as other draws'
-/// are past their budget. In one run's world loading every screen wait that
-/// reached the 10 s budget ended without the pipeline (55 waits, 550 s) and
-/// 34 of the 43 waits after such a one ran out again, while every wait under
-/// 5 s got its pipeline. `VICTORY_SCREEN_WAIT_ONCE=1`; off by default.
-fn screen_wait_once() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_ONCE").is_some_and(|v| v == "1"))
-}
-
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.waits_as_screen();
-    if screen && p.ran_out.load(Ordering::Relaxed) {
-        return;
-    }
     let budget = if screen { screen_budget() } else { wait_budget() };
     let room = held_room();
     if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
-        return;
-    }
-    if !screen
-        && wait_free_only()
-        && p.queue_state.load(Ordering::Relaxed) != MAKING
-        && GENERAL_BUSY.load(Ordering::Relaxed) >= GENERAL_WORKERS.load(Ordering::Relaxed)
-    {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
-    let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
@@ -1026,9 +883,7 @@ fn wait(p: &Pending, frame: u64) {
         let left = budget
             .saturating_sub(spent.1)
             .min(room.unwrap_or(Duration::MAX));
-        if shared {
-            spent.1 += left;
-        }
+        spent.1 += left;
         left
     };
     if left.is_zero() {
@@ -1055,24 +910,12 @@ fn wait(p: &Pending, frame: u64) {
         boost(p, false);
     }
     let waited = started.elapsed().min(left);
-    if screen
-        && screen_wait_once()
-        && p.made.get().is_none()
-        && !p.ran_out.swap(true, Ordering::Relaxed)
-    {
-        tracing::info!(
-            ms = waited.as_millis() as u64,
-            shaders = ?p.shaders,
-            "a pass over the screen ran out its wait: later frames draw without it until it is made (VICTORY_SCREEN_WAIT_ONCE)"
-        );
-    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
             made = p.made.get().is_some(),
             frame,
             formats = ?target_formats(p),
-            character = p.character,
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
@@ -1084,11 +927,7 @@ fn wait(p: &Pending, frame: u64) {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
         if spent.0 == frame {
-            if shared {
-                spent.1 = spent.1.saturating_sub(left - waited);
-            } else {
-                spent.1 += waited;
-            }
+            spent.1 = spent.1.saturating_sub(left - waited);
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -1215,24 +1054,7 @@ fn quiet_limit(asked: Option<&str>, workers: usize, slow: usize) -> usize {
     }
 }
 
-/// `VICTORY_PIPELINE_SLOW_FIRST=1`: the slow list's longest first (by the
-/// longest each took before), and those of [`LONG_MS`] or more made at
-/// normal priority, so one that takes minutes to translate is not started
-/// last. Off by default: in the order queued.
-fn longest_first() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_SLOW_FIRST").is_some_and(|v| v == "1"))
-}
-
 const LONG_MS: u64 = 10_000;
-
-/// The unclaimed entry of `list` that took longest by `ms` (the first among
-/// equals); claimed ones are dropped from it.
-fn longest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Option<Arc<Pending>> {
-    list.retain(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
-    let at = (0..list.len()).max_by_key(|&i| (ms(&list[i].key), std::cmp::Reverse(i)))?;
-    list.remove(at)
-}
 
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
@@ -1253,8 +1075,6 @@ struct Queue {
     /// ([`compute_kept`]).
     early_compute_now: usize,
     early_compute_cap: usize,
-    /// Compute ones being made by the workers ([`compute_ahead_places`]).
-    compute_now: usize,
 }
 
 impl Queue {
@@ -1270,7 +1090,6 @@ impl Queue {
             others_at: None,
             early_compute_now: 0,
             early_compute_cap: usize::MAX,
-            compute_now: 0,
         }
     }
 
@@ -1282,9 +1101,7 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        let slow = slow_limit() != usize::MAX
-            && super::library::slow(&p.key)
-            && !(p.screen && screen_early());
+        let slow = slow_limit() != usize::MAX && super::library::slow(&p.key);
         self.push_as(p, priority, slow)
     }
 
@@ -1297,12 +1114,7 @@ impl Queue {
         if priority == REQUESTED || !slow {
             self.others_at = Some(Instant::now());
         }
-        if p.screen && screens_first() && screen_early() {
-            // In the screen list since its creation.
-            if prev == NOT_QUEUED {
-                self.screen.push_back(p.clone());
-            }
-        } else if priority == REQUESTED && p.waits_as_screen() {
+        if priority == REQUESTED && p.waits_as_screen() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
@@ -1347,13 +1159,7 @@ impl Queue {
         let mut p = self.screen.pop_front();
         let mut unasked = false;
         if p.is_none() && !screens_only {
-            if compute_first() && compute_ahead_places().is_none_or(|n| self.compute_now < n) {
-                p = compute_ahead(&mut self.requested, super::library::slow_ms);
-            }
-            if p.is_none() {
-                p = if most_dropped_first() { most_dropped(&mut self.requested) } else { newest(&mut self.requested) }
-                    .map(|p| quickest(&mut self.requested, p));
-            }
+            p = self.requested.pop_front();
             let free = keep_free() == 0 || self.unasked_now + keep_free() < GENERAL_WORKERS.load(Ordering::Relaxed);
             let mut early = p.is_none() && free && !asked_only;
             if early {
@@ -1361,13 +1167,7 @@ impl Queue {
                 unasked = p.is_some();
             }
             if p.is_none() && free && !asked_only && self.slow_now < slow_limit {
-                p = if hits_first() {
-                    shortest(&mut self.slow, super::library::slow_ms)
-                } else if longest_first() {
-                    longest(&mut self.slow, super::library::slow_ms)
-                } else {
-                    unclaimed(&mut self.slow)
-                };
+                p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
                     self.slow_now += 1;
@@ -1386,135 +1186,7 @@ impl Queue {
             self.unasked_now += 1;
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        if p.graphics.is_none() && compute_ahead_places().is_some() {
-            self.compute_now += 1;
-        }
         Some(p)
-    }
-}
-
-/// `VICTORY_COMPUTE_FIRST=1`: compute pipelines dispatches have asked for go
-/// ahead of the graphics requests, the one the slow list says is made
-/// soonest first (in the order asked among equals). The long ray-tracing
-/// resolves ([`long_compute`]) keep their place in the order asked. With
-/// `VICTORY_PIPELINE_COMPUTE_WAIT=0` a dispatch waits only within the frame's
-/// budget, and in a cold run CS_DepthCopy (a full-screen depth copy, 1 ms to
-/// make) waited 245 s behind 7 to 25 s ray-tracing creates while the world
-/// stayed black. Off by default.
-fn compute_first() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_FIRST").is_some_and(|v| v == "1"))
-}
-
-/// `VICTORY_COMPUTE_AHEAD=N`: [`compute_first`] takes compute ahead of the
-/// graphics requests only while fewer than N compute pipelines are being
-/// made; past that they go in the order asked. In a cold run the workers
-/// made 377 compute pipelines and 26 graphics ones once the world began, and
-/// 600 to 770 graphics requests waited. Unset: no limit.
-fn compute_ahead_places() -> Option<usize> {
-    static N: OnceLock<Option<usize>> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_COMPUTE_AHEAD").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0))
-}
-
-/// For [`compute_first`]: the requested compute pipeline `ms` says is made
-/// soonest, never a long one.
-fn compute_ahead(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Option<Arc<Pending>> {
-    let at = (0..list.len()).filter(|&i| list[i].graphics.is_none() && !list[i].long).min_by_key(|&i| ms(&list[i].key))?;
-    list.remove(at)
-}
-
-/// `VICTORY_PIPELINE_NOW_FIRST=1`: of the requested pipelines, the first
-/// one a draw of this frame or the one before asked for, else the oldest.
-/// In the order asked alone, a cold library had the world's requests waiting
-/// 10 to 175 s behind requests of scenes the title had already left, and the
-/// frame on screen got none of its own until those were made. Off: in the
-/// order asked, as before.
-fn now_first() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_NOW_FIRST").is_some_and(|v| v == "1"))
-}
-
-fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
-    if !now_first() {
-        return list.pop_front();
-    }
-    let since = crate::frame::current().saturating_sub(1);
-    let at = list.iter().position(|p| p.asked_frame.load(Ordering::Relaxed) >= since);
-    match at {
-        Some(at) => list.remove(at),
-        None => list.pop_front(),
-    }
-}
-
-/// `VICTORY_PIPELINE_HITS_FIRST=1`: the slow list is taken shortest first
-/// (by the longest each took before). A cold run puts on it library loads of
-/// 0.2-0.7 s beside driver compiles of 4-13 s; taken in the order queued, the
-/// loads waited 12-21 s behind the compiles while the game clock stood still.
-/// Off by default: in the order queued.
-fn hits_first() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_HITS_FIRST").is_some_and(|v| v == "1"))
-}
-
-/// The unclaimed entry of `list` that took least by `ms` (the first among
-/// equals), for [`hits_first`]; claimed ones are dropped.
-fn shortest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Option<Arc<Pending>> {
-    list.retain(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
-    let at = (0..list.len()).min_by_key(|&i| (ms(&list[i].key), i))?;
-    list.remove(at)
-}
-
-/// `VICTORY_PIPELINE_MOST_DROPPED=1`: of the requested pipelines, the one
-/// most draws were dropped for so far is made first (in the order asked
-/// among equals). In the order asked, on a cold library the world's depth
-/// prepass and G-buffer pipelines were asked with some 600 others ahead,
-/// which the workers took at about one a second: none was made a minute
-/// later and the world stayed black, while thousands of draws were dropped
-/// for each. Off: as [`newest`].
-fn most_dropped_first() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_PIPELINE_MOST_DROPPED").is_some_and(|v| v == "1")
-    })
-}
-
-fn most_dropped(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
-    let at = (0..list.len())
-        .max_by_key(|&i| (list[i].dropped_draws.load(Ordering::Relaxed), std::cmp::Reverse(i)))?;
-    list.remove(at)
-}
-
-/// `VICTORY_PIPELINE_QUICK_FIRST=1`: when the next requested pipeline is a
-/// compute one, the requested compute one the slow list says is made soonest
-/// goes instead (one not on it first; in the order asked among equals). In a
-/// cold run draws asked for 323 compute pipelines: 107 of them took the
-/// driver 20 s or more each (2,989 s in all) and the other 216 616 s in all,
-/// but in the order asked they waited behind the long ones, half of them
-/// 160 s or more, their dispatches dropped all the while. Graphics keep their
-/// order. Off: in the order asked, as before.
-fn quick_first() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_QUICK_FIRST").is_some_and(|v| v == "1"))
-}
-
-/// For [`quick_first`]: `p`, taken from `list`, or a quicker compute one
-/// in its place.
-fn quickest(list: &mut VecDeque<Arc<Pending>>, p: Arc<Pending>) -> Arc<Pending> {
-    if !quick_first() || p.graphics.is_some() {
-        return p;
-    }
-    quicker(list, p, super::library::slow_ms)
-}
-
-fn quicker(list: &mut VecDeque<Arc<Pending>>, p: Arc<Pending>, ms: impl Fn(&str) -> u64) -> Arc<Pending> {
-    let at = (0..list.len()).filter(|&i| list[i].graphics.is_none()).min_by_key(|&i| ms(&list[i].key));
-    match at {
-        Some(at) if ms(&list[at].key) < ms(&p.key) => {
-            let q = list.remove(at).expect("in the list");
-            list.push_front(p);
-            q
-        }
-        _ => p,
     }
 }
 
@@ -1558,10 +1230,8 @@ fn compute_kept() -> usize {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-/// Workers that take any pipeline (not passes over the screen alone), and
-/// how many of them are making one now ([`wait_free_only`]).
+/// Workers that take any pipeline (not passes over the screen alone).
 static GENERAL_WORKERS: AtomicUsize = AtomicUsize::new(0);
-static GENERAL_BUSY: AtomicUsize = AtomicUsize::new(0);
 
 /// `VICTORY_PIPELINE_ASKED_WORKERS=n` (0 to 8, default 0): n workers more
 /// that make only what a draw is waiting on (passes over the screen first,
@@ -1663,45 +1333,31 @@ fn workers() -> bool {
                         // Set at every pipeline: a waiting draw may have
                         // raised this thread during the last one ([`boost`]).
                         p.maker.store(me, Ordering::SeqCst);
-                        let long = longest_first()
-                            && p.was_slow.load(Ordering::Relaxed)
-                            && super::library::slow_ms(&p.key) >= LONG_MS;
-                        let waited = boosting() && p.waiters.load(Ordering::SeqCst) > 0;
+                        let waited = p.waiters.load(Ordering::SeqCst) > 0;
                         if waited {
                             BOOSTED.fetch_add(1, Ordering::Relaxed);
                         }
-                        set(if long || waited { THREAD_PRIORITY_NORMAL } else { base });
-                        // (`LONG_MS` is also the slow-list time for a worker to be held on the fast cores.)
+                        set(if waited { THREAD_PRIORITY_NORMAL } else { base });
+                        // (`LONG_MS` is the slow-list time for a worker to be held on the fast cores.)
                         let hold = crate::cores::hold_long_on_fast_cores()
                             && p.was_slow.load(Ordering::Relaxed)
                             && super::library::slow_ms(&p.key) >= LONG_MS;
                         if hold {
                             crate::cores::hold_on_fast_cores(true);
                         }
-                        if !screens_only && !asked_only {
-                            GENERAL_BUSY.fetch_add(1, Ordering::Relaxed);
-                        }
                         p.make();
                         p.maker.store(0, Ordering::SeqCst);
-                        if !screens_only && !asked_only {
-                            GENERAL_BUSY.fetch_sub(1, Ordering::Relaxed);
-                        }
                         if hold {
                             crate::cores::hold_on_fast_cores(false);
-                        }
-                        if long {
-                            set(base);
                         }
                         let slow = p.was_slow.swap(false, Ordering::Relaxed);
                         let unasked = p.was_unasked.swap(false, Ordering::Relaxed);
                         let early_compute = p.was_early_compute.swap(false, Ordering::Relaxed);
-                        let compute = p.graphics.is_none() && compute_ahead_places().is_some();
-                        if slow || unasked || early_compute || compute {
+                        if slow || unasked || early_compute {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= usize::from(slow);
                             queue.unasked_now -= usize::from(unasked);
                             queue.early_compute_now -= usize::from(early_compute);
-                            queue.compute_now -= usize::from(compute);
                             AVAILABLE.notify_all();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -1796,9 +1452,6 @@ mod tests {
             GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_LOWEST,
             THREAD_PRIORITY_NORMAL,
         };
-        if !boosting() {
-            return;
-        }
         let p = Arc::new(Pending::new(Vec::new(), None));
         let (to_test, from_worker) = std::sync::mpsc::channel::<i32>();
         let (to_worker, from_test) = std::sync::mpsc::channel::<()>();
@@ -2006,21 +1659,6 @@ mod tests {
     /// title creates its pipeline, first in the workers' queue, and its dispatch
     /// waits with the passes over the screen's budget, not the ordinary one.
     #[test]
-    fn the_most_dropped_is_taken_first() {
-        let one = |(key, draws): (&str, u64)| {
-            let mut p = Pending::new(Vec::new(), None);
-            p.key = key.to_owned();
-            p.dropped_draws.store(draws, Ordering::Relaxed);
-            Arc::new(p)
-        };
-        let mut list: VecDeque<_> =
-            [("a", 3), ("b", 0), ("c", 4013), ("d", 3), ("e", 40)].map(one).into();
-        let taken: Vec<String> =
-            std::iter::from_fn(|| most_dropped(&mut list)).map(|p| p.key.clone()).collect();
-        assert_eq!(taken, ["c", "e", "a", "d", "b"]);
-    }
-
-    #[test]
     fn the_head_blend_shape_map_is_made_at_creation() {
         let shader = |hash: &str| {
             Arc::new(Shader {
@@ -2054,17 +1692,10 @@ mod tests {
         let p = Arc::new(p);
 
         assert!(!super::super::library::wanted_early(&p.key));
-        let r = ready(&p);
-        if compute_waits() {
-            // A compute pipeline is made on the asking thread (#243,
-            // `VICTORY_PIPELINE_COMPUTE_WAIT`, on by default): nothing waits
-            // for the next launch.
-            assert!(p.made.get().is_some());
-            return;
-        }
-        assert!(r.is_none());
-        assert!(p.made.get().is_none());
-        assert!(super::super::library::wanted_early(&p.key));
+        let _r = ready(&p);
+        // A compute pipeline is made on the asking thread (#243): nothing waits
+        // for the next launch.
+        assert!(p.made.get().is_some());
     }
 
     /// Kept workers go to compute ones a dispatch asked for, or to graphics.
@@ -2084,45 +1715,6 @@ mod tests {
         assert_eq!(queue.early_compute_now, 1, "an asked-for one is not counted");
         queue.early_compute_now -= 1;
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early_b));
-    }
-
-    #[test]
-    fn a_quicker_compute_one_goes_first() {
-        let one = |key: &str| {
-            let mut p = Pending::new(Vec::new(), None);
-            p.key = key.to_owned();
-            Arc::new(p)
-        };
-        let ms = |key: &str| match key {
-            "long" => 20_000,
-            "slow" => 3_000,
-            _ => 0,
-        };
-        let (long, slow, quick, also_quick) = (one("long"), one("slow"), one("quick"), one("also quick"));
-        let mut list: VecDeque<_> = [slow.clone(), quick.clone(), also_quick.clone()].into();
-        assert!(Arc::ptr_eq(&quicker(&mut list, long.clone(), ms), &quick));
-        assert!(Arc::ptr_eq(&list[0], &long), "the long one is next in line again");
-        assert!(Arc::ptr_eq(&quicker(&mut list, quick.clone(), ms), &quick), "none is quicker");
-        assert_eq!(list.len(), 3);
-    }
-
-    #[test]
-    fn compute_ahead_takes_the_quickest_and_never_a_long_one() {
-        let one = |key: &str, long: bool| {
-            let mut p = Pending::new(Vec::new(), None);
-            p.key = key.to_owned();
-            p.long = long;
-            Arc::new(p)
-        };
-        let ms = |key: &str| if key == "slow" { 3_000 } else { 0 };
-        let (slow, resolve, quick, also_quick) =
-            (one("slow", false), one("resolve", true), one("quick", false), one("also quick", false));
-        let mut list: VecDeque<_> = [slow.clone(), resolve.clone(), quick.clone(), also_quick.clone()].into();
-        assert!(Arc::ptr_eq(&compute_ahead(&mut list, ms).unwrap(), &quick));
-        assert!(Arc::ptr_eq(&compute_ahead(&mut list, ms).unwrap(), &also_quick));
-        assert!(Arc::ptr_eq(&compute_ahead(&mut list, ms).unwrap(), &slow));
-        assert!(compute_ahead(&mut list, ms).is_none(), "the long one waits its turn");
-        assert_eq!(list.len(), 1);
     }
 
     #[test]
@@ -2234,45 +1826,6 @@ mod tests {
         assert_eq!(quiet_limit(Some("3/4"), 4, 2), 3);
         assert_eq!(quiet_limit(Some("all"), 24, 6), 24);
         assert_eq!(quiet_limit(Some("all"), 1, 1), 1);
-    }
-
-    #[test]
-    fn the_longest_unclaimed_is_taken_first() {
-        let one = |key: &str| {
-            let mut p = Pending::new(Vec::new(), None);
-            p.key = key.to_owned();
-            p.queue_state.store(EARLY, Ordering::Relaxed);
-            Arc::new(p)
-        };
-        let ms = |key: &str| match key {
-            "a" => 5_000,
-            "b" | "c" | "d" => 130_000,
-            _ => 0,
-        };
-        let mut list: VecDeque<_> = ["a", "b", "c", "d", "e"].map(one).into();
-        list[1].queue_state.store(MAKING, Ordering::Relaxed);
-        let taken: Vec<String> = std::iter::from_fn(|| longest(&mut list, ms)).map(|p| p.key.clone()).collect();
-        assert_eq!(taken, ["c", "d", "a", "e"]);
-    }
-
-    #[test]
-    fn the_shortest_unclaimed_is_taken_first() {
-        let one = |key: &str| {
-            let mut p = Pending::new(Vec::new(), None);
-            p.key = key.to_owned();
-            p.queue_state.store(EARLY, Ordering::Relaxed);
-            Arc::new(p)
-        };
-        let ms = |key: &str| match key {
-            "a" => 5_000,
-            "b" | "c" => 1_200,
-            "d" => 130_000,
-            _ => 0,
-        };
-        let mut list: VecDeque<_> = ["a", "b", "c", "d", "e"].map(one).into();
-        list[1].queue_state.store(MAKING, Ordering::Relaxed);
-        let taken: Vec<String> = std::iter::from_fn(|| shortest(&mut list, ms)).map(|p| p.key.clone()).collect();
-        assert_eq!(taken, ["e", "c", "a", "d"]);
     }
 
     /// Passes over the screen go before all others, and workers of their own

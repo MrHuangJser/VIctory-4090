@@ -182,15 +182,6 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
-    /// Whether its vertices carry bone indices or weights: a skinned mesh,
-    /// in the title a person's skin, hair, clothes, or body.
-    pub(crate) fn skinned(&self) -> bool {
-        self.names.iter().any(|n| {
-            let n = n.to_bytes();
-            n.eq_ignore_ascii_case(b"BLENDINDICES") || n.eq_ignore_ascii_case(b"BLENDWEIGHT")
-        })
-    }
-
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
     /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)
@@ -1123,14 +1114,6 @@ fn mesh_pipeline(
     }
 }
 
-/// Whether host pipelines with identical root-signature descriptions on the
-/// same device share one `ID3D12RootSignature` and serialized blob
-/// (`VICTORY_ROOT_CACHE=0`: serialize and create a fresh root signature per
-/// pipeline, as before).
-fn root_cache_on() -> bool {
-    crate::toggled!("VICTORY_ROOT_CACHE")
-}
-
 /// Every field of `D3D12_STATIC_SAMPLER_DESC` is encoded into [`root_sig_key`].
 const _: () = assert!(size_of::<D3D12_STATIC_SAMPLER_DESC>() == 13 * 4);
 
@@ -1293,7 +1276,7 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
-    root_signature_in(device, params, samplers, compute, root_cache_on(), &ROOT_SIGNATURES)
+    root_signature_in(device, params, samplers, compute, true, &ROOT_SIGNATURES)
 }
 
 fn root_signature_in(

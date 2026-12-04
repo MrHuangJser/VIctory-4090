@@ -1050,9 +1050,8 @@ fn log_memory() {
         tracing::info!(
             "memory of streamed-out textures: host copies of placed textures the title fills whose memory is not mapped \
              now {:.0} MB, of them {:.0} MB still shown by a slot (estimates from every 16th); since the start the sweep \
-             let go {} such copies first ({:.0} MB; VICTORY_SWEEP_UNMAPPED=0: not); slots given up as streamed out {} \
-             shown the neutral texture, {} of them put first in the queue when their memory came back \
-             (VICTORY_GONE_NEUTRAL=0: null, as before)",
+             let go {} such copies first ({:.0} MB); slots given up as streamed out {} \
+             shown the neutral texture, {} of them put first in the queue when their memory came back",
             mb(census[8]),
             mb(census[9]),
             out[0],
@@ -1104,7 +1103,7 @@ fn log_memory() {
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
         let [q0, q1, q2, q3] = crate::pool::texture_fullness();
         tracing::info!(
-            "texture blocks by how full they are (VICTORY_POOL_FULLEST=0: pieces from the first block with room): \
+            "texture blocks by how full they are: \
              under 25 % {q0}, 25-50 % {q1}, 50-75 % {q2}, 75 % and more {q3}"
         );
     {
@@ -1193,7 +1192,8 @@ fn log_memory() {
         mb(made[5]),
     );
     tracing::info!(
-        "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
+        "memory, placed textures: {} of them were asked for again with other filler words in their description \
+         (one resource and host copy each since the filler left the key)",
         crate::resource::placed_filler_twins()
     );
     // What the line above leaves open: what is alive of the buffers "made

@@ -449,29 +449,7 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
     mirror_slots(heap, (0..count).map(|i| (first + i, dst + u64::from(i) * step)));
 }
 
-/// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
-#[cfg(windows)]
-fn sync_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0"))
-}
-
-/// Whether a submission's [`sync_heaps`] is done by a thread of its own
-/// beside the rest of the preparing (`VICTORY_HEAP_SYNC_ASIDE=0`: in front of
-/// it, as before).
-///
-/// It took 13 ms a frame of the submitting thread (session play-1125-0203:
-/// 230 changed heap pages and 470,000 slots in 30 submissions). What it makes
-/// are the host heap's descriptors, which the card reads: it has to be done
-/// before the lists go to the queue, and nothing of the preparing looks at
-/// them (what a draw reads through a table it made itself, when recorded).
-#[cfg(windows)]
-fn sync_aside() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| sync_on() && std::env::var_os("VICTORY_HEAP_SYNC_ASIDE").is_none_or(|v| v != "0"))
-}
-
-/// How long that thread waits for a submission before it makes a round of its
+/// How long the heap-sync thread waits for a submission before it makes a round of its
 /// own (`VICTORY_HEAP_SYNC_EARLY=<ms>`, 4 if not given; `0`: none). The title
 /// copies its records while it records, and the first submission of a frame
 /// found all of them: 8 ms waited for (run cpu-2). A round made meanwhile
@@ -489,17 +467,12 @@ fn sync_early() -> Option<std::time::Duration> {
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
-/// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
-/// when this returns.
+/// [`sync_heaps`], begun on its dedicated thread; waited for when dropped.
 #[cfg(windows)]
 pub(crate) struct SyncedHeaps(Option<u64>);
 
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
-    if !sync_aside() {
-        sync_heaps();
-        return SyncedHeaps(None);
-    }
     static STARTED: std::sync::Once = std::sync::Once::new();
     static THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     STARTED.call_once(|| {
@@ -565,7 +538,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
 /// Belobug/VIctory-Belobug-AMD 673be0e and a609a2f.
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
-    if mark == 0 || !sync_aside() {
+    if mark == 0 {
         return begin_sync_heaps();
     }
     // (The thread is started by the first `begin_sync_heaps`.)
@@ -593,9 +566,6 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
 /// synced by a thread of their own (or it has not started yet).
 #[cfg(windows)]
 pub(crate) fn round_after_now() -> u64 {
-    if !sync_aside() {
-        return 0;
-    }
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
     if rounds.1 == 0 && rounds.0 == 0 {
         return 0;
@@ -614,9 +584,6 @@ pub(crate) fn round_after_now() -> u64 {
 /// ([`begin_sync_heaps_after`] asks for it if nobody did).
 #[cfg(windows)]
 pub(crate) fn round_mark() -> u64 {
-    if !sync_aside() {
-        return 0;
-    }
     let rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
     if rounds.1 == 0 && rounds.0 == 0 {
         return 0;
@@ -655,14 +622,10 @@ impl Drop for SyncedHeaps {
 /// Upstream VIctory 86a5ed6 does the same and counts 1,300 to 14,400 such
 /// slots a frame in the world of the title this fork works on, against a
 /// few hundred views made by calls; without it those host slots stayed
-/// null, or went on showing what they showed before.
-/// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
+/// null, or went on showing what they showed before. [`SYNCED`] counts.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
-    if !sync_on() {
-        return;
-    }
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
@@ -834,7 +797,7 @@ pub(crate) fn sync_heaps() {
                         // slot from this anyway, they wait for a draw
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) {
                             host.copied_view_address(index, start + u64::from(index) * step);
                             out.wait.push(index);
                             continue;
@@ -1047,7 +1010,7 @@ pub(crate) fn sync_line(frames: f64) {
         );
     }
     tracing::info!(
-        "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \
+        "descriptor records the title copied into its heap as bytes: per frame \
          {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.1} new ones of \
          draws' tables left to the draws, {:.1} that waited for a draw first, {:.2} ms ({:.2} ms waited for); of the mirrored \
          {:.0} no views (with those of slots that show none), {:.0} of objects, {:.0} others, {:.0} samplers, {:.0} that waited and no draw came; \
@@ -1092,14 +1055,10 @@ fn changed_slots(
 /// The title's view heap that shaders of a list without one get their views
 /// from (`draw.rs`, `bind`): the title's structure builder binds root views
 /// only, and the host shows those, and memory by address, through heap slots.
-/// The biggest there is. `VICTORY_LENT_HEAP=0`: none, such a dispatch is
-/// dropped, as before.
+/// The biggest shader-visible view heap there is, lent to a dispatch whose
+/// own heap is not bound.
 #[cfg(windows)]
 pub(crate) fn lent_heap() -> Option<usize> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LENT_HEAP").is_none_or(|v| v != "0")) {
-        return None;
-    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     heaps
         .iter()
@@ -1717,14 +1676,6 @@ thread_local! {
     > = std::cell::RefCell::new(std::collections::HashMap::default());
 }
 
-/// Whether constant buffer views and views of placed memory are named whole
-/// in their records ([`Views`]). On by default; `VICTORY_VIEW_INLINE=0`
-/// makes every view a table entry, as before.
-fn inline() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_INLINE").is_none_or(|v| v != "0"))
-}
-
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line).
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -1894,40 +1845,38 @@ impl Views {
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
     use std::sync::atomic::Ordering::Relaxed;
-    if inline() {
-        match &view {
-            View::Constant(address, size) => {
-                if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
-                    return words;
-                }
+    match &view {
+        View::Constant(address, size) => {
+            if let Some(words) = constant_words(*address, *size) {
+                NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                return words;
             }
-            View::Placed(unordered, resource, desc) => {
-                let (shape, address) = shape_of(*unordered, resource, desc);
-                if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before: this
-                    // thread's own numbers first ([`SHAPE_NUMBERS`]).
-                    let cached = SHAPE_NUMBERS.with(|c| c.borrow().get(&shape).copied());
-                    let shape = cached.or_else(|| {
-                        let number = shape_intern(shape);
-                        if let Some(number) = number {
-                            SHAPE_NUMBERS.with(|c| {
-                                let mut c = c.borrow_mut();
-                                if c.len() < SHAPES {
-                                    c.insert(shape, number);
-                                }
-                            });
-                        }
-                        number
-                    });
-                    if let Some(shape) = shape {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
-                    }
-                }
-            }
-            _ => {}
         }
+        View::Placed(unordered, resource, desc) => {
+            let (shape, address) = shape_of(*unordered, resource, desc);
+            if address >> PLACED_ADDRESS_BITS == 0 {
+                // Nearly every placed view has a shape seen before: this
+                // thread's own numbers first ([`SHAPE_NUMBERS`]).
+                let cached = SHAPE_NUMBERS.with(|c| c.borrow().get(&shape).copied());
+                let shape = cached.or_else(|| {
+                    let number = shape_intern(shape);
+                    if let Some(number) = number {
+                        SHAPE_NUMBERS.with(|c| {
+                            let mut c = c.borrow_mut();
+                            if c.len() < SHAPES {
+                                c.insert(shape, number);
+                            }
+                        });
+                    }
+                    number
+                });
+                if let Some(shape) = shape {
+                    NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                    return placed_words(shape, address);
+                }
+            }
+        }
+        _ => {}
     }
     let shard = view_shard_for(&view);
     if view.resources()[1] != 0 {
@@ -2537,23 +2486,9 @@ pub(crate) extern "system" fn create_placed_uav(
 /// the water, then made 5.6 million table entries that nothing lets go
 /// (3.3 GB), and the frame time doubled; the reported slow-down, white
 /// picture and stuttering sound after long play. Those bytes are cleared.
-/// With `VICTORY_PLACED_FOLD=1`, a buffer view's first element is folded
-/// into its address and its buffer's width made the view's own length, so
-/// views of one ring of buffers at many offsets are one shape (off: it
-/// swapped clothing for single frames).
-/// `VICTORY_PLACED_NORMAL=0`: kept as the title gave them, as before.
-/// `VICTORY_PLACED_FOLD=1`: [`normal_placed`] also folds a buffer view's
-/// first element into its address.
-fn placed_fold() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_FOLD").is_some_and(|v| v == "1"))
-}
-
+/// Clears stack/padding words in a placed resource + view description so
+/// identical placed views share one shape instead of leaking shapes.
 fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NORMAL").is_none_or(|v| v != "0")) {
-        return (resource, desc);
-    }
     resource[1] = 0;
     resource[13] = 0;
     // The union's first word, and the words of the dimension's member
@@ -2589,32 +2524,6 @@ fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) 
     };
     for w in &mut desc[(start + used).min(10)..10] {
         *w = 0;
-    }
-    // A buffer view of a buffer: its first element into its address
-    // (`VICTORY_PLACED_FOLD=1`; off by default). With it on, characters'
-    // clothing and caps changed to other variants of theirs for single frames
-    // in cutscenes (the boat ride, RTX 5070, 2026-11-27): views the title
-    // keeps apart were taken for one. `VICTORY_PLACED_NORMAL=0` (no
-    // clearing either) had it gone too; the clearing above alone was our
-    // own before this merge, and keeps the shapes from leaking.
-    if resource[0] == 1 && desc[1] == 1 && placed_fold() {
-        let (count, stride, flags) = if unordered { (desc[4], desc[5], desc[8]) } else { (desc[6], desc[7], desc[8]) };
-        // (Raw: a flag of 1 in both kinds of view.)
-        let element = if stride > 0 {
-            u64::from(stride)
-        } else if flags & 1 != 0 {
-            4
-        } else {
-            crate::resource::element(desc[0]).map_or(0, |(bytes, _)| bytes)
-        };
-        if element > 0 {
-            let first = u64::from(desc[start]) | u64::from(desc[start + 1]) << 32;
-            let address = (u64::from(desc[10]) | u64::from(desc[11]) << 32).wrapping_add(first.wrapping_mul(element));
-            let len = u64::from(count) * element;
-            (desc[start], desc[start + 1]) = (0, 0);
-            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-            (resource[4], resource[5]) = (len as u32, (len >> 32) as u32);
-        }
     }
     (resource, desc)
 }
@@ -3360,9 +3269,6 @@ mod tests {
     /// table; one shape stands for all the placed views alike.
     #[test]
     fn buffer_views_differing_in_padding_are_one_shape_and_offsets_stay_apart() {
-        if !inline() {
-            return;
-        }
         let null = std::ptr::null();
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
@@ -3399,9 +3305,6 @@ mod tests {
 
     #[test]
     fn views_at_new_addresses_add_no_entries() {
-        if !inline() {
-            return;
-        }
         let null = std::ptr::null();
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;

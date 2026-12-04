@@ -62,18 +62,15 @@ const LINE_MS: u64 = 5_000;
 const WAIT_WORKER: Duration = Duration::from_secs(10);
 const WAIT_OTHER: Duration = Duration::from_millis(1000);
 
-/// Whether compiles are admitted by memory (`VICTORY_COMPILE_MEMORY`, on).
-fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_COMPILE_MEMORY").is_none_or(|v| v != "0");
+/// Logs the compile-memory admission policy once.
+fn announce() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
         tracing::info!(
-            on,
-            "compile memory: a driver compile starts only while the PC's commit, less what the compiles running are expected to take (first guess {} MB each, then learned), stays over the commit floor; under the soft floor of free memory they go one at a time (VICTORY_COMPILE_MEMORY=0 turns it off)",
+            "compile memory: a driver compile starts only while the PC's commit, less what the compiles running are expected to take (first guess {} MB each, then learned), stays over the commit floor; under the soft floor of free memory they go one at a time",
             FIRST_GUESS >> 20
         );
-        on
-    })
+    });
 }
 
 /// What compiles are expected to take, from what they took.
@@ -240,7 +237,7 @@ impl Drop for Permit {
 pub(crate) fn begin(name: &str) -> Option<Permit> {
     let g = gate();
     let floors = crate::memguard::floors();
-    let gated = on();
+    announce();
     let worker = std::thread::current().name().is_some_and(|n| n.starts_with("victory-pipelines-"));
     let patience = if worker { WAIT_WORKER } else { WAIT_OTHER };
     let began = Instant::now();
@@ -249,7 +246,7 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
     loop {
         let figures = crate::memguard::figures_now();
         let private = process_memory().private;
-        let (verdict, id) = state.try_start(name, figures, floors, private, gated, crate::residency::upload_refused());
+        let (verdict, id) = state.try_start(name, figures, floors, private, true, crate::residency::upload_refused());
         if verdict == Verdict::Allow {
             if waited {
                 state.waited += 1;

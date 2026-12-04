@@ -20,15 +20,6 @@ use crate::host::host;
 /// is bound as its own root SRV when a shader reads guest view addresses.
 pub(crate) const VIEW_ADDRESSES_OFFSET: u64 = victory_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
 
-/// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
-/// to use the requested range without querying the host width. From
-/// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
-/// carried in CuteBooty/victory-8gb.
-fn raw_view_clamp() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEW_CLAMP").is_none_or(|v| v != "0"))
-}
-
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -1161,17 +1152,6 @@ pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
 pub(crate) static GONE_NEUTRAL: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Whether a slot given up as streamed out shows the neutral texture and goes
-/// first in the queue when its memory comes back (`VICTORY_GONE_NEUTRAL=0`: a
-/// null view, and its place among the others, as before). A null view reads
-/// black: shirts, walls and faces the title streamed out for a moment stayed
-/// black until the pass got to their slots again (runs f-a3 and f-b1, 539 and
-/// 952 such slots).
-fn gone_neutral_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_GONE_NEUTRAL").is_none_or(|v| v != "0"))
-}
-
 /// When a view the title writes makes older views of other memory stale
 /// ([`Rule`]): where it starts in the block of their smallest levels, by
 /// default; `VICTORY_STALE_TEXTURES=0`: never, as before;
@@ -1416,13 +1396,6 @@ impl QueueMarks {
     fn has_held(&self) -> bool {
         self.has_held.load(std::sync::atomic::Ordering::Acquire)
     }
-}
-
-/// Whether the queue's marks ([`QueueMarks`]) spare its lock
-/// (`VICTORY_QUEUE_MARKS=0`: not).
-fn queue_marks() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_MARKS").is_none_or(|v| v != "0"))
 }
 
 /// The queue's lock was not taken at place `site` (`super::queue_site`), as
@@ -2516,13 +2489,7 @@ impl<'a> QueueFlusher<'a> {
 
     /// [`HostHeap::mirror_for_pass`], batched as [`QueueFlusher::mirror`].
     pub(crate) fn mirror_for_pass(&mut self, index: u32, handle: u64) -> Option<View> {
-        if !crate::asked_for!("VICTORY_HEAP_LOOK_QUIET") {
-            return self.mirror(index, handle, true);
-        }
-        FOR_PASS.set(true);
-        let view = self.mirror(index, handle, true);
-        FOR_PASS.set(false);
-        view
+        self.mirror(index, handle, true)
     }
 }
 
@@ -2617,12 +2584,6 @@ fn raw_view_range(
     len: u64,
     counts: &[AtomicU64; 4],
 ) -> Option<RawRange> {
-    if !raw_view_clamp() {
-        return Some(RawRange {
-            first: offset / 4,
-            elements: (len / 4).clamp(1, u64::from(u32::MAX)) as u32,
-        });
-    }
     // SAFETY: buffer is a live resource.
     let size = unsafe { buffer.GetDesc() }.Width;
     let (range, cut) = raw_range(size, offset, len);
@@ -2755,13 +2716,6 @@ fn twinned(view: &View) -> bool {
     matches!(view, View::Constant(..)) || view_elements(view).is_some()
 }
 
-/// Whether views off their copy's elements get a copy of their own bytes. On by
-/// default; `VICTORY_VIEW_BYTES=0` leaves them null, as before.
-fn view_bytes() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_BYTES").is_none_or(|v| v != "0"))
-}
-
 /// The copy the buffer view of `[start, start + len)` is made on: `shadow`, the one
 /// its buffer has, or one of the view's own bytes ([`off_elements`]).
 fn view_home(
@@ -2782,9 +2736,6 @@ fn view_home_exact(
     (stride, raw, format): (u32, bool, u32),
 ) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
     let offset = shadow.offset_in(start).map(|_| shadow.offset(start))?;
-    if !view_bytes() {
-        return None;
-    }
     let element = crate::resource::element(format).map_or(0, |(bytes, _)| bytes);
     if !off_elements(offset, stride, raw, element) {
         return None;
@@ -3453,9 +3404,6 @@ impl HostHeap {
     /// ([`QueueMarks`]), without its lock; `None`: ask the queue (the marks
     /// are not used, or do not reach the slot).
     fn queued(&self, index: u32) -> Option<bool> {
-        if !queue_marks() {
-            return None;
-        }
         self.marks.get(index).map(|write| write != 0)
     }
 
@@ -3544,9 +3492,6 @@ impl HostHeap {
     /// The write of the entry the queue holds for title slot `index`, by its
     /// marks (0: none; [`QueueMarks`]); `None`: not known so (ask the queue).
     pub(crate) fn texture_slot_write(&self, index: u32) -> Option<u64> {
-        if !queue_marks() {
-            return None;
-        }
         self.marks.get(index)
     }
 
@@ -3602,11 +3547,7 @@ impl HostHeap {
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since this heap's pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
-        let writes = if queue_marks() {
-            self.marks.writes()
-        } else {
-            self.queue(super::queue_site::OTHER).writes
-        };
+        let writes = self.marks.writes();
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         // This heap's cursor, then the history under one lock in that order
         // (`refresh_remapped` does the same): a range another heap took is
@@ -3683,7 +3624,7 @@ impl HostHeap {
 
     /// See [`TextureQueue::room`].
     pub(crate) fn texture_slots_room(&self, frame: u64) -> usize {
-        if queue_marks() && !self.marks.has_held() {
+        if !self.marks.has_held() {
             return 0;
         }
         self.queue(super::queue_site::MADE_DUE).room(frame)
@@ -4047,13 +3988,9 @@ impl HostHeap {
                 }
             }
         }
-        if gone_neutral_on() {
-            self.unmake_neutral(index);
-            self.gone_slots.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
-            GONE_NEUTRAL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            self.unmake(index);
-        }
+        self.unmake_neutral(index);
+        self.gone_slots.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+        GONE_NEUTRAL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -4778,20 +4715,10 @@ impl HostHeap {
         }
     }
 
-    /// [`HostHeap::mirror`] for a draw, asked by the heap's buffer-view
-    /// pass. With `VICTORY_HEAP_LOOK_QUIET=1` what it finds does not put the
-    /// slot back in the written set, which would have the next pass look at
-    /// it again for nothing (a title write leaves a buffer slot for later,
-    /// and the pass's own look makes it).
+    /// [`HostHeap::mirror`] for a draw, asked by the heap's buffer-view pass.
     #[allow(dead_code)]
     pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
-        if !crate::asked_for!("VICTORY_HEAP_LOOK_QUIET") {
-            return self.mirror(index, handle, true);
-        }
-        FOR_PASS.set(true);
-        let view = self.mirror(index, handle, true);
-        FOR_PASS.set(false);
-        view
+        self.mirror(index, handle, true)
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -4933,7 +4860,7 @@ impl HostHeap {
         } else {
             self.buffers.remove(index)
         };
-        if was && !FOR_PASS.get() {
+        if was {
             self.changed.put(index);
         }
         (stale, stride_word)
@@ -5485,10 +5412,7 @@ impl HostHeap {
     /// computes from wrong data reads it through there. The list's scratch
     /// chunks go back to the pool and are freed past its limit: session n02
     /// lost the device to a page fault in the memory of three freed ones.
-    /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
-        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
@@ -5532,7 +5456,7 @@ impl HostHeap {
         );
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep_ref(index, holds.then_some(buffer));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Batched [`HostHeap::constant_at`] for slots sharing the same `buffer`
@@ -5549,8 +5473,6 @@ impl HostHeap {
         if slots.is_empty() {
             return;
         }
-        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
         let Some((stage_start, stage_step)) = staged_batch(self.sampler) else {
             for &(index, gpu, size) in slots {
@@ -5604,7 +5526,7 @@ impl HostHeap {
                 } else {
                     self.clear_twin(idx);
                 }
-                self.keep_ref_batched(idx, holds.then_some(buffer), &mut retired);
+                self.keep_ref_batched(idx, Some(buffer), &mut retired);
             }
         };
         for &(index, gpu, size) in slots {
@@ -5762,23 +5684,10 @@ impl HostHeap {
     /// (`VICTORY_HEAP_SYNC=all`: every new record is mirrored at once, as
     /// it first was).
     ///
-    /// The title builds each draw's tables in its heap by copying records
-    /// there as bytes: 60,000 to 210,000 a frame in its world (session
-    /// play-1125-0127), 0.9 microseconds each on the submitting thread and
-    /// 1.4 more in the buffer pass they were all handed to, 120 to 600 ms
-    /// of every frame, and the draws make what they read of them anyway.
-    pub(crate) fn copied_waits(&self) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "all"))
-    }
-
     /// Whether a draw read title slot `index` through a table within the
     /// last few frames before `frame` ([`HostHeap::tabled`]): what it holds
     /// is such a draw's to make.
     pub(crate) fn copied_tabled(&self, index: u32, frame: u64) -> bool {
-        if !self.copied_waits() {
-            return false;
-        }
         let stamp = self.tabled_stamp(index) & !TABLED_READ;
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         stamp != 0 && now.wrapping_sub(stamp) & !TABLED_READ <= COPIED_FRAMES
@@ -5851,8 +5760,7 @@ impl HostHeap {
         // asks, from five recording threads, behind one lock while another
         // held it to make a descriptor (15 % of a recording thread's time in
         // the opening, profile cpu-1).
-        if quick_mirror()
-            && let Some([_, i, generation]) = super::record_at(handle)
+        if let Some([_, i, generation]) = super::record_at(handle)
             && self.quick.get(index as usize).is_some_and(|k| {
                 k.load(Ordering::Acquire) == (u64::from(generation) << 32 | u64::from(i))
             })
@@ -5909,7 +5817,6 @@ impl HostHeap {
             // read as nothing for as long as it waited in the queue, every
             // time it got sharper.
             if later
-                && keep_views()
                 && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
             {
                 let kin = kin(&old, &view);
@@ -6399,14 +6306,6 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
     }
 }
 
-/// Whether a buffer view is brought up to date in the host copy its slot
-/// shows ([`buffer_copy`]). On by default; `VICTORY_VIEW_EXTENT=0` looks the
-/// copy up by the view's range alone, as before.
-fn view_extent() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_EXTENT").is_none_or(|v| v != "0"))
-}
-
 /// The host copy buffer view `view` reads, and the title range (address,
 /// bytes) it reads there; `None` for other views and empty ranges.
 ///
@@ -6433,7 +6332,7 @@ fn constant_home(address: u64, size: u32, twin_raw: bool) -> Option<std::sync::A
     let want = u64::from(constant_bytes(size));
     let offset = shadow.offset(address);
     let room = shadow.width().saturating_sub(offset);
-    if (shadow.gpu(address) % 256 != 0 || (room & !255) < want) && view_bytes()
+    if (shadow.gpu(address) % 256 != 0 || (room & !255) < want)
         && let Some(exact) = crate::shadow::exact(address, want)
     {
         return Some(exact);
@@ -6451,8 +6350,7 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     if len == 0 {
         return None;
     }
-    if view_extent()
-        && let Some((base, width)) = buffer_extent(view)
+    if let Some((base, width)) = buffer_extent(view)
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
@@ -7388,7 +7286,7 @@ fn make_twinned_listed(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<(Kept, Option<BufCopy>)> {
     let finish_buf = |base: u64, width: u64, (shadow, start, view_len): BufCopy| -> (Kept, Option<BufCopy>) {
-        if view_len > 0 && (!view_extent() || (start >= base && start - base < width.max(1))) {
+        if view_len > 0 && start >= base && start - base < width.max(1) {
             (None, Some((shadow, start, view_len)))
         } else {
             let kept = Some(shadow.buffer.clone());
@@ -7699,14 +7597,6 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
 /// since the start: the slot kept showing the old view.
 pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Whether a slot written with another view of the placed texture it
-/// shows keeps showing the old one until the new is made;
-/// `VICTORY_KEEP_VIEWS=0` makes it null at once, as before.
-fn keep_views() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_VIEWS").is_none_or(|v| v != "0"))
-}
-
 /// What the texture view a slot is written with has to do with the one it
 /// shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7926,13 +7816,6 @@ pub(crate) fn pop_causes() -> [u64; 4] {
     let all: u64 = REWRITTEN[..4].iter().map(|n| n.load(Relaxed)).sum();
     let kept = REWRITTEN[4].load(Relaxed);
     [all.saturating_sub(kept), kept, LATE[3].load(Relaxed), STALE[0].load(Relaxed)]
-}
-
-/// Whether a slot already made from its record is told so without the lock
-/// (`VICTORY_QUICK_MIRROR=0`: with it, as before).
-fn quick_mirror() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_MIRROR").is_none_or(|v| v != "0"))
 }
 
 /// The records last seen of a heap, held ([`HostHeap::copied_begin`]).
@@ -10135,7 +10018,7 @@ void main() {
         // hold the slot, made as the queue holds it) leave it as it is,
         // and its marks say what it holds.
         let marks = |heap: &HostHeap| (0..8).map(|i| heap.queued(i)).collect::<Vec<_>>();
-        let held = |queued: &[u32]| (0..8).map(|i| queue_marks().then_some(queued.contains(&i))).collect::<Vec<_>>();
+        let held = |queued: &[u32]| (0..8).map(|i| Some(queued.contains(&i))).collect::<Vec<_>>();
         assert_eq!(marks(&heap), held(&[2]));
         heap.queue_texture(5, false, false, frame + 4 + TABLED_FRAMES);
         heap.queue_texture(2, true, true, frame + 4 + TABLED_FRAMES);
@@ -10155,7 +10038,7 @@ void main() {
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
-        if !tabled_out() || !queue_marks() {
+        if !tabled_out() {
             return;
         }
         let frame = 200;
@@ -11782,14 +11665,11 @@ pub(crate) struct FreshTableBatch<'a> {
     chunk_start: u32,
     chunk_len: u32,
     stage_used: u32,
-    holds: bool,
 }
 
 impl HostHeap {
     /// Begins a [`FreshTableBatch`] over contiguous dynamic slots in this heap.
     pub(crate) fn begin_table_batch(&self) -> FreshTableBatch<'_> {
-        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let device = host().map(|h| &h.device);
         let stage = if !self.sampler && self.raw == 0 {
             staged_batch(false)
@@ -11804,7 +11684,6 @@ impl HostHeap {
             chunk_start: 0,
             chunk_len: 0,
             stage_used: 0,
-            holds,
         }
     }
 }
@@ -12077,11 +11956,9 @@ impl FreshTableBatch<'_> {
                 },
             );
             if index >= self.host.count {
-                if self.holds {
-                    self.host.pin_dynamic_ref(buffer, retired);
-                }
+                self.host.pin_dynamic_ref(buffer, retired);
             } else {
-                self.host.keep_ref_batched(index, self.holds.then_some(buffer), retired);
+                self.host.keep_ref_batched(index, Some(buffer), retired);
             }
             return;
         }
@@ -12144,12 +12021,6 @@ impl Drop for FreshTableBatch<'_> {
     fn drop(&mut self) {
         self.flush();
     }
-}
-
-/// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:
-/// for every table).
-pub(crate) fn list_views() -> bool {
-    crate::toggled!("VICTORY_LIST_VIEWS")
 }
 
 #[cfg(test)]
@@ -12586,9 +12457,4 @@ mod view_limit_tests {
             assert!(bad.is_empty(), "unexpected D3D12 heap validation errors: {bad:?}");
         }
     }
-}
-
-thread_local! {
-    /// Whether this thread is in [`HostHeap::mirror_for_pass`].
-    static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

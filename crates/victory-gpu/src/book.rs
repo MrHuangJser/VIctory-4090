@@ -73,11 +73,7 @@ pub(crate) fn on() -> bool {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_BOOK").is_none_or(|v| v != "0")
-            && !cfg!(test)
-            && (crate::host::dred_any() || checks())
-    })
+    *ON.get_or_init(|| !cfg!(test) && (crate::host::dred_any() || checks()))
 }
 
 /// `VICTORY_SLOT_CHECK=1`.

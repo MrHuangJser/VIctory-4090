@@ -113,22 +113,6 @@ pub(crate) static MAKE_US: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the library's file is mapped ([`Blob`]) and saved through a
-/// mapping. On by default; `VICTORY_LIBRARY_MAP=0` uses buffers, as before.
-fn mapped() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_MAP").is_none_or(|v| v != "0"))
-}
-
-/// Whether the mapped library file's handle is kept open while it is
-/// mapped (see the module's notes: without it a save in the same run turns
-/// the mapping's pages into zeros as they leave memory). On by default;
-/// `VICTORY_LIBRARY_HANDLE=0` closes it after mapping, as before.
-fn holds() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_HANDLE").is_none_or(|v| v != "0"))
-}
-
 /// A whole file mapped into memory: read-only (the library's file) or
 /// writable (the file a save fills). Unmapped when dropped.
 struct Mapped {
@@ -176,7 +160,7 @@ impl Mapped {
     /// The file at `path`, mapped for reading; `None` if it is not there,
     /// is empty or cannot be mapped.
     fn open(path: &std::path::Path) -> Option<Mapped> {
-        Mapped::open_holding(path, holds())
+        Mapped::open_holding(path, true)
     }
 
     /// As [`Mapped::open`]; `hold` says whether the file stays open with
@@ -251,9 +235,7 @@ impl Blob {
         {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
-        if mapped()
-            && let Some(file) = Mapped::open(&path)
-        {
+        if let Some(file) = Mapped::open(&path) {
             return Blob::Mapped(file);
         }
         match std::fs::read(&path) {
@@ -422,8 +404,7 @@ pub(crate) fn removal_note() -> String {
     let ago = |ms: u64| crate::host::now_ms().saturating_sub(ms) as f64 / 1000.0;
     let _ = write!(
         text,
-        "; its file is mapped ({len} bytes), the handle {}",
-        if holds() { "kept open" } else { "closed (VICTORY_LIBRARY_HANDLE=0)" }
+        "; its file is mapped ({len} bytes), the handle kept open",
     );
     match REPLACED[0].load(Ordering::Relaxed) {
         0 => text.push_str("; this run has not replaced the file"),
@@ -473,12 +454,8 @@ pub(crate) fn removal_note() -> String {
 /// (hundreds of thousands of pages), once after each burst of loads.
 /// `VICTORY_LIBRARY_TRIM=0`: the pages stay until Windows takes them.
 pub(crate) fn trim() {
-    static ON: OnceLock<bool> = OnceLock::new();
     let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
-    if at == 0
-        || TRIMMED.load(Ordering::Relaxed)
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_TRIM").is_none_or(|v| v != "0"))
-    {
+    if at == 0 || TRIMMED.load(Ordering::Relaxed) {
         return;
     }
     let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
@@ -566,27 +543,11 @@ impl Drop for LoadTurn {
     }
 }
 
-/// `VICTORY_LIBRARY_LOAD_HOLD=1`: a load waits while a save serialises,
-/// instead of going into the driver beside it (most slow loads we logged
-/// overlapped a save).
-fn hold_for_save() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOAD_HOLD").is_some_and(|v| v == "1"))
-}
-
 /// `VICTORY_LIBRARY_SAVE_QUIET=ms`: a save on the clock waits until no
 /// load has run for that long; the save at exit does not.
 fn save_quiet_ms() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();
     *MS.get_or_init(|| std::env::var("VICTORY_LIBRARY_SAVE_QUIET").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
-}
-
-/// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
-fn one_call() -> Option<MutexGuard<'static, ()>> {
-    static ON: OnceLock<bool> = OnceLock::new();
-    static CALLING: Mutex<()> = Mutex::new(());
-    ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOCK").is_some_and(|v| v == "1"))
-        .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 const LIBRARY_FILE: &str = "host-pipelines.bin";
@@ -835,17 +796,14 @@ pub(crate) fn pipeline(
         return create();
     };
     let began = std::time::Instant::now();
-    let (loaded, named, held, during_save) = if never_load() {
+    let (loaded, named, during_save) = if never_load() {
         let none = std::time::Duration::ZERO;
-        (Err(windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "VICTORY_LIBRARY_LOADS=never")), none, none, false)
+        (Err(windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "VICTORY_LIBRARY_LOADS=never")), none, false)
     } else {
         let loaded = {
             let _turn = load_turn();
-            let _all = one_call();
             let _one = same_name(name);
             let named = began.elapsed();
-            let _save = hold_for_save().then(|| library.saving.read().unwrap_or_else(|e| e.into_inner()));
-            let held = began.elapsed();
             let during_save = SAVING.load(Ordering::Relaxed);
             let _call = call("load", name);
             let loaded = if shard_count() > 1 {
@@ -853,7 +811,7 @@ pub(crate) fn pipeline(
             } else {
                 load(&library.library, PCWSTR(wide.as_ptr()))
             };
-            (loaded, named, held, during_save)
+            (loaded, named, during_save)
         };
         // The load read the library's file (see `trim`).
         LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -863,13 +821,12 @@ pub(crate) fn pipeline(
     let load_took = began.elapsed();
     if load_took >= std::time::Duration::from_secs(2) {
         // Splits a slow load into the wait for a turn and the same name,
-        // the wait for a save, and the driver's own call.
+        // and the driver's own call.
         tracing::info!(
             name,
             ms = load_took.as_millis() as u64,
             name_wait_ms = named.as_millis() as u64,
-            save_wait_ms = (held - named).as_millis() as u64,
-            call_ms = (load_took - held).as_millis() as u64,
+            call_ms = (load_took - named).as_millis() as u64,
             during_save = during_save || SAVING.load(Ordering::Relaxed),
             loaded = loaded.is_ok(),
             "pipeline library: slow load"
@@ -906,11 +863,10 @@ pub(crate) fn pipeline(
         )
     });
     note_live(&wide, &pso);
-    let _all = one_call();
     match library.saving.try_read() {
         Ok(_stores) => store(library, &wide, &pso),
-        // A save is writing the library out: stored after it ([`store_later`]).
-        Err(std::sync::TryLockError::WouldBlock) if store_later() => {
+        // A save is writing the library out: stored after it.
+        Err(std::sync::TryLockError::WouldBlock) => {
             LATER.lock().unwrap_or_else(|e| e.into_inner()).push((wide, Later(pso.clone())));
         }
         Err(_) => {
@@ -919,18 +875,6 @@ pub(crate) fn pipeline(
         }
     }
     Ok(pso)
-}
-
-/// Whether a load from the library is running on any thread.
-fn loads_running() -> bool {
-    CALLS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.1 == "load")
-}
-
-/// `VICTORY_LIBRARY_SAVE_AFTER_LOADS=1`: [`save_while_busy`] waits for a
-/// moment no load runs. Off by default.
-fn save_after_loads() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_SAVE_AFTER_LOADS").is_some_and(|v| v == "1"))
 }
 
 /// As [`save`], from a worker while more pipelines are still queued.
@@ -943,13 +887,6 @@ fn save_after_loads() -> bool {
 /// seconds (default 180; 20 as before); the save when the queue runs dry and
 /// the one at exit are as they were.
 pub(crate) fn save_while_busy() {
-    // Not while a load is in the driver: the serialise waits for it and every
-    // load after waits behind the serialise. One run's second save held 20.8 s
-    // for 26 MB and the title froze 15 s; its first, between loads, took
-    // 35 ms. The save is left for a later pipeline, still due.
-    if save_after_loads() && loads_running() {
-        return;
-    }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
     let every = *EVERY.get_or_init(|| {
@@ -996,17 +933,6 @@ fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
     if unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
     }
-}
-
-/// Whether a pipeline made while a save writes the library out is stored
-/// after the save, and handed to the draws that wait for it at once (on by
-/// default; `VICTORY_LIBRARY_STORE_LATER=0`: its worker waits for the save,
-/// as before). A save of a library of 4.78 GB (an RTX run of 2026-11-28)
-/// takes seconds, and every pipeline made meanwhile, one a frame waits for
-/// among them, waited for it before it was used.
-fn store_later() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STORE_LATER").is_none_or(|v| v != "0"))
 }
 
 /// A pipeline made during a save, for [`LATER`].
@@ -1074,7 +1000,6 @@ pub(crate) fn save(now: bool) {
     // writes the shared library: the pipelines stay counted as added, for
     // the next save. A save at the end waits for that run; others do not.
     let (bytes, _lock) = {
-        let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         // (Once the library was rebuilt at the end of the run, what is
@@ -1227,7 +1152,6 @@ fn compact() {
     };
     let Ok(device) = host.device.cast::<ID3D12Device1>() else { return };
     let live = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
-    let _all = one_call();
     let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a plain query.
     let before = unsafe { library.library.GetSerializedSize() } as u64;
@@ -1307,9 +1231,7 @@ fn save_every_for(bytes: u64, asked: Option<u64>) -> std::time::Duration {
 /// `VICTORY_LIBRARY_MAP=0`).
 fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usize) -> std::io::Result<()> {
     let failed = |e: windows::core::Error| std::io::Error::other(e.to_string());
-    if mapped()
-        && let Some(mut file) = Mapped::create(tmp, size)
-    {
+    if let Some(mut file) = Mapped::create(tmp, size) {
         // SAFETY: a buffer of the size the library asks for.
         return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
     }
@@ -1437,15 +1359,7 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
-///
-/// `VICTORY_EARLY_ALL=1`: every title pipeline is started at creation,
-/// requested before or not, so that the driver's own cache holds it for
-/// later runs.
 pub(crate) fn wanted_early(key: &str) -> bool {
-    static ALL: OnceLock<bool> = OnceLock::new();
-    if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
-        return true;
-    }
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
@@ -1650,7 +1564,7 @@ mod tests {
         let old: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
         std::fs::write(&path, &old).unwrap();
         let blob = Blob::of(dir.path());
-        assert!(matches!(blob, Blob::Mapped(_)) || !mapped());
+        assert!(matches!(blob, Blob::Mapped(_)));
         assert_eq!(blob.bytes(), &old[..]);
         // A save while the old file is mapped.
         let tmp = path.with_extension("tmp");

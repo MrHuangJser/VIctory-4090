@@ -76,11 +76,6 @@ static MADE: Mutex<Option<Made>> = Mutex::new(None);
 /// order they were made in), set once.
 static PRIMED: OnceLock<std::collections::HashMap<Words, u32>> = OnceLock::new();
 
-fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_ORDER").is_none_or(|v| v != "0"))
-}
-
 /// The list is kept in `dir` (the pipelines' folder of the cache) from now on.
 pub(crate) fn use_folder(dir: PathBuf) {
     let _ = DIR.set(dir);
@@ -89,9 +84,6 @@ pub(crate) fn use_folder(dir: PathBuf) {
 /// What `victory warm` adds to its fingerprint: pipelines made with the
 /// samplers in another order are not the driver's to find again.
 pub(crate) fn order() -> Vec<u8> {
-    if !on() {
-        return Vec::new();
-    }
     // (The text names the scheme: changed when the samplers came to be made
     // first of all, before Streamline has the device.)
     let mut bytes = b"static samplers in one order, made first\n".to_vec();
@@ -104,20 +96,15 @@ pub(crate) fn order() -> Vec<u8> {
 /// Makes the samplers of the list, in its order: called when the device is
 /// made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if on() {
-        let (made, new) = sync(device, &[]);
-        let places = new.into_iter().zip(0u32..).collect();
-        let _ = PRIMED.set(places);
-        tracing::info!(samplers = made, "static samplers made in the order of the cache's list");
-    }
+    let (made, new) = sync(device, &[]);
+    let places = new.into_iter().zip(0u32..).collect();
+    let _ = PRIMED.set(places);
+    tracing::info!(samplers = made, "static samplers made in the order of the cache's list");
 }
 
 /// The places of `samplers` in the driver's table where [`prime`] made them
-/// all, else `None` (the order off, not primed, or one met only in this run).
+/// all, else `None` (not primed, or one met only in this run).
 pub(crate) fn primed_places(samplers: &[StaticSampler]) -> Option<Vec<u32>> {
-    if !on() {
-        return None;
-    }
     let primed = PRIMED.get()?;
     let host = crate::host::host_made()?;
     let supported = crate::sampler::aniso_point_mip(&host.device);
@@ -127,7 +114,7 @@ pub(crate) fn primed_places(samplers: &[StaticSampler]) -> Option<Vec<u32>> {
 /// A shader with these static samplers is about to get a pipeline, or was
 /// translated: those not yet in the list are added to it and made.
 pub(crate) fn know(samplers: &[StaticSampler]) {
-    if samplers.is_empty() || !on() {
+    if samplers.is_empty() {
         return;
     }
     // Not `host()`: a translation must not open the device.
@@ -150,9 +137,6 @@ pub(crate) fn know(samplers: &[StaticSampler]) {
 /// with two planes), and the title's samplers met after it take other places
 /// than in a process that asked for it later.
 pub(crate) fn know_own(device: &ID3D12Device, blob: &[u8]) {
-    if !on() {
-        return;
-    }
     // SAFETY: the blob lives through the calls; the deserializer owns the
     // description it hands back until it is dropped, after its last use.
     let words: Vec<Words> = unsafe {

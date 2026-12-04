@@ -14252,7 +14252,7 @@ fn submit_split_line(frames: f64) -> (f64, f64, f64) {
          finding what to ask), {:.1} putting the title's bytes under flights' writes, {:.1} in the lists' steps (refreshes {:.1} \
          in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on several threads, {:.1} one at a time in {:.0} \
          before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies \
-         in the card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
+         in the card's memory, {:.1} sending the lists; ahead of these {:.1} waiting for the \
          submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
          swept; at the end {:.1} waiting for the heaps' records; after the sending {after:.1} (the flight noted, landed lists \
          reset and given back)",
@@ -14271,7 +14271,6 @@ fn submit_split_line(frames: f64) -> (f64, f64, f64) {
         ms[3],
         ms[4],
         ms[5],
-        "on",
         ms[11],
         ms[12],
         ms[13],
@@ -14375,7 +14374,7 @@ fn split_line(frames: f64) {
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
-         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close (or submission)",
+         first two beside the recording, {:.1} ms waited for at the lists' close (or submission)",
         h[0],
         h[1],
         h[2],
@@ -16667,7 +16666,7 @@ impl Meter {
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
                      {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK); \
-                     {gpu_ro_left:.1} MB declared written in GPU-read-only memory clipped (VICTORY_GPU_RO_SKIP)",
+                     {gpu_ro_left:.1} MB declared written in GPU-read-only memory clipped",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
@@ -16707,7 +16706,7 @@ impl Meter {
                 tracing::info!(
                     "texture refreshes that did not wait for title memory to hold still, per frame (VICTORY_TEXTURE_NO_WAIT=1): \
                      {through:.1} read through the kernel, {left:.1} left for the next refresh (a page was not there), \
-                     {filled:.1} first fillings from the pages there (VICTORY_TEXTURE_FILL=0: left empty), {short:.1} of them \
+                     {filled:.1} first fillings from the pages there, {short:.1} of them \
                      with less than was mapped (looked at again)"
                 );
             }
@@ -16716,8 +16715,7 @@ impl Meter {
             if read + waited > 0.0 {
                 tracing::info!(
                     "exact texture refreshes (uploads before a bake) that found title memory being remapped, per frame: \
-                     {read:.1} read whole through the kernel without waiting, {waited:.1} waited (a page was not there) \
-                     (VICTORY_EXACT_NO_WAIT=0: all wait)"
+                     {read:.1} read whole through the kernel without waiting, {waited:.1} waited (a page was not there)"
                 );
             }
         }
@@ -16947,10 +16945,10 @@ impl Meter {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                 let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
                 tracing::info!(
-                    "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
+                    "textures from the first level viewed, since the start: {copies} host copies of the \
                      levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
                      {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
-                     out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
+                     out as the host copy held those bytes; {} MB of texture blocks free; \
                      {} looks for textures to let go, {:.2} ms each, the longest {:.1}",
                     bytes >> 20,
                     whole >> 20,
@@ -17075,7 +17073,7 @@ impl Meter {
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 tracing::info!(
-                    "what shaders wrote put into title memory per frame (VICTORY_EXACT_BACK): {:.0} pieces in {:.0} writes, {:.1} MB; {:.0} pieces joined over gaps",
+                    "what shaders wrote put into title memory per frame: {:.0} pieces in {:.0} writes, {:.1} MB; {:.0} pieces joined over gaps",
                     put[0],
                     put[1],
                     put[2] / 1e6,

@@ -5700,12 +5700,10 @@ impl State {
                 let mut any_deferred = false;
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
-                let lv_on = crate::descriptor::host::list_views();
                 let mut key_readable = |handle: u64, kind: Option<ResourceType>, buf_w: bool, img_w: bool| {
                     let bw = STORES.get() && buf_w;
                     let iw = IMAGE_STORES.get() && img_w;
-                    if lv_on
-                        && let Some(words) = crate::descriptor::record_at(handle)
+                    if let Some(words) = crate::descriptor::record_at(handle)
                         && crate::descriptor::host::with_listed_entry(words, |view, buf_copy, listed| {
                             let Some(kind) = kind.or(listed.kind) else {
                                 return;
@@ -5818,7 +5816,6 @@ impl State {
                     host.slot_tabled(title + k);
                 }
             }
-            let list_views = crate::descriptor::host::list_views();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -5842,8 +5839,7 @@ impl State {
                 // one coalesced CopyDescriptors call, and nothing more if
                 // nothing changed in the list since. Non-listable views
                 // (CBV/RTAS) are returned directly to skip a second lock.
-                let direct_view = if list_views
-                    && let Some(words) = crate::descriptor::record_at(at)
+                let direct_view = if let Some(words) = crate::descriptor::record_at(at)
                 {
                     let outcome = batch.stage_listed_with(
                         recording,

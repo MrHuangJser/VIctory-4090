@@ -9416,7 +9416,7 @@ pub(crate) fn exact_line(frames: f64) {
     }
     let (kept, quarantined, pooled_bytes) = EXACT.snapshot();
     tracing::info!(
-        "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
+        "buffer views off their copy's elements: \
          {:.1} asked for per frame, {:.1} new + {:.1} recycled copies per frame, {kept} kept ({quarantined} quarantined, {} MiB pooled)",
         asked as f64 / frames,
         made as f64 / frames,
