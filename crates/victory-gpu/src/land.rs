@@ -41,7 +41,7 @@ const JOB: usize = 256 << 10;
 
 /// See the file.
 pub(crate) fn on() -> bool {
-    crate::safecopy::on() && crate::shadow::exact_back()
+    crate::safecopy::on()
 }
 
 /// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`).

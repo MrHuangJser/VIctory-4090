@@ -3633,6 +3633,7 @@ impl HostHeap {
     /// was brought up to date: due again from frame `again` (uploaded with
     /// that many bytes of its memory there, not all), or not until the
     /// slot is written again.
+    #[cfg(test)]
     pub(crate) fn texture_slot_done(&self, index: u32, write: u64, again: Option<(u64, u64)>) {
         let mut textures = self.queue(super::queue_site::TELL);
         textures.note_served(index, write, crate::frame::current());
@@ -3643,6 +3644,7 @@ impl HostHeap {
     }
 
     /// Title slot `index` was uploaded whole: see [`TextureQueue::recheck`].
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn texture_slot_recheck(
         &self,
@@ -3667,12 +3669,14 @@ impl HostHeap {
     /// Nothing to upload at title slot `index` now (its memory is not
     /// mapped, or no more of it than before): looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
+    #[cfg(test)]
     pub(crate) fn texture_slot_later(&self, index: u32, write: u64, frame: u64, most: u64) {
         let mut textures = self.queue(super::queue_site::TELL);
         textures.later(index, write, frame, most);
     }
 
     /// See [`TextureQueue::hold`].
+    #[cfg(test)]
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
         self.queue(super::queue_site::TELL).hold(index, write, due);
     }
@@ -6108,39 +6112,12 @@ impl HostHeap {
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
-    /// resource (a buffer view's slot must show the host copy that is
-    /// brought up to date for it: with growing windows the pass over the
-    /// heap makes it again when it does not).
+    /// resource (diagnostics).
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         use windows::core::Interface;
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
         Some(kept.as_ref()?.as_raw() == buffer.as_raw())
-    }
-
-    /// What slot `index` views (diagnostics).
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn shown(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept_in(index)
-    }
-
-    /// Whether host slot `index` shows a window of title memory that a longer
-    /// one took the place of (`crate::shadow::grow`).
-    pub(crate) fn shows_taken_over(&self, index: u32) -> bool {
-        crate::shadow::grow()
-            && crate::shadow::any_taken_over()
-            && self.kept_in(index).is_some_and(|shown| crate::shadow::taken_over(&shown))
-    }
-
-    /// Host slot `index` is made again by the next [`HostHeap::mirror`] of
-    /// it, as if the title had written it: what it showed is retired when
-    /// the new view is kept.
-    pub(crate) fn make_again(&self, index: u32) {
-        if index >= self.count {
-            return;
-        }
-        let _held = self.made.lock(index);
-        self.quick_is(index, 0);
-        self.made.set(index, 0);
     }
 
     /// What the queue of textures picked by index knows of title slot
@@ -6485,16 +6462,6 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     }
     let shadow = crate::shadow::find(address, len)?;
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
-}
-
-/// Whether buffer view `view` begins outside the buffer it is of: [`make`]
-/// and [`buffer_copy`] then look the copy up differently (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn view_outside_buffer(view: &View) -> bool {
-    match (buffer_range(view), buffer_extent(view)) {
-        (Some((address, _)), Some((base, width))) => address < base || address - base >= width.max(1),
-        _ => false,
-    }
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -11596,10 +11563,9 @@ pub(crate) fn invalidate_list_texture_views() {
 }
 
 #[inline]
-fn list_views_generation(frame: u64) -> (u64, u64, u64) {
+fn list_views_generation(frame: u64) -> (u64, u64) {
     (
         frame >> 5,
-        crate::shadow::GROWN[0].load(std::sync::atomic::Ordering::Acquire),
         LIST_VIEWS_GEN.load(std::sync::atomic::Ordering::Acquire),
     )
 }
@@ -11625,7 +11591,7 @@ pub(crate) struct Listed {
     /// Read at this epoch of the list ([`crate::host::HostList::epoch`]) with
     /// this depth target tested: up to date; and whether it is that target's.
     pub(crate) ready: (u64, usize, bool),
-    /// Buffer-SRV readiness at `list.write_epoch() + (GROWN[0] << 32)`.
+    /// Buffer-SRV readiness at `list.write_epoch()`.
     pub(crate) ready_buf: u64,
     /// UAV readiness at `(ready_epoch, buf_writes, img_writes)`.
     pub(crate) ready_uav: (u64, bool, bool),
@@ -11651,7 +11617,7 @@ struct ListView {
     /// non-buffer entries).
     tex_gen: u64,
     /// True for object texture views (`View::Shader` / `View::Unordered`) and
-    /// buffer views (`is_buf`, invalidated via `GROWN[0]` and `LIST_VIEWS_GEN`)
+    /// buffer views (`is_buf`, invalidated via `LIST_VIEWS_GEN`)
     /// that stay valid across an 8-frame `ListViews` epoch; placed texture
     /// views stay frame-scoped.
     cross_frame: bool,
@@ -11691,7 +11657,7 @@ impl ListView {
 /// same ~40 global views on all ~440 command lists every frame.
 struct ListViews {
     recording: u64,
-    epoch: (u64, u64, u64),
+    epoch: (u64, u64),
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -11718,7 +11684,7 @@ impl ListViews {
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
             Some(ListViews {
                 recording: 0,
-                epoch: (u64::MAX, 0, 0),
+                epoch: (u64::MAX, 0),
                 heap,
                 step,
                 start,

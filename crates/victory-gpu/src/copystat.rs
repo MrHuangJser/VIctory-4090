@@ -134,15 +134,6 @@ pub(crate) enum C {
     GroupsEndWrites,
     GroupsBeginWrites,
     GroupsOther,
-    /// Root views bound as the list bound them before, and looked up
-    /// (`draw.rs` `State::root_view`, `VICTORY_ROOT_SAME`).
-    RootSameHit,
-    RootSameMiss,
-    /// Bytes of host copy the root SRV tables asked to be brought up to
-    /// date, and of those left out as an earlier tail of the list covered
-    /// them (`draw.rs` `refresh_tail`, `VICTORY_ROOT_TAILS`).
-    RootTailAsked,
-    RootTailCovered,
     /// Windows given their side on the card late (`shadow.rs`
     /// `card_late_windows`, `VICTORY_CARD_WINDOWS_LATE`), and their bytes;
     /// and the times one due found no room.
@@ -162,11 +153,6 @@ pub(crate) enum C {
     /// of those made (`Host::read_back_buffer`).
     ReadBacksMade,
     ReadBacksMadeBytes,
-    /// Tables that found no dynamic slots and read a run another list made
-    /// this frame from the same records at another table, and their slots
-    /// (`VICTORY_SAME_TABLES`).
-    FreshSameUsed,
-    FreshSameUsedSlots,
 }
 // (Raised from 80 when the PR wave took the counters past it.)
 const COUNTERS: usize = 128;
@@ -1284,69 +1270,10 @@ fn log_memory() {
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}; windows grown (VICTORY_WINDOW_GROW): {} since the start, \
-         {} taken over and still held {:.0} MB, {} slots of the heap and {} of draws' tables moved \
-         to the longer one",
+         reset since they were made: {}",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         lists[3],
-        crate::shadow::GROWN[0].load(Relaxed),
-        crate::shadow::taken_over_held().0,
-        mb(crate::shadow::taken_over_held().1),
-        crate::shadow::GROWN[1].load(Relaxed),
-        crate::shadow::GROWN[2].load(Relaxed),
-    );
-    if crate::shadow::grow() {
-        log_heap_elsewhere();
-    }
-}
-
-/// The memory line on the slots the pass over the heap found showing another
-/// copy than the one it brings up to date (`VICTORY_WINDOW_GROW`).
-fn log_heap_elsewhere() {
-    use crate::draw::{
-        HEAP_ELSEWHERE_OUTSIDE, HEAP_ELSEWHERE_SLOTS, HEAP_ELSEWHERE_WHY, HEAP_LOOKS, HEAP_MADE_AGAIN_NULL,
-        HEAP_VIEWS_ELSEWHERE, HEAP_VIEWS_STILL_ELSEWHERE,
-    };
-    // Shown kind by found kind (`crate::shadow::copy_kind`).
-    let w = |shown: usize, found: usize| HEAP_ELSEWHERE_WHY[shown * 5 + found].load(Relaxed);
-    let (looks, passes) = (HEAP_LOOKS[0].load(Relaxed), HEAP_LOOKS[1].load(Relaxed));
-    let elsewhere = HEAP_VIEWS_ELSEWHERE.load(Relaxed);
-    let named = [w(0, 1), w(1, 1), w(2, 1), w(1, 2), w(1, 3), w(3, 1), w(3, 3), (0..5).map(|f| w(4, f)).sum::<u64>()];
-    tracing::info!(
-        "memory, heap slots elsewhere: {elsewhere} in {looks} looks over {passes} passes ({:.3} a pass), \
-         {} distinct slots; still elsewhere after being made again {}; begin outside their buffer {}; \
-         shown -> found: taken over -> window {}, window -> window {}, own bytes -> window {}, \
-         window -> own bytes {}, window -> title buffer {}, title buffer -> window {}, \
-         title buffer -> title buffer {}, let go -> any {}, other {}; made again on the longer window \
-         and left null {}",
-        elsewhere as f64 / passes.max(1) as f64,
-        HEAP_ELSEWHERE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).len(),
-        HEAP_VIEWS_STILL_ELSEWHERE.load(Relaxed),
-        HEAP_ELSEWHERE_OUTSIDE.load(Relaxed),
-        named[0],
-        named[1],
-        named[2],
-        named[3],
-        named[4],
-        named[5],
-        named[6],
-        named[7],
-        elsewhere.saturating_sub(named.iter().sum()),
-        HEAP_MADE_AGAIN_NULL.load(Relaxed),
-    );
-    let [taken, not_made, below, below_unsized, above] = crate::shadow::window_trim();
-    let mb = |v: u64| v as f64 / (1 << 20) as f64;
-    tracing::info!(
-        "memory, windows cut nearer: {taken} asks of draws took a longer window of their cell instead of \
-         making the cell's own ({:.0} MB not made, since the start); of the windows alive, {:.0} MB lie \
-         below the lowest ask's 256 KiB step ({:.0} MB of them in windows asked for without a length: \
-         VICTORY_WINDOW_TAILS=1) and {:.0} MB past the highest ask's 1 MiB line in windows only asked for \
-         with a length (VICTORY_WINDOW_KB=1024)",
-        mb(not_made),
-        mb(below),
-        mb(below_unsized),
-        mb(above),
     );
 }
 
@@ -1881,25 +1808,9 @@ pub(crate) fn log(frames: f64) {
         c[C::GroupsOther as usize]
     );
     tracing::info!(
-        "  root views, per frame: {:.0} bound as the list bound them before, {:.0} looked up (VICTORY_ROOT_SAME)",
-        c[C::RootSameHit as usize],
-        c[C::RootSameMiss as usize]
-    );
-    tracing::info!(
-        "  root SRV tables, per frame: {:.0} bytes of host copy asked, {:.0} of them left out as an earlier tail covered them (VICTORY_ROOT_TAILS)",
-        c[C::RootTailAsked as usize],
-        c[C::RootTailCovered as usize]
-    );
-    tracing::info!(
         "  table entries not made afresh, per frame: {:.0}, {:.0} of them left as they were (VICTORY_TABLE_SAME)",
         c[C::TableEntries as usize],
         c[C::TableEntriesSame as usize]
-    );
-    tracing::info!(
-        "  tables with no room that read the same records' run of another table, per frame: {:.0}, {:.0} \
-         slots",
-        c[C::FreshSameUsed as usize],
-        c[C::FreshSameUsedSlots as usize]
     );
     let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();

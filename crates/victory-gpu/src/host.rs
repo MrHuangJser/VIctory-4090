@@ -4797,38 +4797,6 @@ impl CardPlan {
             }
         }
     }
-
-    /// Verification mode (`VICTORY_GPU_RO_CHECK=1`): warns if any compared
-    /// 64 KiB piece that changed on the card overlaps a GPU-read-only region.
-    fn check_gpu_ro(&self, differs: &[u32]) {
-        if !crate::shadow::gpu_ro_check() {
-            return;
-        }
-        static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
-            let (base, shadow_len) = r.shadow.span();
-            for p in 0..r.span.pieces {
-                if !differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
-                    continue;
-                }
-                let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                let at = base + lo as u64;
-                let len = (hi - lo) as u64;
-                if crate::shadow::overlaps_gpu_readonly(at, len) {
-                    let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n <= 16 || n.is_power_of_two() {
-                        tracing::warn!(
-                            hit = n,
-                            piece = format_args!("{at:#x}..{:#x}", at + len),
-                            declared = format_args!("{:#x}..{:#x}", r.declared.0, r.declared.1),
-                            shadow = format_args!("{base:#x}+{shadow_len:#x}"),
-                            "VICTORY_GPU_RO_CHECK: GPU compare saw changed bytes inside a GPU-read-only region"
-                        );
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// What a submission does for copies in the card's memory.
@@ -8978,7 +8946,6 @@ impl Host {
             for (plan, behind) in &plans {
                 let behind = *behind;
                 plan.picked_found(differs);
-                plan.check_gpu_ro(differs);
                 fetched.clear();
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     collect_flagged_range(
@@ -9567,7 +9534,6 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
-        plan.check_gpu_ro(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
@@ -10442,10 +10408,10 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
-        // One write-watch asking for everything the submission refreshes
-        // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
+        // One write-watch asking for everything the submission refreshes:
+        // per copy, the span of its refreshed ranges.
         let mut cross_plan = cross::Plan::default();
-        if crate::watch::once() {
+        {
             let mut extra_ranges: Vec<(usize, usize)> = Vec::new();
             if asked_first.is_some() {
                 // `batch.spans` and `batch.ranges` already cover every list
@@ -10559,29 +10525,6 @@ impl Host {
                 } else {
                     cross_plan.clear();
                 }
-            }
-        } else if behind {
-            if cross::on() {
-                batch.copy_spans(runs, &parts);
-                cross_plan = cross::plan(&batch, runs);
-                if cross_plan.has_waits() {
-                    cross::note_fallback_wait();
-                    if !cross_plan.other_waits.is_empty() {
-                        cross::note_other_wait();
-                    }
-                    let settling = std::time::Instant::now();
-                    self.settle(&mut submitted, WHY_STALE);
-                    settled += settling.elapsed();
-                    behind = false;
-                    cross_plan.clear();
-                }
-            }
-            if behind && !batch.stale_under_flights_with(&cross_plan.writers).is_empty() {
-                let settling = std::time::Instant::now();
-                self.settle(&mut submitted, WHY_STALE);
-                settled += settling.elapsed();
-                behind = false;
-                cross_plan.clear();
             }
         }
         if behind && cross::on()
@@ -10878,7 +10821,7 @@ impl Host {
             }
             for &(ref writer, lo, hi) in &cross_plan.writers {
                 if !writer.writes_pending_in(lo, hi)
-                    && !(crate::watch::light() && writer.nothing_new_with(&batch.ahead_snap, lo, hi - lo))
+                    && !writer.nothing_new_with(&batch.ahead_snap, lo, hi - lo)
                 {
                     Batch::update_with(&batch.ahead_snap, writer, lo, hi);
                 }
@@ -14328,7 +14271,7 @@ fn submit_split_line(frames: f64) -> (f64, f64, f64) {
         ms[3],
         ms[4],
         ms[5],
-        if crate::watch::light() { "on" } else { "off" },
+        "on",
         ms[11],
         ms[12],
         ms[13],
@@ -14411,7 +14354,7 @@ fn split_line(frames: f64) {
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
          bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
          waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
-         as they were, {:.1} MB to go up in {:.0} runs (VICTORY_SEND_CHANGED)",
+         as they were, {:.1} MB to go up in {:.0} runs",
         a[0],
         a[1] / 1024.0,
         a[11] / 1e6,
@@ -14585,7 +14528,7 @@ thread_local! {
 /// 580 copies a frame, one after the other on the submitting thread, 3.4 to
 /// 6.5 ms (session play-1125-0203).
 fn ahead_of_writes() -> bool {
-    wide_refresh() && crate::watch::light()
+    wide_refresh()
 }
 
 /// Whether everything a submission refreshes is brought up to date in one go,
@@ -15223,7 +15166,7 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+        if !shadow.nothing_new(from, to - from) {
             Self::update(&shadow, from, to);
         }
         let ns = started.elapsed().as_nanos() as u64;
@@ -15421,7 +15364,6 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
         let mut lap = std::time::Instant::now();
         const FEW: usize = 32;
@@ -15430,20 +15372,12 @@ impl Batch {
         // lock-free `nothing_new_with` sift straight into the single parallel
         // `wide_each_scoped` wave below — eliminating BOTH the 2.4 ms single-threaded
         // sift AND any second thread-pool wake.
-        let fused_sift = kept && !batch && spans.len() > FEW;
+        let fused_sift = kept && spans.len() > FEW;
         if !fused_sift {
             let all = spans.len();
-            if batch {
-                let mut same = crate::shadow::nothing_new_all(
-                    spans.iter().map(|&(idx, from, to)| (&*self.spans[idx].0, from, to)),
-                )
-                .into_iter();
-                spans.retain(|_| !same.next().unwrap_or(false));
-            } else {
-                let ahead_snap = &self.ahead_snap;
-                let all_spans = &self.spans;
-                spans.retain(|&(idx, from, to)| !all_spans[idx].0.nothing_new_with(ahead_snap, from, to - from));
-            }
+            let ahead_snap = &self.ahead_snap;
+            let all_spans = &self.spans;
+            spans.retain(|&(idx, from, to)| !all_spans[idx].0.nothing_new_with(ahead_snap, from, to - from));
             let skipped = (all - spans.len()) as u64;
             if skipped != 0 {
                 FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
@@ -15670,27 +15604,18 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         const FEW: usize = 32;
-        let light = crate::watch::light();
-        let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
-        if light {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-        }
-        if light && (self.refreshes.len() <= FEW || batch) {
+        crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        if self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
-            if batch {
-                let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
-                self.refreshes.retain(|_| !same.next().unwrap_or(false));
-            } else {
-                let ahead_snap = &self.ahead_snap;
-                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
-            }
+            let ahead_snap = &self.ahead_snap;
+            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
             crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
-        let many = light && self.refreshes.len() > FEW;
+        let many = self.refreshes.len() > FEW;
         let mut lap = std::time::Instant::now();
         if many {
             AMONG[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -15724,39 +15649,30 @@ impl Batch {
             let started = std::time::Instant::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
-            if light {
-                // A number to a free thread, not a job to each copy.
-                let check_noop = self.refreshes.len() > FEW && !batch;
-                if ahead {
-                    crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-                }
-                let ahead_snap = &self.ahead_snap;
-                crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
-                    let mut noops = 0u64;
-                    for (shadow, from, to) in &self.refreshes[lo..hi] {
-                        if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
-                            noops += 1;
-                            continue;
-                        }
-                        Self::update_with(ahead_snap, shadow, *from, *to);
-                    }
-                    if noops > 0 {
-                        FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
-                    }
-                });
-                self.refreshes.clear();
-            } else {
-                let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                    .refreshes
-                    .drain(..)
-                    .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
-                    .collect();
-                crate::shadow::wide_run(jobs);
+            // A number to a free thread, not a job to each copy.
+            let check_noop = self.refreshes.len() > FEW;
+            if ahead {
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             }
+            let ahead_snap = &self.ahead_snap;
+            crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
+                let mut noops = 0u64;
+                for (shadow, from, to) in &self.refreshes[lo..hi] {
+                    if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+                        noops += 1;
+                        continue;
+                    }
+                    Self::update_with(ahead_snap, shadow, *from, *to);
+                }
+                if noops > 0 {
+                    FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
+                }
+            });
+            self.refreshes.clear();
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
-            if light && ahead {
+            if ahead {
                 crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             }
             let ahead_snap = &self.ahead_snap;
@@ -19809,9 +19725,6 @@ mod refresh_tests {
             let data = memory(len);
             (Shadow::unbacked(start as u64, data, len as u64, false), start, len, data as usize)
         };
-        // What was last written so, by offset.
-        let mut undeclared = std::collections::HashMap::new();
-        let exact = std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0");
         let stop = AtomicBool::new(false);
         // Also when an assertion fails on one of the threads.
         struct Stop<'a>(&'a AtomicBool);
@@ -19916,16 +19829,6 @@ mod refresh_tests {
             let mut value = 1u32;
             for round in 0..rounds {
                 check(round, &mut random, false);
-                if exact {
-                    let c = &carded[0];
-                    let mut card = c.card.lock().unwrap();
-                    for _ in 0..40 {
-                        value += 1;
-                        let at = random.below(LEN / 32) * 32 + 4 * 6;
-                        card.2[at..at + 4].copy_from_slice(&value.to_le_bytes());
-                        undeclared.insert(at, value);
-                    }
-                }
                 // The flight of this submission: its shaders' writes.
                 for (which, c) in carded.iter().enumerate() {
                     if c.flying.swap(true, Ordering::Acquire) {
@@ -19971,17 +19874,7 @@ mod refresh_tests {
                     let (held, there) = (bytes(c.data, c.len), bytes(c.start, c.len));
                     assert_eq!(first(held, there), None, "round {round}: a card copy's CPU side (class {})", c.class);
                     let card = c.card.lock().unwrap();
-                    let mut side = card.2.clone();
-                    if c.class == carded[0].class {
-                        // (They may have been landed meanwhile, by a flight
-                        // that declared their range, and may not.)
-                        for (&at, &value) in &undeclared {
-                            let on_card = u32::from_le_bytes(side[at..at + 4].try_into().unwrap());
-                            assert_eq!(on_card, value, "round {round}: an older value at {at:#x}");
-                            side[at..at + 4].copy_from_slice(&there[at..at + 4]);
-                        }
-                    }
-                    assert_eq!(first(&side, there), None, "round {round}: a card copy's card side (class {})", c.class);
+                    assert_eq!(first(&card.2, there), None, "round {round}: a card copy's card side (class {})", c.class);
                 }
                 assert_eq!(first(bytes(plain.3, plain.2), bytes(plain.1, plain.2)), None, "round {round}: the other copy");
             }
@@ -20017,7 +19910,7 @@ mod refresh_tests {
             best = best.min(started.elapsed().as_secs_f64() * 1e3);
             copy.take_dirty();
         }
-        println!("VICTORY_LIGHT_REFRESH {}: best {best:.3} ms", crate::watch::light());
+        println!("bytes_under_overlapping_ranges: best {best:.3} ms");
     }
 
     /// A range nothing wrote is known to be as it was, at its ends too, and
@@ -20097,13 +19990,8 @@ mod refresh_tests {
         }
         copy.update(region, 4 * PAGE);
         let written = copy.take_dirty();
-        if std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0") {
-            assert_eq!(again, []);
-            assert_eq!(written, [(2 * PAGE + 128, 2 * PAGE + 132), (2 * PAGE + 136, 2 * PAGE + 144)]);
-        } else {
-            assert_eq!(again, [(PAGE, 2 * PAGE)]);
-            assert_eq!(written, [(2 * PAGE, 3 * PAGE)]);
-        }
+        assert_eq!(again, [(PAGE, 2 * PAGE)]);
+        assert_eq!(written, [(2 * PAGE, 3 * PAGE)]);
         // SAFETY: as above.
         assert_eq!(unsafe { data.add(2 * PAGE + 129).read() }, 9);
     }
@@ -20201,9 +20089,8 @@ mod refresh_tests {
             }
         }
         println!(
-            "VICTORY_LIGHT_REFRESH {}: a frame's refreshes {:.2} ms in the mean; the submission of all copies {:.2} (best {:.2}), the 29 \
+            "frame_of_refreshes: a frame's refreshes {:.2} ms in the mean; the submission of all copies {:.2} (best {:.2}), the 29 \
              others {:.2} (best {:.2}); the landing thread's puts {:.2}",
-            crate::watch::light(),
             sum / (FRAMES - 2) as f64,
             asking[0] / (FRAMES - 2) as f64,
             best[0],
