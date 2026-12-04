@@ -502,16 +502,20 @@ fn anytime() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_ANYTIME").is_none_or(|v| v != "0"))
 }
 
-/// What a job wrote beside the guards, to be noted ([`Notes::flush`]).
+/// What a job wrote into title memory, to be noted ([`Notes::flush`]).
 #[derive(Default)]
 pub(crate) struct Notes {
-    /// Pages of 4 KiB, by number.
+    /// Pages of 4 KiB written beside the guards, by number.
     pages: Vec<usize>,
-    /// Per piece, from the first such page to the last: address, bytes.
+    /// Per beside piece, from the first such page to the last: address, bytes.
     spans: Vec<(usize, usize)>,
     /// Per piece put beside the guards, all of it: its 64 KiB block and the
     /// copy it was landed through (which the job holds until the flush).
     landed: Vec<(usize, *const crate::shadow::Shadow)>,
+    /// Pages of 4 KiB written directly through the title's own address, by number.
+    direct_pages: Vec<usize>,
+    /// Per direct piece, from the first written page to the last: address, bytes.
+    direct_spans: Vec<(usize, usize)>,
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
@@ -543,30 +547,38 @@ fn taken() -> bool {
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Notes {
-    /// At the end of a job: what it wrote beside the guards is noted.
+    /// At the end of a job: what it wrote (beside the guards or directly into
+    /// title memory) is noted in the journal.
     pub(crate) fn flush(&mut self) {
-        if self.pages.is_empty() {
+        if self.pages.is_empty() && self.direct_pages.is_empty() {
             return;
         }
         let noting = std::time::Instant::now();
-        let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
-        TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
-        if taken() {
-            for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
-                    continue;
-                };
-                if !copy.is_null() && through.all(|other| other == copy) {
-                    // SAFETY: the job holds its copies until this is done.
-                    let copy = unsafe { &*copy };
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+        if !self.pages.is_empty() {
+            let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
+            TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
+            if taken() {
+                for (block, before) in blocks {
+                    let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
+                    let Some(copy) = through.next() else {
+                        continue;
+                    };
+                    if !copy.is_null() && through.all(|other| other == copy) {
+                        // SAFETY: the job holds its copies until this is done.
+                        let copy = unsafe { &*copy };
+                        TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+                    }
                 }
             }
+            self.pages.clear();
+            self.spans.clear();
+            self.landed.clear();
         }
-        self.pages.clear();
-        self.spans.clear();
-        self.landed.clear();
+        if !self.direct_pages.is_empty() {
+            crate::watch::landed_direct(&self.direct_pages, &self.direct_spans);
+            self.direct_pages.clear();
+            self.direct_spans.clear();
+        }
         spent(stat::NOTES, noting);
     }
 }
@@ -684,25 +696,36 @@ unsafe fn piece_at(
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
+            let page = (title + from) / PAGE;
             if beside.is_some() {
-                let page = (title + from) / PAGE;
                 // (Two parts in one page.)
                 if notes.pages.last() != Some(&page) {
                     notes.pages.push(page);
                 }
                 let s = span.get_or_insert((title + from, title + from + n));
                 s.1 = title + from + n;
-            } else if reads::on() {
-                apart.push((title + from, n));
+            } else {
+                if notes.direct_pages.last() != Some(&page) {
+                    notes.direct_pages.push(page);
+                }
+                let s = span.get_or_insert((title + from, title + from + n));
+                s.1 = title + from + n;
+                if reads::on() {
+                    apart.push((title + from, n));
+                }
             }
         }
     });
     if let Some((from, to)) = span {
-        notes.spans.push((from, to - from));
-        // Not through a copy that is not to be noted, if that is asked: the
-        // block then has two.
-        let through = if missing == 0 { copy } else { std::ptr::null() };
-        notes.landed.push((title / BLOCK, through));
+        if beside.is_some() {
+            notes.spans.push((from, to - from));
+            // Not through a copy that is not to be noted, if that is asked: the
+            // block then has two.
+            let through = if missing == 0 { copy } else { std::ptr::null() };
+            notes.landed.push((title / BLOCK, through));
+        } else {
+            notes.direct_spans.push((from, to - from));
+        }
     }
     if !apart.is_empty() {
         reads::watch(&apart);

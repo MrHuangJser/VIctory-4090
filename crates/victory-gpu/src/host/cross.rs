@@ -16,20 +16,39 @@
 //! verified fixed at `0/333` pier frames in a58o, `0/457` in a58q, `0` drops on
 //! 30 s open-world walk in a59a, and near-zero release overhead in a60e).
 //!
-//! What is done: for every `(reader, writer, lo, hi)` overlap resolved in
-//! chronological flight order (`line.landing`, then `line.line`), concurrent
-//! CPU writes in `[lo, hi)` are merged into `writer` first (`merge_under_writes`
-//! and `card_sync`), and a standalone `cross_copy` command list executes strictly
-//! after `card_sync` and strictly before `own.list()` / title `runs` /
-//! `card_check`, copying `[lo, hi)` directly on the GPU from `writer.buffer` to
-//! `reader.buffer` (`CopyBufferRegion`, zero CPU/GPU wait). If a carded reader
-//! already holds `card_before` piece hashes, its touched 64 KiB pieces are
-//! re-hashed into `before` at the end of `cross_copy`. Cases that cannot safely
-//! GPU-copy (in-place shadows, overlapping pending/current shader writes on the
-//! reader) fall back to waiting only for the conflicting writer flights to land.
+//! What is done:
+//! 1. **Cross-shadow writer -> reader forwarding (`ops`)**: for every
+//!    `(reader, writer, lo, hi)` overlap resolved in chronological flight order
+//!    (`line.landing`, then `line.line`), `WriteEvent::Other` non-`Back` writes
+//!    (`back_copy_ranges`, `texture_back_ranges`, `card_steps` copies,
+//!    `Late::Write`) are preserved and awaited (`other_waits`), concurrent CPU
+//!    writes in `[lo, hi)` are merged into `writer` first (`merge_under_writes`
+//!    and `card_sync`), and a standalone `cross_copy` command list executes
+//!    strictly after `card_sync` and strictly before `own.list()` / title
+//!    `runs` / `card_check`, copying `[lo, hi)` directly on the GPU from
+//!    `writer.buffer` to `reader.buffer` (`CopyBufferRegion`, zero CPU/GPU
+//!    wait). If a carded reader already holds `card_before` piece hashes, its
+//!    touched 64 KiB pieces are re-hashed into `before` at the end of
+//!    `cross_copy`. Cases that cannot safely GPU-copy (in-place shadows,
+//!    overlapping pending/current shader writes on the reader) fall back to
+//!    waiting only for the conflicting writer flights to land.
+//! 2. **Single-sided (non-carded) live-read protection (`noncarded_reads` &
+//!    pooled `PreUpload`)**: under `VICTORY_LATE_WAIT=3`, single-sided buffers
+//!    (`card == None`: 1 MiB BAR windows under `VICTORY_WINDOWS_BAR_MB`,
+//!    `VICTORY_WC_BAR`, `< 64 KiB` buffers, and title views) share `Shadow::data`
+//!    directly with the live GPU `Shadow::buffer`. Recording every flight's
+//!    non-carded spans in `Flight::noncarded_reads` lets submission `F2` detect
+//!    overlaps with still-executing `F1` (`host_done < F1.fence`) and route all
+//!    dirty free-gap slices of clean front-only (Case A) and post-`Step::Copy`
+//!    deferred (Case B) read-only shadows through one pooled `UPLOAD` buffer per
+//!    submission (`CROSS_UPLOADS`, `MAX_POOLED_UPLOADS = 8`, `<= 4 MiB`),
+//!    copied in strict GPU queue order after `F1` finishes with `0.00` fence
+//!    waits (`a68x`: `0/204` `popwatch` blips, `0` drops on full 28-switch repro;
+//!    `a69g`: `29.28 FPS`, `gpu_wait 1.10 ms`, `28,488 MB` peak commit;
+//!    `a69h`/`a69i`: 2/2 consecutive `0`-drop pier QA passes).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::shadow::Shadow;
@@ -51,16 +70,28 @@ pub(super) struct CrossOp {
     pub(super) hi: usize,
 }
 
-/// One GPU-ordered transient upload copy into a non-carded host buffer that
-/// would otherwise race with an in-flight `cross_copy` on shared L0 memory.
-pub(super) struct PreUpload {
-    pub(super) dst: Arc<Shadow>,
-    pub(super) from: usize,
-    pub(super) to: usize,
-    pub(super) upload: ID3D12Resource,
+/// One reusable mapped `UPLOAD` buffer recycled via [`CROSS_UPLOADS`] after
+/// its flight's GPU fence completes, avoiding per-frame D3D12 resource churn
+/// and commit-memory bloat.
+pub(super) struct PooledUpload {
+    buffer: ID3D12Resource,
+    ptr: *mut u8,
+    cap: usize,
 }
 
-// SAFETY: `Arc<Shadow>` and `ID3D12Resource` are free-threaded COM/Send types.
+// SAFETY: `ID3D12Resource` is free-threaded COM and `ptr` is its persistent
+// mapped upload address, accessed exclusively by the owning submission/pool.
+unsafe impl Send for PooledUpload {}
+
+/// One packed transient upload buffer servicing every conflicting non-carded
+/// shadow in a single submission, with each dirty slice stored as
+/// `(title_va_from, title_va_to, upload_off)`.
+pub(super) struct PreUpload {
+    pub(super) upload: PooledUpload,
+    pub(super) items: Vec<(Arc<Shadow>, Vec<(usize, usize, usize)>)>,
+}
+
+// SAFETY: `PooledUpload` and `Arc<Shadow>` are `Send`.
 unsafe impl Send for PreUpload {}
 
 /// Planned cross-shadow actions for a single submission.
@@ -78,6 +109,11 @@ pub(super) struct Plan {
     pub(super) extra_ask: Vec<(usize, usize)>,
     /// Conflicting writer ranges that must land before preparing proceeds.
     pub(super) waits: Vec<(Arc<Shadow>, usize, usize)>,
+    /// Conflicting non-`Back` in-flight writes (`back_copy_ranges`,
+    /// `texture_back_ranges`, `card_steps` GPU copies, `Late::Write`, or
+    /// non-shadow landing spans) that cannot be GPU-copied via `writer.buffer`
+    /// and must finish landing before a reader refreshes their title range.
+    pub(super) other_waits: Vec<(usize, usize)>,
 }
 
 impl Plan {
@@ -87,6 +123,11 @@ impl Plan {
         self.writers.clear();
         self.extra_ask.clear();
         self.waits.clear();
+        self.other_waits.clear();
+    }
+
+    pub(super) fn has_waits(&self) -> bool {
+        !self.waits.is_empty() || !self.other_waits.is_empty()
     }
 
     pub(super) fn has_gpu_work(&self) -> bool {
@@ -97,7 +138,7 @@ impl Plan {
 struct Recorded {
     prelude: Prelude,
     _kept: Vec<Arc<Shadow>>,
-    _uploads: Vec<ID3D12Resource>,
+    uploads: Vec<PooledUpload>,
 }
 
 // SAFETY: D3D12 COM objects and `Arc<Shadow>` are free-threaded; the prelude
@@ -114,76 +155,62 @@ pub(super) struct CrossSlot(Arc<Mutex<Option<Recorded>>>);
 /// until its flight's GPU fence completes.
 pub(super) struct CrossWork {
     recorded: Arc<Mutex<Option<Recorded>>>,
-    /// Monotonic fence value signalled on [`CROSS_FENCE`] immediately after
-    /// `cross_copy` executes (`0` when `noncarded_dsts` is empty).
-    fence_val: u64,
-    /// Non-carded reader ranges written on the GPU by `cross_copy`, guarded
-    /// against CPU/GPU write races while `cross_copy` is still executing.
-    noncarded_dsts: Arc<[(Arc<Shadow>, usize, usize)]>,
 }
 
-// SAFETY: `Arc<Mutex<Option<Recorded>>>` and `Vec<(Arc<Shadow>, usize, usize)>`
-// are `Send`; D3D12 COM resources inside `Recorded` are recycled only after the
-// flight's GPU fence completes.
+// SAFETY: `Arc<Mutex<Option<Recorded>>>` is `Send`; D3D12 COM resources inside
+// `Recorded` are recycled only after the flight's GPU fence completes.
 unsafe impl Send for CrossWork {}
 
-struct CrossFence {
-    fence: ID3D12Fence,
-    next: AtomicU64,
-}
-
-// SAFETY: `ID3D12Fence` is free-threaded COM.
-unsafe impl Send for CrossFence {}
-// SAFETY: `ID3D12Fence` is free-threaded COM.
-unsafe impl Sync for CrossFence {}
-
-static CROSS_FENCE: OnceLock<Option<CrossFence>> = OnceLock::new();
-
-fn cross_fence(device: &ID3D12Device) -> Option<&'static CrossFence> {
-    CROSS_FENCE
-        .get_or_init(|| {
-            // SAFETY: plain D3D12 fence creation.
-            unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }
-                .inspect_err(|e| tracing::warn!(error = %e, "no dedicated fence for cross-shadow GPU copies"))
-                .ok()
-                .map(|fence| CrossFence {
-                    fence,
-                    next: AtomicU64::new(0),
-                })
-        })
-        .as_ref()
-}
-
-pub(super) fn signal(device: &ID3D12Device, queue: &ID3D12CommandQueue, value: u64) {
-    if value == 0 {
-        return;
-    }
-    if let Some(cf) = cross_fence(device) {
-        // SAFETY: `queue` and `cf.fence` are live D3D12 objects.
-        let _ = unsafe { queue.Signal(&cf.fence, value) };
-    }
-}
-
-pub(super) fn wait_fence(device: &ID3D12Device, target: u64, event: HANDLE) {
-    if target == 0 {
-        return;
-    }
-    if let Some(cf) = cross_fence(device) {
-        // SAFETY: `cf.fence` is live and `event` is owned/serialised by the caller under `submitted`.
-        unsafe { wait_host_fence(&cf.fence, target, event, "cross_noncarded") };
-    }
-}
-
 static CROSS_WORK: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+static CROSS_UPLOADS: Mutex<Vec<PooledUpload>> = Mutex::new(Vec::new());
+
+const MAX_POOLED_UPLOADS: usize = 8;
+
+fn take_pooled_upload(host: &Host, need: usize) -> Option<PooledUpload> {
+    {
+        let mut pool = CROSS_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best: Option<(usize, usize)> = None;
+        for (i, u) in pool.iter().enumerate() {
+            if u.cap >= need && u.cap <= need.saturating_mul(4).max(256 << 10)
+                && best.is_none_or(|(_, cap)| u.cap < cap)
+            {
+                best = Some((i, u.cap));
+            }
+        }
+        if let Some((idx, _)) = best {
+            return Some(pool.swap_remove(idx));
+        }
+    }
+    let cap = need.next_power_of_two().max(64 << 10);
+    let (buffer, ptr) = host.upload_buffer(cap as u64)?;
+    Some(PooledUpload { buffer, ptr, cap })
+}
+
+fn return_pooled_uploads(uploads: Vec<PooledUpload>) {
+    if uploads.is_empty() {
+        return;
+    }
+    let mut pool = CROSS_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    for u in uploads {
+        if pool.len() < MAX_POOLED_UPLOADS && u.cap <= (4 << 20) {
+            pool.push(u);
+        }
+    }
+}
 
 /// Since the last frame-rate line:
 /// `[0]` GPU copy ops, `[1]` bytes copied, `[2]` submissions with cross_copy,
 /// `[3]` fallback waits, `[4]` non-carded fence waits, `[5]` carded reader rehashes,
-/// `[6]` non-carded GPU pre-uploads avoiding CPU fence waits.
-static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// `[6]` non-carded GPU pre-uploads avoiding CPU fence waits,
+/// `[7]` non-`Back` (`WriteEvent::Other`) overlap waits.
+static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 pub(super) fn note_fallback_wait() {
     STATS[3].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn note_other_wait() {
+    STATS[7].fetch_add(1, Ordering::Relaxed);
 }
 
 pub(super) fn note_noncarded_wait() {
@@ -202,19 +229,21 @@ enum WriteEvent<T> {
 }
 
 /// Resolves chronological `events` once into sorted, disjoint, coalesced
-/// `(lo, hi, writer_id, payload)` segments describing the latest `Back` writer
-/// at every title address (with `Other` events leaving gaps). Walks `events`
+/// `(lo, hi, writer_id, payload)` segments describing the latest writer at
+/// every title address: `Some(payload)` (`writer_id != 0`) for a `Back`
+/// shadow write, or `None` (`writer_id == 0`) for an `Other` write that cannot
+/// be GPU-copied and therefore requires a landing wait if read. Walks `events`
 /// newest-to-oldest maintaining a sorted disjoint `covered` set so repeated
 /// whole-heap flights and hundreds of older 4-byte `Late::Write`s covered by a
 /// newer flight are skipped in O(log K) without fragmenting active intervals.
 fn resolve_latest_writers<T: Clone>(
     events: &[(WriteEvent<T>, usize, usize)],
-) -> Vec<(usize, usize, usize, T)> {
+) -> Vec<(usize, usize, usize, Option<T>)> {
     if events.is_empty() {
         return Vec::new();
     }
     let mut covered: Vec<(usize, usize)> = Vec::new();
-    let mut out: Vec<(usize, usize, usize, T)> = Vec::new();
+    let mut out: Vec<(usize, usize, usize, Option<T>)> = Vec::new();
     for (event, w_from, w_to) in events.iter().rev() {
         let (lo, hi) = (*w_from, *w_to);
         if lo >= hi {
@@ -231,18 +260,20 @@ fn resolve_latest_writers<T: Clone>(
         let mut end_idx = idx;
         while end_idx < covered.len() && covered[end_idx].0 < hi {
             let (c_lo, c_hi) = covered[end_idx];
-            if cursor < c_lo
-                && let WriteEvent::Back(wid, payload) = event
-            {
-                out.push((cursor, c_lo, *wid, payload.clone()));
+            if cursor < c_lo {
+                match event {
+                    WriteEvent::Back(wid, payload) => out.push((cursor, c_lo, *wid, Some(payload.clone()))),
+                    WriteEvent::Other => out.push((cursor, c_lo, 0, None)),
+                }
             }
             cursor = cursor.max(c_hi);
             end_idx += 1;
         }
-        if cursor < hi
-            && let WriteEvent::Back(wid, payload) = event
-        {
-            out.push((cursor, hi, *wid, payload.clone()));
+        if cursor < hi {
+            match event {
+                WriteEvent::Back(wid, payload) => out.push((cursor, hi, *wid, Some(payload.clone()))),
+                WriteEvent::Other => out.push((cursor, hi, 0, None)),
+            }
         }
         let mut merge_start = idx;
         let mut merge_end = end_idx;
@@ -266,7 +297,7 @@ fn resolve_latest_writers<T: Clone>(
         return out;
     }
     out.sort_unstable_by_key(|s| s.0);
-    let mut coalesced: Vec<(usize, usize, usize, T)> = Vec::with_capacity(out.len());
+    let mut coalesced: Vec<(usize, usize, usize, Option<T>)> = Vec::with_capacity(out.len());
     for (lo, hi, wid, payload) in out {
         if let Some(prev) = coalesced.last_mut()
             && prev.2 == wid
@@ -281,30 +312,30 @@ fn resolve_latest_writers<T: Clone>(
 }
 
 /// Binary-searches the sorted disjoint `latest` writer map for intervals
-/// overlapping `[from, to)` written by any shadow other than `reader_id`.
+/// overlapping `[from, to)` written by any shadow other than `reader_id`
+/// (`Some(&payload)`) or by a non-`Back` event (`None`).
 fn query_latest_writers<T>(
-    latest: &[(usize, usize, usize, T)],
+    latest: &[(usize, usize, usize, Option<T>)],
     reader_id: usize,
     from: usize,
     to: usize,
-) -> impl Iterator<Item = (&T, usize, usize)> {
+) -> impl Iterator<Item = (Option<&T>, usize, usize)> {
     let start = latest.partition_point(|s| s.1 <= from);
     latest[start..]
         .iter()
         .take_while(move |s| s.0 < to)
         .filter_map(move |(a, b, wid, payload)| {
-            if *wid == reader_id {
+            if *wid != 0 && *wid == reader_id {
                 return None;
             }
             let lo = from.max(*a);
             let hi = to.min(*b);
-            (lo < hi).then_some((payload, lo, hi))
+            (lo < hi).then_some((payload.as_ref(), lo, hi))
         })
 }
 
 /// Resolves which latest chronological `Back` writer(s) cover `[r_from, r_to)`
-/// of `reader_id`. Used directly by unit tests to verify chronological
-/// resolution semantics.
+/// of `reader_id` (excluding `Other` waits). Used directly by unit tests.
 #[cfg(test)]
 fn resolve_reader_overlaps<T: Clone>(
     reader_id: usize,
@@ -317,7 +348,7 @@ fn resolve_reader_overlaps<T: Clone>(
     }
     let latest = resolve_latest_writers(events);
     query_latest_writers(&latest, reader_id, r_from, r_to)
-        .map(|(p, lo, hi)| (p.clone(), lo, hi))
+        .filter_map(|(p, lo, hi)| p.map(|v| (v.clone(), lo, hi)))
         .collect()
 }
 
@@ -428,9 +459,10 @@ pub(super) fn plan(batch: &Batch, runs: &[&HostList]) -> Plan {
             }
         }
     }
-    if !has_back {
+    if events.is_empty() {
         return out;
     }
+    let _ = has_back;
     let latest = resolve_latest_writers(&events);
     if latest.is_empty() {
         return out;
@@ -447,7 +479,11 @@ pub(super) fn plan(batch: &Batch, runs: &[&HostList]) -> Plan {
             continue;
         }
         let reader_id = Arc::as_ptr(reader) as usize;
-        for (&writer_idx, lo, hi) in query_latest_writers(&latest, reader_id, from, to) {
+        for (writer_opt, lo, hi) in query_latest_writers(&latest, reader_id, from, to) {
+            let Some(&writer_idx) = writer_opt else {
+                out.other_waits.push((lo, hi));
+                continue;
+            };
             let writer = &writer_shadows[writer_idx];
             let (w_start, w_size) = writer.span();
             let (lo, hi) = (lo.max(w_start as usize), hi.min((w_start + w_size) as usize));
@@ -456,6 +492,20 @@ pub(super) fn plan(batch: &Batch, runs: &[&HostList]) -> Plan {
             }
             candidates.push((span_idx, writer_idx, lo, hi));
         }
+    }
+    if out.other_waits.len() > 1 {
+        out.other_waits.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(out.other_waits.len());
+        for (lo, hi) in out.other_waits.drain(..) {
+            if let Some(prev) = merged.last_mut()
+                && lo <= prev.1
+            {
+                prev.1 = prev.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        out.other_waits = merged;
     }
     if candidates.is_empty() {
         return out;
@@ -547,9 +597,13 @@ pub(super) fn plan(batch: &Batch, runs: &[&HostList]) -> Plan {
     out
 }
 
-/// Whether all conflicting writer flights in `waits` have finished landing
-/// (no longer present in either `line.landing` or `line.line`).
-pub(super) fn waits_cleared(line: &Line, waits: &[(Arc<Shadow>, usize, usize)]) -> bool {
+/// Whether all conflicting writer flights in `waits` and `other_waits` have
+/// finished landing (no longer present in either `line.landing` or `line.line`).
+pub(super) fn waits_cleared(
+    line: &Line,
+    waits: &[(Arc<Shadow>, usize, usize)],
+    other_waits: &[(usize, usize)],
+) -> bool {
     for (writer, lo, hi) in waits {
         for w in &line.landing {
             if !w.copy
@@ -568,6 +622,34 @@ pub(super) fn waits_cleared(line: &Line, waits: &[(Arc<Shadow>, usize, usize)]) 
                 if Arc::ptr_eq(shadow, writer) && ranges.iter().any(|&(a, b)| a < *hi && b > *lo) {
                     return false;
                 }
+            }
+        }
+    }
+    for &(lo, hi) in other_waits {
+        for w in &line.landing {
+            if (w.shadow.is_none() || w.copy) && w.from < hi && w.to > lo {
+                return false;
+            }
+        }
+        for item in &line.line {
+            match item {
+                Late::Run(flight) => {
+                    if flight.back_copy_ranges.iter().any(|&(a, b)| a < hi && b > lo)
+                        || flight.texture_back_ranges.iter().any(|&(a, b)| a < hi && b > lo)
+                        || flight
+                            .own
+                            .as_ref()
+                            .is_some_and(|own| own.copied_ranges().iter().any(|&(_, a, b)| a < hi && b > lo))
+                    {
+                        return false;
+                    }
+                }
+                Late::Write(at, _, bytes) if *bytes > 0 => {
+                    if *at < hi && at.saturating_add(*bytes) > lo {
+                        return false;
+                    }
+                }
+                Late::Write(..) | Late::Signal(..) => {}
             }
         }
     }
@@ -604,160 +686,441 @@ fn coalesced_writer_ranges(ops: &[CrossOp]) -> Vec<(Arc<Shadow>, usize, usize)> 
     out
 }
 
-/// Resolves conflicts where a still-executing `cross_copy` wrote a non-carded
-/// host buffer that this submission's CPU refresh (`batch.spans`) would
-/// overwrite on shared L0 memory.
+/// Collects every non-carded, non-in-place [`Shadow`] span read or written on
+/// the GPU by a submission as `(shadow_ptr_key, lo, hi)` with zero `Arc` clones
+/// and zero hash-map allocations (`batch.spans` is already deduplicated per
+/// shadow). All referenced `Shadow`s remain alive via `Flight::lists`,
+/// `Flight::back`, and `Flight::cross` until after `flight.fence` completes.
+pub(super) fn collect_noncarded_reads(
+    batch: &Batch,
+    declared: &[Declared],
+    picked_written: &[(Arc<Shadow>, usize, usize)],
+    ops: &[CrossOp],
+    uploads: &[PreUpload],
+) -> Arc<[(usize, usize, usize)]> {
+    if !on() {
+        return Arc::from([]);
+    }
+    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(batch.spans.len() / 2 + 8);
+    for (shadow, from, to) in &batch.spans {
+        if shadow.carded() || shadow.in_place() {
+            continue;
+        }
+        let (start, size) = shadow.span();
+        let lo = (*from).max(start as usize);
+        let hi = (*to).min((start + size) as usize);
+        if lo < hi {
+            out.push((Arc::as_ptr(shadow) as usize, lo, hi));
+        }
+    }
+    let mut add_extra = |shadow: &Arc<Shadow>, from: usize, to: usize| {
+        if shadow.carded() || shadow.in_place() {
+            return;
+        }
+        let (start, size) = shadow.span();
+        let lo = from.max(start as usize);
+        let hi = to.min((start + size) as usize);
+        if lo >= hi {
+            return;
+        }
+        let key = Arc::as_ptr(shadow) as usize;
+        if let Some(entry) = out.iter_mut().find(|e| e.0 == key) {
+            entry.1 = entry.1.min(lo);
+            entry.2 = entry.2.max(hi);
+        } else {
+            out.push((key, lo, hi));
+        }
+    };
+    for (shadow, ranges) in declared {
+        for &(from, to) in ranges {
+            add_extra(shadow, from, to);
+        }
+    }
+    for &(ref shadow, at, len) in picked_written {
+        add_extra(shadow, at, at.saturating_add(len));
+    }
+    for op in ops {
+        add_extra(&op.reader, op.lo, op.hi);
+        add_extra(&op.writer, op.lo, op.hi);
+    }
+    for u in uploads {
+        for (dst, runs) in &u.items {
+            for &(from, to, _) in runs {
+                add_extra(dst, from, to);
+            }
+        }
+    }
+    out.into()
+}
+
+/// Resolves conflicts where a still-executing flight read or wrote a
+/// single-sided (non-carded) host buffer (`shared_buffer`, `GPU_UPLOAD` BAR
+/// window, `WC_BAR`, `<64 KiB` buffer, or `title view`) and has not yet
+/// completed on the GPU (`host_done < flight.fence`), so a CPU refresh in this
+/// submission would overwrite shared memory while the earlier flight's shaders
+/// or `cross_copy` are still reading it.
 ///
-/// Whenever the conflicting span is a clean front-of-submission refresh
-/// (`batch.pre_front_ready && front_given[idx] == 0`), copies the title bytes
-/// into a transient pooled `UPLOAD` buffer (`uploads`) and marks the span in
-/// `batch.ahead` so `cross_copy` uploads them in strict GPU queue order with
-/// zero CPU/GPU stall. Falls back to returning `Some((is_cross_fence, target))`
-/// only if a conflict cannot be staged as a pre-upload.
+/// Whenever the conflicting span is a clean front-of-submission refresh with no
+/// pending shader writes on `dst`, copies the title bytes into a transient
+/// pooled `UPLOAD` buffer (`uploads`) and marks the span in `batch.ahead` so
+/// `cross_copy` uploads them in strict GPU queue order after `F1` finishes
+/// (zero CPU/GPU stall). Falls back to returning `Some(max_host_fence)` only if
+/// a conflict cannot be staged as a pre-upload.
 pub(super) fn stage_noncarded_conflicts(
     host: &Host,
     batch: &mut Batch,
+    writers: &[(Arc<Shadow>, usize, usize)],
     uploads: &mut Vec<PreUpload>,
-) -> Option<(bool, u64)> {
-    if batch.spans.is_empty() {
+) -> Option<u64> {
+    if batch.spans.is_empty() && writers.is_empty() {
         return None;
     }
-    // SAFETY: plain D3D12 fence completion queries.
-    let cross_done = cross_fence(&host.device).map(|cf| unsafe { cf.fence.GetCompletedValue() });
+    // SAFETY: plain D3D12 fence completion query.
     let host_done = unsafe { host.fence.GetCompletedValue() };
-    let flights: Vec<(bool, u64, Arc<[(Arc<Shadow>, usize, usize)]>)> = {
+    let (landing_ranges, flights): (Vec<(usize, usize)>, Vec<(u64, Arc<[(usize, usize, usize)]>)>) = {
         let line = super::line();
-        line.line
+        let landing_ranges: Vec<(usize, usize)> = line.landing.iter().map(|w| (w.from, w.to)).collect();
+        let flights = line
+            .line
             .iter()
             .filter_map(|item| match item {
                 Late::Run(flight) => {
-                    let cross = flight.cross.as_ref()?;
-                    if cross.noncarded_dsts.is_empty() {
+                    if flight.noncarded_reads.is_empty() || fence_reached(host_done, flight.fence) {
                         return None;
                     }
-                    if cross.fence_val != 0
-                        && let Some(cd) = cross_done
-                    {
-                        if fence_reached(cd, cross.fence_val) {
-                            return None;
-                        }
-                        return Some((true, cross.fence_val, Arc::clone(&cross.noncarded_dsts)));
-                    }
-                    if fence_reached(host_done, flight.fence) {
-                        return None;
-                    }
-                    Some((false, flight.fence, Arc::clone(&cross.noncarded_dsts)))
+                    Some((flight.fence, Arc::clone(&flight.noncarded_reads)))
                 }
                 _ => None,
             })
-            .collect()
+            .collect();
+        (landing_ranges, flights)
     };
     if flights.is_empty() {
         return None;
     }
-    let mut staged_keys: Vec<usize> = Vec::new();
-    let mut max_cross: Option<u64> = None;
+    if batch.ahead_snap.is_empty() && crate::watch::is_kept() {
+        crate::watch::ahead_snapshot_into(&mut batch.ahead_snap);
+    }
+    const PAGE_MASK: usize = 4095;
+    const MAX_SUBMISSION_UPLOAD_BYTES: usize = 8 << 20;
     let mut max_host: Option<u64> = None;
-    for (is_cross, fence, dsts) in flights {
-        let mut need_wait = false;
-        for (dst, lo, hi) in dsts.iter() {
-            let key = Arc::as_ptr(dst) as usize;
+
+    // 1. Merge all active flights' `noncarded_reads` once per `batch.spans`
+    // index (and check post-land `writers`), turning O(flights * reads) inner
+    // work into at most one check per unique non-carded shadow in `batch.spans`.
+    let mut span_slot: Vec<u32> = vec![u32::MAX; batch.spans.len()];
+    // `(span_idx, max_fence, union_lo, union_hi)`
+    let mut merged: Vec<(usize, u64, usize, usize)> = Vec::new();
+    let has_writers = !writers.is_empty();
+    for (fence, reads) in flights {
+        for &(key, lo, hi) in reads.iter() {
+            if has_writers {
+                for (w, w_lo, w_hi) in writers {
+                    if Arc::as_ptr(w) as usize == key && !w.writes_pending_in(*w_lo, *w_hi) {
+                        let (s_start, s_size) = w.span();
+                        let (s_lo, s_hi) = (s_start as usize, (s_start + s_size) as usize);
+                        let f_lo = (lo & !PAGE_MASK).max(s_lo);
+                        let f_hi = (hi.saturating_add(PAGE_MASK) & !PAGE_MASK).min(s_hi);
+                        let ov_lo = (w_lo & !PAGE_MASK).max(f_lo);
+                        let ov_hi = (w_hi.saturating_add(PAGE_MASK) & !PAGE_MASK).min(f_hi);
+                        if ov_lo < ov_hi {
+                            let landing_touches =
+                                !landing_ranges.is_empty() && landing_ranges.iter().any(|&(a, b)| a < ov_hi && b > ov_lo);
+                            if landing_touches || !w.nothing_new_with(&batch.ahead_snap, ov_lo, ov_hi - ov_lo) {
+                                max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
+                            }
+                        }
+                    }
+                }
+            }
             let Some(&idx) = batch.spans_at.get(&key) else {
                 continue;
             };
-            let (r_from, r_to) = (batch.spans[idx].1, batch.spans[idx].2);
-            let ov_lo = r_from.max(*lo);
-            let ov_hi = r_to.min(*hi);
-            if ov_lo >= ov_hi || dst.nothing_new(ov_lo, ov_hi - ov_lo) {
+            let slot = span_slot[idx];
+            if slot == u32::MAX {
+                span_slot[idx] = merged.len() as u32;
+                merged.push((idx, fence, lo, hi));
+            } else {
+                let entry = &mut merged[slot as usize];
+                entry.1 = entry.1.max(fence);
+                entry.2 = entry.2.min(lo);
+                entry.3 = entry.3.max(hi);
+            }
+        }
+    }
+    if merged.is_empty() {
+        return max_host;
+    }
+
+    // Lazily compute 64 KiB physical aliases of `front_title_writes` at most
+    // once per submission, only if a conflicting shadow actually needs it.
+    let mut alias_writes: Option<Vec<(usize, usize)>> = None;
+    let has_title_writes = !batch.front_title_writes.is_empty();
+
+    // 2. Inspect each unique conflicting shadow once; gather dirty runs to pack
+    // into a single pooled `UPLOAD` buffer for the entire submission.
+    struct Staged {
+        idx: usize,
+        key: usize,
+        r_from: usize,
+        r_to: usize,
+        fence: u64,
+        dst: Arc<Shadow>,
+        dirty: crate::shadow::DirtyRuns,
+    }
+    let mut to_stage: Vec<Staged> = Vec::new();
+    let mut total_upload_bytes = 0usize;
+    for (idx, fence, f_lo_raw, f_hi_raw) in merged {
+        let (dst, r_from, r_to) = (&batch.spans[idx].0, batch.spans[idx].1, batch.spans[idx].2);
+        let key = Arc::as_ptr(dst) as usize;
+        let (s_start, s_size) = dst.span();
+        let (s_lo, s_hi) = (s_start as usize, (s_start + s_size) as usize);
+        let f_lo = (f_lo_raw & !PAGE_MASK).max(s_lo);
+        let f_hi = (f_hi_raw.saturating_add(PAGE_MASK) & !PAGE_MASK).min(s_hi);
+        let ov_lo = (r_from & !PAGE_MASK).max(f_lo);
+        let ov_hi = (r_to.saturating_add(PAGE_MASK) & !PAGE_MASK).min(f_hi);
+        if ov_lo >= ov_hi {
+            continue;
+        }
+        let has_gpu_write = batch.pre_front_written.contains_key(&key);
+        let has_post = batch.front_post_refresh.get(idx).copied().unwrap_or(true);
+        let span_matches = batch.front_spans.get(idx).copied() == Some((key, r_from, r_to));
+        let landing_touches =
+            !landing_ranges.is_empty() && landing_ranges.iter().any(|&(a, b)| a < ov_hi && b > ov_lo);
+        // Ultra-fast skip before touching `alias_writes`: when no `Step::Copy`
+        // exists in this submission (`!has_title_writes`), a clean front-only
+        // read-only shadow with no landing overlap needs zero further checks.
+        if !has_title_writes
+            && !has_gpu_write
+            && !landing_touches
+            && batch.pre_front_ready
+            && !batch.front_has_run
+            && !has_post
+            && span_matches
+            && dst.nothing_new_with(&batch.ahead_snap, ov_lo, ov_hi - ov_lo)
+        {
+            continue;
+        }
+        let title_hit = has_title_writes
+            && batch.front_title_writes.iter().any(|&(a, b)| a < r_to && b > r_from);
+        let alias_hit = if has_title_writes {
+            let aliases = alias_writes.get_or_insert_with(|| {
+                const BLOCK: usize = 64 << 10;
+                crate::inplace::shown_elsewhere_in(
+                    batch.front_title_writes.iter().map(|&(a, b)| (a / BLOCK * BLOCK, b)),
+                )
+                .into_iter()
+                .flat_map(|(_, others)| others)
+                .map(|other| (other, other.saturating_add(BLOCK)))
+                .collect()
+            });
+            !aliases.is_empty() && aliases.iter().any(|&(a, b)| a < r_to && b > r_from)
+        } else {
+            false
+        };
+        let only_front = batch.pre_front_ready && !batch.front_has_run && !has_post && span_matches && !alias_hit;
+        let (u_from, u_to) = (r_from.max(s_lo), r_to.min(s_hi));
+
+        // Case A: clean front-only read-only shadow (no `Step::GpuWrite` in this
+        // submission). Safe even when `landing_touches` is true: any `Other`
+        // landing write was already awaited via `other_waits`, any `Back` write
+        // on another shadow is copied on GPU by `cross_plan.ops`, and clearing
+        // `front_spans` + inserting `ahead` stops `refresh_front` from racing
+        // `F1` if `relay_land` finishes before `refresh_front`.
+        if only_front && !has_gpu_write && !dst.in_place() && u_from < u_to {
+            if !landing_touches && dst.nothing_new_with(&batch.ahead_snap, ov_lo, ov_hi - ov_lo) {
                 continue;
             }
-            if staged_keys.contains(&key) {
-                continue;
-            }
-            let (s_start, s_size) = dst.span();
-            let (u_from, u_to) = (r_from.max(s_start as usize), r_to.min((s_start + s_size) as usize));
-            let len = u_to.saturating_sub(u_from);
-            let can_stage = len > 0
-                && len <= (1 << 20)
-                && !dst.in_place()
-                && batch.pre_front_ready
-                && batch.front_given.get(idx).copied().unwrap_or(1) == 0
-                && batch.front_spans.get(idx).copied() == Some((key, r_from, r_to));
-            if can_stage
-                && let Some((upload, ptr)) = host.upload_buffer(len as u64)
-            {
-                crate::host::copy_mapped(ptr, u_from as *const u8, len, false);
+            let dirty = dst.dirty_free_runs(&batch.ahead_snap, u_from, u_to - u_from);
+            if dirty.runs.is_empty() {
                 batch.front_spans[idx] = (key, usize::MAX, 0);
                 batch.ahead.insert(key, (r_from, r_to));
-                uploads.push(PreUpload {
+                continue;
+            }
+            if total_upload_bytes.saturating_add(dirty.bytes) <= MAX_SUBMISSION_UPLOAD_BYTES {
+                total_upload_bytes += dirty.bytes;
+                to_stage.push(Staged {
+                    idx,
+                    key,
+                    r_from,
+                    r_to,
+                    fence,
                     dst: dst.clone(),
-                    from: u_from,
-                    to: u_to,
-                    upload,
+                    dirty,
                 });
-                staged_keys.push(key);
-                STATS[6].fetch_add(1, Ordering::Relaxed);
-            } else {
-                need_wait = true;
-                break;
+                continue;
+            }
+            max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
+            continue;
+        }
+
+        // Case B: read-only shadow with a post-`Step::Copy`/`Placed` refresh in
+        // `run_deferred` (`!has_gpu_write && !front_has_run`). Defer its refresh
+        // out of `refresh_front` and `run_deferred` so `Step::Copy` updates
+        // title memory first and `stage_deferred_preuploads` uploads the final
+        // dirty slices on the GPU after `F1` finishes.
+        if !has_gpu_write && !batch.front_has_run && !dst.in_place() && u_from < u_to {
+            if batch.pre_front_ready && idx < batch.front_spans.len() {
+                batch.front_spans[idx] = (key, usize::MAX, 0);
+            }
+            batch.deferred_preupload.insert(key, (dst.clone(), u_from, u_to, fence));
+            continue;
+        }
+
+        // Case C: shadow is also written by shaders in this submission (`has_gpu_write`,
+        // so `take_snapshots` may read `dst.data`) or submission has `Step::Run`.
+        // Skip only when zero CPU bytes would be copied; otherwise wait on `fence`.
+        if !landing_touches
+            && batch.pre_front_ready
+            && !batch.front_has_run
+            && !title_hit
+            && !alias_hit
+            && !dst.in_place()
+            && u_from < u_to
+        {
+            if dst.nothing_new_with(&batch.ahead_snap, ov_lo, ov_hi - ov_lo) {
+                continue;
+            }
+            let dirty = dst.dirty_free_runs(&batch.ahead_snap, u_from, u_to - u_from);
+            if dirty.runs.is_empty() {
+                if only_front {
+                    batch.front_spans[idx] = (key, usize::MAX, 0);
+                    batch.ahead.insert(key, (r_from, r_to));
+                }
+                continue;
             }
         }
-        if need_wait {
-            if is_cross {
-                max_cross = Some(max_cross.map_or(fence, |m| m.max(fence)));
-            } else {
-                max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
+        max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
+    }
+
+    if !to_stage.is_empty() {
+        if let Some(upload) = take_pooled_upload(host, total_upload_bytes) {
+            let mut items: Vec<(Arc<Shadow>, Vec<(usize, usize, usize)>)> = Vec::with_capacity(to_stage.len());
+            let mut off = 0usize;
+            for s in to_stage {
+                let mut runs = Vec::with_capacity(s.dirty.runs.len());
+                for &(a, b) in &s.dirty.runs {
+                    let len = b - a;
+                    // SAFETY: `upload.ptr` spans `upload.cap >= total_upload_bytes`,
+                    // and `off + len <= total_upload_bytes`.
+                    let dst_ptr = unsafe { upload.ptr.add(off) };
+                    crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                    runs.push((a, b, off));
+                    off += len;
+                }
+                s.dst.commit_dirty_runs(&s.dirty);
+                batch.front_spans[s.idx] = (s.key, usize::MAX, 0);
+                batch.ahead.insert(s.key, (s.r_from, s.r_to));
+                items.push((s.dst, runs));
+            }
+            STATS[6].fetch_add(items.len() as u64, Ordering::Relaxed);
+            uploads.push(PreUpload { upload, items });
+        } else {
+            for s in to_stage {
+                max_host = Some(max_host.map_or(s.fence, |m| m.max(s.fence)));
             }
         }
     }
-    if let Some(hf) = max_host {
-        Some((false, hf))
-    } else {
-        max_cross.map(|cf| (true, cf))
-    }
+    max_host
 }
 
-/// Prepares lightweight metadata (`fence_val`, [`CrossWork`], [`CrossSlot`])
-/// for `ops` and `uploads` on `victory-submit` without touching any D3D12
-/// command lists, allowing `victory-send` (`VICTORY_SUBMIT_SPLIT=1`) to record
-/// `cross_copy` off the submission critical path via [`record_into`].
-pub(super) fn prepare(
+/// Stages non-carded shadows deferred out of `run_deferred` (Case B in
+/// [`stage_noncarded_conflicts`]) right after all `Step::Copy` / `Step::Placed`
+/// steps have updated title memory, packing their final dirty slices into a
+/// single pooled GPU-ordered `PreUpload`. Falls back to returning
+/// `Some((max_fence, fallback_ranges))` only if the upload cap or allocation fails.
+pub(super) fn stage_deferred_preuploads(
     host: &Host,
+    batch: &mut Batch,
+    uploads: &mut Vec<PreUpload>,
+) -> Option<(u64, Vec<(Arc<Shadow>, usize, usize)>)> {
+    if batch.deferred_preupload.is_empty() {
+        return None;
+    }
+    if batch.ahead_snap.is_empty() && crate::watch::is_kept() {
+        crate::watch::ahead_snapshot_into(&mut batch.ahead_snap);
+    }
+    const MAX_DEFERRED_UPLOAD_BYTES: usize = 8 << 20;
+    struct DeferredStaged {
+        dst: Arc<Shadow>,
+        from: usize,
+        to: usize,
+        fence: u64,
+        dirty: crate::shadow::DirtyRuns,
+    }
+    let mut to_stage: Vec<DeferredStaged> = Vec::new();
+    let mut fallback: Vec<(Arc<Shadow>, usize, usize)> = Vec::new();
+    let mut max_fence = 0u64;
+    let mut total_bytes = 0usize;
+    for (_, (dst, from, to, fence)) in batch.deferred_preupload.drain() {
+        let (s_start, s_size) = dst.span();
+        let u_from = from.max(s_start as usize);
+        let u_to = to.min((s_start + s_size) as usize);
+        if u_from >= u_to {
+            continue;
+        }
+        let dirty = dst.dirty_free_runs(&batch.ahead_snap, u_from, u_to - u_from);
+        if dirty.runs.is_empty() {
+            continue;
+        }
+        if total_bytes.saturating_add(dirty.bytes) <= MAX_DEFERRED_UPLOAD_BYTES {
+            total_bytes += dirty.bytes;
+            to_stage.push(DeferredStaged {
+                dst,
+                from: u_from,
+                to: u_to,
+                fence,
+                dirty,
+            });
+        } else {
+            max_fence = max_fence.max(fence);
+            fallback.push((dst, u_from, u_to));
+        }
+    }
+    if !to_stage.is_empty() {
+        if let Some(upload) = take_pooled_upload(host, total_bytes) {
+            let mut items: Vec<(Arc<Shadow>, Vec<(usize, usize, usize)>)> = Vec::with_capacity(to_stage.len());
+            let mut off = 0usize;
+            for s in to_stage {
+                let mut runs = Vec::with_capacity(s.dirty.runs.len());
+                for &(a, b) in &s.dirty.runs {
+                    let len = b - a;
+                    // SAFETY: `upload.ptr` spans `upload.cap >= total_bytes`,
+                    // and `off + len <= total_bytes`.
+                    let dst_ptr = unsafe { upload.ptr.add(off) };
+                    crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                    runs.push((a, b, off));
+                    off += len;
+                }
+                s.dst.commit_dirty_runs(&s.dirty);
+                items.push((s.dst, runs));
+            }
+            STATS[6].fetch_add(items.len() as u64, Ordering::Relaxed);
+            uploads.push(PreUpload { upload, items });
+        } else {
+            for s in to_stage {
+                max_fence = max_fence.max(s.fence);
+                fallback.push((s.dst, s.from, s.to));
+            }
+        }
+    }
+    (!fallback.is_empty()).then_some((max_fence, fallback))
+}
+
+/// Prepares lightweight metadata ([`CrossWork`], [`CrossSlot`]) for `ops` and
+/// `uploads` on `victory-submit` without touching any D3D12 command lists,
+/// allowing `victory-send` (`VICTORY_SUBMIT_SPLIT=1`) to record `cross_copy`
+/// off the submission critical path via [`record_into`].
+pub(super) fn prepare(
     ops: &[CrossOp],
     uploads: &[PreUpload],
-) -> Option<(u64, CrossWork, CrossSlot)> {
+) -> Option<(CrossWork, CrossSlot)> {
     if ops.is_empty() && uploads.is_empty() {
         return None;
     }
-    let mut noncarded_dsts: Vec<(Arc<Shadow>, usize, usize)> = Vec::new();
-    for u in uploads {
-        if !u.dst.carded() {
-            noncarded_dsts.push((u.dst.clone(), u.from, u.to));
-        }
-    }
-    for op in ops {
-        if !op.reader.carded() {
-            noncarded_dsts.push((op.reader.clone(), op.lo, op.hi));
-        }
-    }
-    let fence_val = if !noncarded_dsts.is_empty()
-        && let Some(cf) = cross_fence(&host.device)
-    {
-        cf.next.fetch_add(1, Ordering::Relaxed) + 1
-    } else {
-        0
-    };
     let recorded = Arc::new(Mutex::new(None));
     let slot = CrossSlot(Arc::clone(&recorded));
-    Some((
-        fence_val,
-        CrossWork {
-            recorded,
-            fence_val,
-            noncarded_dsts: noncarded_dsts.into(),
-        },
-        slot,
-    ))
+    Some((CrossWork { recorded }, slot))
 }
 
 /// Records the standalone `cross_copy` command list for `uploads` and `ops`
@@ -788,13 +1151,13 @@ pub(super) fn record_into(
     // `uploads` or `ops` so we can transition every touched buffer back to `COMMON`.
     #[derive(Clone, Copy)]
     enum BufRef {
-        UploadDst(usize),
+        UploadDst(usize, usize),
         OpReader(usize),
         OpWriter(usize),
     }
     let res_of = |r: BufRef| -> &ID3D12Resource {
         match r {
-            BufRef::UploadDst(i) => &uploads[i].dst.buffer,
+            BufRef::UploadDst(ui, ii) => &uploads[ui].items[ii].0.buffer,
             BufRef::OpReader(i) => &ops[i].reader.buffer,
             BufRef::OpWriter(i) => &ops[i].writer.buffer,
         }
@@ -830,61 +1193,65 @@ pub(super) fn record_into(
                 Default::default(),
             );
             // 1. Pre-uploads replacing CPU refreshes on conflicting non-carded buffers,
-            // subtracting any byte ranges that `ops` will overwrite right after so
-            // no WAW CopyBufferRegion overlap occurs on the same command list.
+            // batching all initial `COMMON -> COPY_DEST` transitions into one barrier
+            // call and subtracting any byte ranges `ops` will overwrite right after.
+            let mut init_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+            for (ui, u) in uploads.iter().enumerate() {
+                for (ii, (dst, _)) in u.items.iter().enumerate() {
+                    let d_raw = dst.buffer.as_raw() as usize;
+                    if let std::collections::hash_map::Entry::Vacant(e) = state_map.entry(d_raw) {
+                        init_barriers.push(transition(&dst.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+                        e.insert((BufRef::UploadDst(ui, ii), D3D12_RESOURCE_STATE_COPY_DEST));
+                    }
+                }
+            }
+            if !init_barriers.is_empty() {
+                crate::barstat::rb(list, &init_barriers);
+            }
             let mut segs: Vec<(usize, usize)> = Vec::new();
             let mut next_segs: Vec<(usize, usize)> = Vec::new();
-            for (ui, u) in uploads.iter().enumerate() {
-                segs.clear();
-                segs.push((u.from, u.to));
-                for op in ops {
-                    if !Arc::ptr_eq(&op.reader, &u.dst) || op.hi <= u.from || op.lo >= u.to {
-                        continue;
-                    }
-                    next_segs.clear();
-                    for &(a, b) in &segs {
-                        if b <= op.lo || a >= op.hi {
-                            next_segs.push((a, b));
-                        } else {
-                            if a < op.lo {
-                                next_segs.push((a, op.lo));
+            for u in uploads.iter() {
+                for (dst, runs) in &u.items {
+                    for &(run_from, run_to, src_off) in runs {
+                        if run_to <= run_from {
+                            continue;
+                        }
+                        segs.clear();
+                        segs.push((run_from, run_to));
+                        for op in ops {
+                            if !Arc::ptr_eq(&op.reader, dst) || op.hi <= run_from || op.lo >= run_to {
+                                continue;
                             }
-                            if op.hi < b {
-                                next_segs.push((op.hi, b));
+                            next_segs.clear();
+                            for &(a, b) in &segs {
+                                if b <= op.lo || a >= op.hi {
+                                    next_segs.push((a, b));
+                                } else {
+                                    if a < op.lo {
+                                        next_segs.push((a, op.lo));
+                                    }
+                                    if op.hi < b {
+                                        next_segs.push((op.hi, b));
+                                    }
+                                }
+                            }
+                            std::mem::swap(&mut segs, &mut next_segs);
+                            if segs.is_empty() {
+                                break;
                             }
                         }
-                    }
-                    std::mem::swap(&mut segs, &mut next_segs);
-                    if segs.is_empty() {
-                        break;
-                    }
-                }
-                if segs.is_empty() {
-                    continue;
-                }
-                let d_raw = u.dst.buffer.as_raw() as usize;
-                match state_map.entry(d_raw) {
-                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                        let cur = &mut e.get_mut().1;
-                        if *cur != D3D12_RESOURCE_STATE_COPY_DEST {
-                            crate::barstat::rb(list, &[transition(&u.dst.buffer, *cur, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                            *cur = D3D12_RESOURCE_STATE_COPY_DEST;
+                        for &(a, b) in &segs {
+                            let len = (b - a) as u64;
+                            list.CopyBufferRegion(
+                                &dst.buffer,
+                                dst.offset(a as u64),
+                                &u.upload.buffer,
+                                (src_off + (a - run_from)) as u64,
+                                len,
+                            );
+                            bytes_copied += len;
                         }
                     }
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert((BufRef::UploadDst(ui), D3D12_RESOURCE_STATE_COPY_DEST));
-                    }
-                }
-                for &(a, b) in &segs {
-                    let len = (b - a) as u64;
-                    list.CopyBufferRegion(
-                        &u.dst.buffer,
-                        u.dst.offset(a as u64),
-                        &u.upload,
-                        (a - u.from) as u64,
-                        len,
-                    );
-                    bytes_copied += len;
                 }
             }
             // 2. Cross-shadow GPU-to-GPU copies from in-flight writers to readers.
@@ -912,6 +1279,7 @@ pub(super) fn record_into(
                         }
                     }
                     std::collections::hash_map::Entry::Vacant(e) => {
+                        crate::barstat::rb(list, &[transition(&op.reader.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
                         e.insert((BufRef::OpReader(i), D3D12_RESOURCE_STATE_COPY_DEST));
                     }
                 }
@@ -1003,10 +1371,12 @@ pub(super) fn record_into(
     let mut kept_ptrs: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> =
         std::collections::HashSet::with_capacity_and_hasher(ops.len() + uploads.len() + 2, Default::default());
     let mut kept: Vec<Arc<Shadow>> = Vec::with_capacity(ops.len() + uploads.len() + 2);
-    let mut kept_uploads: Vec<ID3D12Resource> = Vec::with_capacity(uploads.len());
+    let mut kept_uploads: Vec<PooledUpload> = Vec::with_capacity(uploads.len());
     for u in uploads {
-        if kept_ptrs.insert(Arc::as_ptr(&u.dst) as usize) {
-            kept.push(u.dst);
+        for (dst, _) in u.items {
+            if kept_ptrs.insert(Arc::as_ptr(&dst) as usize) {
+                kept.push(dst);
+            }
         }
         kept_uploads.push(u.upload);
     }
@@ -1021,7 +1391,7 @@ pub(super) fn record_into(
     *slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Recorded {
         prelude,
         _kept: kept,
-        _uploads: kept_uploads,
+        uploads: kept_uploads,
     });
     STATS[0].fetch_add(ops.len() as u64, Ordering::Relaxed);
     STATS[1].fetch_add(bytes_copied, Ordering::Relaxed);
@@ -1035,32 +1405,34 @@ pub(super) fn record(
     host: &Host,
     ops: &[CrossOp],
     uploads: Vec<PreUpload>,
-) -> Option<(ID3D12CommandList, u64, CrossWork)> {
-    let (fence_val, work, slot) = prepare(host, ops, &uploads)?;
+) -> Option<(ID3D12CommandList, CrossWork)> {
+    let (work, slot) = prepare(ops, &uploads)?;
     let cl = record_into(host, ops, uploads, slot)?;
-    Some((cl, fence_val, work))
+    Some((cl, work))
 }
 
 /// Returns a completed flight's `cross_copy` allocator/list to `CROSS_WORK` and
 /// releases its kept shadow references and transient upload buffers.
 pub(super) fn give_back(work: CrossWork) {
     if let Some(rec) = work.recorded.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return_pooled_uploads(rec.uploads);
         CROSS_WORK.lock().unwrap_or_else(|e| e.into_inner()).push(rec.prelude);
     }
 }
 
 pub(super) fn log(frames: f64) {
-    let s: [u64; 7] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
+    let s: [u64; 8] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
     if s.iter().all(|&n| n == 0) {
         return;
     }
     tracing::info!(
         "cross-shadow GPU syncs per frame (VICTORY_CROSS_SHADOW_SYNC=1): {:.2} ops ({:.1} KB) in {:.2} submissions; \
-         {:.2} fallback waits, {:.2} non-carded fence waits, {:.2} pre-uploads, {:.2} reader rehashes",
+         {:.2} fallback waits ({:.2} other), {:.2} non-carded fence waits, {:.2} pre-uploads, {:.2} reader rehashes",
         s[0] as f64 / frames,
         s[1] as f64 / 1024.0 / frames,
         s[2] as f64 / frames,
         s[3] as f64 / frames,
+        s[7] as f64 / frames,
         s[4] as f64 / frames,
         s[6] as f64 / frames,
         s[5] as f64 / frames,
@@ -1162,7 +1534,7 @@ mod tests {
                 let r_from = (next_u64() % DOMAIN as u64) as usize;
                 let r_to = (r_from + (next_u64() % (DOMAIN - r_from + 1) as u64) as usize).min(DOMAIN);
                 let got: Vec<(usize, usize, usize)> = query_latest_writers(&latest, reader, r_from, r_to)
-                    .map(|(&w, lo, hi)| (w, lo, hi))
+                    .filter_map(|(w, lo, hi)| w.map(|&v| (v, lo, hi)))
                     .collect();
                 let clamped_events: Vec<_> = events
                     .iter()
@@ -1174,7 +1546,7 @@ mod tests {
                     .collect();
                 let latest_clamped = resolve_latest_writers(&clamped_events);
                 let got_clamped: Vec<(usize, usize, usize)> = query_latest_writers(&latest_clamped, reader, r_from, r_to)
-                    .map(|(&w, lo, hi)| (w, lo, hi))
+                    .filter_map(|(w, lo, hi)| w.map(|&v| (v, lo, hi)))
                     .collect();
                 let mut expected: Vec<(usize, usize, usize)> = Vec::new();
                 for (pos, &w) in oracle.iter().enumerate().take(r_to).skip(r_from) {

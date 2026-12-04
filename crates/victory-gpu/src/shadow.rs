@@ -87,6 +87,35 @@ impl OwnedCpuMapping {
     }
 }
 
+/// Dirty title-memory runs outside pending shader writes returned by
+/// [`Shadow::dirty_free_runs`].
+#[derive(Default)]
+pub(crate) struct DirtyRuns {
+    pub(crate) runs: Vec<(usize, usize)>,
+    pub(crate) bytes: usize,
+    stamp: Vec<(usize, u64)>,
+    ranged_gaps: Vec<(usize, usize, u64)>,
+}
+
+impl DirtyRuns {
+    fn push_run(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        if let Some(prev) = self.runs.last_mut()
+            && from <= prev.1
+        {
+            if to > prev.1 {
+                self.bytes += to - prev.1;
+                prev.1 = to;
+            }
+            return;
+        }
+        self.bytes += to - from;
+        self.runs.push((from, to));
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -4261,6 +4290,7 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     crate::watch::landing(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
+        crate::watch::landed_direct_range(at, merged.len());
         return merged.len();
     }
     if crate::safecopy::on() {
@@ -4270,6 +4300,7 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
         // SAFETY: title memory; a page of it that is not there fails the
         // put, and the rest is put page by page.
         if unsafe { crate::safecopy::put_changed(at as *mut u8, title, merged) } {
+            crate::watch::landed_direct_range(at, merged.len());
             return merged.len();
         }
         let mut from = 0;
@@ -4285,6 +4316,7 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
             }
             from += n;
         }
+        crate::watch::landed_direct_range(at, merged.len());
         return merged.len();
     }
     let mut runs = word_runs(at, title, merged);
@@ -4296,6 +4328,9 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     for &(from, n) in &runs {
         crate::host::write_mapped((at + from) as *mut u8, merged[from..].as_ptr(), n);
         written += n;
+    }
+    if written > 0 {
+        crate::watch::landed_direct_range(at, merged.len());
     }
     PUT[0].fetch_add(1, Ordering::Relaxed);
     PUT[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
@@ -6641,6 +6676,132 @@ impl Shadow {
             }
         }
         self.update_free(ahead, from, to)
+    }
+
+    /// Queries dirty title-memory slices inside `[address, address + len)` that
+    /// lie outside `self.pending` (mirroring [`Shadow::update_ranges`]) without
+    /// modifying `self.data` or `self.copied`. Used by [`crate::host::cross`] to
+    /// stage only changed pages of a conflicting non-carded buffer into a
+    /// GPU-ordered transient upload buffer and then stamp epochs via
+    /// [`Shadow::commit_dirty_runs`].
+    pub(crate) fn dirty_free_runs(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> DirtyRuns {
+        let mut out = DirtyRuns::default();
+        if self.place.is_some() {
+            return out;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return out;
+        }
+        let mut gaps: Vec<(usize, usize)> = Vec::new();
+        if self.has_pending.load(Ordering::Acquire) {
+            let mut busy: Vec<(usize, usize)> = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < to && e > from)
+                .collect();
+            if !busy.is_empty() {
+                busy.sort_unstable();
+                let mut at = from;
+                for (a, e) in busy {
+                    if a > at {
+                        gaps.push((at, a));
+                    }
+                    at = at.max(e);
+                }
+                if at < to {
+                    gaps.push((at, to));
+                }
+            } else {
+                gaps.push((from, to));
+            }
+        } else {
+            gaps.push((from, to));
+        }
+        if gaps.is_empty() {
+            return out;
+        }
+        let base = start / PAGE;
+        let prev = self.watched.load(Ordering::Relaxed);
+        for (g_from, g_to) in gaps {
+            let epoch = if prev == NOT_WATCHED {
+                None
+            } else if let Some(pair) = crate::watch::lockfree_known_epoch(ahead, g_from, g_to) {
+                Some(pair)
+            } else {
+                crate::watch::ensure_asked(g_from, g_to, true)
+            };
+            let Some((now, was_guarded)) = epoch else {
+                if prev != NOT_WATCHED {
+                    self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                }
+                out.push_run(g_from, g_to);
+                continue;
+            };
+            let next = if prev == GUARDED || was_guarded { GUARDED } else { 1 };
+            if next != prev {
+                self.watched.store(next, Ordering::Relaxed);
+            }
+            let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let ranged = if crate::watch::light() { self.ranged(g_from, g_to) } else { 0 };
+            let first_page = g_from / PAGE;
+            let last_page = (g_to - 1) / PAGE;
+            let mut run_start: Option<usize> = None;
+            crate::watch::for_each_written_epoch(first_page, last_page + 1, |page, write| {
+                let cur = self.copied[page - base].load(Ordering::Relaxed);
+                let taken = cur.max(ranged);
+                if taken == 0 || write > taken {
+                    if (page * PAGE).max(start) >= g_from && ((page + 1) * PAGE).min(end) <= g_to {
+                        out.stamp.push((page - base, now));
+                    }
+                    run_start.get_or_insert(page);
+                } else if let Some(first) = run_start.take() {
+                    out.push_run((first * PAGE).max(g_from), (page * PAGE).min(g_to));
+                }
+            });
+            if let Some(first) = run_start {
+                out.push_run((first * PAGE).max(g_from), ((last_page + 1) * PAGE).min(g_to));
+            }
+            if crate::watch::light() {
+                out.ranged_gaps.push((g_from, g_to, now));
+            }
+        }
+        out
+    }
+
+    /// Commits write-watch epochs for a [`DirtyRuns`] plan whose bytes have
+    /// been snapshotted into a GPU-ordered transient upload buffer, preventing
+    /// subsequent submissions from re-uploading unchanged pages.
+    pub(crate) fn commit_dirty_runs(&self, plan: &DirtyRuns) {
+        if plan.stamp.is_empty() && plan.ranged_gaps.is_empty() {
+            return;
+        }
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for &(idx, now) in &plan.stamp {
+            self.copied[idx].fetch_max(now, Ordering::Release);
+        }
+        if crate::watch::light() {
+            for &(from, to, now) in &plan.ranged_gaps {
+                let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
+                let update_longest = to - from >= prev1_len;
+                let seq = self.ranged_seq.load(Ordering::Relaxed);
+                self.ranged_seq.store(seq + 1, Ordering::Relaxed);
+                std::sync::atomic::fence(Ordering::Release);
+                self.ranged[0].0.store(from, Ordering::Relaxed);
+                self.ranged[0].1.store(to, Ordering::Relaxed);
+                self.ranged[0].2.store(now, Ordering::Relaxed);
+                if update_longest {
+                    self.ranged[1].0.store(from, Ordering::Relaxed);
+                    self.ranged[1].1.store(to, Ordering::Relaxed);
+                    self.ranged[1].2.store(now, Ordering::Relaxed);
+                }
+                self.ranged_seq.store(seq + 2, Ordering::Release);
+            }
+        }
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy

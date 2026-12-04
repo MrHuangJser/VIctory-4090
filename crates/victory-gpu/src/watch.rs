@@ -3804,6 +3804,82 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     (noted, before)
 }
 
+/// What shaders wrote went directly into title memory on the relay thread
+/// (through the title's own address, outside `VICTORY_LAND_BESIDE`).
+///
+/// With `VICTORY_ASK_FIRST=1`, a submission's `GetWriteWatch(..., RESET)`
+/// asking runs on `victory-ask` while `victory-relay` is still landing an
+/// earlier flight. If that flight then writes title memory and clears
+/// `line.landing` before `cross::plan` runs, `cross::plan` sees no in-flight
+/// writer and `refresh_front` reuses the cached `j.ahead` window. Recording
+/// the exact written 4 KiB parts in `JOURNAL` / `WRITTEN_EPOCHS` here
+/// (strictly *after* the bytes are in title memory, unconditionally without
+/// checking `is_kept()`, and without advancing `AHEAD_ASKED`) closes every
+/// interleaving with `ask_first` / `ask_once`: any reader shadow with
+/// `copied <= AHEAD_ASKED` immediately observes `WRITTEN_EPOCHS[block] > copied`.
+pub(crate) fn landed_direct(pages: &[usize], spans: &[(usize, usize)]) {
+    if pages.is_empty() {
+        return;
+    }
+    let elsewhere = elsewhere_in(spans.iter().copied());
+    let mut blocks: Vec<(usize, u16)> = Vec::with_capacity(spans.len());
+    for &page in pages {
+        let (block, part) = (page / PARTS, 1u16 << (page % PARTS));
+        match blocks.last_mut() {
+            Some((last, parts)) if *last == block => *parts |= part,
+            _ => blocks.push((block, part)),
+        }
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    for (block, parts) in blocks {
+        j.note(block, parts, now);
+    }
+    for (_, others) in &elsewhere {
+        for &other in others {
+            j.note(other / PAGE, WHOLE, now);
+        }
+    }
+    JOURNAL_COMMITTED.store(now, std::sync::atomic::Ordering::Release);
+}
+
+/// Range counterpart of [`landed_direct`] for non-`land` direct-title
+/// landings (`put_changed`, `texback` direct path, `read_backs`, `Late::Write`).
+pub(crate) fn landed_direct_range(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let first_4k = at / KERNEL_PAGE;
+    let last_4k = end.div_ceil(KERNEL_PAGE);
+    let first_block = first_4k / PARTS;
+    let last_block = last_4k.div_ceil(PARTS);
+    let elsewhere = elsewhere(at, len);
+    let mut j = journal_mut();
+    let now = next_asking();
+    for block in first_block..last_block {
+        let b_lo = block * PARTS;
+        let p_lo = first_4k.saturating_sub(b_lo);
+        let p_hi = (last_4k - b_lo).min(PARTS);
+        let parts = if p_lo == 0 && p_hi == PARTS {
+            WHOLE
+        } else {
+            let mut m = 0u16;
+            for k in p_lo..p_hi {
+                m |= 1u16 << k;
+            }
+            m
+        };
+        j.note(block, parts, now);
+    }
+    for (_, others) in &elsewhere {
+        for &other in others {
+            j.note(other / PAGE, WHOLE, now);
+        }
+    }
+    JOURNAL_COMMITTED.store(now, std::sync::atomic::Ordering::Release);
+}
+
 /// Whether every write of the title's to 64 KiB block `block` so far is in
 /// the journal ([`PUBLISHED`]).
 pub(crate) fn block_published(block: usize) -> bool {
@@ -8391,5 +8467,76 @@ mod blocks_all_tests {
         assert!(!table.any_after(6, 1032, 25));
         assert!(table.any_after(0, 70000, 39));
         assert!(!table.any_after(0, 70000, 40));
+    }
+
+    #[test]
+    fn landed_direct_invalidates_cached_ahead_window_and_pre_commit_interleaving() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use super::{
+            AHEAD_ASKED, BLOCK, KERNEL_PAGE, KEPT, PAGE, ask_once_end, for_each_written_epoch,
+            journal_mut, landed_direct, landed_direct_range, lockfree_known_epoch, next_asking,
+            nothing_new_with, parts_written,
+        };
+        // Pick two high synthetic 64 KiB blocks disjoint from other unit tests.
+        let b1 = 0x1_4000usize;
+        let b2 = b1 + 1;
+        let start = b1 * PAGE;
+        let end = (b2 + 1) * PAGE;
+        let ahead = [(b1, b2 + 1)];
+
+        // Case 1: `ask_first` already committed a clean `j.ahead` window at `t_ask`,
+        // then `relay_land` finishes a direct landing and calls `landed_direct`.
+        let t_ask = {
+            let mut j = journal_mut();
+            let now = next_asking();
+            j.ahead = ahead.to_vec();
+            j.ahead_asked = now;
+            j.kept = true;
+            AHEAD_ASKED.store(now, Ordering::Release);
+            KEPT.store(true, Ordering::Release);
+            now
+        };
+        let copied = [AtomicU64::new(t_ask), AtomicU64::new(t_ask)];
+        assert!(nothing_new_with(&ahead, start, end, b1, &copied, 0));
+
+        // Direct landing touches 4 KiB part #3 of `b1`.
+        let p_4k = (b1 * BLOCK) / KERNEL_PAGE + 3;
+        landed_direct(&[p_4k], &[(p_4k * KERNEL_PAGE, KERNEL_PAGE)]);
+
+        // `AHEAD_ASKED` must NOT advance (conservative against concurrent `refresh_front`),
+        // yet `nothing_new_with` MUST immediately return `false` and report exact part #3.
+        assert_eq!(AHEAD_ASKED.load(Ordering::Acquire), t_ask);
+        assert!(!nothing_new_with(&ahead, start, end, b1, &copied, 0));
+        let (known_now, _) = lockfree_known_epoch(&ahead, start, end).expect("ahead window stands");
+        assert_eq!(known_now, t_ask);
+        let mut observed = 0u64;
+        for_each_written_epoch(b1, b1 + 1, |p, e| {
+            if p == b1 {
+                observed = e;
+            }
+        });
+        assert!(observed > t_ask);
+        assert_eq!(parts_written(&[(b1, t_ask)]), vec![1u16 << 3]);
+
+        // Case 2: `landed_direct_range` runs BEFORE `ask_once` sets `j.kept = true`
+        // (while `GetWriteWatch` was in flight), then `ask_once` commits `t_ask2`.
+        ask_once_end();
+        let t_prev = t_ask;
+        let copied2 = [AtomicU64::new(t_prev), AtomicU64::new(t_prev)];
+        landed_direct_range(b2 * BLOCK + 2 * KERNEL_PAGE, 2 * KERNEL_PAGE);
+        let t_ask2 = {
+            let mut j = journal_mut();
+            let now = next_asking();
+            j.ahead = ahead.to_vec();
+            j.ahead_asked = now;
+            j.kept = true;
+            AHEAD_ASKED.store(now, Ordering::Release);
+            KEPT.store(true, Ordering::Release);
+            now
+        };
+        assert!(t_ask2 > t_prev);
+        assert!(!nothing_new_with(&ahead, b2 * PAGE, end, b1, &copied2, 0));
+        assert_eq!(parts_written(&[(b2, t_prev)]), vec![(1u16 << 2) | (1u16 << 3)]);
+        ask_once_end();
     }
 }

@@ -3033,6 +3033,7 @@ mod tests {
             back: vec![(shadow.clone(), vec![(start, start + 4096)])],
             own: None,
             cross: None,
+            noncarded_reads: std::sync::Arc::from([]),
             back_copy_ranges: Vec::new(),
             texture_back_ranges: vec![(start + 256, start + 512)],
         })];

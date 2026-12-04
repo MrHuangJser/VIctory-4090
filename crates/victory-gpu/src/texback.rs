@@ -616,7 +616,7 @@ pub(crate) fn land(back: &Back) {
     let data = back.buffer.data();
     let capacity = back.buffer.capacity() as usize;
     let want_same = same();
-    let outcome = with_tiled_scratch(size, |tiled| -> Option<Option<(usize, usize)>> {
+    let outcome = with_tiled_scratch(size, |tiled| -> Option<(Option<(usize, usize)>, Option<(usize, usize)>)> {
         // Phase 1: snapshot title bytes only when subresources do not bijectively
         // overwrite every byte of `[at, end)` or `VICTORY_TEXBACK_SAME=1` diffs
         // against prior title contents. Full-coverage readbacks skip the locks
@@ -675,6 +675,7 @@ pub(crate) fn land(back: &Back) {
             crate::watch::pull_demand_range(at + from, to - from);
         }
         let mut wrote_beside = None;
+        let mut wrote_direct = None;
         {
             let _mapping = crate::watch::title_memory_reading();
             let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
@@ -693,6 +694,7 @@ pub(crate) fn land(back: &Back) {
                     wrote_beside = Some((dst, len));
                 } else {
                     crate::host::copy_mapped(dst as *mut u8, tiled[from..].as_ptr(), len, true);
+                    wrote_direct = Some((dst, len));
                 }
             }
         }
@@ -700,13 +702,15 @@ pub(crate) fn land(back: &Back) {
         if to == from {
             SAME.fetch_add(1, Ordering::Relaxed);
         }
-        Some(wrote_beside)
+        Some((wrote_beside, wrote_direct))
     });
-    let Some(wrote_beside) = outcome else {
+    let Some((wrote_beside, wrote_direct)) = outcome else {
         return;
     };
     if let Some((dst, len)) = wrote_beside {
         notify_landed_beside(dst, len);
+    } else if let Some((dst, len)) = wrote_direct {
+        crate::watch::landed_direct_range(dst, len);
     }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
