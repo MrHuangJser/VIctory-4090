@@ -704,3 +704,23 @@ measured `142826.log` hotspots:
 - `a69b`: Unconditionally rejecting `PreUpload` via `front_title_writes` doubled non-carded fence waits (`1.43 -> 2.65/f`); replaced by Case A/B/C split + `stage_deferred_preuploads`.
 - `a69e`: Parallelizing `PreUpload` `copy_mapped` with `shadow::run_wide` added thread-wake contention (`+1.1 ms` in `card_copies_ms`); removed.
 - `a68z`–`a69f` monotonic commit/FPS drift (`29.6 -> 32.0 GB`): caused by cumulative in-game autosave progression across repeated walk benchmarks rather than code regression; restoring the clean baseline save slot before each walk run eliminated the drift (`a69g`: `28,488 MB`, `29.28 FPS`).
+
+---
+
+## Milestone 8: Dead-Experiment & Environment-Switch Cleanup (2026-12-04)
+
+### 1. Scope & Commits (`61da067e..HEAD`, `-16,704` net LOC across 58 files)
+- `dd6a2d38`: Removed 14 dead experiment modules and broken slot bitmap (`-7,421` net LOC).
+- `8799c519`: Removed falsified `VICTORY_LAZY_LAND` demand-readback experiment (`-2,708` net LOC).
+- `18b70284`: Retired ~55 settled internal A/B switches in `host.rs`, `host/card_steps.rs`, `host/send.rs`, `queue/behind.rs`, `list.rs`, `fence.rs`, `safecopy.rs`, and `cores.rs` (`-2,838` net LOC).
+- `1c3e75f9`: Retired settled internal A/B switches in `shadow.rs`, `watch.rs`, and `draw.rs` (`-2,478` net LOC).
+- `24086960`: Retired settled internal A/B switches in `descriptor.rs`, `descriptor/host.rs`, `texture.rs`, `texture/ahead.rs`, `resource.rs`, `pool.rs`, `pipeline/{make,library,host,samplers}.rs`, `compilemem.rs`, `book.rs`, and `upload.rs` (`-1,259` net LOC).
+- `docs/env-switches.md`: Generated complete machine-verified catalog of all 660 remaining active `VICTORY_*` switches across 9 domains (including 60 F1-menu-managed switches).
+- `crates/victory-shader/` and `Cargo.lock` were intentionally untouched so `VICTORY_TRANSLATOR` and warm shader caches remain valid; all M5.1–M5.11 DXR/RayQuery/BlasPool/NVIDIA safety fixes and Milestone 7 `cross.rs` flicker fixes are preserved intact.
+
+### 2. Static & Unit-Test Gate Verification
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo test --workspace --locked` (with Windows Kits `dxil.dll`): **PASS** across all workspace crates (`victory` 80/80, `victory-gpu` 955/955, `victory-hle`, `victory-loader`, `victory-shader` 476/476); the only `xtask` test failure is the pre-existing untouched upstream `crates/victory-loader/src/heap_sites/frame_users.rs` policy exception.
+- `cargo test --locked -p victory-gpu --features diagnostics --lib -- hwrt wbi descriptor::host`: **PASS (100/100)**.
+- `cargo xtask policy --staged`: **PASS (0 violations across every cleanup commit)**; live 30 s street bench and 20 s pier flicker QA follow next.
