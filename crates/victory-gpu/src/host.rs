@@ -6410,6 +6410,13 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 /// Of `spans` (a copy shaders may be writing, and the span of what a
 /// submission refreshes of it), those [`stale_under_flights`] answers.
 fn stale_of(
+    spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    stale_of_with(&[], spans)
+}
+
+fn stale_of_with(
+    ahead: &[(usize, usize)],
     mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     if late_exact() {
@@ -6420,7 +6427,7 @@ fn stale_of(
         // title's ring of constants come here too, which were waited for
         // before: hundreds of short runs each, at about 1.5 us a run.
         let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
-        spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
+        spans.retain(|(shadow, from, to)| shadow.merge_under_writes_with(ahead, *from, *to - *from, &mut runs_left));
         return spans;
     }
     spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
@@ -10502,6 +10509,11 @@ impl Host {
                     upcheck::reads(runs);
                 }
             }
+            if crate::watch::is_kept() {
+                crate::watch::ahead_snapshot_into(&mut batch.ahead_snap);
+            } else {
+                batch.ahead_snap.clear();
+            }
             let stale = if behind {
                 batch.stale_under_flights_with(&cross_plan.writers)
             } else {
@@ -10524,6 +10536,11 @@ impl Host {
                     }
                 } else {
                     cross_plan.clear();
+                }
+                if crate::watch::is_kept() {
+                    crate::watch::ahead_snapshot_into(&mut batch.ahead_snap);
+                } else {
+                    batch.ahead_snap.clear();
                 }
             }
         }
@@ -14776,6 +14793,7 @@ impl Batch {
         self.placed.clear();
         self.fills.clear();
         self.ahead.clear();
+        self.ahead_snap.clear();
         self.last_ahead = (0, 0, 0);
         self.front = false;
         self.post_write = false;
@@ -15106,7 +15124,7 @@ impl Batch {
                 spans.push((writer.clone(), lo, hi));
             }
         }
-        stale_of(spans)
+        stale_of_with(&self.ahead_snap, spans)
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
@@ -15217,6 +15235,7 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.ahead_snap.clear();
         self.last_ahead = (0, 0, 0);
         self.textures.clear();
     }
@@ -15366,7 +15385,11 @@ impl Batch {
         let kept = crate::watch::is_kept();
         let mut lap = std::time::Instant::now();
         const FEW: usize = 32;
-        crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        if kept && self.ahead_snap.is_empty() {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        } else if !kept {
+            self.ahead_snap.clear();
+        }
         // When `ask_once` stands (`kept`) and there are many spans, fuse the
         // lock-free `nothing_new_with` sift straight into the single parallel
         // `wide_each_scoped` wave below — eliminating BOTH the 2.4 ms single-threaded

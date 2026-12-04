@@ -808,9 +808,16 @@ pub(super) fn stage_noncarded_conflicts(
     // 1. Merge all active flights' `noncarded_reads` once per `batch.spans`
     // index (and check post-land `writers`), turning O(flights * reads) inner
     // work into at most one check per unique non-carded shadow in `batch.spans`.
-    let mut span_slot: Vec<u32> = vec![u32::MAX; batch.spans.len()];
+    thread_local! {
+        static SPAN_SLOT_TLS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+        static MERGED_TLS: std::cell::RefCell<Vec<(usize, u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut span_slot = SPAN_SLOT_TLS.with_borrow_mut(std::mem::take);
+    span_slot.clear();
+    span_slot.resize(batch.spans.len(), u32::MAX);
     // `(span_idx, max_fence, union_lo, union_hi)`
-    let mut merged: Vec<(usize, u64, usize, usize)> = Vec::new();
+    let mut merged = MERGED_TLS.with_borrow_mut(std::mem::take);
+    merged.clear();
     let has_writers = !writers.is_empty();
     for (fence, reads) in flights {
         for &(key, lo, hi) in reads.iter() {
@@ -848,7 +855,9 @@ pub(super) fn stage_noncarded_conflicts(
             }
         }
     }
+    SPAN_SLOT_TLS.with_borrow_mut(|s| *s = span_slot);
     if merged.is_empty() {
+        MERGED_TLS.with_borrow_mut(|m| *m = merged);
         return max_host;
     }
 
@@ -870,7 +879,7 @@ pub(super) fn stage_noncarded_conflicts(
     }
     let mut to_stage: Vec<Staged> = Vec::new();
     let mut total_upload_bytes = 0usize;
-    for (idx, fence, f_lo_raw, f_hi_raw) in merged {
+    for &(idx, fence, f_lo_raw, f_hi_raw) in &merged {
         let (dst, r_from, r_to) = (&batch.spans[idx].0, batch.spans[idx].1, batch.spans[idx].2);
         let key = Arc::as_ptr(dst) as usize;
         let (s_start, s_size) = dst.span();
@@ -992,6 +1001,7 @@ pub(super) fn stage_noncarded_conflicts(
         }
         max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
     }
+    MERGED_TLS.with_borrow_mut(|m| *m = merged);
 
     if !to_stage.is_empty() {
         if let Some(upload) = take_pooled_upload(host, total_upload_bytes) {

@@ -4548,26 +4548,6 @@ fn has_stale_page_atomic(base: usize, copied: &[AtomicU64], a: usize, e: usize, 
     false
 }
 
-fn stale_pages_taken_in_atomic(base: usize, copied: &[AtomicU64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<(usize, u64)> {
-    let first = (a / PAGE).max(base);
-    let last = e.div_ceil(PAGE).min(base + copied.len());
-    if first >= last {
-        return Vec::new();
-    }
-    let mut wi = written.partition_point(|&(p, _)| p < first);
-    let mut out = Vec::new();
-    for page in first..last {
-        let taken = copied[page - base].load(Ordering::Acquire);
-        while wi < written.len() && written[wi].0 < page {
-            wi += 1;
-        }
-        if taken == 0 || (wi < written.len() && written[wi].0 == page && written[wi].1 > taken) {
-            out.push((page, taken));
-        }
-    }
-    out
-}
-
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
@@ -5721,7 +5701,22 @@ impl Shadow {
     /// Whether the caller must still settle the flights: the journal
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
+    #[cfg(test)]
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        self.merge_under_writes_with(&[], address, len, runs_left)
+    }
+
+    /// Lock-free counterpart of [`Shadow::merge_under_writes`] using a
+    /// pre-snapshotted `ahead` slice so clean pending ranges skip `JOURNAL`
+    /// and `copy_lock` altogether, and dirty ranges query `WRITTEN_EPOCHS`
+    /// via `for_each_written_epoch` without allocating a `Vec<(usize, u64)>`.
+    pub(crate) fn merge_under_writes_with(
+        &self,
+        ahead: &[(usize, usize)],
+        address: usize,
+        len: usize,
+        runs_left: &mut usize,
+    ) -> bool {
         if !self.has_pending.load(Ordering::Acquire) {
             return false;
         }
@@ -5747,7 +5742,8 @@ impl Shadow {
             BUSY_TLS.with_borrow_mut(|slot| *slot = busy);
             return false;
         }
-        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+        let mut prev_watched = self.watched.load(Ordering::Relaxed);
+        if prev_watched == NOT_WATCHED {
             BUSY_TLS.with_borrow_mut(|slot| *slot = busy);
             note_stale(0);
             return true;
@@ -5759,22 +5755,44 @@ impl Shadow {
         let busy = joined(busy);
         let base = start / PAGE;
         let mut need_settle = false;
+        let mut stale: Vec<(usize, u64)> = Vec::new();
         for &(a, e) in &busy {
+            if self.nothing_new_with(ahead, a, e - a) {
+                continue;
+            }
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
             // else the guards. The journal alone said nothing for copies
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e, true) else {
+            let epoch = crate::watch::lockfree_known_epoch(ahead, a, e)
+                .or_else(|| crate::watch::ensure_asked(a, e, true));
+            let Some((now, was_guarded)) = epoch else {
                 note_stale(1);
                 need_settle = true;
                 break;
             };
-            let stale: Vec<(usize, u64)> = {
-                let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_taken_in_atomic(base, &self.copied, a, e, &written)
-            };
+            let next_w = if prev_watched == GUARDED || was_guarded { GUARDED } else { 1 };
+            if next_w != prev_watched {
+                self.watched.store(next_w, Ordering::Relaxed);
+                prev_watched = next_w;
+            }
+            stale.clear();
+            {
+                let first = (a / PAGE).max(base);
+                let last = e.div_ceil(PAGE).min(base + self.copied.len());
+                if first < last {
+                    let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let ranged = self.ranged(a, e);
+                    crate::watch::for_each_written_epoch(first, last, |page, write| {
+                        let taken = self.copied[page - base].load(Ordering::Acquire).max(ranged);
+                        if taken == 0 || write > taken {
+                            stale.push((page, taken));
+                        }
+                    });
+                }
+            }
             if stale.is_empty() {
                 continue;
             }
