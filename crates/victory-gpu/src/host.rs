@@ -15563,8 +15563,7 @@ impl Batch {
     /// The fills noted are done.
     fn fill(&mut self) {
         // Below this many the threads cost more than they save.
-        const FEW: usize = 32;
-        const PART: usize = 64;
+        const FEW: usize = 48;
         if self.fills.is_empty() {
             return;
         }
@@ -15574,7 +15573,8 @@ impl Batch {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
         } else {
-            crate::shadow::wide_each_scoped(self.fills.len(), PART, &|lo, hi| {
+            let part = (self.fills.len() / 8).clamp(8, 32);
+            crate::shadow::wide_each_scoped(self.fills.len(), part, &|lo, hi| {
                 for &(dst, src, len) in &self.fills[lo..hi] {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 }
@@ -15742,10 +15742,14 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
-    let since = crate::watch::changes();
-    // (A title destination that is away only while the runtime changes a
-    // mapping beside it is written when that is done.)
-    let whole = read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));
+    // Only title destinations retry across runtime remappings; avoid a SeqCst
+    // load on the ~13,000 host-destination fills/refreshes per frame.
+    let whole = if title_dst {
+        let since = crate::watch::changes();
+        read(src, dst, len) || crate::watch::again_after_change(since, || read(src, dst, len))
+    } else {
+        read(src, dst, len)
+    };
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {

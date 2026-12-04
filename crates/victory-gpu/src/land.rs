@@ -550,6 +550,7 @@ impl Notes {
         }
         if !self.direct_pages.is_empty() {
             crate::watch::landed_direct(&self.direct_pages, &self.direct_spans);
+            crate::descriptor::host::remapped_ranges(self.direct_spans.iter().copied());
             self.direct_pages.clear();
             self.direct_spans.clear();
         }
@@ -624,7 +625,7 @@ unsafe fn piece_at(
         let last = differing.iter().rposition(|&d| d).unwrap_or(first);
         let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
         let opening = std::time::Instant::now();
-        crate::watch::landing(from, to - from);
+        crate::watch::open_landing(from, to - from);
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);

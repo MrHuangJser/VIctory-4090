@@ -758,3 +758,16 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
     - **`mem_committed_peak = 30,447 MB`** (avg `30,050 MB`, `< 30,500 MB` goal met; `file-backed` `hit_pct = 100.0%`, `evictions = 0`, `fallbacks = 0`, `cached_mb = 836–926 / 2048`).
     - **`error_count = 0`**, `remap_missed = 0`.
 
+### 3. P1.13 (Watch/Land/Unfold/Copy Hygiene + `JOIN_PARTS=16 / JOIN_LISTS=96`) & Falsified Hypotheses
+- **P1.13 (`watch.rs`, `land.rs`, `queue/behind.rs`, `host.rs`)**:
+  - `watch::unguard_set`: coalesces contiguous guarded 64 KiB blocks into a single `VirtualProtect(..., PAGE_READWRITE)` per run with safe per-block fallback (mirroring `protect_here`).
+  - `watch::open_landing` + `land::Notes::flush`: decouples direct-landing guard opening from `descriptor::host::remapped`, flushing all landed direct spans under one `REMAPPED` lock via `remapped_ranges` after bytes land.
+  - `queue::behind::Lane::step`: runs `entry.what.unfold()` outside `Lane.state`'s lock while `state.running = Some(entry.queue)` preserves ordering.
+  - `host::copy_mapped` & `Batch::fill`: skips unused `watch::changes()` `SeqCst` load for host destinations (`~13K/frame`) and fixes `Batch::fill` chunking (`FEW = 48`, `part = (len/8).clamp(8, 32)`).
+  - **`a73c-prof-join16`** (`release`, `VICTORY_PROF_REFRESH=1`, `VICTORY_JOIN_PARTS=16`, `VICTORY_JOIN_LISTS=96`, golden save):
+    - Matched pre-walk stationary camera: `cpu_submit` dropped **`27.84 -> 25.20 ms` (`-2.64 ms` vs `a72f`)**, `ms[1]` `3.7–4.4 -> 2.5–3.0 ms`, `cpu_back` `10.1–10.4 -> 8.9–9.8 ms`.
+    - Heavy walk segment (`gpu_busy = 23.39 ms`): **`cpu_submit = 24.55 ms` (`-2.68 ms` vs `a72f`, `-5.12 ms` vs `a72a`)**, `cpu_back = 9.44 ms`, `mem_committed_peak = 29,608 MB`, `0` errors; up to `23.3/40` submissions joined per frame.
+- **Falsified — `a73a` `send.rs` 64-byte BAR alignment (reverted)**: aligning `~10.4K` small dirty ranges/frame to 64 B padded BAR layout 2–3× and forced partial WC flushes (`card_copies 3.55 -> 4.59 ms`, `+1.04 ms`); reverted to 16 B.
+- **Falsified — `a73d` multi-threaded shard-parallel `watch::guard_ahead` (reverted)**: dispatching `VirtualProtect` concurrently across `victory-wide` workers hit Windows' process-wide VAD lock convoy and TLB-shootdown storms (`prot 2.3 -> 4.9 ms`, `plain 8.0 -> 14.6 ms`, `fps 26.26 -> 24.05`), even though `refreshes_ms` dropped `8.36 -> 6.92 ms`; reverted.
+
+

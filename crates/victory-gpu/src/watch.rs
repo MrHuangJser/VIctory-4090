@@ -3402,6 +3402,23 @@ pub(crate) fn landing(at: usize, len: usize) {
     writing(at, len);
 }
 
+/// Like [`landing`], opening any guarded blocks in `[at, at + len)` without
+/// queuing a texture-remap invalidation yet so batched callers (`crate::land`)
+/// can flush all spans under a single `REMAPPED` lock via
+/// [`crate::descriptor::host::remapped_ranges`].
+pub(crate) fn open_landing(at: usize, len: usize) {
+    let last = at.saturating_add(len).div_ceil(BLOCK);
+    if PROTECTED.any(at / BLOCK, last) {
+        let opened = open_range(at, at.saturating_add(len), true);
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(6, opened as u64);
+            crate::faultbook::note(crate::faultbook::What::Ours, at / BLOCK, last, opened as u64);
+        }
+        let _ = opened;
+    }
+}
+
 
 /// What shaders wrote went into title memory through another view of the
 /// same pages (`crate::inplace::beside`): `pages` (of 4 KiB, by number)
@@ -4084,6 +4101,9 @@ fn open_in_set(
 /// Gives write access back to `blocks`, guarded ones across shards held in `set`.
 fn unguard_set(set: &mut GuardSet, blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    if blocks.is_empty() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
@@ -4094,7 +4114,7 @@ fn unguard_set(set: &mut GuardSet, blocks: &[usize]) {
         g.clean.remove(block);
         PUBLISHED.clear(block);
     }
-    for &block in blocks {
+    let unguard_one = |block: usize| {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
@@ -4105,11 +4125,59 @@ fn unguard_set(set: &mut GuardSet, blocks: &[usize]) {
             }
         }
         PROTECTED.clear(block);
+    };
+    // Coalesce contiguous guarded blocks into a single `VirtualProtect` per run
+    // (mirroring `protect_here`), falling back to per-block calls when a run
+    // crosses VirtualAlloc/view boundaries or encounters an unexpected protection.
+    if blocks.len() == 1 {
+        unguard_one(blocks[0]);
+    } else {
+        let mut sorted: Vec<usize> = blocks.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut i = 0;
+        while i < sorted.len() {
+            let from = sorted[i];
+            let mut to = from + 1;
+            i += 1;
+            while i < sorted.len() && sorted[i] == to {
+                to += 1;
+                i += 1;
+            }
+            if to - from == 1 {
+                unguard_one(from);
+                continue;
+            }
+            let mut old = 0;
+            // SAFETY: contiguous blocks we previously made read-only.
+            let ok = unsafe {
+                VirtualProtect(
+                    (from * BLOCK) as *const _,
+                    (to - from) * BLOCK,
+                    PAGE_READWRITE,
+                    &mut old,
+                ) != 0
+            };
+            if ok && matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+                for block in from..to {
+                    PROTECTED.clear(block);
+                }
+            } else {
+                if ok {
+                    // Restore unexpected protection on the range, then unguard block by block.
+                    // SAFETY: as above.
+                    unsafe {
+                        VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old);
+                    }
+                }
+                for block in from..to {
+                    unguard_one(block);
+                }
+            }
+        }
     }
     #[cfg(feature = "diagnostics")]
-    if !blocks.is_empty() {
-        tally(8, started.elapsed().as_nanos() as u64);
-    }
+    tally(8, started.elapsed().as_nanos() as u64);
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
