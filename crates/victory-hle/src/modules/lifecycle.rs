@@ -678,10 +678,9 @@ extern "system" fn window_proc(
         && super::gameinput::mnk::enabled()
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
-        // F1 open: the arrow, for the mouse is free then.
-        let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: hides the cursor inside our game window while mouse-and-keyboard is active.
         unsafe {
-            wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
+            wm::SetCursor(std::ptr::null_mut());
         };
         return 1;
     }
@@ -731,7 +730,6 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
     match message {
         wm::WM_SETCURSOR => {
             if super::gameinput::native_mouse_enabled()
@@ -777,7 +775,7 @@ extern "system" fn window_proc(
         wm::WM_LBUTTONDOWN => {
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
             capture_mouse(hwnd, true);
-            if !f1_open && super::gameinput::on_client_lbutton_down(hwnd) {
+            if super::gameinput::on_client_lbutton_down(hwnd) {
                 return 0;
             }
         }
@@ -791,7 +789,7 @@ extern "system" fn window_proc(
                 return 0;
             }
         }
-        wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 && !f1_open => match wparam as u32 {
+        wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 => match wparam as u32 {
             0x77 if super::gameinput::native_mouse_enabled() => {
                 // VK_F8 toggles vehicle camera auto-center bypass
                 crate::mousehook::toggle_vehicle_auto_center();

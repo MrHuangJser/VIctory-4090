@@ -435,6 +435,11 @@ impl View {
         Some(mapped)
     }
 
+    #[inline]
+    pub(super) fn pinned_ptr(&self) -> Option<(usize, usize)> {
+        self.pinned.as_ref().map(|p| (p.data() as usize, p.len()))
+    }
+
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn lease(&self) -> MappingLease {
         self.lease_range(0, self.size)

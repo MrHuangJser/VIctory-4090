@@ -167,10 +167,28 @@ enum Op {
     CmpXchg(V, V, V),
 }
 
+/// LLVM 3.7 `FastMathMap` flags encoded as the optional 4th operand of
+/// `FUNC_CODE_INST_BINOP` (record 2) for floating-point binary operations.
+pub(crate) mod fmf {
+    pub const UNSAFE_ALGEBRA: u8 = 1 << 0;
+    pub const NO_NANS: u8 = 1 << 1;
+    pub const NO_INFS: u8 = 1 << 2;
+    pub const NO_SIGNED_ZEROS: u8 = 1 << 3;
+    pub const ALLOW_RECIPROCAL: u8 = 1 << 4;
+    /// `nsz arcp`: allows hardware `MUFU.RCP` and signed-zero relaxation while
+    /// preserving `NaN` / `Inf` semantics.
+    pub const SAFE_FAST: u8 = NO_SIGNED_ZEROS | ALLOW_RECIPROCAL;
+    /// Full DXC `-O3` `fast` bitmask (`0x1f`).
+    pub const FAST: u8 =
+        UNSAFE_ALGEBRA | NO_NANS | NO_INFS | NO_SIGNED_ZEROS | ALLOW_RECIPROCAL;
+}
+
 #[derive(Debug, Clone)]
 struct Inst {
     ty: Ty,
     op: Op,
+    /// Optional LLVM 3.7 `FastMathMap` bits for float `Op::Bin` (`0` = strict IEEE).
+    flags: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -231,6 +249,15 @@ pub(crate) struct Module {
     tags: HashMap<u32, Tag>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
     redirect: HashMap<usize, usize>,
+    /// Compute/mesh thread-group dimensions `[x, y, z]`, when known (used for exact
+    /// `threadIdInGroup` / `flattenedThreadIdInGroup` upper bounds in `opt.rs`).
+    pub(crate) threads: Option<[u32; 3]>,
+    /// Declared `WaveSize`, when known (used for exact `waveGetLaneIndex` upper bounds).
+    pub(crate) wave_size: Option<u32>,
+    /// Float `fadd` instructions lowered from `v_mad_legacy_f32`/`v_mac_legacy_f32`
+    /// under `FMAD`/`BINOP_*`, eligible to fuse into `dx.op.tertiary.f32(FMad)`
+    /// once `opt.rs` simplifies their `legacy_mul` operand to a plain `fmul`.
+    pub(crate) fmad_candidates: std::collections::HashSet<u32>,
 }
 
 /// One unique-slot same-block wave64 half-wave LDS exchange (`exchange_halves`),
@@ -278,6 +305,12 @@ impl Module {
         }
         for block in &mut self.blocks {
             block.body.retain(|&id| !removed[id as usize]);
+        }
+    }
+
+    pub(crate) fn mark_fmad_candidate(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.fmad_candidates.insert(i);
         }
     }
 
@@ -402,48 +435,163 @@ impl Module {
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
+        let mut visiting = [0u32; 12];
+        self.bounded_inner(v, depth.min(12), &mut visiting, 0)
+    }
+
+    fn bounded_inner(&self, v: V, depth: u32, visiting: &mut [u32; 12], n_visiting: usize) -> Option<f32> {
         if let Some(bits) = self.float_k(v) {
             let k = f32::from_bits(bits);
             return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
         }
         let V::Inst(i) = v else { return None };
         let depth = depth.checked_sub(1)?;
-        let of = |v: V| self.bounded(v, depth);
         let held = |b: f32| (b < 126.0).then_some(b);
         match &self.insts[i as usize].op {
             Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
             Op::Cast(Cast::Bitcast, x) => match *x {
                 V::Inst(j) => match self.insts[j as usize].op {
-                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
+                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => {
+                        self.bounded_inner(y, depth, visiting, n_visiting)
+                    }
                     _ => None,
                 },
                 _ => None,
             },
-            Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
-            Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
-            Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
+            Op::Phi(arms) => {
+                if arms.is_empty() || visiting[..n_visiting].contains(&i) || n_visiting >= visiting.len() {
+                    return None;
+                }
+                visiting[n_visiting] = i;
+                let mut best = f32::NEG_INFINITY;
+                for &(val, _) in arms {
+                    let b = self.bounded_inner(val, depth, visiting, n_visiting + 1)?;
+                    best = best.max(b);
+                }
+                held(best)
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let ba = self.bounded_inner(*a, depth, visiting, n_visiting)?;
+                let bb = self.bounded_inner(*b, depth, visiting, n_visiting)?;
+                held(ba + bb)
+            }
+            Op::Bin(Bin::Add | Bin::Sub, a, b) => {
+                let ba = self.bounded_inner(*a, depth, visiting, n_visiting)?;
+                let bb = self.bounded_inner(*b, depth, visiting, n_visiting)?;
+                held(ba.max(bb) + 1.0)
+            }
+            Op::Bin(Bin::SDiv, a, b) => {
+                // `Bin::SDiv` encodes `fdiv` on floating-point operands.
+                let k = f32::from_bits(self.float_k(*b)?);
+                if !k.is_finite() || k.abs() < (1.0 / 1_048_576.0) {
+                    return None;
+                }
+                let ba = self.bounded_inner(*a, depth, visiting, n_visiting)?;
+                held(ba - k.abs().log2().floor())
+            }
+            Op::Select(_, a, b) => {
+                let ba = self.bounded_inner(*a, depth, visiting, n_visiting)?;
+                let bb = self.bounded_inner(*b, depth, visiting, n_visiting)?;
+                Some(ba.max(bb))
+            }
             Op::Call(_, args) => {
                 let (_, code) = self.int_k(*args.first()?)?;
                 match (code, &args[1..]) {
                     (7, [_]) => Some(0.0),
-                    (6, [x]) => of(*x),
-                    (22 | 12 | 13, [x]) => of(*x).map(|_| 0.0),
-                    (26..=29, [x]) => held(of(*x)? + 1.0),
-                    (35 | 36, [a, b]) => match (of(*a), of(*b)) {
+                    (6, [x]) => self.bounded_inner(*x, depth, visiting, n_visiting),
+                    (21, [x]) => {
+                        let bx = self.bounded_inner(*x, depth, visiting, n_visiting)?;
+                        (bx <= 6.0).then(|| 2.0f32.powf(bx).ceil().min(64.0))
+                    }
+                    (22 | 12 | 13, [x]) => self.bounded_inner(*x, depth, visiting, n_visiting).map(|_| 0.0),
+                    (24, [x]) => {
+                        // `sqrt(FMax(a, k))` with finite `k >= 0` and bounded `a`.
+                        let V::Inst(j) = *x else { return None };
+                        let Op::Call(_, inner) = &self.insts[j as usize].op else { return None };
+                        let (_, ic) = self.int_k(*inner.first()?)?;
+                        if ic != 35 || inner.len() != 3 {
+                            return None;
+                        }
+                        let (a, kb) = if self.float_k(inner[2]).is_some() {
+                            (inner[1], inner[2])
+                        } else {
+                            (inner[2], inner[1])
+                        };
+                        let k = f32::from_bits(self.float_k(kb)?);
+                        if !k.is_finite() || k < 0.0 {
+                            return None;
+                        }
+                        let ba = self.bounded_inner(a, depth, visiting, n_visiting)?;
+                        let bk = k.max(1e-30).log2().ceil();
+                        Some((ba.max(bk) * 0.5).ceil())
+                    }
+                    (25, [x]) => {
+                        // `rsqrt(FMax(any, k))` with finite `k >= 2^-30`: IEEE
+                        // `maxNum(any, k) >= k > 0` (even for NaN or -Inf; +Inf -> 0),
+                        // so `rsqrt` is strictly finite in `[0, 1 / sqrt(k)]`.
+                        let V::Inst(j) = *x else { return None };
+                        let Op::Call(_, inner) = &self.insts[j as usize].op else { return None };
+                        let (_, ic) = self.int_k(*inner.first()?)?;
+                        if ic != 35 || inner.len() != 3 {
+                            return None;
+                        }
+                        let k = inner[1..]
+                            .iter()
+                            .filter_map(|&u| self.float_k(u).map(f32::from_bits))
+                            .find(|&k| k.is_finite() && k >= 1e-9)?;
+                        Some((-0.5 * k.log2()).ceil().max(0.0))
+                    }
+                    (26..=29, [x]) => held(self.bounded_inner(*x, depth, visiting, n_visiting)? + 1.0),
+                    (35 | 36, [a, b]) => match (
+                        self.bounded_inner(*a, depth, visiting, n_visiting),
+                        self.bounded_inner(*b, depth, visiting, n_visiting),
+                    ) {
                         (Some(x), Some(y)) => Some(x.max(y)),
                         _ => {
                             let other = if code == 35 { 36 } else { 35 };
                             let (inner, k) = if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
-                            let k = self.float_k(k).and_then(|_| of(k))?;
+                            let k = self.float_k(k).and_then(|_| self.bounded_inner(k, depth, visiting, n_visiting))?;
                             let V::Inst(j) = inner else { return None };
                             let Op::Call(_, inner) = &self.insts[j as usize].op else { return None };
                             let (_, code) = self.int_k(*inner.first()?)?;
                             let low = inner[1..].iter().find(|x| self.float_k(**x).is_some())?;
                             (code == other).then_some(())?;
-                            Some(k.max(of(*low)?))
+                            Some(k.max(self.bounded_inner(*low, depth, visiting, n_visiting)?))
                         }
                     },
-                    (46, [a, b, c]) => held((of(*a)? + of(*b)?).max(of(*c)?) + 1.0),
+                    (46, [a, b, c]) => {
+                        let ba = self.bounded_inner(*a, depth, visiting, n_visiting)?;
+                        let bb = self.bounded_inner(*b, depth, visiting, n_visiting)?;
+                        let bc = self.bounded_inner(*c, depth, visiting, n_visiting)?;
+                        held((ba + bb).max(bc) + 1.0)
+                    }
+                    (54, [a0, a1, b0, b1]) => {
+                        let p0 = self.bounded_inner(*a0, depth, visiting, n_visiting)?
+                            + self.bounded_inner(*b0, depth, visiting, n_visiting)?;
+                        let p1 = self.bounded_inner(*a1, depth, visiting, n_visiting)?
+                            + self.bounded_inner(*b1, depth, visiting, n_visiting)?;
+                        held(p0.max(p1) + 1.0)
+                    }
+                    (55, [a0, a1, a2, b0, b1, b2]) => {
+                        let p0 = self.bounded_inner(*a0, depth, visiting, n_visiting)?
+                            + self.bounded_inner(*b0, depth, visiting, n_visiting)?;
+                        let p1 = self.bounded_inner(*a1, depth, visiting, n_visiting)?
+                            + self.bounded_inner(*b1, depth, visiting, n_visiting)?;
+                        let p2 = self.bounded_inner(*a2, depth, visiting, n_visiting)?
+                            + self.bounded_inner(*b2, depth, visiting, n_visiting)?;
+                        held(p0.max(p1).max(p2) + 2.0)
+                    }
+                    (56, [a0, a1, a2, a3, b0, b1, b2, b3]) => {
+                        let p0 = self.bounded_inner(*a0, depth, visiting, n_visiting)?
+                            + self.bounded_inner(*b0, depth, visiting, n_visiting)?;
+                        let p1 = self.bounded_inner(*a1, depth, visiting, n_visiting)?
+                            + self.bounded_inner(*b1, depth, visiting, n_visiting)?;
+                        let p2 = self.bounded_inner(*a2, depth, visiting, n_visiting)?
+                            + self.bounded_inner(*b2, depth, visiting, n_visiting)?;
+                        let p3 = self.bounded_inner(*a3, depth, visiting, n_visiting)?
+                            + self.bounded_inner(*b3, depth, visiting, n_visiting)?;
+                        held(p0.max(p1).max(p2).max(p3) + 2.0)
+                    }
                     _ => None,
                 }
             }
@@ -894,9 +1042,13 @@ impl Module {
     }
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
+        self.push_with_flags(block, ty, op, 0)
+    }
+
+    fn push_with_flags(&mut self, block: usize, ty: Ty, op: Op, flags: u8) -> V {
         let block = self.follow(block);
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst { ty, op, flags });
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -905,6 +1057,12 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    /// Floating-point binary op with explicit LLVM 3.7 `FastMathMap` flags
+    /// (`0` emits the exact same 3-operand record as [`Self::bin`]).
+    pub fn bin_flags(&mut self, block: usize, op: Bin, a: V, b: V, flags: u8) -> V {
+        let ty = self.type_of(a);
+        self.push_with_flags(block, ty, Op::Bin(op, a, b), flags)
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -940,6 +1098,7 @@ impl Module {
         self.insts.push(Inst {
             ty,
             op: Op::Phi(Vec::new()),
+            flags: 0,
         });
         self.blocks[block].phis.push(i);
         V::Inst(i)
@@ -1828,7 +1987,13 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if inst.flags != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(inst.flags)]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),

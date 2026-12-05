@@ -3562,14 +3562,55 @@ fn use_soft_views() {
     });
 }
 
+/// Number of shards in [`LAZY_SHARDS_MAP`]. Hot view pools (e.g. a single
+/// 256 MiB streaming heap) are spread across 64 independent locks at 4 MiB
+/// granularity so `FRONT wide` workers reading soft views never contend on
+/// one global `RwLock` with the title's streaming map/unmap traffic.
+const LAZY_SHARDS: usize = 64;
+
+/// 4 MiB per shard bucket (`1 << 22`). Almost all soft views are 64 KiB
+/// page-mapping copies and fit inside one bucket; any view that crosses a
+/// 4 MiB boundary is kept in [`LAZY_SPANNING`] (checked via [`LAZY_SPANNING_N`]).
+const LAZY_SHARD_SHIFT: u32 = 22;
+const LAZY_SHARD_SIZE: usize = 1usize << LAZY_SHARD_SHIFT;
+
 /// The views in our books that are no host mapping yet: address, bytes and
 /// what they show. Written with [`PHYSICAL`] held (after it); read without
 /// it, so that the many questions and reads of the GPU side about title
 /// memory cost no wait behind a mapping call.
-static LAZY: LazyLock<RwLock<BTreeMap<usize, (usize, Slice)>>> = LazyLock::new(Default::default);
+static LAZY_SHARDS_MAP: LazyLock<[RwLock<BTreeMap<usize, (usize, Slice)>>; LAZY_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| RwLock::new(BTreeMap::new())));
 
-/// How many views [`LAZY`] holds: none, and nothing is asked of it.
+/// Rare soft views whose `[base, base + len)` crosses a 4 MiB shard boundary.
+static LAZY_SPANNING: LazyLock<RwLock<BTreeMap<usize, (usize, Slice)>>> = LazyLock::new(Default::default);
+
+/// Number of views currently in [`LAZY_SPANNING`]: zero skips its lock on hot paths.
+static LAZY_SPANNING_N: AtomicUsize = AtomicUsize::new(0);
+
+/// How many views are held across [`LAZY_SHARDS_MAP`] and [`LAZY_SPANNING`].
 static LAZY_N: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn lazy_shard_idx(addr: usize) -> usize {
+    (addr >> LAZY_SHARD_SHIFT) & (LAZY_SHARDS - 1)
+}
+
+#[inline]
+fn spans_lazy_shard(base: usize, len: usize) -> bool {
+    len > 0 && (base >> LAZY_SHARD_SHIFT) != (base.saturating_add(len - 1) >> LAZY_SHARD_SHIFT)
+}
+
+#[cfg(test)]
+fn lazy_contains(at: usize) -> bool {
+    if LAZY_N.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    if LAZY_SHARDS_MAP[lazy_shard_idx(at)].read().unwrap_or_else(|e| e.into_inner()).contains_key(&at) {
+        return true;
+    }
+    LAZY_SPANNING_N.load(Ordering::Acquire) != 0
+        && LAZY_SPANNING.read().unwrap_or_else(|e| e.into_inner()).contains_key(&at)
+}
 
 /// How many views in [`LAZY`] touch each 256 MiB of the first 2^40 bytes
 /// (where the title's memory is): what lies in a piece with none (the
@@ -3697,12 +3738,25 @@ fn soft_line(before: &mut ([u64; SOFT_FIELDS], [u64; 2]), seconds: u64) -> Optio
     ))
 }
 
-/// Takes the view at `at` out of [`LAZY`]; whether it was lazy.
+/// Takes the view at `at` out of [`LAZY_SHARDS_MAP`] / [`LAZY_SPANNING`]; whether it was lazy.
 fn unlazy(at: usize) -> bool {
     if LAZY_N.load(Ordering::Acquire) == 0 {
         return false;
     }
-    let gone = LAZY.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
+    let gone = LAZY_SHARDS_MAP[lazy_shard_idx(at)]
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&at)
+        .or_else(|| {
+            if LAZY_SPANNING_N.load(Ordering::Acquire) == 0 {
+                return None;
+            }
+            let removed = LAZY_SPANNING.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
+            if removed.is_some() {
+                LAZY_SPANNING_N.fetch_sub(1, Ordering::AcqRel);
+            }
+            removed
+        });
     if let Some((size, _)) = &gone {
         lazy_at(at, *size, false);
         LAZY_N.fetch_sub(1, Ordering::AcqRel);
@@ -3742,7 +3796,19 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     // host's, take the block for not there, and leave it out of its copies
     // until the next mapping there.
     lazy_at(base, len, true);
-    match LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone())) {
+    let prev = if spans_lazy_shard(base, len) {
+        let prev = LAZY_SPANNING.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone()));
+        if prev.is_none() {
+            LAZY_SPANNING_N.fetch_add(1, Ordering::AcqRel);
+        }
+        prev
+    } else {
+        LAZY_SHARDS_MAP[lazy_shard_idx(base)]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(base, (len, slice.clone()))
+    };
+    match prev {
         // (None was there: `unmap` took it out. Counted right all the same.)
         Some((before, _)) => lazy_at(base, before, false),
         None => {
@@ -3769,41 +3835,190 @@ fn place(physical: &mut Physical, base: usize, len: usize, slice: Slice, lazy: O
 }
 
 /// For the GPU side (`victory_gpu::SoftViews::read`): if a view in our
-/// books alone holds `at`, its bytes from there on, to its end or `len` at
-/// most, are copied from the pages to `to`: `(true, bytes copied)`. Else
-/// `(false, n)`: the next `n` bytes, `len` at most, are in no such view.
+/// books alone holds `at`, copies its bytes (and any immediately contiguous
+/// soft views within the same 4 MiB shard bucket, deduplicating `Arc<Section>`
+/// clones) from the pages to `to`, up to `len` bytes: `(true, bytes copied)`.
+/// Else `(false, n)`: the next `n` bytes, `len` at most, are in no such view.
 /// (A view whose section has no view of ours, [`Section::window`], is made
 /// a mapping of the host's and answered as the second.)
 fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     if len == 0 || !maybe_lazy(at, len) {
         return (false, len);
     }
-    let found = {
-        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
-        match lazy.range(..=at).next_back().filter(|(base, view)| at < **base + view.0) {
-            Some((&base, (size, slice))) => Ok((base, *size, slice.clone())),
-            None => Err(lazy.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len))),
+    let end = at.saturating_add(len);
+    let bucket_end = ((at >> LAZY_SHARD_SHIFT).saturating_add(1)).saturating_mul(LAZY_SHARD_SIZE);
+    let scan_end = end.min(bucket_end);
+
+    let mut span_next = usize::MAX;
+    if LAZY_SPANNING_N.load(Ordering::Acquire) != 0 {
+        let found = {
+            let spanning = LAZY_SPANNING.read().unwrap_or_else(|e| e.into_inner());
+            match spanning.range(..=at).next_back().filter(|(base, view)| at < **base + view.0) {
+                Some((&base, (size, slice))) => Some((base, *size, slice.clone())),
+                None => {
+                    if let Some((&next, _)) = spanning.range(at..end).next() {
+                        span_next = next;
+                    }
+                    None
+                }
+            }
+        };
+        if let Some((base, size, slice)) = found {
+            let n = (base + size - at).min(len);
+            let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
+            let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
+                materialize_for(at, n, Touch::Asked);
+                return (false, n);
+            };
+            // SAFETY: `n` committed bytes of the section's view; the caller's `to`
+            // holds as many. The title's writes to the pages race as on the console.
+            unsafe { std::ptr::copy_nonoverlapping((window.address() + within) as *const u8, to, n) };
+            count(Soft::Reads, 1);
+            count(Soft::ReadBytes, n as u64);
+            return (true, n);
         }
-    };
-    let (base, size, slice) = match found {
-        Ok(view) => view,
-        Err(n) => return (false, n),
-    };
-    let n = (base + size - at).min(len);
-    let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
-    // Committed, as the view would be when mapped: a page nothing wrote
-    // reads as zeros, as it would there. (The section is held: its view
-    // stands while the bytes are copied, whatever the title unmaps.)
-    let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
-        materialize_for(at, n, Touch::Asked);
-        return (false, n);
-    };
-    // SAFETY: `n` committed bytes of the section's view; the caller's `to`
-    // holds as many. The title's writes to the pages race as on the console.
-    unsafe { std::ptr::copy_nonoverlapping((window.address() + within) as *const u8, to, n) };
-    count(Soft::Reads, 1);
-    count(Soft::ReadBytes, n as u64);
-    (true, n)
+    }
+
+    const MAX_BATCH: usize = 64;
+    const MAX_SECTIONS: usize = 8;
+    #[derive(Clone, Copy)]
+    struct BatchCopy {
+        sec_idx: u8,
+        page_index: usize,
+        within: usize,
+        dst_off: usize,
+        len: usize,
+    }
+
+    let mut sections: [Option<Arc<Section>>; MAX_SECTIONS] = [const { None }; MAX_SECTIONS];
+    let mut copies = [BatchCopy { sec_idx: 0, page_index: 0, within: 0, dst_off: 0, len: 0 }; MAX_BATCH];
+    let mut n_copies = 0usize;
+    let mut gap = 0usize;
+
+    {
+        let shard = LAZY_SHARDS_MAP[lazy_shard_idx(at)].read().unwrap_or_else(|e| e.into_inner());
+        let first = shard.range(..=at).next_back().filter(|(base, view)| at < **base + view.0);
+        if let Some((&base0, (size0, slice0))) = first {
+            let n0 = (base0 + *size0 - at).min(scan_end - at);
+            let (first0, within0) = ((at - base0) / PAGE, (at - base0) % PAGE);
+            sections[0] = Some(slice0.section.clone());
+            let mut n_sections = 1usize;
+            copies[0] = BatchCopy {
+                sec_idx: 0,
+                page_index: slice0.index + first0,
+                within: within0,
+                dst_off: 0,
+                len: n0,
+            };
+            n_copies = 1;
+            let mut cursor = at + n0;
+            if cursor < scan_end {
+                for (&base, (size, slice)) in shard.range(cursor..scan_end) {
+                    if base != cursor || n_copies >= MAX_BATCH {
+                        break;
+                    }
+                    let sec_idx = if let Some(idx) = sections[..n_sections]
+                        .iter()
+                        .position(|s| s.as_ref().is_some_and(|a| Arc::ptr_eq(a, &slice.section)))
+                    {
+                        idx as u8
+                    } else if n_sections < MAX_SECTIONS {
+                        let idx = n_sections;
+                        sections[idx] = Some(slice.section.clone());
+                        n_sections += 1;
+                        idx as u8
+                    } else {
+                        break;
+                    };
+                    let n = (*size).min(scan_end - cursor);
+                    copies[n_copies] = BatchCopy {
+                        sec_idx,
+                        page_index: slice.index,
+                        within: 0,
+                        dst_off: cursor - at,
+                        len: n,
+                    };
+                    n_copies += 1;
+                    cursor += n;
+                    if cursor >= scan_end {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let shard_next = shard.range(at..scan_end).next().map_or(scan_end, |(&next, _)| next);
+            let stop = shard_next.min(span_next).min(scan_end);
+            gap = stop.saturating_sub(at).max(1).min(len);
+        }
+    }
+
+    if n_copies == 0 {
+        return (false, gap);
+    }
+
+    let mut copied = 0usize;
+    let mut reads = 0u64;
+    for c in &copies[..n_copies] {
+        let section = sections[c.sec_idx as usize].as_ref().expect("recorded section");
+        // Committed, as the view would be when mapped: a page nothing wrote
+        // reads as zeros, as it would there. (The section is held: its view
+        // stands while the bytes are copied, whatever the title unmaps.)
+        let Some(window) = section.window(c.page_index, (c.within + c.len).div_ceil(PAGE)) else {
+            if copied > 0 {
+                count(Soft::Reads, reads);
+                count(Soft::ReadBytes, copied as u64);
+                return (true, copied);
+            }
+            materialize_for(at, c.len, Touch::Asked);
+            return (false, c.len);
+        };
+        // SAFETY: `c.len` committed bytes of the section's view; `to + c.dst_off`
+        // lies within the caller's `[to, to + len)`. The title's writes to the
+        // pages race as on the console.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (window.address() + c.within) as *const u8,
+                to.wrapping_add(c.dst_off),
+                c.len,
+            );
+        }
+        copied += c.len;
+        reads += 1;
+    }
+    count(Soft::Reads, reads);
+    count(Soft::ReadBytes, copied as u64);
+    (true, copied)
+}
+
+/// Calls `f` with a read lock on each lazy shard that can hold a view
+/// overlapping `[at, end)` (plus [`LAZY_SPANNING`] when non-empty).
+fn visit_lazy_shards(at: usize, end: usize, mut f: impl FnMut(&BTreeMap<usize, (usize, Slice)>)) {
+    if at >= end {
+        return;
+    }
+    let first_b = at >> LAZY_SHARD_SHIFT;
+    let last_b = (end - 1) >> LAZY_SHARD_SHIFT;
+    if last_b - first_b >= LAZY_SHARDS - 1 {
+        for shard in LAZY_SHARDS_MAP.iter() {
+            let map = shard.read().unwrap_or_else(|e| e.into_inner());
+            if !map.is_empty() {
+                f(&map);
+            }
+        }
+    } else {
+        for b in first_b..=last_b {
+            let map = LAZY_SHARDS_MAP[b & (LAZY_SHARDS - 1)].read().unwrap_or_else(|e| e.into_inner());
+            if !map.is_empty() {
+                f(&map);
+            }
+        }
+    }
+    if LAZY_SPANNING_N.load(Ordering::Acquire) != 0 {
+        let map = LAZY_SPANNING.read().unwrap_or_else(|e| e.into_inner());
+        if !map.is_empty() {
+            f(&map);
+        }
+    }
 }
 
 /// For the GPU side (`victory_gpu::SoftViews::runs`): the parts of
@@ -3815,15 +4030,36 @@ fn soft_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
         return runs;
     }
     let end = at.saturating_add(len);
-    let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
-    let first = lazy.range(..=at).next_back().filter(|(base, view)| **base + view.0 > at).map(|(&base, view)| (base, view.0));
-    let rest = lazy.range(at.saturating_add(1)..end.max(at.saturating_add(1))).map(|(&base, view)| (base, view.0));
-    for (base, size) in first.into_iter().chain(rest) {
-        let (from, to) = (base.max(at), (base + size).min(end));
-        match runs.last_mut() {
-            Some((start, bytes)) if *start + *bytes == from => *bytes += to - from,
-            _ => runs.push((from, to - from)),
+    let multi = (at >> LAZY_SHARD_SHIFT) != ((end - 1) >> LAZY_SHARD_SHIFT)
+        || LAZY_SPANNING_N.load(Ordering::Acquire) != 0;
+    visit_lazy_shards(at, end, |lazy| {
+        let first = lazy.range(..=at).next_back().filter(|(base, view)| **base + view.0 > at).map(|(&base, view)| (base, view.0));
+        let rest = lazy.range(at.saturating_add(1)..end.max(at.saturating_add(1))).map(|(&base, view)| (base, view.0));
+        for (base, size) in first.into_iter().chain(rest) {
+            let (from, to) = (base.max(at), (base + size).min(end));
+            if !multi {
+                match runs.last_mut() {
+                    Some((start, bytes)) if *start + *bytes == from => *bytes += to - from,
+                    _ => runs.push((from, to - from)),
+                }
+            } else {
+                runs.push((from, to - from));
+            }
         }
+    });
+    if multi && runs.len() > 1 {
+        runs.sort_unstable_by_key(|r| r.0);
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+        for (from, bytes) in runs {
+            let to = from + bytes;
+            match merged.last_mut() {
+                Some((start, len)) if *start + *len >= from => {
+                    *len = (*start + *len).max(to) - *start;
+                }
+                _ => merged.push((from, bytes)),
+            }
+        }
+        return merged;
     }
     runs
 }
@@ -3888,20 +4124,26 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
-    let overlapping = |lazy: &BTreeMap<usize, (usize, Slice)>| -> Vec<usize> {
-        lazy.range(..end).rev().take_while(|&(&base, view)| base + view.0 > at).map(|(&base, _)| base).collect()
+    let overlapping = || -> Vec<usize> {
+        let mut bases = Vec::new();
+        visit_lazy_shards(at, end, |lazy| {
+            bases.extend(
+                lazy.range(..end)
+                    .rev()
+                    .take_while(|&(&base, view)| base + view.0 > at)
+                    .map(|(&base, _)| base),
+            );
+        });
+        bases
     };
-    {
-        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
-        if lazy.is_empty() || overlapping(&lazy).is_empty() {
-            return false;
-        }
+    if overlapping().is_empty() {
+        return false;
     }
     if HOLDING.get() {
         return false;
     }
     let physical = physical();
-    let bases = overlapping(&LAZY.read().unwrap_or_else(|e| e.into_inner()));
+    let bases = overlapping();
     let mut all = !bases.is_empty();
     for base in bases {
         let Some((size, slice)) = physical.views.get(&base).cloned() else {
@@ -5075,7 +5317,7 @@ mod tests {
         let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         let (a, b, c, d) = (reserve(), reserve(), reserve(), reserve());
         let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
-        let lazy = |p: *mut c_void| LAZY.read().unwrap().contains_key(&(p as usize));
+        let lazy = |p: *mut c_void| lazy_contains(p as usize);
         // What the host has there, not asking the runtime (which maps lazy views).
         let host = |p: *mut c_void| {
             use windows_sys::Win32::System::Memory::VirtualQuery;
@@ -5163,7 +5405,7 @@ mod tests {
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
         let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
         let (pool, heap) = (reserve(), reserve());
-        let lazy = |at: usize| LAZY.read().unwrap().contains_key(&at);
+        let lazy = |at: usize| lazy_contains(at);
         // What the host has there, not asking the runtime.
         let host = |at: usize| {
             use windows_sys::Win32::System::Memory::VirtualQuery;
@@ -5198,15 +5440,42 @@ mod tests {
         assert_eq!(soft_runs(heap, 4 * PAGE), [(heap, 3 * PAGE)]);
         assert_eq!(soft_runs(heap + PAGE / 2, PAGE), [(heap + PAGE / 2, PAGE)]);
         assert!(soft_runs(heap + 3 * PAGE, PAGE).is_empty());
-        // Their bytes, a view at a time; from inside one, to its end.
-        for (k, byte) in [(0, 3), (1, 1), (2, 4)] {
-            let ((from_pages, n), out) = read(heap + k * PAGE, 3 * PAGE);
-            assert!(from_pages);
-            assert_eq!(n, PAGE);
-            assert!(out[..PAGE].iter().all(|&b| b == byte) && out[PAGE..].iter().all(|&b| b == 0xee), "page {k}");
+        // Their bytes: contiguous soft views inside one 4 MiB shard bucket are
+        // served in one batched read (stopping at a 4 MiB bucket boundary if any).
+        let read_all_soft = |start: usize, total: usize| {
+            let mut out = vec![0xeeu8; total];
+            let mut done = 0;
+            while done < total {
+                let (from_pages, n) = soft_read(start + done, out[done..].as_mut_ptr(), total - done);
+                assert!(from_pages, "expected soft view at offset {done:#x}");
+                assert!(n > 0);
+                done += n;
+            }
+            out
+        };
+        let expected: [u8; 3] = [3, 1, 4];
+        for k in 0..3 {
+            let want_pages = 3 - k;
+            let out = read_all_soft(heap + k * PAGE, want_pages * PAGE);
+            for p in 0..want_pages {
+                let byte = expected[k + p];
+                assert!(
+                    out[p * PAGE..(p + 1) * PAGE].iter().all(|&b| b == byte),
+                    "start page {k}, sub-page {p}"
+                );
+            }
         }
-        let (answer, out) = read(heap + PAGE - 4, 8);
-        assert_eq!((answer, &out[..]), ((true, 4), &[3, 3, 3, 3, 0xee, 0xee, 0xee, 0xee][..]));
+        let cross_out = read_all_soft(heap + PAGE - 4, 8);
+        assert_eq!(&cross_out[..], &[3, 3, 3, 3, 1, 1, 1, 1][..]);
+        // When all 3 pages share one 4 MiB shard bucket, one soft_read covers all 3.
+        if (heap >> LAZY_SHARD_SHIFT) == ((heap + 3 * PAGE - 1) >> LAZY_SHARD_SHIFT) {
+            let ((from_pages, n), out) = read(heap, 3 * PAGE);
+            assert!(from_pages);
+            assert_eq!(n, 3 * PAGE);
+            assert!(out[..PAGE].iter().all(|&b| b == 3));
+            assert!(out[PAGE..2 * PAGE].iter().all(|&b| b == 1));
+            assert!(out[2 * PAGE..3 * PAGE].iter().all(|&b| b == 4));
+        }
         // No such view there: as much as was asked (or up to the next one,
         // below).
         assert_eq!(read(heap + 3 * PAGE, PAGE).0, (false, PAGE));

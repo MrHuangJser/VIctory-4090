@@ -400,8 +400,100 @@ static WHOLE_VIEWS: std::sync::RwLock<Vec<WholeEntry>> = std::sync::RwLock::new(
 static VIEW_TABLE: ViewTable = ViewTable::new();
 static MAPPED_VIEWS: crate::watch::Bits = crate::watch::Bits::new();
 static ALIASED_BLOCKS: crate::watch::Bits = crate::watch::Bits::new();
+
+#[derive(Default)]
+struct PhysHash(u64);
+
+impl std::hash::Hasher for PhysHash {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// Inline storage for all virtual addresses mapping one aliased physical 64 KiB
+/// page (99.9% have 2-4 views, avoiding per-page `Vec` heap allocation).
+enum SmallAliases {
+    Inline([usize; 4], u8),
+    Heap(Vec<usize>),
+}
+
+impl SmallAliases {
+    fn from_slice(shown: &[usize]) -> Self {
+        if shown.len() <= 4 {
+            let mut buf = [0usize; 4];
+            buf[..shown.len()].copy_from_slice(shown);
+            Self::Inline(buf, shown.len() as u8)
+        } else {
+            Self::Heap(shown.to_vec())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline(buf, len) => &buf[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+type AliasMap = std::collections::HashMap<u64, SmallAliases, std::hash::BuildHasherDefault<PhysHash>>;
+
+/// 64-sharded alias index keyed by `VIEW_TABLE` physical-page ID
+/// `((slot_id << 40) | offset_pages)` for aliased pages (`2..=MANY_VIEWS`).
+/// Lets `watch::cover_in_shard` and `open_unlocked` resolve aliases in O(1)
+/// with zero `VIEWS` global RwLock contention, zero `BTreeMap` pointer chasing,
+/// and zero heap allocation.
+const ALIAS_SHARD_COUNT: usize = 64;
+static ALIAS_SHARDS: [std::sync::RwLock<Option<AliasMap>>; ALIAS_SHARD_COUNT] =
+    [const { std::sync::RwLock::new(None) }; ALIAS_SHARD_COUNT];
+
+#[inline]
+fn alias_shard_idx(phys: u64) -> usize {
+    (phys.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+}
+
+fn sync_alias_shard(phys: u64, shown: &[usize]) {
+    let idx = alias_shard_idx(phys);
+    let mut shard = ALIAS_SHARDS[idx].write().unwrap_or_else(|e| e.into_inner());
+    if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
+        shard
+            .get_or_insert_with(Default::default)
+            .insert(phys, SmallAliases::from_slice(shown));
+    } else if let Some(map) = shard.as_mut() {
+        map.remove(&phys);
+    }
+}
+
+#[inline]
+pub(crate) fn aliased_word(word: usize) -> u64 {
+    if PAGES_TWICE.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    ALIASED_BLOCKS.word(word)
+}
+
+#[inline]
+pub(crate) fn aliased_any(first_block: usize, last_block: usize) -> bool {
+    PAGES_TWICE.load(Ordering::Relaxed) != 0 && ALIASED_BLOCKS.any(first_block, last_block)
+}
 static PAGES_TWICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SUB_BLOCK_VIEWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ALIAS_FB_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn alias_fb_take() -> u64 {
+    ALIAS_FB_COUNT.swap(0, Ordering::Relaxed)
+}
 
 fn sync_aliased_bits(shown: &[usize]) {
     let aliased = (2..=crate::watch::MANY_VIEWS).contains(&shown.len());
@@ -587,11 +679,15 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             }
             MAPPED_VIEWS.set_range(first_blk, first_blk.saturating_add(count));
         }
+        let offset_pages = offset / K64 as u64;
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
             let twice = shown.len() == 2;
             sync_aliased_bits(shown);
+            if aligned && slot_id != 0 && shown.len() >= 2 {
+                sync_alias_shard(ViewTable::encode(slot_id, offset_pages + k as u64), shown);
+            }
             v.pages_twice += usize::from(twice);
         }
         PAGES_TWICE.store(v.pages_twice, Ordering::Release);
@@ -620,6 +716,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             continue;
         };
         v.identities.remove(&base);
+        let first_phys = if bytes > 0 { VIEW_TABLE.load(base / K64) } else { 0 };
         if bytes > 0 {
             let first_blk = base / K64;
             let count = bytes.div_ceil(K64);
@@ -634,6 +731,9 @@ pub(crate) fn views_gone(at: usize, len: usize) {
                 let before = pages.len();
                 pages.retain(|&shown| shown != page);
                 let after = pages.len();
+                if first_phys != 0 && before >= 2 {
+                    sync_alias_shard(first_phys + k as u64, pages);
+                }
                 if after == 0 {
                     v.pages.remove(&key);
                 } else {
@@ -682,6 +782,9 @@ pub(crate) fn shown_elsewhere_in(spans: impl IntoIterator<Item = (usize, usize)>
         for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
             let from = start.max(base) & !(K64 - 1);
             for page in (from..end.min(base + bytes)).step_by(K64) {
+                if !ALIASED_BLOCKS.any(page / K64, page / K64 + 1) {
+                    continue;
+                }
                 let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
                     continue;
                 };
@@ -694,9 +797,62 @@ pub(crate) fn shown_elsewhere_in(spans: impl IntoIterator<Item = (usize, usize)>
     out
 }
 
+/// Zero-allocation sharded alias visitor over 64 KiB blocks `[first_block, last_block)`.
+/// Calls `f(block, all_view_addrs)` for every aliased block (`2..=MANY_VIEWS`),
+/// reading lock-free `VIEW_TABLE` + 64-sharded `ALIAS_SHARDS` without touching
+/// the global `VIEWS` RwLock or allocating a `Vec` per block. Falls back to
+/// [`shown_elsewhere`] for sub-block views or unindexed sections.
+pub(crate) fn for_each_alias_in(first_block: usize, last_block: usize, mut f: impl FnMut(usize, &[usize])) {
+    if first_block >= last_block || PAGES_TWICE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if SUB_BLOCK_VIEWS.load(Ordering::Acquire) {
+        if crate::watch::prof_refresh() {
+            ALIAS_FB_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        for (page, others) in shown_elsewhere(first_block * K64, last_block * K64) {
+            f(page / K64, &others);
+        }
+        return;
+    }
+    for block in first_block..last_block {
+        if !ALIASED_BLOCKS.any(block, block + 1) {
+            continue;
+        }
+        let phys = VIEW_TABLE.load(block);
+        if phys == 0 {
+            if crate::watch::prof_refresh() {
+                ALIAS_FB_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+            for (page, others) in shown_elsewhere(block * K64, (block + 1) * K64) {
+                f(page / K64, &others);
+            }
+            continue;
+        }
+        let shard = ALIAS_SHARDS[alias_shard_idx(phys)]
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(aliases) = shard.as_ref().and_then(|m| m.get(&phys)) {
+            f(block, aliases.as_slice());
+        }
+    }
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
+    if !SUB_BLOCK_VIEWS.load(Ordering::Acquire) && page.is_multiple_of(K64) {
+        let block = page / K64;
+        let phys = VIEW_TABLE.load(block);
+        if phys != 0 && ALIASED_BLOCKS.any(block, block + 1) {
+            let shard = ALIAS_SHARDS[alias_shard_idx(phys)]
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(aliases) = shard.as_ref().and_then(|m| m.get(&phys)) {
+                return aliases.as_slice().to_vec();
+            }
+        }
+    }
     let v = views();
     let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
         return Vec::new();

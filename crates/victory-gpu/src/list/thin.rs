@@ -68,6 +68,27 @@ pub(crate) fn on() -> bool {
 /// sampled a texture whose upload had not run, blocks of coloured noise baked
 /// into clothes for the whole scene (the opening of a new game: run
 /// intro-s-fino against intro-s-grosso). A frame has a handful of bake draws.
+/// Whether thin-list translation is deferred until `ExecuteCommandLists`
+/// (`VICTORY_THIN_AT_SUBMIT`, on by default; `0`: translate chunks while the
+/// title is still recording, the older behaviour).
+///
+/// Why: D3D12 / D3D12.X only guarantees that descriptor heap contents, root
+/// tables, and upload data referenced by a command list are populated by the
+/// time the list is submitted to a queue (`ExecuteCommandLists`), not when
+/// individual `Draw`/`Dispatch` calls are recorded. Translating chunks while
+/// concurrent title threads are still recording (`hand_over` before submit)
+/// allowed a later culling list (`55679a05`) to snapshot descriptors and
+/// run translation ahead of an earlier list (`42683eeb`), deterministically
+/// dropping foliage batches for a frame on RTX 4090 (2026-12-05 runs `a85f`,
+/// `a85g2`, `a85h2`, `a85i`). Deferring `READY` scheduling until
+/// [`submitted`] preserves full 8-thread parallel translation across
+/// submissions while eliminating pre-submit races and wasted work on
+/// abandoned lists. Decoration bakes remain synchronous inside
+/// `draw::State::early_textures` (`BAKE_UPLOAD` + `execute_sync_internal`).
+pub(crate) fn translate_at_submit() -> bool {
+    crate::toggled!("VICTORY_THIN_AT_SUBMIT")
+}
+
 fn in_order() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_THIN_BAKE").ok().as_deref().map(str::trim) {
@@ -106,6 +127,8 @@ pub(super) struct Front {
     submitted: bool,
     /// Calls are translated here, at the call ([`in_order`]).
     here: bool,
+    /// Defer worker scheduling until [`submitted`] ([`translate_at_submit`]).
+    defer_until_submit: bool,
     /// Where in `words` the call [`Self::put`] wrote last begins.
     last: Option<usize>,
 }
@@ -132,9 +155,15 @@ impl Front {
 
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
+        self.begin_with_defer(kind, pipeline, translate_at_submit());
+    }
+
+    /// Begins a recording with explicit submit-deferral policy (`defer`: do not
+    /// push chunks to [`READY`] until [`submitted`]).
+    fn begin_with_defer(&mut self, kind: u32, pipeline: This, defer: bool) {
         self.leave();
         let recording = Arc::new(Recording::new(kind));
-        {
+        if !defer {
             let mut live = held(&LIVE);
             if live.len() >= 256 && live.len().is_power_of_two() {
                 live.retain(|r| r.strong_count() > 0);
@@ -145,6 +174,7 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.here = false;
+        self.defer_until_submit = defer;
         self.bound(bakes(pipeline));
         self.put(RESET, &[pipeline as u64]);
     }
@@ -153,7 +183,7 @@ impl Front {
     /// one on calls are translated at the call, once what is due before is
     /// translated; from another one on they are written down again.
     fn bound(&mut self, bakes: bool) {
-        if bakes == self.here || self.closed {
+        if self.defer_until_submit || bakes == self.here || self.closed {
             return;
         }
         if !bakes {
@@ -245,7 +275,11 @@ impl Front {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
             inner.handed += 1;
-            !std::mem::replace(&mut inner.scheduled, true)
+            if self.defer_until_submit {
+                false
+            } else {
+                !std::mem::replace(&mut inner.scheduled, true)
+            }
         };
         if schedule {
             {
@@ -332,6 +366,32 @@ impl Recording {
         }
     }
 
+    /// Marks this recording ready for worker translation if it has buffered
+    /// chunks waiting (`VICTORY_THIN_AT_SUBMIT`). Returns whether it should be
+    /// enqueued onto [`READY`].
+    fn mark_ready(&self) -> bool {
+        if self.done() {
+            return false;
+        }
+        let mut inner = held(&self.inner);
+        if inner.chunks.is_empty() {
+            false
+        } else {
+            !std::mem::replace(&mut inner.scheduled, true)
+        }
+    }
+
+    #[cfg(test)]
+    fn kick(self: &Arc<Self>) {
+        if self.mark_ready() {
+            {
+                let mut ready = held(&READY);
+                ready.push_back(self.clone());
+            }
+            WORK.notify_one();
+        }
+    }
+
     pub(crate) fn done(&self) -> bool {
         self.done.load(Acquire)
     }
@@ -411,6 +471,17 @@ impl Recording {
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
         let began = std::time::Instant::now();
         let span = crate::timeline::span("translate list chunk");
+        #[cfg(all(windows, not(test)))]
+        struct DeferGuard(bool);
+        #[cfg(all(windows, not(test)))]
+        impl Drop for DeferGuard {
+            fn drop(&mut self) {
+                crate::descriptor::host::flush_thread_table_batch();
+                let _ = crate::descriptor::host::set_defer_table_batch(self.0);
+            }
+        }
+        #[cfg(all(windows, not(test)))]
+        let _defer = DeferGuard(crate::descriptor::host::set_defer_table_batch(true));
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
@@ -559,9 +630,13 @@ fn start() {
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
-/// out).
+/// out). When [`translate_at_submit`] is active, all recordings in the
+/// submission are scheduled onto [`READY`] together right here so workers
+/// translate them in parallel only after the title has finalised their
+/// descriptors and upload data.
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
-    lists
+    let mut to_schedule: Vec<Arc<Recording>> = Vec::new();
+    let recs: Arc<[Arc<Recording>]> = lists
         .iter()
         .filter(|l| !l.is_null())
         .filter_map(|&l| {
@@ -569,9 +644,29 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
-            front.recording.clone()
+            let rec = front.recording.clone()?;
+            if front.defer_until_submit && rec.mark_ready() {
+                to_schedule.push(rec.clone());
+            }
+            Some(rec)
         })
-        .collect()
+        .collect();
+    let n = to_schedule.len();
+    if n > 0 {
+        {
+            let mut ready = held(&READY);
+            for rec in to_schedule {
+                crate::timeline::point("recording queued", std::sync::Arc::as_ptr(&rec) as u64);
+                ready.push_back(rec);
+            }
+        }
+        if n == 1 {
+            WORK.notify_one();
+        } else {
+            WORK.notify_all();
+        }
+    }
+    recs
 }
 
 /// For the frame-rate line.
@@ -596,9 +691,11 @@ pub(crate) fn line(frames: f64) {
     if crate::asked_for!("VICTORY_PROF_REFRESH") {
         let p: Vec<f64> = THIN_PROF.iter().map(|a| a.swap(0, Relaxed) as f64 / 1000.0 / frames).collect();
         let c: Vec<f64> = THIN_PROF_N.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
+        let bind_ms = p[3] + p[4] + p[5] + p[6] + p[7] + p[8];
+        let bind_c = c[3] + c[4] + c[5] + c[6] + c[7] + c[8];
         tracing::info!(
-            "thin_prof/f (thread-ms / calls): draw={:.1}ms/{:.0} dispatch={:.1}ms/{:.0} indirect={:.1}ms/{:.0} bind={:.1}ms/{:.0} reset_close={:.1}ms/{:.0} hwrt={:.1}ms/{:.0} other={:.1}ms/{:.0}",
-            p[0], c[0], p[1], c[1], p[2], c[2], p[3], c[3], p[4], c[4], p[5], c[5], p[6], c[6]
+            "thin_prof/f (thread-ms / calls): draw={:.1}ms/{:.0} dispatch={:.1}ms/{:.0} indirect={:.1}ms/{:.0} bind={:.1}ms/{:.0} [pipe={:.1} tbl={:.1} vc={:.1} rtv={:.1} bar={:.1} st={:.1}] reset_close={:.1}ms/{:.0} hwrt={:.1}ms/{:.0} other={:.1}ms/{:.0}",
+            p[0], c[0], p[1], c[1], p[2], c[2], bind_ms, bind_c, p[3], p[4], p[5], p[6], p[7], p[8], p[9], c[9], p[10], c[10], p[11], c[11]
         );
         crate::draw::prof_line(frames);
     }
@@ -609,9 +706,11 @@ pub(crate) fn line(frames: f64) {
 }
 
 /// Per-op-category thread-us and call counts when `VICTORY_PROF_REFRESH=1`:
-/// 0=draw/mesh, 1=dispatch, 2=indirect, 3=bind/state/barrier, 4=reset/close, 5=hwrt, 6=other.
-static THIN_PROF: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-static THIN_PROF_N: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// 0=draw/mesh, 1=dispatch, 2=indirect, 3=set_pipeline, 4=tables,
+/// 5=views/constants, 6=targets, 7=barriers, 8=other_bind_state,
+/// 9=reset/close, 10=hwrt, 11=other.
+static THIN_PROF: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static THIN_PROF_N: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 #[inline]
 fn prof_bucket(op: u64) -> usize {
@@ -625,31 +724,35 @@ fn prof_bucket(op: u64) -> usize {
         1
     } else if op == Plain::EXECUTE_INDIRECT as u64 {
         2
-    } else if op == Plain::SET_PIPELINE as u64
-        || op == Plain::COMPUTE_TABLE as u64
-        || op == Plain::GRAPHICS_TABLE as u64
-        || op == Plain::COMPUTE_VIEW as u64
+    } else if op == Plain::SET_PIPELINE as u64 {
+        3
+    } else if op == Plain::COMPUTE_TABLE as u64 || op == Plain::GRAPHICS_TABLE as u64 {
+        4
+    } else if op == Plain::COMPUTE_VIEW as u64
         || op == Plain::GRAPHICS_VIEW as u64
         || op == Plain::COMPUTE_CONSTANT as u64
         || op == Plain::GRAPHICS_CONSTANT as u64
         || op == COMPUTE_CONSTANTS
         || op == GRAPHICS_CONSTANTS
-        || op == TARGETS
-        || op == HEAPS
-        || op == BARRIER
-        || op == BARRIER_GROUPS
+    {
+        5
+    } else if op == TARGETS {
+        6
+    } else if op == BARRIER || op == BARRIER_GROUPS {
+        7
+    } else if op == HEAPS
         || op == VIEWPORTS
         || op == SCISSORS
         || op == INDEX_BUFFER
         || op == VERTEX_BUFFERS
     {
-        3
+        8
     } else if op == RESET || op == CLOSE {
-        4
+        9
     } else if op == HWRT {
-        5
+        10
     } else {
-        6
+        11
     }
 }
 
@@ -1072,8 +1175,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     let prof = crate::asked_for!("VICTORY_PROF_REFRESH");
-    let mut local_ns = [0u64; 7];
-    let mut local_n = [0u64; 7];
+    let mut local_ns = [0u64; 12];
+    let mut local_n = [0u64; 12];
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -1193,7 +1296,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
     }
     if prof {
-        for b in 0..7 {
+        for b in 0..12 {
             if local_n[b] > 0 {
                 THIN_PROF[b].fetch_add(local_ns[b] / 1000, Relaxed);
                 THIN_PROF_N[b].fetch_add(local_n[b], Relaxed);
@@ -1498,6 +1601,7 @@ mod tests {
     /// What the tests' translation saw: the value of each `TOPOLOGY` call,
     /// and whether the title's thread translated it.
     static LOG: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
     thread_local! { static TITLE: Cell<bool> = const { Cell::new(false) }; }
 
     /// [`super::translate`] in the tests: no list is made, the calls are
@@ -1524,6 +1628,8 @@ mod tests {
     /// other lists are not.
     #[test]
     fn a_bake_is_translated_at_the_call_after_what_came_before() {
+        let _guard = held(&TEST_SERIAL);
+        held(&LOG).clear();
         TITLE.set(true);
         let stop = Arc::new(AtomicBool::new(false));
         // A slow thread of ours.
@@ -1551,8 +1657,8 @@ mod tests {
         };
         let topology = Plain::TOPOLOGY as u64;
         let (mut a, mut b) = (Front::default(), Front::default());
-        a.begin(0, std::ptr::null());
-        b.begin(0, std::ptr::null());
+        a.begin_with_defer(0, std::ptr::null(), false);
+        b.begin_with_defer(0, std::ptr::null(), false);
         b.put(topology, &[1]);
         b.hand_over();
         a.put(topology, &[2]);
@@ -1576,6 +1682,59 @@ mod tests {
         let log = held(&LOG).clone();
         assert_eq!(log.len(), 5);
         assert!(log[3..].contains(&(4, false)) && log[3..].contains(&(5, false)));
+        stop.store(true, Release);
+        worker.join().unwrap();
+    }
+
+    /// With submit-deferred translation (`VICTORY_THIN_AT_SUBMIT=1`), chunks
+    /// written during recording and `close()` stay queued on the recording and
+    /// are not translated until submission (`kick`).
+    #[test]
+    fn deferred_recording_waits_for_submit_before_translating() {
+        let _guard = held(&TEST_SERIAL);
+        held(&LOG).clear();
+        let before_len = 0;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let next = {
+                        let ready = held(&READY);
+                        let (mut ready, _) = WORK
+                            .wait_timeout_while(ready, std::time::Duration::from_millis(5), |r| r.is_empty())
+                            .unwrap_or_else(|e| e.into_inner());
+                        ready.pop_front()
+                    };
+                    match next {
+                        Some(r) => r.run(),
+                        None if stop.load(Acquire) => break,
+                        None => {}
+                    }
+                }
+            })
+        };
+        let topology = Plain::TOPOLOGY as u64;
+        let mut f = Front::default();
+        f.begin_with_defer(0, std::ptr::null(), true);
+        f.put(topology, &[42]);
+        f.hand_over();
+        f.put(topology, &[99]);
+        f.close();
+        let rec = f.recording.as_ref().unwrap().clone();
+        // Give the worker ample time to pick up work if it were erroneously queued.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(!rec.done(), "deferred recording must not translate before submit");
+        assert!(
+            !held(&LOG)[before_len..].iter().any(|&(v, _)| v == 42 || v == 99),
+            "deferred calls must not run before submit"
+        );
+        // Submission kicks the recording onto READY.
+        rec.kick();
+        rec.wait();
+        assert!(rec.done());
+        let tail: Vec<u64> = held(&LOG)[before_len..].iter().map(|&(v, _)| v).collect();
+        assert!(tail.contains(&42) && tail.contains(&99));
         stop.store(true, Release);
         worker.join().unwrap();
     }

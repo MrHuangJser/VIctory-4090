@@ -171,10 +171,16 @@ impl Heap {
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let shift = match self.desc.kind {
+            0 => 5u32,
+            1 => 4u32,
+            2 | 3 => 7u32,
+            _ => return None,
+        };
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 }
@@ -786,10 +792,17 @@ pub(crate) fn sync_heaps() {
                             .map_or(0, u32::from_le_bytes)
                     };
                     if !samplers && word(0) == VIEW_TAG {
+                        let w1 = word(1);
+                        let w2 = word(2);
                         // A draw's own table: the draw makes what it
                         // reads of it (`draw.rs` `tables`).
                         if host.copied_tabled(index, frame) {
-                            host.copied_view_address(index, start + u64::from(index) * step);
+                            host.copied_view_address_known(
+                                index,
+                                start + u64::from(index) * step,
+                                [VIEW_TAG, w1, w2],
+                                in_place,
+                            );
                             out.tabled += 1;
                             continue;
                         }
@@ -797,8 +810,13 @@ pub(crate) fn sync_heaps() {
                         // slot from this anyway, they wait for a draw
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) {
-                            host.copied_view_address(index, start + u64::from(index) * step);
+                        if matches!(w2 >> KIND_SHIFT, CONSTANT | PLACED) {
+                            host.copied_view_address_known(
+                                index,
+                                start + u64::from(index) * step,
+                                [VIEW_TAG, w1, w2],
+                                in_place,
+                            );
                             out.wait.push(index);
                             continue;
                         }
@@ -1624,7 +1642,7 @@ fn ownerless_cap() -> usize {
             .unwrap_or(1 << 20)
     })
 }
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say

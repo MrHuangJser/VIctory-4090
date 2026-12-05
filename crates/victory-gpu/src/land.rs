@@ -111,6 +111,31 @@ pub(crate) mod stat {
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
 
+/// Per-component profiling of `stat::NOTES` and direct-path landing breakdown
+/// when `VICTORY_PROF_REFRESH=1`:
+/// 0: open_landing ns, 1: landed_beside ns, 2: copy.landed ns,
+/// 3: landed_direct ns, 4: remapped_ranges ns,
+/// 5: direct pieces with guarded block, 6: direct pieces unguarded,
+/// 7: direct pieces hitting non-view, 8: direct pieces hitting view (non-beside).
+static NOTES_PROF: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Coarse 256 MiB address buckets for direct pieces (key = addr >> 28 + 1, count).
+static DIRECT_BUCKETS: [(AtomicU64, AtomicU64); 8] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 8];
+
+fn record_direct_bucket(addr: usize) {
+    let key = ((addr as u64) >> 28) + 1;
+    for (k, c) in &DIRECT_BUCKETS {
+        let cur = k.load(Ordering::Relaxed);
+        if cur == key {
+            c.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if cur == 0 && k.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            c.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
 pub(crate) fn count(which: usize, n: u64) {
     STATS[which].fetch_add(n, Ordering::Relaxed);
 }
@@ -181,6 +206,41 @@ pub(crate) fn log(frames: f64) {
         mb(s[stat::HAD_BYTES]),
         u8::from(skip_on()),
     );
+    if crate::watch::prof_refresh() {
+        let np: [f64; 9] = std::array::from_fn(|i| NOTES_PROF[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        let echo_same = crate::shadow::ECHO[0].swap(0, Ordering::Relaxed) as f64 / (1 << 20) as f64 / frames;
+        let echo_diff = crate::shadow::ECHO[1].swap(0, Ordering::Relaxed) as f64 / (1 << 20) as f64 / frames;
+        let mut buckets: Vec<(u64, f64)> = DIRECT_BUCKETS
+            .iter()
+            .filter_map(|(k, c)| {
+                let key = k.swap(0, Ordering::Relaxed);
+                let cnt = c.swap(0, Ordering::Relaxed);
+                (key != 0 && cnt != 0).then(|| ((key - 1) << 28, cnt as f64 / frames))
+            })
+            .collect();
+        buckets.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let bstr: String = buckets
+            .into_iter()
+            .take(4)
+            .map(|(addr, cnt)| format!("{addr:#x}:{cnt:.0}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        tracing::info!(
+            "land_prof/f: open={:.2} beside_j={:.2} copy_l={:.2} direct_j={:.2} remap={:.2} ms | direct(prot={:.0} unprot={:.0} noview={:.0} view_nobeside={:.0} buckets=[{}]) | echo(same={:.1}MB diff={:.1}MB)",
+            np[0] / 1e6,
+            np[1] / 1e6,
+            np[2] / 1e6,
+            np[3] / 1e6,
+            np[4] / 1e6,
+            np[5],
+            np[6],
+            np[7],
+            np[8],
+            bstr,
+            echo_same,
+            echo_diff,
+        );
+    }
 }
 
 /// Threads kept for landing, and the work they are at.
@@ -523,34 +583,88 @@ unsafe impl Send for Notes {}
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Notes {
-    /// At the end of a job: what it wrote (beside the guards or directly into
-    /// title memory) is noted in the journal.
+    /// Merges another job's recorded writes into `self` so an entire landing
+    /// can flush once under a single `JOURNAL` write lock and `REMAPPED` lock.
+    pub(crate) fn extend_from(&mut self, mut other: Notes) {
+        self.pages.append(&mut other.pages);
+        self.spans.append(&mut other.spans);
+        self.landed.append(&mut other.landed);
+        self.direct_pages.append(&mut other.direct_pages);
+        self.direct_spans.append(&mut other.direct_spans);
+    }
+
+    /// At the end of a job or landing: what it wrote (beside the guards or
+    /// directly into title memory) is noted in the journal.
     pub(crate) fn flush(&mut self) {
         if self.pages.is_empty() && self.direct_pages.is_empty() {
             return;
         }
+        let prof = crate::watch::prof_refresh();
         let noting = std::time::Instant::now();
-        if !self.pages.is_empty() {
-            let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
+        if !self.pages.is_empty() && !self.direct_pages.is_empty() {
+            let t0 = prof.then(std::time::Instant::now);
+            let (now, blocks) =
+                crate::watch::landed_batch(&self.pages, &self.spans, &self.direct_pages, &self.direct_spans);
+            if let Some(t) = t0 {
+                NOTES_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
+            let t1 = prof.then(std::time::Instant::now);
             for (block, before) in blocks {
                 let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
                 let Some(copy) = through.next() else {
                     continue;
                 };
                 if !copy.is_null() && through.all(|other| other == copy) {
-                    // SAFETY: the job holds its copies until this is done.
+                    // SAFETY: the job/landing holds its copies until this is done.
                     let copy = unsafe { &*copy };
                     TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
                 }
             }
+            if let Some(t) = t1 {
+                NOTES_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             self.pages.clear();
             self.spans.clear();
             self.landed.clear();
-        }
-        if !self.direct_pages.is_empty() {
+            self.direct_pages.clear();
+            self.direct_spans.clear();
+        } else if !self.pages.is_empty() {
+            let t0 = prof.then(std::time::Instant::now);
+            let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
+            if let Some(t) = t0 {
+                NOTES_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
+            let t1 = prof.then(std::time::Instant::now);
+            for (block, before) in blocks {
+                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
+                let Some(copy) = through.next() else {
+                    continue;
+                };
+                if !copy.is_null() && through.all(|other| other == copy) {
+                    // SAFETY: the job/landing holds its copies until this is done.
+                    let copy = unsafe { &*copy };
+                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+                }
+            }
+            if let Some(t) = t1 {
+                NOTES_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            self.pages.clear();
+            self.spans.clear();
+            self.landed.clear();
+        } else if !self.direct_pages.is_empty() {
+            let t0 = prof.then(std::time::Instant::now);
             crate::watch::landed_direct(&self.direct_pages, &self.direct_spans);
+            if let Some(t) = t0 {
+                NOTES_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let t1 = prof.then(std::time::Instant::now);
             crate::descriptor::host::remapped_ranges(self.direct_spans.iter().copied());
+            if let Some(t) = t1 {
+                NOTES_PROF[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             self.direct_pages.clear();
             self.direct_spans.clear();
         }
@@ -624,8 +738,19 @@ unsafe fn piece_at(
         };
         let last = differing.iter().rposition(|&d| d).unwrap_or(first);
         let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
+        let prof = crate::watch::prof_refresh();
+        if prof {
+            record_direct_bucket(title);
+            let guarded = crate::watch::guards_any(from, to - from);
+            NOTES_PROF[if guarded { 5 } else { 6 }].fetch_add(1, Ordering::Relaxed);
+            let is_view = crate::inplace::shown_bytes(title, end).is_some();
+            NOTES_PROF[if is_view { 8 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+        }
         let opening = std::time::Instant::now();
         crate::watch::open_landing(from, to - from);
+        if prof {
+            NOTES_PROF[0].fetch_add(opening.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);

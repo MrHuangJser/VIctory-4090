@@ -130,7 +130,9 @@ impl Asked {
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
-            series_s: var("VICTORY_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
+            series_s: var("VICTORY_CONSOLE")
+                .or_else(|| var("VICTORY_MENU_CONSOLE"))
+                .is_some_and(|c| c.trim() == "series-s"),
         })
     }
 
@@ -878,6 +880,33 @@ fn wide(path: &Path) -> Vec<u16> {
 /// fetch AMD's FSR 3 files only where DLSS Frame Generation will not run).
 pub fn adapter_name() -> Option<String> {
     default_adapter().map(|a| a.0)
+}
+
+/// Lists every hardware DXGI adapter with at least 1 GiB of dedicated VRAM as
+/// `(description, dedicated_vram_bytes)` for the launcher GUI's GPU picker.
+pub fn enumerate_adapters() -> Vec<(String, u64)> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    let mut out: Vec<(String, u64)> = Vec::new();
+    // SAFETY: local DXGI factory; adapters are only queried for their descriptions.
+    unsafe {
+        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+            for i in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+                    || (desc.DedicatedVideoMemory as u64) < (1u64 << 30)
+                {
+                    continue;
+                }
+                let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_owned();
+                if !name.is_empty() && !out.iter().any(|(n, _)| n == &name) {
+                    out.push((name, desc.DedicatedVideoMemory as u64));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// An NVIDIA RTX card's generation, read from its name, as the GeForce
@@ -2750,12 +2779,6 @@ fn framegen_wanted() -> u32 {
         u32::MAX => framegen_times(),
         n => n,
     }
-}
-
-/// Whether frame generation can be switched and changed while the title runs: it was planned
-/// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
-pub(crate) fn framegen_live() -> bool {
-    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain()
 }
 
 /// Which frame generation provider is ready at the presenter.

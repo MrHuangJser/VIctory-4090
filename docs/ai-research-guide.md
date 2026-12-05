@@ -83,34 +83,34 @@ Keep searches focused on concrete technical mechanisms rather than title-specifi
    - Cite verified spec documents, URLs, error definitions, benchmark trade-offs, or upstream commit hashes in module `//!` docstrings and in the active worktree journal (`docs/memory-rt-journal.md` for `memory-rt`).
    - Always run `cargo xtask policy` after updating documentation.
 
-## 7. Subagent Video Capture & Visual QA Workflow
+## 7. Subagent Video Capture & Full-Clip Flicker QA Workflow
 
-For long (e.g., ~30s) live gameplay verification covering stationary checks, randomized movement, and camera sweeps, pair hardware-encoded screen recording (`ffmpeg`) with a two-stage **`flash` `research` subagent + offline `ffmpeg` drill-down** workflow instead of either relying solely on sparse GDI snapshots or flooding the main coding context with raw frames.
+For end-to-end visual verification covering stationary holds, deterministic movement, and wide 360° camera panning, pair direct GPU back-buffer / hardware NVENC recording with **mandatory full-clip unique-frame motion-compensated flicker scanning**, **native-resolution consecutive-frame ROI strips**, and **`flash` `research` subagent triage + parent visual verification** instead of relying solely on sparse snapshots or 1-fps `.mp4` playback.
 
-### 7.1 Key Constraints Observed in Practice
+### 7.1 Key Constraints & Failure Modes Observed in Practice
 
-1. **1-fps `read_file` MP4 sampling blind spot**: Calling `read_file` directly on an `.mp4` samples at roughly `1` frame per second (~35 frames for a 35s clip). That catches macro freezes, HUD FPS collapses, missing geometry, material corruption, lighting blowout, and coarse panning artifacts, **but misses alternate-frame / sub-second flicker**.
-2. **`research` subagents are read-only**: A `TypeName: "research"` subagent can inspect `.mp4` files, cropped strips, and logs via `read_file`, **but cannot execute shell commands or `ffmpeg`**. Any video compression, frame slicing, deduplication (`mpdecimate`), or ROI contact-sheet stitching must be executed by the parent harness/agent first.
-3. **Storage & CPU isolation**: Keep logs, shader caches, raw captures, compressed videos, and extracted frames strictly outside the repo (under an off-repo `VICTORY_HOME` / data volume with ample free space), and perform heavy offline `ffmpeg` compression/extraction after the game exits rather than during active FPS measurements.
+1. **1-fps `read_file` MP4 sampling blind spot**: Calling `read_file` directly on an `.mp4` samples at roughly `1` frame per second (~45 frames for a 45s clip). That catches macro freezes, HUD FPS collapses, persistent missing geometry, material corruption, or lighting blowout, **but routinely misses 1-frame and 2-frame transient pop/flicker (such as single-frame foliage/prop culling dropouts)**, leading visual subagents to falsely report "no flicker".
+2. **Stationary-only checks miss panning/streaming defects**: Checking only the initial 3–4s stationary window misses foliage/culling, descriptor-heap, and barrier glitches that appear mid-walk or during wide camera sweeps.
+3. **Low-FPS / short-clip Poisson false negatives**: Rare per-frame hazards (e.g., 1–3% per rendered frame) can produce `0` events by chance in a short or throttled 15s / 8-FPS clip (~120 unique frames). Declaring "zero flicker" requires **two consecutive full-speed (~45s, >=20–24 FPS, ~2,000+ unique rendered frames total)** runs across varied camera paths/seeds.
+4. **`research` subagents are read-only**: A `TypeName: "research"` subagent can inspect `.mp4` files, ROI contact strips, and logs via `read_file`, **but cannot execute shell commands or `ffmpeg`**. All video decoding, unique-frame deduplication, motion-compensated oscillation scoring, and ROI contact-sheet generation must be executed offline by the parent harness/agent first.
+5. **Storage & CPU isolation**: Keep logs, shader caches, raw captures, compressed videos, and extracted frames strictly outside the repo (under an off-repo `VICTORY_HOME` / scratch volume), and run offline scanning/extraction strictly after the title exits so benchmark FPS is never perturbed.
 
-### 7.2 Three-Phase Closed Loop
+### 7.2 Four-Phase Closed Loop
 
-1. **Phase 1 — Hardware Capture & Offline `ffmpeg` Processing (Parent)**:
-   - Record gameplay (recommended: brief `~3s` stationary baseline + `~30s` randomized `WASD` walk + continuous relative mouse camera panning) via `ffmpeg` DXGI Desktop Duplication (`ddagrab`, with `gdigrab` fallback) + GPU hardware encoding (`h264_nvenc` VBR `-cq 20..24 -spatial-aq 1 -temporal-aq 1`) so CPU submission and 3D shader/RT cores stay unburdened.
-   - After exit, run offline `ffmpeg` pass to produce a compact high-fidelity `.mp4` (delete the larger raw recording once verified), a multi-point full-clip storyboard, and high-FPS `mpdecimate` deduplicated frame-diff metrics + zoomed hotspot contact strips over stationary/critical intervals.
-2. **Phase 2 — Persistent `flash` Subagent Triage (`invoke_subagent` + `send_message`)**:
-   - Launch a `research` subagent with `Model: "flash"` and pass the compressed `.mp4` path (plus any pre-generated storyboard/contact-strip paths).
-   - **Prompt contract** — require concise timestamped outputs across 4 items:
-     1. **Visual regressions / A/B diff vs. baseline**: geometry holes, black blocks, missing textures, foliage pop, glass/alpha, shadow/reflection glitches (state screen quadrant + `mm:ss–mm:ss`);
-     2. **Coarse lighting / specular / aliasing anomalies**: note suspected flicker/noise areas while explicitly flagging sub-second unverified spots;
-     3. **Stutters, freezes & HUD FPS collapses**: list repeated identical frames or HUD FPS dips with exact `mm:ss–mm:ss`;
-     4. **Top 2–4 drill-down intervals (`mm:ss–mm:ss`, ~2–4s each) + screen regions** most needing native-FPS frame extraction.
-   - **Cross-run reuse**: On subsequent runs of the same scene/walk, send follow-ups to the **same** subagent `conversationId` via `send_message` so it diffs the candidate video directly against its in-context baseline observations (distinguishing pre-existing game/shader quirks from newly introduced regressions).
-3. **Phase 3 — High-FPS `ffmpeg` Drill-Down & Log Correlation (Parent)**:
-   - For each flagged `mm:ss–mm:ss` hotspot (or any automated 8×8 tile diff alert), extract native-FPS / `mpdecimate` consecutive frames or a zoomed contact sheet via `ffmpeg` (`-ss <start> -t <len>`) and verify visually via `read_file` (or send the extracted strip to the subagent via `send_message`).
-   - Correlate subagent `mm:ss` stutter/anomaly intervals directly with runtime telemetry timestamps (`perf summary`, shader pipeline compiles, `hwrt` rebuilds, residency warnings).
+1. **Phase 1 — Direct GPU / Hardware NVENC Capture (Parent)**:
+   - Record gameplay (recommended: ~4s stationary baseline + ~45s deterministic patrol & 360° camera sweep with in-game HUD enabled) via direct GPU back-buffer readback + NVENC (`VICTORY_GPU_RECORD`, CQ ~`20`, 60fps container) or `ffmpeg` `ddagrab` + `h264_nvenc` (CQ `20–24`) stored strictly outside the repo.
+2. **Phase 2 — Full-Clip Unique-Frame Motion-Compensated Flicker Scan (Parent, Mandatory)**:
+   - After the title exits, decode the **entire** `.mp4` into downscaled RGB frames and **deduplicate consecutive identical frames** (dropping 60fps container duplicates when gameplay runs at 20–45 FPS) so every adjacent pair represents true consecutive rendered frames `u[k-1], u[k], u[k+1], u[k+2]`.
+   - Across an overlapping tile grid (excluding the HUD overlay region), compute horizontal motion-compensated **1-frame A-B-A** and **2-frame A-B-B-A** per-pixel oscillation scores: `A` and `A'` agree while `B` diverges sharply (`|B - A|` and `|B - A'|` large while `|A - A'|` small). Track both full-frame peaks and horizon/canopy-band peaks (where foliage/sky contrast exposes culling dropouts immediately).
+   - Automatically extract the top temporally separated peak windows (`TopN = 5..8`, >=1.5s apart) at **native full resolution**, deduplicate to **8 consecutive unique rendered frames** centered on the peak, and stitch a zoomed `512×512` ROI strip + full-frame overview with a red bounding box (`*_peak1.jpg .. *_peakN.jpg`).
+3. **Phase 3 — Parent + Persistent `flash` Subagent Dual Visual Verification**:
+   - **Never trust an unverified "no flicker" verdict from a `.mp4`-only subagent review.** Inspect the top extracted native-resolution ROI peak strips directly via `read_file` to distinguish true 1–2 frame rendering dropouts (vanishing foliage, black sign flashes, corrupted skin/textures) from benign high-contrast foreground motion (signposts, poles, passing birds/vehicles sweeping across the sky).
+   - For broad clip-wide regression triage (macro lighting, shadows, reflections, HUD collapses, freezes, and A/B visual parity vs. baseline), send the `.mp4` **together with the extracted ROI peak strips** to a persistent `research` subagent (`Model: "flash"`), reusing its `conversationId` via `send_message` across consecutive runs.
+4. **Phase 4 — Log Correlation & Two-Run Zero-Flicker Sign-Off**:
+   - Correlate any confirmed artifact timestamp (`t=ss.ss`, `src=<frame>`) with runtime telemetry (`perf summary`, shader compiles, `hwrt` rebuilds, residency warnings).
+   - Require **two consecutive full-speed 45s runs (~2,000+ unique rendered frames total, preferably with two distinct patrol seeds)** to show `0` confirmed dropouts on both automated full-clip scans and manual ROI strip inspection before declaring a flicker bug resolved.
 
 ### 7.3 Rule #1 & Disk Hygiene Checklist
 
 - Never store captured `.mp4` files, extracted `.jpg`/`.png` frames, or machine-local data/game paths inside the repository (`docs/asset-policy.md`) or in web search queries.
-- Prune stale raw captures immediately after compressed verification, and run `cargo xtask policy` whenever documentation is updated.
+- Prune stale off-repo videos and intermediate peak strips regularly after verification, and run `cargo xtask policy` whenever documentation is updated.

@@ -215,6 +215,161 @@ std::arch::global_asm!(
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    ".globl victory_safe_page_diff_copy",
+    ".globl victory_safe_diff_copy_at",
+    ".globl victory_safe_diff_copy_after",
+    ".globl victory_safe_diff_copy_failed",
+    // rcx title memory, rdx what was last seen there, r8 blocks of 128 bytes.
+    // Compares 4x32B per iteration without per-block `bts` bitmask writes; on
+    // the first differing 128B block, writes those already-loaded 128B registers
+    // and streams the remaining 128B blocks without comparing. Every byte of
+    // title memory is read at most once.
+    // eax: 0 = fault before any diff, 1 = fault after diff written,
+    //      2 = ok & identical, 3 = ok & differed (copied into seen).
+    "victory_safe_page_diff_copy:",
+    "xor r9d, r9d",
+    "test r8, r8",
+    "jz 5f",
+    "victory_safe_diff_copy_at:",
+    "2:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "vmovdqu ymm1, ymmword ptr [rcx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rcx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rcx + 96]",
+    "vpxor ymm4, ymm0, ymmword ptr [rdx]",
+    "vpxor ymm5, ymm1, ymmword ptr [rdx + 32]",
+    "vpor ymm4, ymm4, ymm5",
+    "vpxor ymm5, ymm2, ymmword ptr [rdx + 64]",
+    "vpor ymm4, ymm4, ymm5",
+    "vpxor ymm5, ymm3, ymmword ptr [rdx + 96]",
+    "vpor ymm4, ymm4, ymm5",
+    "vptest ymm4, ymm4",
+    "jnz 3f",
+    "add rcx, 128",
+    "add rdx, 128",
+    "dec r8",
+    "jnz 2b",
+    "5:",
+    "vzeroupper",
+    "mov eax, 2",
+    "ret",
+    "3:",
+    "mov r9d, 1",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "vmovdqu ymmword ptr [rdx + 32], ymm1",
+    "vmovdqu ymmword ptr [rdx + 64], ymm2",
+    "vmovdqu ymmword ptr [rdx + 96], ymm3",
+    "add rcx, 128",
+    "add rdx, 128",
+    "dec r8",
+    "jz 6f",
+    "4:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "vmovdqu ymm1, ymmword ptr [rcx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rcx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rcx + 96]",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "vmovdqu ymmword ptr [rdx + 32], ymm1",
+    "vmovdqu ymmword ptr [rdx + 64], ymm2",
+    "vmovdqu ymmword ptr [rdx + 96], ymm3",
+    "add rcx, 128",
+    "add rdx, 128",
+    "dec r8",
+    "jnz 4b",
+    "6:",
+    "victory_safe_diff_copy_after:",
+    "vzeroupper",
+    "mov eax, 3",
+    "ret",
+    "victory_safe_diff_copy_failed:",
+    "vzeroupper",
+    "mov eax, r9d",
+    "ret",
+    ".globl victory_safe_copy_wc",
+    ".globl victory_safe_copy_wc_at",
+    ".globl victory_safe_copy_wc_after",
+    ".globl victory_safe_copy_wc_failed",
+    // rcx destination (write-combined BAR), rdx source (title memory), r8 bytes;
+    // eax: whether all were copied. Uses only Windows x64 volatile registers
+    // (rcx, rdx, r8, r9, rax, ymm0..3) and 32B-aligned non-temporal streaming
+    // stores (`vmovntdq`) + `sfence` to avoid `rep movsb` slowdowns on PCIe WC BAR.
+    "victory_safe_copy_wc:",
+    "cmp r8, 256",
+    "jae victory_safe_copy_wc_at",
+    "mov r9d, 1024",
+    "jmp victory_safe_copy",
+    "victory_safe_copy_wc_at:",
+    "mov r9, rcx",
+    "neg r9",
+    "and r9, 31",
+    "jz 21f",
+    "sub r8, r9",
+    "20:",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r9",
+    "jnz 20b",
+    "21:",
+    "cmp r8, 128",
+    "jb 23f",
+    "22:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 22b",
+    "23:",
+    "cmp r8, 32",
+    "jb 25f",
+    "24:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "cmp r8, 32",
+    "jae 24b",
+    "25:",
+    "cmp r8, 8",
+    "jb 27f",
+    "26:",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "cmp r8, 8",
+    "jae 26b",
+    "27:",
+    "test r8, r8",
+    "jz victory_safe_copy_wc_after",
+    "28:",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jnz 28b",
+    "victory_safe_copy_wc_after:",
+    "sfence",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_copy_wc_failed:",
+    "sfence",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
 );
 
 unsafe extern "system" {
@@ -234,6 +389,14 @@ unsafe extern "system" {
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
+    fn victory_safe_page_diff_copy(title: *const u8, seen: *mut u8, blocks128: usize) -> u32;
+    fn victory_safe_diff_copy_at();
+    fn victory_safe_diff_copy_after();
+    fn victory_safe_diff_copy_failed();
+    fn victory_safe_copy_wc(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy_wc_at();
+    fn victory_safe_copy_wc_after();
+    fn victory_safe_copy_wc_failed();
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -251,6 +414,25 @@ pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bi
     // SAFETY: a fault reading title memory leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
+}
+
+/// Compares `len` bytes (a multiple of 128, e.g. one 4 KiB page) of `title`
+/// against `seen` without maintaining a per-32B bitmask: each byte of `title`
+/// is read at most once, and on the first differing 128B block the rest of the
+/// range is bulk-copied into `seen`. Returns `(ok, changed)` where `ok` is
+/// `false` if reading `title` faulted and `changed` records whether any bytes
+/// differed (even before a later fault).
+///
+/// # Safety
+/// `len` must be a multiple of 128; `seen` must hold `len` writable bytes of
+/// ours with exclusive access; `title` is as [`copy`]'s source. [`on`] must
+/// have been asked.
+pub(crate) unsafe fn page_diff_copy(title: *const u8, seen: *mut u8, len: usize) -> (bool, bool) {
+    debug_assert!(len.is_multiple_of(128));
+    // SAFETY: a fault reading title memory leaves through `failing_exit`;
+    // `seen` and `len` are guaranteed by the caller.
+    let rc = unsafe { victory_safe_page_diff_copy(title, seen, len / 128) };
+    (rc >= 2, (rc & 1) != 0)
 }
 
 /// What [`merge`] did.
@@ -440,6 +622,18 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     unsafe { victory_safe_copy(dst, src, len, small_copy()) != 0 }
 }
 
+/// Like [`copy`], using 32B-aligned AVX2 non-temporal streaming stores
+/// (`vmovntdq` + `sfence`) for lengths `>= 256` bytes into write-combined
+/// memory such as `D3D12_HEAP_TYPE_GPU_UPLOAD` BAR windows.
+///
+/// # Safety
+/// Same requirements as [`copy`].
+pub(crate) unsafe fn copy_wc(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // SAFETY: a fault on either side leaves through `victory_safe_copy_wc_failed`
+    // (or `victory_safe_copy_failed` for `< 256` bytes); the rest is the caller's.
+    unsafe { victory_safe_copy_wc(dst, src, len) != 0 }
+}
+
 /// Copies under this many bytes go by SSE2 moves, the rest by `rep movsb`
 /// (`VICTORY_SMALL_COPY=<bytes>`, 1024; `0`: all by `rep movsb`, as before).
 /// On a Ryzen 7 3700X `rep movsb` copied 256-byte pieces at 3.9-6.0 GB/s
@@ -465,6 +659,14 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_changed_at as *const () as usize, victory_safe_changed_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_changed_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_diff_copy_at as *const () as usize, victory_safe_diff_copy_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_diff_copy_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_copy_wc_at as *const () as usize, victory_safe_copy_wc_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_copy_wc_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
@@ -519,6 +721,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn copy_wc_matches_across_lengths_alignments_and_faults() {
+        assert!(on());
+        let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
+        a.fill();
+        for len in [0usize, 1, 7, 15, 31, 32, 33, 127, 128, 255, 256, 257, 300, 513, 1024, 4096, 60_000] {
+            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (17, 5), (31, 13)] {
+                // SAFETY: inside the two allocations.
+                unsafe {
+                    std::ptr::write_bytes(b.0, 0xCC, b.1);
+                    assert!(copy_wc(b.0.add(da), a.0.add(sa), len));
+                    let (to, from) = (std::slice::from_raw_parts(b.0, b.1), std::slice::from_raw_parts(a.0, a.1));
+                    assert_eq!(to[da..da + len], from[sa..sa + len], "len={len} da={da} sa={sa}");
+                    assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xCC));
+                }
+            }
+        }
+        // Fault handling: second page made PAGE_NOACCESS must return false cleanly.
+        let src = Pages::new(8192);
+        let dst = Pages::new(8192);
+        let mut old = 0u32;
+        // SAFETY: protecting the second page of our own allocation.
+        assert_ne!(unsafe { VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old) }, 0);
+        // SAFETY: `copy_wc` catches the read fault via `failing_exit`.
+        assert!(!unsafe { copy_wc(dst.0.add(7), src.0, 8192 - 7) });
+        // Restore protection before `Pages::drop`.
+        // SAFETY: restoring previous protection on our allocation.
+        let _ = unsafe { VirtualProtect(src.0.add(4096).cast(), 4096, old, &mut old) };
     }
 
     /// The records that differ get their bits and go over those last seen;
@@ -874,5 +1106,42 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn page_diff_copy_matches_and_handles_faults() {
+        assert!(on());
+        let (a, b) = (Pages::new(2 << 12), Pages::new(2 << 12));
+        a.fill();
+        // SAFETY: both allocations are 8 KiB readable/writable.
+        unsafe {
+            std::ptr::copy_nonoverlapping(a.0, b.0, 8192);
+            // Identical page: returns (true, false), leaves `b` intact.
+            assert_eq!(page_diff_copy(a.0, b.0, 4096), (true, false));
+            // Differ at various offsets across the 4 KiB page (first, middle, last byte).
+            for pos in [0usize, 1, 31, 32, 95, 127, 128, 129, 2047, 2048, 3967, 3968, 4095] {
+                std::ptr::copy_nonoverlapping(a.0, b.0, 4096);
+                a.0.add(pos).write(a.0.add(pos).read().wrapping_add(1));
+                a.0.add(4095).write(a.0.add(4095).read().wrapping_add(3));
+                assert_eq!(page_diff_copy(a.0, b.0, 4096), (true, true));
+                assert_eq!(
+                    std::slice::from_raw_parts(a.0, 4096),
+                    std::slice::from_raw_parts(b.0, 4096),
+                );
+            }
+            // Fault on the second page before any diff: returns (false, false).
+            let mut old = 0;
+            VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+            std::ptr::copy_nonoverlapping(a.0, b.0, 4096);
+            assert_eq!(page_diff_copy(a.0, b.0, 8192), (false, false));
+            // Fault on the second page AFTER a diff on the first page: returns (false, true).
+            a.0.add(64).write(a.0.add(64).read().wrapping_add(7));
+            assert_eq!(page_diff_copy(a.0, b.0, 8192), (false, true));
+            assert_eq!(
+                std::slice::from_raw_parts(a.0, 4096),
+                std::slice::from_raw_parts(b.0, 4096),
+            );
+            VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+        }
     }
 }

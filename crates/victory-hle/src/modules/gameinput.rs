@@ -64,9 +64,6 @@ pub fn monitor_pads(seconds: u64) {
 #[cfg(windows)]
 mod stadia;
 
-#[cfg(any(windows, test))]
-mod menu_pad;
-
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
 pub(crate) fn stop_rumble() {
@@ -256,6 +253,13 @@ mod padtape {
             right_y: f32::from_bits(rest[6]),
         });
         Some((ms, slot, pad))
+    }
+
+    pub(super) fn replaying() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_INPUT_REPLAY").is_some_and(|v| !v.is_empty())
+        })
     }
 
     pub(super) fn apply(pads: &mut Pads) {
@@ -884,9 +888,14 @@ impl Hub {
             let mut source = lock(&self.source);
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             padtape::apply(&mut pads);
-            let keys = source.keys();
-            let mouse = source.mouse();
-            let overlay = source.overlay(&pads, &keys);
+            let (keys, mouse, overlay) = if padtape::replaying() {
+                (Vec::new(), None, PadOverlay::default())
+            } else {
+                let keys = source.keys();
+                let mouse = source.mouse();
+                let overlay = source.overlay(&pads, &keys);
+                (keys, mouse, overlay)
+            };
             (pads, keys, mouse, overlay)
         };
         let events = self
@@ -1906,8 +1915,6 @@ static WHEEL_STATE: Mutex<WheelState> = Mutex::new(WheelState {
 });
 
 static PAD_DELIVERED_TS: AtomicU64 = AtomicU64::new(0);
-#[cfg(windows)]
-static WAS_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static USER_WANT_CAPTURE: AtomicBool = AtomicBool::new(true);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static SWALLOW_LMB: AtomicBool = AtomicBool::new(false);
@@ -2644,7 +2651,6 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         shim_slots: [bool; PADS],
         mouse: MouseState,
-        menu_pad: menu_pad::MenuPad,
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
@@ -2704,22 +2710,12 @@ mod host {
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
-            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
-            let buttons = if menu_open {
-                0
-            } else {
-                [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().enumerate()
-                    // SAFETY: virtual-key state query.
-                    .fold(0, |bits, (i, vk)| bits | ((unsafe { GetAsyncKeyState(vk) } < 0) as u32) << i)
-            };
-            Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open))
+            let buttons = [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().enumerate()
+                // SAFETY: virtual-key state query.
+                .fold(0, |bits, (i, vk)| bits | ((unsafe { GetAsyncKeyState(vk) } < 0) as u32) << i);
+            Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, false))
         }
         fn overlay(&mut self, pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> PadOverlay {
-            let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
-            let prev_f1_open = super::WAS_MENU_OPEN.swap(f1_open, Ordering::Relaxed);
-            if f1_open || prev_f1_open {
-                crate::mousehook::sync_vehicle_auto_center_from_env();
-            }
             let focused = focused_window();
             if let Some(hwnd) = focused {
                 super::GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
@@ -2816,7 +2812,6 @@ mod host {
                 let sony = if dualsense_only { Mode::Both } else { super::playstation::mode() };
                 let generic = super::generic::enabled();
                 let hid_mode = if sony == Mode::Off && generic { Mode::Auto } else { sony };
-                let previous_hid = self.hid_slots[0];
                 self.pads = super::playstation::slots(hid_mode, xinput, &mut self.hid_slots, || {
                     let mut pads =
                         if sony == Mode::Off { Vec::new() } else { super::playstation::pads() };
@@ -2832,30 +2827,6 @@ mod host {
                 {
                     *free = Some(stadia);
                 }
-                let mode = victory_gpu::settings_pad_mode();
-                // XInput and Sony HID can trade slot zero without an empty sample in between.
-                if mode != victory_gpu::SettingsPadMode::Off && previous_hid != self.hid_slots[0] {
-                    self.menu_pad.disconnected(victory_gpu::settings_pad_key);
-                }
-                // Mouse and keyboard owns the gameplay slot. A physical XInput
-                // sample for menu navigation must never enter the game snapshot.
-                let mut menu_only;
-                let input = if mnk && mode != victory_gpu::SettingsPadMode::Off && self.pads[0].is_none() {
-                    menu_only = self.xinput(0);
-                    &mut menu_only
-                } else {
-                    &mut self.pads[0]
-                };
-                self.menu_pad.filter(
-                    input,
-                    mode,
-                    || {
-                        let (open, pending) = victory_gpu::settings_pad_capture();
-                        (focused(), open, pending)
-                    },
-                    Instant::now,
-                    victory_gpu::settings_pad_key,
-                );
                 return self.pad_activity.first_pad(
                     &self.pads,
                     Instant::now,
@@ -2868,10 +2839,7 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            // The F1 settings menu takes the keyboard while it is shown.
-            if matches!(controls(), Controls::Gamepad | Controls::DualSense)
-                || victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
-            {
+            if matches!(controls(), Controls::Gamepad | Controls::DualSense) {
                 return Vec::new();
             }
             let mut down = scripted();

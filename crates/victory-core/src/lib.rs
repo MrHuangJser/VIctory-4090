@@ -7,9 +7,11 @@
 //! * [`pad`]: the keys of the keyboard's stand-in gamepad.
 
 pub mod config;
+pub mod launcher_config;
 pub mod logging;
 pub mod pad;
 pub mod policy;
 
 pub use config::Config;
+pub use launcher_config::LauncherConfig;
 pub use policy::{PolicyError, ensure_outside_repo};

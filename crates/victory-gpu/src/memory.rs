@@ -293,6 +293,17 @@ impl Faults {
 // the mutex.
 unsafe impl Send for Memory {}
 
+/// Lock-free fast-path snapshot of the active [`Memory`] state for repeated
+/// `Use::Reads` draws within the same frame and command list, avoiding global
+/// `MEMORY` mutex contention across concurrent `victory-thin` workers.
+static FAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static FAST_COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FAST_DIR_GPU: AtomicU64 = AtomicU64::new(0);
+static FAST_FAULTS_GPU: AtomicU64 = AtomicU64::new(0);
+static FAST_HEAP_KEY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FAST_HEAP_BASE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static FAST_HEAP_MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
 /// Nanoseconds threads waited for [`MEMORY`] and held it, summed, since the
@@ -487,6 +498,7 @@ impl Memory {
             return None;
         }
         self.copies.push(shadow);
+        FAST_COPIES.store(self.copies.len(), std::sync::atomic::Ordering::Release);
         let n = self.copies.len() - 1;
         self.numbers.insert(key, n);
         Some(n)
@@ -1251,14 +1263,57 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
+    const READ: usize = usize::MAX - 0x6d;
+    let frame = crate::frame::current();
+    // Lock-free fast path for repeated `Use::Reads` draws in the same frame and
+    // command list once `take_faults`/`look_again`, heap slots, `bring_up`, and
+    // every named page in `constants`/`addresses` are already recorded on `list`.
+    #[cfg(not(feature = "diagnostics"))]
+    if use_ == Use::Reads && FAST_FRAME.load(std::sync::atomic::Ordering::Acquire) == frame {
+        let key = std::ptr::from_ref(heap) as usize;
+        let copies = FAST_COPIES.load(std::sync::atomic::Ordering::Acquire);
+        if FAST_HEAP_KEY.load(std::sync::atomic::Ordering::Acquire) == key
+            && FAST_HEAP_MADE.load(std::sync::atomic::Ordering::Acquire) as usize == copies
+            && FAST_FRAME.load(std::sync::atomic::Ordering::Acquire) == frame
+        {
+            let dir = FAST_DIR_GPU.load(Relaxed);
+            let faults = FAST_FAULTS_GPU.load(Relaxed);
+            let base = FAST_HEAP_BASE.load(Relaxed);
+            let ready_on_list = list.all_used(|used| {
+                if !used.contains(&READ) || !used.contains(&(usize::MAX - (6 << 33) - copies)) {
+                    return false;
+                }
+                for (i, &c) in constants.iter().enumerate() {
+                    if let Some(&high) = constants.get(i + 1)
+                        && (1..=0x1F).contains(&high)
+                        && c >= 0x1_0000
+                    {
+                        let at = u64::from(c) | u64::from(high) << 32;
+                        if !used.contains(&(usize::MAX - (1 << 26) - (at / PAGE) as usize)) {
+                            return false;
+                        }
+                    }
+                }
+                for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+                    if !used.contains(&(usize::MAX - (2 << 26) - (at / PAGE) as usize)) {
+                        return false;
+                    }
+                }
+                true
+            });
+            if ready_on_list && FAST_HEAP_KEY.load(std::sync::atomic::Ordering::Acquire) == key {
+                return Some(Ready { directory: dir, faults, base });
+            }
+        }
+    }
     let _timed = timing::Timed::new(&timing::READY);
     let mut guard = take();
     if guard.is_none() {
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
-    let frame = crate::frame::current();
     if m.frame != frame {
+        FAST_FRAME.store(u64::MAX, std::sync::atomic::Ordering::Release);
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
@@ -1282,7 +1337,6 @@ pub(crate) fn ready(
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
-    const READ: usize = usize::MAX - 0x6d;
     let named = |kind: usize, at: u64| list.first_use(usize::MAX - (kind << 26) - (at / PAGE) as usize);
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units (the builder's alone). A constant that only
@@ -1416,9 +1470,19 @@ pub(crate) fn ready(
         m.dump.walked(addresses);
     }
     let directory = &m.directory.1;
+    let dir_gpu = directory.gpu(directory.span().0);
+    let faults_gpu = m.faults.2;
+    let copies_len = m.copies.len();
+    FAST_DIR_GPU.store(dir_gpu, Relaxed);
+    FAST_FAULTS_GPU.store(faults_gpu, Relaxed);
+    FAST_HEAP_BASE.store(base, Relaxed);
+    FAST_HEAP_MADE.store(copies_len as u32, std::sync::atomic::Ordering::Release);
+    FAST_COPIES.store(copies_len, std::sync::atomic::Ordering::Release);
+    FAST_HEAP_KEY.store(key, std::sync::atomic::Ordering::Release);
+    FAST_FRAME.store(m.frame, std::sync::atomic::Ordering::Release);
     Some(Ready {
-        directory: directory.gpu(directory.span().0),
-        faults: m.faults.2,
+        directory: dir_gpu,
+        faults: faults_gpu,
         base,
     })
 }
@@ -1426,6 +1490,9 @@ pub(crate) fn ready(
 /// Drops the per-heap slot record when its host view heap is released.
 pub(crate) fn release_heap(key: usize) {
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if FAST_HEAP_KEY.load(Relaxed) == key {
+        FAST_HEAP_KEY.store(0, std::sync::atomic::Ordering::Release);
+    }
     if let Some(m) = guard.as_mut() {
         m.heaps.remove(&key);
     }

@@ -12,6 +12,6 @@ pub fn add(lines: &[&str]) {
 }
 
 /// What [`add`] was given, in order.
-pub(crate) fn lines() -> Vec<String> {
+pub fn lines() -> Vec<String> {
     LINES.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }

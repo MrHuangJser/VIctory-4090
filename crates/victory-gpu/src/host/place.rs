@@ -124,12 +124,33 @@ pub(crate) fn narrow_sync() -> bool {
     narrow_mask() & NARROW_SYNC != 0
 }
 
+/// Whether per-texture enhanced `Barrier()` entries are converted to per-texture
+/// host transitions instead of fabricating global barriers (`VICTORY_NARROW_TEX`,
+/// on by default; `0` restores `ScopedGlobal` for all non-UAV texture barriers).
+pub(crate) fn narrow_tex() -> bool {
+    crate::toggled!("VICTORY_NARROW_TEX")
+}
+
+/// Whether narrowed enhanced `Barrier()` calls preserve exact `D3D12_BARRIER_ACCESS`
+/// bits instead of forcing `D3D12_BARRIER_ACCESS_COMMON` (`VICTORY_NARROW_ACCESS`,
+/// on by default; `0` restores `COMMON`).
+pub(crate) fn narrow_access() -> bool {
+    crate::toggled!("VICTORY_NARROW_ACCESS")
+}
+
 /// Since the last frame-rate line (when `VICTORY_NARROW_BARRIERS` is enabled):
 /// `[0]` place buffer barriers narrowed,
 /// `[1..4]` enhanced barrier groups (skipped, narrowed, global fallback),
 /// `[4..7]` legacy buffer barriers (skipped, narrowed, global fallback),
 /// `[7..9]` pipeline syncs (skipped, global).
 pub(crate) static NARROW_STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// Detailed breakdown of narrowed `Barrier()` groups when `VICTORY_BARRIER_STATS=1`:
+/// `[0]` title global, `[1]` tex non-UAV write -> narrowed/global, `[2]` tex UAV<->other -> narrowed/global,
+/// `[3]` tex NO_ACCESS/COMMON -> ScopedGlobal, `[4]` tex UavOnly, `[5]` buffer,
+/// `[6]` emitted global barriers, `[7]` emitted buffer barriers, `[8]` emitted legacy tex UAV barriers,
+/// `[9]` emitted barriers with `SYNC_ALL`, `[10]` emitted per-texture transitions, `[11]` skipped already-in-state tex transitions.
+pub(crate) static NARROW_DETAIL: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
 pub(super) fn log_narrow(frames: f64) {
     let mask = narrow_mask();
@@ -150,6 +171,14 @@ pub(super) fn log_narrow(frames: f64) {
         s[7],
         s[8],
     );
+    if crate::barstat::on() {
+        let d: Vec<f64> = NARROW_DETAIL.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "narrow_detail/f: in[glob={:.1} tex_nonuav_w={:.1} tex_uav_srv={:.1} tex_noacc={:.1} tex_uav={:.1} buf={:.1}] \
+             out[glob={:.1} buf={:.1} leg_tex_uav={:.1} tex_tr={:.1} tex_same={:.1} sync_all={:.1}]",
+            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[10], d[11], d[9],
+        );
+    }
 }
 
 /// Whether the host D3D12 device supports Enhanced Barriers (`Options12`).
@@ -425,6 +454,23 @@ impl HostList {
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
         let narrow = narrow_place() && enhanced_barriers(host);
+        // Buffer-only sync masks: shadow buffers are never render targets or
+        // depth stencils, so avoiding `SYNC_ALL` keeps ROP/depth pipelines
+        // running across the ~110 placed buffer copies per frame. Use
+        // `ACCESS_COMMON` for the multi-use buffer side (combining multiple
+        // write bits on a single `D3D12_BUFFER_BARRIER` is invalid per D3D12).
+        let buf_sync_all = D3D12_BARRIER_SYNC_ALL_SHADING
+            | D3D12_BARRIER_SYNC_COPY
+            | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+            | D3D12_BARRIER_SYNC_INDEX_INPUT
+            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+            | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO;
+        let buf_sync_writers = D3D12_BARRIER_SYNC_ALL_SHADING
+            | D3D12_BARRIER_SYNC_COPY
+            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+        let exact_acc = narrow_access();
+        let pre_sync = if exact_acc { buf_sync_all } else { D3D12_BARRIER_SYNC_ALL };
+        let pre_src_sync = if exact_acc { buf_sync_writers } else { D3D12_BARRIER_SYNC_ALL };
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
         if narrow {
@@ -433,7 +479,7 @@ impl HostList {
                 if from.buffer.as_raw() == to.buffer.as_raw() {
                     pre.push(buf_barrier(
                         &to.buffer,
-                        D3D12_BARRIER_SYNC_ALL,
+                        pre_sync,
                         D3D12_BARRIER_SYNC_COPY,
                         D3D12_BARRIER_ACCESS_COMMON,
                         D3D12_BARRIER_ACCESS_COPY_SOURCE,
@@ -441,14 +487,14 @@ impl HostList {
                 } else {
                     pre.push(buf_barrier(
                         &from.buffer,
-                        D3D12_BARRIER_SYNC_ALL,
+                        pre_src_sync,
                         D3D12_BARRIER_SYNC_COPY,
                         D3D12_BARRIER_ACCESS_COMMON,
                         D3D12_BARRIER_ACCESS_COPY_SOURCE,
                     ));
                     pre.push(buf_barrier(
                         &to.buffer,
-                        D3D12_BARRIER_SYNC_ALL,
+                        pre_sync,
                         D3D12_BARRIER_SYNC_COPY,
                         D3D12_BARRIER_ACCESS_COMMON,
                         D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -457,7 +503,7 @@ impl HostList {
             } else {
                 pre.push(buf_barrier(
                     &to.buffer,
-                    D3D12_BARRIER_SYNC_ALL,
+                    pre_sync,
                     D3D12_BARRIER_SYNC_COPY,
                     D3D12_BARRIER_ACCESS_COMMON,
                     D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -529,7 +575,7 @@ impl HostList {
             post.push(buf_barrier(
                 &to.buffer,
                 D3D12_BARRIER_SYNC_COPY,
-                D3D12_BARRIER_SYNC_ALL,
+                pre_sync,
                 D3D12_BARRIER_ACCESS_COPY_DEST,
                 D3D12_BARRIER_ACCESS_COMMON,
             ));
@@ -540,7 +586,7 @@ impl HostList {
                 post.push(buf_barrier(
                     &from.buffer,
                     D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_SYNC_ALL,
+                    pre_src_sync,
                     D3D12_BARRIER_ACCESS_COPY_SOURCE,
                     D3D12_BARRIER_ACCESS_COMMON,
                 ));
@@ -636,24 +682,84 @@ impl HostList {
             }
         }
         let (cbv_buf, at, was_used) = cbv_slot?;
+        let narrow = narrow_place() && enhanced_barriers(host);
         // SAFETY: `self.list` is open; `cbv_buf` is kept alive in `Deferred`
         // until reset, `from` is a live host copy covering `[src, end)`, and
         // `at..at + len` fits in `cbv_buf`.
         unsafe {
-            if was_used {
+            if narrow {
+                let mut pre = Vec::with_capacity(2);
+                pre.push(buf_barrier(
+                    &from.buffer,
+                    D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                ));
+                if was_used {
+                    pre.push(buf_barrier(
+                        &cbv_buf,
+                        D3D12_BARRIER_SYNC_ALL_SHADING,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
+                        D3D12_BARRIER_ACCESS_COPY_DEST,
+                    ));
+                }
+                let ok = buffer_barriers(&self.list, &pre);
+                drop_buf_barriers(&mut pre);
+                if !ok {
+                    if was_used {
+                        crate::barstat::rb(&self.list, &[transition(
+                            &cbv_buf,
+                            D3D12_RESOURCE_STATE_GENERIC_READ,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                    }
+                    wait_for_all(host, &self.list);
+                }
+                self.list.CopyBufferRegion(&cbv_buf, at, &from.buffer, from.offset(src as u64), len as u64);
+                if ok {
+                    let mut post = [
+                        buf_barrier(
+                            &cbv_buf,
+                            D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_SYNC_ALL_SHADING,
+                            D3D12_BARRIER_ACCESS_COPY_DEST,
+                            D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
+                        ),
+                        buf_barrier(
+                            &from.buffer,
+                            D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            D3D12_BARRIER_ACCESS_COMMON,
+                        ),
+                    ];
+                    let _ = buffer_barriers(&self.list, &post);
+                    drop_buf_barriers(&mut post);
+                } else {
+                    crate::barstat::rb(&self.list, &[transition(
+                        &cbv_buf,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                    )]);
+                }
+            } else {
+                if was_used {
+                    crate::barstat::rb(&self.list, &[transition(
+                        &cbv_buf,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+                wait_for_all(host, &self.list);
+                self.list.CopyBufferRegion(&cbv_buf, at, &from.buffer, from.offset(src as u64), len as u64);
                 crate::barstat::rb(&self.list, &[transition(
                     &cbv_buf,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
                     D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
                 )]);
             }
-            wait_for_all(host, &self.list);
-            self.list.CopyBufferRegion(&cbv_buf, at, &from.buffer, from.offset(src as u64), len as u64);
-            crate::barstat::rb(&self.list, &[transition(
-                &cbv_buf,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-            )]);
             let gpu = cbv_buf.GetGPUVirtualAddress() + at;
             CONSTANTS.fetch_add(1, Ordering::Relaxed);
             Some((cbv_buf, gpu))

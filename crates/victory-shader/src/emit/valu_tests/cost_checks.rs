@@ -321,3 +321,186 @@ fn cost_report() {
         eprintln!("{what:<42} {n:>8} {a:>8}");
     }
 }
+
+/// `VICTORY_FAST_FLOAT` emits valid DXIL (`dxil.dll` validator + GPU pipeline),
+/// shrinks instruction counts on proven-bounded `v_mul_legacy_f32` /
+/// `v_mad_legacy_f32` / `v_mad_f32` / `v_rcp_f32` / `v_max_f32` /
+/// `v_cvt_pkrtz_f16_f32`, and preserves exact `0 * ±Inf = 0`, `0 * NaN = 0`,
+/// and `> 65504` RTZ half-float saturation under `LEGACY_SAFE | F16_RTZ`.
+#[test]
+fn fast_float_validates_shrinks_and_protects_zero_times_log_zero() {
+    use crate::emit::{fast_float as ff, with_fast_float};
+    const V_MUL_LEGACY_F32: u16 = 0x107;
+    const V_CVT_PKRTZ_F16_F32: u16 = 0x12F;
+    const V_MAD_LEGACY_F32: u16 = 0x140;
+    const V_MAD_F32: u16 = 0x141;
+    const V_LOG_F32: u16 = 0x27;
+    const V_RCP_F32: u16 = 0x2A;
+
+    // 1. Mixed shader with proven-bounded values (via saturate/med3(x,0,1))
+    //    plus mad, rcp, max, and bounded pkrtz.
+    let mut body = Vec::new();
+    body.extend(vop3(V_MED3_F32, 9, v(1), ZERO, ONE)); // v9 = saturate(x)
+    body.extend(vop3(V_MED3_F32, 10, v(2), ZERO, ONE)); // v10 = saturate(y)
+    body.extend(vop3(V_MUL_LEGACY_F32, 4, v(9), v(10), 0)); // v4 = sat(x) * sat(y) (proven safe)
+    body.extend(vop3(V_MAD_LEGACY_F32, 5, v(4), v(10), v(9))); // v5 = v4 * sat(y) + sat(x) (proven safe)
+    body.extend(vop3(V_MAD_F32, 6, v(5), v(2), v(3))); // v6 = v5 * y + z
+    body.push(vop1(V_RCP_F32, 7, v(6))); // v7 = rcp(v6)
+    body.extend(vop3(V_MAX_F32, 8, v(7), v(3), 0)); // v8 = max(v7, z)
+    body.extend(vop3(V_MED3_F32, 11, v(8), ZERO, ONE)); // v11 = saturate(v8)
+    body.extend(vop3(V_CVT_PKRTZ_F16_F32, 0, v(11), v(5), 0)); // v0 = pkrtz(sat(v8), v5) (bounded)
+
+    let (base_shader, base_c) = census::counting(|| {
+        let s = build_valu_cs(&body);
+        let c = census::take(&s.dxil).expect("counted");
+        (s, c)
+    });
+    let safe_mask = ff::BINOP_SAFE | ff::LEGACY_SAFE | ff::MINMAX_MED3 | ff::F16_RTZ;
+    let (safe_shader, safe_c) = with_fast_float(safe_mask, || {
+        census::counting(|| {
+            let s = build_valu_cs(&body);
+            let c = census::take(&s.dxil).expect("counted");
+            (s, c)
+        })
+    });
+    let (all_shader, all_c) = with_fast_float(ff::ALL, || {
+        census::counting(|| {
+            let s = build_valu_cs(&body);
+            let c = census::take(&s.dxil).expect("counted");
+            (s, c)
+        })
+    });
+
+    assert!(
+        count(&safe_c, "total") + 15 <= count(&base_c, "total"),
+        "expected safe fast_float to drop >=15 instructions (base={}, safe={})",
+        count(&base_c, "total"),
+        count(&safe_c, "total")
+    );
+    assert!(
+        count(&all_c, "total") + 15 <= count(&base_c, "total"),
+        "expected full fast_float to drop >=15 instructions (base={}, all={})",
+        count(&base_c, "total"),
+        count(&all_c, "total")
+    );
+
+    // Run ordinary finite non-zero inputs on host GPU / WARP: outputs must agree within 1 ULP of f16.
+    let ordinary = [
+        [0.5f32.to_bits(), 0.75f32.to_bits(), 0.25f32.to_bits(), 0],
+        [0.25f32.to_bits(), 0.9f32.to_bits(), 4.0f32.to_bits(), 0],
+    ];
+    let want = stored(&base_shader, &ordinary);
+    for (label, shader) in [("safe", &safe_shader), ("all", &all_shader)] {
+        let got = stored(shader, &ordinary);
+        assert_eq!(got.len(), want.len());
+        for ((w_name, w_bits), (g_name, g_bits)) in want.iter().zip(&got) {
+            assert_eq!(w_name, g_name);
+            let (w_lo, w_hi) = ((w_bits & 0xFFFF) as i32, (w_bits >> 16) as i32);
+            let (g_lo, g_hi) = ((g_bits & 0xFFFF) as i32, (g_bits >> 16) as i32);
+            assert!(
+                (w_lo - g_lo).abs() <= 1 && (w_hi - g_hi).abs() <= 1,
+                "{label} {w_name}: base={w_bits:#010x} got={g_bits:#010x}"
+            );
+        }
+    }
+
+    // 2. `pow(0, 0)` idiom: `v_log_f32(0.0) = -Inf`, `v_mul_legacy_f32(0.0, -Inf) = 0.0`.
+    // Under `LEGACY_SAFE`, this MUST remain protected (0.0, never NaN).
+    let mut pow_body = Vec::new();
+    pow_body.push(vop1(V_LOG_F32, 4, v(1))); // v4 = log2(x)
+    pow_body.extend(vop3(V_MUL_LEGACY_F32, 0, v(2), v(4), 0)); // v0 = legacy_mul(y, log2(x))
+    let pow_shader = with_fast_float(safe_mask, || build_valu_cs(&pow_body));
+    let pow_cases = [[0.0f32.to_bits(), 0.0f32.to_bits(), 0, 0]];
+    for (name, bits) in stored(&pow_shader, &pow_cases) {
+        assert_eq!(
+            bits & 0x7FFF_FFFF,
+            0,
+            "LEGACY_SAFE failed to protect 0 * log2(0) on {name}: got {bits:#010x}"
+        );
+    }
+
+    // 3. Unknown/unbounded inputs (e.g. texture/buffer/phi values carrying ±Inf or NaN):
+    // `LEGACY_SAFE` MUST preserve `0 * ±Inf = 0` and `0 * NaN = 0` on both operands.
+    let raw_legacy_body = vop3(V_MUL_LEGACY_F32, 0, v(1), v(2), 0);
+    let raw_legacy_shader = with_fast_float(safe_mask, || build_valu_cs(&raw_legacy_body));
+    let hazard_cases = [
+        [0.0f32.to_bits(), f32::INFINITY.to_bits(), 0, 0],
+        [0.0f32.to_bits(), f32::NEG_INFINITY.to_bits(), 0, 0],
+        [0.0f32.to_bits(), 0x7FC0_0000, 0, 0], // 0 * qNaN
+        [0x7FC0_0000, 0.0f32.to_bits(), 0, 0], // qNaN * 0
+        [(-0.0f32).to_bits(), 0xFFC0_0001, 0, 0], // -0 * -qNaN
+        [f32::INFINITY.to_bits(), 0.0f32.to_bits(), 0, 0],
+    ];
+    for (name, bits) in stored(&raw_legacy_shader, &hazard_cases) {
+        assert_eq!(
+            bits & 0x7FFF_FFFF,
+            0,
+            "LEGACY_SAFE leaked NaN/Inf on unbounded legacy_mul ({name}): got {bits:#010x}"
+        );
+    }
+
+    // 4. Unbounded HDR overflow in `v_cvt_pkrtz_f16_f32`: `±70000.0` MUST round
+    // toward zero to `±65504.0` (`0xFBFF_7BFF`), never overflow to `±Inf` (`0xFC00_7C00`).
+    let pkrtz_body = vop3(V_CVT_PKRTZ_F16_F32, 0, v(1), v(2), 0);
+    let pkrtz_shader = with_fast_float(safe_mask, || build_valu_cs(&pkrtz_body));
+    let hdr_cases = [[70000.0f32.to_bits(), (-70000.0f32).to_bits(), 0, 0]];
+    for (name, bits) in stored(&pkrtz_shader, &hdr_cases) {
+        assert_eq!(
+            bits, 0xFBFF_7BFF,
+            "F16_RTZ overflowed finite HDR value to Inf on {name}: got {bits:#010x}"
+        );
+    }
+
+    // 5. `ff116` (`LEGACY_SAFE | MINMAX_MED3 | F16_RTZ | FMAD`, the spotless
+    // default without `BINOP_*`/`LEGACY_ALL`/`RCP_ARCP`): strict IEEE `fmul`
+    // inside guarded `legacy_mul` MUST preserve `0 * log2(0) == 0`,
+    // `0 * ±Inf == 0`, and `0 * NaN == 0`, and both `v_rcp_f32` and
+    // `v_rcp_iflag_f32` MUST stay bit-exact with `VICTORY_FAST_FLOAT=0`.
+    let ff116_mask = ff::LEGACY_SAFE | ff::MINMAX_MED3 | ff::F16_RTZ | ff::FMAD;
+    let pow_ff116 = with_fast_float(ff116_mask, || build_valu_cs(&pow_body));
+    for (name, bits) in stored(&pow_ff116, &pow_cases) {
+        assert_eq!(
+            bits & 0x7FFF_FFFF,
+            0,
+            "ff116 failed to protect 0 * log2(0) on {name}: got {bits:#010x}"
+        );
+    }
+    let raw_ff116 = with_fast_float(ff116_mask, || build_valu_cs(&raw_legacy_body));
+    for (name, bits) in stored(&raw_ff116, &hazard_cases) {
+        assert_eq!(
+            bits & 0x7FFF_FFFF,
+            0,
+            "ff116 leaked NaN/Inf on unbounded legacy_mul ({name}): got {bits:#010x}"
+        );
+    }
+    let pkrtz_ff116 = with_fast_float(ff116_mask, || build_valu_cs(&pkrtz_body));
+    for (name, bits) in stored(&pkrtz_ff116, &hdr_cases) {
+        assert_eq!(
+            bits, 0xFBFF_7BFF,
+            "ff116 F16_RTZ overflowed finite HDR value to Inf on {name}: got {bits:#010x}"
+        );
+    }
+    const V_RCP_IFLAG_F32: u16 = 0x2B;
+    let rcp_cases = [
+        [3.0f32.to_bits(), 0, 0, 0],
+        [7.0f32.to_bits(), 0, 0, 0],
+        [1000003.0f32.to_bits(), 0, 0, 0],
+        [1e-37f32.to_bits(), 0, 0, 0],
+    ];
+    let rcp_body = [vop1(V_RCP_F32, 0, v(1))];
+    let rcp_base = build_valu_cs(&rcp_body);
+    let rcp_ff116 = with_fast_float(ff116_mask, || build_valu_cs(&rcp_body));
+    assert_eq!(
+        stored(&rcp_ff116, &rcp_cases),
+        stored(&rcp_base, &rcp_cases),
+        "ff116 must keep v_rcp_f32 bit-exact with base"
+    );
+    let rcp_iflag_body = [vop1(V_RCP_IFLAG_F32, 0, v(1))];
+    let rcp_iflag_base = build_valu_cs(&rcp_iflag_body);
+    let rcp_iflag_all = with_fast_float(ff::ALL, || build_valu_cs(&rcp_iflag_body));
+    assert_eq!(
+        stored(&rcp_iflag_all, &rcp_cases),
+        stored(&rcp_iflag_base, &rcp_cases),
+        "v_rcp_iflag_f32 must stay bit-exact even under ff::ALL"
+    );
+}

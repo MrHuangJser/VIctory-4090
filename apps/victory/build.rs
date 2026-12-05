@@ -23,6 +23,10 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
             println!("cargo:rustc-link-arg-bins=delayimp.lib");
+            println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+            println!(
+                "cargo:rustc-link-arg-bins=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+            );
         }
         _ => {
             let out = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");

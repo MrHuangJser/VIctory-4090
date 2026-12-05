@@ -47,7 +47,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 46] = [
+const KEYED: [&str; 50] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -84,11 +84,15 @@ const KEYED: [&str; 46] = [
     "VICTORY_HDR_CLAMP",
     "VICTORY_SAMPLED_MARKS",
     "VICTORY_DEFRAG",
+    "VICTORY_DEFRAG_TALLY",
     "VICTORY_SAFE_SINGLE_WAVE",
     "VICTORY_CODE_TABLE_AFTER",
     "VICTORY_WAVE_FOLDED",
     "VICTORY_WAVE_FOLDED_ONLY",
     "VICTORY_WAVE_FOLDED_SKIP",
+    "VICTORY_FOLD_HEAVY_BARRIERS",
+    "VICTORY_ZERO_LDS_HALF_MEETS",
+    "VICTORY_ALL_RESOURCES_BOUND",
     "VICTORY_WAVE_PAIR",
     "VICTORY_WAVE_PAIR_NOT",
     "VICTORY_MINMAX_NONZERO",
@@ -174,6 +178,18 @@ fn build() -> [u8; 32] {
         // their key.
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+        }
+        // PC-HLSL fast-float mode (`VICTORY_FAST_FLOAT`): keyed only when
+        // non-zero so strict-IEEE default caches keep their key.
+        let ff = victory_shader::emit::fast_float();
+        if ff != 0 {
+            tracing::info!(
+                mask = format_args!("{ff:#x}"),
+                "VICTORY_FAST_FLOAT: fast-float DXIL emission active"
+            );
+            bytes.extend_from_slice(b"VICTORY_FAST_FLOAT=");
+            bytes.extend_from_slice(&ff.to_le_bytes());
+            bytes.push(0);
         }
         bytes
     });
@@ -965,6 +981,8 @@ mod tests {
             "VICTORY_PORT_CBV",
             // Keyed only when on, likewise.
             "VICTORY_HW_RT",
+            // Keyed only when non-zero, likewise.
+            "VICTORY_FAST_FLOAT",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

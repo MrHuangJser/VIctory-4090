@@ -162,6 +162,10 @@ pub(crate) mod flags {
     /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
     pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// AllResourcesBound (`dxc -all-resources-bound`, `ShaderFlags` bit 8, no `SFI0` bit):
+    /// tells the host driver every accessed descriptor slot is bound, enabling
+    /// aggressive load scheduling and skipping null-descriptor checks on SM 6.6 heaps.
+    pub const ALL_RESOURCES_BOUND: u64 = 1 << 8;
     pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
@@ -177,6 +181,13 @@ pub(crate) mod flags {
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+}
+
+/// Whether DXIL shaders advertise `ShaderFlags::ALL_RESOURCES_BOUND` (bit 8,
+/// matching `dxc -all-resources-bound`). On by default (`=0` disables for A/B).
+fn all_resources_bound_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALL_RESOURCES_BOUND").is_none_or(|v| v != "0"))
 }
 
 /// DXIL `dx.op.rayQuery_*` opcodes (SM 6.5/6.6 DXR 1.1).
@@ -444,6 +455,22 @@ impl Shader {
     }
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
+    pub fn declare_op(&mut self, name: &str, attr: Attr, ret: Ty, arg_tys: &[Ty]) -> V {
+        if let Some(&f) = self.op_funcs.get(name) {
+            return f;
+        }
+        let mut params = Vec::with_capacity(1 + arg_tys.len());
+        params.push(self.t.i32);
+        params.extend_from_slice(arg_tys);
+        let fty = self.m.func_ty(ret, params);
+        self.m.ptr(fty);
+        let f = self
+            .m
+            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
+        self.op_funcs.insert(name.into(), f);
+        f
+    }
+
     pub fn op(
         &mut self,
         block: usize,
@@ -860,6 +887,8 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            self.m.threads = self.threads;
+            self.m.wave_size = self.wave_size;
             self.m.optimise(passes);
         }
         // Vertex outputs stored where their values are made, not at the
@@ -1178,6 +1207,9 @@ impl Shader {
         // A pixel shader with an SV_StencilRef output (as DXC collects it).
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
+        }
+        if all_resources_bound_on() {
+            self.flags |= flags::ALL_RESOURCES_BOUND;
         }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).

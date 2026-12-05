@@ -443,6 +443,9 @@ pub(crate) struct HostPipeline {
     pub(crate) writes_depth: bool,
     /// Whether the graphics pipeline's depth-stencil state can write stencil.
     pub(crate) writes_stencil: bool,
+    /// Whether any stage of this pipeline is a known decoration-bake shader
+    /// (`crate::draw::bake_shader`), precomputed once at pipeline creation.
+    pub(crate) is_bake_shader: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -640,6 +643,7 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let is_bake_shader = bound.iter().any(|s| crate::draw::bake_shader(&s.shader));
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -705,6 +709,7 @@ impl HostPipeline {
                 rects: false,
                 writes_depth: false,
                 writes_stencil: false,
+                is_bake_shader,
                 state: String::new(),
             });
         }
@@ -796,6 +801,7 @@ impl HostPipeline {
                 rects: false,
                 writes_depth,
                 writes_stencil,
+                is_bake_shader,
                 state: String::new(),
             });
         }
@@ -918,6 +924,7 @@ impl HostPipeline {
             rects: rect_gs.is_some(),
             writes_depth,
             writes_stencil,
+            is_bake_shader,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

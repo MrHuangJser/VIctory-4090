@@ -45,6 +45,7 @@ pub(super) mod ray_flag {
     pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
     pub const CULL_OPAQUE: u32 = 0x40;
     pub const CULL_NON_OPAQUE: u32 = 0x80;
+    pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 }
 
 /// Whether diagnostic lifting logs are enabled (`VICTORY_HW_RT_WHY=1`).
@@ -1258,8 +1259,10 @@ fn analyze_bvh64_structure(
         &inst_block_info,
     )?;
 
-    // Combine constant ray flags.
-    let mut const_ray_flags = inst_block_info.cull_flags;
+    // Combine constant ray flags. Lifted queries only trace triangle BLASes
+    // (no procedural AABB intersection callbacks), so `SKIP_PROCEDURAL_PRIMITIVES`
+    // lets the RT hardware and shader compiler drop procedural-candidate handling.
+    let mut const_ray_flags = inst_block_info.cull_flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
     if tri_info.callback.is_none() {
         const_ray_flags |= if tri_info.cull_non_opaque {
             ray_flag::CULL_NON_OPAQUE
@@ -1559,8 +1562,10 @@ fn analyze_bvh32_structure(
         &inst_block_info,
     )?;
 
-    // Combine constant ray flags.
-    let mut const_ray_flags = inst_block_info.cull_flags;
+    // Combine constant ray flags. Lifted queries only trace triangle BLASes
+    // (no procedural AABB intersection callbacks), so `SKIP_PROCEDURAL_PRIMITIVES`
+    // lets the RT hardware and shader compiler drop procedural-candidate handling.
+    let mut const_ray_flags = inst_block_info.cull_flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
     if tri_info.callback.is_none() {
         const_ray_flags |= if tri_info.cull_non_opaque {
             ray_flag::CULL_NON_OPAQUE

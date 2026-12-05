@@ -263,7 +263,7 @@ fn changed_copy(exe: &Path) -> String {
 /// is what the Series X 2560x1440 picture (`1440`, `1080to1440`) needs, with DLSS on or off,
 /// so "DLSS off", as this said before, did not help (#1300).
 const WITHOUT_THE_1440P_PATCH: &str = "The 2560x1440 picture needs that file, with DLSS on or off. Without it, \
-     set SERIES X PICTURE to 3840X2160 (`VICTORY_MENU_RES=4k` in victory-settings.txt) or CONSOLE to SERIES S: \
+     set output resolution to 3840x2160 or console to SERIES S in the launcher GUI: \
      those start with this file, though DLSS may then leave the game's own upscaling in place.";
 
 fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
@@ -1297,7 +1297,7 @@ mod tests {
         std::fs::write(&exe, b"not the retail build").unwrap();
         let told = super::changed_copy(&exe);
         assert!(told.contains(&exe.display().to_string()) && told.contains("restore it"), "{told}");
-        assert!(told.contains("VICTORY_MENU_RES=4k") && told.contains("SERIES S"), "{told}");
+        assert!(told.contains("3840x2160") && told.contains("SERIES S"), "{told}");
         assert!(!told.contains("DLSS off") && !told.contains("1080p class"), "{told}");
         let _ = std::fs::remove_dir_all(&dir);
     }

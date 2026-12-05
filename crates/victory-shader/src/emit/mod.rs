@@ -456,6 +456,91 @@ pub mod rdna {
     pub const ALL: u32 = 15;
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: [`fast_float`] override for this thread.
+    static TEST_FAST_FLOAT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Host-agnostic PC-HLSL fast-float emission (`VICTORY_FAST_FLOAT`, bitmask in
+/// decimal or `0x` hex; `0` when unset so strict bit-exact unit tests stay
+/// unchanged). Standard PC DXC `-O3` emits DXIL `fast` flags on non-`precise`
+/// float binops, `FMad` for multiply-add, single-instruction `FMax`/`FMin`/
+/// `legacyF32ToF16`, and IEEE `fmul`/`fmad` without D3D9 `0 * Inf = 0` guards.
+/// Without this, every translated `fadd`/`fsub`/`fmul`/`fdiv` carries zero
+/// LLVM fast-math flags (treated as HLSL `precise` by NVIDIA's compiler,
+/// preventing `FFMA` fusion and lowering every `v_rcp_f32` to a multi-step
+/// software IEEE reciprocal), while `v_mul_legacy_f32`/`v_mad_legacy_f32`
+/// expand to 5-6 instructions each across thousands of material-resolve sites.
+///
+/// Part of the translation: the shader cache keys on it when non-zero.
+pub fn fast_float() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_FAST_FLOAT.get() {
+        return bits;
+    }
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_FAST_FLOAT").ok();
+        parse_set(value.as_deref(), 0, fast_float::ALL)
+    })
+}
+
+/// Runs `f` with [`fast_float`] set to `bits` on this thread (tests only).
+#[cfg(test)]
+pub(crate) fn with_fast_float<T>(bits: u32, f: impl FnOnce() -> T) -> T {
+    let was = TEST_FAST_FLOAT.replace(Some(bits & fast_float::ALL));
+    let out = f();
+    TEST_FAST_FLOAT.set(was);
+    out
+}
+
+/// The bits of [`fast_float`] (`VICTORY_FAST_FLOAT`).
+pub mod fast_float {
+    /// Emit `nsz arcp` (`0x18`) on regular float `fadd`/`fsub`/`fmul`/`fdiv`
+    /// (`v_rcp_f32` -> hardware `MUFU.RCP`) and lower `v_mad_f32`/`v_mac_f32`
+    /// directly to DXIL `FMad` (`tertiary.f32 46`). Leaves `NaN`/`Inf`
+    /// semantics intact.
+    pub const BINOP_SAFE: u32 = 1;
+    /// Upgrade regular float `fadd`/`fsub`/`fmul`/`fdiv` to full DXC `-O3`
+    /// `fast` (`0x1f`, matching `dxc -T cs_6_6 -O3` default HLSL codegen),
+    /// while leaving software `v_div_*` / `f16_*` / `trig_turns` / `f64`
+    /// sequences strictly IEEE.
+    pub const BINOP_FAST: u32 = 2;
+    /// Lower `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32` to
+    /// direct `fmul` / `FMad` only when mathematically proven safe across all
+    /// IEEE values (`a == b`, non-zero finite constant factor, or both factors
+    /// proven finite via `Module::bounded`), and use the exact `bounded`/`FMin`
+    /// single-compare fast path otherwise so `0 * ±Inf = 0` and `0 * NaN = 0`
+    /// always hold.
+    pub const LEGACY_SAFE: u32 = 4;
+    /// Lower all `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32`
+    /// to direct `fmul` / `FMad` (native PC HLSL behaviour).
+    pub const LEGACY_ALL: u32 = 8;
+    /// Lower `v_max_f32`/`v_min_f32` to `FMax`/`FMin` (skipping `-0/+0` bit
+    /// tie-breaks), constant-bounded `v_med3_f32` to `FMax`+`FMin`, and
+    /// `v_fract_f32` to `Frc`.
+    pub const MINMAX_MED3: u32 = 16;
+    /// Lower `v_cvt_pkrtz_f16_f32` directly to `legacyF32ToF16` when the input
+    /// is proven bounded within half-float range (`|x| <= 32768`), keeping
+    /// `f16_toward_zero` for unbounded HDR values so `> 65504` saturates to
+    /// `±65504` instead of overflowing to `±Inf`.
+    pub const F16_RTZ: u32 = 32;
+    /// Lower `v_mad_f32`/`v_madak_f32`/`v_madmk_f32`/`v_mac_f32` to DXIL `FMad`
+    /// (`FFMA`) and mark `v_mad_legacy_f32`/`v_mac_legacy_f32` additions as
+    /// `FMad` fusion candidates once `opt.rs` proves their `legacy_mul` safe.
+    /// Keeps exact IEEE `v_rcp_f32`/`v_rcp_iflag_f32` so integer division and
+    /// `v_div_scale_f32`+`v_rcp_f32`+`v_div_fixup_f32` sequences never lose
+    /// precision or corrupt vertex/hair skinning weights.
+    pub const FMAD: u32 = 64;
+    /// Opt-in: tag `v_rcp_f32` (never `v_rcp_iflag_f32`, which feeds RDNA2
+    /// integer division macros) with `ALLOW_RECIPROCAL` (`arcp`). Off in the
+    /// default spotless subset (`116`) because `arcp` relaxes NVVM `precise`
+    /// on `v_div_scale`/`v_rcp` reciprocal sequences.
+    pub const RCP_ARCP: u32 = 128;
+    pub const ALL: u32 = 255;
+}
+
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
 /// testing.
 fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
@@ -494,6 +579,10 @@ pub fn translation_fingerprint() -> Vec<u8> {
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
+    let ff = fast_float();
+    if ff != 0 {
+        out.extend_from_slice(&ff.to_le_bytes());
+    }
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
@@ -985,6 +1074,24 @@ fn emit_strict(
             && !wide_on
             && !driver_loop
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
+        // Large zero-LDS compute shaders (`vgprs >= 64`, `code >= 16 KiB`, whole console
+        // wave groups): folding doubles VGPRs (often 146..202+) and bloats DXIL/textures
+        // ~8x. Because they have no shader LDS accesses, trying exact `deep` / `widen`
+        // under `WidenMode::SafeSingleWave` (with `pair_meetings` for multi-wave groups)
+        // before falling back to `folded (after wave-wide)` is mathematically deadlock-free
+        // and avoids LDS ordering risks completely.
+        let zero_lds_safe_wide = wide_option.is_none()
+            && std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_none_or(|v| v != "0")
+            && !wide_on
+            && !driver_loop
+            && !defrag
+            && native.vgprs >= ZERO_LDS_DEFER_FOLD_MIN_VGPRS
+            && native.code.len() >= ZERO_LDS_DEFER_FOLD_MIN_CODE_BYTES
+            && matches!(native.io, crate::native::StageIo::Cs(cs) if {
+                let t = cs.threads.iter().product::<u32>();
+                t >= 64 && t % 64 == 0 && (t == 64 || lower::pair::pair_allowed())
+            })
+            && !cs_uses_lds(native, p);
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -1000,8 +1107,8 @@ fn emit_strict(
                 // in run a67a: gpu_busy 44.58 -> 21.33 ms, FPS 20.70 -> 27.59). Defer
                 // folding those high-VGPR shaders until after exact `deep` / `widen` forms
                 // (still folding them before any approximate form if exact widening fails).
-                let high_vgpr_defer_fold = native.vgprs > FOLD_BEFORE_WIDE_MAX_VGPRS;
-                if !high_vgpr_defer_fold && !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+                let defer_fold = native.vgprs > FOLD_BEFORE_WIDE_MAX_VGPRS || zero_lds_safe_wide;
+                if !defer_fold && !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
                     let r = folded(c, native, why);
                     if why {
                         match &r {
@@ -1030,7 +1137,7 @@ fn emit_strict(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on || driver_loop || defrag || safe_single_wave {
+                if wide_on || driver_loop || defrag || safe_single_wave || zero_lds_safe_wide {
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
@@ -1045,20 +1152,66 @@ fn emit_strict(
                         } else {
                             WidenMode::SafeSingleWave
                         };
+                        let groups = wide_on || zero_lds_safe_wide;
                         let again = if defrag {
-                            lower::with_half_meets(|| widen(c, native, base, why, mode, wide_on))
+                            lower::with_half_meets(|| widen(c, native, base, why, mode, groups))
+                        } else if zero_lds_safe_wide
+                            && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64)
+                            && std::env::var_os("VICTORY_ZERO_LDS_HALF_MEETS").is_none_or(|v| v != "0")
+                        {
+                            // Multi-wave zero-LDS shaders widened only over forward
+                            // `s_cbranch_execz` branches: prefer `with_half_meets` so
+                            // group-uniform blocks emit 1-cycle hardware group barriers
+                            // with `batch_exchange_barriers` / `prune_exchange_barriers`
+                            // and only the widened branches use lightweight per-wave
+                            // meets, falling back to `pair_meetings` if refused.
+                            let half = lower::with_half_meets(|| widen(c, native, base, why, mode, false));
+                            if done(&half) {
+                                half
+                            } else {
+                                widen(c, native, base, why, mode, groups)
+                            }
                         } else {
-                            widen(c, native, base, why, mode, wide_on)
+                            widen(c, native, base, why, mode, groups)
                         };
                         report("wave-wide branches", &again);
                         if done(&again) {
+                            let widened_barriers = LAST_GROUP_BARRIERS.get();
+                            // Selective fold for barrier-crushed `zero_lds_safe_wide`
+                            // shaders (e.g. 72 console VGPRs, 89 barriers -> folded:
+                            // 146 VGPRs, 2 barriers): when folding stays safely below
+                            // NVIDIA's 255-VGPR physical ceiling (`vgprs <= 80`) and
+                            // `widen` emitted >= 16 group barriers, prefer `folded`
+                            // (`VICTORY_FOLD_HEAVY_BARRIERS=0` disables).
+                            if zero_lds_safe_wide
+                                && native.vgprs <= 80
+                                && !crate::fold::enabled()
+                                && crate::fold::last_resort()
+                                && fold_named(c)
+                                && std::env::var_os("VICTORY_FOLD_HEAVY_BARRIERS").is_none_or(|v| v != "0")
+                                && widened_barriers >= 16
+                            {
+                                let r = folded(c, native, why);
+                                if why {
+                                    match &r {
+                                        Ok(_) => eprintln!(
+                                            "WAVE64-RETRY folded (heavy-barrier override: widened bar={} -> folded bar={}, vgprs={}): wave Some(32)",
+                                            widened_barriers, LAST_GROUP_BARRIERS.get(), native.vgprs
+                                        ),
+                                        Err(e) => eprintln!("WAVE64-RETRY folded (heavy-barrier override): {e}"),
+                                    }
+                                }
+                                if let Ok(shader) = r {
+                                    return Ok(shader);
+                                }
+                            }
                             return again.map(|(shader, _)| shader);
                         }
                     }
                 }
-                // High-VGPR shaders that could not be lowered by exact `deep` or `widen`
-                // still fold here before falling through to approximate local waves.
-                if high_vgpr_defer_fold && !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+                // Deferred shaders (high-VGPR or large zero-LDS) that could not be lowered
+                // by exact `deep` or `widen` still fold here before approximate local waves.
+                if defer_fold && !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
                     let r = folded(c, native, why);
                     if why {
                         match &r {
@@ -1223,6 +1376,25 @@ enum WidenMode {
 /// physical limit and spilling to local memory inside compute loops (run a67a:
 /// `gpu_busy 44.58 -> 21.33 ms`, `+33.3%` FPS).
 const FOLD_BEFORE_WIDE_MAX_VGPRS: u16 = 112;
+
+/// Minimum console VGPR count and code size for zero-LDS compute shaders to try
+/// exact `deep` / `SafeSingleWave` widening (including multi-wave `pair_meetings`)
+/// before falling back to `folded (after wave-wide)`.
+const ZERO_LDS_DEFER_FOLD_MIN_VGPRS: u16 = 64;
+const ZERO_LDS_DEFER_FOLD_MIN_CODE_BYTES: usize = 16_384;
+
+/// Whether a compute shader uses group-shared memory (excluding wave-only
+/// swizzle/permute operations that never touch LDS).
+fn cs_uses_lds(native: &NativeProgram, p: &ir::Program) -> bool {
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return false;
+    };
+    cs.lds_bytes() > 0
+        || p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(i.fields, crate::gfx10::Fields::Ds { .. })
+                && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+        })
+}
 
 /// Checks whether widening `more` for exchanges in `needs` is deadlock-free for
 /// a single-wave64 group (`threads == 64`):
@@ -1619,7 +1791,7 @@ fn widen(
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         crate::native::StageIo::Cs(cs)
             if groups && lower::pair::pair_allowed() && cs.threads.iter().product::<u32>() % 64 == 0
-                || lower::half_meets() && cs.threads.iter().product::<u32>() == 128 => {}
+                || lower::half_meets() && cs.threads.iter().product::<u32>() % 64 == 0 => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -1745,6 +1917,12 @@ fn loops_wave(native: &NativeProgram) -> bool {
         Some("2") => true,
         _ => native.wave64 && lower::host_max_wave() == 32,
     }
+}
+
+thread_local! {
+    /// Group barrier count recorded by the most recent [`lower::lower`] call on
+    /// this thread (used by the selective heavy-barrier fold heuristic).
+    static LAST_GROUP_BARRIERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// [`emit_program_plain`]; a program that comes out depending on the host's waves is
@@ -1904,6 +2082,7 @@ fn emit_program_plain(
         prims,
         mesh_stride,
     })?;
+    LAST_GROUP_BARRIERS.set(l.group_barriers);
     let counted = match early {
         EarlyDepth::NotAsked => None,
         EarlyDepth::Given => Some(0),

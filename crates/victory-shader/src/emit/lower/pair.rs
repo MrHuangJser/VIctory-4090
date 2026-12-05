@@ -193,6 +193,7 @@ impl Lower<'_> {
     /// not met because it had left: what it wrote for this meeting is old and
     /// is read as 0 ([`Self::zero_if_absent`]).
     pub(super) fn meet_pair(&mut self) -> Option<V> {
+        self.had_pair_meet = true;
         let (i1t, i32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.void);
         let fence = self.s.m.i32(8);
         let head = self.cur;

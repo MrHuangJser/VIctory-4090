@@ -118,6 +118,11 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Consecutive blind (guard-unwritten) hash checks that found identical
+    /// bytes; once `>= 4` (32+ frames static), back off blind hashing to
+    /// `4 * hash_every` so untouched multi-megabyte textures do not stall
+    /// `FRONT wide` every 8 frames. Reset immediately on any write or change.
+    clean_blinds: u16,
     /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
     /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
     /// of that asking and what it found, how many askings in a row found it
@@ -171,8 +176,12 @@ impl Last {
 static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Frames a guarded texture is hashed at every check from its first check,
-/// and after the hash found a change the guard did not see.
+/// Frames a newly seen guarded texture is hashed at every check before
+/// falling back to periodic sampling unless a blind write is detected.
+const INITIAL_HOT_FRAMES: u64 = 4;
+
+/// Frames a guarded texture is hashed at every check after the hash found
+/// a change the guard did not see.
 const HOT_FRAMES: u64 = 64;
 
 /// Every how many frames a partly mapped texture is read while the guards
@@ -906,6 +915,38 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
         }
     }
     digest_scalar(bytes)
+}
+
+/// Deterministic texture-staging digest: delegates directly to [`digest`] below
+/// 2 MiB, and splits larger textures into 2..=4 128-byte-aligned chunks hashed
+/// in parallel via [`crate::shadow::wide_each_scoped`] (nested `SubPool`) so a
+/// single 16-32 MiB blind-checked texture does not stall `FRONT wide` on 1 core.
+fn digest_tex(bytes: &[u8]) -> Digest {
+    const PARALLEL_MIN: usize = 2 << 20;
+    if bytes.len() < PARALLEL_MIN {
+        return digest(bytes);
+    }
+    let chunks = (bytes.len() / (1 << 20)).clamp(2, 4);
+    let step = (bytes.len() / chunks) & !127;
+    if step == 0 {
+        return digest(bytes);
+    }
+    let mut part_bytes = [0u8; 64];
+    let part_ptr = part_bytes.as_mut_ptr() as usize;
+    crate::shadow::sub_pool_each_isolated(chunks, 1, &|lo, hi| {
+        for idx in lo..hi {
+            let start = idx * step;
+            let end = if idx + 1 == chunks { bytes.len() } else { start + step };
+            let d = digest(&bytes[start..end]).0.to_le_bytes();
+            // SAFETY: each `idx` in `0..chunks` (`chunks <= 4`) writes to its
+            // disjoint 16-byte lane inside `part_bytes[..64]`, which stays alive
+            // until `wide_each_scoped` returns.
+            unsafe {
+                std::ptr::copy_nonoverlapping(d.as_ptr(), (part_ptr as *mut u8).add(idx * 16), 16);
+            }
+        }
+    });
+    digest(&part_bytes[..chunks * 16])
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2104,15 +2145,25 @@ impl Staging {
             }
             let hash_every = hash_every();
             let unwritten = last.asked != 0 && !changed;
+            if changed {
+                last.clean_blinds = 0;
+            }
             last.asked = now;
             let frame = crate::frame::current();
+            let effective_every = if last.clean_blinds >= 4 {
+                hash_every.saturating_mul(4)
+            } else {
+                hash_every
+            };
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(hash_every);
-            // A texture starts hot: one written that way from its first
-            // frames on changes before the hash has ever caught it.
+                .is_multiple_of(effective_every);
+            // A newly seen texture starts hot briefly so writes immediately
+            // after creation are caught, then drops to periodic sampling
+            // unless a blind write actually occurs (`found_blind` extends it
+            // to `HOT_FRAMES`).
             if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
+                last.hot_until = frame + INITIAL_HOT_FRAMES;
             }
             let hot = frame < last.hot_until;
             if !exact && unwritten && !turn && !hot {
@@ -2122,6 +2173,7 @@ impl Staging {
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
+            last.clean_blinds = 0;
             if blind {
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
                 #[cfg(feature = "diagnostics")]
@@ -2173,8 +2225,11 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = digest(read);
+                let hash = digest_tex(read);
                 if last.hash == Some(hash) {
+                    if blind {
+                        last.clean_blinds = last.clean_blinds.saturating_add(1);
+                    }
                     return false;
                 }
                 last.hash = Some(hash);
@@ -2199,10 +2254,13 @@ impl Staging {
         // view becomes one of those before the read in place below is done.)
         if !crate::watch::soft_runs(start, size).is_empty() {
             return with_title(self.memory, size, |tiled| {
-                let hash = digest(tiled);
+                let hash = digest_tex(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
+                    if blind {
+                        last.clean_blinds = last.clean_blinds.saturating_add(1);
+                    }
                     return size;
                 }
                 last.hash = Some(hash);
@@ -2216,10 +2274,13 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        let hash = digest(tiled);
+        let hash = digest_tex(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
+            if blind {
+                last.clean_blinds = last.clean_blinds.saturating_add(1);
+            }
             return size;
         }
         last.hash = Some(hash);
@@ -2243,9 +2304,10 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            let hash = digest(read);
+            let hash = digest_tex(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
+                last.clean_blinds = 0;
                 self.detile(read);
             }
             true
@@ -2276,9 +2338,10 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            let hash = digest(read);
+            let hash = digest_tex(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
+                last.clean_blinds = 0;
                 self.detile(read);
                 changed = true;
             }
@@ -2311,7 +2374,8 @@ impl Staging {
                 crate::watch::change_over();
             }
             if got != 0 {
-                last.hash = Some(digest(read));
+                last.hash = Some(digest_tex(read));
+                last.clean_blinds = 0;
                 self.detile(read);
             }
             got
@@ -2498,11 +2562,24 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
+    if size == 0 {
+        return false;
+    }
+    let start = memory as usize;
+    if let Some(_mapped) = crate::watch::title_memory_reading_of_now(start, size)
+        && committed(memory, size)
+        && crate::watch::soft_runs(start, size).is_empty()
+    {
+        // SAFETY: committed memory of `size` bytes, and it stays committed
+        // while `_mapped` is held.
+        let tiled = unsafe { std::slice::from_raw_parts(memory, size) };
+        return digest_tex(tiled) == held;
+    }
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
         }
-        digest(read) == held
+        digest_tex(read) == held
     })
 }
 
@@ -3219,6 +3296,22 @@ mod allocation_costs {
         seen.dedup();
         assert_eq!(seen.len(), n);
         assert_eq!(digest(&text), digest(&text.clone()));
+    }
+
+    #[test]
+    fn digest_tex_parallel_is_deterministic_and_sensitive() {
+        let mut buf = vec![0x5Au8; (3 << 20) + 77];
+        for (i, b) in buf.iter_mut().enumerate().step_by(4093) {
+            *b = (i & 0xFF) as u8;
+        }
+        let d0 = super::digest_tex(&buf);
+        let d1 = super::digest_tex(&buf);
+        assert_eq!(d0, d1);
+        buf[(2 << 20) + 13] ^= 1;
+        let d2 = super::digest_tex(&buf);
+        assert_ne!(d0, d2);
+        // Below 2 MiB matches `digest` directly.
+        assert_eq!(super::digest_tex(&buf[..1024]), super::digest(&buf[..1024]));
     }
 
     /// What a texture met for the first time costs, by step, in

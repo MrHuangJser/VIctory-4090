@@ -66,34 +66,20 @@ fn parts_mask_from(all: &[u64; PARTS], taken: u64) -> u16 {
     mask
 }
 
+/// Lock-free bitmap of 64 KiB pages that currently have sub-page (4 KiB)
+/// entries in `PARTS_SHARDS`. Allows `Journal::note(..., WHOLE, ...)` and
+/// `parts_written(...)` to skip `PARTS_SHARDS` locks entirely on the 99%+
+/// whole-page write path.
+static HAS_PARTIAL: Bits = Bits::new();
+
 impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        let before = self.written.insert(page, now).unwrap_or(0);
         if self.sync_epochs {
-            // Update `PARTS_SHARDS` BEFORE publishing `WRITTEN_EPOCHS` (Release)
-            // so any lock-free reader observing epoch `now` sees the updated parts.
-            let mut shard = PARTS_SHARDS[parts_shard_idx(page)]
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if parts == WHOLE {
-                if let Some(map) = shard.as_mut() {
-                    map.remove(&page);
-                }
-            } else {
-                let map = shard.get_or_insert_with(Default::default);
-                let all = map.entry(page).or_insert([before; PARTS]);
-                for (k, at) in all.iter_mut().enumerate() {
-                    if parts >> k & 1 != 0 {
-                        *at = now;
-                    }
-                }
-            }
-            drop(shard);
-            WRITTEN_EPOCHS.set(page, now);
-            return before;
+            return note_global_page(page, parts, now);
         }
+        let before = self.written.insert(page, now).unwrap_or(0);
         if parts == WHOLE {
             self.parts.remove(&page);
             return before;
@@ -124,18 +110,22 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     if pages.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(pages.len());
+    let mut out = vec![WHOLE; pages.len()];
     let mut i = 0;
     while i < pages.len() {
+        if !HAS_PARTIAL.any(pages[i].0, pages[i].0 + 1) {
+            i += 1;
+            continue;
+        }
         let s = parts_shard_idx(pages[i].0);
         let shard = PARTS_SHARDS[s].read().unwrap_or_else(|e| e.into_inner());
         while i < pages.len() && parts_shard_idx(pages[i].0) == s {
             let (page, taken) = pages[i];
-            let mask = shard
-                .as_ref()
-                .and_then(|map| map.get(&page))
-                .map_or(WHOLE, |all| parts_mask_from(all, taken));
-            out.push(mask);
+            if HAS_PARTIAL.any(page, page + 1)
+                && let Some(all) = shard.as_ref().and_then(|map| map.get(&page))
+            {
+                out[i] = parts_mask_from(all, taken);
+            }
             i += 1;
         }
     }
@@ -337,11 +327,35 @@ impl PageEpochs {
         Self([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::L0_LEN])
     }
 
-    fn set(&self, page: usize, now: u64) {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+    fn get(&self, page: usize) -> u64 {
+        use std::sync::atomic::Ordering::Acquire;
         let l0 = page >> Self::L0_SHIFT;
         let Some(slot0) = self.0.get(l0) else {
-            return;
+            return 0;
+        };
+        let mid_ptr = slot0.load(Acquire);
+        if mid_ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: `mid_ptr` is non-null and permanently allocated.
+        let mid = unsafe { &*mid_ptr };
+        let leaf_ptr = mid[(page >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+        if leaf_ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: `leaf_ptr` is non-null and permanently allocated.
+        let leaf = unsafe { &*leaf_ptr };
+        leaf[page & (Self::L2_LEN - 1)].load(Acquire)
+    }
+
+    /// Lock-free monotonic update of `page`'s write epoch to `max(cur, now)`,
+    /// returning the previous epoch (`0` if never written). Safe for concurrent
+    /// writers across disjoint or overlapping askings/landings without `JOURNAL.write()`.
+    fn swap_max(&self, page: usize, now: u64) -> u64 {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let l0 = page >> Self::L0_SHIFT;
+        let Some(slot0) = self.0.get(l0) else {
+            return 0;
         };
         let mut mid_ptr = slot0.load(Acquire);
         if mid_ptr.is_null() {
@@ -372,9 +386,18 @@ impl PageEpochs {
             }
         }
         // SAFETY: `leaf_ptr` is non-null and permanently allocated.
-        // Exclusive `JOURNAL` write lock serializes writers; plain Release store avoids x86 CAS loop.
         let leaf = unsafe { &*leaf_ptr };
-        leaf[page & (Self::L2_LEN - 1)].store(now, Release);
+        leaf[page & (Self::L2_LEN - 1)].fetch_max(now, AcqRel)
+    }
+
+    fn collect_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        self.visit_range(first, last, |page, w| {
+            if w != 0 {
+                out.push((page, w));
+            }
+        });
+        out
     }
 
     fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
@@ -553,6 +576,47 @@ impl PageEpochs {
 }
 
 static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
+
+/// Lock-free monotonic update of `JOURNAL_COMMITTED` after [`note_global_page`]
+/// writes finish, avoiding any global `JOURNAL.write()` lock on the hot path.
+#[inline]
+fn advance_journal_committed(now: u64) {
+    JOURNAL_COMMITTED.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Records `page` (with 4 KiB `parts` bitmask) as written at asking epoch `now`
+/// directly into `PARTS_SHARDS` + lock-free [`WRITTEN_EPOCHS`] without taking
+/// the global `JOURNAL` write lock. Returns the page's previous write epoch.
+#[inline]
+fn note_global_page(page: usize, parts: u16, now: u64) -> u64 {
+    if parts == WHOLE {
+        if HAS_PARTIAL.any(page, page + 1) {
+            let mut shard = PARTS_SHARDS[parts_shard_idx(page)]
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = shard.as_mut() {
+                map.remove(&page);
+            }
+            drop(shard);
+            HAS_PARTIAL.clear(page);
+        }
+        return WRITTEN_EPOCHS.swap_max(page, now);
+    }
+    let mut shard = PARTS_SHARDS[parts_shard_idx(page)]
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let before = WRITTEN_EPOCHS.get(page);
+    let map = shard.get_or_insert_with(Default::default);
+    let all = map.entry(page).or_insert([before; PARTS]);
+    for (k, at) in all.iter_mut().enumerate() {
+        if parts >> k & 1 != 0 && now > *at {
+            *at = now;
+        }
+    }
+    drop(shard);
+    HAS_PARTIAL.set(page);
+    WRITTEN_EPOCHS.swap_max(page, now)
+}
 
 /// Visits the last-written asking epoch of every 64 KiB page in `[first, last)`
 /// lock-free from [`WRITTEN_EPOCHS`].
@@ -1020,7 +1084,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             shared_refused_insert(first, last);
             return None;
         }
-        WATCHED_BLOCKS.set_range(first, last);
+        if !WATCHED_BLOCKS.all(first, last) {
+            WATCHED_BLOCKS.set_range(first, last);
+            note_watched_region(first, last);
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(12, count as u64);
@@ -1043,11 +1110,111 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
+/// Confirmed `MEM_WRITE_WATCH` `VirtualAlloc` reservation intervals
+/// `(base_page, end_page)`, sorted and disjoint. Used by [`ask_once`] and
+/// [`ask_ahead`] so adjacent write-watched pieces from DIFFERENT reservations
+/// are never merged across unrelated address space (preventing wasted
+/// `GetWriteWatch` bisections and false `Askings::hold` stalls against
+/// `victory-heap-sync` / `texspk`).
+static WATCHED_REGIONS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+fn note_watched_region(first: usize, last: usize) {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if first >= last {
+        return;
+    }
+    {
+        let regs = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner());
+        let i = regs.partition_point(|&(a, _)| a <= first);
+        if i > 0 && regs[i - 1].1 >= last {
+            return;
+        }
+    }
+    // SAFETY: plain out struct filled by `VirtualQuery`.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid address probed by a just-succeeded `GetWriteWatch`.
+    let n = unsafe { VirtualQuery((first * PAGE) as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.AllocationBase.is_null() {
+        return;
+    }
+    let base = info.AllocationBase as usize;
+    let end = allocation_end(base, last * PAGE);
+    let (r_lo, r_hi) = (base / PAGE, end.div_ceil(PAGE));
+    if r_lo >= r_hi {
+        return;
+    }
+    let mut regs = WATCHED_REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    regs.retain(|&(a, b)| b <= r_lo || a >= r_hi);
+    let pos = regs.partition_point(|&(a, _)| a < r_lo);
+    regs.insert(pos, (r_lo, r_hi));
+}
+
+fn forget_watched_regions(first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    let needs = {
+        let regs = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner());
+        if regs.is_empty() {
+            return;
+        }
+        overlaps(&regs, first, last)
+    };
+    if needs {
+        let mut regs = WATCHED_REGIONS.write().unwrap_or_else(|e| e.into_inner());
+        regs.retain(|&(a, b)| b <= first || a >= last);
+    }
+}
+
+#[inline]
+fn watched_region_of(regions: &[(usize, usize)], page: usize) -> Option<(usize, usize)> {
+    let i = regions.partition_point(|&(a, _)| a <= page);
+    (i > 0 && page < regions[i - 1].1).then(|| regions[i - 1])
+}
+
+/// Whether merging `[first, last)` with the next piece `[next_first, next_last)`
+/// in `ask_once`/`ask_ahead` is safe (same reservation if known, and gap does
+/// not cross guarded/view memory).
+#[inline]
+fn can_merge_ask_run(
+    regions: &[(usize, usize)],
+    first: usize,
+    last: usize,
+    next_first: usize,
+    next_last: usize,
+    gap: usize,
+) -> bool {
+    if next_first > last + gap || last.max(next_last) - first > AHEAD_MAX {
+        return false;
+    }
+    if next_first > last && (PROTECTED.any(last, next_first) || VIEW_BLOCKS.any(last, next_first)) {
+        return false;
+    }
+    match (watched_region_of(regions, first), watched_region_of(regions, next_first)) {
+        (Some(r1), Some(r2)) => r1 == r2,
+        (Some(r1), None) => next_last <= r1.1,
+        (None, Some(r2)) => first >= r2.0,
+        (None, None) => true,
+    }
+}
+
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
-const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// range). Overridable via `VICTORY_AHEAD_GAP_MB` (default 8 MiB; 64 MiB
+/// regressed `asking the write watch` from 3.7 ms to 6.1-7.0 ms in a99a
+/// because larger spans crossed distinct `VirtualAlloc` regions and forced
+/// bisection + wider kernel page walks).
+fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_AHEAD_GAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1);
+        (mb.clamp(0, 512) << 20) / PAGE
+    })
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
@@ -1083,16 +1250,15 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     // The runs asked about: pieces close together, with the pages between
     // them, which the kernel's asking walks and resets too.
+    let gap = ahead_gap();
+    let regions = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner()).clone();
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
+        while k < pieces.len() && can_merge_ask_run(&regions, first, last, pieces[k].0, pieces[k].1, gap) {
             last = last.max(pieces[k].1);
             k += 1;
         }
@@ -1106,15 +1272,18 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         ask_run(&pieces[i..k], &mut asked, &mut written);
     }
     note_hot(&written);
-    let mut j = journal_mut();
     let now = next_asking();
-    j.ahead_asked = now;
-    j.ahead = merged(asked);
     for (page, parts) in written {
-        j.note(page, parts, now);
+        note_global_page(page, parts, now);
     }
-    AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
-    JOURNAL_COMMITTED.store(now, std::sync::atomic::Ordering::Release);
+    advance_journal_committed(now);
+    let ahead = merged(asked);
+    {
+        let mut j = journal_mut();
+        j.ahead_asked = now;
+        j.ahead = ahead;
+        AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -1290,16 +1459,15 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     pieces.sort_unstable();
     pieces.dedup();
+    let gap = ahead_gap();
+    let regions = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner()).clone();
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
+        while k < pieces.len() && can_merge_ask_run(&regions, first, last, pieces[k].0, pieces[k].1, gap) {
             last = last.max(pieces[k].1);
             k += 1;
         }
@@ -1316,18 +1484,22 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     let ahead = merged(asked);
     note_hot(&written);
+    let jw_t = prof_refresh().then(std::time::Instant::now);
+    let now = next_asking();
+    for (page, parts) in written {
+        note_global_page(page, parts, now);
+    }
+    advance_journal_committed(now);
     {
         let mut j = journal_mut();
-        let now = next_asking();
         j.ahead_asked = now;
-        for (page, parts) in written {
-            j.note(page, parts, now);
-        }
         AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
-        JOURNAL_COMMITTED.store(now, std::sync::atomic::Ordering::Release);
         j.kept = !ahead.is_empty();
         KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
         j.ahead = ahead;
+    }
+    if let Some(t) = jw_t {
+        WPROF[8].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1498,6 +1670,38 @@ pub(crate) fn ask_first(ranges: &[(usize, usize)]) -> AskedFirst {
 /// [`ask_once`] does, if none stands (the first found nothing to hold, or
 /// gave up). Whether anything was asked.
 pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
+    if !KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        ask_once(ranges);
+        return true;
+    }
+    // Fast read-only check under `journal()` before cloning `j.ahead` or
+    // taking `owned`/`refusals` locks: most `extra_ranges` from `own.list()`
+    // are either already covered by `j.ahead` or lie in guarded view memory
+    // (which `ask_rest` skips anyway).
+    let quick_hit = {
+        let j = journal();
+        if !j.kept {
+            None
+        } else {
+            Some(ranges.iter().all(|&(start, end)| {
+                if start >= end {
+                    return true;
+                }
+                let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+                ahead_contains(&j.ahead, first, last)
+                    || PROTECTED.any(first, last)
+                    || VIEW_BLOCKS.any(first, last)
+            }))
+        }
+    };
+    match quick_hit {
+        None => {
+            ask_once(ranges);
+            return true;
+        }
+        Some(true) => return false,
+        Some(false) => {}
+    }
     let held = {
         let j = journal();
         j.kept.then(|| j.ahead.clone())
@@ -1516,6 +1720,8 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         ahead_contains(&held, first, last)
             || owned_in(&owned_ranges, first, last)
+            || PROTECTED.any(first, last)
+            || VIEW_BLOCKS.any(first, last)
             || refusals(|r| r.contains(&(first, last)))
             || shared_refused_has(first, last)
     });
@@ -1588,18 +1794,18 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         ahead = merged(ahead);
     }
     note_hot(&written);
+    let now = next_asking();
+    for (page, parts) in written {
+        note_global_page(page, parts, now);
+    }
+    advance_journal_committed(now);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
     // second, copied it, and the title written it since. Under the first
     // part's number that write was older than the copy, and never copied.
-    let now = next_asking();
     j.ahead_asked = now;
-    for (page, parts) in written {
-        j.note(page, parts, now);
-    }
     AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
-    JOURNAL_COMMITTED.store(now, std::sync::atomic::Ordering::Release);
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
@@ -1626,25 +1832,26 @@ pub(crate) fn wrote(at: usize, len: usize) {
     if len == 0 || !is_kept() {
         return;
     }
+    let aliases = elsewhere(at, len);
+    let now = next_asking();
+    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+        note_global_page(page, WHOLE, now);
+    }
+    for (_, others) in aliases {
+        for other in others {
+            note_global_page(other / PAGE, WHOLE, now);
+        }
+    }
+    advance_journal_committed(now);
     let mut j = journal_mut();
     if !j.kept {
         return;
     }
-    let now = next_asking();
     // What is copied from now on counts as copied after these writes (fork
     // PR 410): answers older than the writes in them made every refresh
     // until the next asking copy the pages again.
     j.ahead_asked = now;
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.note(page, WHOLE, now);
-    }
-    for (_, others) in elsewhere(at, len) {
-        for other in others {
-            j.note(other / PAGE, WHOLE, now);
-        }
-    }
     AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
-    JOURNAL_COMMITTED.store(now, std::sync::atomic::Ordering::Release);
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other
@@ -1730,13 +1937,15 @@ fn ahead_contains(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let j = journal();
-    let of = |j: &Journal| j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
-    if ahead_contains(&j.ahead, first, last) {
-        return Some((j.ahead_asked, of(&j)));
+    let hit = {
+        let j = journal();
+        ahead_contains(&j.ahead, first, last).then_some(j.ahead_asked)
+    };
+    if let Some(asked) = hit {
+        return Some((asked, WRITTEN_EPOCHS.collect_range(first, last)));
     }
     // Its owner tells its writes: an asking of its own, with nothing asked.
-    owned(first, last).then(|| (next_asking(), of(&j)))
+    owned(first, last).then(|| (next_asking(), WRITTEN_EPOCHS.collect_range(first, last)))
 }
 
 /// Whether [`writes`] of `[start, end)` would wait for another thread's
@@ -1756,7 +1965,7 @@ pub(crate) fn would_wait(start: usize, end: usize, guarded: bool) -> bool {
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
-    writes_with_kind(start, end, guarded, |pages| pages.map(|(&p, &w)| (p, w)).collect())
+    writes_with_kind(start, end, guarded, |first, last| WRITTEN_EPOCHS.collect_range(first, last))
         .map(|(now, pages, _)| (now, pages))
 }
 
@@ -1764,7 +1973,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// so callers avoid redundant `watch::guarded(from, to)` scans.
 #[allow(dead_code)]
 pub(crate) fn writes_with_kind_pages(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>, bool)> {
-    writes_with_kind(start, end, guarded, |pages| pages.map(|(&p, &w)| (p, w)).collect())
+    writes_with_kind(start, end, guarded, |first, last| WRITTEN_EPOCHS.collect_range(first, last))
 }
 
 #[cfg(test)]
@@ -1783,7 +1992,7 @@ pub(crate) fn writes_since_with_kind(start: usize, end: usize, guarded: bool, si
         let _ = JOURNAL_COMMITTED.load(std::sync::atomic::Ordering::Acquire);
         return Some((now, WRITTEN_EPOCHS.any_after(first, last, since), via_guard));
     }
-    writes_with_kind(start, end, guarded, |mut pages| pages.any(|(_, &w)| w > since))
+    writes_with_kind(start, end, guarded, |f, l| WRITTEN_EPOCHS.any_after(f, l, since))
 }
 
 /// Like [`writes_with_kind_pages`], returning only `(now, was_guarded)` so
@@ -1794,16 +2003,13 @@ pub(crate) fn ensure_asked(start: usize, end: usize, guarded: bool) -> Option<(u
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    {
-        let j = journal();
-        if ahead_contains(&j.ahead, first, last) {
-            return Some((j.ahead_asked, PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last)));
-        }
-    }
     if HAS_OWNED.load(std::sync::atomic::Ordering::Acquire) && owned(first, last) {
         return Some((next_asking(), false));
     }
     if guarded && published(start, end) {
+        if prof_refresh() {
+            WPROF[13].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(2, 1);
@@ -1811,172 +2017,114 @@ pub(crate) fn ensure_asked(start: usize, end: usize, guarded: bool) -> Option<(u
         }
         return Some((next_asking(), true));
     }
+    if KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        let jr_t = prof_refresh().then(std::time::Instant::now);
+        let j = journal();
+        let hit = ahead_contains(&j.ahead, first, last).then_some(j.ahead_asked);
+        drop(j);
+        if let Some(t) = jr_t {
+            WPROF[7].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(asked) = hit {
+            return Some((asked, PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last)));
+        }
+    }
+    // Known view memory (`PROTECTED` or `VIEW_BLOCKS`): bypass the global
+    // `Asking::hold` mutex/condvar completely because view guards serialize
+    // per-shard via `GUARDS[shard]` and commit written epochs + `PUBLISHED`
+    // directly under each shard lock before releasing it (`guard_and_commit`).
+    let known_view = guarded && (PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last));
+    if known_view {
+        #[cfg(feature = "diagnostics")]
+        let guarding = std::time::Instant::now();
+        let now = guard_and_commit(first * PAGE, last * PAGE);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            let us = guarding.elapsed().as_micros() as u64;
+            add(C::GuardUs, us);
+            if now.is_some() {
+                add(C::Watches, 1);
+                add(C::WatchUs, us);
+                slow(us);
+            }
+        }
+        return now.map(|n| (n, true));
+    }
     let hold_t = prof_refresh().then(std::time::Instant::now);
     let _range = Asking::hold(first, last);
     if let Some(t) = hold_t {
         WPROF[6].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    {
+    if KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        let jr_t = prof_refresh().then(std::time::Instant::now);
         let j = journal();
-        if ahead_contains(&j.ahead, first, last) {
-            return Some((j.ahead_asked, PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last)));
+        let hit = ahead_contains(&j.ahead, first, last).then_some(j.ahead_asked);
+        drop(j);
+        if let Some(t) = jr_t {
+            WPROF[7].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(asked) = hit {
+            return Some((asked, PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last)));
         }
     }
-    let mut guards_asked = false;
-    let mut publishable: Vec<usize> = Vec::new();
     let refused = guarded && (PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last));
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => pages,
         None => {
-            guards_asked = true;
             if !guarded {
                 return None;
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
-            let written = guard_with_publishable(first * PAGE, last * PAGE).map(|(pages, pub_blocks)| {
-                publishable = pub_blocks;
-                pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>()
-            });
+            // Commit written epochs and `PUBLISHED` atomically under each
+            // shard lock (`guard_and_commit`), matching the `known_view` fast
+            // path above so a concurrent asker taking `known_view` after we
+            // set `PROTECTED`/`g.clean` can never observe a clean block whose
+            // write epoch has not yet reached `WRITTEN_EPOCHS`.
+            let now = guard_and_commit(first * PAGE, last * PAGE);
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
                 let us = guarding.elapsed().as_micros() as u64;
                 add(C::GuardUs, us);
-                if written.is_some() {
+                if now.is_some() {
                     add(C::Watches, 1);
                     add(C::WatchUs, us);
                     slow(us);
                 }
             }
-            written?
+            return now.map(|n| (n, true));
         }
     };
     if pages.is_empty() {
-        if guards_asked && !publishable.is_empty() {
-            publish_known(&publishable);
-        }
-        return Some((next_asking(), guards_asked));
+        return Some((next_asking(), false));
     }
     let now = {
-        let mut j = journal_mut();
+        let jw_t = prof_refresh().then(std::time::Instant::now);
         let now = next_asking();
         for &(page, parts) in &pages {
-            j.note(page, parts, now);
+            note_global_page(page, parts, now);
         }
-        JOURNAL_COMMITTED.store(now, std::sync::atomic::Ordering::Release);
+        advance_journal_committed(now);
+        if let Some(t) = jw_t {
+            WPROF[8].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         now
     };
-    if guards_asked && !publishable.is_empty() {
-        publish_known(&publishable);
-    }
-    Some((now, guards_asked))
+    Some((now, false))
 }
 
 fn writes_with_kind<T>(
     start: usize,
     end: usize,
     guarded: bool,
-    project: impl Fn(std::collections::btree_map::Range<'_, usize, u64>) -> T,
+    project: impl Fn(usize, usize) -> T,
 ) -> Option<(u64, T, bool)> {
-    // Guarding asks Windows about the pages and protects them: a lazy view
-    // is none to it yet. (Not so a view in the books alone, which is
-    // guarded there: [`use_soft_views`].)
-    if guarded && soft().is_none() {
-        materialize(start, end.saturating_sub(start));
-    }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| project(j.written.range(first..last));
-    // Asked ahead with the submission's other ranges: the journal has it
-    // (always write-watched, since `ask_ahead`/`ask_once` skip view memory).
-    let ahead = |j: &Journal| {
-        ahead_contains(&j.ahead, first, last)
-            .then(|| (j.ahead_asked, of(j), PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last)))
-    };
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
-    }
-    // Memory of ours whose owner tells its writes: the journal has them.
-    if owned(first, last) {
-        let j = journal();
-        return Some((next_asking(), of(&j), false));
-    }
-    // Read-only since an asking noted it: the bits first, then the journal.
-    if guarded && published(start, end) {
-        #[cfg(feature = "diagnostics")]
-        {
-            tally(2, 1);
-            crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
-        }
-        let j = journal();
-        return Some((next_asking(), of(&j), true));
-    }
-    // Asked, and the answer noted, with the range held: nothing else asks
-    // about any of it in between.
-    let hold_t = prof_refresh().then(std::time::Instant::now);
-    let _range = Asking::hold(first, last);
-    if let Some(t) = hold_t {
-        WPROF[6].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-    }
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
-    }
-    let mut guards_asked = false;
-    let mut publishable: Vec<usize> = Vec::new();
-    // (View memory read-only by our hand or previously confirmed as a view: the kernel would refuse.)
-    let refused = guarded && (PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last));
-    let pages = match if refused { None } else { kernel_written(first, last) } {
-        Some(pages) => pages,
-        None => {
-            guards_asked = true;
-            if !guarded {
-                return None;
-            }
-            #[cfg(feature = "diagnostics")]
-            let guarding = std::time::Instant::now();
-            let written = guard_with_publishable(first * PAGE, last * PAGE).map(|(pages, pub_blocks)| {
-                publishable = pub_blocks;
-                pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>()
-            });
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                let us = guarding.elapsed().as_micros() as u64;
-                add(C::GuardUs, us);
-                if written.is_some() {
-                    add(C::Watches, 1);
-                    add(C::WatchUs, us);
-                    slow(us);
-                }
-            }
-            written?
-        }
-    };
-    if pages.is_empty() {
-        // Nothing to note: the others may go on reading. Still publish clean
-        // blocks discovered by `guard_with_publishable` without re-locking shards.
-        if guards_asked && !publishable.is_empty() {
-            publish_known(&publishable);
-        }
-        let j = journal();
-        return Some((next_asking(), of(&j), guards_asked));
-    }
-    let answer = {
-        let mut j = journal_mut();
-        let now = next_asking();
-        for &(page, parts) in &pages {
-            j.note(page, parts, now);
-        }
-        JOURNAL_COMMITTED.store(now, std::sync::atomic::Ordering::Release);
-        (now, of(&j), guards_asked)
-    };
-    // Noted: what the guards made clean of it is known by its bits from
-    // now on, without re-locking any guard shard. (The range is still held:
-    // no other asking of any of it came between.)
-    if guards_asked && !publishable.is_empty() {
-        publish_known(&publishable);
-    }
-    Some(answer)
+    let (now, via_guard) = ensure_asked(start, end, guarded)?;
+    let _ = JOURNAL_COMMITTED.load(std::sync::atomic::Ordering::Acquire);
+    Some((now, project(first, last), via_guard))
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
@@ -2165,7 +2313,7 @@ impl Bits {
     }
 
     /// Sixty-four of them.
-    fn word(&self, word: usize) -> u64 {
+    pub(crate) fn word(&self, word: usize) -> u64 {
         self.piece(word).map_or(0, |piece| piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::SeqCst))
     }
 
@@ -2420,7 +2568,23 @@ struct ShardPending {
 
 static SHARD_PENDING: [Mutex<ShardPending>; GUARD_SHARDS] =
     [const { Mutex::new(ShardPending { opened: Vec::new(), clears: Vec::new() }) }; GUARD_SHARDS];
-static SHARD_TO_SETTLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHARD_TO_SETTLE: [std::sync::atomic::AtomicU64; GUARD_SHARD_WORDS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; GUARD_SHARD_WORDS];
+
+#[inline]
+fn mark_shard_to_settle(shard: usize) {
+    SHARD_TO_SETTLE[shard >> 6].fetch_or(1u64 << (shard & 63), std::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline]
+fn shard_needs_settle(shard: usize) -> bool {
+    SHARD_TO_SETTLE[shard >> 6].load(std::sync::atomic::Ordering::SeqCst) & (1u64 << (shard & 63)) != 0
+}
+
+#[inline]
+fn clear_shard_to_settle(shard: usize) {
+    SHARD_TO_SETTLE[shard >> 6].fetch_and(!(1u64 << (shard & 63)), std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Held by every test that maps, guards or asks about views of its own: the
 /// guards, the views and the askings are global, so tests beside each other
@@ -2439,6 +2603,14 @@ pub(crate) fn one_view_test() -> ViewTest {
     let held = ONE.lock().unwrap_or_else(|e| e.into_inner());
     VIEW_TEST_HELD.set(true);
     ViewTest(Some(held))
+}
+
+/// Serializes unit tests that drive the global `ask_once` / `ask_once_end`
+/// submission window (`JOURNAL.ahead` / `KEPT`) across `watch` and `host`.
+#[cfg(test)]
+pub(crate) fn one_submission_test() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -2472,7 +2644,7 @@ static FAULTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::A
 /// again (another thread is opening it, every view is to be opened, or its
 /// protection could not be changed).
 fn open_unlocked(block: usize) -> bool {
-    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    use std::sync::atomic::Ordering::Relaxed;
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -2521,13 +2693,13 @@ fn open_unlocked(block: usize) -> bool {
         let os = guard_shard(other);
         let mut p = SHARD_PENDING[os].lock().unwrap_or_else(|e| e.into_inner());
         p.clears.push((other, took));
-        SHARD_TO_SETTLE.fetch_or(1u64 << os, SeqCst);
+        mark_shard_to_settle(os);
     }
     {
         let bs = guard_shard(block);
         let mut p = SHARD_PENDING[bs].lock().unwrap_or_else(|e| e.into_inner());
         p.opened.push(Opened { block, at, had_others, hot: hot(), took });
-        SHARD_TO_SETTLE.fetch_or(1u64 << bs, SeqCst);
+        mark_shard_to_settle(bs);
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -2546,16 +2718,14 @@ fn open_unlocked(block: usize) -> bool {
 /// their lock ([`open_unlocked`]) and any alias clean-invalidations targeting
 /// `shard`. Called by [`guard_lock`] before returning the shard's lock.
 fn settle_shard(shard: usize, g: &mut Guards) {
-    use std::sync::atomic::Ordering::SeqCst;
-    let bit = 1u64 << shard;
-    if SHARD_TO_SETTLE.load(SeqCst) & bit == 0 {
+    if !shard_needs_settle(shard) {
         return;
     }
     let (opened, clears) = {
         let mut p = SHARD_PENDING[shard].lock().unwrap_or_else(|e| e.into_inner());
         let o = std::mem::take(&mut p.opened);
         let c = std::mem::take(&mut p.clears);
-        SHARD_TO_SETTLE.fetch_and(!bit, SeqCst);
+        clear_shard_to_settle(shard);
         (o, c)
     };
     for (other, took) in clears {
@@ -2571,7 +2741,8 @@ fn settle_shard(shard: usize, g: &mut Guards) {
             OPENING.clear(block);
             continue;
         }
-        if g.aliased.contains(block) {
+        let was_aliased = g.aliased.contains(block);
+        if was_aliased {
             if !had_others {
                 // Guarded with its other views after the fault looked: queue
                 // clean-invalidations onto each alias's shard without taking
@@ -2589,7 +2760,7 @@ fn settle_shard(shard: usize, g: &mut Guards) {
                         TOLD.set(other);
                         let mut p = SHARD_PENDING[os].lock().unwrap_or_else(|e| e.into_inner());
                         p.clears.push((other, true));
-                        SHARD_TO_SETTLE.fetch_or(1u64 << os, SeqCst);
+                        mark_shard_to_settle(os);
                     }
                 }
             }
@@ -2725,32 +2896,6 @@ pub(crate) fn opened_for_writing(at: usize) {
     }
 }
 
-/// Publishes blocks that [`guard_with_publishable`] made clean or held, after
-/// their writes are in the journal, verifying under each touched shard's lock
-/// that no concurrent fault or remap invalidated the block in between.
-fn publish_known(pages: &[usize]) {
-    let mut i = 0;
-    while i < pages.len() {
-        let s = guard_shard(pages[i]);
-        let start = i;
-        while i < pages.len() && guard_shard(pages[i]) == s {
-            i += 1;
-        }
-        let g = guard_lock(s);
-        for &page in &pages[start..i] {
-            if (g.clean.contains(page) || g.held.contains(page))
-                && !BESIDE.any(page, page + 1)
-                && !unsettled(page, page + 1)
-            {
-                PUBLISHED.set(page);
-                if BESIDE.any(page, page + 1) || unsettled(page, page + 1) {
-                    PUBLISHED.clear(page);
-                }
-            }
-        }
-    }
-}
-
 /// Whether `block` lies in a placeholder: a reservation in which pages come
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
@@ -2865,6 +3010,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     VIEW_BLOCKS.clear_all(first, last);
     WATCHED_BLOCKS.clear_all(first, last);
+    forget_watched_regions(first, last);
     let mut cur = first;
     while cur < last {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
@@ -2961,18 +3107,73 @@ pub(crate) fn prof_refresh() -> bool {
 
 /// Lightweight release-mode breakdown when `VICTORY_PROF_REFRESH=1`:
 /// 0: guard calls, 1: guards_timed ns, 2: protect ns, 3: kernel refused,
-/// 4: kernel ok calls, 5: kernel ok ns, 6: Asking::hold ns, 7: soft_runs+is_view ns.
-static WPROF: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// 4: kernel ok calls, 5: kernel ok ns, 6: Asking::hold ns,
+/// 7: journal_read ns, 8: journal_write ns, 9: unsure_vq ns,
+/// 10: prot_cover ns, 11: publish_known ns, 12: unsure_calls, 13: pub_hit.
+static WPROF: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+/// Fine-grained breakdown of `cover_in_shard` (`VICTORY_PROF_REFRESH=1`):
+/// 0: aliased blocks visited, 1: alias VirtualProtect calls, 2: alias VirtualProtect ns,
+/// 3: cross-shard deferred blocks, 4: blocks left non-clean (failed cover),
+/// 5: alias blocks sent to VirtualProtect that were recently fault-opened (<100 ms).
+static PCOV_PROF: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
-pub(crate) fn wprof_take() -> [u64; 8] {
+pub(crate) fn wprof_take() -> [u64; 14] {
     std::array::from_fn(|i| WPROF[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
-/// 64 independent guard shards, one per 4 MiB stripe (`64 * 64 KiB` = 1 `u64`
-/// bitmap word). Multi-shard operations always lock in strictly ascending shard
-/// order via [`GuardSet`], guaranteeing deadlock freedom.
-const GUARD_SHARDS: usize = 64;
+pub(crate) fn pcov_prof_take() -> [u64; 6] {
+    std::array::from_fn(|i| PCOV_PROF[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// 256 independent guard shards, one per 4 MiB stripe (`64 * 64 KiB` = 1 `u64`
+/// bitmap word, wrapping every 1 GiB instead of 256 MiB to cut cross-heap shard
+/// collisions by 4x). Multi-shard operations always lock in strictly ascending
+/// shard order via [`GuardSet`], guaranteeing deadlock freedom.
+const GUARD_SHARDS: usize = 256;
+const GUARD_SHARD_WORDS: usize = GUARD_SHARDS / 64;
 const STRIPE_SHIFT: usize = 6;
+
+#[derive(Clone, Copy, Default)]
+struct ShardMask([u64; GUARD_SHARD_WORDS]);
+
+impl ShardMask {
+    const EMPTY: Self = Self([0; GUARD_SHARD_WORDS]);
+    const ALL: Self = Self([u64::MAX; GUARD_SHARD_WORDS]);
+
+    #[inline]
+    fn set(&mut self, shard: usize) {
+        self.0[shard >> 6] |= 1u64 << (shard & 63);
+    }
+
+    #[inline]
+    fn contains(&self, shard: usize) -> bool {
+        (self.0[shard >> 6] >> (shard & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn union_with(&mut self, other: Self) {
+        for i in 0..GUARD_SHARD_WORDS {
+            self.0[i] |= other.0[i];
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+
+    #[inline]
+    fn for_each(self, mut f: impl FnMut(usize)) {
+        for (wi, mut bits) in self.0.into_iter().enumerate() {
+            let base = wi << 6;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                f(base + b);
+            }
+        }
+    }
+}
 
 #[inline]
 fn guard_shard(block: usize) -> usize {
@@ -2980,18 +3181,18 @@ fn guard_shard(block: usize) -> usize {
 }
 
 #[inline]
-fn shard_mask(first: usize, last: usize) -> u64 {
+fn shard_mask(first: usize, last: usize) -> ShardMask {
     if first >= last {
-        return 0;
+        return ShardMask::EMPTY;
     }
     let w0 = first >> STRIPE_SHIFT;
     let w1 = (last - 1) >> STRIPE_SHIFT;
     if w1 - w0 >= GUARD_SHARDS - 1 {
-        return u64::MAX;
+        return ShardMask::ALL;
     }
-    let mut mask = 0u64;
+    let mut mask = ShardMask::EMPTY;
     for w in w0..=w1 {
-        mask |= 1u64 << (w & (GUARD_SHARDS - 1));
+        mask.set(w & (GUARD_SHARDS - 1));
     }
     mask
 }
@@ -3030,37 +3231,37 @@ fn guard_lock_timed(shard: usize) -> std::sync::MutexGuard<'static, Guards> {
     g
 }
 
-/// Ordered multi-shard guard lock set (`mask` bits locked strictly 0..64).
+/// Ordered multi-shard guard lock set (`mask` bits locked strictly 0..256).
 struct GuardSet {
-    mask: u64,
-    guards: [Option<std::sync::MutexGuard<'static, Guards>>; GUARD_SHARDS],
+    mask: ShardMask,
+    guards: Vec<(usize, std::sync::MutexGuard<'static, Guards>)>,
 }
 
 impl GuardSet {
-    fn lock(mask: u64, timed: bool) -> GuardSet {
-        let mut guards: [Option<std::sync::MutexGuard<'static, Guards>>; GUARD_SHARDS] = [const { None }; GUARD_SHARDS];
-        let mut bits = mask;
-        while bits != 0 {
-            let s = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            guards[s] = Some(if timed { guard_lock_timed(s) } else { guard_lock(s) });
-        }
+    fn lock(mask: ShardMask, timed: bool) -> GuardSet {
+        let count: usize = mask.0.iter().map(|w| w.count_ones() as usize).sum();
+        let mut guards = Vec::with_capacity(count);
+        mask.for_each(|s| {
+            guards.push((s, if timed { guard_lock_timed(s) } else { guard_lock(s) }));
+        });
         GuardSet { mask, guards }
     }
 
     #[inline]
     fn has(&self, shard: usize) -> bool {
-        (self.mask >> shard) & 1 != 0
+        self.mask.contains(shard)
     }
 
     #[inline]
     fn shard(&self, shard: usize) -> &Guards {
-        self.guards[shard].as_deref().expect("guard shard locked")
+        let i = self.guards.binary_search_by_key(&shard, |&(s, _)| s).expect("guard shard locked");
+        &self.guards[i].1
     }
 
     #[inline]
     fn shard_mut(&mut self, shard: usize) -> &mut Guards {
-        self.guards[shard].as_deref_mut().expect("guard shard locked")
+        let i = self.guards.binary_search_by_key(&shard, |&(s, _)| s).expect("guard shard locked");
+        &mut self.guards[i].1
     }
 
     #[cfg(test)]
@@ -3089,7 +3290,7 @@ impl Blocks {
         Blocks(BTreeMap::new())
     }
 
-    fn word(&self, word: usize) -> u64 {
+    pub(crate) fn word(&self, word: usize) -> u64 {
         self.0.get(&(word / Blocks::WORDS)).map_or(0, |piece| piece[word % Blocks::WORDS])
     }
 
@@ -3334,6 +3535,22 @@ impl Guards {
         self.opened.get(&block).is_some_and(|&(at, hot)| at.elapsed() < rest.max(hot))
     }
 
+    /// Records a temporary rest window on `block` (e.g. when `VirtualProtect`
+    /// fails on an unmapped/foreign alias) so subsequent submissions skip
+    /// repeated failing syscalls while still conservatively treating the
+    /// parent block as dirty.
+    fn rest_for(&mut self, block: usize, duration: std::time::Duration) {
+        const MANY: usize = 1 << 11;
+        if self.opened.len() >= MANY {
+            let floor = std::time::Duration::from_millis(50);
+            self.opened.retain(|_, (at, hot)| at.elapsed() < (*hot).max(floor));
+            if self.opened.len() >= MANY {
+                self.opened.clear();
+            }
+        }
+        self.opened.insert(block, (std::time::Instant::now(), duration));
+    }
+
     /// A write fault opened `block`.
     fn opened(&mut self, block: usize) {
         self.opened_at(block, std::time::Instant::now(), hot());
@@ -3344,7 +3561,8 @@ impl Guards {
     fn opened_at(&mut self, block: usize, at: std::time::Instant, hot: Option<std::time::Duration>) {
         const MANY: usize = 1 << 11;
         if self.opened.len() >= MANY {
-            self.opened.retain(|_, (at, hot)| at.elapsed() < (*hot).max(std::time::Duration::from_millis(50)));
+            let floor = std::time::Duration::from_millis(50);
+            self.opened.retain(|_, (at, hot)| at.elapsed() < (*hot).max(floor));
             if self.opened.len() >= MANY {
                 self.opened.clear();
             }
@@ -3363,8 +3581,10 @@ impl Guards {
     /// `block`'s page is guarded together with its other views ([`ALIASED`]
     /// first).
     fn alias(&mut self, block: usize) {
-        ALIASED.set(block);
-        self.aliased.insert(block);
+        if !self.aliased.contains(block) {
+            ALIASED.set(block);
+            self.aliased.insert(block);
+        }
     }
 
     fn unalias(&mut self, block: usize) {
@@ -3452,23 +3672,81 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
         }
     }
     let mut before = Vec::with_capacity(blocks.len());
-    let noted = {
-        let mut j = journal_mut();
-        let now = next_asking();
-        for (block, parts) in blocks {
-            before.push((block, j.note(block, parts, now)));
+    let noted = next_asking();
+    for (block, parts) in blocks {
+        before.push((block, note_global_page(block, parts, noted)));
+    }
+    for (_, others) in &elsewhere {
+        for &other in others {
+            note_global_page(other / PAGE, WHOLE, noted);
         }
-        for (_, others) in &elsewhere {
-            for &other in others {
-                j.note(other / PAGE, WHOLE, now);
-            }
-        }
-        JOURNAL_COMMITTED.store(now, std::sync::atomic::Ordering::Release);
-        now
-    };
+    }
+    advance_journal_committed(noted);
     // A placed texture there changes with no descriptor written.
     let aliases = elsewhere.into_iter().flat_map(|(_, others)| others).map(|other| (other, BLOCK));
     crate::descriptor::host::remapped_ranges(spans.iter().copied().chain(aliases));
+    (noted, before)
+}
+
+/// Batched counterpart of [`landed_beside`] + [`landed_direct`] that records
+/// both beside-guard and direct-title landings under a single `JOURNAL` write
+/// lock and a single `remapped_ranges` call.
+pub(crate) fn landed_batch(
+    beside_pages: &[usize],
+    beside_spans: &[(usize, usize)],
+    direct_pages: &[usize],
+    direct_spans: &[(usize, usize)],
+) -> (u64, Vec<(usize, u64)>) {
+    let beside_else = if beside_spans.is_empty() {
+        Vec::new()
+    } else {
+        elsewhere_in(beside_spans.iter().copied())
+    };
+    let direct_else = if direct_spans.is_empty() {
+        Vec::new()
+    } else {
+        elsewhere_in(direct_spans.iter().copied())
+    };
+    let fold_pages = |pages: &[usize], cap: usize| -> Vec<(usize, u16)> {
+        let mut blocks: Vec<(usize, u16)> = Vec::with_capacity(cap);
+        for &page in pages {
+            let (block, part) = (page / PARTS, 1u16 << (page % PARTS));
+            match blocks.last_mut() {
+                Some((last, parts)) if *last == block => *parts |= part,
+                _ => blocks.push((block, part)),
+            }
+        }
+        blocks
+    };
+    let b_blocks = fold_pages(beside_pages, beside_spans.len());
+    let d_blocks = fold_pages(direct_pages, direct_spans.len());
+    let mut before = Vec::with_capacity(b_blocks.len());
+    let noted = next_asking();
+    for (block, parts) in b_blocks {
+        before.push((block, note_global_page(block, parts, noted)));
+    }
+    for (_, others) in &beside_else {
+        for &other in others {
+            note_global_page(other / PAGE, WHOLE, noted);
+        }
+    }
+    for (block, parts) in d_blocks {
+        note_global_page(block, parts, noted);
+    }
+    for (_, others) in &direct_else {
+        for &other in others {
+            note_global_page(other / PAGE, WHOLE, noted);
+        }
+    }
+    advance_journal_committed(noted);
+    let b_aliases = beside_else.into_iter().flat_map(|(_, others)| others).map(|other| (other, BLOCK));
+    crate::descriptor::host::remapped_ranges(
+        beside_spans
+            .iter()
+            .copied()
+            .chain(b_aliases)
+            .chain(direct_spans.iter().copied()),
+    );
     (noted, before)
 }
 
@@ -3498,17 +3776,16 @@ pub(crate) fn landed_direct(pages: &[usize], spans: &[(usize, usize)]) {
             _ => blocks.push((block, part)),
         }
     }
-    let mut j = journal_mut();
     let now = next_asking();
     for (block, parts) in blocks {
-        j.note(block, parts, now);
+        note_global_page(block, parts, now);
     }
     for (_, others) in &elsewhere {
         for &other in others {
-            j.note(other / PAGE, WHOLE, now);
+            note_global_page(other / PAGE, WHOLE, now);
         }
     }
-    JOURNAL_COMMITTED.store(now, std::sync::atomic::Ordering::Release);
+    advance_journal_committed(now);
 }
 
 /// Range counterpart of [`landed_direct`] for non-`land` direct-title
@@ -3523,7 +3800,6 @@ pub(crate) fn landed_direct_range(at: usize, len: usize) {
     let first_block = first_4k / PARTS;
     let last_block = last_4k.div_ceil(PARTS);
     let elsewhere = elsewhere(at, len);
-    let mut j = journal_mut();
     let now = next_asking();
     for block in first_block..last_block {
         let b_lo = block * PARTS;
@@ -3538,14 +3814,14 @@ pub(crate) fn landed_direct_range(at: usize, len: usize) {
             }
             m
         };
-        j.note(block, parts, now);
+        note_global_page(block, parts, now);
     }
     for (_, others) in &elsewhere {
         for &other in others {
-            j.note(other / PAGE, WHOLE, now);
+            note_global_page(other / PAGE, WHOLE, now);
         }
     }
-    JOURNAL_COMMITTED.store(now, std::sync::atomic::Ordering::Release);
+    advance_journal_committed(now);
 }
 
 /// Whether every write of the title's to 64 KiB block `block` so far is in
@@ -3559,13 +3835,311 @@ pub(crate) fn block_published(block: usize) -> bool {
 /// before the caller copies them. `None` if the memory is not a view.
 #[cfg(test)]
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
-    guard_with_publishable(start, end).map(|(written, _)| written)
+    guard_inner(start, end, false).map(|(written, _, _)| written)
 }
 
-/// Like [`guard`], additionally returning the subset of blocks in `[start, end)`
-/// that became `clean` or `held` during this call and can be published into
-/// [`PUBLISHED`] once the journal notes `written`, without re-locking any shard.
-fn guard_with_publishable(start: usize, end: usize) -> Option<(Vec<usize>, Vec<usize>)> {
+/// Lock-free-of-`Asking::hold` view guard path: updates `WRITTEN_EPOCHS` and
+/// sets `PUBLISHED` while holding each shard's `GUARDS[s]` mutex, guaranteeing
+/// linearizability with concurrent view readers without touching the global
+/// `ASKING` mutex or doing a second shard-lock pass.
+fn guard_and_commit(start: usize, end: usize) -> Option<u64> {
+    guard_inner(start, end, true).map(|(_, _, now)| now)
+}
+
+#[derive(Default)]
+struct AliasScratch {
+    need_same: Vec<(usize, usize)>,
+    to_vp: Vec<usize>,
+}
+
+/// Processes one 4 MiB stripe `(w, cur, to)` of a view guard pass.
+/// Returns `(was_clean, shard_committed_epoch)`.
+#[allow(clippy::too_many_arguments)]
+fn guard_stripe(
+    w: usize,
+    cur: usize,
+    to: usize,
+    rest: std::time::Duration,
+    commit_inline: bool,
+    need: &mut Vec<usize>,
+    deferred_aliases: &mut Vec<(usize, Vec<usize>)>,
+    alias_scratch: &mut AliasScratch,
+    all_written: &mut Vec<usize>,
+    all_publishable: &mut Vec<usize>,
+) -> (bool, u64) {
+    let word_base = w << STRIPE_SHIFT;
+    let stripe_mask = in_word(word_base, cur, to);
+    // Lock-free skip for already-published, quiet stripes.
+    let beside_w = BESIDE.word(w) & stripe_mask;
+    let unsettled_w = (OPENING.word(w) | TOLD.word(w)) & stripe_mask;
+    if (PUBLISHED.word(w) & stripe_mask) == stripe_mask
+        && beside_w == 0
+        && unsettled_w == 0
+    {
+        return (true, 0);
+    }
+    let s = guard_shard(cur);
+    let mut g = guard_lock_timed(s);
+    let mut clean_w = g.clean.word(w) & stripe_mask;
+    let beside_w = BESIDE.word(w) & stripe_mask;
+    let unsettled_w = (OPENING.word(w) | TOLD.word(w)) & stripe_mask;
+    if clean_w == stripe_mask && beside_w == 0 && unsettled_w == 0 {
+        let missing = clean_w & !PUBLISHED.word(w);
+        if missing != 0 {
+            for bit in BitsOf(missing) {
+                let block = word_base + bit;
+                PUBLISHED.set(block);
+                if BESIDE.any(block, block + 1) || unsettled(block, block + 1) {
+                    PUBLISHED.clear(block);
+                }
+            }
+        }
+        return (true, 0);
+    }
+    let mut absent_w = g.absent.word(w) & stripe_mask;
+    let unsure_w = if absent_w != 0 { absent_w & !g.held.word(w) } else { 0 };
+    if unsure_w != 0 {
+        drop(g);
+        let uv_t = prof_refresh().then(std::time::Instant::now);
+        let mut came: Vec<(usize, bool)> = Vec::new();
+        let mut uncommitted_until = cur;
+        for bit in BitsOf(unsure_w) {
+            let block = word_base + bit;
+            if block >= uncommitted_until {
+                uncommitted_until = uncommitted_end(block);
+                #[cfg(feature = "diagnostics")]
+                tally(9, 1);
+            }
+            if block >= uncommitted_until {
+                came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+            }
+        }
+        if let Some(t) = uv_t {
+            WPROF[9].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            WPROF[12].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        g = guard_lock_timed(s);
+        for &(block, view) in &came {
+            if g.absent.remove(block) && !view {
+                g.foreign.insert(block);
+                VIEW_BLOCKS.clear(block);
+            }
+        }
+        clean_w = g.clean.word(w) & stripe_mask;
+        absent_w = g.absent.word(w) & stripe_mask;
+    }
+    let beside_w = BESIDE.word(w) & stripe_mask;
+    let unsettled_w = (OPENING.word(w) | TOLD.word(w)) & stripe_mask;
+    let known_w = ((clean_w & !beside_w) | absent_w) & !unsettled_w;
+    let written_w = stripe_mask & !known_w;
+    let mut pub_w = ((clean_w & !beside_w) | (absent_w & g.held.word(w))) & !unsettled_w & !PUBLISHED.word(w);
+    if written_w == 0 {
+        if pub_w != 0 {
+            for bit in BitsOf(pub_w) {
+                let block = word_base + bit;
+                PUBLISHED.set(block);
+                if BESIDE.any(block, block + 1) || unsettled(block, block + 1) {
+                    PUBLISHED.clear(block);
+                }
+            }
+        }
+        return (false, 0);
+    }
+    let prot_w = g.protected.word(w);
+    need.clear();
+    deferred_aliases.clear();
+    let mut need_mask = 0u64;
+    let mut prot_cover_mask = 0u64;
+    for bit in BitsOf(written_w) {
+        let block = word_base + bit;
+        if (unsettled_w >> bit) & 1 != 0 || unsettled(block, block + 1) {
+            continue;
+        }
+        if BESIDE.take(block) {
+            put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        if (prot_w >> bit) & 1 != 0 {
+            if g.clean.contains(block) {
+                pub_w |= 1u64 << bit;
+                continue;
+            }
+            g.clean.insert(block);
+            prot_cover_mask |= 1u64 << bit;
+        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+            need.push(block);
+            need_mask |= 1u64 << bit;
+        }
+    }
+    if prot_cover_mask != 0 {
+        let aliased_mask = prot_cover_mask & crate::inplace::aliased_word(w);
+        if aliased_mask != 0 {
+            let pc_t = prof_refresh().then(std::time::Instant::now);
+            cover_in_shard_mask(&mut g, s, word_base, aliased_mask, deferred_aliases, alias_scratch);
+            if let Some(t) = pc_t {
+                WPROF[10].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        pub_w |= g.clean.word(w) & prot_cover_mask;
+    }
+    if !need.is_empty() {
+        let soft = soft_runs(cur * BLOCK, (to - cur) * BLOCK);
+        protect_needed_in_shard(&mut g, s, need, &soft, deferred_aliases);
+        pub_w |= (g.clean.word(w) | g.held.word(w)) & need_mask;
+    }
+    let mut committed = 0u64;
+    if commit_inline {
+        let jw_t = prof_refresh().then(std::time::Instant::now);
+        let shard_now = next_asking();
+        for bit in BitsOf(written_w) {
+            note_global_page(word_base + bit, WHOLE, shard_now);
+        }
+        advance_journal_committed(shard_now);
+        committed = shard_now;
+        if let Some(t) = jw_t {
+            WPROF[8].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        if pub_w != 0 {
+            for bit in BitsOf(pub_w) {
+                let block = word_base + bit;
+                if (g.clean.contains(block) || (g.absent.contains(block) && g.held.contains(block)))
+                    && !BESIDE.any(block, block + 1)
+                    && !unsettled(block, block + 1)
+                {
+                    PUBLISHED.set(block);
+                    if BESIDE.any(block, block + 1) || unsettled(block, block + 1) {
+                        PUBLISHED.clear(block);
+                    }
+                }
+            }
+        }
+    } else if pub_w != 0 {
+        all_publishable.extend(BitsOf(pub_w).map(|bit| word_base + bit));
+    }
+    drop(g);
+    if !deferred_aliases.is_empty() {
+        // Protect each alias shard independently (one shard lock at a time,
+        // avoiding multi-shard `GuardSet::lock` convoys across `VirtualProtect`
+        // syscalls), then re-lock only shard `s` to verify coverage via SeqCst
+        // `PROTECTED`/`ALIASED`/`OPENING`/`TOLD`/`BESIDE` bits.
+        let rest_dur = rest;
+        let prof = prof_refresh();
+        let mut by_shard: Vec<(usize, usize)> = Vec::new();
+        for (_, others) in deferred_aliases.iter() {
+            for &other in others {
+                let ob = other / BLOCK;
+                by_shard.push((guard_shard(ob), ob));
+            }
+        }
+        by_shard.sort_unstable();
+        by_shard.dedup();
+        let mut shard_vp: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < by_shard.len() {
+            let sh = by_shard[i].0;
+            let chunk_start = i;
+            while i < by_shard.len() && by_shard[i].0 == sh {
+                i += 1;
+            }
+            shard_vp.clear();
+            let mut gs = guard_lock_timed(sh);
+            for &(_, ob) in &by_shard[chunk_start..i] {
+                gs.alias(ob);
+                if !OPENING.any(ob, ob + 1)
+                    && !gs.protected.contains(ob)
+                    && !gs.left_alone(ob)
+                    && !gs.rests(ob, rest_dur)
+                {
+                    if soft_block(ob) {
+                        PROTECTED.set(ob);
+                        gs.protected.insert(ob);
+                        SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        if prof
+                            && gs
+                                .opened
+                                .get(&ob)
+                                .is_some_and(|&(at, _)| at.elapsed() < std::time::Duration::from_millis(100))
+                        {
+                            PCOV_PROF[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        shard_vp.push(ob);
+                    }
+                }
+            }
+            let mut j = 0;
+            while j < shard_vp.len() {
+                let run_lo = shard_vp[j];
+                let mut run_hi = run_lo + 1;
+                j += 1;
+                while j < shard_vp.len() && shard_vp[j] == run_hi {
+                    run_hi += 1;
+                    j += 1;
+                }
+                protect_alias_run(&mut gs, run_lo, run_hi, prof);
+            }
+        }
+        let mut g = guard_lock_timed(s);
+        let mut deferred_clean: Vec<usize> = Vec::new();
+        for (block, others) in deferred_aliases.drain(..) {
+            if !g.protected.contains(block)
+                || unsettled(block, block + 1)
+                || BESIDE.any(block, block + 1)
+            {
+                continue;
+            }
+            let covered = others.iter().all(|&other| {
+                let ob = other / BLOCK;
+                if guard_shard(ob) == s {
+                    !OPENING.any(ob, ob + 1)
+                        && g.protected.contains(ob)
+                        && g.aliased.contains(ob)
+                } else {
+                    !OPENING.any(ob, ob + 1)
+                        && PROTECTED.any(ob, ob + 1)
+                        && ALIASED.any(ob, ob + 1)
+                }
+            }) && !unsettled(block, block + 1)
+                && !BESIDE.any(block, block + 1);
+            if covered {
+                deferred_clean.push(block);
+            }
+        }
+        if !deferred_clean.is_empty() {
+            if commit_inline {
+                // Any write through an alias before `protect_alias_run` completed
+                // happened after the initial `shard_now` above; record a fresh
+                // asking epoch AFTER all aliases are confirmed read-only and
+                // BEFORE marking `block` clean/published.
+                let deferred_now = next_asking();
+                for &block in &deferred_clean {
+                    note_global_page(block, WHOLE, deferred_now);
+                }
+                advance_journal_committed(deferred_now);
+                committed = committed.max(deferred_now);
+                for &block in &deferred_clean {
+                    g.clean.insert(block);
+                    if !BESIDE.any(block, block + 1) && !unsettled(block, block + 1) {
+                        PUBLISHED.set(block);
+                        if BESIDE.any(block, block + 1) || unsettled(block, block + 1) {
+                            PUBLISHED.clear(block);
+                        }
+                    }
+                }
+            } else {
+                for &block in &deferred_clean {
+                    g.clean.insert(block);
+                    all_publishable.push(block);
+                }
+            }
+        }
+    }
+    if !commit_inline {
+        all_written.extend(BitsOf(written_w).map(|bit| word_base + bit));
+    }
+    (false, committed)
+}
+
+fn guard_inner(start: usize, end: usize, commit_inline: bool) -> Option<(Vec<usize>, Vec<usize>, u64)> {
     if prof_refresh() {
         WPROF[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -3576,147 +4150,46 @@ fn guard_with_publishable(start: usize, end: usize) -> Option<(Vec<usize>, Vec<u
         || VIEW_BLOCKS.any(first, first + 1)
         || {
             let g = guard_lock_timed(guard_shard(first));
-            g.protected.contains(first) || g.absent.contains(first)
+            let hit = g.protected.contains(first) || g.absent.contains(first);
+            if hit {
+                VIEW_BLOCKS.set(first);
+            }
+            hit
         };
-    if !known && !is_view(start, end) {
-        return None;
+    if !known {
+        if !is_view(start, end) {
+            return None;
+        }
+        VIEW_BLOCKS.set(first);
     }
     install();
     let rest = rest();
     let mut all_written = Vec::new();
     let mut all_publishable = Vec::new();
+    let mut max_committed = 0u64;
     let mut all_clean = true;
     let mut cur = first;
     let mut need: Vec<usize> = Vec::new();
     let mut deferred_aliases: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut alias_scratch = AliasScratch::default();
     while cur < last {
         let w = cur >> STRIPE_SHIFT;
         let word_base = w << STRIPE_SHIFT;
         let to = (word_base + 64).min(last);
-        let stripe_mask = in_word(word_base, cur, to);
-        // Lock-free skip for already-published, quiet stripes.
-        let beside_w = BESIDE.word(w) & stripe_mask;
-        let unsettled_w = (OPENING.word(w) | TOLD.word(w)) & stripe_mask;
-        if (PUBLISHED.word(w) & stripe_mask) == stripe_mask
-            && beside_w == 0
-            && unsettled_w == 0
-        {
-            cur = to;
-            continue;
-        }
-        let s = guard_shard(cur);
-        let mut g = guard_lock_timed(s);
-        let mut clean_w = g.clean.word(w) & stripe_mask;
-        let beside_w = BESIDE.word(w) & stripe_mask;
-        let unsettled_w = (OPENING.word(w) | TOLD.word(w)) & stripe_mask;
-        if clean_w == stripe_mask && beside_w == 0 && unsettled_w == 0 {
-            let missing = clean_w & !PUBLISHED.word(w);
-            if missing != 0 {
-                all_publishable.extend(BitsOf(missing).map(|bit| word_base + bit));
-            }
-            cur = to;
-            continue;
-        }
-        all_clean = false;
-        let mut absent_w = g.absent.word(w) & stripe_mask;
-        let unsure_w = if absent_w != 0 { absent_w & !g.held.word(w) } else { 0 };
-        if unsure_w != 0 {
-            drop(g);
-            let mut came: Vec<(usize, bool)> = Vec::new();
-            let mut uncommitted_until = cur;
-            for bit in BitsOf(unsure_w) {
-                let block = word_base + bit;
-                if block >= uncommitted_until {
-                    uncommitted_until = uncommitted_end(block);
-                    #[cfg(feature = "diagnostics")]
-                    tally(9, 1);
-                }
-                if block >= uncommitted_until {
-                    came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
-                }
-            }
-            g = guard_lock_timed(s);
-            for &(block, view) in &came {
-                if g.absent.remove(block) && !view {
-                    g.foreign.insert(block);
-                    VIEW_BLOCKS.clear(block);
-                }
-            }
-            clean_w = g.clean.word(w) & stripe_mask;
-            absent_w = g.absent.word(w) & stripe_mask;
-        }
-        let beside_w = BESIDE.word(w) & stripe_mask;
-        let unsettled_w = (OPENING.word(w) | TOLD.word(w)) & stripe_mask;
-        let known_w = ((clean_w & !beside_w) | absent_w) & !unsettled_w;
-        let written_w = stripe_mask & !known_w;
-        let mut pub_w = ((clean_w & !beside_w) | (absent_w & g.held.word(w))) & !unsettled_w & !PUBLISHED.word(w);
-        if written_w == 0 {
-            if pub_w != 0 {
-                all_publishable.extend(BitsOf(pub_w).map(|bit| word_base + bit));
-            }
-            cur = to;
-            continue;
-        }
-        let prot_w = g.protected.word(w);
-        need.clear();
-        deferred_aliases.clear();
-        let mut need_mask = 0u64;
-        for bit in BitsOf(written_w) {
-            let block = word_base + bit;
-            if (unsettled_w >> bit) & 1 != 0 || unsettled(block, block + 1) {
-                continue;
-            }
-            if BESIDE.take(block) {
-                put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
-            }
-            if (prot_w >> bit) & 1 != 0 {
-                if g.clean.contains(block) {
-                    pub_w |= 1u64 << bit;
-                    continue;
-                }
-                if cover_in_shard(&mut g, s, block, block + 1, &mut deferred_aliases) {
-                    g.clean.insert(block);
-                    pub_w |= 1u64 << bit;
-                }
-            } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
-                need.push(block);
-                need_mask |= 1u64 << bit;
-            }
-        }
-        if !need.is_empty() {
-            // Read under the shard lock ONLY when actually protecting new blocks.
-            let soft = soft_runs(cur * BLOCK, (to - cur) * BLOCK);
-            protect_needed_in_shard(&mut g, s, &need, &soft, &mut deferred_aliases);
-            pub_w |= (g.clean.word(w) | g.held.word(w)) & need_mask;
-        }
-        if pub_w != 0 {
-            all_publishable.extend(BitsOf(pub_w).map(|bit| word_base + bit));
-        }
-        drop(g);
-        if !deferred_aliases.is_empty() {
-            let mut mask = 1u64 << s;
-            for (_, others) in &deferred_aliases {
-                for &other in others {
-                    mask |= 1u64 << guard_shard(other / BLOCK);
-                }
-            }
-            let mut set = GuardSet::lock(mask, true);
-            for (block, others) in deferred_aliases.drain(..) {
-                if !set.shard(s).protected.contains(block) {
-                    continue;
-                }
-                let mut covered = true;
-                for other in others {
-                    let ob = other / BLOCK;
-                    covered &= protect_alias(set.for_block_mut(ob), ob);
-                }
-                if covered {
-                    set.shard_mut(s).clean.insert(block);
-                    all_publishable.push(block);
-                }
-            }
-        }
-        all_written.extend(BitsOf(written_w).map(|bit| word_base + bit));
+        let (clean, committed) = guard_stripe(
+            w,
+            cur,
+            to,
+            rest,
+            commit_inline,
+            &mut need,
+            &mut deferred_aliases,
+            &mut alias_scratch,
+            &mut all_written,
+            &mut all_publishable,
+        );
+        all_clean &= clean;
+        max_committed = max_committed.max(committed);
         cur = to;
     }
     #[cfg(feature = "diagnostics")]
@@ -3725,7 +4198,16 @@ fn guard_with_publishable(start: usize, end: usize) -> Option<(Vec<usize>, Vec<u
         crate::faultbook::note(crate::faultbook::What::Asked, first, last, all_written.len() as u64);
     }
     let _ = all_clean;
-    Some((all_written, all_publishable))
+    let ret_now = if commit_inline {
+        if max_committed != 0 {
+            max_committed
+        } else {
+            next_asking()
+        }
+    } else {
+        0
+    };
+    Some((all_written, all_publishable, ret_now))
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -3816,7 +4298,9 @@ fn protect_in_shard(
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
     let t = prof_refresh().then(std::time::Instant::now);
     protect_here(g, from, to, soft);
-    cover_in_shard(g, shard, from, to, deferred_aliases);
+    if crate::inplace::aliased_any(from, to) {
+        cover_in_shard(g, shard, from, to, deferred_aliases);
+    }
     if let Some(t) = t {
         WPROF[2].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
@@ -3831,9 +4315,149 @@ pub(crate) const MANY_VIEWS: usize = 64;
 #[cfg(feature = "diagnostics")]
 pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Coalesced stripe-wide counterpart of [`cover_in_shard`]: collects all
+/// unprotected same-shard aliases across every set bit in `aliased_mask` into
+/// reusable `scratch` buffers, then issues sorted/coalesced `VirtualProtect`
+/// calls once for the entire 4 MiB stripe.
+fn cover_in_shard_mask(
+    g: &mut Guards,
+    shard: usize,
+    word_base: usize,
+    aliased_mask: u64,
+    deferred_aliases: &mut Vec<(usize, Vec<usize>)>,
+    scratch: &mut AliasScratch,
+) -> bool {
+    let mut all = true;
+    let prof = prof_refresh();
+    let mut visited = 0u64;
+    let mut deferred = 0u64;
+    let mut failed_blocks = 0u64;
+    scratch.need_same.clear();
+    scratch.to_vp.clear();
+    let rest_dur = rest();
+    let mut rem = aliased_mask;
+    while rem != 0 {
+        let lo = rem.trailing_zeros() as usize;
+        let run_len = (rem >> lo).trailing_ones() as usize;
+        let clear_mask = if run_len == 64 { u64::MAX } else { ((1u64 << run_len) - 1) << lo };
+        rem &= !clear_mask;
+        crate::inplace::for_each_alias_in(word_base + lo, word_base + lo + run_len, |block, all_views| {
+            if !g.protected.contains(block) {
+                return;
+            }
+            let self_page = block * BLOCK;
+            let mut has_other = false;
+            let mut has_cross = false;
+            let mut need_cross_lock = false;
+            for &other in all_views {
+                if other == self_page {
+                    continue;
+                }
+                has_other = true;
+                let ob = other / BLOCK;
+                if guard_shard(ob) != shard {
+                    has_cross = true;
+                    if !(PROTECTED.any(ob, ob + 1) && ALIASED.any(ob, ob + 1) && !OPENING.any(ob, ob + 1)) {
+                        need_cross_lock = true;
+                    }
+                }
+            }
+            if !has_other {
+                return;
+            }
+            visited += 1;
+            #[cfg(feature = "diagnostics")]
+            ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            g.alias(block);
+            if has_cross && (need_cross_lock || TOLD.any(block, block + 1) || BESIDE.any(block, block + 1)) {
+                all = false;
+                deferred += 1;
+                g.clean.remove(block);
+                let others: Vec<usize> = all_views.iter().copied().filter(|&at| at != self_page).collect();
+                deferred_aliases.push((block, others));
+                return;
+            }
+            let mut covered = true;
+            for &other in all_views {
+                if other == self_page {
+                    continue;
+                }
+                let ob = other / BLOCK;
+                if guard_shard(ob) == shard {
+                    g.alias(ob);
+                    if OPENING.any(ob, ob + 1) {
+                        covered = false;
+                    } else if g.protected.contains(ob) {
+                        // Already guarded in this shard.
+                    } else if g.left_alone(ob) {
+                        covered = false;
+                    } else if soft_block(ob) {
+                        PROTECTED.set(ob);
+                        g.protected.insert(ob);
+                        SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else if g.rests(ob, rest_dur) {
+                        covered = false;
+                    } else {
+                        if prof
+                            && g.opened
+                                .get(&ob)
+                                .is_some_and(|&(at, _)| at.elapsed() < std::time::Duration::from_millis(100))
+                        {
+                            PCOV_PROF[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        scratch.need_same.push((block, ob));
+                        scratch.to_vp.push(ob);
+                    }
+                }
+            }
+            if !covered {
+                all = false;
+                failed_blocks += 1;
+                g.clean.remove(block);
+            }
+        });
+    }
+    if !scratch.to_vp.is_empty() {
+        scratch.to_vp.sort_unstable();
+        scratch.to_vp.dedup();
+        let mut i = 0;
+        while i < scratch.to_vp.len() {
+            let run_lo = scratch.to_vp[i];
+            let mut run_hi = run_lo + 1;
+            i += 1;
+            while i < scratch.to_vp.len() && scratch.to_vp[i] == run_hi {
+                run_hi += 1;
+                i += 1;
+            }
+            protect_alias_run(g, run_lo, run_hi, prof);
+        }
+        for &(parent, ob) in &scratch.need_same {
+            if !g.protected.contains(ob) {
+                all = false;
+                failed_blocks += 1;
+                g.clean.remove(parent);
+            }
+        }
+    }
+    if prof {
+        if visited != 0 {
+            PCOV_PROF[0].fetch_add(visited, std::sync::atomic::Ordering::Relaxed);
+        }
+        if deferred != 0 {
+            PCOV_PROF[3].fetch_add(deferred, std::sync::atomic::Ordering::Relaxed);
+        }
+        if failed_blocks != 0 {
+            PCOV_PROF[4].fetch_add(failed_blocks, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    all
+}
+
 /// Of the blocks `[from, to)` inside `shard`, covers same-shard aliases inline
-/// and pushes cross-shard aliases into `deferred_aliases` (temporarily leaving
-/// `block` not clean until the deferred multi-shard pass covers them).
+/// (coalescing contiguous unprotected same-shard alias runs into single
+/// `VirtualProtect` calls) and pushes cross-shard aliases into `deferred_aliases`
+/// (temporarily leaving `block` not clean until the deferred multi-shard pass
+/// covers them).
 fn cover_in_shard(
     g: &mut Guards,
     shard: usize,
@@ -3842,35 +4466,178 @@ fn cover_in_shard(
     deferred_aliases: &mut Vec<(usize, Vec<usize>)>,
 ) -> bool {
     let mut all = true;
-    for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
-        let block = page / BLOCK;
+    let prof = prof_refresh();
+    let mut visited = 0u64;
+    let mut deferred = 0u64;
+    let mut failed_blocks = 0u64;
+    let mut need_same: Vec<(usize, usize)> = Vec::new();
+    let mut to_vp: Vec<usize> = Vec::new();
+    let rest_dur = rest();
+    crate::inplace::for_each_alias_in(from, to, |block, all_views| {
         if !g.protected.contains(block) {
-            continue;
+            return;
         }
+        let self_page = block * BLOCK;
+        let mut has_other = false;
+        let mut has_cross = false;
+        let mut need_cross_lock = false;
+        for &other in all_views {
+            if other == self_page {
+                continue;
+            }
+            has_other = true;
+            let ob = other / BLOCK;
+            if guard_shard(ob) != shard {
+                has_cross = true;
+                if !(PROTECTED.any(ob, ob + 1) && ALIASED.any(ob, ob + 1) && !OPENING.any(ob, ob + 1)) {
+                    need_cross_lock = true;
+                }
+            }
+        }
+        if !has_other {
+            return;
+        }
+        visited += 1;
         #[cfg(feature = "diagnostics")]
         ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         g.alias(block);
-        let has_cross = others.iter().any(|&other| guard_shard(other / BLOCK) != shard);
-        if has_cross {
+        // Fast path: if every cross-shard alias is ALREADY read-only, aliased,
+        // and not currently being opened by a lockless VEH fault (all `SeqCst`
+        // bits), avoid dropping `g` and acquiring a multi-shard `GuardSet` lock.
+        if has_cross && (need_cross_lock || TOLD.any(block, block + 1) || BESIDE.any(block, block + 1)) {
             // Defer ALL aliases (same-shard + cross-shard) together so `GuardSet`
             // verifies/protects every alias atomically under one multi-shard lock
-            // before marking `block` clean (preventing a same-shard alias opened
-            // while `g` was dropped from going uncovered).
+            // before marking `block` clean.
             all = false;
+            deferred += 1;
             g.clean.remove(block);
+            let others: Vec<usize> = all_views.iter().copied().filter(|&at| at != self_page).collect();
             deferred_aliases.push((block, others));
-            continue;
+            return;
         }
         let mut covered = true;
-        for other in others {
-            covered &= protect_alias(g, other / BLOCK);
+        for &other in all_views {
+            if other == self_page {
+                continue;
+            }
+            let ob = other / BLOCK;
+            if guard_shard(ob) == shard {
+                g.alias(ob);
+                if OPENING.any(ob, ob + 1) {
+                    covered = false;
+                } else if g.protected.contains(ob) {
+                    // Already guarded in this shard.
+                } else if g.left_alone(ob) {
+                    covered = false;
+                } else if soft_block(ob) {
+                    PROTECTED.set(ob);
+                    g.protected.insert(ob);
+                    SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else if g.rests(ob, rest_dur) {
+                    covered = false;
+                } else {
+                    need_same.push((block, ob));
+                    to_vp.push(ob);
+                }
+            }
         }
         if !covered {
             all = false;
+            failed_blocks += 1;
             g.clean.remove(block);
+        }
+    });
+    if !to_vp.is_empty() {
+        to_vp.sort_unstable();
+        to_vp.dedup();
+        let mut i = 0;
+        while i < to_vp.len() {
+            let run_lo = to_vp[i];
+            let mut run_hi = run_lo + 1;
+            i += 1;
+            while i < to_vp.len() && to_vp[i] == run_hi {
+                run_hi += 1;
+                i += 1;
+            }
+            protect_alias_run(g, run_lo, run_hi, prof);
+        }
+        for (parent, ob) in need_same {
+            if !g.protected.contains(ob) {
+                all = false;
+                failed_blocks += 1;
+                g.clean.remove(parent);
+            }
+        }
+    }
+    if prof {
+        if visited != 0 {
+            PCOV_PROF[0].fetch_add(visited, std::sync::atomic::Ordering::Relaxed);
+        }
+        if deferred != 0 {
+            PCOV_PROF[3].fetch_add(deferred, std::sync::atomic::Ordering::Relaxed);
+        }
+        if failed_blocks != 0 {
+            PCOV_PROF[4].fetch_add(failed_blocks, std::sync::atomic::Ordering::Relaxed);
         }
     }
     all
+}
+
+/// Coalesces a contiguous run `[from, to)` of unprotected same-shard aliases
+/// into a single `VirtualProtect(PAGE_READONLY)` syscall, falling back per-block
+/// via [`protect_alias`] if the batch call fails or hits non-RW/RO memory.
+fn protect_alias_run(g: &mut Guards, from: usize, to: usize, prof: bool) {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    if to <= from + 1 {
+        if from < to {
+            let vp_t = prof.then(std::time::Instant::now);
+            let _ = protect_alias(g, from);
+            if let Some(t) = vp_t {
+                PCOV_PROF[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                PCOV_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        return;
+    }
+    (from..to).for_each(|b| PROTECTED.set(b));
+    let mut old = 0;
+    let vp_t = prof.then(std::time::Instant::now);
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    // SAFETY: title view memory; only its protection changes.
+    let done = unsafe {
+        VirtualProtect(
+            (from * BLOCK) as *const _,
+            (to - from) * BLOCK,
+            PAGE_READONLY,
+            &mut old,
+        ) != 0
+    };
+    if let Some(t) = vp_t {
+        PCOV_PROF[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PCOV_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        tally(5, (to - from) as u64);
+        tally(8, started.elapsed().as_nanos() as u64);
+    }
+    if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+        g.protected.insert_all(from..to);
+        #[cfg(feature = "diagnostics")]
+        for b in from..to {
+            crate::faultbook::note(crate::faultbook::What::Alias, b, 0, 0);
+        }
+        return;
+    }
+    if done {
+        // SAFETY: as above; restore unexpected protection before per-block fallback.
+        unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
+    }
+    (from..to).for_each(|b| PROTECTED.clear(b));
+    for b in from..to {
+        let _ = protect_alias(g, b);
+    }
 }
 
 /// Makes `block` read-only: another view of a page a copy is about to take
@@ -3934,6 +4701,10 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
     }
     PROTECTED.clear(block);
+    // Back off 50 ms on failed `VirtualProtect` so unmapped/non-RW aliases do not
+    // hammer the kernel VAD lock 38 times/frame (`a110b-diag`: fail=90/frame);
+    // caller still leaves the parent block conservatively non-clean.
+    g.rest_for(block, std::time::Duration::from_millis(50));
     false
 }
 
@@ -3987,27 +4758,45 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
         return;
     }
     let mut uncommitted_until = from;
-    for block in from..to {
+    let mut block = from;
+    while block < to {
         if in_books(block) {
-            note(g, block, block + 1);
-            SOFT_GUARDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let run_start = block;
+            while block < to && in_books(block) {
+                block += 1;
+            }
+            note(g, run_start, block);
+            SOFT_GUARDS[0].fetch_add((block - run_start) as u64, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
-        // (Not one question a block of a region that is not there.)
-        if block >= uncommitted_until && set(block, block + 1) {
-            note(g, block, block + 1);
+        let run_start = block;
+        while block < to && !in_books(block) {
+            block += 1;
+        }
+        // Coalesce contiguous host-mapped blocks between soft views into one
+        // `VirtualProtect` call; fall back per-block only when an uncommitted
+        // hole lies inside the run.
+        if block - run_start > 1 && run_start >= uncommitted_until && set(run_start, block) {
+            note(g, run_start, block);
             continue;
         }
-        PROTECTED.clear(block);
-        if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
-            #[cfg(feature = "diagnostics")]
-            tally(9, 1);
-        }
-        if block < uncommitted_until {
-            g.absent.insert(block);
-            if placeholder(block) {
-                g.held.insert(block);
+        for b in run_start..block {
+            // (Not one question a block of a region that is not there.)
+            if b >= uncommitted_until && set(b, b + 1) {
+                note(g, b, b + 1);
+                continue;
+            }
+            PROTECTED.clear(b);
+            if b >= uncommitted_until {
+                uncommitted_until = uncommitted_end(b);
+                #[cfg(feature = "diagnostics")]
+                tally(9, 1);
+            }
+            if b < uncommitted_until {
+                g.absent.insert(b);
+                if placeholder(b) {
+                    g.held.insert(b);
+                }
             }
         }
     }
@@ -4041,14 +4830,14 @@ fn open_range(start: usize, end: usize, timed: bool) -> usize {
         for block in first..last {
             if ALIASED.any(block, block + 1) {
                 for other in crate::inplace::pages_of(block * BLOCK) {
-                    mask |= 1u64 << guard_shard(other / BLOCK);
+                    mask.set(guard_shard(other / BLOCK));
                 }
             }
         }
     }
     loop {
         let mut set = GuardSet::lock(mask, timed);
-        let mut missing = 0u64;
+        let mut missing = ShardMask::EMPTY;
         let mut cur = first;
         let mut blocks: Vec<usize> = Vec::new();
         let mut aliased: Vec<usize> = Vec::new();
@@ -4065,14 +4854,14 @@ fn open_range(start: usize, end: usize, timed: bool) -> usize {
             for &other in &others {
                 let os = guard_shard(other);
                 if !set.has(os) {
-                    missing |= 1u64 << os;
+                    missing.set(os);
                 }
             }
             alias_targets.push((block, others));
         }
-        if missing != 0 {
+        if !missing.is_empty() {
             drop(set);
-            mask |= missing;
+            mask.union_with(missing);
             continue;
         }
         return open_in_set(&mut set, &blocks, alias_targets);
@@ -4351,9 +5140,9 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     if !ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK))) {
         return;
     }
-    let mut mask = 0u64;
+    let mut mask = ShardMask::EMPTY;
     for &(at, n) in &ranges {
-        mask |= shard_mask(at / BLOCK, (at + n).div_ceil(BLOCK));
+        mask.union_with(shard_mask(at / BLOCK, (at + n).div_ceil(BLOCK)));
     }
     let mut set = GuardSet::lock(mask, false);
     let mut blocks = Vec::new();
@@ -4390,7 +5179,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     }
     let mut mask = shard_mask(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     for &other in &others {
-        mask |= 1u64 << guard_shard(other / BLOCK);
+        mask.set(guard_shard(other / BLOCK));
     }
     {
         let mut set = GuardSet::lock(mask, false);
@@ -4712,10 +5501,24 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
-    crate::hwrt::invalidate_readable_cache();
+    // New view mappings do not revoke readability of already-cached ranges
+    // (`title_memory_unmapping` and `title_memory_freed` invalidate `READABLE_CACHE`
+    // before any unmap/free). Skipping redundant invalidation here prevents
+    // open-world streaming from thrashing `hwrt`'s `readable_len` cache.
     crate::texback::remapped(at, len);
     title_memory_changed(at, len);
     open_range(at, at.saturating_add(len), false);
+}
+
+/// Monotonic generation bumped before any view unmap or title memory free
+/// (`title_memory_unmapping`, `title_memory_freed`), letting caches such as
+/// `card_steps::MappedPages` stay warm across submissions while immediately
+/// invalidating whenever any address may become unreadable.
+static UNMAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn unmap_gen() -> u64 {
+    UNMAP_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4724,6 +5527,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    UNMAP_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     crate::hwrt::invalidate_readable_cache();
     crate::texback::remapped(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -4740,6 +5544,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     VIEW_BLOCKS.clear_all(first, last);
     WATCHED_BLOCKS.clear_all(first, last);
+    forget_watched_regions(first, last);
     let mut cur = first;
     while cur < last {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
@@ -4776,6 +5581,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         }
     }
     placeholders_freed(at, len);
+    UNMAP_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     crate::hwrt::invalidate_readable_cache();
     crate::hwrt::title_memory_freed(at, len);
     let first = at / BLOCK;
@@ -4783,6 +5589,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         let end = at.saturating_add(len).div_ceil(BLOCK);
         VIEW_BLOCKS.clear_all(first, end);
         WATCHED_BLOCKS.clear_all(first, end);
+        forget_watched_regions(first, end);
         let mut cur = first;
         let mut any_protected = false;
         while cur < end {
@@ -4814,6 +5621,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
             if alloc_end > at {
                 let d_end = alloc_end.div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
                 WATCHED_BLOCKS.clear_all(first, d_end);
+                forget_watched_regions(first, d_end);
             }
         }
         let mut noted: Option<usize> = None;
@@ -5331,14 +6139,14 @@ mod parts_tests {
         assert!(!table.all_within(100, 101, &untaken, 0));
         assert!(table.all_within(100, 101, &untaken, 5));
         // Writing page 102 at epoch 6 invalidates [100, 104) and [102, 103), not [100, 102).
-        table.set(102, 6);
+        table.swap_max(102, 6);
         assert!(table.all_within(100, 102, &taken[..2], 0));
         assert!(!table.all_within(102, 103, &taken[2..3], 0));
         assert!(!table.all_within(100, 104, &taken, 0));
         assert!(table.all_within(100, 104, &taken, 6));
         // Cross-L1 / L0 boundary page (beyond 64 MiB and 4 GiB) works cleanly.
         let high = (1usize << 16) + 1025;
-        table.set(high, 12);
+        table.swap_max(high, 12);
         let one = [AtomicU64::new(11)];
         assert!(!table.all_within(high, high + 1, &one, 0));
         assert!(table.all_within(high, high + 1, &one, 12));
@@ -5741,7 +6549,7 @@ mod tests {
     /// copied.
     #[test]
     fn the_rest_of_the_one_asking_has_a_number_of_its_own() {
-        let _one = crate::watch::one_view_test();
+        let _sub = one_submission_test();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -5754,9 +6562,9 @@ mod tests {
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
         ask_rest(&ranges);
-        let last = journal().written.get(&(p / PAGE + 1)).copied();
+        let last = WRITTEN_EPOCHS.get(p / PAGE + 1);
         ask_once_end();
-        assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
+        assert!(last > copied, "{last} is not after {copied}");
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
@@ -5765,7 +6573,7 @@ mod tests {
     /// piece must not prevent `ask_rest` from caching the watched piece.
     #[test]
     fn ask_rest_falls_back_per_piece_when_touching_unwatched_neighbour() {
-        let _one = one_view_test();
+        let _sub = one_submission_test();
         // SAFETY: a fresh write-watched allocation and optional touching
         // unwatched allocation, freed at the end.
         let p = unsafe {
@@ -5802,7 +6610,7 @@ mod tests {
 
     #[test]
     fn single_pass_ask_once_caches_mixed_clustered_lone_and_unwatched_ranges() {
-        let _one = crate::watch::one_view_test();
+        let _sub = one_submission_test();
         let a = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
         } as usize;
@@ -5867,6 +6675,7 @@ mod tests {
     /// here is what the askings noted, which stays.)
     #[test]
     fn an_asking_begun_first_is_made_and_more_is_asked_for() {
+        let _sub = one_submission_test();
         let fresh = || {
             // SAFETY: a fresh write-watched allocation, freed at the end.
             let p = unsafe {
@@ -5879,11 +6688,11 @@ mod tests {
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
         ask_first(&[(p, p + 4 * PAGE)]).wait();
-        assert!(journal().written.contains_key(&(p / PAGE + 1)), "the first asking did not note the page written");
+        assert!(WRITTEN_EPOCHS.get(p / PAGE + 1) != 0, "the first asking did not note the page written");
         // SAFETY: committed pages of ours.
         unsafe { ((q + 2 * PAGE) as *mut u8).write_volatile(1) };
         assert!(ask_more(&[(p, p + 4 * PAGE), (q, q + 4 * PAGE)]), "a range nobody held was not asked about");
-        assert!(journal().written.contains_key(&(q / PAGE + 2)), "the asking for more did not note the page written");
+        assert!(WRITTEN_EPOCHS.get(q / PAGE + 2) != 0, "the asking for more did not note the page written");
         ask_once_end();
         // An empty asking is waited for like any other.
         ask_first(&[]).wait();
@@ -6878,7 +7687,10 @@ mod tests {
         {
             // Settled by whoever took the lock first: this, or another
             // test's thread.
-            let set = GuardSet::lock((1u64 << guard_shard(block(one))) | (1u64 << guard_shard(block(two))), false);
+            let mut m = ShardMask::EMPTY;
+            m.set(guard_shard(block(one)));
+            m.set(guard_shard(block(two)));
+            let set = GuardSet::lock(m, false);
             assert!(!unsettled(block(one), block(one) + 1) && !unsettled(block(two), block(two) + 1));
             assert!(!set.for_block(block(two)).protected.contains(block(two)) && !set.for_block(block(two)).clean.contains(block(two)) && !set.for_block(block(one)).clean.contains(block(one)));
             assert!(set.for_block(block(one)).protected.contains(block(one)) && !PROTECTED.any(block(two), block(two) + 1));
@@ -6905,7 +7717,10 @@ mod tests {
         assert_eq!(guard(two, two + BLOCK), Some(vec![block(two)]));
         assert!(!writable(one) && !writable(two));
         {
-            let set = GuardSet::lock((1u64 << guard_shard(block(one))) | (1u64 << guard_shard(block(two))), false);
+            let mut m = ShardMask::EMPTY;
+            m.set(guard_shard(block(one)));
+            m.set(guard_shard(block(two)));
+            let set = GuardSet::lock(m, false);
             assert!(set.for_block(block(one)).protected.contains(block(one)) && set.for_block(block(two)).protected.contains(block(two)));
             assert!(set.for_block(block(one)).clean.contains(block(one)) && set.for_block(block(two)).clean.contains(block(two)));
         }
@@ -6926,10 +7741,10 @@ mod tests {
         {
             let os = guard_shard(block(one));
             SHARD_PENDING[os].lock().unwrap().clears.push((block(one), false));
-            SHARD_TO_SETTLE.fetch_or(1u64 << os, std::sync::atomic::Ordering::SeqCst);
+            mark_shard_to_settle(os);
             let bs = guard_shard(block(two));
             SHARD_PENDING[bs].lock().unwrap().opened.push(Opened { block: block(two), at: std::time::Instant::now(), had_others: true, hot: None, took: false });
-            SHARD_TO_SETTLE.fetch_or(1u64 << bs, std::sync::atomic::Ordering::SeqCst);
+            mark_shard_to_settle(bs);
         }
         assert!(unsettled(block(one), block(one) + 1));
         assert!(unsettled(block(two), block(two) + 1));
@@ -6937,7 +7752,10 @@ mod tests {
         {
             // Whoever takes the lock next settles it: only this entry's bits
             // go; the guard taken since keeps its notes at both views.
-            let set = GuardSet::lock((1u64 << guard_shard(block(one))) | (1u64 << guard_shard(block(two))), false);
+            let mut m = ShardMask::EMPTY;
+            m.set(guard_shard(block(one)));
+            m.set(guard_shard(block(two)));
+            let set = GuardSet::lock(m, false);
             assert!(set.for_block(block(two)).protected.contains(block(two)) && set.for_block(block(two)).clean.contains(block(two)));
             assert!(set.for_block(block(one)).protected.contains(block(one)) && set.for_block(block(one)).clean.contains(block(one)));
             assert!(PROTECTED.any(block(two), block(two) + 1) && PROTECTED.any(block(one), block(one) + 1));
@@ -6968,7 +7786,6 @@ mod tests {
     #[test]
     fn an_unsettled_block_is_told_and_left_alone() {
         let _one = crate::watch::one_view_test();
-        use std::sync::atomic::Ordering::SeqCst;
         let (section, one, two) = two_views(BLOCK);
         let block = |view: usize| view / BLOCK;
         assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
@@ -6996,10 +7813,10 @@ mod tests {
         {
             let os = guard_shard(block(one));
             SHARD_PENDING[os].lock().unwrap().clears.push((block(one), true));
-            SHARD_TO_SETTLE.fetch_or(1u64 << os, SeqCst);
+            mark_shard_to_settle(os);
             let bs = guard_shard(block(two));
             SHARD_PENDING[bs].lock().unwrap().opened.push(Opened { block: block(two), at: std::time::Instant::now(), had_others: true, hot: None, took: true });
-            SHARD_TO_SETTLE.fetch_or(1u64 << bs, SeqCst);
+            mark_shard_to_settle(bs);
         }
         assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
         // Ensure shard of `two` is also settled even if `one` and `two` are in different shards.
@@ -7833,9 +8650,9 @@ mod blocks_all_tests {
         let table = PageEpochs::new();
         assert!(!table.any_after(0, 10000, 0));
         assert!(!table.any_after(50, 50, 0));
-        table.set(5, 10);
-        table.set(1024 + 7, 25);
-        table.set(65536 + 3, 40);
+        table.swap_max(5, 10);
+        table.swap_max(1024 + 7, 25);
+        table.swap_max(65536 + 3, 40);
         assert!(table.any_after(0, 10, 9));
         assert!(!table.any_after(0, 10, 10));
         assert!(!table.any_after(6, 1031, 0));
@@ -7847,6 +8664,7 @@ mod blocks_all_tests {
 
     #[test]
     fn landed_direct_invalidates_cached_ahead_window_and_pre_commit_interleaving() {
+        let _sub = super::one_submission_test();
         use std::sync::atomic::{AtomicU64, Ordering};
         use super::{
             AHEAD_ASKED, BLOCK, KERNEL_PAGE, KEPT, PAGE, ask_once_end, for_each_written_epoch,

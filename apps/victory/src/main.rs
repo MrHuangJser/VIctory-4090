@@ -6,6 +6,8 @@
 mod census;
 mod inspect;
 #[cfg(windows)]
+mod launcher;
+#[cfg(windows)]
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
@@ -112,36 +114,10 @@ fn os_runtime() -> u32 {
         .map_or(4, |v| v.min(614))
 }
 
-/// Windows' build number (19045 is Windows 10 22H2, 22000 and up Windows
-/// 11), from `RtlGetVersion`, which no compatibility shim changes.
-/// `VICTORY_WINDOWS_BUILD` stands in for it (to try Windows 10's path).
-#[cfg(windows)]
-pub(crate) fn windows_build() -> Option<u32> {
-    if let Some(build) = std::env::var("VICTORY_WINDOWS_BUILD").ok().and_then(|v| v.trim().parse().ok()) {
-        return Some(build);
-    }
-    #[repr(C)]
-    struct OsVersionInfo {
-        size: u32,
-        major: u32,
-        minor: u32,
-        build: u32,
-        platform: u32,
-        service_pack: [u16; 128],
-    }
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
-    }
-    let mut info = OsVersionInfo { size: size_of::<OsVersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, service_pack: [0; 128] };
-    // SAFETY: `info` is an OSVERSIONINFOW with its size set, as RtlGetVersion takes.
-    (unsafe { RtlGetVersion(&mut info) } == 0).then_some(info.build)
-}
-
 /// Whether this runs under Wine (Proton included): its ntdll exports
 /// `wine_get_version`. Wine reports Windows 10 by default, but its Direct3D
 /// 12 is vkd3d-proton, not Microsoft's.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn on_wine() -> bool {
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -442,14 +418,18 @@ enum Command {
     },
     /// Preload: `shaders` and then `warm` over the title's folder, and the
     /// pipelines a run makes while it loads stored in the pipeline library
-    /// the runs start with; what they say is shown as they go (the F1 menu's "PRELOAD SHADERS" has the
-    /// launcher do this before the title starts). A while, maybe long on
+    /// the runs start with; what they say is shown as they go (also available
+    /// from the native launcher GUI). A while, maybe long on
     /// slower hardware; an update of the translator or the driver needs it
     /// again. Stopped, it goes on where it was the next time.
     #[cfg(windows)]
     Preload {
         /// The title's folder (default: the configured game folder).
         paths: Vec<PathBuf>,
+        /// Optional launcher TOML config whose shader/runtime switches are
+        /// applied before translating and warming so cache keys match `launch`.
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// Threads and processes for each of its steps, to leave the rest of
         /// the PC free (default: `VICTORY_PRELOAD_JOBS`, else each step's
         /// own: every core to translate, two thirds of them to make).
@@ -463,43 +443,47 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
-    /// Delete the shaders and pipelines made so far from the cache (the F1
-    /// menu's "CLEAR SHADER CACHE" has the launcher do this before the title
-    /// starts again). The translated title, settings, saves and logs stay;
-    /// shaders are made again as the game goes, or with `preload`.
+    /// Delete the shaders and pipelines made so far from the cache (also
+    /// available from the native launcher GUI). The translated title,
+    /// settings, saves and logs stay; shaders are made again as the game goes,
+    /// or with `preload`.
     #[cfg(windows)]
     ClearShaders,
-    /// Play: the title with this fork's settings, as a start with no
-    /// command at all does (a double click on the program beside the
-    /// title's `game_scarlett_master.exe`). F1 in the game is the settings
-    /// menu, F3 the stats panel.
+    /// Open the native Windows launcher GUI (the default when `victory.exe`
+    /// is run with no arguments).
     #[cfg(windows)]
-    Play(play::Play),
+    Gui,
+    /// Launch the title headless directly from the launcher GUI's TOML config
+    /// (`victory-launcher.toml` by default, or `--config <path>`), without
+    /// opening the GUI window. Ideal for scripts and automated benchmarks.
+    #[cfg(windows)]
+    Launch {
+        /// Path to a launcher TOML file (defaults to `victory-launcher.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Fetch NVIDIA's DLSS and frame generation files from NVIDIA's GitHub
-    /// (about 70 MB) to where `play` looks for them.
+    /// (about 70 MB) into `nvidia-sdk`.
     #[cfg(windows)]
     GetDlss,
     /// Fetch AMD's FSR 3 frame generation files from AMD's GitHub (about
-    /// 30 MB) to where `play` looks for them: frame generation on cards
-    /// without DLSS frame generation.
+    /// 30 MB) into `amd-sdk`: frame generation on cards without DLSS frame
+    /// generation.
     #[cfg(windows)]
     GetFsr,
     /// Fetch Microsoft's newer Direct3D 12 runtime (D3D12Core.dll, about
-    /// 22 MB from nuget.org) into `D3D12` beside this program: Windows 10,
-    /// whose own Direct3D 12 does not run the translated shaders. `play`
-    /// does it by itself where it is needed.
+    /// 22 MB from nuget.org) into `D3D12` beside this program (needed on
+    /// Windows 10 for Shader Model 6.6).
     #[cfg(windows)]
     GetD3d12,
-    /// Fetch MFG Unlocker (someone else's mod, github.com/dashdogy/MFG-Unlocker,
-    /// about 5 MB): DLSS frame generation on RTX 20 and 30 cards, which NVIDIA
-    /// does not support. `play` loads it with F1's MFG UNLOCKER on, and fetches
-    /// it by itself then.
+    /// Fetch MFG Unlocker (github.com/dashdogy/MFG-Unlocker, about 5 MB)
+    /// into `mfg-unlocker`.
     #[cfg(windows)]
     GetMfg,
     /// Show the pads the game would read and, live, what each generic HID
-    /// pad (a no-name USB pad and the like) sends: its button numbers, for
-    /// `VICTORY_PAD_BUTTONS` in `victory-settings.txt`, its sticks and hat,
-    /// and the console pad's buttons they make.
+    /// pad sends: its button numbers, for `VICTORY_PAD_BUTTONS` in the
+    /// launcher's custom environment overrides, its sticks and hat, and the
+    /// console pad's buttons they make.
     #[cfg(windows)]
     Pads {
         /// How long to watch, in seconds.
@@ -596,6 +580,15 @@ fn main() -> Result<()> {
     match_d3d12_core();
     #[cfg(windows)]
     check_d3d12_beside();
+    // Started with no arguments (e.g. double-clicking victory.exe): open the
+    // native Windows launcher GUI without reserving the title's address space,
+    // so shell file/folder dialogs cannot fragment a title launch.
+    let bare = std::env::args_os().len() == 1;
+    let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "gui"]) } else { Cli::parse() };
+    #[cfg(windows)]
+    if matches!(cli.command, Command::Gui) {
+        return launcher::run();
+    }
     // Before anything else can take the address space it needs.
     #[cfg(windows)]
     victory_hle::reserve_upload_space();
@@ -604,48 +597,18 @@ fn main() -> Result<()> {
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if std::env::var_os("VICTORY_AUDIO_CAPTURE").is_some() {
-        victory_core::logging::init("info");
+        #[cfg(windows)]
+    if let Command::Launch { config } = cli.command {
+        return launch_from_config(config);
+    }
+    victory_core::logging::init("info");
         if victory_hle::modules::audio::capture::child() {
             return Ok(());
         }
     }
-    // Started with nothing after its name (a double click): play.
-    let bare = std::env::args_os().len() == 1;
-    let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
-    // Play puts its settings into the environment and names its log file
-    // before anything else is set up.
     #[cfg(windows)]
-    if let Command::Play(options) = &cli.command {
-        // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
-        let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
-        let clear = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
-        let done = play::prepare(options).and_then(|ready| {
-            // Not clearing is said and the start goes on: the game makes what it finds missing.
-            if clear && let Err(e) = play::clear_shaders() {
-                println!("The shader cache was not cleared: {e:#}. Starting the game.");
-            }
-            // `preload` is the one asked for by a start that already named it (`--preload`, the F1
-            // menu's restart, `scripts\play-foxhound.ps1`); `ready.preload` is the first start of
-            // this victory.exe, which `prepare` decides and marks. Setting `VICTORY_PRELOAD` for
-            // it there would not work: it is read above, before `prepare` runs.
-            if preload || ready.preload {
-                play::preload(&ready.exe);
-            }
-            victory_core::logging::init("info");
-            // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
-            play::load_mfg();
-            // Other mods, each in its own place: after MFG's slot, before the title runs.
-            play::load_mods();
-            let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
-            run::run(&ready.exe, Unimplemented::Trap, false, true, console)
-        });
-        if let Err(e) = &done
-            && bare
-        {
-            eprintln!("Error: {e:#}");
-            play::hold_window();
-        }
-        return done;
+    if let Command::Launch { config } = cli.command {
+        return launch_from_config(config);
     }
     victory_core::logging::init("info");
     match cli.command {
@@ -693,8 +656,29 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
-        Command::Preload { paths, jobs, used, all } => {
-            // The launcher and the F1 menu's restart pass it as a switch.
+        Command::Preload { mut paths, config, jobs, used, all } => {
+            if let Some(cfg_path) = config {
+                let cfg = victory_core::LauncherConfig::load(&cfg_path)?;
+                let program_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                    .unwrap_or_default();
+                let home_opt = cfg.effective_home_dir().ok();
+                let sl = play::streamline_dir(&program_dir, home_opt.as_deref());
+                let ffx = play::fidelityfx_dir(&program_dir, home_opt.as_deref());
+                let env = cfg.build_launch_env(sl.as_deref(), ffx.as_deref(), None);
+                for (k, v) in env {
+                    // SAFETY: single-threaded preload setup before worker threads start.
+                    unsafe { std::env::set_var(k, v) };
+                }
+                if paths.is_empty()
+                    && let Ok(exe) = cfg.validate_for_launch()
+                    && let Some(dir) = exe.parent()
+                {
+                    paths.push(dir.to_path_buf());
+                }
+            }
+            // The launcher passes it as a switch.
             let jobs = jobs
                 .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
                 .filter(|&n| n > 0);
@@ -721,7 +705,9 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),
         #[cfg(windows)]
-        Command::Play(_) => unreachable!("handled above"),
+        Command::Gui => unreachable!("handled above"),
+        #[cfg(windows)]
+        Command::Launch { .. } => unreachable!("handled above"),
         #[cfg(windows)]
         Command::GetDlss => play::get_dlss(),
         #[cfg(windows)]
@@ -761,26 +747,12 @@ fn main() -> Result<()> {
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
-            // MFG Unlocker named by the script launcher (`play-foxhound.ps1 -ForceMfg` sets
-            // VICTORY_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.
-            // MFG Unlocker when the F1 menu (or victory-settings.txt) turned it on: `victory play`
-            // names the DLL itself in `VICTORY_MFG_UNLOCKER_DLL`, while this path — what
-            // scripts\play-foxhound.ps1 and the Steam program that runs it use — only ever set
-            // `VICTORY_MFG_UNLOCKER=1`, so the mod was on in the settings and never loaded in the
-            // game. Only a start that runs the title loads it (`victory run` without `--execute`
-            // binds the image and stops).
-            // (A DLL the launcher names wins: one MFG Unlocker, not two.)
             #[cfg(windows)]
             if execute {
-                if std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
-                    play::load_mfg();
-                } else {
-                    play::load_mfg_from_menu();
-                }
+                play::keep_ram();
+                play::load_mfg_if_requested();
+                play::load_mods();
             }
-            // The mods folder is every path's, not only play's: a script that runs the
-            // title directly loads the same DLLs.
-            play::load_mods();
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
@@ -807,6 +779,78 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+#[cfg(windows)]
+fn launch_from_config(config: Option<PathBuf>) -> Result<()> {
+    let path = match config {
+        Some(p) => p,
+        None => victory_core::LauncherConfig::default_path()?,
+    };
+    let cfg = if path.is_file() {
+        victory_core::LauncherConfig::load(&path)?
+    } else {
+        anyhow::bail!(
+            "launcher config not found at {} (save once from GUI or pass --config)",
+            path.display()
+        );
+    };
+    let exe = cfg.validate_for_launch()?;
+    let program_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let home_dir = cfg.effective_home_dir()?;
+    let sl = play::streamline_dir(&program_dir, Some(&home_dir));
+    let ffx = play::fidelityfx_dir(&program_dir, Some(&home_dir));
+    let bindings = cfg
+        .mnk
+        .then(|| play::ensure_mnk_bindings(&home_dir))
+        .flatten();
+    let mut env = cfg.build_launch_env(sl.as_deref(), ffx.as_deref(), bindings.as_deref());
+
+    let log_path = if let Some(explicit) = env.get("VICTORY_LOG_FILE").filter(|v| !v.is_empty()) {
+        PathBuf::from(explicit)
+    } else {
+        let log = play::log_file(&home_dir.join("logs"))?;
+        env.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
+        log
+    };
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let console_name = if cfg.is_series_s() { "series-s" } else { "series-x" };
+    let switch_summary: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let _ = std::fs::write(
+        &log_path,
+        format!("# console={console_name} launcher=config switches: {}\n", switch_summary.join(" ")),
+    );
+    println!("launcher       config={}", path.display());
+    println!("log            {}", log_path.display());
+
+    // Strip any stale inherited VICTORY_* variables before applying exact config.
+    let stale: Vec<_> = std::env::vars_os()
+        .map(|(k, _)| k)
+        .filter(|k| {
+            k.to_str()
+                .is_some_and(|n| n.len() >= 8 && n[..8].eq_ignore_ascii_case("VICTORY_"))
+        })
+        .collect();
+    for k in stale {
+        // SAFETY: single-threaded startup before logging or title threads exist.
+        unsafe { std::env::remove_var(k) };
+    }
+    for (k, v) in &env {
+        // SAFETY: single-threaded startup before logging or title threads exist.
+        unsafe { std::env::set_var(k, v) };
+    }
+
+    victory_core::logging::init("info");
+    play::keep_ram();
+    play::load_mfg_if_requested();
+    play::load_mods();
+    let console = if cfg.is_series_s() { Console::SeriesS } else { Console::SeriesX };
+    run::run(&exe, Unimplemented::Trap, false, true, console)
 }
 
 fn show_config() -> Result<()> {

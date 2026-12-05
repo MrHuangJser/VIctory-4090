@@ -770,4 +770,160 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - **Falsified — `a73a` `send.rs` 64-byte BAR alignment (reverted)**: aligning `~10.4K` small dirty ranges/frame to 64 B padded BAR layout 2–3× and forced partial WC flushes (`card_copies 3.55 -> 4.59 ms`, `+1.04 ms`); reverted to 16 B.
 - **Falsified — `a73d` multi-threaded shard-parallel `watch::guard_ahead` (reverted)**: dispatching `VirtualProtect` concurrently across `victory-wide` workers hit Windows' process-wide VAD lock convoy and TLB-shootdown storms (`prot 2.3 -> 4.9 ms`, `plain 8.0 -> 14.6 ms`, `fps 26.26 -> 24.05`), even though `refreshes_ms` dropped `8.36 -> 6.92 ms`; reverted.
 
+---
+
+## 2026-12-04: Shader Pack 1 Slimming, Debug Menu & Legacy Script Removal, Native Win32 Launcher GUI & Scheme A Per-Core Performance HUD
+
+### 1. Shader Pack 1 Slimming (`crates/victory-shader`, `crates/victory-gpu/src/shader_cache.rs`)
+- **Consecutive LDS read / constant-write `meet_pair()` elision** (`crates/victory-shader/src/emit/lower.rs`, `lower/pair.rs`): under `!self.half_meet`, consecutive `ds_read*` runs and consecutive identical-constant `ds_write*` runs (`LdsRun::ConstWrite`, resolving lane-guarded `v_mov_b32` constants via `const_vgpr_bits`) omit redundant per-instruction `meet_pair()` barriers, and when `!had_pair_meet && group_blocks[b]` degrade to a single hardware `group_sync`.
+  - Measured on a heavy LDS-clear compute shader: DXIL `20,662 -> 5,899` ops (`-71.5%`), atomics `1,227 -> 30` (`-97.6%`), barriers `1,636 -> 40` (`-97.6%`).
+- **Dead `lds_tally` gating & offset folding** (`lower/pair.rs`, `shader_cache.rs`): gated debug `lds_tally` atomic increments behind `VICTORY_DEFRAG_TALLY=1` (registered in `shader_cache.rs::KEYED`) and folded constant offsets.
+- **Zero-LDS high-VGPR large compute shader single-wave priority** (`emit/mod.rs`): for large zero-LDS compute shaders (`vgprs >= 64 && code.len() >= 16384 && threads % 64 == 0 && !cs_uses_lds`), prefer `SafeSingleWave` + `pair_meetings` without folding (falling back safely to folded wave-wide when needed), reducing emitted DXIL by `~56%` and texture-read ops by `50%` on the largest compute shaders.
+- **Verification**:
+  - `cargo test --locked -p victory-shader --lib`: `476 passed, 0 failed`.
+  - `cargo test --locked -p victory-gpu --lib -- shader_cache`: `11 passed, 0 failed`.
+  - Offline `dxil.dll` validation + host pipeline creation passed on top target shaders; `victory warm --used --jobs 16` warmed `3,982 / 3,982` pipelines cleanly (`0` failures, `607` pipelines refreshed).
+
+### 2. Complete Removal of In-Game Debug Menus & Legacy Launch Scripts
+- **Removed in-game debug overlays & hotkeys**:
+  - Deleted `crates/victory-gpu/src/host/menu.rs`, `crates/victory-gpu/src/host/panel.rs`, and `crates/victory-hle/src/modules/gameinput/menu_pad.rs`.
+  - Stripped F1 (settings menu), F2 (bottleneck advisor), and F3 (legacy stats panel) key hooks, `SETTINGS_MENU_OPEN`, `VICTORY_MENU_*`, `MNK_BINDINGS_CHANGED`, and dead counter helpers (`list.rs::draws_ever`, `copystat.rs::peek`, `draw.rs::dropped_now`, `streamline.rs::framegen_live`) across `victory-gpu` (`host.rs`, `lib.rs`, `list.rs`, `resource.rs`, `start_notice.rs`, `streamline.rs`, `copystat.rs`, `draw.rs`) and `victory-hle` (`lib.rs`, `gameinput.rs`, `lifecycle.rs`, `mnk.rs`, `mousehook.rs`).
+- **Removed legacy launch scripts & console prompt flow**:
+  - Deleted 7 root `.cmd` launchers (`PLAY_FRAMEGEN.cmd`, `Play-VIctory.cmd`, `Play-MyRig.cmd`, `PLAY_FACES_FIX.cmd`, `Get-AMD-FSR.cmd`, `Get-D3D12.cmd`, `Get-NVIDIA-DLSS.cmd`) and 11 `scripts/` launcher helpers (`play*.ps1`, `play-steam.rs`, `build-steam-launcher.cmd`, `preload-window.ps1`, `fullscreen.ps1`, `watch-rig.ps1`), keeping only embedded `scripts/get-*.ps1` fetchers.
+  - Reduced `apps/victory/src/play.rs` from `1,928` lines to `386` lines of SDK fetchers, shader cache helpers, mod loading, working-set reservation, and log rotation.
+
+### 3. Native Zero-Dependency Win32 Launcher GUI & Scheme A Performance HUD
+- **Zero `Cargo.lock` churn guarantee**: built the GUI purely on existing `windows-sys` + minimal Win32 FFI (`comctl32` / `gdi32` / `comdlg32` / `shell32` / `ole32`) and MSVC `/MANIFESTDEPENDENCY` ComCtl32 v6 manifest embedding in `apps/victory/build.rs`. `git diff Cargo.lock` is empty, preserving the `VICTORY_TRANSLATOR` hash and all warmed shader/pipeline caches.
+- **Persistent launcher configuration (`crates/victory-core/src/launcher_config.rs`)**:
+  - `LauncherConfig` persists to `victory-launcher.toml` (under `VICTORY_HOME` or `%LOCALAPPDATA%\victory`), computes output & DLSS internal render resolutions, provides 3 performance presets (`Rtx4090`, `Balanced`, `Safe`), and builds the exact `VICTORY_*` launch environment map with custom per-entry enabled/disabled overrides taking highest precedence.
+- **Native Windows Launcher GUI (`apps/victory/src/launcher.rs`, `apps/victory/src/main.rs`)**:
+  - Running `victory.exe` with no arguments (or `victory gui`) launches the Per-Monitor V2 DPI-aware native Win32 GUI *before* `reserve_upload_space()` / `reserve_title_spare()`, preventing shell file-picker extensions from fragmenting the title's reserved virtual address space.
+  - Clicking Launch spawns a clean child `victory.exe run <exe> --console <model> --execute` with inherited stale `VICTORY_*` stripped and exact GUI settings injected.
+  - 5 tabs: (1) Game paths, cache/data isolation, console mode, DXGI discrete GPU selector (`streamline::enumerate_adapters`), display & input; (2) Resolution, FPS cap, DLSS mode/preset, Frame Generation (DLSS/FSR3/MFG), Ray Tracing & lighting; (3) Performance HUD configuration + live double-buffered `VictoryHudPreview` 1:1 WYSIWYG canvas; (4) Performance presets & engine acceleration switches; (5) Custom `VICTORY_*` overrides editor + live read-only effective environment preview.
+- **New Scheme A In-Game Performance HUD (`crates/victory-gpu/src/host/hud.rs`, `host/font.rs`)**:
+  - Controlled exclusively by launcher env switches (`VICTORY_HUD`, `VICTORY_HUD_POS`, `VICTORY_HUD_CPU_MODE`, `VICTORY_HUD_ITEMS`) with 4-corner docking.
+  - Displays Base FPS + frame time, Frame Gen FPS + multiplier, Ray Tracing state (wired to `hwrt::requested()` -> `HWRT ON` / `SW RT` / `OFF`), DLSS mode/preset, Frame Gen state, Output & DLSS internal render resolution, GPU utilisation % + ms, VRAM (including shared) & RAM commit, and per-core real-time CPU utilisation sampled via `ntdll!NtQuerySystemInformation(8)` (logical-core colour heat-bars + numeric percentages by default, toggleable to physical-core dual-column bars).
+  - Software pixel rasteriser (`render_preview_bgra`) is shared 1:1 between `victory-gpu` swap-chain compositing (`R8G8B8A8` / `B8G8R8A8` / `R10G10B10A2` / `R16G16B16A16_FLOAT`) and the launcher GUI's live preview pane.
+- **Verification**:
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: pass (0 warnings).
+  - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: pass (0 warnings).
+  - `cargo test --locked -p victory-core --lib -- launcher_config`: `3 passed, 0 failed`.
+  - `cargo test --locked -p victory-gpu --lib -- host::hud`: `4 passed, 0 failed`.
+  - `cargo test --workspace --locked`: all crate suites passed (`victory` `52/52`, `victory-gpu` `880/880`, `victory-shader` `476/476`, plus all other crates; note pre-existing untouched `crates/victory-loader/src/heap_sites/frame_users.rs` triggers `xtask` policy length check).
+  - `cargo build --release --locked -p victory`: succeeded cleanly; `target\release\victory.exe` launched on real desktop and visually verified across all 5 tabs and live Scheme A HUD preview canvas (4 minor Chinese label truncations caught on first screenshot pass and fixed, rebuilt, and re-verified).
+- **Win32 `WndProc` `RefCell` re-entrancy fix (`apps/victory/src/launcher.rs`)**:
+  - **Root cause**: `handle_command` held `STATE.borrow_mut()` while calling `refresh_dynamic_views()` -> `SetWindowTextW`, which synchronously dispatched `WM_CTLCOLORSTATIC` back into `main_wnd_proc`, causing `STATE.borrow()` to panic (`RefCell already mutably borrowed`) across the `extern "system"` boundary; modal dialogs (`browse_exe`/`browse_folder`/`msg_box`) and `EN_CHANGE` echo could also re-enter `STATE`.
+  - **Fix**: separated `BG_BRUSH`/`UI_FONT`/`UI_DPI`/`SUPPRESS_EVENTS` into lock-free `Cell` TLS slots and `PREVIEW` into its own `RefCell<PreviewState>` (updated purely in memory before `InvalidateRect`), introduced RAII `SuppressGuard` around programmatic control updates, detached all modal dialogs and external spawns from any `STATE` borrow via `with_state(...)`, and replaced every `.borrow()`/`.borrow_mut()` in the module with `try_borrow()`/`try_borrow_mut()`.
+  - **Verification**: `cargo clippy -p victory --all-targets --locked -- -D warnings` + `cargo build --release --locked -p victory` passed cleanly; full 12-step interactive desktop QA on `target\release\victory.exe` (toggling checkboxes across Tabs 1/2/4, toggling HUD off/on, switching HUD CPU view to physical dual-column & top-right dock live, adding/toggling/deleting custom ENV entries on Tab 5, resetting defaults, and closing) passed `12/12` with zero panics.
+
+---
+
+## 2026-12-05: Direct GPU Recorder, Cross-Shadow Flicker Elimination, CPU/Texture Hot-Path Optimisation, Exact Fast-Float Whitelist & Dual-Run 45s Sign-Off
+
+### 1. Direct GPU Back-Buffer Recorder & Full-Clip Visual QA Methodology
+- **Async D3D12 back-buffer video recorder (`crates/victory-gpu/src/host/recorder.rs`, `host.rs`, `apps/victory/src/run.rs`)**:
+  - Added `VICTORY_GPU_RECORD=<off-repo.mp4>` (enforced via `victory_core::ensure_outside_repo`) with a 3-slot `D3D12_HEAP_TYPE_READBACK` ring and background `victory-record` thread piping raw RGBA frames into `ffmpeg` (`h264_nvenc` / `libx264` fallback), gated optionally by `VICTORY_GPU_RECORD_TRIGGER`, `VICTORY_GPU_RECORD_CQ`, and `VICTORY_GPU_RECORD_FPS`.
+  - Captures exact post-composition/post-HUD swap-chain frames at full speed without desktop-capture focus interference or manual UI automation.
+- **Documented visual QA standard (`AGENTS.md`, `docs/ai-research-guide.md`)**:
+  - Replaced ~1 fps `.mp4`-only subagent spot checks with mandatory offline full-clip unique-frame deduplication, horizontal motion-compensated 1-frame A-B-A / 2-frame A-B-B-A tile scanning (`CanopyScan`), native-resolution 8-consecutive-unique-frame ROI peak strips, dual verification (parent inspection + persistent `flash` `research` subagent), and a two-run full-speed ~45s (~2,000 unique frames) zero-dropout sign-off bar.
+
+### 2. Cross-Shadow RAW & Foliage Dropout Elimination (`host/cross.rs`, `host.rs`, `draw.rs`, `list.rs`, `list/thin.rs`, `queue/behind.rs`, `descriptor/host.rs`)
+- **Root cause of 1–2 frame foliage/geometry dropouts**: intra-submission cross-list and same-list cross-shadow RAW hazards (`Step::GpuWrite(writer)` followed by `Step::Refresh(reader)` where `!Arc::ptr_eq(writer, reader)`) allowed a second shadow aliasing the same guest buffer range to read stale bytes before CPU relay write-back.
+- **Fixes**:
+  - Added `cross::cut_for_intra_raw` to split submissions when a later list reads an overlapping range written by another shadow or non-shadow write, letting `cross::plan` emit GPU-to-GPU copies without stalling on CPU relay.
+  - Added `cross::resolve_same_list_overlaps` / `resolve_same_list_writes` and `cross::record_same_list_sync` (on by default; `VICTORY_SAME_LIST_SYNC=0` disables) to record inline GPU-to-GPU copies bracketed by Enhanced `D3D12_BUFFER_BARRIER`s (or legacy Aliasing + UAV barriers) inside the same open command list, excluding self-overwrites on sub-ranges.
+  - Blocked submission joins (`joinable` / `note_join_cross_raw`) across cross-shadow RAW overlaps and eliminated per-flight `Arc` clones / map allocations in flight range tracking via deduplicated TLS merge buffers.
+  - Added unit test `same_list_overlaps_resolve_latest_and_exclude_self_overwrites` in `crates/victory-gpu/src/host/cross.rs`.
+
+### 3. CPU Submission, Recording, Memory & Texture Hot-Path Optimisations (Steps 5A, 5B-1, 5B-2)
+- **Soft-view sharding & single-pass AVX2 diff-copy (`crates/victory-hle/src/modules/xmem.rs`, `crates/victory-gpu/src/safecopy.rs`)**:
+  - Sharded `LAZY` into 64 independent 4 MiB `RwLock` buckets (`LAZY_SHARDS_MAP`) plus a fast-path-skipped `LAZY_SPANNING` map, eliminating contention between `FRONT wide` workers and title map/unmap traffic.
+  - Added `victory_safe_page_diff_copy` in `safecopy.rs` to compare 128 B chunks via AVX2 and stream-copy immediately upon the first mismatch without re-reading title memory.
+- **Descriptor table & draw-path hot spots (`descriptor/host.rs`, `descriptor.rs`, `draw.rs`, `pipeline/host.rs`)**:
+  - Added 2-frame idle retention on `ListView`, `with_listed_entries`, `FreshTableBatch::with_session`, monotonic `span_uav_writes` cursor, and batched `plan.direct` writes.
+  - Added `HostPipeline::is_bake_shader` + `State::targets_square_mrt4` reducing `is_bake_draw` to O(1).
+  - Upgraded `RootSlot` to track `ready_epoch` / `uav_written_epoch` (skipping redundant `Arc::clone`, `refresh`, and `shader_writes` within the same `write_epoch`) and added `State::root_view_cache` for aligned direct root CBV/SRV bindings.
+- **Texture hashing & staging consistency (`texture.rs`, `shadow.rs`, `host.rs`, `queue/behind.rs`)**:
+  - Added `sub_pool_each_isolated`, parallel `digest_tex` (`>= 2 MiB`), adaptive cold-texture blind-check backoff (`clean_blinds >= 4` -> `hash_every * 4`), `INITIAL_HOT_FRAMES = 4` (extended to `64` only on `found_blind`), `PRELUDE_WORKERS = 2`, and early-out on `check_intra_raw` outside `diagnostics` builds.
+  - Fixed a hash-algorithm mismatch where `Staging::note_held` stored `digest_tex` hashes while `texture::unchanged()` hashed with single-threaded `digest`, forcing `>= 2 MiB` textures to re-upload every check; unified both on `digest_tex` with a non-blocking in-place read-lock fast path (`title_memory_reading_of_now`), cutting 5 s `heap_textures` time from `836 ms` to `498 ms` (`unchanged`: `313 -> 113 ms`).
+- **Falsified & reverted (`a89f-5b2`)**: outer parallel scheduling around `stale_of_with` combined with `sub_wide_threads = clamp(2, 6)` regressed `cpu_submit` by `+1.8 ms` due to worker wakeups on small clean spans and core oversubscription; cleanly reverted to single-layer `merge_under_writes_with` and `clamp(2, 4)`.
+
+### 4. Exact Fast-Float Whitelist & Character NaN Blotch Root Cause (Step 5C)
+- **Mathematical soundness hardening (`crates/victory-shader/src/emit/bitcode.rs`, `lower.rs`, `emit/mod.rs`, `valu_tests/cost_checks.rs`)**:
+  - Removed the heuristic 2-level `is_risky_inf_source` blacklist in `bitcode.rs`.
+  - Replaced `LEGACY_SAFE (4)` gating with an exact mathematical whitelist `legacy_mul_proven_safe` (`a == b || not_zero_finite(a) || not_zero_finite(b) || (bounded(a, 12).is_some() && bounded(b, 12).is_some())`) plus exact single-sided `bounded` / two-sided `FMin(FAbs(a), FAbs(b)) == 0.0` fast paths inside `legacy_mul`.
+  - Guarded `F16_RTZ (32)` direct `legacyF32ToF16` emission behind `bounded(x, 12) <= 15.0` (`|x| <= 32768`), routing unbounded HDR inputs through `f16_toward_zero` so values `> 65504` clamp to `±65504` instead of turning into `±Inf`.
+  - Expanded `fast_float_validates_shrinks_and_protects_zero_times_log_zero` to verify 6 unbounded `0 * ±Inf` / `0 * NaN` cases and `v_cvt_pkrtz_f16_f32(±70000.0) == 0xFBFF_7BFF` on both host DX12 and WARP (passed in `1.80s`).
+- **Character clothing/skin 20×20 dark-blotch bisection**:
+  - `a90a-ff53-exact` (`VICTORY_FAST_FLOAT=53`) still showed character clothing/arm dark NaN blotches.
+  - `a90b-ff0` (`VICTORY_FAST_FLOAT=0`) was 100% blotch-free (confirming always-on Wave64 `had_pair_meet` + `LdsRun` is visually clean).
+  - `a90c2-ff52` (`VICTORY_FAST_FLOAT=52` = `LEGACY_SAFE(4) | MINMAX_MED3(16) | F16_RTZ(32)`, omitting `BINOP_SAFE(1)` `nsz|arcp` / `FMad` fusion) after warming `3,935` active shaders and `4,019` used PSOs was **100% blotch-free** (`CanopyScan max=3.15, >=5: 0`).
+  - Set `VICTORY_FAST_FLOAT=52` as the default for non-Safe presets in `crates/victory-core/src/launcher_config.rs` (overridable via `custom_env`).
+
+### 5. Temporary Probe Cleanup & Final Dual-Run 45s Sign-Off (Step 6)
+- **Cleanup**: removed temporary `crates/victory-gpu/src/tree_probe.rs` and all hooks (`lib.rs`, `draw.rs`, `host.rs`, `list.rs`, `descriptor/host.rs`), retired temporary diagnostic switches (`VICTORY_HEAP_BUF_CULL`, `VICTORY_HEAP_BUF_ALL`, `VICTORY_PRESENT_SETTLE`, `VICTORY_CROSS_WAIT_ONLY`, `VICTORY_LOG_SAME_LIST_RAW`) and unused `shadow.rs::is_write_combined`, and fixed remaining clippy lints (`spin_loop` in `shadow.rs`, redundant `return` in `host/cross.rs`). `Cargo.lock` remained untouched (`git diff Cargo.lock` empty).
+- **Dual-run 45s full-speed verification (`release`, native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, default launcher config with `VICTORY_FAST_FLOAT=52`, HUD enabled, direct GPU 60 fps NVENC capture)**:
+  - **Run 1 (`a91a-final-45s-s42`, Seed 42)**: `status=PASS`, `error_count=0`, `walk_freeze_count=0`, `remap_missed=0`, `gpu_record_frames=984 (dropped=14)`, `unique_frames=980`, `fps_avg=19.61` (`1st=20.62`, `2nd=18.59`; 78 newly visited area PSOs compiled mid-walk and cached into the `691 MB` library), `cpu_submit=29.76 ms`, `gpu_busy=26.01 ms`, `mem_committed_peak=30,220 MB (< 30,500 MB)`. `CanopyScan`: `canopy_max_score=14.57 (>=15: 0)`; all top-5 peak strips verified as foreground sign/pole/HUD parallax false positives — **0 foliage dropouts, 0 character blotches**.
+  - **Run 2 (`a91b-final-45s-s137`, Seed 137)**: `status=PASS`, `error_count=0`, `walk_freeze_count=0`, `remap_missed=0`, `gpu_record_frames=1,040 (dropped=17)`, `unique_frames=1,000`, `fps_avg=20.80` (`1st=21.46`, `2nd=20.14`), `cpu_submit=27.00 ms`, `gpu_busy=25.78 ms`, `mem_committed_peak=29,901 MB (< 30,500 MB)`. `CanopyScan`: `canopy_max_score=25.92`; all top-5 peak strips verified as foreground sign pole / van rear-window specular glint / passing seagull / foreground signage parallax false positives — **0 foliage dropouts, 0 character blotches**.
+  - **Combined visual coverage**: `1,980` unique rendered frames (`2,024` recorded frames) across two distinct patrol seeds; both parent native-resolution inspection and the independent `Video Visual QA Reviewer` (`flash`) subagent signed off **PASS** (`10/10` top peaks confirmed as foreground sign/pole/van glint/seagull/HUD parallax false positives; `0` foliage dropouts, `0` character NaN blotches, `0` texture or HUD artefacts).
+- **Final static, unit-test & policy gate sign-off (2026-12-05)**:
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+  - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS (0 warnings)**.
+  - `cargo test --workspace --locked`: **PASS** across all workspace crates (`victory` `52+3`, `victory-core` `27`, `victory-formats` `87`, `victory-game` `43`, `victory-gpu` `889`, `victory-hle` `416+2`, `victory-loader` `75+4`, `victory-pe` `36`, `victory-pipeline` `13`, `victory-shader` `477`, all `0 failed`; only the pre-existing untouched upstream `crates/victory-loader/src/heap_sites/frame_users.rs` triggers `xtask`'s hex-run policy check).
+  - `cargo test --locked -p victory-gpu --features diagnostics --lib -- hwrt wbi descriptor::host cross` (with Windows Kits `dxcompiler.dll` on `PATH`): **PASS (`119 passed, 0 failed`)**.
+  - `cargo xtask policy`: **0 violations** across all modified/added files and documentation (sole remaining hit is the pre-existing untouched `frame_users.rs`); `git diff Cargo.lock` is empty.
+
+---
+
+## 2026-12-05 (Phase 2): Hair-Smudge `FMAD`/`RCP_ARCP` Fix, CPU-8A..8D / CPU-9A / GPU-3A Hot-Path Optimisations & Pre-Commit Cleanup
+
+### 1. Hair/Limb Smudge Root Cause & Clean `FMAD` / `RCP_ARCP` Bit Split (`victory-shader`, `launcher_config.rs`)
+- **Root cause proven by visual bisection**: comparing spotless `a118c3-bisect-ff52` (`VICTORY_FAST_FLOAT=52`) against smudged runs (`a90a` `ff53`, `a97b` `ff124`, `a118a/b` `ff118`) isolated the jumping hair/limb black-smudge artefact to `ALLOW_RECIPROCAL` (`arcp`) emitted on `v_rcp_f32` / `v_rcp_iflag_f32`. Relaxing reciprocals broke RDNA2's integer-division scale (`0x4f7ffffe`) and stripped `precise` in NVVM on `v_div_scale_f32` + `v_rcp_f32` + `v_div_fixup_f32` sequences.
+- **Fix (`emit/mod.rs`, `emit/lower.rs`, `emit/bitcode.rs`, `emit/bitcode/opt.rs`, `valu_tests/cost_checks.rs`)**:
+  - Split `fast_float::FMAD_RCP (64)` into `FMAD (64)` (pure `FMad` + `mark_fmad_candidate`, strict IEEE reciprocals) and opt-in `RCP_ARCP (128)` (`arcp` on `v_rcp_f32` only; `v_rcp_iflag_f32` is now unconditionally strict IEEE `1.0 / a`), raising `ALL` to `255`.
+  - Updated `cost_checks.rs` test #5 to `ff116` (`LEGACY_SAFE(4) | MINMAX_MED3(16) | F16_RTZ(32) | FMAD(64)`) and added host DX12 + WARP bit-exact regression checks for `v_rcp_f32` under `ff116` and `v_rcp_iflag_f32` under `ff::ALL`.
+  - Fixed `collapsible_if` lint in `emit/bitcode/opt.rs`.
+- **Launcher defaults (`crates/victory-core/src/launcher_config.rs`)**:
+  - Persisted spotless `VICTORY_FAST_FLOAT=116` for non-Safe presets, plus `VICTORY_HW_RT_TUNE_FLAGS=1` (under `RtMode::HwRt`), `VICTORY_OFF_TITLE_CCD=vcache` & `VICTORY_WIDE_THREADS=6` (under `submit_split`), and `VICTORY_NARROW_ACCESS=1` (under `narrow_barriers`).
+
+### 2. CPU-8A..8D, CPU-9A & GPU-3A Hot-Path Optimisations (`victory-gpu`)
+- **Lock-free shadow staleness & cached UAV flags (`shadow.rs`)**: added `desc_info: OnceLock<(u64, bool)>` caching `allow_uav()`, lock-free `copy_stale_lockfree` (`fetch_max(now, Release)`), and atomic `Shadow::landed`.
+- **L2-resident descriptor views & batched dynamic/table copies (`descriptor/host.rs`)**:
+  - Flattened `ListViews` into `made: HashMap<[u32; 3], u32>` + `entries: Vec<Option<ListView>>` (storing `view: None` whenever `buf_copy.is_some()`).
+  - Added zero-clone `stage_listed_with` (`with_view_at`) and `HostHeap::mirror_with` (`quick` fast path), plus `view_home_exact` skipping `resource::element(format)` when `raw || stride > 0`.
+  - Added cross-draw `PendingTableCopies` (`CHUNK = 256`, caching `dst_heap` across flushes until `flush_and_release()`).
+  - Added `HostHeap::raw_srv_batched`, `raw_uav_batched`, and `null_raw_batched` backed by `ListViews::raw_made` (`RAW_SLOTS = 8192`, `CBV_SLOTS = 8192`) + lock-free `pin_dynamic_ref_with`, eliminating `GetDesc()`, per-slot `self.kept[index]` locking, and global `RETIRED` mutex contention on dynamic root SRVs/UAVs.
+- **Draw-path & table-cache compaction (`draw.rs`)**:
+  - Compacted `FreshTable` to a 40-byte inline-1 `ReadyStorage` union (`size_of::<((u64, u32, u64), FreshTable)>() <= 64`, 0 heap allocations for 0/1-reader tables) populated immediately on table miss.
+  - Compacted `SameEntry` (`(u64, u64, ResourceType, usize, u8)`), keyed `SAME_BUF_ENTRIES` on `write_epoch`, switched `tables.direct` to zero-clone `mirror_with`, added per-list `RootCache` bitmask deduplication of root SRV/CBV/UAV GPU VA and root descriptor table COM calls, and skipped redundant non-bake `early_textures` passes once `host.buffer_frame != 0`.
+  - Added fine-grained `ROOTS_PROF` and `TABLES_PROF` counters gated strictly behind `VICTORY_PROF_TABLES=1`.
+- **Submit/list teardown & Enhanced Barrier upgrades (`host.rs`, `host/send.rs`)**:
+  - Removed false `changed_something()` on `Vacant` in `HostList::transition`/`settle`; added `HostList::has_coming` / `has_prelude` atomic guards and fast-path skips in `HostList::reset()`/`close()` to avoid locking empty `BATCH_SPARES`/`twins`/`coming`/`prelude`/`pipelines` structures.
+  - Gated synchronous `land()` behind `VICTORY_SUBMIT_LAND_ASYNC` (toggled on) and upgraded `Own::record` in `host/send.rs` to emit stage-scoped Enhanced `D3D12_BUFFER_BARRIER`s when `enhanced_barriers()` is active.
+
+### 3. Measurements & Falsified Experiments Cleanup
+- **Controlled benchmarks (native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`)**:
+  - `a120b` (30 s baseline pre-8B): `27.10 FPS`, `submit = 22.35 ms`, `gpu_busy = 23.06 ms`, `gpu_util = 60.72%`, `THIN = 203.7 ms`, `early = 539 ms`.
+  - `a120c` (CPU-8B + GPU-3A): stationary reached `34.9 FPS` (`gpu_util = 89%`, `THIN = 139.7 ms`, `submit = 19.6 ms`); walk sec 4–9 held `31.0–31.5 FPS` (`submit = 18.1–20.0 ms`, `THIN = 147–155 ms`, `gpu_busy = 20.6–22.3 ms`, `early = 0 (0 ms)`); full 30 s average (`25.72 FPS`) only dipped because 13 cold `-mask` PSOs compiled mid-walk (`make_ms_each = 2,373 ms`).
+  - `a121a-xray-8c` (15 s heavy X-Ray post-8C vs `a119a-xray`): `24.55 FPS` vs `20.53 FPS` (`+4.02 FPS` under profiling), `mem_peak = 28,730 MB` (`-678 MB`), `bind_early: 15.1 -> 6.0 ms`, `tables.direct: 11.0 -> 6.8 ms`, `flush: 3.9 -> 1.3 ms`, `reset_close: 18.3 -> 16.6 ms`, `after_send: 3.4 -> 0.2 ms`.
+- **Falsified & removed experimental plumbing (`watch.rs`, `shadow.rs`, `host.rs`)**:
+  - Removed unused `GuardedBatch`, `guard_batch_disjoint`, `is_view_hint`, `Shadow::is_guarded`, `update_with_ahead_guarded`, `update_with_guarded`, `VICTORY_SPLIT_LARGE_MB` (regressed guarded shadows in `a120a`), and `VICTORY_ALIAS_HOT_MS` / `alias_hot` (regressed `stale_under_flights`), deleting `~500` lines of dead code.
+- **View-guard linearizability fixes caught by pre-commit stress testing (`watch.rs`, `host.rs`)**:
+  - Unified `ensure_asked`'s fallback view-guard path onto `guard_and_commit` (removing dead `publish_known`), eliminating a race where a concurrent reader hitting the `known_view` fast path could bypass `Asking::hold` and observe `g.clean` before the slow path wrote `WRITTEN_EPOCHS`.
+  - Fixed `guard_stripe`'s `deferred_aliases` re-lock path to commit a fresh `deferred_now = next_asking()` into `WRITTEN_EPOCHS` *after* all cross-shard aliases are verified `PROTECTED && ALIASED && !OPENING` and *before* marking the parent block clean/published, eliminating lost writes during cross-shard alias protection (`no_write_through_another_view_is_lost_between_askers`).
+  - Shared `watch::one_submission_test()` between `watch.rs` and `host.rs` `ask_once`/`ask_once_end` unit tests so parallel test execution cannot stomp another test's active `JOURNAL.ahead` window.
+- **Pre-commit CI & policy verification (2026-12-06)**:
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+  - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS (0 warnings)**.
+  - Workspace unit & integration tests: **PASS** across every workspace crate (`victory` `52+3`, `victory-core` `27`, `victory-formats` `87`, `victory-game` `43`, `victory-gpu` `895` × 3 consecutive runs + `watch::many_askers_tests` `50/50` stress runs, `victory-hle` `416+2`, `victory-loader` `75+4`, `victory-pe` `36`, `victory-pipeline` `13`, `victory-shader` `484`, all `0 failed`).
+  - `cargo test --locked -p victory-gpu --features diagnostics --lib -- hwrt wbi descriptor::host cross`: **PASS (`124 passed, 0 failed`)**.
+  - `git diff Cargo.lock`: empty; `cargo xtask policy --staged`: **PASS (0 violations)**.
+- **Open leads for next optimisation pass**:
+  - Benchmark CPU-8D (`raw_srv_batched` / `ListViews::raw_made`) against `a121a`'s `bind_roots.rsrv` (`9.9–78.0 ms`).
+  - Investigate guarded-alias `VirtualProtect` convoy (`glock = 15.19 ms`, `pcov = 6.14 ms`, `hot = 340–371`; candidate `VICTORY_GUARD_HOT` tuning).
+  - Profile top-10 GPU shaders and remaining legacy barriers in `record_prelude`.
+
+
+
+
 

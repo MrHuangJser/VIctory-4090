@@ -2,7 +2,6 @@ use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
 };
-use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
@@ -101,12 +100,9 @@ fn wheel() -> std::sync::MutexGuard<'static, Wheel> {
 }
 
 /// A `WM_MOUSEWHEEL` delta from the window procedure. Only counted while mouse and keyboard
-/// are on, the game window has the focus and F1 is closed.
+/// are on and the game window has the focus.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
-    if enabled()
-        && !victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed)
-        && unsafe { wm::GetForegroundWindow() } == hwnd
-    {
+    if enabled() && unsafe { wm::GetForegroundWindow() } == hwnd {
         wheel().scroll(delta);
     }
 }
@@ -208,13 +204,10 @@ fn load() -> Option<Bindings> {
     }
 }
 
-/// The bindings, read again each time F1's KEY BINDINGS wrote the file
-/// (`victory_gpu::MNK_BINDINGS_CHANGED`); a file that no longer reads keeps the last ones.
+/// Mouse and keyboard bindings loaded once from the configured file.
 fn config() -> Option<Arc<Bindings>> {
-    static CONFIG: Mutex<(u32, Option<Option<Arc<Bindings>>>)> = Mutex::new((0, None));
-    let changed = victory_gpu::MNK_BINDINGS_CHANGED.load(Relaxed);
-    let mut c = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-    refresh(&mut c, changed, load)
+    static CONFIG: OnceLock<Option<Arc<Bindings>>> = OnceLock::new();
+    CONFIG.get_or_init(|| load().map(Arc::new)).clone()
 }
 
 /// [`config`]'s rule: `state` is the write count last read at and what was read (`None`: not
@@ -222,6 +215,7 @@ fn config() -> Option<Arc<Bindings>> {
 /// after a file that did not read: a typo in `bindings.ini` turned mouse and keyboard off at
 /// the start, and KEY BINDINGS, which writes the line picked over it ("USED AT ONCE"), was
 /// never read again until a restart. A file that no longer reads keeps the last bindings.
+#[cfg(test)]
 fn refresh<B>(state: &mut (u32, Option<Option<Arc<B>>>), changed: u32, load: impl FnOnce() -> Option<B>) -> Option<Arc<B>> {
     match &state.1 {
         None => *state = (changed, Some(load().map(Arc::new))),
@@ -336,8 +330,8 @@ impl Mouse {
 pub(super) fn sample() -> Option<PadState> {
     let b = config()?;
     let mut m = mouse();
-    // F1 open or window being dragged/resized: leave the cursor free.
-    if victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) || crate::modules::lifecycle::mouse_dragging() {
+    // Window being dragged/resized: leave the cursor free.
+    if crate::modules::lifecycle::mouse_dragging() {
         *m = Mouse::default();
         *wheel() = Wheel::default();
         return Some(PadState::default());

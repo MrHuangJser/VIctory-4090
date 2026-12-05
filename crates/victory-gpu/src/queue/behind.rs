@@ -528,6 +528,7 @@ impl<W: Work> Lane<W> {
                 at.and_then(|at| Some((at, state.items.remove(at)?)))
             };
             let Some((at, next)) = next else {
+                crate::host::JOIN_STOP[0].fetch_add(1, Relaxed);
                 break;
             };
             // (Back where it was: parts of one submission share a number.)
@@ -540,8 +541,8 @@ impl<W: Work> Lane<W> {
                     Self::insert_unfolded(&mut state, insert_at, unfolded);
                     continue;
                 }
-                let mut state = self.lock();
-                state.items.insert(at, next);
+                self.lock().items.insert(at, next);
+                crate::host::JOIN_STOP[1].fetch_add(1, Relaxed);
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -731,6 +732,7 @@ impl Work for Job {
                 let met = wait.met();
                 let ahead = !met && crate::host::late_met_known(wait) == Some(true);
                 if !met && !ahead && !hosts().any(|list| crate::host::will_meet(list, wait)) {
+                    crate::host::JOIN_STOP[2].fetch_add(1, Relaxed);
                     return Err(next);
                 }
             }
@@ -739,17 +741,25 @@ impl Work for Job {
                 if crate::fence::completed(fence.as_this()) < value
                     && !signals.iter().any(|(f, v)| f.as_this() == fence.as_this() && *v >= value)
                 {
+                    crate::host::JOIN_STOP[3].fetch_add(1, Relaxed);
                     return Err(next);
                 }
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
+                if count >= most || lists.1.len() + runs.len() > most_lists {
+                    crate::host::JOIN_STOP[5].fetch_add(1, Relaxed);
+                    return Err(next);
+                }
+                if !crate::host::joinable(hosts(), &runs) {
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => {
+                crate::host::JOIN_STOP[4].fetch_add(1, Relaxed);
+                return Err(next);
+            }
         }
         let taken = std::mem::replace(self, Job::Wait(crate::fence::FenceRef::none(), 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -941,11 +951,17 @@ fn started() -> bool {
             crate::cores::keep_submit_core("victory-submit");
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
-            if ended.is_err() {
-                // Nothing would ever be sent again, and the title's thread
-                // would stand at its next present for good.
-                crate::host::fail(format_args!("the thread that prepares and sends submissions panicked"));
-            }
+            let Err(payload) = ended;
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            // Nothing would ever be sent again, and the title's thread
+            // would stand at its next present for good.
+            crate::host::fail(format_args!(
+                "the thread that prepares and sends submissions panicked: {msg}"
+            ));
         };
         match std::thread::Builder::new().name("victory-submit".into()).spawn(worker) {
             Ok(_) => {
@@ -1118,6 +1134,13 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    if crate::watch::prof_refresh() {
+        let js: [f64; 9] = std::array::from_fn(|i| crate::host::JOIN_STOP[i].swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "join_stop/f: empty={:.1} folded={:.1} val={:.1} fence={:.1} pres={:.1} cap={:.1} copy={:.1} run={:.1} blocked={:.1}",
+            js[0], js[1], js[2], js[3], js[4], js[5], js[6], js[7], js[8],
+        );
+    }
 }
 
 #[cfg(test)]

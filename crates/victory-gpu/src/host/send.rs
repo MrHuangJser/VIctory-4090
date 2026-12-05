@@ -121,7 +121,7 @@ fn kept() -> u64 {
     if crate::residency::small_host_ram() {
         128 << 20
     } else {
-        768 << 20
+        192 << 20
     }
 }
 
@@ -142,6 +142,7 @@ pub(super) fn trim() {
         evicted.append(&mut *bar);
     }
     drop(evicted);
+    super::cross::trim();
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -264,6 +265,7 @@ pub(super) fn give_back(memory: Memory) {
         }
     }
     drop(evicted);
+    super::cross::trim();
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -391,21 +393,24 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         return None;
     }
     let memory = memory(host, at)?;
-    let mut pins = Vec::new();
+    let mut pins: Vec<crate::shadow::CpuMapping<'_>> = Vec::new();
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_moves);
     for ((shadow, _), copy) in dirty.iter().zip(&copies) {
         if !copy.runs.is_empty() {
-            let mut current: Option<crate::shadow::OwnedCpuMapping> = None;
+            let mut current: Option<crate::shadow::CpuMapping<'_>> = None;
             for &(a, to, n) in &copy.runs {
                 if !current.as_ref().is_some_and(|m| m.covers(a, n))
-                    && let Some(prev) = current.replace(shadow.own_card_data_range(a, n))
+                    && let Some(prev) = current.replace(shadow.card_data_range(a, n))
+                    && prev.holds_lease()
                 {
                     pins.push(prev);
                 }
                 let src = current.as_ref().unwrap().ptr_at(a) as usize;
                 moves.push((src, memory.data + to as usize, n));
             }
-            if let Some(last) = current {
+            if let Some(last) = current
+                && last.holds_lease()
+            {
                 pins.push(last);
             }
         }
@@ -457,6 +462,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     };
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    let use_stream_wc = memory.on_card;
     let parallelize_copies = parallel_copy_work(moves.len(), total_run_bytes, !work.is_empty());
     if parallelize_copies {
         let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
@@ -470,26 +476,40 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
                 for &(from, to, len) in &copy_pieces[lo..hi] {
                     // SAFETY: disjoint non-overlapping destination slices in
                     // `memory.data` and read-only CPU-side source mappings.
-                    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+                    unsafe { copy_to_send(from as *const u8, to as *mut u8, len, use_stream_wc) };
+                }
+                if use_stream_wc {
+                    flush_wc_stores();
                 }
             }
         };
         if total_tasks > 1 {
-            crate::land::each_under(total_tasks, &one);
+            crate::shadow::wide_each_scoped(total_tasks, 1, &|lo, hi| {
+                for i in lo..hi {
+                    one(i);
+                }
+            });
         } else if total_tasks == 1 {
             one(0);
         }
     } else {
         if !work.is_empty() {
             if work.len() > 1 {
-                crate::land::each_under(work.len(), &run_scatter);
+                crate::shadow::wide_each_scoped(work.len(), 1, &|lo, hi| {
+                    for i in lo..hi {
+                        run_scatter(i);
+                    }
+                });
             } else {
                 run_scatter(0);
             }
         }
         for &(from, to, len) in &moves {
             // SAFETY: inside the CPU-side mapping and `memory.data`.
-            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+            unsafe { copy_to_send(from as *const u8, to as *mut u8, len, use_stream_wc) };
+        }
+        if use_stream_wc {
+            flush_wc_stores();
         }
     }
     drop(pins);
@@ -524,6 +544,111 @@ impl Own {
         looked: impl Fn(&Shadow) -> bool,
     ) {
         let source = &self.memory.buffer;
+        let enhanced_list7 = host
+            .enhanced_barriers()
+            .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
+            .flatten();
+        if let Some(list7) = &enhanced_list7 {
+            let (mut first_eb, mut last_eb): (Vec<D3D12_BUFFER_BARRIER>, Vec<D3D12_BUFFER_BARRIER>) =
+                (Vec::new(), Vec::new());
+            let mut has_runs = false;
+            let mut has_pairs = false;
+            for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+                if !copy.runs.is_empty() {
+                    has_runs = true;
+                }
+                for &(a, from, n) in &copy.runs {
+                    // SAFETY: the caller's; live buffers, ranges inside them.
+                    unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                }
+                let wrote_copy = looked(shadow) || !copy.runs.is_empty();
+                let mut wrote_scatter = false;
+                if copy.pairs.1 > 0 {
+                    has_pairs = true;
+                    wrote_scatter = true;
+                    if wrote_copy {
+                        first_eb.push(D3D12_BUFFER_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),
+                            Offset: 0,
+                            Size: u64::MAX,
+                        });
+                    }
+                }
+                if shadow.card_has_before() && (!copy.runs.is_empty() || wrote_scatter) {
+                    let (sync_b, access_b) = if wrote_scatter {
+                        (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS)
+                    } else {
+                        (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST)
+                    };
+                    last_eb.push(D3D12_BUFFER_BARRIER {
+                        SyncBefore: sync_b,
+                        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        AccessBefore: access_b,
+                        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                        pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),
+                        Offset: 0,
+                        Size: u64::MAX,
+                    });
+                }
+            }
+            if self.memory.on_card && has_runs && has_pairs {
+                first_eb.push(D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                    pResource: std::mem::ManuallyDrop::new(Some(source.clone())),
+                    Offset: 0,
+                    Size: u64::MAX,
+                });
+            }
+            let emit_eb = |bars: &mut Vec<D3D12_BUFFER_BARRIER>| {
+                if bars.is_empty() {
+                    return;
+                }
+                let group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: bars.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: bars.as_ptr() },
+                };
+                // SAFETY: an open `ID3D12GraphicsCommandList7` with valid live buffer refs.
+                unsafe { list7.Barrier(&[group]) };
+                crate::barstat::enhanced(0, bars.len(), 0);
+                for b in bars.drain(..) {
+                    let _ = std::mem::ManuallyDrop::into_inner(b.pResource);
+                }
+            };
+            emit_eb(&mut first_eb);
+            // SAFETY: the caller's; live objects.
+            unsafe {
+                if let Some(pass) = pass(host)
+                    && has_pairs
+                {
+                    list.SetComputeRootSignature(&pass.root);
+                    list.SetPipelineState(&pass.pso);
+                    list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
+                    for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                        list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
+                        const MOST: u32 = 256 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                        let (at, words) = copy.pairs;
+                        let mut done = 0;
+                        while done < words {
+                            let n = (words - done).min(MOST);
+                            let constants = [at as u32 + done * 8, n];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(n.div_ceil(256), 1, 1);
+                            done += n;
+                        }
+                    }
+                }
+            }
+            emit_eb(&mut last_eb);
+            return;
+        }
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -595,6 +720,84 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+/// Streams bytes from CPU memory into Write-Combined PCIe BAR (`GPU_UPLOAD`)
+/// memory using 32-byte-aligned AVX2 non-temporal stores (`_mm256_stream_si256`)
+/// in 128-byte bursts so Zen 4 fills WC combining buffers cleanly without
+/// polluting L1/L2/3D V-Cache. Caller invokes [`flush_wc_stores`] after a
+/// thread finishes its batch of WC copies.
+///
+/// # Safety
+/// Same requirements as `std::ptr::copy_nonoverlapping(src, dst, len)`.
+#[inline]
+unsafe fn copy_to_send(src: *const u8, dst: *mut u8, len: usize, stream_wc: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if stream_wc && len >= 256 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 detected dynamically above; caller upholds pointer validity
+        // and non-overlap for `len` bytes.
+        unsafe { copy_wc_avx2(src, dst, len) };
+        return;
+    }
+    let _ = stream_wc;
+    // SAFETY: caller guarantees valid non-overlapping `src` and `dst` of `len` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_wc_avx2(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+    let misalign = (dst as usize) & 31;
+    if misalign != 0 {
+        let head = (32 - misalign).min(len);
+        // SAFETY: `head <= len`, valid non-overlapping prefix.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        // SAFETY: advancing by `head <= len`.
+        src = unsafe { src.add(head) };
+        // SAFETY: advancing by `head <= len`; `dst` is now 32-byte aligned.
+        dst = unsafe { dst.add(head) };
+        len -= head;
+    }
+    while len >= 128 {
+        // SAFETY: `dst` is 32-byte aligned and `len >= 128`; `src` is valid for 128 bytes.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src.add(32).cast::<__m256i>());
+            let v2 = _mm256_loadu_si256(src.add(64).cast::<__m256i>());
+            let v3 = _mm256_loadu_si256(src.add(96).cast::<__m256i>());
+            _mm256_stream_si256(dst.cast::<__m256i>(), v0);
+            _mm256_stream_si256(dst.add(32).cast::<__m256i>(), v1);
+            _mm256_stream_si256(dst.add(64).cast::<__m256i>(), v2);
+            _mm256_stream_si256(dst.add(96).cast::<__m256i>(), v3);
+            src = src.add(128);
+            dst = dst.add(128);
+        }
+        len -= 128;
+    }
+    while len >= 32 {
+        // SAFETY: `dst` is 32-byte aligned and `len >= 32`.
+        unsafe {
+            let v = _mm256_loadu_si256(src.cast::<__m256i>());
+            _mm256_stream_si256(dst.cast::<__m256i>(), v);
+            src = src.add(32);
+            dst = dst.add(32);
+        }
+        len -= 32;
+    }
+    if len > 0 {
+        // SAFETY: remaining tail `len < 32` inside original slice.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+}
+
+#[inline]
+fn flush_wc_stores() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 `_mm_sfence` is guaranteed on all x86-64 targets.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
     }
 }
 
@@ -673,6 +876,31 @@ mod tests {
         ]);
         assert_eq!(pieces, vec![(0x10_0000, 0x20_0000, COPY_TASK_BYTES)]);
         assert_eq!(tasks, vec![(0, 1)]);
+    }
+
+    #[test]
+    fn streaming_wc_copy_matches_bytewise_across_alignments() {
+        let src: Vec<u8> = (0..4096usize).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+        for dst_off in [0usize, 1, 7, 15, 16, 31, 32] {
+            for src_off in [0usize, 3, 17] {
+                for len in [0usize, 1, 31, 128, 255, 256, 257, 513, 1024, 1537] {
+                    let mut dst = vec![0xAAu8; dst_off + len + 64];
+                    // SAFETY: slices are disjoint and within allocated bounds.
+                    unsafe {
+                        copy_to_send(
+                            src.as_ptr().add(src_off),
+                            dst.as_mut_ptr().add(dst_off),
+                            len,
+                            true,
+                        );
+                    }
+                    flush_wc_stores();
+                    assert!(dst[..dst_off].iter().all(|&b| b == 0xAA));
+                    assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
+                    assert!(dst[dst_off + len..].iter().all(|&b| b == 0xAA));
+                }
+            }
+        }
     }
 
     use super::*;

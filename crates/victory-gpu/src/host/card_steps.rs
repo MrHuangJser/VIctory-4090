@@ -888,26 +888,46 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     (steps[reader].0 as usize >= cut).then_some(cut)
 }
 
-/// Direct-mapped 256-entry L1 page ring replacing `HashMap<usize, ()>` for
-/// per-submission [`mapped`] checks (zero heap allocation).
+/// Direct-mapped 1024-entry L1 page ring replacing `HashMap<usize, ()>` for
+/// per-submission [`mapped`] checks (zero heap allocation, avoids hash
+/// collisions across 600+ card-step copy spans).
 struct MappedPages {
-    slots: [usize; 256],
+    slots: [usize; 1024],
+    unmap_gen: u64,
 }
 
 impl MappedPages {
     fn new() -> Self {
-        Self { slots: [0; 256] }
+        Self {
+            slots: [0; 1024],
+            unmap_gen: crate::watch::unmap_gen(),
+        }
+    }
+
+    fn refresh_gen(&mut self) {
+        let now = crate::watch::unmap_gen();
+        if self.unmap_gen != now {
+            self.slots.fill(0);
+            self.unmap_gen = now;
+        }
     }
 
     #[inline]
     fn contains(&self, page: usize) -> bool {
-        self.slots[page & 255] == page.wrapping_add(1)
+        self.slots[page & 1023] == page.wrapping_add(1)
     }
 
     #[inline]
     fn insert(&mut self, page: usize) {
-        self.slots[page & 255] = page.wrapping_add(1);
+        self.slots[page & 1023] = page.wrapping_add(1);
     }
+}
+
+thread_local! {
+    /// Persistent `MappedPages` cache on `victory-submit`, invalidated
+    /// automatically whenever `watch::unmap_gen()` advances on any unmap/free.
+    static MAPPED_CACHE_TLS: std::cell::RefCell<MappedPages> =
+        std::cell::RefCell::new(MappedPages::new());
 }
 
 /// Whether every page of `[from, to)` can be read (through the kernel:
@@ -1057,15 +1077,35 @@ fn record(
     unsafe {
         if first {
             // What earlier lists' shaders wrote, first.
-            crate::barstat::rb(list, &[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            }]);
+            if host().is_some_and(place::enhanced_barriers)
+                && place::narrow_access()
+                && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+            {
+                let g = [D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                }];
+                crate::barstat::enhanced(1, 0, 0);
+                list7.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pGlobalBarriers: g.as_ptr(),
+                    },
+                }]);
+            } else {
+                crate::barstat::rb(list, &[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                }]);
+            }
         } else {
             crate::barstat::rb(list, &[transition(between, constants, dest)]);
         }
@@ -1089,12 +1129,67 @@ struct Own {
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
-// thread at a time (the submitting one until it is sent, then the one that
-// lands it, then nobody until it is taken out of `POOL`).
+// thread at a time (the submitting one populates `deferred()` before publish,
+// `victory-send` exclusively records and closes `list.list` before submitting
+// via `OwnRecord`, then `victory-relay` lands it after GPU completion and
+// returns it to `POOL`).
 unsafe impl Send for Own {}
+// SAFETY: same strict phase-separated ownership across submit -> send -> relay.
+unsafe impl Sync for Own {}
 
 /// Those that have landed: closed, their steps dropped.
-static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
+static POOL: Mutex<Vec<Arc<Own>>> = Mutex::new(Vec::new());
+
+/// Deferred D3D12 command-list recording for `card_steps::take_fills_only`
+/// handed off to `victory-send` (`VICTORY_SUBMIT_SPLIT=1`) so `allocator.Reset()`,
+/// `list.Reset()`, ~660 `CopyBufferRegion`s, barriers, and `list.Close()` run
+/// off `victory-submit`'s critical path.
+pub(super) struct OwnRecord {
+    own: Arc<Own>,
+    needs_reset: bool,
+    reads: Vec<(Arc<Shadow>, u64, u64, u64)>,
+    writes: Vec<(ID3D12Resource, u64, u64, u64)>,
+    #[cfg(feature = "diagnostics")]
+    ops_len: usize,
+    #[cfg(feature = "diagnostics")]
+    end: u64,
+}
+
+// SAFETY: `Arc<Own>`, `Arc<Shadow>`, and `ID3D12Resource` are free-threaded;
+// `OwnRecord` is constructed on `victory-submit` and consumed once on `victory-send`
+// before `ExecuteCommandLists` touches `own.list.list`.
+unsafe impl Send for OwnRecord {}
+
+impl OwnRecord {
+    pub(super) fn record(self) {
+        if self.needs_reset {
+            self.own.list.reset_d3d12_for_card_steps();
+        }
+        #[cfg(feature = "diagnostics")]
+        self.own.list.note_op(|| {
+            format!(
+                "{} copies of title memory done on the card and 0 brought into other host copies, {} bytes (VICTORY_CARD_STEPS)",
+                self.ops_len, self.end
+            )
+        });
+        #[cfg(feature = "diagnostics")]
+        let wbi_tok = self.own.list.wbi_begin(|| format!("card_steps ops={} fwd=0 end={}", self.ops_len, self.end));
+        let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = self
+            .reads
+            .iter()
+            .map(|(s, src_off, dst_off, len)| (&s.buffer, *src_off, *dst_off, *len))
+            .collect();
+        let writes: Vec<(&ID3D12Resource, u64, u64, u64)> = self
+            .writes
+            .iter()
+            .map(|(b, dst_off, src_off, len)| (b, *dst_off, *src_off, *len))
+            .collect();
+        record(true, &self.own.list.list, &self.own.between, &reads, &writes);
+        #[cfg(feature = "diagnostics")]
+        self.own.list.wbi_end(wbi_tok);
+        self.own.list.close_d3d12_for_card_steps();
+    }
+}
 
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
@@ -1109,11 +1204,13 @@ static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// list by address, a compact bitset of step indices — avoids thousands of
 /// `HashSet` inserts and ~75,000 hashed lookups per frame).
 pub(super) struct Taken {
-    own: Own,
+    own: Arc<Own>,
     steps: Vec<(usize, Vec<u64>)>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
     /// The slots it fills, if they are written later ([`Host::card_steps`]).
     slots: Option<Slots>,
+    /// Deferred D3D12 command recording for `own.list` on `victory-send`.
+    pending_record: Option<OwnRecord>,
 }
 
 /// The descriptor slots a submission's steps on the card fill: each is
@@ -1174,6 +1271,12 @@ impl Taken {
     /// to the queue.
     pub(super) fn slots(&mut self) -> Option<Slots> {
         self.slots.take()
+    }
+
+    /// Deferred D3D12 command recording for `own.list`, executed on `victory-send`
+    /// before `ExecuteCommandLists`.
+    pub(super) fn take_pending_record(&mut self) -> Option<OwnRecord> {
+        self.pending_record.take()
     }
 
     /// Bitset of steps taken on `list`, looked up once per list instead of per step.
@@ -1260,6 +1363,9 @@ impl Host {
             let mut need_full = false;
             let mut early_refusal: Option<&'static str> = None;
             let mut fills: Vec<(usize, usize, u32, u32, FillTo)> = Vec::new();
+            let mut placed_ranges: Vec<(usize, usize)> = Vec::new();
+            let mut placed_min = usize::MAX;
+            let mut placed_max = 0usize;
             'scan: for (n, list) in runs.iter().enumerate() {
                 let list_idx = n as u32;
                 let deferred = list.deferred();
@@ -1268,12 +1374,37 @@ impl Host {
                 }
                 let mut check = |i: usize, step: &Step| -> bool {
                     match step {
-                        Step::Copy(..) | Step::Placed(..) => {
+                        Step::Copy(..) => {
                             need_full = true;
                             return false;
                         }
+                        Step::Placed(p) => {
+                            // A placed copy only interacts with `card_steps` if its
+                            // source/destination overlaps an active flight write or
+                            // a later `Step::Fill` reads its destination bytes.
+                            if p.len > 0 {
+                                let d_end = p.dst.saturating_add(p.len);
+                                if quick_touches(p.dst, d_end)
+                                    || (p.src != 0 && quick_touches(p.src, p.src.saturating_add(p.len)))
+                                {
+                                    need_full = true;
+                                    return false;
+                                }
+                                placed_min = placed_min.min(p.dst);
+                                placed_max = placed_max.max(d_end);
+                                placed_ranges.push((p.dst, d_end));
+                            }
+                        }
                         Step::Fill(_, src, len, to) => {
-                            if quick_touches(*src, *src + *len) {
+                            let end = src.saturating_add(*len);
+                            if end > placed_min
+                                && *src < placed_max
+                                && placed_ranges.iter().any(|&(a, b)| a < end && b > *src)
+                            {
+                                need_full = true;
+                                return false;
+                            }
+                            if quick_touches(*src, end) {
                                 if let Some(fto) = to {
                                     if fills.is_empty() {
                                         fills.reserve(256);
@@ -1392,16 +1523,65 @@ impl Host {
             }));
             compact_writers(all)
         };
-        let mut ops: Vec<Op> = Vec::with_capacity(fills.len());
-        let mut places: HashMap<(usize, usize, usize), usize> =
-            HashMap::with_capacity_and_hasher(fills.len().min(2048), Default::default());
-        let mut read_at: Vec<Place> = Vec::with_capacity(fills.len().min(2048));
-        let mut read_from: Vec<Arc<Shadow>> = Vec::with_capacity(fills.len().min(2048));
-        let mut held: HashMap<(usize, usize), Arc<Shadow>> =
-            HashMap::with_capacity_and_hasher(fills.len().min(1024), Default::default());
-        let mut room = MappedPages::new();
+        thread_local! {
+            static FILL_PLACES_TLS: std::cell::RefCell<HashMap<(usize, usize, usize), usize>> =
+                std::cell::RefCell::new(HashMap::with_capacity_and_hasher(1024, Default::default()));
+            static FILL_HELD_TLS: std::cell::RefCell<HashMap<(usize, usize), Arc<Shadow>>> =
+                std::cell::RefCell::new(HashMap::with_capacity_and_hasher(512, Default::default()));
+            static FILL_OPS_TLS: std::cell::RefCell<Vec<Op>> = const { std::cell::RefCell::new(Vec::new()) };
+            static FILL_READ_AT_TLS: std::cell::RefCell<Vec<Place>> = const { std::cell::RefCell::new(Vec::new()) };
+            static FILL_READ_FROM_TLS: std::cell::RefCell<Vec<Arc<Shadow>>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut ops = FILL_OPS_TLS.with_borrow_mut(std::mem::take);
+        ops.clear();
+        let mut places = FILL_PLACES_TLS.with_borrow_mut(std::mem::take);
+        places.clear();
+        let mut read_at = FILL_READ_AT_TLS.with_borrow_mut(std::mem::take);
+        read_at.clear();
+        let mut read_from = FILL_READ_FROM_TLS.with_borrow_mut(std::mem::take);
+        read_from.clear();
+        let mut held = FILL_HELD_TLS.with_borrow_mut(std::mem::take);
+        held.clear();
+        let mut room = MAPPED_CACHE_TLS.with_borrow_mut(|c| {
+            c.refresh_gen();
+            std::mem::replace(c, MappedPages::new())
+        });
+        struct ReturnScratch<'a> {
+            ops: &'a mut Vec<Op>,
+            places: &'a mut HashMap<(usize, usize, usize), usize>,
+            read_at: &'a mut Vec<Place>,
+            read_from: &'a mut Vec<Arc<Shadow>>,
+            held: &'a mut HashMap<(usize, usize), Arc<Shadow>>,
+            room: &'a mut MappedPages,
+        }
+        impl Drop for ReturnScratch<'_> {
+            fn drop(&mut self) {
+                self.ops.clear();
+                self.places.clear();
+                self.read_at.clear();
+                self.read_from.clear();
+                self.held.clear();
+                FILL_OPS_TLS.with_borrow_mut(|v| std::mem::swap(v, self.ops));
+                FILL_PLACES_TLS.with_borrow_mut(|v| std::mem::swap(v, self.places));
+                FILL_READ_AT_TLS.with_borrow_mut(|v| std::mem::swap(v, self.read_at));
+                FILL_READ_FROM_TLS.with_borrow_mut(|v| std::mem::swap(v, self.read_from));
+                FILL_HELD_TLS.with_borrow_mut(|v| std::mem::swap(v, self.held));
+                MAPPED_CACHE_TLS.with_borrow_mut(|v| std::mem::swap(v, self.room));
+            }
+        }
+        let scratch = ReturnScratch {
+            ops: &mut ops,
+            places: &mut places,
+            read_at: &mut read_at,
+            read_from: &mut read_from,
+            held: &mut held,
+            room: &mut room,
+        };
         let mut bits_by_list: Vec<Vec<u64>> = vec![Vec::new(); runs.len()];
         let mut last_held: Option<(usize, usize, Arc<Shadow>)> = None;
+        // Cached whole-shadow span for fast O(1) resolution when many constant
+        // fills read distinct offsets inside the same host shadow buffer.
+        let mut last_span: Option<(usize, usize, Arc<Shadow>)> = None;
         for (src, len, list_idx, step_idx, fto) in fills {
             if len == 0 {
                 return Err("nothing to read");
@@ -1412,11 +1592,23 @@ impl Host {
             {
                 sh.clone()
             } else {
-                let sh = match held.get(&(src, len)) {
+                let sh = match scratch.held.get(&(src, len)) {
                     Some(from) => from.clone(),
                     None => {
-                        let from = holder(&writers, src, src + len)?;
-                        held.insert((src, len), from.clone());
+                        let end = src + len;
+                        let from = if let Some((s_lo, s_hi, ref sh)) = last_span
+                            && src >= s_lo
+                            && end <= s_hi
+                            && !writers.iter().any(|w| meet((w.from, w.to), (src, end)))
+                        {
+                            sh.clone()
+                        } else {
+                            let found = holder(&writers, src, end)?;
+                            let (st, sz) = found.span();
+                            last_span = Some((st as usize, (st + sz) as usize, found.clone()));
+                            found
+                        };
+                        scratch.held.insert((src, len), from.clone());
                         from
                     }
                 };
@@ -1428,21 +1620,21 @@ impl Host {
                 FillTo::Buffer(buffer, offset) => To::Buffer(buffer, offset),
             };
             let place = (Arc::as_ptr(&from) as usize, src, len);
-            let number = match places.get(&place) {
+            let number = match scratch.places.get(&place) {
                 Some(&number) => number,
                 None => {
-                    if !mapped(src, src + len, &mut room) {
+                    if !mapped(src, src + len, scratch.room) {
                         return Err("not all of what it reads is mapped");
                     }
-                    let number = read_at.len();
-                    read_at.push(Place { from: place.0, src, len, level: 0, slot: false, at: 0 });
-                    read_from.push(from.clone());
-                    places.insert(place, number);
+                    let number = scratch.read_at.len();
+                    scratch.read_at.push(Place { from: place.0, src, len, level: 0, slot: false, at: 0 });
+                    scratch.read_from.push(from.clone());
+                    scratch.places.insert(place, number);
                     number
                 }
             };
-            read_at[number].slot |= matches!(to, To::Slot(..));
-            ops.push(Op {
+            scratch.read_at[number].slot |= matches!(to, To::Slot(..));
+            scratch.ops.push(Op {
                 from: (from, src),
                 len,
                 at: number as u64,
@@ -1457,20 +1649,31 @@ impl Host {
             }
             bits[word] |= 1u64 << (idx % 64);
         }
-        let read_spans = lay_out(&mut read_at, join_gap());
+        let read_spans = lay_out(scratch.read_at, join_gap());
         let end = read_spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
         if end > BETWEEN {
             return Err("too much at once");
         }
-        for op in &mut ops {
-            op.at = read_at[op.at as usize].at;
+        for op in scratch.ops.iter_mut() {
+            op.at = scratch.read_at[op.at as usize].at;
         }
         spent.next("steps on the card: the list");
-        let Some(own) = self.own_list() else {
-            return Err("no host list or buffer for it");
+        let (own, needs_reset) = if later {
+            let Some(pair) = self.own_list_raw() else {
+                return Err("no host list or buffer for it");
+            };
+            pair
+        } else {
+            let Some(own) = self.own_list() else {
+                return Err("no host list or buffer for it");
+            };
+            (own, false)
         };
+        if later {
+            own.list.deferred().clear();
+        }
         let mut spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
-        for op in &ops {
+        for op in scratch.ops.iter() {
             let span = spans
                 .entry(Arc::as_ptr(&op.from.0) as usize)
                 .or_insert_with(|| (op.from.0.clone(), op.from.1, op.from.1 + op.len));
@@ -1479,30 +1682,61 @@ impl Host {
         for (shadow, from, to) in spans.into_values() {
             shadow.refresh(&own.list, from as u64, (to - from) as u64);
         }
-        #[cfg(feature = "diagnostics")]
-        own.list.note_op(|| {
-            format!("{} copies of title memory done on the card and 0 brought into other host copies, {end} bytes (VICTORY_CARD_STEPS)", ops.len())
-        });
-        #[cfg(feature = "diagnostics")]
-        let wbi_tok = own.list.wbi_begin(|| format!("card_steps ops={} fwd=0 end={end}", ops.len()));
-        let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
-            .iter()
-            .map(|s| {
-                let from = &read_from[s.first];
-                (&from.buffer, from.offset(s.src as u64), s.at, s.len as u64)
+        let ops = &*scratch.ops;
+        let read_from = &*scratch.read_from;
+        let pending_record = if later {
+            own.list.deferred().build_summary();
+            let reads: Vec<(Arc<Shadow>, u64, u64, u64)> = read_spans
+                .iter()
+                .map(|s| {
+                    let from = &read_from[s.first];
+                    (from.clone(), from.offset(s.src as u64), s.at, s.len as u64)
+                })
+                .collect();
+            let writes: Vec<(ID3D12Resource, u64, u64, u64)> = ops
+                .iter()
+                .filter_map(|op| match &op.to {
+                    To::Buffer(buffer, offset) => Some((buffer.clone(), *offset, op.at, op.len as u64)),
+                    _ => None,
+                })
+                .collect();
+            Some(OwnRecord {
+                own: Arc::clone(&own),
+                needs_reset,
+                reads,
+                writes,
+                #[cfg(feature = "diagnostics")]
+                ops_len: ops.len(),
+                #[cfg(feature = "diagnostics")]
+                end,
             })
-            .collect();
-        let writes: Vec<(&ID3D12Resource, u64, u64, u64)> = ops
-            .iter()
-            .filter_map(|op| match &op.to {
-                To::Buffer(buffer, offset) => Some((buffer, *offset, op.at, op.len as u64)),
-                _ => None,
-            })
-            .collect();
-        record(true, &own.list.list, &own.between, &reads, &writes);
-        #[cfg(feature = "diagnostics")]
-        own.list.wbi_end(wbi_tok);
-        own.list.close();
+        } else {
+            #[cfg(feature = "diagnostics")]
+            own.list.note_op(|| {
+                format!("{} copies of title memory done on the card and 0 brought into other host copies, {end} bytes (VICTORY_CARD_STEPS)", ops.len())
+            });
+            #[cfg(feature = "diagnostics")]
+            let wbi_tok = own.list.wbi_begin(|| format!("card_steps ops={} fwd=0 end={end}", ops.len()));
+            let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
+                .iter()
+                .map(|s| {
+                    let from = &read_from[s.first];
+                    (&from.buffer, from.offset(s.src as u64), s.at, s.len as u64)
+                })
+                .collect();
+            let writes: Vec<(&ID3D12Resource, u64, u64, u64)> = ops
+                .iter()
+                .filter_map(|op| match &op.to {
+                    To::Buffer(buffer, offset) => Some((buffer, *offset, op.at, op.len as u64)),
+                    _ => None,
+                })
+                .collect();
+            record(true, &own.list.list, &own.between, &reads, &writes);
+            #[cfg(feature = "diagnostics")]
+            own.list.wbi_end(wbi_tok);
+            own.list.close();
+            None
+        };
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
@@ -1549,7 +1783,7 @@ impl Host {
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         READS.fetch_add(read_spans.len() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        noted(&ops);
+        noted(ops);
         spent.end();
         let mut taken_steps: Vec<(usize, Vec<u64>)> = Vec::with_capacity(runs.len());
         for (list_idx, bits) in bits_by_list.into_iter().enumerate() {
@@ -1573,6 +1807,7 @@ impl Host {
             steps: taken_steps,
             copied: Vec::new(),
             slots,
+            pending_record,
         })
     }
 
@@ -1611,7 +1846,17 @@ impl Host {
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
-        let mut room = MappedPages::new();
+        let mut room = MAPPED_CACHE_TLS.with_borrow_mut(|c| {
+            c.refresh_gen();
+            std::mem::replace(c, MappedPages::new())
+        });
+        struct ReturnRoom<'a>(&'a mut MappedPages);
+        impl Drop for ReturnRoom<'_> {
+            fn drop(&mut self) {
+                MAPPED_CACHE_TLS.with_borrow_mut(|v| std::mem::swap(v, self.0));
+            }
+        }
+        let room_guard = ReturnRoom(&mut room);
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -1636,7 +1881,7 @@ impl Host {
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
-                    if !mapped(dst, dst + len, &mut room) {
+                    if !mapped(dst, dst + len, room_guard.0) {
                         return Err("not all of what it writes is mapped");
                     }
                     // What the steps behind it read of it is in that host
@@ -1660,7 +1905,7 @@ impl Host {
             let number = match places.get(&place) {
                 Some(&number) => number,
                 None => {
-                    if !mapped(src, src + len, &mut room) {
+                    if !mapped(src, src + len, room_guard.0) {
                         return Err("not all of what it reads is mapped");
                     }
                     let number = read_at.len();
@@ -1689,9 +1934,23 @@ impl Host {
             op.at = read_at[op.at as usize].at;
         }
         spent.next("steps on the card: the list");
-        let Some(own) = self.own_list() else {
-            return Err("no host list or buffer for it");
+        let levels = ops.iter().map(|op| op.level).max().map_or(0, |level| level + 1);
+        let has_copy_ops = ops.iter().any(|op| matches!(op.to, To::Copy(..)));
+        let defer_record = later && !has_copy_ops && levels == 1;
+        let (own, needs_reset) = if defer_record {
+            let Some(pair) = self.own_list_raw() else {
+                return Err("no host list or buffer for it");
+            };
+            pair
+        } else {
+            let Some(own) = self.own_list() else {
+                return Err("no host list or buffer for it");
+            };
+            (own, false)
         };
+        if defer_record {
+            own.list.deferred().clear();
+        }
         // First every refresh, then the writes: the bytes compared with are
         // the title's. (One step for each host copy, over all that is read of
         // it: a flush brings a copy up to date from the first range asked for
@@ -1717,48 +1976,74 @@ impl Host {
                 copied.push((to.clone(), *dst, *dst + op.len));
             }
         }
-        #[cfg(feature = "diagnostics")]
-        own.list.note_op(|| {
-            format!(
-                "{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)",
-                ops.len(),
-            )
-        });
-        // (No level when every taken fill is shown a copy at its place: our
-        // list then goes to the card empty.)
-        let levels = ops.iter().map(|op| op.level).max().map_or(0, |level| level + 1);
-        #[cfg(feature = "diagnostics")]
-        let wbi_tok = if levels > 0 {
-            own.list.wbi_begin(|| {
-                format!("card_steps ops={} end={end}", ops.len())
-            })
-        } else {
-            0
-        };
-        for level in 0..levels {
-            // One copy for each span of places of this level.
-            let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
+        let pending_record = if defer_record {
+            own.list.deferred().build_summary();
+            let reads: Vec<(Arc<Shadow>, u64, u64, u64)> = read_spans
                 .iter()
-                .filter(|s| s.level == level)
                 .map(|s| {
                     let from = &read_from[s.first];
-                    (&from.buffer, from.offset(s.src as u64), s.at, s.len as u64)
+                    (from.clone(), from.offset(s.src as u64), s.at, s.len as u64)
                 })
                 .collect();
-            let mut writes = Vec::new();
-            for op in ops.iter().filter(|op| op.level == level) {
-                let len = op.len as u64;
-                match &op.to {
-                    To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                    To::Buffer(buffer, offset) => writes.push((buffer, *offset, op.at, len)),
-                    To::Slot(..) => {}
+            let writes: Vec<(ID3D12Resource, u64, u64, u64)> = ops
+                .iter()
+                .filter_map(|op| match &op.to {
+                    To::Buffer(buffer, offset) => Some((buffer.clone(), *offset, op.at, op.len as u64)),
+                    _ => None,
+                })
+                .collect();
+            Some(OwnRecord {
+                own: Arc::clone(&own),
+                needs_reset,
+                reads,
+                writes,
+                #[cfg(feature = "diagnostics")]
+                ops_len: ops.len(),
+                #[cfg(feature = "diagnostics")]
+                end,
+            })
+        } else {
+            #[cfg(feature = "diagnostics")]
+            own.list.note_op(|| {
+                format!(
+                    "{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)",
+                    ops.len(),
+                )
+            });
+            #[cfg(feature = "diagnostics")]
+            let wbi_tok = if levels > 0 {
+                own.list.wbi_begin(|| {
+                    format!("card_steps ops={} end={end}", ops.len())
+                })
+            } else {
+                0
+            };
+            for level in 0..levels {
+                // One copy for each span of places of this level.
+                let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
+                    .iter()
+                    .filter(|s| s.level == level)
+                    .map(|s| {
+                        let from = &read_from[s.first];
+                        (&from.buffer, from.offset(s.src as u64), s.at, s.len as u64)
+                    })
+                    .collect();
+                let mut writes = Vec::new();
+                for op in ops.iter().filter(|op| op.level == level) {
+                    let len = op.len as u64;
+                    match &op.to {
+                        To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
+                        To::Buffer(buffer, offset) => writes.push((buffer, *offset, op.at, len)),
+                        To::Slot(..) => {}
+                    }
                 }
+                record(level == 0, &own.list.list, &own.between, &reads, &writes);
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
-        }
-        #[cfg(feature = "diagnostics")]
-        own.list.wbi_end(wbi_tok);
-        own.list.close();
+            #[cfg(feature = "diagnostics")]
+            own.list.wbi_end(wbi_tok);
+            own.list.close();
+            None
+        };
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
@@ -1858,20 +2143,30 @@ impl Host {
             steps: taken_steps,
             copied,
             slots,
+            pending_record,
         }))
     }
 
-    /// A list of ours open for recording, and its buffer.
-    fn own_list(&self) -> Option<Own> {
-        let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        if let Some(own) = pooled {
-            own.list.reset();
-            return Some(own);
+    /// A list of ours and its buffer without calling D3D12 `Reset` yet; returns
+    /// `(own, needs_reset)` so `victory-send` can perform `allocator.Reset()` +
+    /// `list.Reset()` off `victory-submit`.
+    fn own_list_raw(&self) -> Option<(Arc<Own>, bool)> {
+        if let Some(own) = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some((own, true));
         }
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
-        Some(Own { list, between })
+        Some((Arc::new(Own { list, between }), false))
+    }
+
+    /// A list of ours open for recording, and its buffer.
+    fn own_list(&self) -> Option<Arc<Own>> {
+        let (own, needs_reset) = self.own_list_raw()?;
+        if needs_reset {
+            own.list.reset();
+        }
+        Some(own)
     }
 }
 
@@ -2348,7 +2643,8 @@ mod tests {
             back: vec![(shadow.clone(), vec![(start, start + 4096)])],
             own: None,
             cross: None,
-            noncarded_reads: std::sync::Arc::from([]),
+            preludes: None,
+            noncarded_reads: std::sync::Arc::new(Vec::new()),
             back_copy_ranges: Vec::new(),
             texture_back_ranges: vec![(start + 256, start + 512)],
         })];
