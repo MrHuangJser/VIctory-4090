@@ -483,10 +483,6 @@ pub(crate) fn aliased_word(word: usize) -> u64 {
     ALIASED_BLOCKS.word(word)
 }
 
-#[inline]
-pub(crate) fn aliased_any(first_block: usize, last_block: usize) -> bool {
-    PAGES_TWICE.load(Ordering::Relaxed) != 0 && ALIASED_BLOCKS.any(first_block, last_block)
-}
 static PAGES_TWICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SUB_BLOCK_VIEWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ALIAS_FB_COUNT: AtomicU64 = AtomicU64::new(0);

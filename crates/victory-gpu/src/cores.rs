@@ -159,27 +159,6 @@ fn carve_last_core(sets: &[(u32, u8, u8, u8)], group: &[u32]) -> Option<(u32, us
     (!others.is_empty()).then_some((primary_id, submit_mask, others, others_mask))
 }
 
-/// Splits the first physical core (its primary logical processor's CPU set id
-/// and logical bitmask) out of `group` (removing both SMT siblings of that
-/// physical core from the remainder).
-fn carve_first_core_with_mask(sets: &[(u32, u8, u8, u8)], group: &[u32]) -> Option<(u32, usize, Vec<u32>, usize)> {
-    let &(primary_id, _, primary_lp, core_idx) = sets
-        .iter()
-        .filter(|s| group.contains(&s.0))
-        .min_by_key(|s| (s.3, s.2))?;
-    let others: Vec<u32> = sets
-        .iter()
-        .filter(|s| group.contains(&s.0) && s.3 != core_idx)
-        .map(|s| s.0)
-        .collect();
-    let others_mask = sets
-        .iter()
-        .filter(|s| others.contains(&s.0) && u32::from(s.2) < usize::BITS)
-        .fold(0usize, |m, s| m | (1usize << s.2));
-    let submit_mask = if u32::from(primary_lp) < usize::BITS { 1usize << primary_lp } else { 0 };
-    (!others.is_empty()).then_some((primary_id, submit_mask, others, others_mask))
-}
-
 /// How VIctory's Rust worker threads are isolated onto the non-V-Cache CCD
 /// (`VICTORY_OFF_TITLE_CCD`):
 /// - `1`: title gets 100% of V-Cache CCD, `victory-submit` owns last physical
@@ -261,7 +240,7 @@ pub(crate) fn place_process() {
                         let t_mask = sets.iter().filter(|s| big.contains(&s.0)).fold(0usize, |m, s| m | (1usize << s.2));
                         (big.clone(), t_mask, sub_id, sub_mask, w_sets, w_mask)
                     }),
-                    OffTitleCcd::VcacheSubmit => carve_first_core_with_mask(&sets, big).map(|(sub_id, sub_mask, t_sets, t_mask)| {
+                    OffTitleCcd::VcacheSubmit => carve_last_core(&sets, big).map(|(sub_id, sub_mask, t_sets, t_mask)| {
                         let w_mask = sets.iter().filter(|s| rest.contains(&s.0)).fold(0usize, |m, s| m | (1usize << s.2));
                         (t_sets, t_mask, sub_id, sub_mask, rest.clone(), w_mask)
                     }),
@@ -626,6 +605,16 @@ pub(crate) fn keep_on_fast_cores(what: &str) {
     ask(what, 1);
 }
 
+/// Places the write-watch asking thread (`victory-ask`): runs at
+/// `THREAD_PRIORITY_HIGHEST` so it wakes immediately without queueing behind
+/// background command-list translators while `victory-submit` spins waiting.
+pub(crate) fn keep_ask_core(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    keep_on_fast_cores(what);
+    // SAFETY: our own thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+}
+
 /// [`keep_on_fast_cores`] for one of the threads a submission's preparing or
 /// a landing shares its work with.
 pub(crate) fn keep_helper_on_fast_cores(what: &str) {
@@ -682,8 +671,9 @@ pub(crate) fn keep_list_worker(what: &str) {
     let env = std::env::var("VICTORY_LIST_PRIORITY").ok();
     // Only demote list translators to BELOW_NORMAL when they share the title's
     // V-Cache CCD; when isolated onto the worker CCD (`OFF_TITLE_SETS` or
-    // `VICTORY_LIST_CCD=other`), they never preempt title threads and should
-    // keep full helper priority.
+    // `VICTORY_LIST_CCD=other`), they are on the critical path of feeding the
+    // GPU (`a124b` 163 ms / 74% GPU util vs `a127a`/`a129a` starved at NORMAL)
+    // and must keep full helper priority (+1).
     let shares_title_ccd =
         PLACED.load(std::sync::atomic::Ordering::Acquire) && OFF_TITLE_SETS.get().is_none() && !isolated_other;
     if let Some(priority) = list_priority_for(shares_title_ccd, env.as_deref(), helper_priority()) {

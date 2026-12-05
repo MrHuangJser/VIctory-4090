@@ -1211,7 +1211,7 @@ fn ahead_gap() -> usize {
         let mb = std::env::var("VICTORY_AHEAD_GAP_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(1);
+            .unwrap_or(8);
         (mb.clamp(0, 512) << 20) / PAGE
     })
 }
@@ -1588,7 +1588,7 @@ fn ask_slot() -> Option<&'static AskSlot> {
             .name("victory-ask".into())
             .spawn(move || {
                 use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
-                crate::cores::keep_on_fast_cores("victory-ask");
+                crate::cores::keep_ask_core("victory-ask");
                 // (The submitting thread waits for it.)
                 let mut priority = crate::cores::Priority::new();
                 let mut work_ranges: Vec<(usize, usize)> = Vec::new();
@@ -3970,8 +3970,13 @@ fn guard_stripe(
             need_mask |= 1u64 << bit;
         }
     }
-    if prot_cover_mask != 0 {
-        let aliased_mask = prot_cover_mask & crate::inplace::aliased_word(w);
+    if !need.is_empty() {
+        let soft = soft_runs(cur * BLOCK, (to - cur) * BLOCK);
+        protect_needed_in_shard(&mut g, need, &soft);
+    }
+    let cover_mask = prot_cover_mask | (g.protected.word(w) & need_mask);
+    if cover_mask != 0 {
+        let aliased_mask = cover_mask & crate::inplace::aliased_word(w);
         if aliased_mask != 0 {
             let pc_t = prof_refresh().then(std::time::Instant::now);
             cover_in_shard_mask(&mut g, s, word_base, aliased_mask, deferred_aliases, alias_scratch);
@@ -3979,11 +3984,11 @@ fn guard_stripe(
                 WPROF[10].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
         }
+    }
+    if prot_cover_mask != 0 {
         pub_w |= g.clean.word(w) & prot_cover_mask;
     }
-    if !need.is_empty() {
-        let soft = soft_runs(cur * BLOCK, (to - cur) * BLOCK);
-        protect_needed_in_shard(&mut g, s, need, &soft, deferred_aliases);
+    if need_mask != 0 {
         pub_w |= (g.clean.word(w) | g.held.word(w)) & need_mask;
     }
     let mut committed = 0u64;
@@ -4252,14 +4257,13 @@ fn is_view(start: usize, end: usize) -> bool {
 }
 
 /// Protects sorted `need` blocks inside one 64-block shard stripe, coalescing
-/// multiple runs across intervening already-`g.protected` (`PAGE_READONLY`)
-/// blocks into a single `VirtualProtect` call whenever no soft views lie inside.
+/// each maximal contiguous dirty run into a single `VirtualProtect` call.
+/// Same-shard and cross-shard alias coverage is handled in one unified
+/// [`cover_in_shard_mask`] pass immediately after in [`guard_stripe`].
 fn protect_needed_in_shard(
     g: &mut Guards,
-    shard: usize,
     need: &[usize],
     soft: &[(usize, usize)],
-    deferred_aliases: &mut Vec<(usize, Vec<usize>)>,
 ) {
     let mut runs_buf = [(0usize, 0usize); 32];
     let mut run_count = 0usize;
@@ -4278,28 +4282,11 @@ fn protect_needed_in_shard(
     // across it would re-protect a block whose fault just made it writable.
     // Protect each maximal contiguous `need` run directly (still coalescing all
     // adjacent dirty blocks into a single `VirtualProtect` call per run).
-    for &(from, to) in runs {
-        protect_in_shard(g, shard, from, to, soft, deferred_aliases);
-    }
-}
-
-/// Makes blocks `[from, to)` (all inside `shard`) read-only and notes them
-/// guarded and clean; covers same-shard aliases inline and defers cross-shard
-/// aliases to `deferred_aliases`.
-fn protect_in_shard(
-    g: &mut Guards,
-    shard: usize,
-    from: usize,
-    to: usize,
-    soft: &[(usize, usize)],
-    deferred_aliases: &mut Vec<(usize, Vec<usize>)>,
-) {
-    #[cfg(feature = "diagnostics")]
-    crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
     let t = prof_refresh().then(std::time::Instant::now);
-    protect_here(g, from, to, soft);
-    if crate::inplace::aliased_any(from, to) {
-        cover_in_shard(g, shard, from, to, deferred_aliases);
+    for &(from, to) in runs {
+        #[cfg(feature = "diagnostics")]
+        crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
+        protect_here(g, from, to, soft);
     }
     if let Some(t) = t {
         WPROF[2].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -4432,136 +4419,6 @@ fn cover_in_shard_mask(
             protect_alias_run(g, run_lo, run_hi, prof);
         }
         for &(parent, ob) in &scratch.need_same {
-            if !g.protected.contains(ob) {
-                all = false;
-                failed_blocks += 1;
-                g.clean.remove(parent);
-            }
-        }
-    }
-    if prof {
-        if visited != 0 {
-            PCOV_PROF[0].fetch_add(visited, std::sync::atomic::Ordering::Relaxed);
-        }
-        if deferred != 0 {
-            PCOV_PROF[3].fetch_add(deferred, std::sync::atomic::Ordering::Relaxed);
-        }
-        if failed_blocks != 0 {
-            PCOV_PROF[4].fetch_add(failed_blocks, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    all
-}
-
-/// Of the blocks `[from, to)` inside `shard`, covers same-shard aliases inline
-/// (coalescing contiguous unprotected same-shard alias runs into single
-/// `VirtualProtect` calls) and pushes cross-shard aliases into `deferred_aliases`
-/// (temporarily leaving `block` not clean until the deferred multi-shard pass
-/// covers them).
-fn cover_in_shard(
-    g: &mut Guards,
-    shard: usize,
-    from: usize,
-    to: usize,
-    deferred_aliases: &mut Vec<(usize, Vec<usize>)>,
-) -> bool {
-    let mut all = true;
-    let prof = prof_refresh();
-    let mut visited = 0u64;
-    let mut deferred = 0u64;
-    let mut failed_blocks = 0u64;
-    let mut need_same: Vec<(usize, usize)> = Vec::new();
-    let mut to_vp: Vec<usize> = Vec::new();
-    let rest_dur = rest();
-    crate::inplace::for_each_alias_in(from, to, |block, all_views| {
-        if !g.protected.contains(block) {
-            return;
-        }
-        let self_page = block * BLOCK;
-        let mut has_other = false;
-        let mut has_cross = false;
-        let mut need_cross_lock = false;
-        for &other in all_views {
-            if other == self_page {
-                continue;
-            }
-            has_other = true;
-            let ob = other / BLOCK;
-            if guard_shard(ob) != shard {
-                has_cross = true;
-                if !(PROTECTED.any(ob, ob + 1) && ALIASED.any(ob, ob + 1) && !OPENING.any(ob, ob + 1)) {
-                    need_cross_lock = true;
-                }
-            }
-        }
-        if !has_other {
-            return;
-        }
-        visited += 1;
-        #[cfg(feature = "diagnostics")]
-        ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        g.alias(block);
-        // Fast path: if every cross-shard alias is ALREADY read-only, aliased,
-        // and not currently being opened by a lockless VEH fault (all `SeqCst`
-        // bits), avoid dropping `g` and acquiring a multi-shard `GuardSet` lock.
-        if has_cross && (need_cross_lock || TOLD.any(block, block + 1) || BESIDE.any(block, block + 1)) {
-            // Defer ALL aliases (same-shard + cross-shard) together so `GuardSet`
-            // verifies/protects every alias atomically under one multi-shard lock
-            // before marking `block` clean.
-            all = false;
-            deferred += 1;
-            g.clean.remove(block);
-            let others: Vec<usize> = all_views.iter().copied().filter(|&at| at != self_page).collect();
-            deferred_aliases.push((block, others));
-            return;
-        }
-        let mut covered = true;
-        for &other in all_views {
-            if other == self_page {
-                continue;
-            }
-            let ob = other / BLOCK;
-            if guard_shard(ob) == shard {
-                g.alias(ob);
-                if OPENING.any(ob, ob + 1) {
-                    covered = false;
-                } else if g.protected.contains(ob) {
-                    // Already guarded in this shard.
-                } else if g.left_alone(ob) {
-                    covered = false;
-                } else if soft_block(ob) {
-                    PROTECTED.set(ob);
-                    g.protected.insert(ob);
-                    SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                } else if g.rests(ob, rest_dur) {
-                    covered = false;
-                } else {
-                    need_same.push((block, ob));
-                    to_vp.push(ob);
-                }
-            }
-        }
-        if !covered {
-            all = false;
-            failed_blocks += 1;
-            g.clean.remove(block);
-        }
-    });
-    if !to_vp.is_empty() {
-        to_vp.sort_unstable();
-        to_vp.dedup();
-        let mut i = 0;
-        while i < to_vp.len() {
-            let run_lo = to_vp[i];
-            let mut run_hi = run_lo + 1;
-            i += 1;
-            while i < to_vp.len() && to_vp[i] == run_hi {
-                run_hi += 1;
-                i += 1;
-            }
-            protect_alias_run(g, run_lo, run_hi, prof);
-        }
-        for (parent, ob) in need_same {
             if !g.protected.contains(ob) {
                 all = false;
                 failed_blocks += 1;

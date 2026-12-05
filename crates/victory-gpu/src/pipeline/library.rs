@@ -1087,7 +1087,10 @@ fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
 /// before). The host's library has no way to take a pipeline out, and
 /// every change of a translation stores its pipelines under new names
 /// beside the old ones: the library of an RTX run of 2026-11-28 held
-/// 80,703 pipelines in 4.78 GB, of which the run loaded 986.
+/// 80,703 pipelines in 4.78 GB, of which the run loaded 986. Keeping the
+/// 1024 MiB threshold compacts a ~1.27 GiB preloaded library down to the
+/// ~350 MiB active scene set on exit, preserving ~900 MiB of physical RAM
+/// on 32 GiB hosts (`a129a` 1.27 GiB mapped vs `a124b` 326 MiB).
 fn keep_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {

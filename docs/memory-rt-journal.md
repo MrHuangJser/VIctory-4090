@@ -923,6 +923,59 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
   - Investigate guarded-alias `VirtualProtect` convoy (`glock = 15.19 ms`, `pcov = 6.14 ms`, `hot = 340–371`; candidate `VICTORY_GUARD_HOT` tuning).
   - Profile top-10 GPU shaders and remaining legacy barriers in `record_prelude`.
 
+---
+
+## 2026-12-06 (Batch #1): Zero Character NaN Blotches, Marina Dock Texture Catch-Up Fix, SM 6.0 `CARD_COMPARE` Wave-Shuffle & CPU-8E/9A Stabilisation
+
+### 1. Root-Causing & Eliminating Character Skin/Cloth Black NaN Blotches (`victory-shader`, `launcher_config.rs`)
+- **Hypothesis & elimination**: `a127a` (`VICTORY_FAST_FLOAT=374`, enabling `BINOP_FAST(2)`, `FMAD(64)`, and `SAFE_DOMAIN(256)`) re-introduced black NaN blotches on character limbs and clothing. Isolating the shader transforms proved three separate causes:
+  1. `BINOP_FAST(2)` (`nnan ninf fast`) and `FMAD(64)` allow NVVM to contract/reassociate expressions that produce NaN on skin/cloth lighting paths.
+  2. `SAFE_DOMAIN(256)` previously clamped negative inputs on `v_rsq_*` and `v_log_*` to `0.0`, turning `NaN` into `±Inf`.
+  3. `scrub_nan` in `emit/lower.rs` used float `FAbs + fcmp uge`, which NVIDIA's fast-math backend could fold away.
+- **Fix (`crates/victory-shader/src/emit/lower.rs`, `emit/mod.rs`, `valu_tests/cost_checks.rs`, `crates/victory-core/src/launcher_config.rs`)**:
+  - Rewrote `scrub_nan` to an integer bit-test `(bitcast(f) & 0x7FFF_FFFF) >= 0x7F80_0000` (`pred::IUGE`), immune to fast-math elimination.
+  - Restricted `SAFE_DOMAIN` clamping strictly to `v_sqrt_f32`/`v_sqrt_f16` (`op == 24`).
+  - Decoupled `fast_mad` strictly to `FMAD(64)` and limited `v_rcp_f32` under `RCP_ARCP(128)` to `ALLOW_RECIPROCAL` only.
+  - Promoted spotless defaults in `launcher_config.rs`: `VICTORY_FAST_FLOAT="180"` (`LEGACY_SAFE(4) | MINMAX_MED3(16) | F16_RTZ(32) | RCP_ARCP(128)`) and `nan_scrub: true` (matching unit tests updated).
+
+### 2. Fixing Slow Marina Dock White-Clay Texture Streaming (`launcher_config.rs`, `descriptor/host.rs`, `draw.rs`)
+- **Root cause (`a128a` took ~21 s to finish initial dock textures)**: three stacked throttles starved initial scene-load uploads on 32 GiB RAM + 24 GiB VRAM hosts:
+  1. `launcher_config.rs` defaulted `VICTORY_TEXTURE_CATCHUP="0"` and `VICTORY_TEXTURE_STAGE_MS="32"`.
+  2. `Due::ordered` (`descriptor/host.rs`) interleaved tens of thousands of already-uploaded speculative `recheck` entries ahead of never-uploaded `fresh` textures (~49.9 K wasted rechecks during initial scene load).
+  3. `draw.rs` gated `texspk_cap_ms` and `catchup_active` on soft `residency::pressured()` (`avail_phys <= 3 GiB`, which latches permanently true ~11 s after boot on 32 GiB RAM despite ample commit headroom and >10 GiB free VRAM), slashing the pass budget to `8 ms` and capping bytes at `64 MiB`.
+- **Fix**:
+  - Enabled `VICTORY_TEXTURE_CATCHUP="1"` and `VICTORY_TEXTURE_STAGE_MS="64"` in `launcher_config.rs`.
+  - Partitioned `Due::ordered` during fresh-scene backlogs (`fresh.len() >= 64`) so already-uploaded `recheck` entries (`checked_pos != NO_CHECKED`) yield behind streaming `again` and never-uploaded `fresh` slots (`49,879 -> 0` wasted rechecks).
+  - Switched `texspk_cap_ms` and `catchup_active` in `draw.rs` from soft `pressured` to `critical_commit()`, gated `catchup_active` on fresh-texture backlog (`fresh_due >= 512 && on_time >= 512 && room && !critical`), scaled `> 12 GiB` VRAM catch-up cap to `12x` (`96 ms` while catching up, returning to `16 ms` once drained), and floored `bytes_at_most` during `catchup_active && !critical && live_staging_bytes < 256 MiB` to `192 MiB/frame`.
+- **Verified result (`a130a`/`a130b`/`a130c`)**: initial scene load drains `41,342` textures / `1,359 MiB` in ~2–3 s with `0` byte-limit stops (`a128a`: ~21 s); visual storyboard confirms fully textured trees, boats, and piers with zero white clay models.
+
+### 3. SM 6.0 Wave-Shuffle `CARD_COMPARE` & Enhanced Barrier Overhead Reduction (`host.rs`, `list.rs`)
+- **GPU card-compare (`crates/victory-gpu/src/host.rs`)**: added `CARD_COMPARE_SM6` and `CARD_COMPARE_BATCH_SM6` compiled via `hlsl::compile_compute_sm6` (`cs_6_0`, `-O3`, fallback to `cs_5_1`), halving `groupshared` from `parts[256]` (4 KiB) to `parts[128]` (2 KiB) with race-free disjoint phases, cutting `GroupMemoryBarrierWithGroupSync()` barriers from `9` to `3`, and folding the final 32 lanes inside Wave 0 with register-only `WaveReadLaneAt` (portable fallback when `WaveGetLaneCount() < 32`, bit-identical to `torn::hash`).
+- **Barrier hot path (`crates/victory-gpu/src/list.rs`)**: replaced per-barrier COM `list.cast::<ID3D12GraphicsCommandList7>()` with cached `list.enhanced_list7()` and stack `[D3D12_BARRIER_GROUP; 2]`.
+- **Verified result**: `cardmeter` compare lists dropped from `~1.1–1.2 ms` (`a127a` sync+compare `1.7 ms`) to `0.4–0.6 ms` (`sync+compare 0.9–1.1 ms`, `-0.7 ms` GPU).
+
+### 4. CPU-8E Lock-Free Hot Paths & CPU-9A Regression Reverts (`descriptor/host.rs`, `draw.rs`, `cores.rs`, `watch.rs`, `inplace.rs`, `pipeline/library.rs`)
+- **Kept CPU wins**:
+  - `descriptor/host.rs` + `draw.rs`: lock-free `HostHeap::is_quick_key`, `FreshTableSession::frame()`, and `ListViews::placed_buf_keys` idle retention (`+4` frames).
+  - `cores.rs`: `carve_last_core` (keeps `victory-submit` off Core 0 interrupts) and `keep_ask_core` (`THREAD_PRIORITY_HIGHEST` for `victory-ask`).
+  - `watch.rs` + `inplace.rs`: default `ahead_gap()` = `8 MiB`, `victory-ask` pinned via `keep_ask_core`, unified `guard_stripe` onto single `cover_in_shard_mask` pass (`-143` lines), removed unused `inplace::aliased_any`.
+- **Eliminated regressions caught by `a127a`/`a129a`**:
+  - Reverted `victory-list-*` (`THIN`) thread priority demotion from `NORMAL (0)` back to `helper_priority()` (`+1`) in `cores.rs` (`THIN=0` starved the 8 command-list translators `163 -> 291..730 ms` and dropped `gpu_util` from `74% -> 40%`).
+  - Kept `VICTORY_LIBRARY_KEEP_MB=1024` in `pipeline/library.rs` (`2048` kept a `1.27 GiB` library mapped on 32 GiB RAM, triggering `65–73 ms` NVMe hard faults on `refreshes`; `1024` compacted `1.27 GiB -> 339.6 MiB` on exit).
+
+### 5. Visible Recorded Verification (Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, 60 fps GPU NVENC + HUD)
+| Run | Configuration | Marina Drain | Walk FPS | `cpu_submit` | `gpu_busy` (`compare`) | `mem_peak` | Visual QA |
+|---|---|---|---:|---:|---:|---:|---|
+| `a124b` | `ff=180`, `THIN=+1` baseline | ~15 s | `26.37` | `26.34 ms` | `27.48 ms` | `28,600 MB` | Spotless |
+| `a129a` | `+catchup (96 ms) + SM6`, `THIN=0`, `1.27 GiB` lib | ~5 s (`18` byte stops) | `15.45` | `26.41 ms` | `25.86 ms` (`0.4–0.6 ms`) | `28,440 MB` | 0 blotches, `canopy_ge_5=0` (`THIN=0` + pagefile regressed walk) |
+| `a130a` | `+THIN=+1 + 192 MiB catchup + compact` (start `1.27 GiB` -> exit `340 MiB`) | **~2–3 s (`0` byte stops, 41.3 K tex / 1.36 GiB)** | `25.79` | **`20.01 ms`** | **`23.46 ms`** (`0.4–0.6 ms`) | `28,302 MB` | 0 blotches, `canopy_max=4.84` (`>=5: 0`), `0` freezes |
+| `a130c` | Hot compacted library (`loaded=4173, made=11, load=5 ms`), `nan_scrub=true` | **~2–3 s (fully textured)** | **`26.30`** (`1st=27.04`, stationary `31.1`) | **`20.49 ms`** (`-5.85 ms` vs `a124b`) | **`23.55 ms`** (`-3.93 ms` vs `a124b`) | `28,610 MB` | **PASS**: 0 blotches, 0 white models, `canopy_max=5.32` (only 1 hit >= 5: flying seagulls), `0` errors |
+
+- **Next bottlenecks exposed for Batch #2 (`CPU-10A`) & Batch #3 (`GPU-5B`)**:
+  - **CPU (`20.49 ms -> <= 14 ms`)**: single-threaded giant shadow refresh straggler inside `FRONT wide` (`tail_sum = 5.27 ms`, `peak = 5.46 ms` on one `174 MiB` shadow while 5 worker threads idle) + synchronous `ask_more = 5.5/frame` (`~2.4 ms`) + `WATCH_SUM` `pcov` (`vp = 259 / 3.20 ms`).
+  - **GPU (`23.55 ms -> <= 16–18 ms`)**: top 6 compute shader families = `10.3 ms/frame` (check Wave64 `folded` vs `widen`/`half_meets` occupancy cliff on `64..112` VGPR shaders, `bitcode/opt.rs` LICM, `nonuniform_handles`, and `list.rs` barriers).
+
+
 
 
 

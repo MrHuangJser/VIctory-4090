@@ -4080,17 +4080,21 @@ impl State {
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
+        let critical = crate::residency::critical_commit();
         let vram_budget = memory.map(|[budget, ..]| budget);
         // With `VICTORY_DUE_INDEX=1` and `VICTORY_TEXSPK_PASS_MS` set, skip the
         // queue prep and due snapshot when this frame's pass time ceiling is
         // already spent (even under catch-up scaling), while still flipping
-        // views whose uploads finished.
+        // views whose uploads finished. Gate the time ceiling on `critical`
+        // commit exhaustion rather than soft `pressured` (`avail_phys <= 3 GiB`),
+        // because soft physical pressure is permanent on 32 GiB hosts with
+        // plenty of commit/VRAM and throttled scene-load catch-up to 8 ms/frame.
         if crate::descriptor::host::due_index()
             && frame_pass
             && let Some(cap) = texspk_pass_ms()
             && PASS_FRAME.load(Ordering::Relaxed) == frame
         {
-            let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured);
+            let max_cap = texspk_cap_ms(cap, vram_budget, room, critical, catchup && room && !critical);
             if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
                 before(1, || {
                     host.texture_views_remade();
@@ -4182,10 +4186,15 @@ impl State {
         let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
         }));
-        // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
-        let catchup_active = catchup && on_time >= 1024 && room && !pressured;
+        // A backlog of never-uploaded textures (e.g. world entry: 38,000 fresh
+        // slots causing untextured white/clay models) gets an aggressive catch-up
+        // burst until the fresh backlog drains, while keeping calm gameplay
+        // recheck bursts at the normal cap. Gate the time budget on `critical`
+        // commit exhaustion rather than soft `pressured` (`prefetch_limit` below
+        // still keeps staging bytes capped under soft pressure);
+        // `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        let fresh_due = known.iter().filter(|k| k.is_none()).count();
+        let catchup_active = catchup && fresh_due >= 512 && on_time >= 512 && room && !critical;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -4198,16 +4207,26 @@ impl State {
         };
         // Apply the shared frame ceiling after early-pass and catch-up budgets.
         // A bake samples its inputs immediately and cannot retry that draw.
+        // During a fresh-texture catch-up burst with free VRAM and plenty of
+        // commit (`!critical`) while the reusable staging pool is small
+        // (< 256 MiB), allow up to 192 MiB/frame even under soft physical
+        // pressure so scene-load backlogs clear without hitting the 64 MiB cap.
         let bytes_at_most = if required || asked.is_some() {
             bytes_at_most
         } else {
-            crate::residency::prefetch_limit(
+            let staging = crate::texture::live_staging_bytes();
+            let capped = crate::residency::prefetch_limit(
                 bytes_at_most,
                 pressured,
-                crate::residency::critical_commit(),
+                critical,
                 crate::residency::limited_host_ram(),
-                crate::texture::live_staging_bytes(),
-            )
+                staging,
+            );
+            if catchup_active && !critical && staging < (256 << 20) {
+                capped.max(bytes_at_most.min(192 << 20))
+            } else {
+                capped
+            }
         };
 
         // A frame's runs of the pass (its own and the early ones, not those
@@ -4218,7 +4237,7 @@ impl State {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
-                let cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup_active);
+                let cap = texspk_cap_ms(cap, vram_budget, room, critical, catchup_active);
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
@@ -6097,6 +6116,7 @@ impl State {
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             batch.with_session(recording, |session| {
+                let cur_frame = session.frame();
                 for k in 0..n {
                     let slot_t = prof.then(std::time::Instant::now);
                     let index = first + k;
@@ -6212,26 +6232,31 @@ impl State {
                                         }
                                     }
                                 }
-                                // (Told once per record and recording; with
+                                // (Told once per record and frame; with
                                 // `VICTORY_TABLED_REREAD=1` also of a slot the queue
-                                // holds again since: written after its first read.)
+                                // holds again since, or if its host slot was unmade.)
                                 if let Some(title) = title_first
                                     && listed.texture
-                                    && (listed.tabled_rec != recording
+                                {
+                                    let key = (u64::from(words[2]) << 32) | u64::from(words[1]);
+                                    let need_mirror = kind.is_some() && !host.is_quick_key(title + k, key);
+                                    if listed.tabled_rec != cur_frame
                                         || listed.tabled != Some((title + k, kind.is_some()))
+                                        || need_mirror
                                         || (tabled_reread
                                             && kind.is_some()
-                                            && host.texture_slot_queued(title + k)))
-                                {
-                                    let tb_t = prof.then(std::time::Instant::now);
-                                    listed.tabled = Some((title + k, kind.is_some()));
-                                    listed.tabled_rec = recording;
-                                    host.texture_slot_tabled(title + k, kind.is_some());
-                                    if kind.is_some() {
-                                        host.mirror_after(list, title + k, at);
-                                    }
-                                    if let Some(tt) = tb_t {
-                                        tabled_ns += tt.elapsed().as_nanos() as u64;
+                                            && host.texture_slot_queued(title + k))
+                                    {
+                                        let tb_t = prof.then(std::time::Instant::now);
+                                        listed.tabled = Some((title + k, kind.is_some()));
+                                        listed.tabled_rec = cur_frame;
+                                        host.texture_slot_tabled(title + k, kind.is_some());
+                                        if need_mirror {
+                                            host.mirror_after(list, title + k, at);
+                                        }
+                                        if let Some(tt) = tb_t {
+                                            tabled_ns += tt.elapsed().as_nanos() as u64;
+                                        }
                                     }
                                 }
                             },
@@ -8170,10 +8195,13 @@ fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std:
 ///
 /// Cards with > 12 GiB VRAM and free room get twice the baseline cap (capped
 /// at 1000 ms) so larger staging budgets can drain, and an active catch-up
-/// burst (`on_time >= 1024`, `room`, not pressured) triples the baseline cap
-/// instead of being clamped back down to the calm-frame cap. Cards at
-/// `<= 12 GiB`, full cards (`!room`), or pressured host RAM keep the baseline
-/// cap.
+/// burst (`fresh_due >= 512`, `room`, not critically low on commit) scales up
+/// the time ceiling (3x on `<= 12 GiB`, 12x on `> 12 GiB`, e.g. 96 ms for an
+/// 8 ms baseline) so a 38,000-slot scene-load backlog clears white/untextured
+/// models in ~2 seconds instead of stretching across ~225 frames, while
+/// returning immediately to the calm cap as soon as the fresh backlog clears.
+/// Cards at `<= 12 GiB`, full cards (`!room`), or critical commit pressure keep
+/// the baseline cap.
 fn texspk_cap_ms(
     base_cap_ms: u64,
     vram_budget: Option<u64>,
@@ -8185,12 +8213,12 @@ fn texspk_cap_ms(
     if !room || pressured {
         return base_cap_ms;
     }
-    let scaled = if catchup_active {
-        base_cap_ms.saturating_mul(3)
-    } else if vram_budget.is_some_and(|b| b > 12 * GIB) {
-        base_cap_ms.saturating_mul(2)
-    } else {
-        base_cap_ms
+    let large_vram = vram_budget.is_some_and(|b| b > 12 * GIB);
+    let scaled = match (large_vram, catchup_active) {
+        (true, true) => base_cap_ms.saturating_mul(12),
+        (false, true) => base_cap_ms.saturating_mul(3),
+        (true, false) => base_cap_ms.saturating_mul(2),
+        (false, false) => base_cap_ms,
     };
     scaled.min(1000)
 }
@@ -8254,9 +8282,9 @@ mod tests {
         // 12 GiB baseline keeps 8 ms when calm and scales to 24 ms on catchup.
         assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, false), 8);
         assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, true), 24);
-        // >12 GiB (e.g. 16 GiB RTX 5080) with room doubles calm cap to 16 ms, 24 ms on catchup.
+        // >12 GiB (e.g. 16 GiB RTX 5080 / 24 GiB RTX 4090) with room doubles calm cap to 16 ms, 96 ms on catchup.
         assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, false), 16);
-        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, true), 24);
+        assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, true), 96);
         // Full card or host-RAM pressure never expands the cap.
         assert_eq!(texspk_cap_ms(8, Some(16 * GIB), false, false, true), 8);
         assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, true, true), 8);

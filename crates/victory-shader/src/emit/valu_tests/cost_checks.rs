@@ -503,4 +503,44 @@ fn fast_float_validates_shrinks_and_protects_zero_times_log_zero() {
         stored(&rcp_iflag_base, &rcp_cases),
         "v_rcp_iflag_f32 must stay bit-exact even under ff::ALL"
     );
+
+    // 6. `SAFE_DOMAIN` (256): clamps negative cancellation dips (`-1e-7` from
+    // `FFMA` on `1 - x*x - y*y`) to `0.0` before `sqrt` so it never produces
+    // `NaN`, while remaining bit-exact on positive inputs. `v_rsq_f32` and
+    // `v_log_f32` are intentionally NOT clamped to `0.0` because `rsq(0)` /
+    // `log(0)` turn `NaN` into `±Inf`, which can still poison lighting blends.
+    const V_SQRT_F32: u16 = 0x33;
+    const V_RSQ_F32: u16 = 0x2E;
+    let ff374_mask = ff::LEGACY_SAFE
+        | ff::MINMAX_MED3
+        | ff::F16_RTZ
+        | ff::FMAD
+        | ff::BINOP_FAST
+        | ff::SAFE_DOMAIN;
+    let sqrt_body = [vop1(V_SQRT_F32, 0, v(1))];
+    let sqrt_safe = with_fast_float(ff374_mask, || build_valu_cs(&sqrt_body));
+    let sqrt_cases = [
+        [(-1e-7f32).to_bits(), 0, 0, 0],
+        [4.0f32.to_bits(), 0, 0, 0],
+        [0.0f32.to_bits(), 0, 0, 0],
+    ];
+    let sqrt_out = stored(&sqrt_safe, &sqrt_cases);
+    for (name, bits) in &sqrt_out {
+        assert!(!f32::from_bits(*bits).is_nan(), "SAFE_DOMAIN v_sqrt_f32 leaked NaN on {name}: {bits:#010x}");
+    }
+    let sqrt_neg: Vec<u32> = stored(&sqrt_safe, &[sqrt_cases[0]]).into_iter().map(|(_, b)| b).collect();
+    assert!(sqrt_neg.iter().all(|&b| b == 0), "SAFE_DOMAIN v_sqrt_f32(-1e-7) must equal 0.0, got {sqrt_neg:?}");
+    let sqrt_pos: Vec<u32> = stored(&sqrt_safe, &[sqrt_cases[1]]).into_iter().map(|(_, b)| b).collect();
+    assert!(sqrt_pos.iter().all(|&b| b == 2.0f32.to_bits()), "SAFE_DOMAIN v_sqrt_f32(4.0) must equal 2.0, got {sqrt_pos:?}");
+
+    let rsq_body = [vop1(V_RSQ_F32, 0, v(1))];
+    let rsq_safe = with_fast_float(ff374_mask, || build_valu_cs(&rsq_body));
+    for (name, bits) in stored(&rsq_safe, &[sqrt_cases[0]]) {
+        assert!(
+            !f32::from_bits(bits).is_infinite(),
+            "SAFE_DOMAIN v_rsq_f32(-1e-7) must not turn into Inf on {name}: {bits:#010x}"
+        );
+    }
+    let rsq_pos: Vec<u32> = stored(&rsq_safe, &[sqrt_cases[1]]).into_iter().map(|(_, b)| b).collect();
+    assert!(rsq_pos.iter().all(|&b| b == 0.5f32.to_bits()), "SAFE_DOMAIN v_rsq_f32(4.0) must equal 0.5, got {rsq_pos:?}");
 }

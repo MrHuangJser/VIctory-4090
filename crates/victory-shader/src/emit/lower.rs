@@ -4136,11 +4136,15 @@ impl<'a> Lower<'a> {
         if !nan_scrub() {
             return f;
         }
-        // |f| >= inf, unordered: true for NaN too (an infinity alone whitened the picture).
+        // Test |bits| >= 0x7F80_0000 in integer arithmetic (true for both ±Inf
+        // and NaN) so host drivers (such as NVIDIA) cannot fold the check away
+        // under fast-math.
         let c = self.cur;
-        let a = self.unary(6, f);
-        let inf = self.s.m.f32(0x7f80_0000);
-        let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+        let bits = self.as_int(f);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7F80_0000);
+        let bad = self.s.m.cmp(c, pred::IUGE, abs, inf);
         let zero = self.s.m.f32(0);
         self.s.m.select(c, bad, zero, f)
     }
@@ -10062,11 +10066,7 @@ impl<'a> Lower<'a> {
                         self.as_float(x)
                     }
                 };
-                let fast_mad = super::fast_float()
-                    & (super::fast_float::BINOP_SAFE
-                        | super::fast_float::BINOP_FAST
-                        | super::fast_float::FMAD)
-                    != 0;
+                let fast_mad = super::fast_float() & super::fast_float::FMAD != 0;
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
@@ -10096,11 +10096,7 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let fast_mad = super::fast_float()
-                    & (super::fast_float::BINOP_SAFE
-                        | super::fast_float::BINOP_FAST
-                        | super::fast_float::FMAD)
-                    != 0;
+                let fast_mad = super::fast_float() & super::fast_float::FMAD != 0;
                 let r = if name == "v_mad_legacy_f32" {
                     if self.fast_legacy_ok(a, bb) {
                         self.fmad(a, bb, cc)
@@ -10149,14 +10145,25 @@ impl<'a> Lower<'a> {
             "v_rcp_f32" => {
                 // Keep strict IEEE `1.0 / a` under `FMAD` (`116`) so
                 // `v_div_scale_f32`+`v_rcp_f32`+`v_div_fixup_f32` sequences
-                // remain `precise`; only relax under explicit `BINOP_*` or `RCP_ARCP`.
+                // remain `precise`; under `BINOP_*` or `RCP_ARCP`, tag with
+                // `ALLOW_RECIPROCAL` only (hardware `MUFU.RCP` without
+                // stripping `NaN`/`Inf` semantics on `v_div_fixup_f32`).
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let ff = super::fast_float();
-                let r = if ff & (super::fast_float::BINOP_SAFE | super::fast_float::BINOP_FAST) != 0 {
-                    self.fbin(Bin::SDiv, one, a)
-                } else if ff & super::fast_float::RCP_ARCP != 0 {
-                    self.s.m.bin_flags(self.cur, Bin::SDiv, one, a, super::bitcode::fmf::ALLOW_RECIPROCAL)
+                let r = if ff
+                    & (super::fast_float::BINOP_SAFE
+                        | super::fast_float::BINOP_FAST
+                        | super::fast_float::RCP_ARCP)
+                    != 0
+                {
+                    self.s.m.bin_flags(
+                        self.cur,
+                        Bin::SDiv,
+                        one,
+                        a,
+                        super::bitcode::fmf::ALLOW_RECIPROCAL,
+                    )
                 } else {
                     self.s.m.bin(self.cur, Bin::SDiv, one, a)
                 };
@@ -10178,6 +10185,18 @@ impl<'a> Lower<'a> {
                     "v_rndne_f32" => 26,
                     "v_sin_f32" => 13,
                     _ => 12,
+                };
+                // Clamp `v_sqrt_f32` (`op == 24`) only: clamping `v_rsq_f32` or
+                // `v_log_f32` negative inputs to `0.0` turns `NaN` (which
+                // downstream `FMax(x, 0.0)` absorbs) into `±Inf` (which survives
+                // `FMax` and blooms into black patches on skin/cloth).
+                let a = if op == 24
+                    && super::fast_float() & super::fast_float::SAFE_DOMAIN != 0
+                {
+                    let zero = self.s.m.f32(0);
+                    self.binary(35, a, zero)
+                } else {
+                    a
                 };
                 let r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
@@ -11308,6 +11327,15 @@ impl<'a> Lower<'a> {
                         "v_rndne_f16" => 26,
                         "v_sin_f16" => 13,
                         _ => 12,
+                    };
+                    // Clamp `v_sqrt_f16` (`op == 24`) only (see `v_sqrt_f32`).
+                    let a = if op == 24
+                        && super::fast_float() & super::fast_float::SAFE_DOMAIN != 0
+                    {
+                        let zero = self.s.m.f32(0);
+                        self.binary(35, a, zero)
+                    } else {
+                        a
                     };
                     match op {
                         12 | 13 => self.trig_turns(a, op == 12),

@@ -1219,7 +1219,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 crate::host::place::NARROW_STATS[5].fetch_add(narrowed, Relaxed);
             }
             if !enhanced_bufs.is_empty() {
-                let emitted = if let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() {
+                let emitted = if let Some(list7) = list.enhanced_list7() {
                     let group = [D3D12_BARRIER_GROUP {
                         Type: D3D12_BARRIER_TYPE_BUFFER,
                         NumBarriers: enhanced_bufs.len() as u32,
@@ -4075,29 +4075,32 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     }
     let mut emitted_enhanced = false;
     if (!globals.is_empty() || !buffers.is_empty())
-        && let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>()
+        && let Some(list7) = list.enhanced_list7()
     {
-        let mut groups = Vec::with_capacity(2);
+        let mut groups = [D3D12_BARRIER_GROUP::default(); 2];
+        let mut n_groups = 0usize;
         if !globals.is_empty() {
-            groups.push(D3D12_BARRIER_GROUP {
+            groups[n_groups] = D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,
                 NumBarriers: globals.len() as u32,
                 Anonymous: D3D12_BARRIER_GROUP_0 {
                     pGlobalBarriers: globals.as_ptr(),
                 },
-            });
+            };
+            n_groups += 1;
         }
         if !buffers.is_empty() {
-            groups.push(D3D12_BARRIER_GROUP {
+            groups[n_groups] = D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_BUFFER,
                 NumBarriers: buffers.len() as u32,
                 Anonymous: D3D12_BARRIER_GROUP_0 {
                     pBufferBarriers: buffers.as_ptr(),
                 },
-            });
+            };
+            n_groups += 1;
         }
         // SAFETY: open list; all buffer resources are kept alive on `list` and in `buffers`.
-        unsafe { list7.Barrier(&groups) };
+        unsafe { list7.Barrier(&groups[..n_groups]) };
         if crate::barstat::on() {
             crate::barstat::enhanced(globals.len(), buffers.len(), 0);
             crate::host::place::NARROW_DETAIL[6].fetch_add(globals.len() as u64, Relaxed);

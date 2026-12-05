@@ -534,11 +534,17 @@ pub mod fast_float {
     /// precision or corrupt vertex/hair skinning weights.
     pub const FMAD: u32 = 64;
     /// Opt-in: tag `v_rcp_f32` (never `v_rcp_iflag_f32`, which feeds RDNA2
-    /// integer division macros) with `ALLOW_RECIPROCAL` (`arcp`). Off in the
-    /// default spotless subset (`116`) because `arcp` relaxes NVVM `precise`
-    /// on `v_div_scale`/`v_rcp` reciprocal sequences.
+    /// integer division macros) with `ALLOW_RECIPROCAL` (`arcp`). Verified
+    /// spotless on NVIDIA in `a124a`/`a124b` (`VICTORY_FAST_FLOAT=180`).
     pub const RCP_ARCP: u32 = 128;
-    pub const ALL: u32 = 255;
+    /// Clamp `v_sqrt_f32` and `v_sqrt_f16` inputs with `FMax(x, 0.0)`
+    /// (single-cycle `FMNMX` on NVIDIA): bit-exact for all non-negative inputs
+    /// while preventing `FFMA` (`FMAD`) `-5.96e-8` cancellation dips (e.g.
+    /// `1 - x*x - y*y` in BC5 normal-map Z reconstruction) from turning into
+    /// `NaN`. (`v_rsq_*` and `v_log_*` are intentionally left unclamped:
+    /// clamping negative inputs to `0.0` would produce `±Inf` instead of `NaN`.)
+    pub const SAFE_DOMAIN: u32 = 256;
+    pub const ALL: u32 = 511;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for

@@ -4732,6 +4732,216 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 }
 "#;
 
+/// SM 6.0 wave-shuffle variant of [`CARD_COMPARE`]: halves `groupshared` from
+/// 4 KiB to 2 KiB (`parts[128]`) and cuts threadgroup barriers from 9 to 3 by
+/// reducing the final 32 lanes inside Wave 0 via register-only `WaveReadLaneAt`
+/// (`WaveGetLaneCount() >= 32`, falling back to `parts` on narrower waves).
+/// Produces bit-identical hashes and `differs` dwords to [`CARD_COMPARE`] and
+/// [`torn::hash`].
+pub(crate) const CARD_COMPARE_SM6: &str = r#"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Span : register(b0) {
+    uint first;
+    uint skew;
+    uint size;
+    uint pieces;
+    uint out_at;
+    uint compare;
+};
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+groupshared uint4 parts[128];
+static const uint4 K_MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+uint4 mix_hash(uint4 h, uint4 v) {
+    h = (h ^ v) * K_MUL;
+    return h.yzwx ^ (h >> 15);
+}
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint piece = first + id.x;
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
+    uint at = lo + thread * 16u;
+    [loop]
+    for (; at + 28672u < hi; at += 32768u) {
+        uint4 v0 = now.Load4(at + 0u);
+        uint4 v1 = now.Load4(at + 4096u);
+        uint4 v2 = now.Load4(at + 8192u);
+        uint4 v3 = now.Load4(at + 12288u);
+        uint4 v4 = now.Load4(at + 16384u);
+        uint4 v5 = now.Load4(at + 20480u);
+        uint4 v6 = now.Load4(at + 24576u);
+        uint4 v7 = now.Load4(at + 28672u);
+        h = mix_hash(h, v0);
+        h = mix_hash(h, v1);
+        h = mix_hash(h, v2);
+        h = mix_hash(h, v3);
+        h = mix_hash(h, v4);
+        h = mix_hash(h, v5);
+        h = mix_hash(h, v6);
+        h = mix_hash(h, v7);
+    }
+    [loop]
+    for (; at < hi; at += 4096u) {
+        h = mix_hash(h, now.Load4(at));
+    }
+    if (thread >= 128u) parts[thread - 128u] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 128u) {
+        h = mix_hash(h, parts[thread]);
+        if (thread >= 64u) parts[thread] = h;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 64u) {
+        h = mix_hash(h, parts[thread + 64u]);
+        if (thread >= 32u) parts[thread - 32u] = h;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 32u) {
+        h = mix_hash(h, parts[thread]);
+        if (WaveGetLaneCount() >= 32u) {
+            [unroll]
+            for (uint s = 16u; s > 0u; s >>= 1u) {
+                uint4 o = WaveReadLaneAt(h, (thread + s) & 31u);
+                h = mix_hash(h, o);
+            }
+        }
+    }
+    if (WaveGetLaneCount() < 32u) {
+        GroupMemoryBarrierWithGroupSync();
+        if (thread < 32u) parts[thread] = h;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll]
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (thread < s) {
+                h = mix_hash(h, parts[thread + s]);
+                parts[thread] = h;
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+    if (thread != 0u) return;
+    if (compare != 0u) {
+        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+        bool changed = any(h != hashes.Load4(piece * 16u));
+        differs.Store(out_at + id.x * 4u, (folded << 1u) | (changed ? 1u : 0u));
+        if (compare == 2u && changed) hashes.Store4(piece * 16u, h);
+    } else {
+        hashes.Store4(piece * 16u, h);
+    }
+}
+"#;
+
+/// SM 6.0 wave-shuffle variant of [`CARD_COMPARE_BATCH`]: bit-identical to
+/// [`CARD_COMPARE_BATCH`] and [`torn::hash`] with half the `groupshared` memory
+/// and 3 barriers instead of 9.
+pub(crate) const CARD_COMPARE_BATCH_SM6: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+cbuffer Batch : register(b0) {
+    uint skew;
+    uint size;
+    uint job_base;
+    uint compare;
+};
+ByteAddressBuffer now : register(t0);
+ByteAddressBuffer jobs : register(t1);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+groupshared uint4 parts[128];
+static const uint4 K_MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+uint4 mix_hash(uint4 h, uint4 v) {
+    h = (h ^ v) * K_MUL;
+    return h.yzwx ^ (h >> 15);
+}
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint2 job = jobs.Load2(job_base + id.x * 8u);
+    uint piece = job.x;
+    uint out_at = job.y;
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
+    uint at = lo + thread * 16u;
+    [loop]
+    for (; at + 28672u < hi; at += 32768u) {
+        uint4 v0 = now.Load4(at + 0u);
+        uint4 v1 = now.Load4(at + 4096u);
+        uint4 v2 = now.Load4(at + 8192u);
+        uint4 v3 = now.Load4(at + 12288u);
+        uint4 v4 = now.Load4(at + 16384u);
+        uint4 v5 = now.Load4(at + 20480u);
+        uint4 v6 = now.Load4(at + 24576u);
+        uint4 v7 = now.Load4(at + 28672u);
+        h = mix_hash(h, v0);
+        h = mix_hash(h, v1);
+        h = mix_hash(h, v2);
+        h = mix_hash(h, v3);
+        h = mix_hash(h, v4);
+        h = mix_hash(h, v5);
+        h = mix_hash(h, v6);
+        h = mix_hash(h, v7);
+    }
+    [loop]
+    for (; at < hi; at += 4096u) {
+        h = mix_hash(h, now.Load4(at));
+    }
+    if (thread >= 128u) parts[thread - 128u] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 128u) {
+        h = mix_hash(h, parts[thread]);
+        if (thread >= 64u) parts[thread] = h;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 64u) {
+        h = mix_hash(h, parts[thread + 64u]);
+        if (thread >= 32u) parts[thread - 32u] = h;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 32u) {
+        h = mix_hash(h, parts[thread]);
+        if (WaveGetLaneCount() >= 32u) {
+            [unroll]
+            for (uint s = 16u; s > 0u; s >>= 1u) {
+                uint4 o = WaveReadLaneAt(h, (thread + s) & 31u);
+                h = mix_hash(h, o);
+            }
+        }
+    }
+    if (WaveGetLaneCount() < 32u) {
+        GroupMemoryBarrierWithGroupSync();
+        if (thread < 32u) parts[thread] = h;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll]
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (thread < s) {
+                h = mix_hash(h, parts[thread + s]);
+                parts[thread] = h;
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+    if (thread != 0u) return;
+    if (compare != 0u) {
+        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+        bool changed = any(h != hashes.Load4(piece * 16u));
+        differs.Store(out_at, (folded << 1u) | (changed ? 1u : 0u));
+        if (compare == 2u && changed) hashes.Store4(piece * 16u, h);
+    } else {
+        hashes.Store4(piece * 16u, h);
+    }
+}
+"#;
+
 /// Dispatches `count` pre-written `[piece, out_at_bytes]` entries starting at
 /// job index `first_job` via [`CARD_COMPARE_BATCH`]. Returns the number of
 /// `Dispatch` calls emitted.
@@ -8553,9 +8763,13 @@ impl Host {
     }
 
     fn make_card_work(&self) -> windows::core::Result<(CardShared, CardWork)> {
-        // The system's compiler, then DXC (Wine's builtin refuses it).
-        let code = crate::hlsl::compile_for("card compare", CARD_COMPARE, "main", "cs_5_1")?;
-        let batch_code = crate::hlsl::compile_for("card compare batch", CARD_COMPARE_BATCH, "main", "cs_5_1")?;
+        // Prefer SM 6.0 wave-shuffle reduction (`cs_6_0`, 3 barriers + 2 KiB
+        // groupshared vs 9 barriers + 4 KiB) when DXC is available; fall back
+        // to the bit-identical `cs_5_1` shaders otherwise.
+        let code = crate::hlsl::compile_compute_sm6("card compare sm6", CARD_COMPARE_SM6)
+            .or_else(|_| crate::hlsl::compile_for("card compare", CARD_COMPARE, "main", "cs_5_1"))?;
+        let batch_code = crate::hlsl::compile_compute_sm6("card compare batch sm6", CARD_COMPARE_BATCH_SM6)
+            .or_else(|_| crate::hlsl::compile_for("card compare batch", CARD_COMPARE_BATCH, "main", "cs_5_1"))?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission. Twice that for `[piece, out_at_bytes]` batch jobs.

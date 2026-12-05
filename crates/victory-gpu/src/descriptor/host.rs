@@ -2090,13 +2090,31 @@ impl Due {
             return (Vec::new(), Vec::new());
         }
         let Due { mut again, mut fresh, checked } = self;
+        // During a scene-load backlog (`fresh.len() >= 64`, e.g. 37,000+ slots
+        // dumped at world entry), defer speculative rechecks of already-uploaded
+        // whole textures (`checked_pos != NO_CHECKED`) behind never-uploaded
+        // `fresh` textures (and streaming/remapped `again` entries). Without
+        // this, ~23,000 rechecks cut ahead of ~13,700 untextured white-model
+        // slots and consumed 64% of the texture pass budget for ~10 seconds.
+        let mut deferred_rechecks: Vec<(u32, u64, u32)> = Vec::new();
+        if fresh.len() >= 64 {
+            let mut streaming = Vec::with_capacity(again.len());
+            for item in again {
+                if item.2 != NO_CHECKED {
+                    deferred_rechecks.push(item);
+                } else {
+                    streaming.push(item);
+                }
+            }
+            again = streaming;
+        }
         // By the number of the write, counted over the run.
         if again.len() > max {
             again.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
             again.truncate(max);
         }
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-        let cap = (again.len() + fresh.len()).min(max);
+        let cap = (again.len() + fresh.len() + deferred_rechecks.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
         for &(index, write, checked_pos) in &again {
@@ -2157,6 +2175,18 @@ impl Due {
             }
         }
         known.resize(order.len(), None);
+        let need = max - order.len();
+        if need > 0 && !deferred_rechecks.is_empty() {
+            if deferred_rechecks.len() > need {
+                deferred_rechecks.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+                deferred_rechecks.truncate(need);
+            }
+            deferred_rechecks.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            for &(index, write, checked_pos) in &deferred_rechecks {
+                order.push((index, write));
+                known.push(Some(checked[checked_pos as usize]));
+            }
+        }
         (order, known)
     }
 }
@@ -4169,10 +4199,32 @@ impl HostHeap {
         });
     }
 
+    /// Lock-free check whether host slot `index` is already materialized and
+    /// published for record key `(generation << 32) | i`.
+    #[inline]
+    pub(crate) fn is_quick_key(&self, index: u32, key: u64) -> bool {
+        key != 0
+            && self
+                .quick
+                .get(index as usize)
+                .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+    }
+
     /// [`HostHeap::mirror`] of a slot whose table a draw read: a texture made
     /// a moment ago is shown after the draw's list ([`show_after`]; the draw
     /// reads the table's dynamic slots).
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
+        // Lock-free fast path: when `quick[index]` already matches the record
+        // at `handle`, `mirror` would only lock `VIEW_SHARDS` to clone and drop
+        // `View`, and `show_after` is already satisfied.
+        if index < self.count
+            && let Some([_, i, generation]) = super::record_at(handle)
+        {
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if self.is_quick_key(index, key) {
+                return;
+            }
+        }
         if show_after()
             && !crate::texture::BAKING.get()
             && index < self.count
@@ -4316,7 +4368,13 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.clear_twin(index);
                 self.made.set(index, key);
+                if !self.sampler {
+                    self.write_stride(index, view_stride_word(&view));
+                }
+                self.write_view_address(index, view_address(&view).unwrap_or(0));
                 self.keep(index, kept);
+                self.note_tlas_slot(index, tlas_view_va(&view));
+                self.quick_is(index, key);
                 (true, stale)
             } else {
                 (false, stale)
@@ -4388,8 +4446,15 @@ impl HostHeap {
                 #[cfg(feature = "diagnostics")]
                 let was = shown;
                 self.quick_is(f.index, 0);
+                self.clear_twin(f.index);
                 self.made.set(f.index, f.key);
+                if !self.sampler {
+                    self.write_stride(f.index, view_stride_word(&view));
+                }
+                self.write_view_address(f.index, view_address(&view).unwrap_or(0));
                 self.keep(f.index, kept);
+                self.note_tlas_slot(f.index, tlas_view_va(&view));
+                self.quick_is(f.index, f.key);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -5270,7 +5335,7 @@ impl HostHeap {
                 ready_buf: 0,
                 ready_uav: (0, false, false),
                 tabled: None,
-                tabled_rec: 0,
+                tabled_rec: u64::MAX,
             };
             let entry = ListView {
                 view: Some(Box::new(view)),
@@ -12665,14 +12730,17 @@ fn prepare_list_views(
                 }
             }
             if !views.placed_buf_keys.is_empty() {
-                // Evict idle one-shot placed-buffer views (`last_used_frame + 1 < frame`)
-                // so `views.made` stays compact and L2-resident across the 32-frame epoch.
+                // Keep placed-buffer views warm across a 4-frame window so
+                // 2/3-frame ring-buffered descriptors and descriptors rotating
+                // across 8 `THIN` worker threads do not cold-miss every frame
+                // (`a123b`: `pb=18054`), while still bounding `views.made` well
+                // below `ListViews::SLOTS` (131,072).
                 let mut i = 0;
                 while i < views.placed_buf_keys.len() {
                     let key = views.placed_buf_keys[i];
                     let keep = views
                         .get(&key)
-                        .is_some_and(|v| v.last_used_frame + 1 >= frame);
+                        .is_some_and(|v| v.last_used_frame + 4 >= frame);
                     if keep {
                         i += 1;
                     } else {
@@ -12699,6 +12767,11 @@ fn prepare_list_views(
 }
 
 impl FreshTableSession<'_, '_> {
+    #[inline]
+    pub(crate) fn frame(&self) -> u64 {
+        self.batch.frame
+    }
+
     #[inline]
     pub(crate) fn flush(&mut self) {
         self.pending.flush();
@@ -12851,7 +12924,7 @@ impl FreshTableSession<'_, '_> {
                 ready_buf: 0,
                 ready_uav: (0, false, false),
                 tabled: None,
-                tabled_rec: 0,
+                tabled_rec: u64::MAX,
             };
             if batched {
                 self.pending.push_src(self.batch.host, self.batch.device, index, views.slot(at));
@@ -13370,7 +13443,7 @@ mod zero_alloc_tests {
                 ready_buf: 0,
                 ready_uav: (0, false, false),
                 tabled: None,
-                tabled_rec: 0,
+                tabled_rec: u64::MAX,
             },
         };
         let epoch = (1, 1);

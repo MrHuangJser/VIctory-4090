@@ -309,7 +309,7 @@ impl Default for LauncherConfig {
             ambient: default_ambient(),
             ambient_air: default_ambient_air(),
             water_light: true,
-            nan_scrub: false,
+            nan_scrub: true,
             hud: HudSettings::default(),
             tuning: EngineTuning::default(),
             custom_env: vec![
@@ -688,8 +688,8 @@ impl LauncherConfig {
         set("VICTORY_SOFT_VIEWS", "copies");
         set("VICTORY_TEXTURE_POOL", "1");
         set("VICTORY_RIPE_BLOCKS", "0");
-        set("VICTORY_TEXTURE_CATCHUP", "0");
-        set("VICTORY_TEXTURE_STAGE_MS", "32");
+        set("VICTORY_TEXTURE_CATCHUP", "1");
+        set("VICTORY_TEXTURE_STAGE_MS", "64");
         set("VICTORY_LEVELS_ON_DEMAND", "auto");
         set("VICTORY_PRELUDE_UPLOADS", "1");
         set("VICTORY_SHOW_NEW_LATER", "1");
@@ -772,10 +772,12 @@ impl LauncherConfig {
             set("VICTORY_WC_NO_BACK_MIN_KB", "1024");
         }
         if self.tuning.preset != PerfPreset::Safe {
-            // Exact spotless fast-float subset: LEGACY_SAFE(4) | MINMAX_MED3(16) | F16_RTZ(32) | FMAD(64).
-            // Excludes BINOP_SAFE/BINOP_FAST (`nsz`), LEGACY_ALL, and RCP_ARCP (`arcp` on `v_rcp_*`),
-            // which caused skin/hair corruption on NVIDIA while keeping full `FMad` + proven-safe folding.
-            set("VICTORY_FAST_FLOAT", "116");
+            // Exact spotless fast-float subset proven across a90c2/a91a/a91b/a118c3:
+            // LEGACY_SAFE(4) | MINMAX_MED3(16) | F16_RTZ(32).
+            // Excludes BINOP_SAFE/BINOP_FAST and FMAD(64), all of which let NVIDIA
+            // contract unfused mul+add into hardware FFMA and trigger 20x20 black
+            // NaN blotches on character skin/clothing shaders (proven in a122d/a123a).
+            set("VICTORY_FAST_FLOAT", "180");
         }
 
         // 7. User custom overrides always win last.
@@ -847,7 +849,8 @@ mod tests {
         assert_eq!(env.get("VICTORY_HUD").map(String::as_str), Some("1"));
         assert_eq!(env.get("VICTORY_HUD_POS").map(String::as_str), Some("top-right"));
         assert_eq!(env.get("VICTORY_HUD_CPU_MODE").map(String::as_str), Some("logical"));
-        assert_eq!(env.get("VICTORY_FAST_FLOAT").map(String::as_str), Some("116"));
+        assert_eq!(env.get("VICTORY_FAST_FLOAT").map(String::as_str), Some("180"));
+        assert_eq!(env.get("VICTORY_NAN_SCRUB").map(String::as_str), Some("1"));
         // Custom override beats GUI field.
         assert_eq!(env.get("VICTORY_AMBIENT_AIR").map(String::as_str), Some("2.0"));
     }
