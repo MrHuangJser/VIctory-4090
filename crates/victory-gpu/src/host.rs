@@ -10698,7 +10698,22 @@ impl Host {
 
     /// [`Host::execute_late`] of parts of submissions in one: another begins
     /// at each place of `order` in `parts` ([`joins`]).
-    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    pub(crate) fn execute_parts(&self, mut lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+        let extra = crate::draw::take_pending_texture_lists();
+        if !extra.is_empty() {
+            let n = extra.len();
+            let mut combined = extra;
+            combined.append(&mut lists);
+            let mut new_order = Vec::with_capacity(n + order.len());
+            new_order.extend(0..n);
+            new_order.extend(order.into_iter().map(|i| i + n));
+            let shifted_parts: Vec<usize> = parts.iter().map(|&p| p + n).collect();
+            return self.execute_parts_inner(combined, new_order, &shifted_parts);
+        }
+        self.execute_parts_inner(lists, order, parts);
+    }
+
+    fn execute_parts_inner(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -10715,8 +10730,8 @@ impl Host {
                 Ok([(lists, order), (more, behind)]) => {
                     let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
                     let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
-                    self.execute_parts(lists, order, &first);
-                    self.execute_parts(more, behind, &second);
+                    self.execute_parts_inner(lists, order, &first);
+                    self.execute_parts_inner(more, behind, &second);
                 }
                 Err((lists, order)) => self.send_late(lists, order, parts),
             }
@@ -14161,6 +14176,32 @@ impl HostList {
         Some(gpu)
     }
 
+    /// Like [`HostList::constants_held`], borrowing the cached `ID3D12Resource`
+    /// directly on `filled_held` hits to avoid cross-thread COM `AddRef`/`Release`
+    /// traffic on repeated table CBVs.
+    pub(crate) fn with_constants_held(
+        &self,
+        src: *const u8,
+        len: u64,
+        slot: (usize, u32),
+        use_it: impl FnOnce(&ID3D12Resource, u64),
+    ) -> bool {
+        let key = (src as usize, len as usize);
+        {
+            let deferred = self.deferred();
+            if let Some((buffer, gpu)) = deferred.filled_held.get(&key) {
+                use_it(buffer, *gpu);
+                return true;
+            }
+        }
+        if let Some((buffer, gpu)) = self.constants_held(src, len, slot) {
+            use_it(&buffer, gpu);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Scratch memory that holds the `len` bytes of title memory at `src` as
     /// of the list's submission, for the constant view in `slot` (a title
     /// heap's address, and the slot): the buffer and the GPU address.
@@ -17317,7 +17358,7 @@ pub(crate) fn copy_mapped_wc(dst: *mut u8, src: *const u8, len: usize) {
     #[cfg(feature = "diagnostics")]
     let sparse = std::time::Instant::now();
     if len >= 64 << 10 {
-        read_sparse(src, dst, len);
+        read_sparse_with(src, dst, len, true);
     } else {
         read_pieces(src, dst, len);
     }
@@ -17328,6 +17369,10 @@ pub(crate) fn copy_mapped_wc(dst: *mut u8, src: *const u8, len: usize) {
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
 fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
+    read_sparse_with(src, dst, len, false);
+}
+
+fn read_sparse_with(src: *const u8, dst: *mut u8, len: usize, wc: bool) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
@@ -17365,7 +17410,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
             unsafe { to.write_bytes(0, n) };
-        } else if !read(at, to, n) {
+        } else if !read_with(at, to, n, wc && n >= 4096) {
             // A mapping may change between query and read.
             read_pieces(at, to, n);
         }

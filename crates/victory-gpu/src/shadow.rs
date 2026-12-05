@@ -8568,6 +8568,10 @@ struct BufSnapEntry {
     #[allow(dead_code)]
     res: usize,
     end: u64,
+    /// Prefix maximum of `end` over `0..=self_idx`: lets `snap_buf_find_or_gap`
+    /// short-circuit misses in O(1) and compute the exact globally-sound
+    /// buffer-free gap `[buf_lo, buf_hi)` for [`TlsLooseSnap`]'s interval MRU.
+    prefix_max_end: u64,
     shadow: Option<std::sync::Weak<Shadow>>,
 }
 
@@ -8596,10 +8600,43 @@ static LOOSE_SNAP: Mutex<Option<(u64, Arc<[LooseSnapEntry]>)>> = Mutex::new(None
 const HOT_BUFS: usize = 8;
 const HOT_EMPTY: (u64, u64, u64, usize) = (u64::MAX, 0, 0, 0);
 
+/// Small per-thread MRU of exact validity intervals inside [`TlsLooseSnap::snap`].
+/// Any query `(address, end)` matching `(bgen, mode)` with
+/// `lo <= address < hi && end <= win_end` is guaranteed to lie in a buffer-free
+/// gap of `BUFFERS` and resolve to `snap[idx]` identically to `snap_loose_find`,
+/// eliminating both `BUFFERS`/`LOOSE` binary searches and cross-CCD
+/// `Arc::downgrade`/`Weak::drop` bounces in `FOUND` on hot mesh/placed windows.
+const HOT_LOOSE: usize = 8;
+
+#[derive(Clone, Copy)]
+struct LooseHot {
+    bgen: u64,
+    lo: u64,
+    hi: u64,
+    win_end: u64,
+    mode: u8,
+    idx: usize,
+}
+
+const LOOSE_HOT_EMPTY: LooseHot = LooseHot {
+    bgen: 0,
+    lo: u64::MAX,
+    hi: 0,
+    win_end: 0,
+    mode: 0,
+    idx: 0,
+};
+
 struct TlsBufSnap {
     bgen: u64,
     snap: Arc<[BufSnapEntry]>,
     hot: [(u64, u64, u64, usize); HOT_BUFS],
+}
+
+struct TlsLooseSnap {
+    lgen: u64,
+    snap: Arc<[LooseSnapEntry]>,
+    hot: [LooseHot; HOT_LOOSE],
 }
 
 thread_local! {
@@ -8610,8 +8647,9 @@ thread_local! {
     /// Thread-local handle to the latest [`BUFFERS_SNAP`] generation and its
     /// [`HOT_BUFS`] validity-interval MRU.
     static TLS_BSNAP: std::cell::RefCell<Option<TlsBufSnap>> = const { std::cell::RefCell::new(None) };
-    /// Thread-local handle to the latest [`LOOSE_SNAP`] generation.
-    static TLS_LSNAP: std::cell::RefCell<Option<(u64, Arc<[LooseSnapEntry]>)>> = const { std::cell::RefCell::new(None) };
+    /// Thread-local handle to the latest [`LOOSE_SNAP`] generation and its
+    /// [`HOT_LOOSE`] validity-interval MRU.
+    static TLS_LSNAP: std::cell::RefCell<Option<TlsLooseSnap>> = const { std::cell::RefCell::new(None) };
 }
 
 fn found_at(address: u64, len: u64) -> usize {
@@ -8633,13 +8671,18 @@ fn buffers_snap(want_bgen: u64) -> (u64, Arc<[BufSnapEntry]>) {
     {
         return (g, snap.clone());
     }
+    let mut running_max = 0u64;
     let vec: Vec<BufSnapEntry> = map
         .iter()
-        .map(|(&(start, res), e)| BufSnapEntry {
-            start,
-            res,
-            end: e.end,
-            shadow: e.shadow.as_ref().map(Arc::downgrade),
+        .map(|(&(start, res), e)| {
+            running_max = running_max.max(e.end);
+            BufSnapEntry {
+                start,
+                res,
+                end: e.end,
+                prefix_max_end: running_max,
+                shadow: e.shadow.as_ref().map(Arc::downgrade),
+            }
         })
         .collect();
     drop(map);
@@ -8677,13 +8720,26 @@ fn loose_snap(want_lgen: u64) -> (u64, Arc<[LooseSnapEntry]>) {
 }
 
 /// Finds the innermost covering entry in `snap` identically to
-/// `BTreeMap::range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end)`,
-/// returning `(idx, lo, hi)` where any future query `(q_addr, q_end)` with
-/// `q_end > q_addr`, `lo <= q_addr < hi`, and `q_end <= snap[idx].end` is
-/// guaranteed to resolve to the same `idx`.
+/// `BTreeMap::range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end)`.
+/// - `Ok((idx, lo, hi))`: any future query `(q_addr, q_end)` with `q_end > q_addr`,
+///   `lo <= q_addr < hi`, and `q_end <= snap[idx].end` resolves to the same `idx`.
+/// - `Err((buf_lo, buf_hi))`: no entry in `snap` covers `[address, end)`, and no entry
+///   in `snap` overlaps any query `(q_addr, q_end)` with `buf_lo <= q_addr < buf_hi`.
 #[inline]
-fn snap_buf_find_with_bounds(snap: &[BufSnapEntry], address: u64, end: u64) -> Option<(usize, u64, u64)> {
+fn snap_buf_find_or_gap(
+    snap: &[BufSnapEntry],
+    address: u64,
+    end: u64,
+) -> Result<(usize, u64, u64), (u64, u64)> {
     let pos = snap.partition_point(|e| e.start <= address);
+    let hi = snap.get(pos).map_or(u64::MAX, |n| n.start);
+    if pos == 0 {
+        return Err((0, hi));
+    }
+    let prefix_end = snap[pos - 1].prefix_max_end;
+    if prefix_end < end {
+        return Err((prefix_end, hi));
+    }
     let lo_idx = pos.saturating_sub(64);
     let mut max_inner_end = 0u64;
     for i in (lo_idx..pos).rev() {
@@ -8691,14 +8747,19 @@ fn snap_buf_find_with_bounds(snap: &[BufSnapEntry], address: u64, end: u64) -> O
         if e.end >= end {
             let last_start = snap[pos - 1].start;
             let lo = e.start.max(max_inner_end).max(last_start);
-            let hi = snap.get(pos).map_or(u64::MAX, |n| n.start);
-            return Some((i, lo, hi));
+            return Ok((i, lo, hi));
         }
         if e.end > max_inner_end {
             max_inner_end = e.end;
         }
     }
-    None
+    Err((prefix_end, hi))
+}
+
+#[cfg(test)]
+#[inline]
+fn snap_buf_find_with_bounds(snap: &[BufSnapEntry], address: u64, end: u64) -> Option<(usize, u64, u64)> {
+    snap_buf_find_or_gap(snap, address, end).ok()
 }
 
 #[cfg(test)]
@@ -8708,6 +8769,53 @@ fn snap_buf_find(snap: &[BufSnapEntry], address: u64, end: u64) -> Option<&BufSn
     Some(&snap[idx])
 }
 
+#[allow(clippy::too_many_arguments)]
+fn snap_loose_find_with_bounds(
+    snap: &[LooseSnapEntry],
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    any: bool,
+    win: u64,
+    reach_bytes: u64,
+    use_tails: bool,
+    is_fine: bool,
+) -> Option<(usize, u64, u64, u64)> {
+    let (cell, _) = window_of(address, end, WINDOW);
+    let named = named_window(address, end, unsized_ask, win, reach_bytes);
+    let (key, bounds) = if unsized_ask && use_tails {
+        let lo = snap.partition_point(|e| e.start < cell);
+        let hi = lo + snap[lo..].partition_point(|e| e.start <= address);
+        let there = snap[lo..hi].iter().map(|e| (e.start, e.len));
+        let key = longest_tail(there, address, end, reach_bytes)
+            .unwrap_or_else(|| tail_of(address, end, reach_bytes));
+        let b = if key.0 >= cell && key.0 + key.1 == cell + WINDOW + reach_bytes && end <= cell + WINDOW {
+            (key.0, cell + WINDOW, cell + WINDOW)
+        } else {
+            (u64::MAX, 0, 0)
+        };
+        (key, b)
+    } else if any && is_fine && !unsized_ask {
+        let lo = snap.partition_point(|e| e.start < cell);
+        let hi = lo + snap[lo..].partition_point(|e| e.start <= address);
+        let there = snap[lo..hi].iter().map(|e| (e.start, e.len));
+        (holder(there, address, end).unwrap_or(named), (u64::MAX, 0, 0))
+    } else if unsized_ask {
+        (named, (cell, cell + WINDOW, named.0 + named.1))
+    } else {
+        let cell_g = address & !(win - 1);
+        let b = if end <= cell_g + win {
+            (cell_g, cell_g + win, cell_g + win)
+        } else {
+            (u64::MAX, 0, 0)
+        };
+        (named, b)
+    };
+    let idx = snap.binary_search_by_key(&key, |e| (e.start, e.len)).ok()?;
+    Some((idx, bounds.0, bounds.1, bounds.2))
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn snap_loose_find(
     snap: &[LooseSnapEntry],
@@ -8720,22 +8828,17 @@ fn snap_loose_find(
     use_tails: bool,
     is_fine: bool,
 ) -> Option<&LooseSnapEntry> {
-    let (cell, _) = window_of(address, end, WINDOW);
-    let named = named_window(address, end, unsized_ask, win, reach_bytes);
-    let key = if unsized_ask && use_tails {
-        let lo = snap.partition_point(|e| e.start < cell);
-        let hi = lo + snap[lo..].partition_point(|e| e.start <= address);
-        let there = snap[lo..hi].iter().map(|e| (e.start, e.len));
-        longest_tail(there, address, end, reach_bytes).unwrap_or_else(|| tail_of(address, end, reach_bytes))
-    } else if any && is_fine && !unsized_ask {
-        let lo = snap.partition_point(|e| e.start < cell);
-        let hi = lo + snap[lo..].partition_point(|e| e.start <= address);
-        let there = snap[lo..hi].iter().map(|e| (e.start, e.len));
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
-    };
-    let idx = snap.binary_search_by_key(&key, |e| (e.start, e.len)).ok()?;
+    let (idx, _, _, _) = snap_loose_find_with_bounds(
+        snap,
+        address,
+        end,
+        unsized_ask,
+        any,
+        win,
+        reach_bytes,
+        use_tails,
+        is_fine,
+    )?;
     Some(&snap[idx])
 }
 
@@ -8819,10 +8922,47 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
         BufRes::Miss(sg) => sg,
     };
 
-    // 2. Per-thread `FOUND` cache for repeated `LOOSE` lookups (checked before
-    //    binary-searching `TLS_BSNAP` so hot loose views stay O(1)).
+    // 1.5. O(1) hot-interval check inside `TLS_LSNAP` (covers mesh vertex streams
+    //      and placed buffers in 4 MiB loose windows without binary searching
+    //      `BUFFERS`/`LOOSE` or bouncing `Arc::downgrade`/`Weak::drop` in `FOUND`).
     let lgen = LOOSE_CHANGED.load(Ordering::SeqCst);
-    let want_any_loose = any && fine() && len > 1;
+    let unsized_ask = len <= 1;
+    let want_any_loose = any && fine() && !unsized_ask;
+    let loose_mode = u8::from(unsized_ask) | (u8::from(want_any_loose) << 1);
+    let hot_loose = TLS_LSNAP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let s = match &mut *slot {
+            Some(s) if s.lgen == lgen => s,
+            _ => return None,
+        };
+        for i in 0..HOT_LOOSE {
+            let h = s.hot[i];
+            if h.bgen == snap_bgen
+                && h.mode == loose_mode
+                && address >= h.lo
+                && address < h.hi
+                && end <= h.win_end
+            {
+                if i != 0 {
+                    s.hot[..=i].rotate_right(1);
+                }
+                return s.snap[h.idx].shadow.upgrade();
+            }
+        }
+        None
+    });
+    if let Some(shadow) = hot_loose {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if BUFFERS_CHANGED.load(Ordering::SeqCst) == snap_bgen
+            && LOOSE_CHANGED.load(Ordering::SeqCst) == lgen
+        {
+            note_loose_use(&shadow, address, end, unsized_ask);
+            return Some(shadow);
+        }
+        return None;
+    }
+
+    // 2. Per-thread `FOUND` cache for non-interval-cached `LOOSE` lookups.
     let lg_want = if want_any_loose { lgen | ANY_BIT } else { lgen };
     let hit = FOUND.with(|f| {
         let f = f.borrow();
@@ -8838,66 +8978,101 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
         if BUFFERS_CHANGED.load(Ordering::SeqCst) == snap_bgen
             && LOOSE_CHANGED.load(Ordering::SeqCst) == lgen
         {
-            note_loose_use(&shadow, address, end, len <= 1);
+            note_loose_use(&shadow, address, end, unsized_ask);
             return Some(shadow);
         }
     }
 
-    // 3. Binary search flat RCU snapshot of `BUFFERS` and record its exact
-    //    validity interval in `hot` (never calling `remember()`).
+    // 3. Binary search flat RCU snapshot of `BUFFERS` and record either its
+    //    exact validity interval in `hot` or the buffer-free gap `[buf_lo, buf_hi)`.
+    enum BufSearch {
+        Hit(u64, Arc<Shadow>),
+        Unmade,
+        Gap(u64, u64, u64),
+    }
     let bres = TLS_BSNAP.with(|cell| {
         let mut slot = cell.borrow_mut();
         let Some(s) = slot.as_mut() else {
-            return BufRes::Miss(snap_bgen);
+            return BufSearch::Gap(snap_bgen, u64::MAX, 0);
         };
-        match snap_buf_find_with_bounds(&s.snap, address, end) {
-            Some((idx, lo, hi)) => {
+        match snap_buf_find_or_gap(&s.snap, address, end) {
+            Ok((idx, lo, hi)) => {
                 let buf_end = s.snap[idx].end;
                 if lo < hi && lo < buf_end {
                     s.hot.rotate_right(1);
                     s.hot[0] = (lo, hi, buf_end, idx);
                 }
                 match s.snap[idx].shadow.as_ref().and_then(std::sync::Weak::upgrade) {
-                    Some(shadow) => BufRes::Hit(s.bgen, shadow),
-                    None => BufRes::Unmade,
+                    Some(shadow) => BufSearch::Hit(s.bgen, shadow),
+                    None => BufSearch::Unmade,
                 }
             }
-            None => BufRes::Miss(s.bgen),
+            Err((buf_lo, buf_hi)) => BufSearch::Gap(s.bgen, buf_lo, buf_hi),
         }
     });
-    let snap_bgen = match bres {
-        BufRes::Hit(sg, shadow) => {
+    let (snap_bgen, buf_lo, buf_hi) = match bres {
+        BufSearch::Hit(sg, shadow) => {
             std::sync::atomic::fence(Ordering::SeqCst);
             if BUFFERS_CHANGED.load(Ordering::SeqCst) == sg {
                 return Some(shadow);
             }
             return None;
         }
-        BufRes::Unmade => return None,
-        BufRes::Miss(sg) => sg,
+        BufSearch::Unmade => return None,
+        BufSearch::Gap(sg, blo, bhi) => (sg, blo, bhi),
     };
-    // 4. Check lock-free flat RCU snapshot of `LOOSE`.
+    // 4. Check lock-free flat RCU snapshot of `LOOSE` and populate `TLS_LSNAP::hot`.
     let lres = TLS_LSNAP.with(|cell| {
         let mut slot = cell.borrow_mut();
         let cur_lgen = LOOSE_CHANGED.load(Ordering::SeqCst);
-        let (sg, snap) = match &mut *slot {
-            Some(entry) if entry.0 == cur_lgen => (entry.0, &entry.1),
+        let s = match &mut *slot {
+            Some(s) if s.lgen == cur_lgen => s,
             slot => {
-                let entry = slot.insert(loose_snap(cur_lgen));
-                (entry.0, &entry.1)
+                let (sg, snap) = loose_snap(cur_lgen);
+                slot.insert(TlsLooseSnap {
+                    lgen: sg,
+                    snap,
+                    hot: [LOOSE_HOT_EMPTY; HOT_LOOSE],
+                })
             }
         };
-        snap_loose_find(snap, address, end, len <= 1, any, window(), reach(), tails(), fine())
-            .and_then(|e| e.shadow.upgrade().map(|s| (sg, s)))
+        let (idx, l_lo, l_hi, win_end) = snap_loose_find_with_bounds(
+            &s.snap,
+            address,
+            end,
+            unsized_ask,
+            any,
+            window(),
+            reach(),
+            tails(),
+            fine(),
+        )?;
+        let lo = l_lo.max(buf_lo);
+        let hi = l_hi.min(buf_hi);
+        let cached_hot = lo < hi && address >= lo && address < hi && end <= win_end;
+        if cached_hot {
+            s.hot.rotate_right(1);
+            s.hot[0] = LooseHot {
+                bgen: snap_bgen,
+                lo,
+                hi,
+                win_end,
+                mode: loose_mode,
+                idx,
+            };
+        }
+        s.snap[idx].shadow.upgrade().map(|sh| (s.lgen, sh, cached_hot))
     });
-    if let Some((snap_lgen, shadow)) = lres {
+    if let Some((snap_lgen, shadow, cached_hot)) = lres {
         std::sync::atomic::fence(Ordering::SeqCst);
         if BUFFERS_CHANGED.load(Ordering::SeqCst) == snap_bgen
             && LOOSE_CHANGED.load(Ordering::SeqCst) == snap_lgen
         {
-            note_loose_use(&shadow, address, end, len <= 1);
-            let lg_store = if want_any_loose { snap_lgen | ANY_BIT } else { snap_lgen };
-            remember(address, len, snap_bgen, lg_store, &shadow);
+            note_loose_use(&shadow, address, end, unsized_ask);
+            if !cached_hot {
+                let lg_store = if want_any_loose { snap_lgen | ANY_BIT } else { snap_lgen };
+                remember(address, len, snap_bgen, lg_store, &shadow);
+            }
             return Some(shadow);
         }
     }
@@ -9093,10 +9268,18 @@ pub(crate) fn peek_overlapping_capped(address: u64, len: u64, limit: usize) -> O
     let lgen = LOOSE_CHANGED.load(Ordering::SeqCst);
     let l_ok = TLS_LSNAP.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let (_, snap) = match &mut *slot {
-            Some(s) if s.0 == lgen => s,
-            slot => slot.insert(loose_snap(lgen)),
+        let s = match &mut *slot {
+            Some(s) if s.lgen == lgen => s,
+            slot => {
+                let (sg, snap) = loose_snap(lgen);
+                slot.insert(TlsLooseSnap {
+                    lgen: sg,
+                    snap,
+                    hot: [LOOSE_HOT_EMPTY; HOT_LOOSE],
+                })
+            }
         };
+        let snap = &s.snap;
         let pos = snap.partition_point(|e| e.start < address);
         for e in &snap[pos..] {
             if e.start >= end {
@@ -11780,13 +11963,18 @@ mod rcu_snap_tests {
                 let len = 1 + ((lcg(&mut seed) >> 32) % 600);
                 map.insert((s, 100 + i), Entry { end: s + len, shadow: None });
             }
+            let mut running_max = 0u64;
             let snap: Vec<BufSnapEntry> = map
                 .iter()
-                .map(|(&(start, res), e)| BufSnapEntry {
-                    start,
-                    res,
-                    end: e.end,
-                    shadow: None,
+                .map(|(&(start, res), e)| {
+                    running_max = running_max.max(e.end);
+                    BufSnapEntry {
+                        start,
+                        res,
+                        end: e.end,
+                        prefix_max_end: running_max,
+                        shadow: None,
+                    }
                 })
                 .collect();
             for _ in 0..1000 {
@@ -11826,13 +12014,18 @@ mod rcu_snap_tests {
                 let len = (lcg(&mut seed) >> 32) % 600;
                 map.insert((s, 100 + i), Entry { end: s + len, shadow: None });
             }
+            let mut running_max = 0u64;
             let snap: Vec<BufSnapEntry> = map
                 .iter()
-                .map(|(&(start, res), e)| BufSnapEntry {
-                    start,
-                    res,
-                    end: e.end,
-                    shadow: None,
+                .map(|(&(start, res), e)| {
+                    running_max = running_max.max(e.end);
+                    BufSnapEntry {
+                        start,
+                        res,
+                        end: e.end,
+                        prefix_max_end: running_max,
+                        shadow: None,
+                    }
                 })
                 .collect();
             let mut hot = [HOT_EMPTY; HOT_BUFS];

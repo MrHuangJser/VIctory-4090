@@ -164,17 +164,23 @@ fn carve_last_core(sets: &[(u32, u8, u8, u8)], group: &[u32]) -> Option<(u32, us
 /// - `1`: title gets 100% of V-Cache CCD, `victory-submit` owns last physical
 ///   core on worker CCD, other Rust workers use remaining worker-CCD cores.
 /// - `vcache`: `victory-submit` owns a dedicated physical core on the V-Cache
-///   CCD (zero SMT sibling, keeping 96 MB L3 hot with title memory), the title
-///   gets the remaining V-Cache cores (`0xffc` on 7900X3D), and ALL Rust worker
-///   threads (`victory-list-*`, `victory-wide`, `victory-relay`, `victory-land`,
-///   `victory-heap-sync`, `victory-send`, pipelines, DirectStorage, D3D compiles)
-///   get 100% of the other CCD (`0xfff000`, 6C/12T @ 5.6 GHz) without demoting
-///   `victory-list-*` to `BELOW_NORMAL`.
+///   CCD (last core, zero SMT sibling, keeping 96 MB L3 hot and avoiding Core 0
+///   interrupts), the title plus title-memory sweepers (`victory-wide`,
+///   `victory-wide-sub`, `victory-land`, `victory-relay`) share the remaining
+///   V-Cache cores (`0x3ff` on 7900X3D) so 88 MB/f refreshes hit local 96 MB L3
+///   without Infinity Fabric traffic, and command-list translators plus async
+///   helpers (`victory-list-*`, `victory-ask`, `victory-send`, `victory-heap-sync`,
+///   pipelines, DirectStorage, D3D compiles) get 100% of the other CCD
+///   (`0xfff000`, 6C/12T @ 5.6 GHz) without demoting `victory-list-*` to
+///   `BELOW_NORMAL`.
+/// - `vcache_all`: legacy split that also moves `victory-wide`/`land`/`relay`
+///   onto the worker CCD.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum OffTitleCcd {
     Off,
     WorkerCcd,
     VcacheSubmit,
+    VcacheAll,
 }
 
 fn off_title_ccd_mode() -> OffTitleCcd {
@@ -182,8 +188,17 @@ fn off_title_ccd_mode() -> OffTitleCcd {
     *MODE.get_or_init(|| match std::env::var("VICTORY_OFF_TITLE_CCD").ok().as_deref().map(str::trim) {
         Some("1") => OffTitleCcd::WorkerCcd,
         Some("vcache") | Some("vcache_submit") => OffTitleCcd::VcacheSubmit,
+        Some("vcache_all") => OffTitleCcd::VcacheAll,
         _ => OffTitleCcd::Off,
     })
+}
+
+/// Workers that scan or merge title memory directly benefit from sharing the
+/// 96 MB 3D V-Cache CCD with the title instead of crossing Infinity Fabric and
+/// saturating the 6-core worker CCD alongside `victory-list-*`.
+fn stays_on_title_vcache(mode: OffTitleCcd, what: &str) -> bool {
+    mode == OffTitleCcd::VcacheSubmit
+        && matches!(what, "victory-wide" | "victory-wide-sub" | "victory-land" | "victory-relay")
 }
 
 /// This PC's [`split`].
@@ -224,7 +239,7 @@ pub(crate) fn place_process() {
         };
         let sets = cpu_sets();
         match off_title_ccd_mode() {
-            OffTitleCcd::WorkerCcd | OffTitleCcd::VcacheSubmit => {
+            OffTitleCcd::WorkerCcd | OffTitleCcd::VcacheSubmit | OffTitleCcd::VcacheAll => {
                 let mode = off_title_ccd_mode();
                 let every = sets.iter().fold(0usize, |m, s| m | (1usize << s.2));
                 let (mut ours, mut all) = (0usize, 0usize);
@@ -240,7 +255,7 @@ pub(crate) fn place_process() {
                         let t_mask = sets.iter().filter(|s| big.contains(&s.0)).fold(0usize, |m, s| m | (1usize << s.2));
                         (big.clone(), t_mask, sub_id, sub_mask, w_sets, w_mask)
                     }),
-                    OffTitleCcd::VcacheSubmit => carve_last_core(&sets, big).map(|(sub_id, sub_mask, t_sets, t_mask)| {
+                    OffTitleCcd::VcacheSubmit | OffTitleCcd::VcacheAll => carve_last_core(&sets, big).map(|(sub_id, sub_mask, t_sets, t_mask)| {
                         let w_mask = sets.iter().filter(|s| rest.contains(&s.0)).fold(0usize, |m, s| m | (1usize << s.2));
                         (t_sets, t_mask, sub_id, sub_mask, rest.clone(), w_mask)
                     }),
@@ -710,6 +725,7 @@ fn select_fast_cores(what: &str, from: u32) {
         GetCurrentThread, SetThreadAffinityMask, SetThreadSelectedCpuSets,
     };
     if what != "victory-submit"
+        && !stays_on_title_vcache(off_title_ccd_mode(), what)
         && let Some((workers, mask)) = OFF_TITLE_SETS.get()
     {
         // SAFETY: our own thread and valid system CPU set ids / mask on the worker CCD.
@@ -999,6 +1015,18 @@ mod tests {
         assert_eq!(u_id, 256 + 22);
         assert_eq!(u_mask, 1usize << 22);
         assert_eq!(u_others.len(), 22);
+    }
+
+    #[test]
+    fn vcache_submit_keeps_memory_sweepers_on_vcache_ccd() {
+        for name in ["victory-wide", "victory-wide-sub", "victory-land", "victory-relay"] {
+            assert!(stays_on_title_vcache(OffTitleCcd::VcacheSubmit, name), "{name}");
+            assert!(!stays_on_title_vcache(OffTitleCcd::VcacheAll, name), "{name}");
+            assert!(!stays_on_title_vcache(OffTitleCcd::WorkerCcd, name), "{name}");
+        }
+        for name in ["victory-list", "victory-ask", "victory-send", "victory-heap-sync", "victory-heap-textures"] {
+            assert!(!stays_on_title_vcache(OffTitleCcd::VcacheSubmit, name), "{name}");
+        }
     }
 
     /// Stand-ins for the title's threads beside the cost tests after this one: `VICTORY_TEST_LOAD=<n>` (none

@@ -12193,6 +12193,10 @@ struct ListViews {
     next: u32,
     made: std::collections::HashMap<[u32; 3], u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     entries: Vec<Option<ListView>>,
+    /// Recycled `entries` indices freed by [`Self::remove`] so per-frame eviction
+    /// of transient placed/exact views keeps `entries` compact and L2-resident
+    /// instead of growing with `None` holes across a 32-frame epoch.
+    free_entries: Vec<u32>,
     /// Keys in `made` holding an `exact` `Arc<Shadow>`, drained on frame change
     /// in O(exact_views_this_frame) without scanning persistent buffer views.
     exact_keys: Vec<[u32; 3]>,
@@ -12242,6 +12246,7 @@ impl ListViews {
                 next: 0,
                 made: Default::default(),
                 entries: Vec::new(),
+                free_entries: Vec::new(),
                 exact_keys: Vec::new(),
                 placed_buf_keys: Vec::new(),
                 cbv_next: 0,
@@ -12269,8 +12274,14 @@ impl ListViews {
         if let Some(&idx) = self.made.get(&key) {
             return self.entries[idx as usize].replace(val);
         }
-        let idx = self.entries.len() as u32;
-        self.entries.push(Some(val));
+        let idx = if let Some(free) = self.free_entries.pop() {
+            self.entries[free as usize] = Some(val);
+            free
+        } else {
+            let idx = self.entries.len() as u32;
+            self.entries.push(Some(val));
+            idx
+        };
         self.made.insert(key, idx);
         None
     }
@@ -12278,7 +12289,11 @@ impl ListViews {
     #[inline]
     fn remove(&mut self, key: &[u32; 3]) -> Option<ListView> {
         let idx = self.made.remove(key)?;
-        self.entries.get_mut(idx as usize).and_then(Option::take)
+        let old = self.entries.get_mut(idx as usize).and_then(Option::take);
+        if old.is_some() {
+            self.free_entries.push(idx);
+        }
+        old
     }
 
     #[inline]
@@ -12286,6 +12301,7 @@ impl ListViews {
         self.next = 0;
         self.made.clear();
         self.entries.clear();
+        self.free_entries.clear();
         self.exact_keys.clear();
         self.placed_buf_keys.clear();
     }

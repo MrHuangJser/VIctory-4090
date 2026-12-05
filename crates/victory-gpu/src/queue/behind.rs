@@ -308,18 +308,29 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        let mut last_reason = Reason::Unknown;
         loop {
+            let prof = crate::watch::prof_refresh();
+            let mut waited_empty = 0u64;
+            let mut waited_reason = 0u64;
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
+                    let t0 = prof.then(Instant::now);
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        if let Some(t0) = t0 {
+                            waited_empty += t0.elapsed().as_micros() as u64;
+                        }
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
+                        if let Some(t0) = t0 {
+                            waited_reason += t0.elapsed().as_micros() as u64;
+                        }
                         if out.timed_out() {
                             break;
                         }
@@ -327,7 +338,19 @@ impl<W: Work> Lane<W> {
                 }
                 (state.asked, state.next)
             };
-            let _ = self.look(limit);
+            if waited_empty > 0 {
+                IDLE_WAIT[0].fetch_add(waited_empty, Relaxed);
+            }
+            if waited_reason > 0 {
+                let idx = match last_reason {
+                    Reason::Recording => 1,
+                    Reason::Fence => 2,
+                    Reason::Value => 3,
+                    Reason::Unknown => 4,
+                };
+                IDLE_WAIT[idx].fetch_add(waited_reason, Relaxed);
+            }
+            last_reason = self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -430,7 +453,7 @@ impl<W: Work> Lane<W> {
                     let tracing = crate::timeline::on();
                     #[cfg(not(feature = "diagnostics"))]
                     let tracing = false;
-                    if cfg!(test) || tracing {
+                    if cfg!(test) || tracing || crate::watch::prof_refresh() {
                         Reason::heads(heads.iter().map(|h| h.2.as_ref().map_or(Reason::Unknown, W::reason)))
                     } else {
                         Reason::Unknown
@@ -873,6 +896,10 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// not met at a present; parts joined; what our thread spent taking the
 /// lists of submissions whose translation was done out of the line.
 static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// Microseconds `victory-submit` spent asleep in `Lane::serve` when
+/// `VICTORY_PROF_REFRESH=1`: `[0]` empty lane, `[1]` `Reason::Recording`,
+/// `[2]` `Reason::Fence`, `[3]` `Reason::Value`, `[4]` `Reason::Unknown`.
+static IDLE_WAIT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -1136,9 +1163,11 @@ pub(super) fn line(frames: f64) {
     );
     if crate::watch::prof_refresh() {
         let js: [f64; 9] = std::array::from_fn(|i| crate::host::JOIN_STOP[i].swap(0, Relaxed) as f64 / frames);
+        let iw: [f64; 5] = std::array::from_fn(|i| IDLE_WAIT[i].swap(0, Relaxed) as f64 / 1000.0 / frames);
         tracing::info!(
-            "join_stop/f: empty={:.1} folded={:.1} val={:.1} fence={:.1} pres={:.1} cap={:.1} copy={:.1} run={:.1} blocked={:.1}",
+            "join_stop/f: empty={:.1} folded={:.1} val={:.1} fence={:.1} pres={:.1} cap={:.1} copy={:.1} run={:.1} blocked={:.1} | lane_wait/f: empty={:.2} rec={:.2} fence={:.2} val={:.2} other={:.2} ms",
             js[0], js[1], js[2], js[3], js[4], js[5], js[6], js[7], js[8],
+            iw[0], iw[1], iw[2], iw[3], iw[4],
         );
     }
 }

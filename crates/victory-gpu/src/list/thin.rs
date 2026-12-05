@@ -39,6 +39,10 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
+/// Larger chunk size when `defer_until_submit` buffers until `ExecuteCommandLists`
+/// (cuts `WORDS`/`Recording::inner` lock traffic 4x while staying well under
+/// `give_back`'s `16 * CHUNK` recycle cap).
+const DEFER_CHUNK: usize = 4 * CHUNK;
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -229,9 +233,10 @@ impl Front {
         self.last = Some(self.words.len());
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
+        let limit = if self.defer_until_submit { DEFER_CHUNK } else { CHUNK };
         if self.here {
             self.run_here();
-        } else if self.words.len() >= CHUNK {
+        } else if self.words.len() >= limit {
             self.hand_over();
         }
     }
@@ -255,9 +260,10 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
+        let limit = if self.defer_until_submit { DEFER_CHUNK } else { CHUNK };
         if self.here {
             self.run_here();
-        } else if self.words.len() >= CHUNK {
+        } else if self.words.len() >= limit {
             self.hand_over();
         }
     }
@@ -267,12 +273,16 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = held(&WORDS).pop().unwrap_or_else(|| {
+            Vec::with_capacity(if self.defer_until_submit { DEFER_CHUNK } else { CHUNK } + 256)
+        });
         let words = std::mem::replace(&mut self.words, fresh);
+        let word_count = words.len();
         self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
+            inner.words += word_count;
             inner.chunks.push_back(words);
             inner.handed += 1;
             if self.defer_until_submit {
@@ -337,6 +347,8 @@ pub(crate) struct Recording {
 #[derive(Default)]
 struct Inner {
     chunks: VecDeque<Vec<u64>>,
+    /// Total words handed over (weight for Longest-Processing-Time-first scheduling).
+    words: usize,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
@@ -367,23 +379,23 @@ impl Recording {
     }
 
     /// Marks this recording ready for worker translation if it has buffered
-    /// chunks waiting (`VICTORY_THIN_AT_SUBMIT`). Returns whether it should be
-    /// enqueued onto [`READY`].
-    fn mark_ready(&self) -> bool {
+    /// chunks waiting (`VICTORY_THIN_AT_SUBMIT`). Returns `Some(words)` when
+    /// it should be enqueued onto [`READY`] (used for LPT ordering).
+    fn mark_ready(&self) -> Option<usize> {
         if self.done() {
-            return false;
+            return None;
         }
         let mut inner = held(&self.inner);
-        if inner.chunks.is_empty() {
-            false
+        if inner.chunks.is_empty() || std::mem::replace(&mut inner.scheduled, true) {
+            None
         } else {
-            !std::mem::replace(&mut inner.scheduled, true)
+            Some(inner.words)
         }
     }
 
     #[cfg(test)]
     fn kick(self: &Arc<Self>) {
-        if self.mark_ready() {
+        if self.mark_ready().is_some() {
             {
                 let mut ready = held(&READY);
                 ready.push_back(self.clone());
@@ -425,6 +437,17 @@ impl Recording {
 
     /// Translates what there is.
     fn run(&self) {
+        #[cfg(all(windows, not(test)))]
+        struct DeferGuard(bool);
+        #[cfg(all(windows, not(test)))]
+        impl Drop for DeferGuard {
+            fn drop(&mut self) {
+                crate::descriptor::host::flush_thread_table_batch();
+                let _ = crate::descriptor::host::set_defer_table_batch(self.0);
+            }
+        }
+        #[cfg(all(windows, not(test)))]
+        let _defer = DeferGuard(crate::descriptor::host::set_defer_table_batch(true));
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
@@ -456,6 +479,17 @@ impl Recording {
     /// Translates `words` here: nothing of it is handed over nor being
     /// translated elsewhere ([`Front::here`]).
     fn translate_one(&self, words: Vec<u64>) {
+        #[cfg(all(windows, not(test)))]
+        struct DeferGuard(bool);
+        #[cfg(all(windows, not(test)))]
+        impl Drop for DeferGuard {
+            fn drop(&mut self) {
+                crate::descriptor::host::flush_thread_table_batch();
+                let _ = crate::descriptor::host::set_defer_table_batch(self.0);
+            }
+        }
+        #[cfg(all(windows, not(test)))]
+        let _defer = DeferGuard(crate::descriptor::host::set_defer_table_batch(true));
         let back = {
             let mut inner = held(&self.inner);
             if inner.back == 0 {
@@ -471,17 +505,6 @@ impl Recording {
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
         let began = std::time::Instant::now();
         let span = crate::timeline::span("translate list chunk");
-        #[cfg(all(windows, not(test)))]
-        struct DeferGuard(bool);
-        #[cfg(all(windows, not(test)))]
-        impl Drop for DeferGuard {
-            fn drop(&mut self) {
-                crate::descriptor::host::flush_thread_table_batch();
-                let _ = crate::descriptor::host::set_defer_table_batch(self.0);
-            }
-        }
-        #[cfg(all(windows, not(test)))]
-        let _defer = DeferGuard(crate::descriptor::host::set_defer_table_batch(true));
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
@@ -635,7 +658,7 @@ fn start() {
 /// translate them in parallel only after the title has finalised their
 /// descriptors and upload data.
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
-    let mut to_schedule: Vec<Arc<Recording>> = Vec::new();
+    let mut to_schedule: Vec<(usize, Arc<Recording>)> = Vec::new();
     let recs: Arc<[Arc<Recording>]> = lists
         .iter()
         .filter(|l| !l.is_null())
@@ -645,17 +668,25 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             front.close();
             front.submitted = true;
             let rec = front.recording.clone()?;
-            if front.defer_until_submit && rec.mark_ready() {
-                to_schedule.push(rec.clone());
+            if front.defer_until_submit
+                && let Some(weight) = rec.mark_ready()
+            {
+                to_schedule.push((weight, rec.clone()));
             }
             Some(rec)
         })
         .collect();
     let n = to_schedule.len();
     if n > 0 {
+        if n > 1 {
+            // Longest-Processing-Time-first (LPT): enqueue heavy recordings
+            // first so giant indirect/draw lists start on the first idle
+            // workers instead of sitting at the tail and stalling `lane_wait: rec`.
+            to_schedule.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        }
         {
             let mut ready = held(&READY);
-            for rec in to_schedule {
+            for (_, rec) in to_schedule {
                 crate::timeline::point("recording queued", std::sync::Arc::as_ptr(&rec) as u64);
                 ready.push_back(rec);
             }

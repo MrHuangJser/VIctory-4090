@@ -409,6 +409,167 @@ unsafe impl Send for BakeList {}
 /// concurrent `VICTORY_THIN=1` recording threads and owns the reusable
 /// upload-only host command list.
 static BAKE_UPLOAD: std::sync::Mutex<Option<BakeList>> = std::sync::Mutex::new(None);
+/// Active synchronous bake count so the background `victory-heap-textures`
+/// worker yields immediately during one-shot decoration bakes.
+static BAKE_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct BakeActiveGuard;
+impl BakeActiveGuard {
+    fn enter() -> Self {
+        BAKE_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for BakeActiveGuard {
+    fn drop(&mut self) {
+        BAKE_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Closed upload-only texture lists recorded by the background
+/// `victory-heap-textures` worker, prepended into the next host GPU submission
+/// in `Host::execute_parts` with zero extra fence or queue stall.
+struct PendingTexLists(Vec<crate::list::Detached>);
+// SAFETY: each `Detached` list is closed and unshared until `victory-submit`
+// drains it into `execute_parts`.
+unsafe impl Send for PendingTexLists {}
+
+static PENDING_TEX_LISTS: std::sync::Mutex<PendingTexLists> =
+    std::sync::Mutex::new(PendingTexLists(Vec::new()));
+static PENDING_TEX_LIST_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// State shared with the dedicated background `victory-heap-textures` worker.
+struct AsyncTexWake {
+    heap: usize,
+    gpu: u64,
+    seq: u64,
+}
+
+static ASYNC_TEX_STATE: (std::sync::Mutex<AsyncTexWake>, std::sync::Condvar) = (
+    std::sync::Mutex::new(AsyncTexWake { heap: 0, gpu: 0, seq: 0 }),
+    std::sync::Condvar::new(),
+);
+
+/// Whether non-bake `heap_textures` passes run on the dedicated background
+/// `victory-heap-textures` worker instead of blocking a `victory-list` thread
+/// (`VICTORY_ASYNC_HEAP_TEXTURES`, on unless `0`; disabled in unit tests).
+fn async_heap_textures() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        crate::toggled!("VICTORY_ASYNC_HEAP_TEXTURES") && crate::host::host().is_some()
+    }
+}
+
+/// Drains closed background texture upload lists queued for the next host
+/// submission (`Host::execute_parts`). Lock-free when empty.
+pub(crate) fn take_pending_texture_lists() -> Vec<crate::list::Detached> {
+    if PENDING_TEX_LIST_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let taken = {
+        let mut q = PENDING_TEX_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        let lists = std::mem::take(&mut q.0);
+        PENDING_TEX_LIST_COUNT.store(0, Ordering::Release);
+        lists
+    };
+    if !taken.is_empty() {
+        ASYNC_TEX_STATE.1.notify_one();
+    }
+    taken
+}
+
+/// Wakes (and lazily spawns) the background `victory-heap-textures` worker for
+/// view heap `heap` identified by its strides GPU address `gpu`.
+fn wake_async_heap_textures(heap: usize, gpu: u64) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-heap-textures".to_owned()).spawn(|| {
+            crate::cores::keep_off_the_frames_cores("victory-heap-textures");
+            // Keep background bindless texture uploads below `victory-list-*`
+            // so frame command-list translation bursts never wait behind them
+            // while still saturating spare CCD1 capacity during marina load.
+            // SAFETY: our own thread.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                );
+            }
+            async_heap_textures_loop();
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "could not start victory-heap-textures worker");
+        } else {
+            tracing::info!("background bindless texture worker started (VICTORY_ASYNC_HEAP_TEXTURES=1)");
+        }
+    });
+    let mut state = ASYNC_TEX_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+    state.heap = heap;
+    state.gpu = gpu;
+    state.seq = state.seq.wrapping_add(1);
+    drop(state);
+    ASYNC_TEX_STATE.1.notify_one();
+}
+
+fn async_heap_textures_loop() {
+    let mut last_seq = 0u64;
+    let mut tex_list: Option<HostList> = None;
+    let mut burst_more = false;
+    loop {
+        let (heap_at, gpu) = {
+            let mut state = ASYNC_TEX_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !burst_more {
+                while state.seq == last_seq {
+                    state = ASYNC_TEX_STATE.1.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            last_seq = state.seq;
+            (state.heap, state.gpu)
+        };
+        if heap_at == 0 {
+            burst_more = false;
+            continue;
+        }
+        if BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+            burst_more = false;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
+        if PENDING_TEX_LIST_COUNT.load(Ordering::Acquire) >= 4 {
+            // Wait for `victory-submit` to drain queued fallback texture lists
+            // before recording more so staging memory stays bounded.
+            let state = ASYNC_TEX_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = ASYNC_TEX_STATE.1.wait_timeout(state, std::time::Duration::from_millis(4));
+            continue;
+        }
+        if tex_list.is_none() {
+            tex_list = crate::list::fresh_list();
+        }
+        let Some(list) = tex_list.as_ref() else {
+            burst_more = false;
+            continue;
+        };
+        let (served, catchup_more) = crate::descriptor::with_heap(heap_at, |heap| {
+            let Some(host) = heap.host().filter(|h| h.strides_gpu() == Some(gpu)) else {
+                return (true, false);
+            };
+            run_heap_textures(list, heap, host, None, true)
+        })
+        .unwrap_or((true, false));
+        if list.has_recorded_work() {
+            let ready = tex_list.take().expect("checked above");
+            ready.close();
+            let mut q = PENDING_TEX_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            q.0.push(crate::list::Detached::from_host(ready));
+            PENDING_TEX_LIST_COUNT.store(q.0.len(), Ordering::Release);
+        }
+        burst_more = !served && catchup_more;
+    }
+}
 
 /// Pending descriptor publications for a synchronous bake upload pass: slots
 /// stay on `neutral()` (or their previous compatible view) until the dedicated
@@ -3419,7 +3580,13 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
-        let _ = self.heap_textures(list, heap, host, None);
+        if async_heap_textures() {
+            host.texture_views_remade();
+            host.texture_slots_flip();
+            wake_async_heap_textures(at, gpu);
+        } else {
+            let _ = self.heap_textures(list, heap, host, None);
+        }
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -3825,6 +3992,7 @@ impl State {
             return;
         }
         if is_bake {
+            let _bake_guard = BakeActiveGuard::enter();
             let began = std::time::Instant::now();
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
             let gpu = crate::host::host();
@@ -3920,6 +4088,14 @@ impl State {
         } else {
             return;
         };
+        if async_heap_textures()
+            && let Some(gpu) = host.strides_gpu()
+        {
+            host.texture_views_remade();
+            host.texture_slots_flip();
+            wake_async_heap_textures(std::ptr::from_ref(heap) as usize, gpu);
+            return;
+        }
         EARLY_TEXTURE_PASSES[0].fetch_add(1, Ordering::Relaxed);
         PASS_BUDGET.set(Some((budget.0, budget.1, false)));
         let _ = self.heap_textures(list, heap, host, None);
@@ -4020,8 +4196,22 @@ impl State {
         list: &HostList,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
-        mut sync: Option<&mut BakeSync>,
+        sync: Option<&mut BakeSync>,
     ) -> bool {
+        run_heap_textures(list, heap, host, sync, false).0
+    }
+}
+
+fn run_heap_textures(
+    list: &HostList,
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    mut sync: Option<&mut BakeSync>,
+    async_bg: bool,
+) -> (bool, bool) {
+    if async_bg && BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+        return (false, false);
+    }
         /// Marks this thread as the pass's while it runs
         /// (`crate::descriptor::IN_TEXTURE_PASS`).
         struct InPass(bool);
@@ -4091,6 +4281,7 @@ impl State {
         // plenty of commit/VRAM and throttled scene-load catch-up to 8 ms/frame.
         if crate::descriptor::host::due_index()
             && frame_pass
+            && !async_bg
             && let Some(cap) = texspk_pass_ms()
             && PASS_FRAME.load(Ordering::Relaxed) == frame
         {
@@ -4100,7 +4291,7 @@ impl State {
                     host.texture_views_remade();
                     host.texture_slots_flip();
                 });
-                return false;
+                return (false, false);
             }
         }
         before(0, || {
@@ -4156,7 +4347,7 @@ impl State {
         // Where the card's memory is, and what the due slots would need
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
         // room, and every five seconds after it).
-        Self::card_accounting(heap, host, frame, room);
+        State::card_accounting(heap, host, frame, room);
         // The frames in about four seconds, between 16 and 256: how long a
         // slot with nothing to upload waits at most for its next look. In
         // frames alone it was 120: four minutes at the opening cutscene's
@@ -4223,7 +4414,8 @@ impl State {
                 staging,
             );
             if catchup_active && !critical && staging < (256 << 20) {
-                capped.max(bytes_at_most.min(192 << 20))
+                let burst = if async_bg { 384 << 20 } else { 192 << 20 };
+                capped.max(bytes_at_most.min(burst))
             } else {
                 capped
             }
@@ -4231,16 +4423,23 @@ impl State {
 
         // A frame's runs of the pass (its own and the early ones, not those
         // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
-        // ([`texspk_pass_ms`]).
-        let span = match texspk_pass_ms() {
-            Some(cap) if frame_pass => {
-                if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
-                    PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
+        // ([`texspk_pass_ms`]). On the dedicated background worker during a
+        // fresh marina/streaming backlog (`catchup_active`), slice into 24 ms
+        // chunks so `SHADER_HEAPS.read()` releases frequently and fallback
+        // lists flush promptly without waiting on slow frames.
+        let span = if async_bg && catchup_active {
+            std::time::Duration::from_millis(24)
+        } else {
+            match texspk_pass_ms() {
+                Some(cap) if frame_pass => {
+                    if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
+                        PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
+                    }
+                    let cap = texspk_cap_ms(cap, vram_budget, room, critical, catchup_active);
+                    pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
                 }
-                let cap = texspk_cap_ms(cap, vram_budget, room, critical, catchup_active);
-                pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
+                _ => span,
             }
-            _ => span,
         };
         let began = std::time::Instant::now();
         HEAP_TEXTURE_REST[7].fetch_add(began.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);
@@ -4255,13 +4454,21 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
+        let mut hit_bytes = false;
+        let mut uploaded_now = 0usize;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH), rechecks: Vec::new() };
         use crate::descriptor::host::Told;
         for ((index, write), knew) in due.into_iter().zip(known) {
+            if async_bg && BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+                served = false;
+                break;
+            }
             let at_time = began.elapsed() > span;
-            if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
+            let at_bytes = SPENT.load(Ordering::Relaxed) >= bytes_at_most;
+            if at_time || at_bytes {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
                 served = false;
+                hit_bytes = at_bytes && !at_time;
                 break;
             }
             let mark = host.texture_slot_write(index);
@@ -4684,7 +4891,7 @@ impl State {
                 let text: String = format!("{view:?}").chars().take(300).collect();
                 tracing::error!(why, slot = index, "the host device went while textures picked by index were made ready; last: {text}");
                 crate::host::log_removal_context();
-                return false;
+                return (false, false);
             }
             let (bytes, whole) = rest(5, || crate::texture::staged(resource, there.is_none())).unwrap_or((0, true));
             // Not all of it there: looked at again next frame, and from
@@ -4731,6 +4938,7 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            uploaded_now += 1;
             tells.tell(index, write, match staged_fingerprint {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len, print)) => {
@@ -4751,8 +4959,19 @@ impl State {
         if frame_pass && texspk_pass_ms().is_some() {
             PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
         }
-        served
+        // Only chain continuous background chunks during genuine large
+        // scene/marina load backlogs (`census[1] >= 4096` due slots with real
+        // uploads making progress); normal gameplay runs once per frame wakeup.
+        let burst_more = catchup_active
+            && census[1] >= 4096
+            && uploaded_now > 0
+            && !hit_bytes
+            && room
+            && !critical;
+        (served, burst_more)
     }
+
+impl State {
 
     /// For the frame listing, after a dropped dispatch's line: its group
     /// counts and the compute root arguments it was recorded with (root
@@ -6311,18 +6530,16 @@ impl State {
                                 continue;
                             }
                             let slot_id = (std::ptr::from_ref(heap) as usize, index);
-                            let Some((buffer, gpu)) = list.constants_held(
+                            if !list.with_constants_held(
                                 address as *const u8,
                                 u64::from(size),
                                 slot_id,
-                            ) else {
+                                |buffer, gpu| {
+                                    session.constant_at(index, buffer, gpu, size, &mut retired);
+                                },
+                            ) {
                                 session.make_null(index, &mut retired);
-                                if let Some(t) = slot_t {
-                                    other_ns += t.elapsed().as_nanos() as u64;
-                                }
-                                continue;
-                            };
-                            session.constant_at(index, &buffer, gpu, size, &mut retired);
+                            }
                         }
                         Some(view) => {
                             session.make_at(index, &view, &mut retired);

@@ -975,6 +975,54 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
   - **CPU (`20.49 ms -> <= 14 ms`)**: single-threaded giant shadow refresh straggler inside `FRONT wide` (`tail_sum = 5.27 ms`, `peak = 5.46 ms` on one `174 MiB` shadow while 5 worker threads idle) + synchronous `ask_more = 5.5/frame` (`~2.4 ms`) + `WATCH_SUM` `pcov` (`vp = 259 / 3.20 ms`).
   - **GPU (`23.55 ms -> <= 16–18 ms`)**: top 6 compute shader families = `10.3 ms/frame` (check Wave64 `folded` vs `widen`/`half_meets` occupancy cliff on `64..112` VGPR shaders, `bitcode/opt.rs` LICM, `nonuniform_handles`, and `list.rs` barriers).
 
+---
+
+## 2026-12-06 — `CPU-10B` + `CPU-11`: Async Bindless Texture Upload Worker, Balanced Dual-CCD V-Cache Split, LPT Thin-List Batching & Lane Wait X-Ray
+
+### 1. Root-Cause Findings (`a136a-barstat-xray`, `a136b-vcache-split`, `a137a-vcache-balanced`, `a137b-dual-xray`)
+- **Why GPU utilization sat at `58–64%` (`lane_wait/f` X-ray in `behind.rs`)**:
+  - Added zero-overhead `IDLE_WAIT` breakdown in `crates/victory-gpu/src/queue/behind.rs` (printed only under `VICTORY_PROF_REFRESH=1`).
+  - Measured `lane_wait/f`: **`rec=13.55 ms`**, `empty=2.10 ms`, `fence=0.00 ms`, `val=0.00 ms`, `other=0.00 ms`. `victory-submit` never waited on GPU fences — it slept `13.55 ms/frame` waiting for `VICTORY_THIN` workers to finish translating deferred `Job::Lists` recordings.
+- **Why initial marina scene load still showed brief clay/untextured models + 7–14 FPS stalls (`a137a` log analysis)**:
+  - On first 3D world entry, `37,982` bindless texture slots arrived simultaneously, but `State::heap_textures` ran synchronously on a single `victory-list` thread once per frame (`buffer_frame` gate), uploading only `362` textures (`57 MiB`) over the first `2.26 s` while stalling list translation for up to `96 ms/frame`.
+  - Additionally, `crates/victory-gpu/src/texture/ahead.rs` throttled in-flight copy-queue bytes to `32 MiB` using `limited_host_ram()` (`<= 32 GiB` RAM) instead of `small_host_ram()` (`< 24 GiB`), causing burst uploads to be turned down onto synchronous list staging.
+- **Dual-CCD V-Cache memory-sweeper locality (`cores.rs`)**:
+  - Moving `victory-wide`, `victory-wide-sub`, `victory-land`, and `victory-relay` back onto the V-Cache CCD alongside the title (while keeping `victory-submit` hard-pinned on Core 5 `0x400` and `victory-list-*`/`ask`/`send`/`heap-sync` hard-pinned on CCD1 `0xfff000`) cut `cpu_submit_ms` from `20.88 ms` (`a136a`) to `19.52 ms` (`a137a`, `refreshes=7.79 ms`, `mem_peak=27,679 MB` `-751 MB`, `THIN=128.8 ms`).
+  - Tested soft CCD1 worker CPU sets + `ask`/`send` on CCD0 (`a138a`): regressed stationary `cpu_submit_ms` by `+1.5 ms` (`19.5 -> 21.3 ms`) due to CCD0 crowding; restored `a137a` hard CCD1 isolation in `a138b`.
+- **Rejected hypotheses**:
+  - `GPU-5B` (Root Signature 1.1 `DATA_STATIC_WHILE_SET_AT_EXECUTE` + `DENY_*` flags): `0.0 ms` GPU gain, `-2.77 FPS` regression — reverted.
+  - Unbounded `burst_more` on `fresh_due >= 512` (`a138a`): spun during walking street streaming (`728 ms/5s`, `350 ms` `unchanged()`, `+1.2 GiB` commit) because `known == None` also matches `AWAY`/`SAME` slots; gated strictly on `census[1] >= 4096 && uploaded_now > 0` (`a138b`: `274 ms/5s`, `0 ms` lock wait).
+
+### 2. Implemented Changes
+- **`crates/victory-gpu/src/shadow.rs` (`CPU-10B`)**:
+  - Added `BufSnapEntry::prefix_max_end` + `snap_buf_find_or_gap` for `O(log N)` early-exit buffer interval queries and an 8-slot thread-local MRU (`HOT_LOOSE`) for loose shadow buffer snapshots.
+- **`crates/victory-gpu/src/descriptor/host.rs` (`CPU-10B`)**:
+  - Added `ListViews::free_entries: Vec<u32>` freelist to prevent unbounded `None`-hole growth across descriptor churn.
+- **`crates/victory-gpu/src/host.rs` & `draw.rs` (`CPU-10B` + `CPU-11`)**:
+  - Added `HostList::with_constants_held` (eliminating COM `AddRef`/`Release` on `filled_held` hits) and AVX2 `vmovntdq` streaming path in `read_sparse_with(..., wc)`.
+  - Added dedicated `victory-heap-textures` background worker (`VICTORY_ASYNC_HEAP_TEXTURES`, default on) running `run_heap_textures` off `victory-list` at `THREAD_PRIORITY_BELOW_NORMAL` on CCD1, yielding immediately when `BAKE_IN_FLIGHT > 0`, draining genuine world-load backlogs (`census[1] >= 4096 && uploaded_now > 0`) continuously in `24 ms` chunks, and prepending any closed fallback `HostList`s into `Host::execute_parts` with zero extra GPU fence or sync wait (`Detached::from_host`, `list::fresh_list`).
+- **`crates/victory-gpu/src/texture/ahead.rs` (`CPU-11`)**:
+  - Switched the `32 MiB` copy-queue cap from `limited_host_ram()` (`<= 32 GiB`) to `small_host_ram()` (`< 24 GiB`), restoring the `96 MiB` copy-queue pipeline depth on 32 GiB systems.
+- **`crates/victory-gpu/src/list/thin.rs` (`CPU-11`)**:
+  - Added Longest-Processing-Time-first (LPT) ordering by stream word count inside `submitted()`, hoisted `DeferGuard` (`flush_thread_table_batch`) from per-chunk `translate_on` to `Recording::run()` / `translate_one()`, and raised deferred chunk size (`DEFER_CHUNK = 4096`) to cut `WORDS`/`Recording::inner` lock traffic ~4x (`pieces` dropped from `~380` to `~235`).
+- **`crates/victory-gpu/src/cores.rs` & `queue/behind.rs` (`CPU-11`)**:
+  - Updated `OffTitleCcd::VcacheSubmit` (`VICTORY_OFF_TITLE_CCD=vcache`) to keep `victory-wide`, `victory-wide-sub`, `victory-land`, and `victory-relay` on CCD0 V-Cache while isolating `victory-list-*`, `victory-ask`, `victory-send`, `victory-heap-sync`, and `victory-heap-textures` on CCD1 (`0xfff000`) and keeping `victory-submit` dedicated on Core 5 (`0x400`); preserved legacy `vcache_all`.
+  - Added zero-overhead `lane_wait/f` breakdown (`empty`/`rec`/`fence`/`val`/`other`) under `VICTORY_PROF_REFRESH=1`.
+
+### 3. Visible Recorded Verification (Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, 60 fps GPU NVENC + HUD)
+| Run | Configuration | Marina Texture Drain (at Frame 1 / +2.2 s) | Walk FPS (stat) | `cpu_submit` | `gpu_busy` | `mem_peak` | Visual QA |
+|---|---|---|---:|---:|---:|---:|---|
+| `a136a` | `CPU-10B` + `barstat` (10 s) | `362` / `~10K` | `25.52` | `20.88 ms` | `23.61 ms` | `28,430 MB` | `canopy_max=5.16` (`>=10: 0`), `0` errors |
+| `a136b` | `CPU-10B` + `CACHE_CORES=1`, `LIST_CCD=other`, `THIN=10` (10 s) | `~360` / `~10K` | **`27.63`** (`30.5`) | `23.40 ms` | `23.33 ms` | **`27,455 MB`** | `canopy_max=6.59` (`>=10: 0`), `0` errors |
+| `a137a` | `+cores.rs VcacheSubmit` (10 s) | `362` (`57 MiB`) / `~15K` | `26.26` (`29.6`) | **`19.52 ms`** | `23.73 ms` | `27,679 MB` | Spotless (`peak1/2` = seagulls), `0` errors |
+| `a138a` | `+CPU-11` async tex + soft CCD1 + `fresh>=512` burst (15 s) | **`20,000` (`392 MiB`) / `35K`** | `24.73` (`28.3`) | `21.51 ms` | `23.74 ms` | `28,881 MB` | `canopy_max=4.44` (`>=5: 0`) — fixed soft-CCD & burst-spin |
+| `a138b` | `+CPU-11` clean (`burst>=4096`, hard CCD1, 10 s, heavy +4.5K-call traffic wave) | **`13,365` (`250 MiB`) / `35,000` (`1,146 MiB`, only `7` turned down)** | `24.30` (`29.3`, `2.32 us/call` vs `2.44`) | `20.14 ms` (`19.6` stat) | `24.40 ms` | `28,067 MB` | **PASS**: `canopy_max=3.85` (`>=5: 0`, `>=10: 0`), `0` blotches, `0` errors |
+
+- **Next big levers (to reach `>= 38–42 FPS`, `gpu_busy <= 16–18 ms`, `cpu_submit <= 15–16 ms`)**:
+  1. **`GPU-6` (`23.5 -> <= 16–18 ms`)**: inspect Top 9 compute shaders from `a137b-dual-xray` (`#1 48426bae580a080c` 1.4 KiB taking `1.11 ms`, `#2 be6ce5d849d51127` `folded` 220 KiB DXIL taking `0.89 ms`, `#3–#5`), fleet-wide `bitcode/opt.rs` / `scrub_nan` `F_FINITE` / `LDS_BOUNDS` / Wave64 / HWRT `RayQuery` register pressure, plus batching `~760` per-texture `ensure_state` barriers and cutting `card_sync` (`1.1 ms`) / `card_check` (`0.5 ms`) / `135` no-pipeline lists (`0.74 ms`).
+  2. **`CPU-12` (`THIN 130 ms -> <= 75 ms`, `submit 19.5 ms -> <= 15 ms`)**: eliminate `13–17K` cold placed-buffer churn in `stage_listed_with`, hoist TLS borrows in `draw.rs::tables`, accelerate `root_srv_table` (`rsrv = 18–28 ms`), add AVX2 `vmovntdq` in `xmem.rs::soft_read` (`6.6 GB/10s`), and parallelize `3.5–5.8 MB` `FRONT wide` stragglers.
+
+
 
 
 
