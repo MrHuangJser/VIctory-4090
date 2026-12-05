@@ -1271,10 +1271,127 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 
+#[cfg(windows)]
+struct PendingStateBarriers {
+    /// Raw pointer of the `HostList` currently batching draw/dispatch texture
+    /// transitions (`0` when no batch guard is active on this thread).
+    list_ptr: usize,
+    barriers: Vec<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER>,
+    seen: Vec<*mut std::ffi::c_void>,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static PENDING_STATE_BARRIERS: std::cell::RefCell<PendingStateBarriers> =
+        const { std::cell::RefCell::new(PendingStateBarriers { list_ptr: 0, barriers: Vec::new(), seen: Vec::new() }) };
+}
+
+/// RAII scope that coalesces per-texture [`queue_state`] transitions emitted
+/// during a single draw/dispatch bind (SRVs, UAVs, RTVs, DSV) into one
+/// `ResourceBarrier` call before the draw/dispatch executes. Re-entrant: an
+/// inner guard on the same `HostList` defers flushing to the outer guard.
+#[cfg(windows)]
+pub(crate) struct StateBarrierGuard<'a> {
+    list: &'a crate::host::HostList,
+    owner: bool,
+}
+
+#[cfg(windows)]
+impl Drop for StateBarrierGuard<'_> {
+    fn drop(&mut self) {
+        if !self.owner {
+            return;
+        }
+        let ptr = std::ptr::from_ref(self.list) as usize;
+        PENDING_STATE_BARRIERS.with_borrow_mut(|pending| {
+            if pending.list_ptr == ptr {
+                if !pending.barriers.is_empty() && !std::thread::panicking() {
+                    // SAFETY: `self.list` is open and keeps every transitioned
+                    // texture's `Arc<HostTexture>` alive in `self.list.states`.
+                    unsafe { crate::barstat::rb(&self.list.list, &pending.barriers) };
+                }
+                pending.barriers.clear();
+                pending.seen.clear();
+                pending.list_ptr = 0;
+            }
+        });
+    }
+}
+
+/// Starts a draw/dispatch texture-transition batch on `list` (controlled by
+/// `VICTORY_BATCH_STATE_BARRIERS`, default on).
+#[cfg(windows)]
+pub(crate) fn batch_state_barriers(list: &crate::host::HostList) -> StateBarrierGuard<'_> {
+    let mut owner = false;
+    if crate::toggled!("VICTORY_BATCH_STATE_BARRIERS") {
+        let ptr = std::ptr::from_ref(list) as usize;
+        PENDING_STATE_BARRIERS.with_borrow_mut(|pending| {
+            if pending.list_ptr == 0 {
+                pending.list_ptr = ptr;
+                pending.barriers.clear();
+                pending.seen.clear();
+                owner = true;
+            }
+        });
+    }
+    StateBarrierGuard { list, owner }
+}
+
+/// Emits any queued draw/dispatch texture transitions for `list` immediately.
+/// Called before any mid-bind GPU command (texture copy, twin sync, mesh exit,
+/// or TLAS build) so command-list barrier ordering stays exact.
+#[cfg(windows)]
+pub(crate) fn flush_state_barriers(list: &crate::host::HostList) {
+    let ptr = std::ptr::from_ref(list) as usize;
+    PENDING_STATE_BARRIERS.with_borrow_mut(|pending| {
+        if pending.list_ptr == ptr && !pending.barriers.is_empty() {
+            // SAFETY: `list` is open and keeps every transitioned texture alive
+            // in `list.states`.
+            unsafe { crate::barstat::rb(&list.list, &pending.barriers) };
+            pending.barriers.clear();
+            pending.seen.clear();
+        }
+    });
+}
+
+/// Moves a title texture's host copy to `state` in the list, coalescing the
+/// transition into the active [`StateBarrierGuard`] when one is open for `list`
+/// (flushing early if the same host texture is transitioned twice).
+#[cfg(windows)]
+pub(crate) fn queue_state(list: &crate::host::HostList, resource: This, state: u32) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    use windows::core::Interface;
+    if let Some((texture, before)) = list.transition(resource, state) {
+        let after = crate::host::legal_state(texture, state);
+        let barrier = crate::host::transition(texture, State(before as i32), State(after as i32));
+        let ptr = std::ptr::from_ref(list) as usize;
+        let fallback = PENDING_STATE_BARRIERS.with_borrow_mut(|pending| {
+            if pending.list_ptr != ptr {
+                return Some(barrier);
+            }
+            let raw = texture.as_raw();
+            if pending.seen.contains(&raw) {
+                // SAFETY: `list` is open and keeps every transitioned texture alive.
+                unsafe { crate::barstat::rb(&list.list, &pending.barriers) };
+                pending.barriers.clear();
+                pending.seen.clear();
+            }
+            pending.seen.push(raw);
+            pending.barriers.push(barrier);
+            None
+        });
+        if let Some(barrier) = fallback {
+            // SAFETY: an open list and a live texture.
+            unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        }
+    }
+}
+
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    flush_state_barriers(list);
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
@@ -1290,6 +1407,7 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
 pub(crate) fn ensure_states(list: &crate::host::HostList, items: &[(This, u32)]) {
     use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES as State};
     use windows::core::Interface;
+    flush_state_barriers(list);
     if items.is_empty() {
         return;
     }

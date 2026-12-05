@@ -13347,6 +13347,7 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        crate::list::flush_state_barriers(self);
         let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
@@ -13376,6 +13377,7 @@ impl HostList {
     /// and submits all needed texture transitions in a single `ResourceBarrier`
     /// call (flushing early if the same texture appears twice).
     fn settle_many(&self, items: &[(&std::sync::Arc<crate::resource::HostTexture>, u32)]) {
+        crate::list::flush_state_barriers(self);
         if items.is_empty() {
             return;
         }
@@ -13578,8 +13580,7 @@ impl HostList {
         } else {
             (&twin.colour, depth)
         };
-        self.settle(from, COPY_SOURCE);
-        self.settle(to, COPY_DEST);
+        self.settle_many(&[(from, COPY_SOURCE), (to, COPY_DEST)]);
         record_twin_copy(&self.list, &depth.texture, twin, colour);
         self.settle(&twin.colour, UNORDERED_ACCESS);
     }

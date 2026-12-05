@@ -1022,6 +1022,34 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
   1. **`GPU-6` (`23.5 -> <= 16–18 ms`)**: inspect Top 9 compute shaders from `a137b-dual-xray` (`#1 48426bae580a080c` 1.4 KiB taking `1.11 ms`, `#2 be6ce5d849d51127` `folded` 220 KiB DXIL taking `0.89 ms`, `#3–#5`), fleet-wide `bitcode/opt.rs` / `scrub_nan` `F_FINITE` / `LDS_BOUNDS` / Wave64 / HWRT `RayQuery` register pressure, plus batching `~760` per-texture `ensure_state` barriers and cutting `card_sync` (`1.1 ms`) / `card_check` (`0.5 ms`) / `135` no-pipeline lists (`0.74 ms`).
   2. **`CPU-12` (`THIN 130 ms -> <= 75 ms`, `submit 19.5 ms -> <= 15 ms`)**: eliminate `13–17K` cold placed-buffer churn in `stage_listed_with`, hoist TLS borrows in `draw.rs::tables`, accelerate `root_srv_table` (`rsrv = 18–28 ms`), add AVX2 `vmovntdq` in `xmem.rs::soft_read` (`6.6 GB/10s`), and parallelize `3.5–5.8 MB` `FRONT wide` stragglers.
 
+---
+
+## 2026-12-06 — `GPU-6A`: `VICTORY_FAST_FLOAT=188` (`+LEGACY_ALL`) & Batched Draw/Dispatch Texture State Barriers
+
+### 1. Root-Cause Findings & Spec Audits
+- **Offline DXIL census & opcode audit**:
+  - Enabling `LEGACY_ALL(8)` (`VICTORY_FAST_FLOAT=188` = `LEGACY_SAFE(4) | LEGACY_ALL(8) | MINMAX_MED3(16) | F16_RTZ(32) | RCP_ARCP(128)`, keeping `BINOP_FAST(2)=0`, `FMAD(64)=0`, and `VICTORY_NAN_SCRUB=1`) trims `-18% to -27%` total DXIL instructions, `-50%` `math_call`, and `-50% to -63%` `select` across float-heavy compute/pixel shaders, while cutting host translated shader code memory by `-46 MiB` (`221 -> 175 MiB`).
+  - Confirmed `createHandleFromHeap(218)` in top compute shaders already passes `nonUniformIndex = false` (no waterfall loop hazard), and kept `VICTORY_LDS_BOUNDS=1` (disabling globally causes GPU stalls per upstream notes).
+  - Audited `host.rs` `card_sync` and `check_cut`: kept both on their own `ExecuteCommandLists` boundaries because D3D12 implicit buffer state decay back to `COMMON` only occurs at `ExecuteCommandLists` boundaries (combining `card_sync` or `card_check` with title command lists would violate `INVALID_SUBRESOURCE_STATE` `id=538`).
+- **Mid-bind alias barrier ordering bug caught & fixed via CanopyScan (`a139c` -> `a139d`)**:
+  - `a139c-gpu6a-hot` revealed a single 1-frame horizon foliage dropout at `t=8.45s` (`peak1 ABA1=16.41`). Auditing all direct `HostList::transition` callers exposed `texture::alias` (`crates/victory-gpu/src/texture.rs`) and `record_upload` emitting direct transitions/aliasing barriers while `StateBarrierGuard` held un-flushed queued transitions on the same list. Flushing deferred barriers before `texture::alias`'s transition and `record_upload`'s aliasing barrier completely eliminated the dropout across a 20-second (`643` unique frames) run (`a139d-gpu6a-fix`).
+
+### 2. Implemented Changes
+- **`crates/victory-core/src/launcher_config.rs`**:
+  - Promoted default `VICTORY_FAST_FLOAT` (non-Safe presets) from `"180"` to `"188"` (`+LEGACY_ALL(8)`) with `nan_scrub: true` preserved; updated matching unit test.
+- **`crates/victory-gpu/src/list.rs`, `draw.rs`, `host.rs`, `texture.rs`**:
+  - Added re-entrant `StateBarrierGuard`, `batch_state_barriers`, `queue_state`, and `flush_state_barriers` (`VICTORY_BATCH_STATE_BARRIERS`, default on via `toggled!`) to coalesce per-draw/dispatch SRV, UAV, RTV, and DSV texture state transitions into a single `ResourceBarrier` call (auto-flushing on duplicate host textures and before any mid-bind GPU command: `ensure_state`, `ensure_states`, `HostList::settle`/`settle_many`, `texture::alias`, `record_upload`, `leave_mesh`, and `hwrt::tlas_gpu_va`).
+  - Combined back-to-back `ensure_state`/`settle` pairs in `draw::mirror_light`, `texture::seed_pending`, and `HostList::twin_copy` into single `ensure_states`/`settle_many` calls.
+
+### 3. Visible Recorded Verification (Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, 60 fps GPU NVENC + HUD)
+| Run | Configuration | Walk FPS (1st / 2nd) | `cpu_submit` | `gpu_busy` | `mem_peak` | Visual QA |
+|---|---|---:|---:|---:|---:|---|
+| `a138b` | `CPU-11` (`ff=180` baseline, 10 s) | `24.30` (`29.3` stat) | `20.14 ms` | `24.40 ms` | `28,067 MB` | PASS (`canopy_max=3.85`, `0` errors) |
+| `a139b` | `GPU-6A` (`ff=188` + batched barriers, 10 s, compacted lib `892 -> 286 MB`, `52` cold PSOs) | `23.66` (`23.3 / 24.0`) | `22.84 ms` | `22.67 ms` (`17.9–19.9 ms` low secs) | `27,317 MB` | `canopy_max=4.54 >=5:0`, 0 blotches, 0 errors |
+| `a139c` | `GPU-6A` hot `286 MB` lib (`made=4`, 10 s) | `25.8` (`26.9–27.1` steady) | `20.41 ms` | `21.97 ms` (`20.5–21.3 ms` steady) | `27,332 MB` | Caught 1-frame tree dropout at `t=8.45s` -> fixed `texture::alias` flush |
+| `a139d` | `GPU-6A` + `texture::alias`/`record_upload` flush fix (`20 s`, `643` unique frames, `289 MB` lib) | **`25.94`** (`26.71 / 25.18`, `27.8–29.5` walk peaks) | **`19.92 ms`** | **`22.29 ms`** (`19.2–22.4 ms` steady) | `28,178 MB` | **PASS**: `canopy_max=8.82 >=10:0` (`peak1`=flying bird, `peak2`=pole, `peak3`=shoulder close-up), `0` blotches, `0` dropouts, `0` errors |
+
+
 
 
 

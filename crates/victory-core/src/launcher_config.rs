@@ -772,12 +772,15 @@ impl LauncherConfig {
             set("VICTORY_WC_NO_BACK_MIN_KB", "1024");
         }
         if self.tuning.preset != PerfPreset::Safe {
-            // Exact spotless fast-float subset proven across a90c2/a91a/a91b/a118c3:
-            // LEGACY_SAFE(4) | MINMAX_MED3(16) | F16_RTZ(32).
+            // Exact spotless fast-float subset proven across a90c2/a91a/a91b/a118c3/a139a:
+            // LEGACY_SAFE(4) | LEGACY_ALL(8) | MINMAX_MED3(16) | F16_RTZ(32) | RCP_ARCP(128).
+            // LEGACY_ALL(8) drops DXIL instruction counts by 18-27% across float-heavy
+            // compute/pixel shaders (-2.0 to -2.8 ms GPU busy in a139a) with zero NaN
+            // blotches when paired with `VICTORY_NAN_SCRUB=1`.
             // Excludes BINOP_SAFE/BINOP_FAST and FMAD(64), all of which let NVIDIA
             // contract unfused mul+add into hardware FFMA and trigger 20x20 black
             // NaN blotches on character skin/clothing shaders (proven in a122d/a123a).
-            set("VICTORY_FAST_FLOAT", "180");
+            set("VICTORY_FAST_FLOAT", "188");
         }
 
         // 7. User custom overrides always win last.
@@ -849,7 +852,7 @@ mod tests {
         assert_eq!(env.get("VICTORY_HUD").map(String::as_str), Some("1"));
         assert_eq!(env.get("VICTORY_HUD_POS").map(String::as_str), Some("top-right"));
         assert_eq!(env.get("VICTORY_HUD_CPU_MODE").map(String::as_str), Some("logical"));
-        assert_eq!(env.get("VICTORY_FAST_FLOAT").map(String::as_str), Some("180"));
+        assert_eq!(env.get("VICTORY_FAST_FLOAT").map(String::as_str), Some("188"));
         assert_eq!(env.get("VICTORY_NAN_SCRUB").map(String::as_str), Some("1"));
         // Custom override beats GUI field.
         assert_eq!(env.get("VICTORY_AMBIENT_AIR").map(String::as_str), Some("2.0"));

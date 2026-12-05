@@ -369,6 +369,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
     };
     let first = list.first_use(placed as usize);
+    crate::list::flush_state_barriers(list);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
@@ -763,8 +764,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     }
     let Some(buffer) = host.uav_buffer(at.max(512)) else { return false };
     list.keep(&buffer);
-    crate::list::ensure_state(list, source, COPY_SOURCE);
-    crate::list::ensure_state(list, view, COPY_DEST);
+    crate::list::ensure_states(list, &[(source, COPY_SOURCE), (view, COPY_DEST)]);
     let location = |r: &ID3D12Resource, kind: D3D12_TEXTURE_COPY_TYPE, any: D3D12_TEXTURE_COPY_LOCATION_0| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(r) },
@@ -1455,6 +1455,7 @@ fn record_upload(
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
+    crate::list::flush_state_barriers(list);
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
     if !staging.uploaded.load(Relaxed) && crate::pool::is_pooled(texture) {

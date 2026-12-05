@@ -2736,8 +2736,7 @@ impl State {
             },
             (None, None) => return false,
         };
-        crate::list::ensure_state(list, lit as This, RENDER_TARGET);
-        crate::list::ensure_state(list, colour as This, PIXEL_SHADER_RESOURCE);
+        crate::list::ensure_states(list, &[(lit as This, RENDER_TARGET), (colour as This, PIXEL_SHADER_RESOURCE)]);
         crate::mirror::light(list, lit as This, colour as This, rect)
     }
 
@@ -2790,6 +2789,7 @@ impl State {
                 }
             }
         }
+        let _barrier_batch = crate::list::batch_state_barriers(list);
         if !self.bind(list, p, false) {
             list.discard_pending_writes();
             return false;
@@ -2857,14 +2857,8 @@ impl State {
         }
         const RENDER_TARGET: u32 = 0x4;
         if !self.targets_synced {
-            if self.targets.len() == 1 {
-                crate::list::ensure_state(list, self.targets[0] as This, RENDER_TARGET);
-            } else if !self.targets.is_empty() {
-                let mut batch: Few<(This, u32), 8> = Few::default();
-                for &t in &self.targets {
-                    batch.push((t as This, RENDER_TARGET));
-                }
-                crate::list::ensure_states(list, &batch);
+            for &t in &self.targets {
+                crate::list::queue_state(list, t as This, RENDER_TARGET);
             }
             self.targets_synced = true;
         }
@@ -2890,7 +2884,7 @@ impl State {
                 DEPTH_WRITE
             };
             if state != self.last_depth_state {
-                crate::list::ensure_state(list, self.depth as This, state);
+                crate::list::queue_state(list, self.depth as This, state);
                 self.last_depth_state = state;
             }
         }
@@ -2905,6 +2899,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _barrier_batch = crate::list::batch_state_barriers(list);
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         let prof = crate::asked_for!("VICTORY_PROF_TABLES");
@@ -2983,6 +2978,7 @@ impl State {
         // is bound again, with its root signature (and the topology, which a
         // rest draw sets).
         if !p.mesh {
+            crate::list::flush_state_barriers(list);
             list.leave_mesh();
         }
         self.rested(list);
@@ -3182,6 +3178,7 @@ impl State {
                                 self.view_address(compute, table_slot, table_dword)
                             })
                             .unwrap_or(0);
+                        crate::list::flush_state_barriers(list);
                         let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
                         if gpu != 0 {
                             self.set_root_srv(l, compute, param, gpu);
@@ -8052,7 +8049,7 @@ fn readable_uav(list: &HostList, kind: ResourceType, view: &View, buf_stores: bo
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            crate::list::queue_state(list, *resource as This, state);
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("rd.state", &mut mark);
             // `VICTORY_DUMP_READS=1`: textures shaders read are dumped with the targets too
@@ -8094,7 +8091,7 @@ fn readable_uav(list: &HostList, kind: ResourceType, view: &View, buf_stores: bo
             }
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, img_writes) {
-                crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+                crate::list::queue_state(list, *resource as This, UNORDERED_ACCESS);
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("rd.uav", &mut mark);
