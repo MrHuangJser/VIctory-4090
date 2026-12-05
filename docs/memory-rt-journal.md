@@ -1049,6 +1049,34 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 | `a139c` | `GPU-6A` hot `286 MB` lib (`made=4`, 10 s) | `25.8` (`26.9–27.1` steady) | `20.41 ms` | `21.97 ms` (`20.5–21.3 ms` steady) | `27,332 MB` | Caught 1-frame tree dropout at `t=8.45s` -> fixed `texture::alias` flush |
 | `a139d` | `GPU-6A` + `texture::alias`/`record_upload` flush fix (`20 s`, `643` unique frames, `289 MB` lib) | **`25.94`** (`26.71 / 25.18`, `27.8–29.5` walk peaks) | **`19.92 ms`** | **`22.29 ms`** (`19.2–22.4 ms` steady) | `28,178 MB` | **PASS**: `canopy_max=8.82 >=10:0` (`peak1`=flying bird, `peak2`=pole, `peak3`=shoulder close-up), `0` blotches, `0` dropouts, `0` errors |
 
+---
+
+## 2026-12-06 — `CPU-12A`: AVX2 Non-Temporal `soft_read_wc`, Contiguous/Lock-Free Section Reads, Parallel `Shadow::copy` & WC BAR Scatter
+
+### 1. Root-Cause Findings (`PROF_REFRESH` Log Audit)
+- Audited `FRONT wide` stragglers (`peak=11.87 ms / 5862 KB / ww=0 / card=0`, `peak=5.75 ms / 11552 KB / ww=0 / card=0`, and `notwatch=11.88–15.64 ms / 1 / 3.3–4.1 MB`):
+  1. `host.rs::read_with(..., wc=true)` and `read_sparse_with(..., wc=true)` dispatched Write-Combined PCIe BAR copies (`shadow.mapped == true` `GPU_UPLOAD` shadows) straight into `SoftViews::read` (`xmem.rs::soft_read`), which ignored `wc` and fell back to plain `copy_nonoverlapping` into WC BAR while cloning/dropping `Arc<Section>` inside `Section::window()` on every 64 KiB slice across concurrent `FRONT wide` workers.
+  2. `Shadow::copy()` (`NOT_WATCHED` path in `shadow.rs::update_free`) copied multi-megabyte buffers single-threaded instead of fanning out `128 KiB` chunks across `wide_each_scoped`.
+  3. `host/send.rs::run_scatter` flushed its `4 KiB` L1 pair staging buffer into `GPU_UPLOAD` BAR using `copy_nonoverlapping` instead of `copy_to_send(..., use_stream_wc)` + `flush_wc_stores()`.
+- Confirmed via journal history not to re-enable `VICTORY_GUARD_HOT=50` (`A37`: `+86 MB/f` extra copy) or shard-parallel `watch::guard_ahead` (`a73d`: Windows VAD lock convoy).
+
+### 2. Implemented Changes
+- **`crates/victory-gpu/src/watch.rs` & `crates/victory-gpu/src/host.rs`**:
+  - Added `SoftViews::read_wc` hook (with test books wiring) and routed `read_with(..., wc=true)` and `read_sparse_with(..., wc=true)` through `soft.read_wc`.
+- **`crates/victory-hle/src/modules/xmem.rs`**:
+  - Added `Section::kept_window_addr` so `soft_read_inner` reads directly from kept RAM-section mappings already anchored by `sections[c.sec_idx]` with zero per-slice `Arc<Section>` clone/drop cache-line ping-pong.
+  - Coalesced contiguous same-section RAM views inside `soft_read_inner` and added `soft_read_wc` (`copy_soft_wc_avx2`: 32B-aligned 128B unrolled `_mm256_loadu_si256` + `_mm256_stream_si256` with a single `_mm_sfence()` at batch end).
+- **`crates/victory-gpu/src/shadow.rs`**:
+  - Parallelized `Shadow::copy` for spans `>= 256 KiB` into `128 KiB` chunks across `wide_each_scoped`, coalescing `card_changed` once.
+- **`crates/victory-gpu/src/host/send.rs`**:
+  - Routed `run_scatter`'s `4 KiB` pair-stage flushes through `copy_to_send(..., use_stream_wc)` + `flush_wc_stores()`.
+
+### 3. Visible Recorded Verification (`a140a-cpu12a`, Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, 10 s Walk, 60 fps GPU NVENC + HUD)
+- **`cpu_submit_ms = 19.27 ms`** (`18.0–18.3 ms` steady walk secs; `-0.65 ms` vs `a139d`, `-1.14 ms` vs `a139c`), **`refreshes_ms = 7.89 ms`** (`7.3–7.4 ms` steady), **`cpu_back_ms = 9.03 ms`**, **`mem_peak = 27,757 MB`** (`-421 MB`), `gpu_busy_ms = 22.26 ms` (title lists `18.5–20.8 ms`), `fps_avg = 25.67` (`1st=25.48`, `2nd=25.86`, `gpu_util = 56.1%`, confirming `VICTORY_THIN` `lane_wait: rec` is now the dominant remaining frame-rate gate), `error_count = 0`.
+- **Visual QA (`CanopyScan` + Parent + Subagent)**: `unique=320 max=3.08 >=5:0 >=10:0 >=15:0` (`peak1`=foreground sign, `peak2`=character close-up, `peak3`=lamppost/palms), `0` NaN blotches, `0` white clay models, `0` foliage dropouts.
+- **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-hle -p victory-gpu` (`416+2` + `896` passed, `0` failed).
+
+
 
 
 

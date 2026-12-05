@@ -423,6 +423,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             (shadow, &ranges[start..end], to)
         })
         .collect();
+    let use_stream_wc = memory.on_card;
     let run_scatter = |i: usize| {
         #[repr(align(64))]
         struct PairStage([[u32; 2]; 512]);
@@ -446,7 +447,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
                 if staged == stage.0.len() {
                     // SAFETY: `to` has exact reserved room for all pairs in `ranges`.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(stage.0.as_ptr(), to, staged);
+                        copy_to_send(stage.0.as_ptr().cast::<u8>(), to.cast::<u8>(), staged * 8, use_stream_wc);
                         to = to.add(staged);
                     }
                     staged = 0;
@@ -456,13 +457,15 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         if staged > 0 {
             // SAFETY: `to` has exact reserved room for the remaining `staged` pairs.
             unsafe {
-                std::ptr::copy_nonoverlapping(stage.0.as_ptr(), to, staged);
+                copy_to_send(stage.0.as_ptr().cast::<u8>(), to.cast::<u8>(), staged * 8, use_stream_wc);
             }
+        }
+        if use_stream_wc {
+            flush_wc_stores();
         }
     };
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    let use_stream_wc = memory.on_card;
     let parallelize_copies = parallel_copy_work(moves.len(), total_run_bytes, !work.is_empty());
     if parallelize_copies {
         let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);

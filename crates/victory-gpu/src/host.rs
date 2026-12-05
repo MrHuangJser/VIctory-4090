@@ -17388,7 +17388,8 @@ fn read_sparse_with(src: *const u8, dst: *mut u8, len: usize, wc: bool) {
         // lies before the next such view.
         let mut plain = remaining;
         if let Some(soft) = crate::watch::soft() {
-            let (from_pages, n) = (soft.read)(at as usize, to, remaining);
+            let read_soft = if wc { soft.read_wc } else { soft.read };
+            let (from_pages, n) = read_soft(at as usize, to, remaining);
             if from_pages && n != 0 {
                 offset += n;
                 continue;
@@ -17511,13 +17512,14 @@ fn read_with(src: *const u8, dst: *mut u8, len: usize, wc: bool) -> bool {
     // read from their pages, and stay as they are: no view of the host's is
     // made for our reading. What lies between them is read as before.
     if let Some(soft) = crate::watch::soft() {
+        let read_soft = if wc { soft.read_wc } else { soft.read };
         let mut done = 0;
         while done < len {
             let (at, to) = (src.wrapping_add(done), dst.wrapping_add(done));
-            let (mut from_pages, mut n) = (soft.read)(at as usize, to, len - done);
+            let (mut from_pages, mut n) = read_soft(at as usize, to, len - done);
             if !from_pages && n != 0 && !(if wc { read_plain_wc(at, to, n) } else { read_plain(at, to, n) }) {
                 // (Mapped so between the question and the read: once more.)
-                (from_pages, n) = (soft.read)(at as usize, to, len - done);
+                (from_pages, n) = read_soft(at as usize, to, len - done);
                 if !from_pages {
                     return false;
                 }

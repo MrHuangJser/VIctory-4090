@@ -7714,10 +7714,30 @@ impl Shadow {
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// Splits large spans (`>= 256 KiB`) across `wide_each_scoped` so a single
+    /// unwatched multi-MB buffer never straggles on one `FRONT wide` worker.
     fn copy(&self, from: usize, to: usize) -> usize {
+        const LONG: usize = 256 << 10;
+        const PART: usize = 128 << 10;
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        let copied = self.copy_bytes_only(from, to);
+        if from >= to {
+            return 0;
+        }
+        let len = to - from;
+        let copied = if len >= LONG && !(self.card.is_some() && crate::host::upcheck::on()) {
+            let chunks = len.div_ceil(PART);
+            wide_each_scoped(chunks, 1, &|lo, hi| {
+                for idx in lo..hi {
+                    let c_from = from + idx * PART;
+                    let c_to = (c_from + PART).min(to);
+                    self.copy_bytes_only(c_from, c_to);
+                }
+            });
+            len
+        } else {
+            self.copy_bytes_only(from, to)
+        };
         if copied > 0 {
             self.card_changed(from - start, to - start);
         }

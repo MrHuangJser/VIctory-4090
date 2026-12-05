@@ -5637,6 +5637,9 @@ pub struct SoftViews {
     /// `(true, bytes copied)`; else `(false, n)`: the next `n` bytes (up to
     /// `bytes`) are in no such view, and are read as other memory is.
     pub read: fn(usize, *mut u8, usize) -> (bool, usize),
+    /// Like [`SoftViews::read`] when `to` lies in write-combined BAR memory:
+    /// streams bytes using AVX2 non-temporal stores (`vmovntdq` + `sfence`).
+    pub read_wc: fn(usize, *mut u8, usize) -> (bool, usize),
     /// `(address, bytes)`: the parts of the range such views show, in
     /// order, those that touch as one: `(address, bytes)`.
     pub runs: fn(usize, usize) -> Vec<(usize, usize)>,
@@ -5903,22 +5906,24 @@ pub(crate) mod test_books {
     /// Its hooks: the views are [`IN_BOOKS`], read from their pages; it
     /// makes none real itself.
     pub(crate) fn books() {
+        fn read_books(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
+            let views = IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner());
+            let readable = |view: &&(usize, usize, usize)| view.2 != 0 && (view.0..view.0 + view.1).contains(&at);
+            if let Some(&(base, bytes, pages)) = views.iter().find(readable) {
+                let n = (base + bytes - at).min(len);
+                // SAFETY: the test's pages hold the view's bytes, and
+                // its `to` as many as it asked for.
+                unsafe { std::ptr::copy_nonoverlapping((pages + (at - base)) as *const u8, to, n) };
+                return (true, n);
+            }
+            let next = views.iter().filter(|view| view.2 != 0).map(|view| view.0).filter(|&base| base > at).min();
+            (false, next.map_or(len, |next| (next - at).min(len)))
+        }
         super::use_soft_views(super::SoftViews {
             materialize: |_, _| false,
             fault: |_, _| false,
-            read: |at, to, len| {
-                let views = IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner());
-                let readable = |view: &&(usize, usize, usize)| view.2 != 0 && (view.0..view.0 + view.1).contains(&at);
-                if let Some(&(base, bytes, pages)) = views.iter().find(readable) {
-                    let n = (base + bytes - at).min(len);
-                    // SAFETY: the test's pages hold the view's bytes, and
-                    // its `to` as many as it asked for.
-                    unsafe { std::ptr::copy_nonoverlapping((pages + (at - base)) as *const u8, to, n) };
-                    return (true, n);
-                }
-                let next = views.iter().filter(|view| view.2 != 0).map(|view| view.0).filter(|&base| base > at).min();
-                (false, next.map_or(len, |next| (next - at).min(len)))
-            },
+            read: read_books,
+            read_wc: read_books,
             runs: |at, len| {
                 let views = IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner());
                 let mut runs: Vec<(usize, usize)> = views

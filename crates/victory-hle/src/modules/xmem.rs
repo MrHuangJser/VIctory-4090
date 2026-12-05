@@ -1320,18 +1320,13 @@ impl Section {
     /// guards asking for the same lock. One view of the section, kept,
     /// costs that once per page.
     /// `VICTORY_SECTION_WINDOW=0`: a view for each write, as before.
-    fn window(self: &Arc<Self>, index: usize, n: usize) -> Option<Window> {
+    fn kept_window_addr(&self, index: usize, n: usize) -> Option<usize> {
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
-        if !*ON || index.checked_add(n)? > self.pages {
+        if !*ON || index.checked_add(n)? > self.pages || (self.backing.is_some() && section_cache_bytes() != 0) {
             return None;
-        }
-        if self.backing.is_some() && section_cache_bytes() != 0 {
-            let view = FileWindows::get(&FILE_WINDOWS, self, index, n, section_cache_bytes())?;
-            self.commit_shown(index, view.address(), n * PAGE);
-            return Some(view);
         }
         let base = *self.window.get_or_init(|| {
             // SAFETY: the whole of a section we own.
@@ -1359,7 +1354,22 @@ impl Section {
             }
             page += run;
         }
-        Some(Window::Kept(base + index * PAGE, self.clone()))
+        Some(base + index * PAGE)
+    }
+
+    fn window(self: &Arc<Self>, index: usize, n: usize) -> Option<Window> {
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
+        if !*ON || index.checked_add(n)? > self.pages {
+            return None;
+        }
+        if self.backing.is_some() && section_cache_bytes() != 0 {
+            let view = FileWindows::get(&FILE_WINDOWS, self, index, n, section_cache_bytes())?;
+            self.commit_shown(index, view.address(), n * PAGE);
+            return Some(view);
+        }
+        let addr = self.kept_window_addr(index, n)?;
+        Some(Window::Kept(addr, self.clone()))
     }
 
     /// Commits the pages from `index` on that a view at `base` shows, unless
@@ -3558,6 +3568,7 @@ fn use_soft_views() {
         materialize: |at, len| materialize_for(at, len, Touch::Asked),
         fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
         read: soft_read,
+        read_wc: soft_read_wc,
         runs: soft_runs,
     });
 }
@@ -3834,6 +3845,85 @@ fn place(physical: &mut Physical, base: usize, len: usize, slice: Slice, lazy: O
     }
 }
 
+/// Streams bytes from a committed section view into write-combined BAR memory
+/// using 32-byte-aligned AVX2 non-temporal stores (`_mm256_stream_si256`).
+/// Caller issues [`flush_soft_wc`] once after the batch finishes.
+///
+/// # Safety
+/// Same requirements as `std::ptr::copy_nonoverlapping(src, dst, len)`.
+#[inline]
+unsafe fn copy_soft_bytes(src: *const u8, dst: *mut u8, len: usize, wc: bool, streamed: &mut bool) {
+    #[cfg(target_arch = "x86_64")]
+    if wc && len >= 256 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 detected dynamically above; caller upholds pointer validity
+        // and non-overlap for `len` bytes.
+        unsafe { copy_soft_wc_avx2(src, dst, len) };
+        *streamed = true;
+        return;
+    }
+    let _ = (wc, streamed);
+    // SAFETY: caller upholds pointer validity and non-overlap for `len` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_soft_wc_avx2(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+    let misalign = (dst as usize) & 31;
+    if misalign != 0 {
+        let head = (32 - misalign).min(len);
+        // SAFETY: `head <= len`, valid non-overlapping prefix.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        // SAFETY: advancing by `head <= len`.
+        src = unsafe { src.add(head) };
+        // SAFETY: advancing by `head <= len`; `dst` is now 32-byte aligned.
+        dst = unsafe { dst.add(head) };
+        len -= head;
+    }
+    while len >= 128 {
+        // SAFETY: `dst` is 32-byte aligned and `len >= 128`; `src` is valid for 128 bytes.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src.add(32).cast::<__m256i>());
+            let v2 = _mm256_loadu_si256(src.add(64).cast::<__m256i>());
+            let v3 = _mm256_loadu_si256(src.add(96).cast::<__m256i>());
+            _mm256_stream_si256(dst.cast::<__m256i>(), v0);
+            _mm256_stream_si256(dst.add(32).cast::<__m256i>(), v1);
+            _mm256_stream_si256(dst.add(64).cast::<__m256i>(), v2);
+            _mm256_stream_si256(dst.add(96).cast::<__m256i>(), v3);
+            src = src.add(128);
+            dst = dst.add(128);
+        }
+        len -= 128;
+    }
+    while len >= 32 {
+        // SAFETY: `dst` is 32-byte aligned and `len >= 32`.
+        unsafe {
+            let v = _mm256_loadu_si256(src.cast::<__m256i>());
+            _mm256_stream_si256(dst.cast::<__m256i>(), v);
+            src = src.add(32);
+            dst = dst.add(32);
+        }
+        len -= 32;
+    }
+    if len > 0 {
+        // SAFETY: remaining tail `len < 32` inside original slice.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+}
+
+#[inline]
+fn flush_soft_wc(streamed: bool) {
+    if streamed {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 `_mm_sfence` is guaranteed on all x86-64 targets.
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+    }
+}
+
 /// For the GPU side (`victory_gpu::SoftViews::read`): if a view in our
 /// books alone holds `at`, copies its bytes (and any immediately contiguous
 /// soft views within the same 4 MiB shard bucket, deduplicating `Arc<Section>`
@@ -3842,6 +3932,15 @@ fn place(physical: &mut Physical, base: usize, len: usize, slice: Slice, lazy: O
 /// (A view whose section has no view of ours, [`Section::window`], is made
 /// a mapping of the host's and answered as the second.)
 fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
+    soft_read_inner(at, to, len, false)
+}
+
+/// Write-combined BAR counterpart of [`soft_read`] (`victory_gpu::SoftViews::read_wc`).
+fn soft_read_wc(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
+    soft_read_inner(at, to, len, true)
+}
+
+fn soft_read_inner(at: usize, to: *mut u8, len: usize, wc: bool) -> (bool, usize) {
     if len == 0 || !maybe_lazy(at, len) {
         return (false, len);
     }
@@ -3866,13 +3965,22 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
         if let Some((base, size, slice)) = found {
             let n = (base + size - at).min(len);
             let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
-            let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
-                materialize_for(at, n, Touch::Asked);
-                return (false, n);
-            };
-            // SAFETY: `n` committed bytes of the section's view; the caller's `to`
-            // holds as many. The title's writes to the pages race as on the console.
-            unsafe { std::ptr::copy_nonoverlapping((window.address() + within) as *const u8, to, n) };
+            let pages = (within + n).div_ceil(PAGE);
+            let mut streamed = false;
+            if let Some(addr) = slice.section.kept_window_addr(slice.index + first, pages) {
+                // SAFETY: `n` committed bytes of the kept section view, anchored
+                // by `slice.section`; the caller's `to` holds as many.
+                unsafe { copy_soft_bytes((addr + within) as *const u8, to, n, wc, &mut streamed) };
+            } else {
+                let Some(window) = slice.section.window(slice.index + first, pages) else {
+                    materialize_for(at, n, Touch::Asked);
+                    return (false, n);
+                };
+                // SAFETY: `n` committed bytes of the section's view; the caller's `to`
+                // holds as many. The title's writes to the pages race as on the console.
+                unsafe { copy_soft_bytes((window.address() + within) as *const u8, to, n, wc, &mut streamed) };
+            }
+            flush_soft_wc(streamed);
             count(Soft::Reads, 1);
             count(Soft::ReadBytes, n as u64);
             return (true, n);
@@ -3914,7 +4022,7 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
             let mut cursor = at + n0;
             if cursor < scan_end {
                 for (&base, (size, slice)) in shard.range(cursor..scan_end) {
-                    if base != cursor || n_copies >= MAX_BATCH {
+                    if base != cursor {
                         break;
                     }
                     let sec_idx = if let Some(idx) = sections[..n_sections]
@@ -3931,14 +4039,26 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
                         break;
                     };
                     let n = (*size).min(scan_end - cursor);
-                    copies[n_copies] = BatchCopy {
-                        sec_idx,
-                        page_index: slice.index,
-                        within: 0,
-                        dst_off: cursor - at,
-                        len: n,
-                    };
-                    n_copies += 1;
+                    let prev = &mut copies[n_copies - 1];
+                    if slice.section.backing.is_none()
+                        && prev.sec_idx == sec_idx
+                        && (prev.within + prev.len).is_multiple_of(PAGE)
+                        && prev.page_index + (prev.within + prev.len) / PAGE == slice.index
+                    {
+                        prev.len += n;
+                    } else {
+                        if n_copies >= MAX_BATCH {
+                            break;
+                        }
+                        copies[n_copies] = BatchCopy {
+                            sec_idx,
+                            page_index: slice.index,
+                            within: 0,
+                            dst_off: cursor - at,
+                            len: n,
+                        };
+                        n_copies += 1;
+                    }
                     cursor += n;
                     if cursor >= scan_end {
                         break;
@@ -3958,33 +4078,55 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
 
     let mut copied = 0usize;
     let mut reads = 0u64;
+    let mut streamed = false;
     for c in &copies[..n_copies] {
         let section = sections[c.sec_idx as usize].as_ref().expect("recorded section");
+        let pages = (c.within + c.len).div_ceil(PAGE);
         // Committed, as the view would be when mapped: a page nothing wrote
-        // reads as zeros, as it would there. (The section is held: its view
-        // stands while the bytes are copied, whatever the title unmaps.)
-        let Some(window) = section.window(c.page_index, (c.within + c.len).div_ceil(PAGE)) else {
-            if copied > 0 {
-                count(Soft::Reads, reads);
-                count(Soft::ReadBytes, copied as u64);
-                return (true, copied);
+        // reads as zeros, as it would there. (`sections` holds the `Arc<Section>`
+        // across the loop, so a kept whole-section view stays mapped without
+        // per-slice `Arc::clone`/`drop` refcount traffic.)
+        if let Some(addr) = section.kept_window_addr(c.page_index, pages) {
+            // SAFETY: `c.len` committed bytes of the kept section view; `to + c.dst_off`
+            // lies within the caller's `[to, to + len)`. The title's writes to the
+            // pages race as on the console.
+            unsafe {
+                copy_soft_bytes(
+                    (addr + c.within) as *const u8,
+                    to.wrapping_add(c.dst_off),
+                    c.len,
+                    wc,
+                    &mut streamed,
+                );
             }
-            materialize_for(at, c.len, Touch::Asked);
-            return (false, c.len);
-        };
-        // SAFETY: `c.len` committed bytes of the section's view; `to + c.dst_off`
-        // lies within the caller's `[to, to + len)`. The title's writes to the
-        // pages race as on the console.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                (window.address() + c.within) as *const u8,
-                to.wrapping_add(c.dst_off),
-                c.len,
-            );
+        } else {
+            let Some(window) = section.window(c.page_index, pages) else {
+                flush_soft_wc(streamed);
+                if copied > 0 {
+                    count(Soft::Reads, reads);
+                    count(Soft::ReadBytes, copied as u64);
+                    return (true, copied);
+                }
+                materialize_for(at, c.len, Touch::Asked);
+                return (false, c.len);
+            };
+            // SAFETY: `c.len` committed bytes of the section's view; `to + c.dst_off`
+            // lies within the caller's `[to, to + len)`. The title's writes to the
+            // pages race as on the console.
+            unsafe {
+                copy_soft_bytes(
+                    (window.address() + c.within) as *const u8,
+                    to.wrapping_add(c.dst_off),
+                    c.len,
+                    wc,
+                    &mut streamed,
+                );
+            }
         }
         copied += c.len;
         reads += 1;
     }
+    flush_soft_wc(streamed);
     count(Soft::Reads, reads);
     count(Soft::ReadBytes, copied as u64);
     (true, copied)
