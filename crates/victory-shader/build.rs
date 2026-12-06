@@ -6,12 +6,27 @@
 
 use std::path::{Path, PathBuf};
 
+fn is_test_path(path: &Path) -> bool {
+    if path.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s == "tests" || s.ends_with("_tests")
+    }) {
+        return true;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "tests.rs" || n.ends_with("_tests.rs"))
+}
+
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for e in entries.flatten() {
         let p = e.path();
+        if is_test_path(&p) {
+            continue;
+        }
         if p.is_dir() {
             files(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
@@ -41,6 +56,7 @@ fn main() {
     let mut state = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];
     let mut switches = std::collections::BTreeSet::new();
     for p in &list {
+        println!("cargo:rerun-if-changed={}", p.display());
         let rel = p.strip_prefix(&src).unwrap_or(p).to_string_lossy().replace('\\', "/");
         let text = std::fs::read(p).unwrap_or_default();
         fnv(&mut state, rel.as_bytes());

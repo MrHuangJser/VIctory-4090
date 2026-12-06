@@ -1546,6 +1546,40 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
   - Visual HUD + frame inspection: Marina `BASE 28.8 FPS -> FG SHOWN 57.6 FPS (DLSS 2X, DLAA 100%, HWRT ON)` with lush green foliage and zero white models; live character run `BASE 25.7 FPS -> FG SHOWN 51.3 FPS (DLSS 2X)` with zero black blotches.
 - **Static & Test Gates**: verified with `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test -p victory-core --locked`, `cargo test -p victory-gpu --lib -- streamline --locked`, and `cargo xtask policy --staged`.
 
+---
+
+## 2026-12-06 — Workspace Hygiene: Inline Test Extraction (`79,524` Lines) & `build.rs` Test-Path Exclusion
+
+### 1. Motivation & Audit
+- **Problem**: Large implementation files (`host.rs`, `descriptor/host.rs`, `shadow.rs`, `emit/bitcode/opt.rs`, `draw.rs`, `hwrt.rs`, `watch.rs`, `resource.rs`, `indirect.rs`, `emit/mod.rs`, etc.) mixed `83,989` lines of inline `#[cfg(test)]` modules directly into production source files. In addition, both `crates/victory-shader/build.rs` and `crates/victory-gpu/build.rs` hashed and scanned test files (`*_tests.rs`, `tests.rs`), causing test-only edits to invalidate `VICTORY_TRANSLATOR` / `VICTORY_SHADER_SOURCE_HASH` and pulling `10` test-only `VICTORY_*` names into `VICTORY_SHADER_SWITCHES`.
+- **Extraction**: Using an exact Rust-lexer-aware extractor, moved **`232` inline `#[cfg(test)]` modules (`79,524` lines)** out of **`145` implementation files** into idiomatic sibling test files (`<stem>/<mod_name>.rs` or `<dir>/<mod_name>.rs`, preserving every module path, private visibility, and test name; explicit `#[path = "..."]` added only for the `3` modules whose parents are themselves loaded via `#[path]`: `emit/rayquery.rs`, `rangelock.rs`, `native_1440p.rs`).
+- **Selected file-size reductions**:
+  - `crates/victory-gpu/src/indirect.rs`: `4,618 -> 975` lines (`-78.9%`)
+  - `crates/victory-gpu/src/pipeline/host.rs`: `3,059 -> 1,369` lines (`-55.2%`)
+  - `crates/victory-shader/src/emit/mod.rs`: `5,011 -> 2,288` lines (`-54.3%`)
+  - `crates/victory-shader/src/resource.rs`: `5,489 -> 3,139` lines (`-42.8%`)
+  - `crates/victory-shader/src/emit/lds.rs`: `3,533 -> 2,093` lines (`-40.8%`)
+  - `crates/victory-shader/src/emit/bitcode/opt.rs`: `10,857 -> 7,279` lines (`-33.0%`)
+  - `crates/victory-formats/src/xma.rs`: `6,477 -> 4,367` lines (`-32.6%`)
+  - `crates/victory-gpu/src/watch.rs`: `8,736 -> 6,104` lines (`-30.1%`)
+  - `crates/victory-gpu/src/resource.rs`: `7,352 -> 5,191` lines (`-29.4%`)
+  - `crates/victory-hle/src/modules/xmem.rs`: `6,683 -> 4,736` lines (`-29.1%`)
+  - `crates/victory-gpu/src/descriptor/host.rs`: `14,737 -> 11,195` lines (`-24.0%`)
+  - `crates/victory-gpu/src/hwrt.rs`: `9,218 -> 6,948` lines (`-24.6%`)
+  - `crates/victory-gpu/src/shadow.rs`: `12,861 -> 10,439` lines (`-18.8%`)
+  - `crates/victory-gpu/src/host.rs`: `22,597 -> 21,210` lines (`-6.1%`, `12` test mods extracted)
+- **`build.rs` test-path exclusion (`crates/victory-shader/build.rs`, `crates/victory-gpu/build.rs`, `crates/victory-gpu/src/shader_cache/tests.rs`)**:
+  - Added `is_test_path()` skipping `tests.rs`, `*_tests.rs`, `tests/`, and `*_tests/` in both build scripts, plus per-file `cargo:rerun-if-changed` emission in `victory-shader/build.rs`.
+  - Removed the `10` test-only switches (`VICTORY_EMIT_DUMP`, `VICTORY_PC_DXC`, `VICTORY_CONSOLE_DXC`, `VICTORY_DIFF_ONLY`, `VICTORY_PROBE`, `VICTORY_REF_VS`, `VICTORY_REF_PS`, `VICTORY_REQUIRE_HW_GPU`, `VICTORY_KNOWN_SHADERS`, `VICTORY_SHADER_FILTER`) that previously leaked from test files into `VICTORY_SHADER_SWITCHES` (`NOT_TRANSLATION` updated accordingly).
+- **Compile-time measurement**:
+  - Release incremental touch of `host.rs` remained `~45.5s` (`45.57s` before vs `45.55s` after; `check_inc_host` `4.07s` vs `4.25s`) because Cargo disables incremental compilation by default in `[profile.release]` (`incremental = false`), forcing full LLVM O3 codegen across all CGUs of `victory-gpu`. Separating tests eliminates test parsing & shader-cache churn on test edits; fast tuning iteration additionally benefits from incremental release builds (`CARGO_INCREMENTAL=1`) and future submodule/crate splits.
+- **Verification**:
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+  - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS (0 warnings)**.
+  - `cargo test --workspace --locked`: **PASS — `2,147` tests passed, `0` regressions** (`victory` `55`, `victory-core` `28`, `victory-formats` `87`, `victory-game` `43`, `victory-gpu` `896`, `victory-hle` `418`, `victory-loader` `79`, `victory-pe` `36`, `victory-pipeline` `13`, `victory-shader` `486`, `xtask` `6` with only pre-existing untouched `frame_users.rs`).
+  - `cargo xtask policy --staged`: **PASS (0 violations)**; `git diff Cargo.lock` empty.
+
+
 
 
 

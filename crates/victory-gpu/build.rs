@@ -4,9 +4,24 @@
 
 use std::path::{Path, PathBuf};
 
+fn is_test_path(path: &Path) -> bool {
+    if path.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s == "tests" || s.ends_with("_tests")
+    }) {
+        return true;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "tests.rs" || n.ends_with("_tests.rs"))
+}
+
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
+        if is_test_path(&path) {
+            continue;
+        }
         if path.is_dir() {
             files(&path, out);
         } else {

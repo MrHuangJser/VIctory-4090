@@ -1,0 +1,524 @@
+use super::*;
+use crate::object::slot;
+
+/// Every slot a newer list fills sits where
+/// the console's `ID3D12GraphicsCommandList8` puts
+/// the method it answers, named here by that method's name.
+#[test]
+fn newer_list_slots_are_where_the_console_puts_them() {
+    let at = |offset: usize| NEWER_LIST_FUNCTIONS.0[offset / 8];
+    #[rustfmt::skip]
+    let slots = [
+        (0x0, list_query as *const (), "QueryInterface"),
+        (0x8, object::add_ref as *const (), "AddRef"),
+        (0x10, list_release as *const (), "Release"),
+        (0x38, object::parent_device as *const (), "GetDevice"),
+        (0x40, list_type as *const (), "GetType"),
+        (0x48, close as *const (), "Close"),
+        (0x50, reset as *const (), "Reset"),
+        (0x60, state::draw as *const (), "DrawInstanced"),
+        (0x68, state::draw_indexed as *const (), "DrawIndexedInstanced"),
+        (0x70, state::dispatch as *const (), "Dispatch"),
+        (0x78, copy_buffer_region as *const (), "CopyBufferRegion"),
+        (0x80, copy_texture_region as *const (), "CopyTextureRegion"),
+        (0x88, copy_resource as *const (), "CopyResource"),
+        (0x98, resolve as *const (), "ResolveSubresource"),
+        (0xa0, state::topology as *const (), "IASetPrimitiveTopology"),
+        (0xa8, state::viewports as *const (), "RSSetViewports"),
+        (0xb0, state::scissors as *const (), "RSSetScissorRects"),
+        (0xb8, state::blend_factor as *const (), "OMSetBlendFactor"),
+        (0xc0, state::stencil_ref as *const (), "OMSetStencilRef"),
+        (0xc8, set_pipeline as *const (), "SetPipelineState"),
+        (0xd0, barrier as *const (), "ResourceBarrier"),
+        (0xe0, query_mark as *const (), "BeginQuery"),
+        (0xe8, query_mark as *const (), "EndQuery"),
+        (0xf0, resolve_queries as *const (), "ResolveQueryData"),
+        (0x100, state::heaps as *const (), "SetDescriptorHeaps"),
+        (0x108, ignored_state as *const (), "SetComputeRootSignature"),
+        (0x110, ignored_state as *const (), "SetGraphicsRootSignature"),
+        (0x118, state::compute_table as *const (), "SetComputeRootDescriptorTable"),
+        (0x120, state::graphics_table as *const (), "SetGraphicsRootDescriptorTable"),
+        (0x128, state::compute_constant as *const (), "SetComputeRoot32BitConstant"),
+        (0x130, state::graphics_constant as *const (), "SetGraphicsRoot32BitConstant"),
+        (0x138, state::compute_constants as *const (), "SetComputeRoot32BitConstants"),
+        (0x140, state::graphics_constants as *const (), "SetGraphicsRoot32BitConstants"),
+        (0x148, state::compute_view as *const (), "SetComputeRootConstantBufferView"),
+        (0x150, state::graphics_view as *const (), "SetGraphicsRootConstantBufferView"),
+        (0x158, state::compute_view as *const (), "SetComputeRootShaderResourceView"),
+        (0x160, state::graphics_view as *const (), "SetGraphicsRootShaderResourceView"),
+        (0x168, state::compute_view as *const (), "SetComputeRootUnorderedAccessView"),
+        (0x170, state::graphics_view as *const (), "SetGraphicsRootUnorderedAccessView"),
+        (0x178, state::index_buffer as *const (), "IASetIndexBuffer"),
+        (0x180, state::vertex_buffers as *const (), "IASetVertexBuffers"),
+        (0x190, state::targets as *const (), "OMSetRenderTargets"),
+        (0x198, clear_dsv as *const (), "ClearDepthStencilView"),
+        (0x1a0, clear_rtv as *const (), "ClearRenderTargetView"),
+        (0x1a8, clear_uav_uint as *const (), "ClearUnorderedAccessViewUint"),
+        (0x1b0, clear_uav_float as *const (), "ClearUnorderedAccessViewFloat"),
+        (0x1e8, execute_indirect as *const (), "ExecuteIndirect"),
+        (0x1f0, copy_memory as *const (), "CopyMemoryToMemoryX"),
+        (0x230, state::depth_bounds as *const (), "OMSetDepthBoundsX"),
+        (0x238, write32 as *const (), "Write32BitValueBottomOfPipeX"),
+        (0x240, write64 as *const (), "Write64BitValueBottomOfPipeX"),
+        (0x248, wait_value as *const (), "Wait32BitValueX"),
+        (0x250, wait_value64 as *const (), "Wait64BitValueX"),
+        (0x258, depth_force_z_order_x as *const (), "SetPixelShaderDepthForceZOrderX"),
+        (0x280, dispatch_x as *const (), "DispatchX"),
+        (0x2a8, copy_texture_region_x as *const (), "CopyTextureRegionX"),
+        (0x2b0, copy_resource_x as *const (), "CopyResourceX"),
+        (0x320, state::dispatch_mesh_x as *const (), "DispatchMeshX"),
+        (0x328, driver_hint as *const (), "DriverHintX"),
+        (0x3f0, shading_rate as *const (), "RSSetShadingRate"),
+        (0x408, state::dispatch_mesh as *const (), "DispatchMesh"),
+        (0x418, sync as *const (), "SyncTopOfPipeX"),
+        (0x420, sync as *const (), "SyncBottomOfPipeX"),
+        (0x458, reset_x as *const (), "ResetX"),
+        (0x470, sample_mask_x as *const (), "OMSetSampleMaskX"),
+        (0x490, barrier_groups as *const (), "Barrier"),
+        (0x4a0, allocate_upload as *const (), "AllocateFromCommandAllocatorX"),
+    ];
+    for (offset, method, name) in slots {
+        assert_eq!(at(offset), method, "{name} at {offset:#x}");
+    }
+    // Thin lists record it into their stream, which runs it later.
+    #[cfg(windows)]
+    assert_eq!(
+        NEWER_THIN_FUNCTIONS.0[0x470 / 8],
+        thin::sample_mask as *const ()
+    );
+}
+
+/// A state value is noted the first time it is set, for the first
+/// eight values; the depth order and shading rate slots take theirs
+/// (null combiners too) without applying them.
+#[test]
+fn unapplied_states_are_noted_once_each() {
+    let noted = Noted::new();
+    let firsts: Vec<bool> = [3, 3, 4, 3, 4].map(|v| noted.first(v)).into();
+    assert_eq!(firsts, [true, false, true, false, false]);
+    // Eight in all.
+    assert_eq!((10..20).filter(|&v| noted.first(v)).count(), 6);
+    let list = std::ptr::null();
+    depth_force_z_order_x(list, 1);
+    depth_force_z_order_x(list, 0);
+    shading_rate(list, 0, std::ptr::null());
+    shading_rate(list, 0x5, &[1, 0]);
+    shading_rate(list, 0x5, std::ptr::null());
+}
+
+/// Only the oldest idle lists, those past the age, are stale (memory
+/// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).
+#[cfg(windows)]
+#[test]
+fn only_the_oldest_idle_lists_are_stale() {
+    assert_eq!(stale([10, 20, 900, 950].into_iter(), 1000, 100), 2);
+    assert_eq!(stale([950u64].into_iter(), 1000, 100), 0);
+    assert_eq!(stale(std::iter::empty(), 1000, 100), 0);
+    // A clock that reads earlier than a push does not make it stale.
+    assert_eq!(stale([2000u64].into_iter(), 1000, 100), 0);
+}
+
+/// What barrier groups say of unordered access, from the access before
+/// and after of each barrier; groups not understood count as ending one.
+#[test]
+fn barrier_groups_are_read_for_unordered_access() {
+    const UNORDERED: u32 = 0x10;
+    // Global barriers: sync before, sync after, access before, access after.
+    let global = |access: [[u32; 2]; 2]| access.map(|[before, after]| [0u32, 0, before, after]);
+    let writes = |kind: u32, barriers: &[[u32; 4]]| {
+        let group = Group { kind, count: barriers.len() as u32, barriers: barriers.as_ptr().cast() };
+        // SAFETY: one group of that many barriers, alive for the call.
+        unsafe { group_writes(std::ptr::from_ref(&group).cast(), 1) }
+    };
+    assert_eq!(writes(0, &global([[1, 2], [UNORDERED, 2]])), GroupWrites::Ended);
+    assert_eq!(writes(0, &global([[1, UNORDERED], [2, 4]])), GroupWrites::Begun);
+    assert_eq!(writes(0, &global([[1, 2], [4, 8]])), GroupWrites::Other);
+    // A kind unknown, and no groups given.
+    assert_eq!(writes(3, &global([[1, 2], [4, 8]])), GroupWrites::Ended);
+    // SAFETY: nothing is read.
+    assert_eq!(unsafe { group_writes(std::ptr::null(), 2) }, GroupWrites::Ended);
+}
+
+#[test]
+fn every_inline_command_falls_back_to_the_table() {
+    let null = std::ptr::null();
+    let mut allocator = null;
+    assert_eq!(
+        create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+        S_OK
+    );
+    let mut list = null;
+    let hr = create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list);
+    assert_eq!(hr, S_OK);
+    // What the title's inline draw checks: put < draw limit.
+    // SAFETY: the list is 0x560 bytes.
+    let (put, draw_limit, api_limit) = unsafe {
+        let at = |o: usize| list.cast::<u8>().add(o).cast::<u64>().read();
+        (at(0x18), at(0x28), at(0x30))
+    };
+    assert!(put >= draw_limit && put >= api_limit);
+    // The console's ID3D12GraphicsCommandList6, as the title asks.
+    let mut same = null;
+    assert_eq!(list_query(list, &LIST_IIDS[7], &mut same), S_OK);
+    assert_eq!(same, list);
+    assert_eq!(slot::<extern "system" fn(This) -> u32>(list, 0x10)(list), 1);
+    assert_eq!(slot::<extern "system" fn(This) -> u32>(list, 0x40)(list), 0);
+    assert_eq!(
+        slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list),
+        S_OK
+    );
+    // List-owned upload memory: aligned, writable, gone at reset.
+    let p = allocate_upload(list, 40, 0x100);
+    assert!(!p.is_null() && (p as usize).is_multiple_of(0x100));
+    // SAFETY: 40 bytes were handed out.
+    unsafe { p.write_bytes(0xab, 40) };
+    assert!(allocate_upload(list, 8, 0x30).is_null(), "not a power of two");
+    assert_eq!(reset(list, allocator, null), S_OK);
+    // SAFETY: the list is ours.
+    assert!(unsafe { &(*list.cast::<List>()).uploads }.lock().unwrap().is_empty());
+    let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+    assert_eq!(release(list), 0);
+    assert_eq!(release(allocator), 0);
+}
+
+#[test]
+fn indirect_single_argument_records_use_their_declared_stride() {
+    for (kind, stride) in [(0, 16), (1, 20), (2, 12), (10, 12), (105, 12)] {
+        let args = [[kind, 0, 0, 0]];
+        assert_eq!(
+            indirect_record_bytes(&args, stride, 1),
+            Some(u64::from(stride))
+        );
+        assert_eq!(
+            indirect_record_bytes(&args, stride + 4, 3),
+            Some(u64::from(stride + 4) * 3)
+        );
+        assert_eq!(indirect_record_bytes(&args, stride - 4, 1), None);
+        assert_eq!(indirect_record_bytes(&args, stride + 1, 1), None);
+        assert_eq!(indirect_record_bytes(&args, stride, 0), None);
+    }
+    assert_eq!(indirect_record_bytes(&[], 12, 1), None);
+    assert_eq!(indirect_record_bytes(&[[999, 0, 0, 0]], 12, 1), None);
+    assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]; 2], 24, 1), None);
+    let large = u32::MAX - 3;
+    assert_eq!(
+        indirect_record_bytes(&[[2, 0, 0, 0]], large, u32::MAX),
+        Some(u64::from(large) * u64::from(u32::MAX))
+    );
+}
+
+#[test]
+fn indirect_argument_and_count_ranges_stay_inside_the_named_buffer() {
+    let base = 0x1000;
+    // Three padded 16-byte records at an offset of 16.
+    assert_eq!(indirect_buffer_address(base, 64, 16, 48), Some(0x1010));
+    assert_eq!(indirect_buffer_address(base, 64, 20, 48), None);
+    // The last dword of a count buffer is valid; the next is not.
+    assert_eq!(indirect_buffer_address(base, 64, 60, 4), Some(0x103c));
+    assert_eq!(indirect_buffer_address(base, 64, 64, 4), None);
+    assert_eq!(indirect_buffer_address(base, 63, 60, 4), None);
+    assert_eq!(indirect_buffer_address(base, 64, 1, 4), None);
+    assert_eq!(indirect_buffer_address(base, 64, 0, 0), None);
+    assert_eq!(
+        indirect_buffer_address(base, u64::MAX, u64::MAX - 3, 4),
+        None
+    );
+    assert_eq!(indirect_buffer_address(u64::MAX - 3, 64, 4, 4), None);
+    assert_eq!(indirect_buffer_address(u64::MAX - 7, 64, 4, 4), None);
+}
+
+#[test]
+fn indirect_method_keeps_both_console_list_slots() {
+    let method = execute_indirect as *const ();
+    assert_eq!(list_table(false)[59], method);
+    assert_eq!(list_table(true)[61], method);
+}
+
+/// An offset near `u64::MAX` must not overflow and write outside the
+/// query destination buffer.
+#[test]
+fn resolve_queries_rejects_overflowing_offset() {
+    let null = std::ptr::null();
+    let mut allocator = null;
+    assert_eq!(
+        create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+        S_OK
+    );
+    let mut list = null;
+    assert_eq!(
+        create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
+        S_OK
+    );
+    let buffer = crate::resource::test_buffer(64);
+    // Used to overflow `offset + count * 8` (panic in debug, wrap in release).
+    resolve_queries(list, null, 0, 0, 2, buffer, u64::MAX - 8);
+    let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+    for object in [buffer, list, allocator] {
+        assert_eq!(release(object), 0);
+    }
+}
+
+/// A back-copied texture written, whose memory the title then reuses
+/// (its ticket goes stale), and written again in the same list: the
+/// second write re-registers the read-back. The old dedup stopped at the
+/// stale entry and dropped it, a missed read-back (the title's ocean
+/// height map read back nothing).
+#[cfg(windows)]
+#[test]
+fn a_rewritten_back_texture_after_reuse_is_read_back() {
+    use crate::object::guid;
+    use crate::resource::{create_committed, readback_test_descriptions};
+    let Some(_) = crate::host::host() else {
+        return; // no host GPU here
+    };
+    // Make 256x256 R32_FLOAT a back-copied kind, deterministically,
+    // independent of the environment.
+    let _test_kinds = ResetTestKinds(crate::texback::TEST_KINDS.replace(Some(&[(256, 256, 41)])));
+    struct ResetTestKinds(Option<&'static [(u64, u32, u32)]>);
+    impl Drop for ResetTestKinds {
+        fn drop(&mut self) {
+            crate::texback::TEST_KINDS.set(self.0);
+        }
+    }
+    let null = std::ptr::null();
+    let (heap, desc) = readback_test_descriptions();
+    let resource = guid(
+        0x696442be,
+        0xa72e,
+        0x4059,
+        [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+    );
+    let mut tex = null;
+    assert_eq!(
+        create_committed(null, &heap, 0, &desc, 0, null.cast(), &resource, &mut tex),
+        S_OK
+    );
+    let (_, at, _) = crate::resource::title_texture(tex).expect("synthetic title texture");
+    let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+    let new_list = || {
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        (list, allocator)
+    };
+    let (list, allocator) = new_list();
+    let host = host_list(list).expect("a host list");
+    host.texture_written(tex);
+    assert!(host.back_wanted_fresh(tex), "the write registered a read-back");
+    // The title reuses the texture's memory: the ticket goes stale.
+    crate::texback::replaced(at);
+    assert!(!host.back_wanted_fresh(tex), "the reuse invalidated the read-back");
+    // Written again in the same list: the read-back is re-registered, not
+    // dropped (the old dedup saw an entry for this texture and stopped).
+    host.texture_written(tex);
+    assert!(host.back_wanted_fresh(tex), "the second write re-registered the read-back");
+    host.close();
+    assert_eq!(host.texture_back_count(), 1, "the rewritten texture was read back");
+    eprintln!("texture ticket regression exercised on host device");
+    assert_eq!(release(list), 0);
+    assert_eq!(release(allocator), 0);
+    assert_eq!(release(tex), 0);
+}
+
+#[test]
+fn narrow_barrier_classification() {
+    // Legacy buffer transitions: read-to-read skipped, write/COMMON kept.
+    assert!(!buffer_transition_needs_uav(0x40, 0x80)); // NON_PIXEL_SRV -> PIXEL_SRV
+    assert!(!buffer_transition_needs_uav(0x1, 0x200)); // VERTEX_AND_CB -> INDIRECT_ARG
+    assert!(buffer_transition_needs_uav(0x8, 0x40)); // UAV -> SRV
+    assert!(buffer_transition_needs_uav(0x400, 0x1)); // COPY_DEST -> VERTEX_AND_CB
+    assert!(buffer_transition_needs_uav(0, 0x80)); // COMMON -> SRV
+
+    // Console pipeline sync flags: color/depth block flushes, shader partial
+    // flushes, idle and L1/L2 flushes kept; pure front-end flushes skipped.
+    assert!(sync_flags_need_uav(0));
+    assert!(sync_flags_need_uav(0x0002_0000)); // CS partial
+    assert!(sync_flags_need_uav(0x0020_0000)); // idle
+    assert!(sync_flags_need_uav(0x0000_0800)); // BOP L2 writeback
+    assert!(sync_flags_need_uav(0x0000_0004 | 0x0000_0008)); // color/depth block data kept
+    assert!(!sync_flags_need_uav(0x4000_0000 | 0x0800_0000)); // PFP/KCache only
+
+    // NO_ACCESS execution barriers (with non-zero syncs) are preserved across all kinds.
+    assert!(global_barrier_needs_host(0x80, 0x10, 0x8000_0000, 0x8000_0000));
+    assert!(buffer_barrier_needs_host(0x80, 0x800, 0x10, 0x8000_0000));
+    assert_eq!(
+        classify_texture_barrier(0x40, 0x10, 0x8000_0000, 0x8000_0000),
+        TextureBarrierKind::ScopedGlobal
+    );
+    // SYNC_NONE barriers are skipped.
+    assert!(!global_barrier_needs_host(0, 0x10, 0x8000_0000, 0x8000_0000));
+    assert!(!buffer_barrier_needs_host(0x80, 0, 0x10, 0x80));
+    assert_eq!(classify_texture_barrier(0, 0x10, 0x8, 0x80), TextureBarrierKind::Skip);
+
+    // WAR (read -> write) barriers are preserved; pure read -> read barriers are skipped.
+    assert!(global_barrier_needs_host(0x10, 0x40, 0x80, 0x8)); // SRV -> RTV
+    assert!(!global_barrier_needs_host(0x10, 0x80, 0x80, 0x80)); // SRV -> SRV
+    assert!(buffer_barrier_needs_host(0x10, 0x80, 0x80, 0x10)); // SRV -> UAV
+    assert!(!buffer_barrier_needs_host(0x8, 0x10, 0x1, 0x80)); // VB -> SRV
+
+    // Enhanced texture barriers: RTV -> SRV narrows to a deduplicated stage-scoped global
+    // barrier (never dropped), pure read -> read is skipped, and UAV -> UAV targets the texture.
+    let tex_rt_to_srv = [
+        TitleTextureBarrier {
+            sync_before: 0x40,   // RENDER_TARGET
+            sync_after: 0x10,    // PIXEL_SHADING
+            access_before: 0x8,  // RENDER_TARGET
+            access_after: 0x80,  // SHADER_RESOURCE
+            layout_before: 4,
+            layout_after: 5,
+            resource: std::ptr::null(),
+            subresources: [0; 6],
+            flags: 0,
+        },
+        TitleTextureBarrier {
+            sync_before: 0x40,
+            sync_after: 0x10,
+            access_before: 0x8,
+            access_after: 0x80,
+            layout_before: 4,
+            layout_after: 5,
+            resource: std::ptr::null(),
+            subresources: [0; 6],
+            flags: 0,
+        },
+    ];
+    let group = TitleBarrierGroup {
+        kind: 1,
+        num: 2,
+        ptr: tex_rt_to_srv.as_ptr().cast(),
+    };
+    match pack_barrier_groups(1, (&raw const group).cast()) {
+        PackedGroups::Narrow(items) => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].kind, 0);
+            assert_eq!(items[0].sync_before, 0x40);
+            assert_eq!(items[0].sync_after, 0x10);
+            // RTV on a GlobalBarrier sanitizes to COMMON (0), and GlobalBarriers
+            // must pair COMMON with COMMON (id=1331).
+            assert_eq!(items[0].access_before, 0);
+            assert_eq!(items[0].access_after, 0);
+        }
+        _ => panic!("expected deduplicated scoped global barrier for RTV -> SRV"),
+    }
+
+    // Non-null texture RTV -> SRV packs as per-texture transition (`kind == 3`)
+    // with exact access bits preserved.
+    let fake_tex = 0x5678usize as This;
+    let tex_rt_nonnull = TitleTextureBarrier {
+        sync_before: 0x40,
+        sync_after: 0x10,
+        access_before: 0x8,
+        access_after: 0x80,
+        layout_before: 4,
+        layout_after: 5,
+        resource: fake_tex,
+        subresources: [0; 6],
+        flags: 0,
+    };
+    let group_nonnull = TitleBarrierGroup {
+        kind: 1,
+        num: 1,
+        ptr: (&raw const tex_rt_nonnull).cast(),
+    };
+    match pack_barrier_groups(1, (&raw const group_nonnull).cast()) {
+        PackedGroups::Narrow(items) => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].kind, 3);
+            assert_eq!(items[0].resource, fake_tex);
+            assert_eq!(items[0].access_before, 0x8);
+            assert_eq!(items[0].access_after, 0x80);
+        }
+        _ => panic!("expected per-texture transition for non-null RTV -> SRV"),
+    }
+    assert_eq!(texture_access_to_legacy_state(0x80), Some(0xC0));
+    assert_eq!(texture_access_to_legacy_state(0x40 | 0x80), Some(0xE0));
+    assert_eq!(texture_access_to_legacy_state(0x8 | 0x80), None);
+    assert_eq!(safe_access(0x10, 0x80, true), 0x10); // UAV with COMPUTE_SHADING
+    assert_eq!(safe_access(0x8, 0x40, true), 0); // RTV invalid for buffer -> COMMON
+    assert_eq!(safe_access(0x20, 0x20, false), 0); // DSV_WRITE requires texture layout transition -> COMMON
+    assert_eq!(safe_access(0x8, 0x40, false), 0); // RTV requires texture layout transition -> COMMON
+    assert_eq!(safe_access_pair(0x20, 0, 0x20, 0x80, false), (0, 0));
+    assert_eq!(safe_access_pair(0x8000_0000, 0x10, 0x80, 0x80, true), (0, 0x10));
+    assert_eq!(safe_access_pair(0x8000_0000, 0x8000_0000, 0x80, 0x80, true), (0x8000_0000, 0x8000_0000));
+    assert_eq!(safe_access(0x200, 0x80, true), 0); // INDIRECT invalid with COMPUTE_SHADING -> COMMON
+    assert_eq!(safe_access(0x200, 0x800, true), 0x200); // INDIRECT valid with EXECUTE_INDIRECT
+    assert_eq!(safe_access(0x10 | 0x400, 0x1, true), 0); // multi-write invalid on buffer -> COMMON
+    assert_eq!(merge_access(0x10, 0x80), 0x90);
+    assert_eq!(merge_access(0, 0x80), 0);
+    assert_eq!(merge_access(0x8000_0000, 0x80), 0x80);
+
+    let tex_read_to_read = TitleTextureBarrier {
+        sync_before: 0x10,   // PIXEL_SHADING
+        sync_after: 0x200,   // COPY
+        access_before: 0x80, // SHADER_RESOURCE
+        access_after: 0x800, // COPY_SOURCE
+        layout_before: 5,
+        layout_after: 6,
+        resource: std::ptr::null(),
+        subresources: [0; 6],
+        flags: 0,
+    };
+    let group = TitleBarrierGroup {
+        kind: 1,
+        num: 1,
+        ptr: (&raw const tex_read_to_read).cast(),
+    };
+    assert!(matches!(pack_barrier_groups(1, (&raw const group).cast()), PackedGroups::Skip));
+
+    let fake_res = 0x1234usize as This;
+    let tex_uav_to_uav = TitleTextureBarrier {
+        sync_before: 0x80,   // COMPUTE_SHADING
+        sync_after: 0x80,    // COMPUTE_SHADING
+        access_before: 0x10, // UNORDERED_ACCESS
+        access_after: 0x10,  // UNORDERED_ACCESS
+        layout_before: 7,
+        layout_after: 7,
+        resource: fake_res,
+        subresources: [0; 6],
+        flags: 0,
+    };
+    let group = TitleBarrierGroup {
+        kind: 1,
+        num: 1,
+        ptr: (&raw const tex_uav_to_uav).cast(),
+    };
+    match pack_barrier_groups(1, (&raw const group).cast()) {
+        PackedGroups::Narrow(items) => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].kind, 1);
+            assert_eq!(items[0].resource, fake_res);
+        }
+        _ => panic!("expected targeted texture UAV barrier"),
+    }
+
+    // Enhanced buffer UAV -> indirect barrier narrows to one CompactBarrier.
+    let buf_uav = TitleBufferBarrier {
+        sync_before: 0x80,   // COMPUTE_SHADING
+        sync_after: 0x800,   // EXECUTE_INDIRECT
+        access_before: 0x10, // UNORDERED_ACCESS
+        access_after: 0x200, // INDIRECT_ARGUMENT
+        resource: fake_res,
+        offset: 0,
+        size: u64::MAX,
+    };
+    let group = TitleBarrierGroup {
+        kind: 2,
+        num: 1,
+        ptr: (&raw const buf_uav).cast(),
+    };
+    match pack_barrier_groups(1, (&raw const group).cast()) {
+        PackedGroups::Narrow(items) => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].kind, 2);
+            assert_eq!(items[0].sync_before, 0x80);
+            assert_eq!(items[0].sync_after, 0x800);
+            assert_eq!(items[0].resource, fake_res);
+        }
+        _ => panic!("expected narrowed buffer barrier"),
+    }
+
+    // Split sync flag is stripped; unknown bits fall back to SYNC_ALL (1).
+    assert_eq!(safe_sync(0x80 | 0x8000_0000), 0x80);
+    assert_eq!(safe_sync(0x0001_0000), 1);
+}

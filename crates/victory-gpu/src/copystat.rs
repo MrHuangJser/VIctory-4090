@@ -539,71 +539,10 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 static HEAP: Counting = Counting;
 
 #[cfg(test)]
-mod command_tests {
-    /// Commands are summed by pipeline and first word; those without a
-    /// pipeline by their first two words.
-    #[test]
-    fn commands_are_named_by_their_pipeline() {
-        use super::command_key;
-        assert_eq!(
-            command_key("dispatch 182x1x1 [compute 24f989b98dcb03f0] | 24f989b98dcb03f0: u4=0xa6b080 [heap 341380: x]"),
-            "dispatch [compute 24f989b98dcb03f0]"
-        );
-        assert_eq!(
-            command_key("indirect kind 10 max 1 at 0xd9358fce0 [mesh 0750cb2d975c7563, pixel 085d374c5a795549] | t"),
-            "indirect [mesh 0750cb2d975c7563, pixel 085d374c5a795549]"
-        );
-        assert_eq!(command_key("texture upload 0x271b61c28b0 (2048x2048x1 f99 mips 10) sub 0"), "texture upload");
-        assert_eq!(command_key("alias copy of 0x26f66aca780 into 0x26fbdc93890"), "alias copy");
-    }
-}
+mod command_tests;
 
 #[cfg(test)]
-mod own_tests {
-    use super::{block_class, owned};
-    use std::sync::atomic::Ordering::Relaxed;
-
-    #[test]
-    fn blocks_count_in_their_size_class() {
-        assert_eq!(block_class(0), 0);
-        assert_eq!(block_class(4095), 0);
-        assert_eq!(block_class(4096), 1);
-        assert_eq!(block_class(65535), 1);
-        assert_eq!(block_class(65536), 2);
-        assert_eq!(block_class((1 << 20) - 1), 2);
-        assert_eq!(block_class(1 << 20), 3);
-    }
-
-    /// A block of 32 MiB or more is listed by its size while it lives.
-    #[test]
-    fn big_blocks_are_listed_while_they_live() {
-        let size = (48usize << 20) + 4096;
-        let listed = |at: usize| {
-            super::BIG_AT
-                .iter()
-                .zip(&super::BIG_BYTES)
-                .any(|(place, bytes)| place.load(Relaxed) == at && bytes.load(Relaxed) == size as u64)
-        };
-        let block = vec![0u8; size];
-        let at = block.as_ptr() as usize;
-        assert!(listed(at));
-        assert!(super::big_blocks().contains("48.00"));
-        drop(block);
-        assert!(!listed(at));
-    }
-
-    /// A big block shows in the counters while it lives (other tests
-    /// allocate small blocks meanwhile: only the big class is looked at,
-    /// and only for at least this block).
-    #[test]
-    fn a_block_is_counted_while_it_lives() {
-        let block = std::hint::black_box(vec![1u8; 8 << 20]);
-        assert!(owned(3) >= 8 << 20);
-        assert!(owned(7) >= 1);
-        drop(block);
-        assert!(owned(7) < u64::MAX / 2, "no count below zero");
-    }
-}
+mod own_tests;
 
 // The process's and the PC's memory in bytes live in procmem, which the
 // always-on process memory: line uses too.
@@ -1436,14 +1375,7 @@ fn method_name(full: &str) -> &str {
 }
 
 #[cfg(test)]
-mod method_name_tests {
-    #[test]
-    fn a_closure_type_name_is_cut_to_its_method() {
-        assert_eq!(super::method_name("victory_gpu::list::state::draw_indexed::{{closure}}"), "draw_indexed");
-        assert_eq!(super::method_name("victory_gpu::list::with_binding<victory_gpu::list::state::topology::{{closure}}>::{{closure}}"), "with_binding");
-        assert_eq!(super::method_name("execute_indirect"), "execute_indirect");
-    }
-}
+mod method_name_tests;
 
 /// A list call on this thread that began at `started` has returned.
 pub(crate) fn recorded(started: std::time::Instant) {
@@ -1895,80 +1827,4 @@ pub(crate) fn log(frames: f64) {
 }
 
 #[cfg(test)]
-mod memory_map_tests {
-    use super::format_biggest_groups;
-    use std::collections::HashMap;
-
-    /// One allocation of `kind`, `whole` bytes wide, holding `committed`
-    /// bytes of which `in_memory` are in the PC's memory: `by_allocation`,
-    /// `whole` and `present_by_base` as `log_memory_map` builds them.
-    type World = (
-        HashMap<usize, (usize, u64)>,
-        HashMap<usize, usize>,
-        HashMap<usize, u64>,
-    );
-
-    fn add(
-        world: &mut World,
-        base: usize,
-        (kind, whole, committed, in_memory): (usize, usize, u64, u64),
-    ) {
-        world.0.insert(base, (kind, committed));
-        world.1.insert(base, whole);
-        world.2.insert(base, in_memory);
-    }
-
-    /// The card's own blocks: `DEFAULT`, 64 MB whole and committed, and
-    /// nothing of them in the PC's memory.
-    #[test]
-    fn vram_blocks_show_nothing_in_memory() {
-        let mut world = World::default();
-        add(&mut world, 0x1000, (5, 64 << 20, 64 << 20, 0));
-        let (total, biggest) = format_biggest_groups(&world.0, &world.1, &world.2, 20);
-        assert_eq!(total, 1);
-        assert_eq!(biggest.join("; "), "1 of 64.00 MB write-combined: 64 MB (0 MB in memory)");
-    }
-
-    /// A group made of card memory and of a staging buffer in RAM says how
-    /// much of it is really here.
-    #[test]
-    fn a_group_says_what_of_it_is_in_memory() {
-        let mut world = World::default();
-        add(&mut world, 0x1000, (5, 64 << 20, 64 << 20, 0));
-        add(&mut world, 0x2000, (5, 64 << 20, 64 << 20, 64 << 20));
-        let (total, biggest) = format_biggest_groups(&world.0, &world.1, &world.2, 20);
-        assert_eq!(total, 1);
-        assert_eq!(biggest.join("; "), "2 of 64.00 MB write-combined: 128 MB (64 MB in memory)");
-    }
-
-    /// A 32 MB arena with holes, groups of the other private kind, and the
-    /// order and the limit the line prints them in.
-    #[test]
-    fn biggest_are_first_and_equal_sizes_keep_the_same_order() {
-        let mut world = World::default();
-        // An arena the driver keeps with 4 MB of it uncommitted.
-        add(&mut world, 0x3000, (5, 32 << 20, 28 << 20, 28 << 20));
-        // Other private allocations: the same 32 MB, and a bigger one.
-        add(&mut world, 0x4000, (6, 32 << 20, 20 << 20, 20 << 20));
-        add(&mut world, 0x5000, (6, 1 << 30, 40 << 20, 40 << 20));
-        // A staging block made and not written yet.
-        add(&mut world, 0x6000, (5, 64 << 20, 20 << 20, 0));
-        let (total, biggest) = format_biggest_groups(&world.0, &world.1, &world.2, 2);
-        assert_eq!(total, 4);
-        assert_eq!(
-            biggest.join("; "),
-            "1 of 1024.00 MB: 40 MB (40 MB in memory); \
-             1 of 32.00 MB write-combined: 28 MB (28 MB in memory)"
-        );
-        // Equal committed bytes: the write-combined kind comes first, then
-        // the sizes, so the same walk prints the same line.
-        let (_, all) = format_biggest_groups(&world.0, &world.1, &world.2, 20);
-        assert_eq!(
-            all.join("; "),
-            "1 of 1024.00 MB: 40 MB (40 MB in memory); \
-             1 of 32.00 MB write-combined: 28 MB (28 MB in memory); \
-             1 of 64.00 MB write-combined: 20 MB (0 MB in memory); \
-             1 of 32.00 MB: 20 MB (20 MB in memory)"
-        );
-    }
-}
+mod memory_map_tests;
