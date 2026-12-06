@@ -1353,8 +1353,7 @@ impl Word for f32 {
 /// Whether a state call written again right after itself is left out of the
 /// stream (`VICTORY_THIN_COALESCE=1`, off by default).
 fn coalesce() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_COALESCE").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_THIN_COALESCE")
 }
 
 /// Calls left out as repeats since the last line of the log.

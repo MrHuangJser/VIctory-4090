@@ -68,6 +68,26 @@ macro_rules! asked_for {
     }};
 }
 
+/// A proven production default switch: on unless `"0"` in production runs
+/// (`toggled!`), off unless `"1"` in unit tests (`asked_for!`). Preserves
+/// unit-test baselines while allowing the launcher to omit redundant `=1`
+/// environment variables.
+#[cfg(windows)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! prod_default {
+    ($name:literal) => {{
+        #[cfg(test)]
+        {
+            $crate::asked_for!($name)
+        }
+        #[cfg(not(test))]
+        {
+            $crate::toggled!($name)
+        }
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;

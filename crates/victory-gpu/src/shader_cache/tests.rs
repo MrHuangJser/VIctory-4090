@@ -308,6 +308,7 @@ fn every_switch_of_the_translator_is_in_the_key() {
         "VICTORY_SHADER_LOOP_LIMIT",
         "VICTORY_GROUP_SYNC",
         "VICTORY_EARLY_DEPTH",
+        "VICTORY_NAN_SCRUB",
         "VICTORY_SHADER_OPT",
         "VICTORY_BVH_NO_HIT",
         "VICTORY_BVH_BUILDER",
@@ -394,4 +395,56 @@ fn the_builder_beside_bvh_miss_changes_the_shader_cache_key() {
     assert_eq!(miss, miss_builder_off, "a builder that is off changes nothing");
     assert_ne!(miss, neither);
     assert_eq!(neither, builder_alone, "without the switch the builder changes no translation");
+}
+
+#[test]
+fn semantic_defaults_and_diagnostics_do_not_bust_cache_or_fingerprint() {
+    const ME: &str = "semantic_defaults_and_diagnostics_do_not_bust_cache_or_fingerprint";
+    if std::env::var_os(KEY_CHILD).is_some() {
+        let key = blake3::Hash::from_bytes(build());
+        let fp = blake3::hash(&victory_shader::emit::translation_fingerprint());
+        println!("\ncache-key-of-child={key}:{fp}");
+        return;
+    }
+    let clear = [
+        "VICTORY_FAST_FLOAT",
+        "VICTORY_NAN_SCRUB",
+        "VICTORY_EARLY_DEPTH",
+        "VICTORY_ADAPTER",
+        "VICTORY_WAVE_WHY",
+        "VICTORY_SHADER_CENSUS",
+        "VICTORY_HW_RT_WHY",
+    ];
+    let base = key_with(ME, &clear, &[]);
+    let with_diag = key_with(
+        ME,
+        &clear,
+        &[
+            ("VICTORY_ADAPTER", "RTX 4090 D"),
+            ("VICTORY_WAVE_WHY", "1"),
+            ("VICTORY_SHADER_CENSUS", "1"),
+            ("VICTORY_HW_RT_WHY", "1"),
+        ],
+    );
+    assert_eq!(base, with_diag, "diagnostic and adapter switches must not change cache key or fingerprint");
+
+    // `victory-shader` is compiled as a non-test dependency here, so its
+    // production defaults (`NAN_SCRUB=1`, `EARLY_DEPTH=1`, `FAST_FLOAT=188`)
+    // are active: unset and explicit default values MUST hash identically.
+    let nan_one = key_with(ME, &clear, &[("VICTORY_NAN_SCRUB", "1")]);
+    let nan_zero = key_with(ME, &clear, &[("VICTORY_NAN_SCRUB", "0")]);
+    assert_eq!(base, nan_one, "unset and explicit NAN_SCRUB=1 must share one key");
+    assert_ne!(base, nan_zero, "disabling NAN_SCRUB must produce a distinct key");
+
+    let early_one = key_with(ME, &clear, &[("VICTORY_EARLY_DEPTH", "1")]);
+    let early_zero = key_with(ME, &clear, &[("VICTORY_EARLY_DEPTH", "0")]);
+    assert_eq!(base, early_one, "unset and explicit EARLY_DEPTH=1 must share one key");
+    assert_ne!(base, early_zero, "disabling EARLY_DEPTH must produce a distinct key");
+
+    let ff_dec = key_with(ME, &clear, &[("VICTORY_FAST_FLOAT", "188")]);
+    let ff_hex = key_with(ME, &clear, &[("VICTORY_FAST_FLOAT", "0xbc")]);
+    let ff_zero = key_with(ME, &clear, &[("VICTORY_FAST_FLOAT", "0")]);
+    assert_eq!(base, ff_dec, "unset and explicit FAST_FLOAT=188 must share one key");
+    assert_eq!(ff_dec, ff_hex, "equivalent decimal and hex FAST_FLOAT masks must share one key");
+    assert_ne!(base, ff_zero, "Safe-preset FAST_FLOAT=0 must produce a distinct key");
 }

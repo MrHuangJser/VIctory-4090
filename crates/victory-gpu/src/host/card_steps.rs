@@ -77,8 +77,10 @@ use crate::shadow::Shadow;
 pub(super) fn stage() -> u32 {
     static STAGE: OnceLock<u32> = OnceLock::new();
     *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
+        Some("0") => 0,
         Some("1") => 1,
         Some("2") => 2,
+        None if !cfg!(test) => 2,
         _ => 0,
     })
 }
@@ -112,8 +114,7 @@ fn placed_order() -> bool {
 /// from 0.8-1.0 to 0.00 per frame, `waiting_flights` from 72 ms to 0.1 ms,
 /// and median frametime from 192.6 ms to 100.8 ms.
 fn placed_fills() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_FILLS"))
+    crate::prod_default!("VICTORY_PLACED_FILLS")
 }
 
 /// Why [`plan`] refuses for [`place`].
@@ -135,7 +136,10 @@ const MOST: usize = 12288;
 /// refresh of the host copy already covers those gaps.
 fn join_gap() -> usize {
     static GAP: OnceLock<usize> = OnceLock::new();
-    *GAP.get_or_init(|| std::env::var("VICTORY_CARD_STEPS_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *GAP.get_or_init(|| {
+        let unset = if cfg!(test) { 0 } else { 256 };
+        std::env::var("VICTORY_CARD_STEPS_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(unset)
+    })
 }
 
 /// A range of a host copy that steps read, and where it goes in the buffer

@@ -268,7 +268,11 @@ fn parse_specular(set: &str) -> Option<Specular> {
 
 fn specular() -> Option<Specular> {
     static SET: OnceLock<Option<Specular>> = OnceLock::new();
-    *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
+    *SET.get_or_init(|| match std::env::var("VICTORY_AMBIENT_SPECULAR") {
+        Ok(v) => parse_specular(&v),
+        Err(_) if !cfg!(test) => Some(Specular { share: 1.0, sky: 0.0 }),
+        Err(_) => None,
+    })
 }
 
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the

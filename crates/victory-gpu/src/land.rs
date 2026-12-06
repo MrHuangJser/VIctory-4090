@@ -56,8 +56,7 @@ fn threads() -> usize {
 /// Whether pieces an earlier fetch holds as they are now are left out
 /// ([`Had`]; `VICTORY_LAND_SKIP=1`, off by default: counted either way).
 pub(crate) fn skip_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_LAND_SKIP")
 }
 
 /// Since the last frame-rate line; microseconds first.

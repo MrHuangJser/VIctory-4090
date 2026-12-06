@@ -1320,8 +1320,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
 /// check found, in the submission that samples it. A candidate of the
 /// flicker at scene loads (analysis 6.12).
 pub(crate) fn prelude_uploads() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_UPLOADS").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_PRELUDE_UPLOADS")
 }
 
 /// Whether the prelude of the list being submitted records the upload into

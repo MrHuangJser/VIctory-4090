@@ -487,7 +487,7 @@ fn pick_submit_core_alone(
 
 fn carve_submit_core_alone() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
-    if submit_core_mode() == SubmitCore::Off || std::env::var_os("VICTORY_SUBMIT_CORE_ALONE").is_none_or(|v| v != "1") {
+    if submit_core_mode() == SubmitCore::Off || !crate::prod_default!("VICTORY_SUBMIT_CORE_ALONE") {
         return;
     }
     let sets = cpu_sets();
@@ -880,8 +880,10 @@ pub(crate) fn keep_list_worker(what: &str) {
 /// translators to `BELOW_NORMAL` so they yield to submit helpers and title work.
 fn helper_priority() -> Option<i32> {
     static PRIORITY: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
-    *PRIORITY.get_or_init(|| {
-        std::env::var("VICTORY_HELPER_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).map(|p| p.clamp(-2, 2))
+    *PRIORITY.get_or_init(|| match std::env::var("VICTORY_HELPER_PRIORITY") {
+        Ok(v) => v.trim().parse::<i32>().ok().map(|p| p.clamp(-2, 2)),
+        Err(_) if !cfg!(test) => Some(1),
+        Err(_) => None,
     })
 }
 

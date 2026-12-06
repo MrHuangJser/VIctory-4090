@@ -49,10 +49,21 @@ fn build_launch_env_respects_hwrt_dlss_hud_and_custom_overrides() {
     assert_eq!(env.get("VICTORY_HUD").map(String::as_str), Some("1"));
     assert_eq!(env.get("VICTORY_HUD_POS").map(String::as_str), Some("top-right"));
     assert_eq!(env.get("VICTORY_HUD_CPU_MODE").map(String::as_str), Some("logical"));
-    assert_eq!(env.get("VICTORY_FAST_FLOAT").map(String::as_str), Some("188"));
-    assert_eq!(env.get("VICTORY_NAN_SCRUB").map(String::as_str), Some("1"));
+    // Built-in production defaults (`FAST_FLOAT=188`, `NAN_SCRUB=1`, `EARLY_DEPTH=1`)
+    // are omitted on default presets so `victory warm` and `victory launch` share keys.
+    assert_eq!(env.get("VICTORY_FAST_FLOAT"), None);
+    assert_eq!(env.get("VICTORY_NAN_SCRUB"), None);
+    assert_eq!(env.get("VICTORY_EARLY_DEPTH"), None);
+    assert!(env.len() <= 38, "slim launch env expected <=38 keys, got {}: {:?}", env.len(), env.keys().collect::<Vec<_>>());
     // Custom override beats GUI field.
     assert_eq!(env.get("VICTORY_AMBIENT_AIR").map(String::as_str), Some("2.0"));
+
+    // Safe preset explicitly disables fast-float; disabling nan_scrub emits `0`.
+    cfg.tuning = EngineTuning::for_preset(PerfPreset::Safe);
+    cfg.nan_scrub = false;
+    let safe_env = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
+    assert_eq!(safe_env.get("VICTORY_FAST_FLOAT").map(String::as_str), Some("0"));
+    assert_eq!(safe_env.get("VICTORY_NAN_SCRUB").map(String::as_str), Some("0"));
 }
 
 #[test]

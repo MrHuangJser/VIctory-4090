@@ -256,7 +256,7 @@ impl CardCpu {
     fn file_enabled() -> bool { crate::asked_for!("VICTORY_SHADOW_FILE") }
 
     fn private_enabled() -> bool {
-        (Self::file_enabled() || crate::asked_for!("VICTORY_CARD_CPU_HEAP")) && Self::cpu_only()
+        (Self::file_enabled() || crate::prod_default!("VICTORY_CARD_CPU_HEAP")) && Self::cpu_only()
     }
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
@@ -265,7 +265,7 @@ impl CardCpu {
             // File-backed mirrors have no permanent address: users take a mapping lease.
             return Some((Self::File { _view: view }, std::ptr::null_mut()));
         }
-        if crate::asked_for!("VICTORY_CARD_CPU_HEAP") && Self::cpu_only() {
+        if crate::prod_default!("VICTORY_CARD_CPU_HEAP") && Self::cpu_only() {
             // SAFETY: fresh, zero-filled process pages owned until this mirror drops.
             let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
             if !data.is_null() {
@@ -502,6 +502,10 @@ fn card_limits() -> (u64, u64) {
             && kib > 0
         {
             min_bytes = kib << 10;
+        } else if !cfg!(test) && env_mb("VICTORY_CARD_BUFFERS_MIN_MB").is_none() {
+            // Production default: card-copy buffers from 64 KiB up so small
+            // shader-written buffers stay in VRAM instead of crossing PCIe.
+            min_bytes = 64 << 10;
         }
         tracing::info!(
             vram_budget_mb = vram_budget.map(|b| b >> 20),
@@ -828,6 +832,8 @@ fn window_mapped_most() -> u64 {
             4096
         } else if crate::residency::small_host_ram() {
             3072
+        } else if !cfg!(test) && std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v != "0") {
+            6144
         } else {
             0
         };
@@ -2269,7 +2275,8 @@ pub(crate) fn passes_hot_us() -> u64 {
     if v != u64::MAX {
         return v;
     }
-    let v = std::env::var("VICTORY_PASSES_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    let default_us = if cfg!(test) { 0 } else { 1 };
+    let v = std::env::var("VICTORY_PASSES_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default_us);
     HOT_US.store(v, Ordering::Relaxed);
     v
 }
@@ -2354,7 +2361,8 @@ pub(crate) fn spin_for(most: u64, there: impl Fn() -> bool) {
 pub(crate) fn wait_spin() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let most = std::env::var("VICTORY_WAIT_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64).min(2000);
+        let default_spin = if cfg!(test) { 0u64 } else { 250u64 };
+        let most = std::env::var("VICTORY_WAIT_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default_spin).min(2000);
         if most > 0 {
             tracing::info!(
                 micros = most,
@@ -3100,7 +3108,7 @@ pub(crate) fn take_snapshots() {
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    let stream = crate::asked_for!("VICTORY_RYZEN_PREP") && std::is_x86_feature_detected!("avx");
+    let stream = crate::prod_default!("VICTORY_RYZEN_PREP") && std::is_x86_feature_detected!("avx");
     #[cfg(not(target_arch = "x86_64"))]
     let stream = false;
     wide(copy_jobs(snaps, stream));
@@ -3797,7 +3805,8 @@ fn wc_no_back() -> bool {
 fn wc_no_back_min() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
-        std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) * 1024
+        let default_kb = if cfg!(test) { 0 } else { 1024 };
+        std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default_kb) * 1024
     })
 }
 
@@ -8869,7 +8878,10 @@ const WINDOW: u64 = 4 << 20;
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
-        let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let kb = std::env::var("VICTORY_WINDOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .or_else(|| (!cfg!(test) && std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v != "0")).then_some(1024));
         grid(kb)
     })
 }
@@ -8960,8 +8972,7 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// with a length in the same cell makes the whole cell's window, and the
 /// tail is that.
 fn tails() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_WINDOW_TAILS")
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,

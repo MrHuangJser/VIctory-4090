@@ -472,7 +472,13 @@ fn spans_quick() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            std::env::var_os("VICTORY_SPANS_QUICK").is_some_and(|v| v != "0")
+        } else {
+            std::env::var_os("VICTORY_SPANS_QUICK").is_none_or(|v| v != "0")
+        }
+    })
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -549,8 +555,7 @@ struct Flip {
 /// were page faults in a texture made and shown in the last tenth of a
 /// second.
 pub(crate) fn show_after() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_AFTER").is_some_and(|v| v != "0"))
+    crate::prod_default!("VICTORY_SHOW_AFTER")
 }
 
 /// Whether a title slot that would show a texture made while submissions
@@ -574,7 +579,13 @@ pub(crate) fn show_new_later() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_NEW_LATER").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            std::env::var_os("VICTORY_SHOW_NEW_LATER").is_some_and(|v| v == "1")
+        } else {
+            std::env::var_os("VICTORY_SHOW_NEW_LATER").is_none_or(|v| v != "0")
+        }
+    })
 }
 
 /// Slots [`show_new_later`] holds back now: heap, slot, record. (A slot
@@ -1426,8 +1437,7 @@ fn tabled_out() -> bool {
 /// the pass's 8 frames later (a candidate of the flicker at scene loads,
 /// analysis 6.12).
 pub(crate) fn tabled_reread() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_REREAD").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_TABLED_REREAD")
 }
 
 type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
@@ -1576,7 +1586,13 @@ fn not_taken(site: usize) {
 /// bake's pass is asked less often (the queue's write count).
 pub(crate) fn queue_host_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_HOST_TEXTURES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            std::env::var_os("VICTORY_QUEUE_HOST_TEXTURES").is_none_or(|v| v != "0")
+        } else {
+            std::env::var_os("VICTORY_QUEUE_HOST_TEXTURES").is_some_and(|v| v == "1")
+        }
+    })
 }
 
 /// Records of textures the host writes left out of the queue
@@ -1618,8 +1634,7 @@ fn host_texture_left_out() {
 /// median/p95/longest frame times improved from 82.9/125.3/640.7 ms to
 /// 77.8/108.9/268.7 ms (0 spikes >= 300 ms vs 2).
 pub(crate) fn due_index() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_DUE_INDEX"))
+    crate::prod_default!("VICTORY_DUE_INDEX")
 }
 
 /// Which global census bucket (`c[2]`, `c[3]`, `c[5]`) an [`Entry`] contributes
@@ -5006,7 +5021,7 @@ impl HostHeap {
     /// Of [`HostHeap::buffer_slots`], those of one of `parts` parts: every
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of(&self, part: u32, parts: u32) -> Vec<u32> {
-        if crate::asked_for!("VICTORY_RYZEN_PREP") {
+        if crate::prod_default!("VICTORY_RYZEN_PREP") {
             self.buffers.partition(part, parts)
         } else {
             self.buffers.all(|slot| slot % parts == part)

@@ -47,7 +47,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 50] = [
+const KEYED: [&str; 49] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -68,7 +68,6 @@ const KEYED: [&str; 50] = [
     "VICTORY_BVH_FENCES",
     "VICTORY_BVH_BOUNDS",
     "VICTORY_BVH_MISS",
-    "VICTORY_NAN_SCRUB",
     "VICTORY_MEMORY_NEAR",
     "VICTORY_MESH_LINK",
     "VICTORY_QUAD_DIVERGENT",
@@ -147,8 +146,9 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
-        // And the NaN scrub (`VICTORY_NAN_SCRUB=1`), only while it is on, as above.
-        if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
+        // And the NaN scrub (`VICTORY_NAN_SCRUB`), keyed semantically so unset
+        // (default on in production) and explicit `=1` share the same key.
+        if victory_shader::emit::nan_scrub() {
             bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
             bytes.push(0);
         }

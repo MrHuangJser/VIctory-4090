@@ -1572,8 +1572,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// steps done on the card, which is made after the asking was begun, are
 /// asked there.
 pub(crate) fn first() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_ASK_FIRST")
 }
 
 /// Persistent zero-allocation handoff slot between `victory-submit` and

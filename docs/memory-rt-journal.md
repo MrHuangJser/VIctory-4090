@@ -1579,6 +1579,37 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
   - `cargo test --workspace --locked`: **PASS — `2,147` tests passed, `0` regressions** (`victory` `55`, `victory-core` `28`, `victory-formats` `87`, `victory-game` `43`, `victory-gpu` `896`, `victory-hle` `418`, `victory-loader` `79`, `victory-pe` `36`, `victory-pipeline` `13`, `victory-shader` `486`, `xtask` `6` with only pre-existing untouched `frame_users.rs`).
   - `cargo xtask policy --staged`: **PASS (0 violations)**; `git diff Cargo.lock` empty.
 
+---
+
+## 2026-12-06 — `VICTORY_*` Env Consolidation, Built-In Production Defaults & Semantic Shader-Cache Keys
+
+### 1. Root-Cause Findings (Cache Instability & Env Bloat)
+- **Env var bloat**: `LauncherConfig::build_launch_env()` emitted `~95` `VICTORY_*` environment variables on every launch, including `38` unconditionally hardcoded runtime flags, `22` `submit_split` sub-switches, `5` `thin_lists` sub-switches, `4` `rebar_direct` sub-switches, and `13` variables already matching crate defaults.
+- **Shader/pipeline cache misses between `victory warm` and `victory launch`**:
+  - `VICTORY_NAN_SCRUB` appeared in raw `shader_cache::KEYED` (hashing raw `"1"` vs unset string presence) and defaulted to `false`, while `VICTORY_EARLY_DEPTH` defaulted to `false` and `VICTORY_FAST_FLOAT` defaulted to `0`. Running `victory warm --used` without manually duplicating those switches missed `100%` of the cache when launching from the GUI.
+  - `victory_shader::emit::translation_fingerprint()` hashed raw env values of all `SWITCHES`, including non-translation diagnostic/host-selection switches (`VICTORY_ADAPTER`, `VICTORY_WAVE_WHY`, `VICTORY_FOLD_DUMP`, `VICTORY_DESC_WHY`, `VICTORY_SHADER_CENSUS`, `VICTORY_HW_RT_WHY`, etc.), causing adapter selection or diagnostic flags to bust `translation_fingerprint()`.
+
+### 2. Implemented Changes
+- **Semantic shader defaults & stable fingerprints (`crates/victory-shader/src/emit/mod.rs`, `emit/lower.rs`, `crates/victory-gpu/src/shader_cache.rs`, `shader_cache/tests.rs`)**:
+  - Promoted `VICTORY_EARLY_DEPTH`, `VICTORY_NAN_SCRUB`, and `VICTORY_FAST_FLOAT` (`fast_float::DEFAULT_PROD = 188` / `0xbc`) to built-in production defaults (`#[cfg(not(test))]`, preserving strict-IEEE `0`/off defaults in `victory-shader` unit tests; still overridable via `=0` for Safe preset or debugging).
+  - Removed `"VICTORY_NAN_SCRUB"` from raw `shader_cache::KEYED` and keyed `shader_cache::build()` semantically on `victory_shader::emit::nan_scrub()`, matching `early_depth()` and `fast_float()`.
+  - Updated `translation_fingerprint()` to exclude diagnostic/adapter switches and hash `early_depth()`, `nan_scrub()`, `hw_rt()`, `fast_float()`, `loop_limit()`, `group_sync()`, and `shader_opt()` by resolved semantic value.
+  - Added `shader_cache::tests::semantic_defaults_and_diagnostics_do_not_bust_cache_or_fingerprint` verifying in child processes that unset vs explicit `NAN_SCRUB=1` / `EARLY_DEPTH=1` / `FAST_FLOAT=188` / `0xbc` and diagnostic/adapter switches all produce identical shader-cache keys and fingerprints while `=0` overrides produce distinct keys.
+- **Built-in production runtime defaults (`crates/victory-gpu/src/switch.rs`, `host.rs`, `shadow.rs`, `descriptor/host.rs`, `descriptor.rs`, `draw.rs`, `hwrt.rs`, `ambient.rs`, `cores.rs`, `host/card_steps.rs`, `texture/ahead.rs`, `texture.rs`, `pool.rs`, `heap_marks.rs`, `pipeline/known.rs`, `pipeline/make.rs`, `resource.rs`, `watch.rs`, `land.rs`, `list/thin.rs`, `crates/victory-hle/src/modules/xmem.rs`)**:
+  - Added `prod_default!` in `switch.rs` (`toggled!` in production, `asked_for!` in unit tests) and baked all proven permanent Section 6 and umbrella sub-switches (`RELAY_COPY`, `CARD_REHASH_RUNS`, `JOIN_COPIES`, `CARD_STEPS=2`, `CARD_BUFFERS_MIN_KB=64`, `INDIRECT_WINDOW`, `UPLOAD_AHEAD`, `SHOW_AFTER`, `TEXSPK_PASS_MS=8`, `PASSES_HOT=1`, `HELPER_PRIORITY=1`, `SOFT_VIEWS=1`, `RIPE_BLOCKS=0`, `TEXTURE_STAGE_MS=64`, `PRELUDE_UPLOADS`, `SHOW_NEW_LATER`, `TABLED_REREAD`, `QUEUE_HOST_TEXTURES=0`, `HEAP_SYNC_FIRST`, `SYNC_IN_PLACE`, `SPANS_QUICK`, `SYNC_FINE`, `HEAP_SYNC_AT_SUBMIT`, `PIPELINE_BOOK`, `PIPELINE_LOWEST=0`, `SLOT_EVICT`, `ALLOCATOR_TRIM`, `BUDGET_PACK`, `AMBIENT_SPECULAR=1`, `HW_RT_TUNE_FLAGS`, `THIN_COALESCE`, `JOIN_PARTS/LISTS` auto `24/128` under `THIN=1`, `OFF_LINE`, `ASK_FIRST`, `SUBMIT_CORE_ALONE`, `RYZEN_PREP`, `CLOSE_LEAN=2`, `DUE_INDEX`, `SWEEP_AHEAD`, `QUIET_WAITS`, `WAIT_SPIN=250`, `WAIT_RESIDENT=textures`, `LAND_SKIP`, `WINDOW_TAILS`, `SNAP_BESIDE`, `PLACED_FILLS`, `CARD_STEPS_JOIN=256`, `CARD_CPU_HEAP`, `PIPELINE_WAIT_MS=32`, `WINDOW_KB=1024`/`WINDOWS_BAR_MB=6144` under `WC_BAR`, `INDIRECT_BATCH` `3/2`, `WC_NO_BACK_MIN_KB=1024`) into clean overridable production defaults.
+- **Slimmed launcher environment (`crates/victory-core/src/launcher_config.rs`, `launcher_config/tests.rs`)**:
+  - Reduced `LauncherConfig::build_launch_env()` from `~95` emitted variables down to `~27` crisp user/preset switches (`-71%`, guarded by `env.len() <= 38` assertion in `launcher_config/tests.rs`), emitting `VICTORY_FAST_FLOAT=0` / `VICTORY_NAN_SCRUB=0` only when explicitly disabled (Safe preset or toggle off).
+
+### 3. Verification
+- `cargo test --locked -p victory-core`: **28 passed, 0 failed**.
+- `cargo test --locked -p victory-hle --lib -- xmem`: **50 passed, 0 failed**.
+- `cargo test --locked -p victory-gpu --lib`: **897 passed, 0 failed** (including `12/12` `shader_cache` tests and new `semantic_defaults_and_diagnostics_do_not_bust_cache_or_fingerprint`).
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo xtask policy --staged`: **PASS (0 violations)**; `git diff Cargo.lock` empty.
+- Note: live release binary overwrite (`target\release\victory.exe`) was deferred because the user had the GUI launcher + `preload` actively running; once closed, rebuild `cargo build --release --locked -p victory` to pick up the slimmed defaults and semantic cache keys.
+
+
 
 
 

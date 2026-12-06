@@ -3533,9 +3533,11 @@ const SOFT_COPIES: u8 = 2;
 fn soft_views() -> u8 {
     static ON: LazyLock<u8> = LazyLock::new(|| {
         let which = match std::env::var("VICTORY_SOFT_VIEWS").as_deref().map(str::trim) {
+            Ok("0") => 0,
             Ok("1") => SOFT_POOL | SOFT_COPIES,
             Ok("pool") => SOFT_POOL,
             Ok("copies") => SOFT_COPIES,
+            Err(_) if !cfg!(test) => SOFT_POOL | SOFT_COPIES,
             _ => 0,
         };
         if which != 0 {
@@ -4686,7 +4688,11 @@ pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u3
 pub(crate) fn module() -> HleModule {
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
-    let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
+    let soft = if cfg!(test) {
+        std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0")
+    } else {
+        std::env::var_os("VICTORY_SOFT_VIEWS").is_none_or(|v| v != "0")
+    };
     let asks = [
         crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
         crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },

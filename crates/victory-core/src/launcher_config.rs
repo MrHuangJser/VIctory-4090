@@ -668,10 +668,12 @@ impl LauncherConfig {
         }
 
         // 4. Ray tracing & lighting
+        // (`VICTORY_HW_RT_TUNE_FLAGS`, `VICTORY_AMBIENT_SPECULAR`, `VICTORY_NAN_SCRUB`,
+        // `VICTORY_EARLY_DEPTH`, and `VICTORY_FAST_FLOAT=188` are built-in production
+        // defaults so `victory warm` and `victory launch` share identical shader cache keys.)
         match self.rt_mode {
             RtMode::HwRt => {
                 set("VICTORY_HW_RT", "1");
-                set("VICTORY_HW_RT_TUNE_FLAGS", "1");
                 set("VICTORY_AMBIENT", "0");
             }
             RtMode::SwRt => {
@@ -688,14 +690,11 @@ impl LauncherConfig {
         if !self.ambient_air.trim().is_empty() {
             set("VICTORY_AMBIENT_AIR", self.ambient_air.trim());
         }
-        set("VICTORY_AMBIENT_SPECULAR", "1");
-        if self.water_light {
-            // default on in shaders; only emit explicit 0 when disabled
-        } else {
+        if !self.water_light {
             set("VICTORY_WATER_LIGHT", "0");
         }
-        if self.nan_scrub {
-            set("VICTORY_NAN_SCRUB", "1");
+        if !self.nan_scrub {
+            set("VICTORY_NAN_SCRUB", "0");
         }
 
         // 5. In-game performance HUD (launcher-only control; no F1/F2/F3 hotkeys)
@@ -709,101 +708,26 @@ impl LauncherConfig {
             }
         }
 
-        // 6. Core stable runtime defaults + engine tuning switches
-        set("VICTORY_RELAY", "2");
-        set("VICTORY_RELAY_COPY", "1");
-        set("VICTORY_WIDE_BACK", "1");
-        set("VICTORY_CARD_REHASH_RUNS", "1");
-        set("VICTORY_JOIN_COPIES", "1");
-        set("VICTORY_CARD_STEPS", "2");
-        set("VICTORY_CARD_BUFFERS_MIN_KB", "64");
-        set("VICTORY_INDIRECT_WINDOW", "1");
-        set("VICTORY_UPLOAD_AHEAD", "1");
-        set("VICTORY_SHOW_AFTER", "1");
-        set("VICTORY_MAP_THREADS", "1");
-        set("VICTORY_TEXSPK_PASS_MS", "8");
-        set("VICTORY_PASSES_HOT", "1");
-        set("VICTORY_HELPER_PRIORITY", "1");
-        set("VICTORY_SOFT_VIEWS", "1");
-        set("VICTORY_TEXTURE_POOL", "1");
-        set("VICTORY_RIPE_BLOCKS", "0");
-        set("VICTORY_TEXTURE_CATCHUP", "1");
-        set("VICTORY_TEXTURE_STAGE_MS", "64");
-        set("VICTORY_LEVELS_ON_DEMAND", "auto");
-        set("VICTORY_PRELUDE_UPLOADS", "1");
-        set("VICTORY_SHOW_NEW_LATER", "1");
-        set("VICTORY_POOL_SMALL", "1");
-        set("VICTORY_TABLED_REREAD", "1");
-        set("VICTORY_QUEUE_HOST_TEXTURES", "0");
-        set("VICTORY_HEAP_SYNC_FIRST", "1");
-        set("VICTORY_SYNC_IN_PLACE", "1");
-        set("VICTORY_SPANS_QUICK", "1");
-        set("VICTORY_SYNC_FINE", "1");
-        set("VICTORY_HEAP_SYNC_AT_SUBMIT", "1");
-        set("VICTORY_EARLY_DEPTH", "1");
-        set("VICTORY_PIPELINE_BOOK", "1");
-        set("VICTORY_PIPELINE_LOWEST", "0");
-        set("VICTORY_PIPELINE_SLOW", "0");
-        set("VICTORY_SLOT_EVICT", "1");
-        set("VICTORY_ALLOCATOR_TRIM", "1");
-        set("VICTORY_BUDGET_PACK", "1");
+        // 6. High-level engine tuning toggles (stable runtime defaults live in
+        // `victory-gpu` / `victory-hle` / `victory-shader` and remain overridable
+        // via `custom_env`).
         set("VICTORY_TITLE_FPS", "59");
-
-        if self.tuning.thin_lists {
-            set("VICTORY_THIN", "1");
-            set("VICTORY_THIN_THREADS", "8");
-            set("VICTORY_THIN_COALESCE", "1");
-            set("VICTORY_JOIN_PARTS", "24");
-            set("VICTORY_JOIN_LISTS", "128");
-        } else {
-            set("VICTORY_THIN", "0");
-            set("VICTORY_JOIN_PARTS", "8");
-        }
+        set("VICTORY_THIN", if self.tuning.thin_lists { "1" } else { "0" });
         if self.tuning.submit_split {
             set("VICTORY_SUBMIT_SPLIT", "1");
-            set("VICTORY_OFF_LINE", "1");
-            set("VICTORY_ASK_FIRST", "1");
-            set("VICTORY_SUBMIT_CORE_ALONE", "1");
-            // Post CPU-13A (`VICTORY_THIN` ~100 thread-ms/f, ~42% CCD1 util): keep
-            // the title 100% alone on CCD0's 5 V-Cache cores (`C0..C9`) and
-            // `victory-submit` on dedicated V-Cache core `C10`, moving all Rust
-            // helpers (`wide`/`wide-sub`/`land`/`relay`/`list`/`send`/`ask`) onto
-            // the 5.6 GHz worker CCD with prioritized scheduling.
             set("VICTORY_OFF_TITLE_CCD", "vcache_all");
             set("VICTORY_WIDE_THREADS", "6");
-            set("VICTORY_RYZEN_PREP", "1");
-            set("VICTORY_CLOSE_LEAN", "2");
-            set("VICTORY_DUE_INDEX", "1");
-            set("VICTORY_SWEEP_AHEAD", "1");
-            set("VICTORY_QUIET_WAITS", "1");
-            set("VICTORY_WAIT_SPIN", "250");
-            set("VICTORY_WAIT_RESIDENT", "textures");
-            set("VICTORY_LAND_SKIP", "1");
-            set("VICTORY_WINDOW_TAILS", "1");
-            set("VICTORY_SNAP_BESIDE", "1");
-            set("VICTORY_TABLE_SAME", "1");
-            set("VICTORY_PLACED_FILLS", "1");
-            set("VICTORY_CARD_STEPS_JOIN", "256");
-            set("VICTORY_CARD_CPU_HEAP", "1");
             set("VICTORY_PIPELINE_WORKERS", "6");
-            set("VICTORY_PIPELINE_WAIT_MS", "32");
         }
         if self.tuning.rebar_direct {
             set("VICTORY_SEND_BAR", "1");
             set("VICTORY_WC_BAR", "1");
-            set("VICTORY_WINDOW_KB", "1024");
-            set("VICTORY_WINDOWS_BAR_MB", "6144");
         }
         if self.tuning.narrow_barriers {
             set("VICTORY_NARROW_BARRIERS", "1");
-            set("VICTORY_NARROW_ACCESS", "1");
-            set("VICTORY_INDIRECT_BATCH", "3");
-        } else {
-            set("VICTORY_INDIRECT_BATCH", "2");
         }
         if self.tuning.shadow_file {
             set("VICTORY_SHADOW_FILE", "1");
-            set("VICTORY_SHADOW_VIEW_CACHE_MB", "0");
         }
         if self.tuning.leave_out_passes {
             set("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298");
@@ -813,18 +737,11 @@ impl LauncherConfig {
         }
         if self.tuning.wc_no_back {
             set("VICTORY_WC_NO_BACK", "1");
-            set("VICTORY_WC_NO_BACK_MIN_KB", "1024");
         }
-        if self.tuning.preset != PerfPreset::Safe {
-            // Exact spotless fast-float subset proven across a90c2/a91a/a91b/a118c3/a139a:
-            // LEGACY_SAFE(4) | LEGACY_ALL(8) | MINMAX_MED3(16) | F16_RTZ(32) | RCP_ARCP(128).
-            // LEGACY_ALL(8) drops DXIL instruction counts by 18-27% across float-heavy
-            // compute/pixel shaders (-2.0 to -2.8 ms GPU busy in a139a) with zero NaN
-            // blotches when paired with `VICTORY_NAN_SCRUB=1`.
-            // Excludes BINOP_SAFE/BINOP_FAST and FMAD(64), all of which let NVIDIA
-            // contract unfused mul+add into hardware FFMA and trigger 20x20 black
-            // NaN blotches on character skin/clothing shaders (proven in a122d/a123a).
-            set("VICTORY_FAST_FLOAT", "188");
+        if self.tuning.preset == PerfPreset::Safe {
+            // Production default is spotless `188` (`0xbc`); Safe preset reverts
+            // explicitly to strict IEEE (`0`).
+            set("VICTORY_FAST_FLOAT", "0");
         }
 
         // 7. User custom overrides always win last.

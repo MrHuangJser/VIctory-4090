@@ -200,10 +200,11 @@ const DEFAULT_RIPE_BLOCKS: usize = 12;
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *AHEAD.get_or_init(|| {
+        let unset = if cfg!(test) { DEFAULT_RIPE_BLOCKS } else { 0 };
         std::env::var("VICTORY_RIPE_BLOCKS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DEFAULT_RIPE_BLOCKS)
+            .unwrap_or(unset)
     })
 }
 

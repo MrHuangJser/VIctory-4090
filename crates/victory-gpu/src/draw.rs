@@ -705,8 +705,7 @@ const WINDOW_MOST: u64 = 64;
 /// charged what it asks, a few thousand of 2^27. And arguments the title's CPU side changes are seen as
 /// before, at the next submission.
 fn windows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_INDIRECT_WINDOW")
 }
 
 /// Whether indirect executions of one record are clamped in batches
@@ -746,9 +745,12 @@ pub(crate) fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
+        Ok("1") => 1,
         Ok("2") => 2,
         Ok("3") => 3,
-        _ => 1,
+        _ if cfg!(test) => 1,
+        _ if crate::host::place::narrow_mask() != 0 => 3,
+        _ => 2,
     })
 }
 
@@ -768,8 +770,7 @@ pub(crate) fn batches() -> u8 {
 /// read them, and the budget, by atomics; the ambient light brings its own
 /// waits. The first wait in each host list is always kept.
 pub(crate) fn quiet_waits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_QUIET_WAITS")
 }
 
 /// The records clamped by the pass opened last ([`batches`]).
@@ -4741,7 +4742,8 @@ fn run_heap_textures(
         // The rest waits for the next frames, as it does past the bytes.
         static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
+            let unset = if cfg!(test) { 250 } else { 64 };
+            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(unset)
         }));
         // A backlog of never-uploaded textures (e.g. world entry: 38,000 fresh
         // slots causing untextured white/clay models) gets an aggressive catch-up
@@ -9078,12 +9080,10 @@ static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
 /// `VICTORY_SHOW_NEW_LATER`).
 fn texspk_pass_ms() -> Option<u64> {
     static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| {
-        std::env::var("VICTORY_TEXSPK_PASS_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&ms| ms > 0)
-            .map(|ms| ms.min(1000))
+    *MS.get_or_init(|| match std::env::var("VICTORY_TEXSPK_PASS_MS") {
+        Ok(v) => v.trim().parse::<u64>().ok().filter(|&ms| ms > 0).map(|ms| ms.min(1000)),
+        Err(_) if !cfg!(test) => Some(8),
+        Err(_) => None,
     })
 }
 

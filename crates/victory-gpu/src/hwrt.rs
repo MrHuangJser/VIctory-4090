@@ -378,7 +378,7 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
 /// static BLASes & TLASes, `PREFER_FAST_BUILD` on dynamic updatable BLASes).
 /// Off by default; `VICTORY_HW_RT_TUNE_FLAGS=1` opts in for A/B testing.
 fn tune_flags_enabled() -> bool {
-    crate::asked_for!("VICTORY_HW_RT_TUNE_FLAGS")
+    crate::prod_default!("VICTORY_HW_RT_TUNE_FLAGS")
 }
 
 /// Pure helper for [`pc_build_flags`] so flag-tuning parity can be unit tested.

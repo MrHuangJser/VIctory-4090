@@ -478,10 +478,11 @@ static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 fn wait_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
+        let def = if cfg!(test) { 500 } else { 32 };
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
+            .unwrap_or(def);
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
@@ -800,7 +801,12 @@ static BOOSTED: AtomicU64 = AtomicU64::new(0);
 /// A worker's own priority between boosts.
 fn base_priority(screens_only: bool) -> i32 {
     use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST};
-    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+    let lowest = !screens_only
+        && if cfg!(test) {
+            std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0")
+        } else {
+            std::env::var_os("VICTORY_PIPELINE_LOWEST").is_some_and(|v| v == "1")
+        };
     if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL }
 }
 

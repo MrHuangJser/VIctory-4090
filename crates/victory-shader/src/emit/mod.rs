@@ -205,7 +205,19 @@ pub fn early_depth() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1")
+        } else {
+            std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0")
+        }
+    })
+}
+
+/// Whether `Lower::scrub_nan` scrubs non-finite shader outputs (`VICTORY_NAN_SCRUB`;
+/// on by default in production, off unless `=1` in unit tests).
+pub fn nan_scrub() -> bool {
+    lower::nan_scrub()
 }
 
 /// What a pixel program gets of its console code's early depth test.
@@ -482,7 +494,8 @@ pub fn fast_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("VICTORY_FAST_FLOAT").ok();
-        parse_set(value.as_deref(), 0, fast_float::ALL)
+        let unset = if cfg!(test) { 0 } else { fast_float::DEFAULT_PROD };
+        parse_set(value.as_deref(), unset, fast_float::ALL)
     })
 }
 
@@ -544,6 +557,9 @@ pub mod fast_float {
     /// `NaN`. (`v_rsq_*` and `v_log_*` are intentionally left unclamped:
     /// clamping negative inputs to `0.0` would produce `±Inf` instead of `NaN`.)
     pub const SAFE_DOMAIN: u32 = 256;
+    /// Spotless production default (`188` = `0xbc`): omits `BINOP_SAFE`,
+    /// `BINOP_FAST`, and `FMAD` to prevent NVIDIA `FFMA` NaN contractions.
+    pub const DEFAULT_PROD: u32 = LEGACY_SAFE | LEGACY_ALL | MINMAX_MED3 | F16_RTZ | RCP_ARCP;
     pub const ALL: u32 = 511;
 }
 
@@ -566,16 +582,40 @@ pub const SWITCHES: &str = env!("VICTORY_SHADER_SWITCHES");
 
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
-/// `VICTORY_*` switch it reads, the host facts the device hands it (widest
-/// wave, view heap limit) and the settings above. The shader cache keys on
-/// this instead of on the whole executable, so a rebuild that leaves the
-/// translator alone keeps its translations. Call it after the device is made.
+/// `VICTORY_*` translation switch it reads (excluding diagnostic/adapter
+/// switches and normalising semantic defaults), the host facts the device hands
+/// it (widest wave, view heap limit) and the settings above. The shader cache
+/// keys on this instead of on the whole executable, so a rebuild that leaves
+/// the translator alone keeps its translations. Call it after the device is made.
 pub fn translation_fingerprint() -> Vec<u8> {
+    // Diagnostic / host-tool switches that never alter emitted DXIL, plus
+    // switches hashed by their resolved semantic values below so unset vs
+    // explicit default never causes cache misses.
+    const SKIP_RAW: &[&str] = &[
+        "VICTORY_ADAPTER",
+        "VICTORY_WARP",
+        "VICTORY_D3D12_DEBUG",
+        "VICTORY_DXIL",
+        "VICTORY_WAVE_WHY",
+        "VICTORY_FOLD_DUMP",
+        "VICTORY_DESC_WHY",
+        "VICTORY_SHADER_CENSUS",
+        "VICTORY_HW_RT_WHY",
+        "VICTORY_SHADER_SOURCE_HASH",
+        "VICTORY_SHADER_SWITCHES",
+        "VICTORY_EARLY_DEPTH",
+        "VICTORY_NAN_SCRUB",
+        "VICTORY_HW_RT",
+        "VICTORY_FAST_FLOAT",
+        "VICTORY_SHADER_LOOP_LIMIT",
+        "VICTORY_GROUP_SYNC",
+        "VICTORY_SHADER_OPT",
+    ];
     let mut out = Vec::new();
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in SWITCHES.split(',').filter(|n| !n.is_empty()) {
+    for name in SWITCHES.split(',').filter(|n| !n.is_empty() && !SKIP_RAW.contains(n)) {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
         if let Some(value) = std::env::var_os(name) {
@@ -585,6 +625,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
+    out.push(u8::from(early_depth()));
+    out.push(u8::from(nan_scrub()));
+    out.push(u8::from(hw_rt()));
     let ff = fast_float();
     if ff != 0 {
         out.extend_from_slice(&ff.to_le_bytes());

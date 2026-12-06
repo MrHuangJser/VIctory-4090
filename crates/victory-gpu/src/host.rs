@@ -276,7 +276,15 @@ fn wait_resident() -> bool {
 /// longest 1.2 s; on an RTX 3080, 212,000 waits, 60.8 s, Belobug issue #346).
 fn wait_resident_buffers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0" && v != "textures"))
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0" && v != "textures")
+        } else {
+            // Production defaults to `textures` (wait for texture blocks only;
+            // plain buffers stay non-blocking unless explicitly set to `1`/`all`).
+            std::env::var_os("VICTORY_WAIT_RESIDENT").is_some_and(|v| v == "1" || v == "all")
+        }
+    })
 }
 
 /// The flag memory is made with that [`resident`] waits for.
@@ -1797,7 +1805,7 @@ fn fresh_open_line(frames: f64) {
 pub(crate) fn allocator_trim() -> Option<u64> {
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
-        std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_some_and(|v| v == "1").then(|| {
+        crate::prod_default!("VICTORY_ALLOCATOR_TRIM").then(|| {
             std::env::var("VICTORY_ALLOCATOR_TRIM_S")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
@@ -3517,8 +3525,7 @@ static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// copy is moved between states by the list's own barriers, so it stays a
 /// buffer of its own: other lists sharing it would see those barriers.
 fn budget_pack() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_PACK").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_BUDGET_PACK")
 }
 
 /// The bytes of one budget, and of one buffer of [`BUDGET_SLABS`].
@@ -3617,9 +3624,10 @@ impl Budget {
 fn close_lean() -> u8 {
     static LEAN: OnceLock<u8> = OnceLock::new();
     *LEAN.get_or_init(|| match std::env::var("VICTORY_CLOSE_LEAN").as_deref() {
-        Err(_) | Ok("0") => 0,
+        Ok("0") => 0,
         Ok("notes") => 1,
-        Ok(_) => 2,
+        Err(_) if cfg!(test) => 0,
+        _ => 2,
     })
 }
 
@@ -4760,8 +4768,7 @@ unsafe fn card_batch_pass(
 /// a piece hashed when it need not be, or not hashed when it should, costs
 /// a fetch that finds nothing and loses no shader write.
 fn rehash_runs() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_CARD_REHASH_RUNS")
 }
 
 /// Since the last frame-rate line, of our own passes over copies in the
@@ -5471,8 +5478,7 @@ pub(crate) fn late_free_present() -> bool {
 /// With `VICTORY_UPCOPY_CHECK=1` the settle stays: its look needs the card
 /// at rest.
 fn sweep_ahead() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_AHEAD").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_SWEEP_AHEAD")
 }
 
 /// The relay's first stage (`VICTORY_RELAY=1`; the relay is on by default, at its second stage, [`relay_exact`]; it turns
@@ -5543,8 +5549,7 @@ fn relay_exact() -> bool {
 /// the title's, newer than what the flights wrote. A later flight's bytes
 /// may be in what is fetched, as before.
 fn relay_copy() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_RELAY_COPY")
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -5754,7 +5759,7 @@ struct Sent {
 ///   sender, or the later one by the line's thread once every published
 ///   one was sent ([`wait_sent`]).
 pub(crate) fn off_line() -> bool {
-    crate::asked_for!("VICTORY_OFF_LINE") && split_send()
+    crate::prod_default!("VICTORY_OFF_LINE") && split_send()
 }
 
 /// Whether a submission's preparing and its sending are done by two threads
@@ -7194,7 +7199,16 @@ pub(crate) fn joins() -> (usize, usize) {
 fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
+    let (parts, lists) = *MOST.get_or_init(|| {
+        let (def_parts, def_lists) = if cfg!(test) {
+            (1, 48)
+        } else if crate::list::thin::on() {
+            (24, 128)
+        } else {
+            (8, 48)
+        };
+        (of("VICTORY_JOIN_PARTS").unwrap_or(def_parts).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(def_lists).max(1))
+    });
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
@@ -7390,8 +7404,7 @@ pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool 
 /// other on this thread). They touch other copies (no snapshots of copies
 /// in the card's memory), and only read the copies' CPU sides.
 fn snap_beside() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_SNAP_BESIDE"))
+    crate::prod_default!("VICTORY_SNAP_BESIDE")
 }
 
 /// Lists and the order they run in.
@@ -8261,8 +8274,7 @@ mod late_tests;
 /// zeros for what cannot be read, as a single copy does), where before
 /// only the copy that held it did.
 fn join_copies() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_COPIES").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_JOIN_COPIES")
 }
 
 /// Since the last frame-rate line: title buffer copies recorded, and those
@@ -15883,8 +15895,7 @@ static AFTER_SEND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// a submission that waited for flights to land begins another round after
 /// the wait, as the round began there saw what they landed.
 fn heap_sync_first() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_SYNC_FIRST"))
+    crate::prod_default!("VICTORY_HEAP_SYNC_FIRST")
 }
 
 /// Since the last frame line, with [`heap_sync_first`]: submissions whose

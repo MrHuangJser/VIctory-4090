@@ -126,11 +126,18 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
 }
 
-/// `VICTORY_NAN_SCRUB=1` (off by default): see `Lower::scrub_nan`. Ported
-/// from rorodev6's victory-nvidia-megafork.
+/// `VICTORY_NAN_SCRUB` (on by default in production; off in unit tests unless
+/// `=1`, overridable via `=0`): see `Lower::scrub_nan`. Ported from rorodev6's
+/// victory-nvidia-megafork.
 pub(crate) fn nan_scrub() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1")
+        } else {
+            std::env::var_os("VICTORY_NAN_SCRUB").is_none_or(|v| v != "0")
+        }
+    })
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
