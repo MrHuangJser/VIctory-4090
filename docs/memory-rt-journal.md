@@ -1438,6 +1438,45 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - **Dual Visual QA (`a154b-gpu6b-nomega`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across opening marina (`0.30 s..11.50 s`, 100% textured green shoreline foliage/boats from `t=0.30 s`), walk storyboard (`34.4 s..45.5 s`, `0` character NaN blotches, clean RT shadows/reflections/birds), and stationary flicker strip (`0` dropouts, `0` errors).
 - **Next Major Attack (`CPU-12I` + `GPU-6C` Telemetry-Driven Breakthrough)**: Current `~34.5 ms` frames still sit at `gpu_busy ~ 21.5 ms` + `nothing of ours queued ~ 9.5 ms` (`4.5 ms` during `cpu_submit_ms = 19.7 ms` where `refreshes_ms = 9.7 ms` + `5.0 ms` outside submit!). Next: run one combined diagnostic pass (`VICTORY_PROF_REFRESH=1,VICTORY_CARD_METER_PIPELINES=1`) to expose (1) exact `FRONT wide` / `SPLIT[0]` / `SPLIT[1]` CPU submit bottlenecks and (2) exact post-`GPU-6B` per-pipeline + `hwrt_blas`/`hwrt_tlas` GPU ms so we can simultaneously smash `cpu_submit_ms` (`19.7 -> <= 12–14 ms`), eliminate the `9.5 ms` GPU idle gap, and cut `gpu_busy_ms` (`21.5 -> <= 16–18 ms`).
 
+---
+
+## 2026-12-06 — `CPU-13A`: Cross-List `SharedRootSrvs`, 64-Byte `ListView`, Persistent `cbv_made`, `LOOSE_DM=2048` & Sound `VICTORY_TABLE_SAME`
+
+### 1. Root-Cause X-Ray & Eliminated Hypotheses (`a155a`, `a156a/b`, `a157a`)
+- **Reverted `CPU-12I` draft (`a156a` / `a156b`)**:
+  - Lowering `ahead_gap` from `1024 KiB` to `256 KiB` (`a156a`) doubled `ask_more` (`2.0 -> 5.0/f`) and pushed non-carded buffers out of `ahead_snap`, regressing `SPLIT[1]` (`+0.8 ms`) and `ask` (`+0.4 ms`).
+  - Replacing Zen 4 ERMS `rep movsb` in `victory_safe_copy` with plain AVX2 `vmovdqu` regressed `SPLIT[1]` (`2.61 -> 3.00 ms`) due to RFO cache-line traffic on cold CCD1 `CROSS_RING` / `CardCpu::File` DRAM, while 4 MiB stripe-splitting in `refresh_front` only saved `-0.20 ms` because `refresh_front` is serialized on Windows `VirtualProtect` (`pcov = 6.5 ms`, `prot = 2.9 ms`, `hot = 341` aliases/f). Reverted cleanly to `58b717cd`.
+- **Full `VICTORY_THIN` + `VICTORY_PROF_TABLES=1` X-ray (`a157a`)**:
+  - Exposed `VICTORY_THIN` (`8` `victory-list-*` threads) at `115–151 thread-ms/f`: `bind_tables = 78.3–98.0 ms`, `bind_roots.rsrv = 9.5–19.1 ms` (`find = 2.3–11.7 ms`, `raw = 4.7–5.8 ms`), `tables.direct = 6.6–8.5 ms` (`67K` entries/f with `VICTORY_TABLE_SAME` left off by default), `cbv_other = 5.6–6.2 ms` (`cbv_made` wiped + `PENDING_TABLE_COPIES` flushed on every `recording` change ~210×/f), `ListViews::entries` striding across `~152 B` structs (~40+ MiB across 8 threads, overflowing CCD1's 32 MiB L3), and `shadow::LOOSE_DM = 256` thrashing on `5.35 GiB` (`~1,337`) active 4 MiB loose mesh windows.
+- **1-Frame Dropout Caught & Fixed via Dual Visual QA (`a158a` -> `a158b`)**:
+  - Initial `a158a` (`fps_avg = 30.00`, `ft_p50 = 33.42 ms`, `VICTORY_THIN = 94–106 ms`) passed marina/storyboard/stationary checks, but mandatory canopy ROI peak inspection (`ABA1=12.75` at `t=39.08 s`) caught a 1-frame foliage+building dropout.
+  - Root cause: enabling `VICTORY_TABLE_SAME=1` cached `ResourceType::Uav` entries under `declare_once` (`SAME_ENTRIES`), skipping `shadow.shader_writes` -> `HostList::note_pending_write` on a second UAV write in the same command list when `commit_in_list_writes` had not bumped `list.epoch()`, breaking inline `cross::record_same_list_sync`. The same latent gap existed in `ListView::ready_uav` for `buf_writes == true`, and `SAME_BUF_ENTRIES` gated on `!is_texture_view` rather than strict `is_buffer_srv_view`.
+  - Fixing all three (`cache_ok = same_on && u.kind != ResourceType::Uav`, strict `is_buffer_srv_view(view)` for `bseen`, `!bw` guard on `ListView::ready_uav`, plus `bound_psos_gen == list.reset_gen()` for cut lists) eliminated all dropouts in `a158b` (`canopy_max_score = 4.35`, `canopy_ge_5_0 = 0`, `canopy_ge_10_0 = 0`).
+
+### 2. Implemented Changes
+- **`crates/victory-gpu/src/shadow.rs`**:
+  - Raised `LOOSE_DM` from `256` to `2048` (8 GiB loose-window O(1) direct-mapped coverage) and exposed `generations()` and `note_loose_root_use()` for `SharedRootSrvs`.
+- **`crates/victory-gpu/src/descriptor/host.rs`**:
+  - Added `HostHeap::shared_root_srvs` (`VICTORY_SHARED_ROOT_SRV`, default on via `toggled!`) + `shared_null_raw`: 16-shard cross-list, cross-frame persistent dynamic slot cache for read-only bounded root SRVs with lock-free `TLS_SHARED_ROOT_SRVS` mirror, `(bgen, lgen)` revalidation, `note_loose_root_use`, synchronous descriptor publication before sharing, and 2-stage draining (`+2` frames) + GPU submission retirement quarantine (`finished >= started`) capped at `32,768` slots.
+  - Packed `ListView` with boxed out-of-line `ListViewCold` (only for `< 5%` non-buffer-SRV entries) and `NonZeroU32` slot niche so `size_of::<Option<ListView>>() == 64` (compile-time asserted), shrinking `ListViews::entries` by ~2.4× into CCD1 L3.
+  - Kept `ListViews::cbv_made` persistent across command-list recordings (`CBV_SLOTS = 16,384`, tracking `(slot, res_raw, pinned)`), eliminating ~210 per-frame `PENDING_TABLE_COPIES` flushes and redundant `CreateConstantBufferView` calls.
+  - Exposed `is_buffer_srv_view` (`pub(crate)`).
+- **`crates/victory-gpu/src/draw.rs`**:
+  - Wired `State::root_srv_table` to `HostHeap::with_shared_root_srv` + per-list `shared_root_ready` (with tight-heap `prune_shared_root_srvs(force=true)` in `alloc_dynamic_raw`).
+  - Enabled `VICTORY_TABLE_SAME` by default (`toggled!`) strictly for non-UAV entries (`u.kind != ResourceType::Uav`) and strict `is_buffer_srv_view` in `SAME_BUF_ENTRIES`; added `!bw` guard on `ListView::ready_uav` so buffer-writing UAVs always invoke `note_pending_write`.
+  - Added `reset_gen`-scoped `State::bound_psos` to skip repeat `HostList::bind_pipeline` mutex locks, and replaced 128-bit multiply in `RecordHash::add` with 64-bit FxHash mixing.
+
+### 3. Visible Recorded Verification (`a158a` / `a158b` vs `a154b`, Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, Marina + 10 s Walk, 60 fps GPU NVENC + HUD)
+| Run | Configuration | `VICTORY_THIN` (thread-ms/f) | Walk FPS (`min / max`) | `ft_p50 / p95 / p99` (ms) | `cpu_submit` / `refreshes` | `gpu_busy` / `util` | `mem_peak` / `vram` | Visual QA |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `a154b` | `GPU-6B` baseline (`58b717cd`) | `111.8–130.9 ms` | `28.96` (`27.1 / 31.7`) | `34.99 / 50.23 / 53.39` | `19.70 / 9.77 ms` | `22.48` / `64.3%` | `28,271 / 15,648 MB` | PASS (`canopy_ge_10=0`) |
+| `a158a` | `CPU-13A` draft (UAV cache bug) | `94.0–106.1 ms` | `30.00` (`26.1 / 32.0`) | `33.42 / 55.69 / 59.36` | `19.25 / 8.76 ms` | `21.18` / `63.7%` | `27,655 / 15,967 MB` | FAIL (`t=39.08 s` 1-frame dropout caught by peak #1) |
+| **`a158b`** | **`CPU-13A` fixed (`PROF=0`)** | **`99.9–106.4 ms` (`-15%`)** | `28.28` (`25.6 / 29.3`, stat `31.5`; last-sec traffic spike `24.6 ms` GPU) | `37.15 / 57.27 / 61.35` | `19.93 / 9.53 ms` | `22.07` / `59.7%` | **`27,232 / 15,410 MB` (`-1.0 GiB` RAM)** | **PASS** (`unique=1072, canopy_max=4.35, >=5:0, >=10:0`, `0` errors) |
+
+- **Dual Visual QA (`a158b-cpu13a-fix`)**: Parent `read_file` + persistent `flash` Visual QA subagent independently signed off **PASS** across opening marina (`0.30 s..11.50 s`, textured from `t=0.30 s`, `0` white clay), walk storyboard (`34.4 s..45.7 s`, `0` character NaN blotches, CCD1 bars dropped to `~40–45%`), and stationary strip (`canopy_max_score = 4.35`, `canopy_ge_5_0 = 0`, `canopy_ge_10_0 = 0`).
+- **Key Architectural Finding from `a158b` HUD + Log**: Cutting CCD1 utilization from `~75%` down to `~42%` exposed that **neither `victory-submit` (`C10 = 58%`) nor CCD1 (`42%`) nor the RTX 4090 D (`61%`) is saturated** — instead, `C8/C9` on CCD0 (`title_ccd = 0x3ff`) is pegged at `85–94%` while `the card's clock` shows `10.6–11.0 ms` idle (`4.4–5.0 ms` during submit, `6.2–6.6 ms` outside submit) and `victory-submit` spends `19.3 ms` (`refreshes = 8.9 ms` with `VirtualProtect` `pcov = 6.5 ms` + `put_under_writes = 3.4 ms` + `ask = 3.3 ms`) while `victory-send` works `7–9 ms`. Next: attack `VirtualProtect` (`pcov` + `put_under_writes` + title VEH write faults on CCD0!) and `GPU-6C` (`gpu_busy_ms 21 -> <= 16–18 ms`).
+
+
 
 
 

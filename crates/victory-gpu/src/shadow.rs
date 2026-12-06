@@ -9218,16 +9218,16 @@ fn buf_dm_slot(address: u64) -> usize {
 
 /// Direct-mapped per-thread cache of exact validity intervals inside
 /// [`TlsLooseSnap::snap`] indexed by 4 MiB cell (`address >> 22`). Covers up
-/// to 1 GiB of active loose mesh windows in O(1) without a linear MRU scan
-/// (previously `HOT_LOOSE = 16` thrashed on 100+ streamed mesh windows,
-/// forcing `root_srv_table` and cold `ListViews` lookups into dual binary
-/// searches).
-const LOOSE_DM: usize = 256;
+/// to 8 GiB of active loose mesh windows in O(1) without a linear MRU scan
+/// (previously `HOT_LOOSE = 16` and `LOOSE_DM = 256` thrashed on 5+ GiB /
+/// 1,300+ active streamed mesh windows, forcing `root_srv_table` and cold
+/// `ListViews` lookups into dual binary searches).
+const LOOSE_DM: usize = 2048;
 
 #[inline]
 fn loose_dm_slot(address: u64) -> usize {
     let cell = address >> 22;
-    ((cell ^ (cell >> 8)) as usize) & (LOOSE_DM - 1)
+    ((cell ^ (cell >> 11)) as usize) & (LOOSE_DM - 1)
 }
 
 #[derive(Clone, Copy)]
@@ -9511,6 +9511,18 @@ fn snap_loose_find(
         is_fine,
     )?;
     Some(&snap[idx])
+}
+
+#[inline]
+pub(crate) fn generations() -> (u64, u64) {
+    (load_changed(&BUFFERS_CHANGED), load_changed(&LOOSE_CHANGED))
+}
+
+#[inline]
+pub(crate) fn note_loose_root_use(shadow: &Shadow, address: u64) {
+    if shadow.window {
+        note_loose_use(shadow, address, address.saturating_add(1), true);
+    }
 }
 
 #[inline]

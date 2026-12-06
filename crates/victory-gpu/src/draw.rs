@@ -983,6 +983,21 @@ pub(crate) struct State {
         RootSlot,
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
+    /// Per-list readiness cache for cross-list persistent shared root SRV slots
+    /// (`HostHeap::with_shared_root_srv`): `(title_heap, addr | biased<<63) -> (slot, write_epoch)`.
+    shared_root_ready: std::collections::HashMap<
+        (usize, u64),
+        (u32, u64),
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    /// Host PSO raw pointers already bound and kept on this list since the last
+    /// `reset()` / `list::cut`, keyed by `bound_psos_gen == list.reset_gen()`,
+    /// eliding repeat `HostList::bind_pipeline` mutex acquisitions.
+    bound_psos: std::collections::HashSet<
+        usize,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    bound_psos_gen: u64,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<
         (usize, u64),
@@ -1130,8 +1145,10 @@ impl State {
             }
             return host.dynamic(n).or_else(|| {
                 TLS_DYNAMIC_SLAB.with(|cell| cell.borrow_mut().release());
+                host.prune_shared_root_srvs(crate::frame::current(), true);
                 host.dynamic(n).or_else(|| {
                     crate::host::settle_for_fence();
+                    host.prune_shared_root_srvs(crate::frame::current(), true);
                     host.dynamic(n)
                 })
             });
@@ -1155,8 +1172,12 @@ impl State {
             }
         }
         host.dynamic(n).or_else(|| {
-            crate::host::settle_for_fence();
-            host.dynamic(n)
+            host.prune_shared_root_srvs(crate::frame::current(), true);
+            host.dynamic(n).or_else(|| {
+                crate::host::settle_for_fence();
+                host.prune_shared_root_srvs(crate::frame::current(), true);
+                host.dynamic(n)
+            })
         })
     }
 
@@ -1231,6 +1252,7 @@ impl State {
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
+        self.shared_root_ready.clear();
         self.root_uav_slots.clear();
         self.root_view_cache.clear();
         self.tables_gone = true;
@@ -2312,6 +2334,9 @@ impl State {
         self.host_depth_bounds_set = false;
         self.fresh_tables.clear();
         self.root_srv_slots.clear();
+        self.shared_root_ready.clear();
+        self.bound_psos.clear();
+        self.bound_psos_gen = 0;
         self.root_uav_slots.clear();
         self.root_view_cache.clear();
         self.bound_view_heap = None;
@@ -3282,15 +3307,23 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso_raw = p.pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_pipeline = pso_raw;
             if p.mesh {
                 list.mesh_bound();
             }
             // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, &p.pso, &p.root);
+            let rgen = list.reset_gen();
+            if self.bound_psos_gen != rgen {
+                self.bound_psos.clear();
+                self.bound_psos_gen = rgen;
+            }
+            if self.bound_psos.insert(pso_raw) || crate::cardmeter::pipelines() {
+                list.bind_pipeline(&p.name, &p.pso, &p.root);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("bind.heaps_root_pso", &mut mark);
@@ -3713,6 +3746,27 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
+        if crate::descriptor::host::shared_root_srv_enabled() {
+            let cur = list.write_epoch();
+            if let Some(&(slot, ready_epoch)) = self.shared_root_ready.get(&key)
+                && ready_epoch == cur
+            {
+                let handle = host.gpu_handle(slot);
+                self.set_root_table(&list.list, compute, param, handle);
+                return true;
+            }
+            if let Some(slot) = host.with_shared_root_srv(address, biased, |slot, shadow| {
+                if let Some((a, s)) = address.zip(shadow) {
+                    s.refresh(list, a, s.left(a));
+                }
+                slot
+            }) {
+                self.shared_root_ready.insert(key, (slot, cur));
+                let handle = host.gpu_handle(slot);
+                self.set_root_table(&list.list, compute, param, handle);
+                return true;
+            }
+        }
         let index = if let Some(entry) = self.root_srv_slots.get_mut(&key) {
             // As for root descriptors (`root_view`): all that is left of the
             // buffer is brought up to date. The first 1 MiB only left what lay
@@ -6555,7 +6609,12 @@ impl State {
                         let buf_writes = stores_on && written.writes_used_buffer(used_idx);
                         let img_writes = img_stores_on && written.writes_used_image(used_idx);
                         let depth_before = TESTED_DEPTH.get();
-                        let cache_ok = same_on && (u.kind != ResourceType::Uav || declare_once);
+                        // Never cache UAV entries: repeated buffer UAV writes in
+                        // the same command list must always invoke
+                        // `shadow.shader_writes` -> `list.note_pending_write` so
+                        // `commit_in_list_writes` invalidates any aliasing shadow
+                        // refreshed between two dispatches.
+                        let cache_ok = same_on && u.kind != ResourceType::Uav;
                         let desc_key: Option<u64> = cache_ok
                             .then(|| crate::descriptor::record_at(handle))
                             .flatten()
@@ -6586,7 +6645,7 @@ impl State {
                             }
                             let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((depth_before.0, false));
-                            if let Some(is_tex) = host.mirror_with(index, handle, true, |view| {
+                            if let Some(is_buf_srv) = host.mirror_with(index, handle, true, |view| {
                                 readable_uav(list, u.kind, view, buf_writes, img_writes);
                                 let is_tex = crate::descriptor::host::is_texture_view(view);
                                 if is_tex {
@@ -6594,14 +6653,15 @@ impl State {
                                 } else {
                                     host.slot_tabled(index);
                                 }
-                                is_tex
+                                u.kind == ResourceType::Srv
+                                    && crate::descriptor::host::is_buffer_srv_view(view)
                             }) {
                                 cur_epoch = read_ready_epoch();
                                 cur_w_epoch = read_write_ready_epoch();
                                 let depth = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
                                 if !crate::residency::take_staging_deferred() {
-                                    if !is_tex && u.kind == ResourceType::Srv {
+                                    if is_buf_srv {
                                         if *bat != cur_w_epoch {
                                             *bat = cur_w_epoch;
                                             bseen.clear();
@@ -6790,35 +6850,43 @@ impl State {
                             };
                             if let Some(words) = rec
                                 && lookup
-                                    .with_entry(words, |view, buf_copy, listed| {
-                                        let Some(kind) = kind.or(listed.kind) else {
+                                    .with_entry(words, |listed| {
+                                        let Some(kind) = kind.or_else(|| listed.kind()) else {
                                             return;
                                         };
-                                        let tested = TESTED_DEPTH.get();
                                         if kind == ResourceType::Srv
-                                            && listed.is_buffer_srv
-                                            && listed.ready_buf == cur_write_epoch
+                                            && listed.is_buffer_srv()
+                                            && listed.ready_buf() == cur_write_epoch
                                         {
                                             return;
                                         }
-                                        if kind == ResourceType::Srv
-                                            && listed.ready.0 == cur_ready_epoch
-                                            && listed.ready.1 == tested.0
-                                        {
-                                            if listed.ready.2 {
-                                                TESTED_DEPTH.set((tested.0, true));
+                                        let tested = TESTED_DEPTH.get();
+                                        if kind == ResourceType::Srv {
+                                            let r = listed.ready();
+                                            if r.0 == cur_ready_epoch && r.1 == tested.0 {
+                                                if r.2 {
+                                                    TESTED_DEPTH.set((tested.0, true));
+                                                }
+                                                return;
                                             }
-                                            return;
                                         }
                                         if kind == ResourceType::Uav
                                             && declare_once
-                                            && listed.ready_uav == (cur_ready_epoch, bw, iw)
+                                            && !bw
+                                            && listed.ready_uav() == (cur_ready_epoch, bw, iw)
                                         {
                                             return;
                                         }
                                         let _ = crate::residency::take_staging_deferred();
                                         TESTED_DEPTH.set((tested.0, false));
-                                        readable_listed_uav(list, kind, view, buf_copy, bw, iw);
+                                        readable_listed_uav(
+                                            list,
+                                            kind,
+                                            listed.view_ref(),
+                                            listed.buf_copy_ref(),
+                                            bw,
+                                            iw,
+                                        );
                                         cur_ready_epoch = read_ready_epoch();
                                         cur_write_epoch = list.write_epoch();
                                         if use_buf_epoch {
@@ -6829,12 +6897,12 @@ impl State {
                                         let deferred = crate::residency::take_staging_deferred();
                                         any_deferred |= deferred;
                                         if !deferred {
-                                            if kind == ResourceType::Srv && listed.is_buffer_srv {
-                                                listed.ready_buf = cur_write_epoch;
+                                            if kind == ResourceType::Srv && listed.is_buffer_srv() {
+                                                listed.set_ready_buf(cur_write_epoch);
                                             } else if kind == ResourceType::Srv {
-                                                listed.ready = (cur_ready_epoch, tested.0, d);
+                                                listed.set_ready((cur_ready_epoch, tested.0, d));
                                             } else if kind == ResourceType::Uav && declare_once {
-                                                listed.ready_uav = (cur_ready_epoch, bw, iw);
+                                                listed.set_ready_uav((cur_ready_epoch, bw, iw));
                                             }
                                         }
                                     })
@@ -7004,7 +7072,7 @@ impl State {
                                 words,
                                 index,
                                 &mut retired,
-                                |view, buf_copy, listed, hit| {
+                                |listed, hit| {
                                     if let Some(t) = slot_t {
                                         let ns = t.elapsed().as_nanos() as u64;
                                         if hit {
@@ -7015,30 +7083,80 @@ impl State {
                                         TABLES_PROF_N[if hit { 4 } else { 5 }]
                                             .fetch_add(1, Ordering::Relaxed);
                                     }
-                                    if !listed.is_buffer_srv {
+                                    let is_buf_srv = listed.is_buffer_srv();
+                                    if !is_buf_srv {
                                         miss_buf_only = false;
                                     }
                                     let kind = used
                                         .map(|u| u.kind)
-                                        .or_else(|| is_selected.then_some(listed.kind).flatten());
+                                        .or_else(|| is_selected.then(|| listed.kind()).flatten());
                                     if let Some(kind) = kind {
-                                        let tested = TESTED_DEPTH.get();
                                         if kind == ResourceType::Srv
-                                            && listed.is_buffer_srv
-                                            && listed.ready_buf == cur_write_epoch
+                                            && is_buf_srv
+                                            && listed.ready_buf() == cur_write_epoch
                                         {
                                             if prof {
                                                 TABLES_PROF_N[6].fetch_add(1, Ordering::Relaxed);
                                             }
-                                        } else if kind == ResourceType::Srv
-                                            && listed.ready.0 == cur_ready_epoch
-                                            && listed.ready.1 == tested.0
-                                        {
-                                            if prof {
-                                                TABLES_PROF_N[6].fetch_add(1, Ordering::Relaxed);
+                                        } else if kind == ResourceType::Srv && !is_buf_srv {
+                                            let tested = TESTED_DEPTH.get();
+                                            let r = listed.ready();
+                                            if r.0 == cur_ready_epoch && r.1 == tested.0 {
+                                                if prof {
+                                                    TABLES_PROF_N[6].fetch_add(1, Ordering::Relaxed);
+                                                }
+                                                if r.2 {
+                                                    TESTED_DEPTH.set((tested.0, true));
+                                                }
+                                            } else {
+                                                let rd_t = prof.then(std::time::Instant::now);
+                                                if prof {
+                                                    TABLES_PROF_N[7].fetch_add(1, Ordering::Relaxed);
+                                                }
+                                                let _ = crate::residency::take_staging_deferred();
+                                                TESTED_DEPTH.set((tested.0, false));
+                                                readable_listed_uav(
+                                                    list,
+                                                    kind,
+                                                    listed.view_ref(),
+                                                    listed.buf_copy_ref(),
+                                                    false,
+                                                    false,
+                                                );
+                                                cur_ready_epoch = read_ready_epoch();
+                                                cur_write_epoch = list.write_epoch();
+                                                let depth = TESTED_DEPTH.get().1;
+                                                TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                                let deferred = crate::residency::take_staging_deferred();
+                                                miss_any_deferred |= deferred;
+                                                if !deferred {
+                                                    listed.set_ready((cur_ready_epoch, tested.0, depth));
+                                                }
+                                                if let Some(rt) = rd_t {
+                                                    rd_run_ns += rt.elapsed().as_nanos() as u64;
+                                                }
                                             }
-                                            if listed.ready.2 {
-                                                TESTED_DEPTH.set((tested.0, true));
+                                        } else if kind == ResourceType::Srv {
+                                            // Buffer SRV whose `ready_buf != cur_write_epoch`: skip
+                                            // `TESTED_DEPTH` & `take_staging_deferred` (buffers never
+                                            // read tested depth or defer texture staging).
+                                            let rd_t = prof.then(std::time::Instant::now);
+                                            if prof {
+                                                TABLES_PROF_N[7].fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            readable_listed_uav(
+                                                list,
+                                                kind,
+                                                listed.view_ref(),
+                                                listed.buf_copy_ref(),
+                                                false,
+                                                false,
+                                            );
+                                            cur_ready_epoch = read_ready_epoch();
+                                            cur_write_epoch = list.write_epoch();
+                                            listed.set_ready_buf(cur_write_epoch);
+                                            if let Some(rt) = rd_t {
+                                                rd_run_ns += rt.elapsed().as_nanos() as u64;
                                             }
                                         } else {
                                             let (buf_w, img_w) = if !entry_span.is_empty() {
@@ -7050,33 +7168,36 @@ impl State {
                                             let iw = img_stores_on && img_w;
                                             if kind == ResourceType::Uav
                                                 && declare_once
-                                                && listed.ready_uav == (cur_ready_epoch, bw, iw)
+                                                && !bw
+                                                && listed.ready_uav() == (cur_ready_epoch, bw, iw)
                                             {
                                                 if prof {
                                                     TABLES_PROF_N[6].fetch_add(1, Ordering::Relaxed);
                                                 }
                                             } else {
+                                                let tested = TESTED_DEPTH.get();
                                                 let rd_t = prof.then(std::time::Instant::now);
                                                 if prof {
                                                     TABLES_PROF_N[7].fetch_add(1, Ordering::Relaxed);
                                                 }
                                                 let _ = crate::residency::take_staging_deferred();
                                                 TESTED_DEPTH.set((tested.0, false));
-                                                readable_listed_uav(list, kind, view, buf_copy, bw, iw);
+                                                readable_listed_uav(
+                                                    list,
+                                                    kind,
+                                                    listed.view_ref(),
+                                                    listed.buf_copy_ref(),
+                                                    bw,
+                                                    iw,
+                                                );
                                                 cur_ready_epoch = read_ready_epoch();
                                                 cur_write_epoch = list.write_epoch();
                                                 let depth = TESTED_DEPTH.get().1;
                                                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
                                                 let deferred = crate::residency::take_staging_deferred();
                                                 miss_any_deferred |= deferred;
-                                                if !deferred {
-                                                    if kind == ResourceType::Srv && listed.is_buffer_srv {
-                                                        listed.ready_buf = cur_write_epoch;
-                                                    } else if kind == ResourceType::Srv {
-                                                        listed.ready = (cur_ready_epoch, tested.0, depth);
-                                                    } else if kind == ResourceType::Uav && declare_once {
-                                                        listed.ready_uav = (cur_ready_epoch, bw, iw);
-                                                    }
+                                                if !deferred && kind == ResourceType::Uav && declare_once {
+                                                    listed.set_ready_uav((cur_ready_epoch, bw, iw));
                                                 }
                                                 if let Some(rt) = rd_t {
                                                     rd_run_ns += rt.elapsed().as_nanos() as u64;
@@ -7087,21 +7208,20 @@ impl State {
                                     // (Told once per record and frame; with
                                     // `VICTORY_TABLED_REREAD=1` also of a slot the queue
                                     // holds again since, or if its host slot was unmade.)
-                                    if let Some(title) = title_first
-                                        && listed.texture
+                                    if listed.is_texture()
+                                        && let Some(title) = title_first
                                     {
                                         let key = (u64::from(words[2]) << 32) | u64::from(words[1]);
                                         let need_mirror = kind.is_some() && !host.is_quick_key(title + k, key);
-                                        if listed.tabled_rec != cur_frame
-                                            || listed.tabled != Some((title + k, kind.is_some()))
+                                        if listed.tabled_rec() != cur_frame
+                                            || listed.tabled() != Some((title + k, kind.is_some()))
                                             || need_mirror
                                             || (tabled_reread
                                                 && kind.is_some()
                                                 && host.texture_slot_queued(title + k))
                                         {
                                             let tb_t = prof.then(std::time::Instant::now);
-                                            listed.tabled = Some((title + k, kind.is_some()));
-                                            listed.tabled_rec = cur_frame;
+                                            listed.set_tabled(Some((title + k, kind.is_some())), cur_frame);
                                             host.texture_slot_tabled(title + k, kind.is_some());
                                             if need_mirror {
                                                 host.mirror_after(list, title + k, at);
@@ -8621,29 +8741,28 @@ impl FreshTable {
 
 /// Whether an entry of a table not made afresh, read again in a list for the
 /// same reader with nothing changed in the list since, is left as it is
-/// (`VICTORY_TABLE_SAME=1`; off by default: every entry is gone through again
-/// at every draw). Not entries read as unordered access.
+/// (`VICTORY_TABLE_SAME`, default on; `0` re-walks every entry on every draw).
+/// Uses separate `SAME_BUF_ENTRIES` (`write_epoch`) and `SAME_ENTRIES` (`epoch`,
+/// `tested_depth`, and write flags) caches for non-UAV entries and skips
+/// caching whenever residency staging deferred.
 fn table_same() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_TABLE_SAME") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_TABLE_SAME"))
+    crate::toggled!("VICTORY_TABLE_SAME")
 }
 
-/// A hash of records' words: 64 bits, two multiplications a record. (The
-/// standard library's took 3 % of the recording threads' time.)
+/// Fast 64-bit hash of descriptor record words (`~200K` slots/frame).
 #[derive(Default)]
 struct RecordHash(u64);
 
 impl RecordHash {
     #[inline]
     fn add(&mut self, [a, b, c]: [u32; 3]) {
-        let x = self.0 ^ (u64::from(a) << 32 | u64::from(b)) ^ 0x2d35_8dcc_aa6c_78a5;
-        let y = self.0.rotate_left(23) ^ u64::from(c) ^ 0x8bb8_4b93_962e_acc9;
-        let p = u128::from(x) * u128::from(y);
-        self.0 = (p as u64) ^ ((p >> 64) as u64);
+        const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+        const K2: u64 = 0x517c_c1b7_2722_0a95;
+        let lo = (u64::from(a) << 32) | u64::from(b);
+        let h = (self.0 ^ lo.wrapping_add(K1)).wrapping_mul(K2);
+        let h = h ^ (h >> 32);
+        let h = (h ^ u64::from(c).wrapping_add(K2)).wrapping_mul(K1);
+        self.0 = h ^ (h >> 29);
     }
 }
 
