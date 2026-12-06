@@ -5642,15 +5642,22 @@ impl State {
     }
 
     /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the
-    /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
-    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
-    /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-    /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// surfaces, which is left out when no ray-tracing structures exist (`VICTORY_RAYMISS_KEEP=1`
+    /// forces keeping it; `VICTORY_RAYMISS_KEEP=0` forces leaving it out). Without ray-tracing
+    /// structures nearly every ray the screen-space march does not resolve reaches it, giving each
+    /// the sky's light (play session 2026-11-27, white grain on indoor floors). When hardware RT
+    /// (`VICTORY_HW_RT=1`) or the software BVH builder is active, real rays resolve hits and
+    /// `CS_RayMiss` must run so missed/window reflection rays do not leave stale UAV pixels
+    /// (verified in runs a163a/a164a, 2026-12-06).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+        static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let override_keep = *OVERRIDE.get_or_init(|| match std::env::var("VICTORY_RAYMISS_KEEP") {
+            Ok(v) if v.trim() == "1" => Some(true),
+            Ok(v) if v.trim() == "0" => Some(false),
+            _ => None,
+        });
+        let keep = override_keep.unwrap_or_else(|| crate::hwrt::active() || crate::pipeline::builder_runs());
+        !keep
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
     }

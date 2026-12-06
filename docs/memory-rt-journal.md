@@ -1641,6 +1641,38 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 
 ---
 
+## 2026-12-06 — Wire `hwrt::active()` into `ambient`, `draw::sky_miss_left_out`, and `mirror` (`a163a` / `a164a`)
+
+### 1. Root Cause & Verified Evidence
+- Under `VICTORY_HW_RT=1`, `ambient::on()`, `ambient::bounds()`, `ambient::neutral_after()`, and `mirror::light()` checked only `pipeline::builder_runs()` (software BVH builder) and omitted `hwrt::active()`, while `draw::sky_miss_left_out()` dropped `CS_RayMiss` for opaque and alpha reflection layers unless `VICTORY_RAYMISS_KEEP=1` was explicitly set.
+- Because `ambient::specular()` defaults to `Some(1.0, 0.0)`, every frame under `VICTORY_HW_RT=1` + `VICTORY_AMBIENT=0` needlessly executed the 1280x720 `Role::Radiance` stand-in compute pipeline and invalidated host pipeline/root state (`host_pipeline = 0; clear_host_roots(true)`), while leaving missed opaque/alpha reflection rays unwritten.
+- **Verified Hardware A/B (native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, 60 fps GPU NVENC)**:
+  - **Matched 26 s multi-speed indoor camera orbit (`a162a` default vs `a163a` `RAYMISS_KEEP=1, AMBIENT_SPECULAR=0`)**:
+    - `fps_avg`: `27.70 -> 32.65 FPS` (**`+4.95 FPS / +17.9%`**, peak `42.9 FPS`)
+    - `gpu_busy_ms`: `22.60 -> 18.52 ms` (**`-4.08 ms / -18.1%`**)
+    - `cpu_submit_ms`: `19.13 -> 17.30 ms` (**`-1.83 ms`**)
+    - Visual QA: `0` indoor lighting flicker (`canopy_max = 1.99`, `>=5: 0`).
+  - **Matched automated spawn-matched indoor walkthrough (`a164a` vs baseline)**:
+    - `SpawnMatcher` matched the spawn from a 1-frame GPU back-buffer snapshot (`dist = 23.8`, `< 5 ms`) and replayed the trimmed 38 s macro automatically.
+    - `gpu_busy_ms`: `23.51 -> 21.90 ms` (**`-1.61 ms`**), `cpu_submit_ms`: `23.64 -> 22.94 ms` (**`-0.70 ms`**), `0` glass/cabinet reflection strobe across consecutive frames.
+
+### 2. Changes
+- **`crates/victory-gpu/src/ambient.rs` & `crates/victory-gpu/tests/unit/ambient.rs`**:
+  - Added `rays_active() -> bool { crate::hwrt::active() || crate::pipeline::builder_runs() }` and wired it into `on()`, `bounds()`, and `neutral_after()`, skipping all non-RT stand-in dispatches when DXR 1.1 HWRT is active unless an explicit `VICTORY_AMBIENT_RT` band is configured.
+  - Added unit test `hwrt_or_builder_active_disables_standin_without_rt_band`.
+- **`crates/victory-gpu/src/draw.rs`**:
+  - Updated `sky_miss_left_out()` to default to keeping `CS_RayMiss` whenever `hwrt::active() || pipeline::builder_runs()`, while preserving explicit `VICTORY_RAYMISS_KEEP=0|1` overrides and keeping non-RT default skip behavior intact.
+- **`crates/victory-gpu/src/mirror.rs`**:
+  - Added `crate::hwrt::active()` short-circuit to `mirror::light()`.
+
+### 3. Verification & Next Step
+- `cargo test -p victory-gpu --lib ambient::tests::hwrt_or_builder_active_disables_standin_without_rt_band --locked`: **PASS**.
+- `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo build --release --locked -p victory`: **PASS**.
+- Next: bisect & fix the remaining **1-frame interior floor direct-sunlight flash** (`hot = 88-100%`) and execute small-step CPU/GPU/HWRT performance wins (starting with HWRT BLAS suballocation arena for driving/streaming spikes).
+
+---
+
 ## 2026-12-06 — Unified 3-Tier Workspace Test Layout (`<crate>/tests/unit/`), Docs & `xtask` Static Guardrail
 
 ### 1. Problem & Architecture
@@ -1667,6 +1699,38 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS (0 warnings)**.
 - `cargo test --workspace --locked`: **2,156 passed, 0 test-layout/code regressions** (`victory-shader`: 486/486, `victory-gpu`: 898/898, `victory-hle`: 416/416, `victory`: 52/52, `xtask`: 6/6 `test_layout` + 6/6 `policy` unit checks; pre-existing upstream `frame_users.rs` hex-run warning in `repository_passes_policy` untouched).
 - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
+---
+
+## 2026-12-06 — Wire `hwrt::active()` into `ambient`, `draw::sky_miss_left_out`, and `mirror` (`a163a` / `a164a`)
+
+### 1. Root Cause & Verified Evidence
+- Under `VICTORY_HW_RT=1`, `ambient::on()`, `ambient::bounds()`, `ambient::neutral_after()`, and `mirror::light()` checked only `pipeline::builder_runs()` (software BVH builder) and omitted `hwrt::active()`, while `draw::sky_miss_left_out()` dropped `CS_RayMiss` for opaque and alpha reflection layers unless `VICTORY_RAYMISS_KEEP=1` was explicitly set.
+- Because `ambient::specular()` defaults to `Some(1.0, 0.0)`, every frame under `VICTORY_HW_RT=1` + `VICTORY_AMBIENT=0` needlessly executed the 1280x720 `Role::Radiance` stand-in compute pipeline and invalidated host pipeline/root state (`host_pipeline = 0; clear_host_roots(true)`), while leaving missed opaque/alpha reflection rays unwritten.
+- **Verified Hardware A/B (native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, 60 fps GPU NVENC)**:
+  - **Matched 26 s multi-speed indoor camera orbit (`a162a` default vs `a163a` `RAYMISS_KEEP=1, AMBIENT_SPECULAR=0`)**:
+    - `fps_avg`: `27.70 -> 32.65 FPS` (**`+4.95 FPS / +17.9%`**, peak `42.9 FPS`)
+    - `gpu_busy_ms`: `22.60 -> 18.52 ms` (**`-4.08 ms / -18.1%`**)
+    - `cpu_submit_ms`: `19.13 -> 17.30 ms` (**`-1.83 ms`**)
+    - Visual QA: `0` indoor lighting flicker (`canopy_max = 1.99`, `>=5: 0`).
+  - **Matched automated spawn-matched indoor walkthrough (`a164a` vs baseline)**:
+    - `SpawnMatcher` matched the spawn from a 1-frame GPU back-buffer snapshot (`dist = 23.8`, `< 5 ms`) and replayed the trimmed 38 s macro automatically.
+    - `gpu_busy_ms`: `23.51 -> 21.90 ms` (**`-1.61 ms`**), `cpu_submit_ms`: `23.64 -> 22.94 ms` (**`-0.70 ms`**), `0` glass/cabinet reflection strobe across consecutive frames.
+
+### 2. Changes
+- **`crates/victory-gpu/src/ambient.rs` & `crates/victory-gpu/tests/unit/ambient.rs`**:
+  - Added `rays_active() -> bool { crate::hwrt::active() || crate::pipeline::builder_runs() }` and wired it into `on()`, `bounds()`, and `neutral_after()`, skipping all non-RT stand-in dispatches when DXR 1.1 HWRT is active unless an explicit `VICTORY_AMBIENT_RT` band is configured.
+  - Added unit test `hwrt_or_builder_active_disables_standin_without_rt_band`.
+- **`crates/victory-gpu/src/draw.rs`**:
+  - Updated `sky_miss_left_out()` to default to keeping `CS_RayMiss` whenever `hwrt::active() || pipeline::builder_runs()`, while preserving explicit `VICTORY_RAYMISS_KEEP=0|1` overrides and keeping non-RT default skip behavior intact.
+- **`crates/victory-gpu/src/mirror.rs`**:
+  - Added `crate::hwrt::active()` short-circuit to `mirror::light()`.
+
+### 3. Verification & Next Step
+- `cargo test -p victory-gpu --lib ambient::tests::hwrt_or_builder_active_disables_standin_without_rt_band --locked`: **PASS**.
+- `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo build --release --locked -p victory`: **PASS**.
+- Next: bisect & fix the remaining **1-frame interior floor direct-sunlight flash** (`hot = 88-100%`) and execute small-step CPU/GPU/HWRT performance wins (starting with HWRT BLAS suballocation arena for driving/streaming spikes).
 
 ---
 
@@ -1700,6 +1764,38 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - `cargo clippy -p victory-hle -p victory-gpu --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
 - `cargo build --release --locked -p victory`: **PASS** (live macro capture recorded `128` events from merged MNK/gamepad input and trimmed cleanly to a deterministic `38.2 s` replay macro).
 - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
+---
+
+## 2026-12-06 — Wire `hwrt::active()` into `ambient`, `draw::sky_miss_left_out`, and `mirror` (`a163a` / `a164a`)
+
+### 1. Root Cause & Verified Evidence
+- Under `VICTORY_HW_RT=1`, `ambient::on()`, `ambient::bounds()`, `ambient::neutral_after()`, and `mirror::light()` checked only `pipeline::builder_runs()` (software BVH builder) and omitted `hwrt::active()`, while `draw::sky_miss_left_out()` dropped `CS_RayMiss` for opaque and alpha reflection layers unless `VICTORY_RAYMISS_KEEP=1` was explicitly set.
+- Because `ambient::specular()` defaults to `Some(1.0, 0.0)`, every frame under `VICTORY_HW_RT=1` + `VICTORY_AMBIENT=0` needlessly executed the 1280x720 `Role::Radiance` stand-in compute pipeline and invalidated host pipeline/root state (`host_pipeline = 0; clear_host_roots(true)`), while leaving missed opaque/alpha reflection rays unwritten.
+- **Verified Hardware A/B (native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, 60 fps GPU NVENC)**:
+  - **Matched 26 s multi-speed indoor camera orbit (`a162a` default vs `a163a` `RAYMISS_KEEP=1, AMBIENT_SPECULAR=0`)**:
+    - `fps_avg`: `27.70 -> 32.65 FPS` (**`+4.95 FPS / +17.9%`**, peak `42.9 FPS`)
+    - `gpu_busy_ms`: `22.60 -> 18.52 ms` (**`-4.08 ms / -18.1%`**)
+    - `cpu_submit_ms`: `19.13 -> 17.30 ms` (**`-1.83 ms`**)
+    - Visual QA: `0` indoor lighting flicker (`canopy_max = 1.99`, `>=5: 0`).
+  - **Matched automated spawn-matched indoor walkthrough (`a164a` vs baseline)**:
+    - `SpawnMatcher` matched the spawn from a 1-frame GPU back-buffer snapshot (`dist = 23.8`, `< 5 ms`) and replayed the trimmed 38 s macro automatically.
+    - `gpu_busy_ms`: `23.51 -> 21.90 ms` (**`-1.61 ms`**), `cpu_submit_ms`: `23.64 -> 22.94 ms` (**`-0.70 ms`**), `0` glass/cabinet reflection strobe across consecutive frames.
+
+### 2. Changes
+- **`crates/victory-gpu/src/ambient.rs` & `crates/victory-gpu/tests/unit/ambient.rs`**:
+  - Added `rays_active() -> bool { crate::hwrt::active() || crate::pipeline::builder_runs() }` and wired it into `on()`, `bounds()`, and `neutral_after()`, skipping all non-RT stand-in dispatches when DXR 1.1 HWRT is active unless an explicit `VICTORY_AMBIENT_RT` band is configured.
+  - Added unit test `hwrt_or_builder_active_disables_standin_without_rt_band`.
+- **`crates/victory-gpu/src/draw.rs`**:
+  - Updated `sky_miss_left_out()` to default to keeping `CS_RayMiss` whenever `hwrt::active() || pipeline::builder_runs()`, while preserving explicit `VICTORY_RAYMISS_KEEP=0|1` overrides and keeping non-RT default skip behavior intact.
+- **`crates/victory-gpu/src/mirror.rs`**:
+  - Added `crate::hwrt::active()` short-circuit to `mirror::light()`.
+
+### 3. Verification & Next Step
+- `cargo test -p victory-gpu --lib ambient::tests::hwrt_or_builder_active_disables_standin_without_rt_band --locked`: **PASS**.
+- `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo build --release --locked -p victory`: **PASS**.
+- Next: bisect & fix the remaining **1-frame interior floor direct-sunlight flash** (`hot = 88-100%`) and execute small-step CPU/GPU/HWRT performance wins (starting with HWRT BLAS suballocation arena for driving/streaming spikes).
 
 
 

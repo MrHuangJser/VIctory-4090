@@ -150,6 +150,14 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
+/// Whether either hardware DXR 1.1 ray tracing (`VICTORY_HW_RT=1`) or the
+/// title's own software BVH structure builder (`VICTORY_BVH_BUILDER=1`) is
+/// supplying real ray-tracing structures on the host GPU.
+#[inline]
+fn rays_active() -> bool {
+    crate::hwrt::active() || crate::pipeline::builder_runs()
+}
+
 /// Whether the stand-in runs after the title's program of `role`: set, and
 /// the title's rays find nothing; or, with them, the band asked for, the
 /// estimate on and the program one of the diffuse light's ([`runs`]). With
@@ -160,7 +168,7 @@ pub(crate) fn on(role: Role) -> bool {
     if set == Set::Off && specular().is_none() {
         return false;
     }
-    let builder = crate::pipeline::builder_runs();
+    let builder = rays_active();
     runs(role, true, matches!(set, Set::Estimate(_)), builder, builder && band_now().is_some())
 }
 
@@ -234,7 +242,7 @@ fn band_now() -> Option<Band> {
 /// between ([`bounds_of`]).
 fn bounds() -> (f32, f32) {
     match band_now() {
-        Some(band) => bounds_of(Some(band), crate::pipeline::builder_runs()),
+        Some(band) => bounds_of(Some(band), rays_active()),
         None => bounds_of(None, false),
     }
 }
@@ -933,7 +941,7 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
     let Some(level) = neutral_level().filter(|_| neutral_image(role, desc)) else { return false };
     // With rays (here only with `VICTORY_AMBIENT_RT`'s band, [`on`]) the
     // band's keep and raise run instead: the traced light is kept, not replaced.
-    if crate::pipeline::builder_runs() {
+    if rays_active() {
         return false;
     }
     static PASS: OnceLock<Option<NeutralPass>> = OnceLock::new();

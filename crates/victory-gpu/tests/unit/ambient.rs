@@ -718,3 +718,18 @@ fn raise_opt_in_chroma_scrub_filters_spikes_and_preserves_scene_tones_on_hardwar
     }
     assert!(ran > 0, "no D3D12 device available for ambient chroma test");
 }
+
+#[test]
+fn hwrt_or_builder_active_disables_standin_without_rt_band() {
+    for role in [Role::Resolve, Role::Radiance, Role::Air, Role::Miss] {
+        // With rays active (HWRT or software BVH builder) and no explicit RT band,
+        // none of the non-RT stand-in passes should run — even when specular default is on.
+        assert!(!runs(role, true, false, true, false), "{role:?}");
+        assert!(!runs(role, true, true, true, false), "{role:?}");
+    }
+    // With an explicit RT band + estimate, only diffuse Resolve/Radiance run; Miss/Air stay off.
+    assert!(runs(Role::Resolve, true, true, true, true));
+    assert!(runs(Role::Radiance, true, true, true, true));
+    assert!(!runs(Role::Air, true, true, true, true));
+    assert!(!runs(Role::Miss, true, true, true, true));
+}
