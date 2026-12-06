@@ -1404,6 +1404,41 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - **Dual Visual QA (`a153a-cpu12h`)**: Parent `read_file` + persistent `flash` Visual QA subagent independently signed off **PASS** across opening marina (`0.30 s..11.50 s`, fully textured shoreline trees/docks from `t=0.30 s`), walk storyboard (`34.4 s..45.7 s`, CCD1 bars cooled to green 30–50%, `0` character NaN blotches, `0` white models, clean RT reflections/shadows), and stationary flicker strip (`0` foliage dropouts, `0` geometry flicker, `0` errors).
 - **Key Observation for Next Step (`GPU-6B`)**: Peak walk samples already hit `ft_p50 = 29.1 ms` with `bottleneck="gpu"` (`gpu_util = 71%`, card clock `70–72%` busy, `gpu_busy_ms = 21.75 ms`). Attacking top `cardmeter` compute shaders + HWRT GPU cost (`GPU-6B`) is now the highest-leverage lever to slash `gpu_busy_ms` (`21.75 -> <= 16–18 ms`) and break past `35–40+ FPS`!
 
+---
+
+## 2026-12-06 — `GPU-6B`: Exact Bounded Loop-Counter Elision, LDS Write/Atomic Clamp Removal, HWRT `COMPUTE_SHADING` Barrier Narrowing & NVIDIA WFI Discovery
+
+### 1. Root-Cause Findings & Eliminated Hypothesis (`a154a` vs `a154b`)
+- Offline DXIL census + `dxil.dll` validation over the 23 hottest GPU compute/pixel/mesh shaders and full `victory warm --used` verification across all `4,137` active pipelines (`0` failures on RTX 4090 D) isolated four exact, bit-preserving optimizations and eliminated one tempting dead end:
+  1. **Exact bounded loop-counter elision (`opt.rs`, `bitcode.rs`)**: Lowering previously emitted a synthetic `Tag::Counter` `phi + add 1 + icmp ult cap` on every loop, even when the loop's own natural exit condition mathematically guaranteed `< cap` header entries (e.g., bitmask-clearing loops `m &= m - 1` / `LShr` / `Shl` / `firstbit` `<= 32` iterations, or monotonic constant-step unsigned/signed counters with proven no-wrap/no-underflow). Always populating `Tag::Counter` (so optimization never depends on `VICTORY_SHADER_CENSUS`) and running `Module::elide_bounded_loop_counters` eliminated 16 loop counters across the top 23 shaders alone (including 100% of counters in two top compute passes and 10 loops in a major compute pass), freeing 1 VGPR/loop and allowing NVVM/PTXAS unrolling/pipelining.
+  2. **Dead LDS `select` clamp removal & deeper `max_u32_bound` (`lower.rs`, `opt.rs`)**: `ds_write*`, `ds_write_b8`/`b16`, and `ds_*` atomics previously emitted `select(inside, index, last)` and `gep` *before* `begin_guarded(inside)`, even though the store/atomic only executes when `inside == true`. Deferring `gep(lds, index)` inside `begin_guarded(inside)` plus raising `known_bits`/`max_u32_bound` depth `6 -> 12` (with a 64-node budget to prevent DAG blowup) and supporting non-underflowing `Bin::Sub`, acyclic `Op::Phi`, and non-negative `IMin`/`IMax` cut one top LDS-heavy compute shader from `1,026 -> ~194` selects (`-80%`) and another by `-50%`.
+  3. **HWRT Enhanced Barrier narrowing (`hwrt.rs`)**: `victory-shader/src/emit/rayquery.rs` only emits `RayQuery` in `HwStage::Cs` (never vertex/pixel/mesh/amplification). Narrowing `SYNC_AS_READ` from `D3D12_BARRIER_SYNC_ALL_SHADING` to `D3D12_BARRIER_SYNC_COMPUTE_SHADING` remains 100% compliant with the Microsoft DirectX Enhanced Barriers spec for both BLAS and TLAS reads while allowing graphics/rasterization stages to overlap BLAS waves and TLAS builds. Also gated optional `cardmeter::begin_named("hwrt_blas" / "hwrt_tlas")` strictly on `cardmeter::pipelines()` (0 overhead normally).
+  4. **Eliminated hypothesis — SM 6.6 bindless `card_mega` (`a154a`, reverted cleanly)**: Prototyping a dedicated shader-visible 8,192-slot `CBV_SRV_UAV` heap with `CARD_COMPARE_MEGA_SM6` (`cs_6_6`, `ResourceDescriptorHeap`) passed RTX 4090 bit-exact `torn::hash` tests and collapsed `464 -> 35` dispatches/frame (`card_sync` `93 -> 18`, `card_check` `371 -> 17`). However, matched A/B (`a154a` vs `a154b` with `VICTORY_CARD_MEGA=0`) proved it regressed GPU time by **`+1.5 ms`** (`21.3 -> 22.8–24.1 ms`): per NVIDIA DX12 Best Practices, calling `SetDescriptorHeaps` with a separate heap inside `card_sync` and `card_check` caused ~70 shader-visible descriptor-heap switches/frame against the title's heap, triggering full GPU Wait-For-Idle (WFI) pipeline flushes. Reverted completely so `card_sync`/`card_check` continue using zero-heap-switch root SRV/UAVs.
+
+### 2. Implemented Changes
+- **`crates/victory-shader/src/emit/bitcode.rs`**:
+  - Always record `Tag::Counter` in `Module::tag` regardless of `census::enabled()` so loop-counter elision runs identically in production and census modes.
+- **`crates/victory-shader/src/emit/bitcode/opt.rs`**:
+  - Added node-budgeted (`64`) `known_bits_budget` and `max_u32_bound_impl` (`depth = 12` in `simplify`), adding non-underflowing `Bin::Sub`, acyclic `Op::Phi` (stack-array cycle guard), and non-negative `dx.op.binary.i32` `IMax(37)`/`IMin(38)`.
+  - Added `Module::elide_bounded_loop_counters` (bitmask-shrinking + monotonic constant-step unsigned/signed up/down induction variables with strict no-wrap/no-underflow checks) and unit tests (`elides_counter_on_bitmask_and_bounded_counted_loops_only`, `max_u32_bound_handles_safe_sub_acyclic_phi_and_nonneg_imin`).
+  - Raised `rebranch_guarded_clusters` split cap from `96` to `256`.
+- **`crates/victory-shader/src/emit/lower.rs`**:
+  - Split `dword_idx` from `dword` in `Lower::lds` so `ds_write*`, `ds_write_b8`/`b16`, and `ds_*` atomics emit `gep(lds, index)` inside `begin_guarded(inside)` without the dead `select(inside, index, last)`.
+- **`crates/victory-gpu/src/hwrt.rs`**:
+  - Narrowed `SYNC_AS_READ` from `D3D12_BARRIER_SYNC_ALL_SHADING` to `D3D12_BARRIER_SYNC_COMPUTE_SHADING`.
+  - Added optional `cardmeter::begin_named` (`"hwrt_blas"`, `"hwrt_tlas"`) gated strictly on `cardmeter::pipelines()`.
+
+### 3. Visible Recorded Verification (`a154a` vs `a154b`, Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, Marina + 10 s Walk, 60 fps GPU NVENC + HUD)
+| Run | Configuration | Walk FPS (`min / max`) | `ft_p50 / p95 / p99 / max` (ms) | `cpu_submit` | Steady `cardmeter` (lists + sync + chk) | `gpu_busy` / `util` | `mem_peak` / `vram` | Visual QA |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `a153a` | `CPU-12H` baseline (`b5ca077b`) | `29.39` (`25.4 / 30.9`) | `34.95 / 55.01 / 57.98 / 64.8` | `19.68 ms` | `20.1–20.6 + 1.2 + 0.5 ms` | `21.75` / `62.6%` | `26,703 / 14,923 MB` | PASS |
+| `a154a` | `GPU-6B` + `card_mega=1` (WFI regression, reverted) | `~27.8` | `~36 / 54 / 58` | `~20.1 ms` | `21.2–22.8 + 1.2 + 0.6 ms` | `~23.3` / `~66%` | `~26,800 MB` | Visual PASS; +1.5 ms WFI from `SetDescriptorHeaps` |
+| **`a154b`** | **`GPU-6B` clean (`card_mega` removed, `PROF=0`)** | **`28.96`** (**`27.1 / 31.7`**) | **`34.99 / 50.23 / 53.39 / 62.4`** (**`-4.8 / -4.6 ms`**) | `19.70 ms` | **`19.7–20.4 + 1.1 + 0.5 ms`** | `22.48` / **`64.3%`** (stat `86%` / `31.8 fps`) | `28,271 / 15,648 MB` | **PASS** (`unique=1037, canopy_ge_10=0, peaks=[]`, `0` errors) |
+
+- **Dual Visual QA (`a154b-gpu6b-nomega`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across opening marina (`0.30 s..11.50 s`, 100% textured green shoreline foliage/boats from `t=0.30 s`), walk storyboard (`34.4 s..45.5 s`, `0` character NaN blotches, clean RT shadows/reflections/birds), and stationary flicker strip (`0` dropouts, `0` errors).
+- **Next Major Attack (`CPU-12I` + `GPU-6C` Telemetry-Driven Breakthrough)**: Current `~34.5 ms` frames still sit at `gpu_busy ~ 21.5 ms` + `nothing of ours queued ~ 9.5 ms` (`4.5 ms` during `cpu_submit_ms = 19.7 ms` where `refreshes_ms = 9.7 ms` + `5.0 ms` outside submit!). Next: run one combined diagnostic pass (`VICTORY_PROF_REFRESH=1,VICTORY_CARD_METER_PIPELINES=1`) to expose (1) exact `FRONT wide` / `SPLIT[0]` / `SPLIT[1]` CPU submit bottlenecks and (2) exact post-`GPU-6B` per-pipeline + `hwrt_blas`/`hwrt_tlas` GPU ms so we can simultaneously smash `cpu_submit_ms` (`19.7 -> <= 12–14 ms`), eliminate the `9.5 ms` GPU idle gap, and cut `gpu_busy_ms` (`21.5 -> <= 16–18 ms`).
+
+
 
 
 

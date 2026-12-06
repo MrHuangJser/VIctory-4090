@@ -84,12 +84,18 @@ fn compact_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_COMPACT").is_none_or(|v| v != "0"))
 }
 
+/// Stage sync mask for acceleration structure reads/writes.
+/// `victory-shader` (`rayquery.rs`) only lowers `RayQuery` in compute shaders
+/// (`HwStage::Cs`), so scoping shading sync to `COMPUTE_SHADING` (instead of
+/// `ALL_SHADING`) satisfies the D3D12 Enhanced Barriers spec for both BLAS and
+/// TLAS reads while allowing vertex/mesh/pixel rasterization to overlap BLAS
+/// waves and TLAS builds.
 const SYNC_AS_READ: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
     D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
         | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
         | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
         | D3D12_BARRIER_SYNC_RAYTRACING.0
-        | D3D12_BARRIER_SYNC_ALL_SHADING.0,
+        | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
 );
 const ACCESS_AS_RW: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
@@ -4013,6 +4019,11 @@ impl HwRtManager {
         };
         // SAFETY: live scratch buffer kept on `list`.
         let scratch_base = unsafe { scratch.GetGPUVirtualAddress() };
+        let cm_span = if crate::cardmeter::pipelines() {
+            crate::cardmeter::begin_named(&list.list, "hwrt_blas")
+        } else {
+            crate::cardmeter::Span::NONE
+        };
         let uav_barrier = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             ..Default::default()
@@ -4117,6 +4128,7 @@ impl HwRtManager {
             // SAFETY: open list.
             unsafe { list4.ResourceBarrier(&[uav_barrier]) };
         }
+        crate::cardmeter::end(&list.list, cm_span);
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
         let mut builds = 0u64;
@@ -5503,6 +5515,11 @@ impl HwRtManager {
                     b.dest_va, dest_as.gpu_va
                 )
             });
+            let cm_tlas = if crate::cardmeter::pipelines() {
+                crate::cardmeter::begin_named(&list.list, "hwrt_tlas")
+            } else {
+                crate::cardmeter::Span::NONE
+            };
             // SAFETY: open list, live resources kept on list.
             unsafe {
                 list4.BuildRaytracingAccelerationStructure(
@@ -5567,6 +5584,7 @@ impl HwRtManager {
             }
             #[cfg(feature = "diagnostics")]
             list.wbi_end(wbi_tok);
+            crate::cardmeter::end(&list.list, cm_tlas);
             self.emit_postbuild_batch(list, &list4, &[(dest_as.gpu_va, None, &b.postbuild)]);
             let us = started.elapsed().as_micros() as u64;
             STATS[13].fetch_add(us, Ordering::Relaxed);

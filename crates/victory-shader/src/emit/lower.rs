@@ -6388,18 +6388,26 @@ impl<'a> Lower<'a> {
         } else {
             0
         };
-        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
+        let dword_idx = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
             let index = l.s.m.bin(c, Bin::LShr, at, two);
-            let lds = l.s.lds();
             if limit == 0 {
-                return (l.s.m.element(c, lds, index), None);
+                return (index, None);
             }
             let end = l.s.m.i32(limit);
             let inside = l.s.m.cmp(c, pred::IULT, index, end);
+            (index, Some(inside))
+        };
+        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
+            let (index, inside) = dword_idx(l, bytes);
+            let c = l.cur;
+            let lds = l.s.lds();
+            let Some(inside) = inside else {
+                return (l.s.m.element(c, lds, index), None);
+            };
             let last = l.s.m.i32(limit - 1);
             let index = l.s.m.select(c, inside, index, last);
             (l.s.m.element(c, lds, index), Some(inside))
@@ -6453,7 +6461,6 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let (p, inside) = dword(self, offset);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -6461,6 +6468,7 @@ impl<'a> Lower<'a> {
             let sh = self.s.m.bin(c, Bin::Shl, byte, three);
             let mask = self.s.m.i32((1u32 << bits) - 1);
             if name.starts_with("ds_read") {
+                let (p, inside) = dword(self, offset);
                 let reg = dst_reg.ok_or("an LDS read result")?;
                 let w = self.s.m.load(c, p);
                 let w = read(self, w, inside);
@@ -6506,8 +6514,11 @@ impl<'a> Lower<'a> {
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::bitcode::Rmw;
+                let (index, inside) = dword_idx(self, offset);
                 let guard = both(self, guard, inside);
                 let at = self.begin_guarded(guard);
+                let lds = self.s.lds();
+                let p = self.s.m.element(self.cur, lds, index);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
                 self.end_guarded(at, &[]);
@@ -6563,9 +6574,11 @@ impl<'a> Lower<'a> {
                 }
             }
             let at = self.begin_guarded(guard);
+            let lds = self.s.lds();
             for (off, x) in stores {
-                let (p, inside) = dword(self, off);
+                let (index, inside) = dword_idx(self, off);
                 let here = self.begin_guarded(inside);
+                let p = self.s.m.element(self.cur, lds, index);
                 self.s.m.store(self.cur, p, x);
                 self.end_guarded(here, &[]);
             }
@@ -6604,7 +6617,7 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let (p, inside) = dword(self, offset);
+        let (index, inside) = dword_idx(self, offset);
         // (outside the memory nothing is done; a lane that runs gets 0 back, as a read does)
         let outside = match inside {
             Some(i) => {
@@ -6618,12 +6631,14 @@ impl<'a> Lower<'a> {
             None => outside,
         };
         let guard = both(self, guard, inside);
+        let lds = self.s.lds();
         if let Some(max) = match op.as_str() {
             "max_f32" => Some(true),
             "min_f32" => Some(false),
             _ => None,
         } {
             let at = self.begin_guarded(guard);
+            let p = self.s.m.element(self.cur, lds, index);
             let r = self.lds_float_min_max(p, v0, max);
             let r = self.end_guarded(at, &[(r, outside)])[0];
             if let Some(reg) = dst_reg {
@@ -6632,6 +6647,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let at = self.begin_guarded(guard);
+        let p = self.s.m.element(self.cur, lds, index);
         let r = match rmw {
             None if op == "sub_u32" => self.lds_sub(p, v0),
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),

@@ -998,7 +998,7 @@ impl Module {
     /// are counted.
     pub fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v
-            && census::enabled()
+            && (tag == Tag::Counter || census::enabled())
         {
             self.tags.insert(i, tag);
         }
