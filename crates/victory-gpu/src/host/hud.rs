@@ -2,11 +2,11 @@
 //! and its pixel-identical WYSIWYG preview renderer for the native Windows
 //! launcher GUI.
 //!
-//! Replaces the legacy F1 settings menu, F2 advisor, and F3 stats panel:
-//! no in-game F1/F2/F3 hotkeys are hooked. Visibility, corner docking, per-core
-//! CPU display mode, and visible sections are configured solely from the
-//! launcher (`VICTORY_HUD`, `VICTORY_HUD_POS`, `VICTORY_HUD_CPU_MODE`,
-//! `VICTORY_HUD_ITEMS`).
+//! Replaces the legacy F1 settings menu, F2 advisor, and F3 stats panel.
+//! Initial visibility, corner docking, per-core CPU display mode, and visible
+//! sections are configured from the launcher (`VICTORY_HUD`, `VICTORY_HUD_POS`,
+//! `VICTORY_HUD_CPU_MODE`, `VICTORY_HUD_ITEMS`), and visibility can be toggled
+//! instantaneously in-game at any time with `F3`.
 //!
 //! Sampling runs at most once every 500 ms on the presenter thread (using
 //! `ntdll!NtQuerySystemInformation(SystemProcessorPerformanceInformation)` for
@@ -15,7 +15,8 @@
 //! and blitted with a single `CopyTextureRegion`, adding negligible GPU cost
 //! and zero extra shaders.
 
-use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -25,7 +26,26 @@ use super::font::{encode_pixel, glyph, pixel_bytes};
 use super::{Host, HostList, transition};
 
 const UPDATE_EVERY: Duration = Duration::from_millis(500);
+const FIRST_SAMPLE_EVERY: Duration = Duration::from_millis(100);
 const UPLOADS: usize = 4;
+
+static HUD_VISIBLE: OnceLock<AtomicBool> = OnceLock::new();
+
+fn visible_flag() -> &'static AtomicBool {
+    HUD_VISIBLE.get_or_init(|| AtomicBool::new(HudConfig::from_env().enabled))
+}
+
+/// Returns whether the in-game performance HUD is currently visible
+/// (initialised from `VICTORY_HUD` and toggled live via `F3`).
+pub fn visible() -> bool {
+    visible_flag().load(Ordering::Acquire)
+}
+
+/// Toggles the in-game performance HUD visibility (`F3` hotkey) and returns
+/// the new visibility state.
+pub fn toggle_visible() -> bool {
+    !visible_flag().fetch_xor(true, Ordering::AcqRel)
+}
 
 // Colour palette matching the approved Scheme A compact dark card mockup.
 const COL_BG: [u8; 3] = [11, 14, 20];
@@ -1034,6 +1054,7 @@ impl GpuBuffers {
 /// Live presenter-owned performance HUD overlay.
 pub(super) struct Hud {
     cfg: HudConfig,
+    was_visible: bool,
     since: Instant,
     frames: u32,
     prev_idle_us: u64,
@@ -1048,13 +1069,15 @@ pub(super) struct Hud {
 impl Hud {
     pub(super) fn new() -> Self {
         let cfg = HudConfig::from_env();
-        let prev_cores = if cfg.enabled && cfg.items.cpu_cores {
+        let initial_visible = visible();
+        let prev_cores = if initial_visible && cfg.items.cpu_cores {
             query_per_core_times()
         } else {
             Vec::new()
         };
         Self {
             cfg,
+            was_visible: initial_visible,
             since: Instant::now(),
             frames: 0,
             prev_idle_us: super::CARD_CLOCK_US[0].load(Ordering::Relaxed),
@@ -1068,14 +1091,36 @@ impl Hud {
     }
 
     /// Samples frame rate, GPU busy, VRAM/RAM, DLSS/FG/RT state, and per-core CPU
-    /// at 2 Hz when enabled by the launcher (`VICTORY_HUD=1`).
+    /// at 2 Hz while the HUD is visible (`VICTORY_HUD` / `F3` toggle).
     pub(super) fn frame(&mut self, line_due: bool) {
-        if !self.cfg.enabled || !self.cfg.items.any() || self.failed {
+        let now_visible = visible();
+        if !now_visible || !self.cfg.items.any() || self.failed {
+            self.was_visible = false;
             return;
+        }
+        if !self.was_visible {
+            // Reset sampling baseline on hidden -> visible transitions so
+            // toggling F3 back on after being hidden never computes a bogus
+            // low-FPS spike across the hidden interval.
+            self.was_visible = true;
+            self.since = Instant::now();
+            self.frames = 0;
+            self.prev_idle_us = super::CARD_CLOCK_US[0].load(Ordering::Relaxed);
+            if self.cfg.items.cpu_cores {
+                self.prev_cores = query_per_core_times();
+            }
+            if self.snapshot.is_some() {
+                return;
+            }
         }
         self.frames += 1;
         let elapsed = self.since.elapsed();
-        if elapsed < UPDATE_EVERY && !(line_due && elapsed * 2 >= UPDATE_EVERY) {
+        let min_window = if self.snapshot.is_none() {
+            FIRST_SAMPLE_EVERY
+        } else {
+            UPDATE_EVERY
+        };
+        if elapsed < min_window && !(self.snapshot.is_some() && line_due && elapsed * 2 >= UPDATE_EVERY) {
             return;
         }
         let Some(host) = super::host() else { return };
@@ -1205,7 +1250,7 @@ impl Hud {
         format: DXGI_FORMAT,
     ) {
         self.output = (width, height);
-        if !self.cfg.enabled || !self.cfg.items.any() || self.failed {
+        if !visible() || !self.cfg.items.any() || self.failed {
             return;
         }
         let Some(snap) = &self.snapshot else { return };

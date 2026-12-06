@@ -51,3 +51,12 @@ fn encode_pixel_supports_all_common_swap_chain_formats() {
         assert!(out[..bpp].iter().any(|&b| b != 0));
     }
 }
+
+#[test]
+fn toggle_visible_flips_state_atomically() {
+    let initial = visible();
+    assert_eq!(toggle_visible(), !initial);
+    assert_eq!(visible(), !initial);
+    assert_eq!(toggle_visible(), initial);
+    assert_eq!(visible(), initial);
+}

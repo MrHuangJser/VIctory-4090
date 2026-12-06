@@ -1762,6 +1762,26 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
   - `cargo build --release --locked -p victory`: **PASS**.
   - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
 
+---
+
+## 2026-12-06 — In-Game `F3` Hotkey Toggle for Performance HUD
+
+### 1. Changes
+- **`crates/victory-gpu/src/host/hud.rs` & `crates/victory-gpu/tests/unit/host/hud.rs`**:
+  - Added process-wide atomic visibility state (`hud::visible()` / `hud::toggle_visible()`), initialized from `VICTORY_HUD` (`HudConfig::from_env().enabled`) and toggled instantaneously without restart.
+  - Reset `Hud`'s frame/idle/CPU sampling baseline on hidden -> visible transitions (with a 100 ms initial sample window when launched with `VICTORY_HUD=0`) so toggling back on never produces a stale low-FPS spike, and skip all sampling/blitting while hidden.
+  - Added unit test `toggle_visible_flips_state_atomically`.
+- **`crates/victory-hle/src/modules/lifecycle.rs` & `crates/victory-gpu/src/host.rs`**:
+  - Hooked non-repeating `WM_KEYDOWN` for `VK_F3` (`0x72`, `(lparam & (1 << 30)) == 0`) in both the title's hooked window procedure (`title_wnd_proc`) and VIctory's fallback window procedure (`window_proc`), toggling HUD visibility regardless of gamepad vs MNK mode.
+- **`apps/victory/src/launcher.rs`**:
+  - Updated HUD configuration group box and checkbox labels to indicate the in-game `F3` toggle hotkey.
+
+### 2. Verification
+- `cargo test -p victory-gpu --lib host::hud::tests --locked`: **5/5 PASS**.
+- `cargo clippy -p victory-gpu -p victory-hle -p victory --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo build --release --locked -p victory`: **PASS**.
+- `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
 
 
 

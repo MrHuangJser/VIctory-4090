@@ -21133,6 +21133,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const VK_F3: usize = 0x72;
+    if message == WM_KEYDOWN && wparam.0 == VK_F3 && (lparam.0 & (1 << 30)) == 0 {
+        let visible = hud::toggle_visible();
+        tracing::info!(visible, "HUD visibility toggled via F3");
+        return LRESULT(0);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }

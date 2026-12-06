@@ -2013,8 +2013,8 @@ fn build_controls(st: &mut LauncherState) {
 
     // ---- Page 2: Performance HUD + Live 1:1 WYSIWYG Preview ----
     let p2 = &mut st.pages[2];
-    p2.push(create_child(h, "BUTTON", "性能统计 HUD 配置（替代旧 F1 / F2 / F3 菜单）", BS_GROUPBOX, 0, 26, 90, 344, 502, 0, fb, d));
-    p2.push(create_child(h, "BUTTON", "显示游戏内性能统计 HUD（方案 A 侧边卡片）", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 124, 310, 24, ID_HUD_ENABLE, fb, d));
+    p2.push(create_child(h, "BUTTON", "性能统计 HUD 配置（游戏内按 F3 一键显隐）", BS_GROUPBOX, 0, 26, 90, 344, 502, 0, fb, d));
+    p2.push(create_child(h, "BUTTON", "启动时默认显示性能 HUD（游戏内 F3 切换）", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 124, 310, 24, ID_HUD_ENABLE, fb, d));
 
     p2.push(create_child(h, "STATIC", "屏幕停靠位置：", SS_LEFT, 0, 44, 164, 108, 20, 0, f, d));
     let cb_pos = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 156, 160, 198, 160, ID_HUD_POS, f, d);
