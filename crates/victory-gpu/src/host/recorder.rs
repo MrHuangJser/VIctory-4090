@@ -208,10 +208,17 @@ impl SlotBuf {
 /// executed and its fence value is passed to [`GpuRecorder::submitted`].
 pub(crate) struct PendingFrame {
     slot: Arc<SlotBuf>,
+    record_video: bool,
+    snapshot: Option<PathBuf>,
 }
 
 enum WorkerMsg {
-    Frame { slot: Arc<SlotBuf>, flown: u64 },
+    Frame {
+        slot: Arc<SlotBuf>,
+        flown: u64,
+        record_video: bool,
+        snapshot: Option<PathBuf>,
+    },
     Finish,
 }
 
@@ -266,20 +273,27 @@ impl GpuRecorder {
         }
     }
 
-    fn poll_gate(&mut self) -> bool {
-        let Some(cfg) = self.cfg else { return false };
+    fn poll_gate(&mut self) -> (bool, Option<PathBuf>) {
+        let Some(cfg) = self.cfg else { return (false, None) };
         if self.gate == GateState::Finished {
-            return false;
+            return (false, None);
         }
         let Some(trigger) = cfg.trigger.as_ref() else {
-            return true;
+            return (true, None);
         };
         if self.last_gate_check.elapsed() < Duration::from_millis(80) {
-            return self.gate == GateState::Active;
+            return (self.gate == GateState::Active, None);
         }
         self.last_gate_check = Instant::now();
+        let snap_req = PathBuf::from(format!("{}.snap", trigger.display()));
+        let snapshot = if snap_req.exists() {
+            let _ = std::fs::remove_file(&snap_req);
+            Some(PathBuf::from(format!("{}.snap.ppm", trigger.display())))
+        } else {
+            None
+        };
         let exists = trigger.exists();
-        match (self.gate, exists) {
+        let record_video = match (self.gate, exists) {
             (GateState::Idle, true) => {
                 self.gate = GateState::Active;
                 tracing::info!(output = %cfg.output.display(), "gpu_record: trigger active, starting direct GPU capture");
@@ -295,7 +309,8 @@ impl GpuRecorder {
             }
             (GateState::Active, true) => true,
             _ => false,
-        }
+        };
+        (record_video, snapshot)
     }
 
     /// Records an asynchronous copy of `back` (currently in `COPY_DEST`) into a
@@ -308,7 +323,11 @@ impl GpuRecorder {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) -> Option<PendingFrame> {
-        if self.cfg.is_none() || self.tx.is_none() || !self.poll_gate() {
+        if self.cfg.is_none() || self.tx.is_none() {
+            return None;
+        }
+        let (record_video, snapshot) = self.poll_gate();
+        if !record_video && snapshot.is_none() {
             return None;
         }
         if width < 16 || height < 16 || !supports_format(format) {
@@ -370,13 +389,21 @@ impl GpuRecorder {
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
         }
-        Some(PendingFrame { slot: slot.clone() })
+        Some(PendingFrame { slot: slot.clone(), record_video, snapshot })
     }
 
     /// Hands the submitted fence value to the background encoder thread.
     pub(crate) fn submitted(&mut self, pending: PendingFrame, flown: u64) {
         if let Some(tx) = &self.tx {
-            if tx.send(WorkerMsg::Frame { slot: pending.slot.clone(), flown }).is_err() {
+            if tx
+                .send(WorkerMsg::Frame {
+                    slot: pending.slot.clone(),
+                    flown,
+                    record_video: pending.record_video,
+                    snapshot: pending.snapshot,
+                })
+                .is_err()
+            {
                 pending.slot.in_use.store(false, Ordering::Release);
             }
         } else {
@@ -565,8 +592,8 @@ fn encoder_thread(
     while let Ok(msg) = rx.recv() {
         match msg {
             WorkerMsg::Finish => break,
-            WorkerMsg::Frame { slot, flown } => {
-                if failed {
+            WorkerMsg::Frame { slot, flown, record_video, snapshot } => {
+                if failed && snapshot.is_none() {
                     slot.in_use.store(false, Ordering::Release);
                     continue;
                 }
@@ -607,6 +634,17 @@ fn encoder_thread(
                 }
                 // Release GPU readback slot immediately before potentially blocking on pipe I/O.
                 slot.in_use.store(false, Ordering::Release);
+
+                if let Some(snap_path) = snapshot {
+                    if let Err(e) = write_ppm_thumbnail(&rgba_buf, w, h, 320, 180, &snap_path) {
+                        tracing::warn!(path = %snap_path.display(), error = %e, "gpu_record: snapshot write failed");
+                    } else {
+                        tracing::info!(path = %snap_path.display(), "gpu_record: snapshot captured");
+                    }
+                }
+                if !record_video || failed {
+                    continue;
+                }
 
                 if pipe.as_ref().is_some_and(|p| p.width != slot.width || p.height != slot.height) {
                     close_ffmpeg(&mut pipe);
@@ -731,6 +769,35 @@ fn pack_rgba8(
         }
         _ => {}
     }
+}
+
+fn write_ppm_thumbnail(
+    rgba: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    path: &Path,
+) -> std::io::Result<()> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgba.len() < src_w * src_h * 4 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid image buffer"));
+    }
+    let header = format!("P6\n{dst_w} {dst_h}\n255\n");
+    let mut out = Vec::with_capacity(header.len() + dst_w * dst_h * 3);
+    out.extend_from_slice(header.as_bytes());
+    for dy in 0..dst_h {
+        let sy = (dy * src_h) / dst_h;
+        let row = sy * src_w * 4;
+        for dx in 0..dst_w {
+            let sx = (dx * src_w) / dst_w;
+            let px = row + sx * 4;
+            out.extend_from_slice(&rgba[px..px + 3]);
+        }
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    std::fs::write(&tmp, &out)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 #[cfg(test)]

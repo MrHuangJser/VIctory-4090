@@ -207,30 +207,54 @@ struct PadState {
 /// `VICTORY_INPUT_REPLAY=<file>` gives the title those readings at those
 /// times instead of the pads'. A line is `ms slot -` (no pad) or
 /// `ms slot buttons lt rt lx ly rx ry`, all in hex (the floats' bits). In a
-/// replayed file a line `wait` holds the readings until the file
-/// `<file>.go` exists; the times after it count from that moment.
+/// replayed file:
+/// - a line `wait` holds the readings until the file `<file>.go` exists; the
+///   times after it count from that moment;
+/// - a line `live` accepts live bounded gamepad commands from `<file>.cmd`
+///   (`<seq> <duration_ms> <buttons_hex> <lt> <rt> <lx> <ly> <rx> <ry>` in
+///   decimal floats, acknowledged via `<file>.cmd.ack`, auto-neutralizing
+///   slot 0 after `duration_ms`), advancing past `live` once `<file>.cmd`
+///   contains `done`.
 mod padtape {
     use super::{PADS, PadState};
     use std::io::Write;
+    use std::path::PathBuf;
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
 
     type Pads = [Option<PadState>; PADS];
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) enum Step {
+        Wait,
+        Live,
+        Sample(u64, usize, Option<PadState>),
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) enum LiveCommand {
+        Done,
+        Play(PathBuf),
+        Hold { seq: u64, duration_ms: u64, pad: PadState },
+    }
 
     struct Record {
         file: std::fs::File,
         last: Option<Pads>,
     }
 
-    struct Replay {
-        /// `None`: a `wait` line.
-        steps: Vec<Option<(u64, usize, Option<PadState>)>>,
+    pub(super) struct Replay {
+        steps: Vec<Step>,
         at: usize,
         now: Pads,
         /// The milliseconds the times of the steps count from.
         from: u64,
-        go: std::path::PathBuf,
+        go: PathBuf,
+        cmd: PathBuf,
+        ack: PathBuf,
         asked: u64,
+        cmd_seq: u64,
+        live_until_ms: Option<u64>,
     }
 
     fn start() -> Instant {
@@ -255,6 +279,163 @@ mod padtape {
         Some((ms, slot, pad))
     }
 
+    pub(super) fn parse_step(text: &str) -> Option<Step> {
+        match text.trim() {
+            "wait" => Some(Step::Wait),
+            "live" => Some(Step::Live),
+            other => line(other).map(|(ms, slot, pad)| Step::Sample(ms, slot, pad)),
+        }
+    }
+
+    pub(super) fn parse_live_command(text: &str) -> Option<LiveCommand> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.eq_ignore_ascii_case("done") {
+            return Some(LiveCommand::Done);
+        }
+        if let Some(rest) = trimmed.strip_prefix("play ").or_else(|| trimmed.strip_prefix("PLAY ")) {
+            let p = rest.trim().trim_matches('"');
+            return (!p.is_empty()).then(|| LiveCommand::Play(PathBuf::from(p)));
+        }
+        let mut words = trimmed.split_whitespace();
+        let seq = words.next()?.parse::<u64>().ok()?;
+        let duration_ms = words.next()?.parse::<u64>().ok()?;
+        let buttons_str = words.next()?;
+        let buttons = u32::from_str_radix(
+            buttons_str.strip_prefix("0x").or_else(|| buttons_str.strip_prefix("0X")).unwrap_or(buttons_str),
+            16,
+        )
+        .ok()?;
+        let parse_f = |w: Option<&str>, lo: f32, hi: f32| -> Option<f32> {
+            let v = w?.parse::<f32>().ok()?;
+            v.is_finite().then(|| v.clamp(lo, hi))
+        };
+        let left_trigger = parse_f(words.next(), 0.0, 1.0)?;
+        let right_trigger = parse_f(words.next(), 0.0, 1.0)?;
+        let left_x = parse_f(words.next(), -1.0, 1.0)?;
+        let left_y = parse_f(words.next(), -1.0, 1.0)?;
+        let right_x = parse_f(words.next(), -1.0, 1.0)?;
+        let right_y = parse_f(words.next(), -1.0, 1.0)?;
+        Some(LiveCommand::Hold {
+            seq,
+            duration_ms,
+            pad: PadState { buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y },
+        })
+    }
+
+    impl Replay {
+        pub(super) fn new(text: &str, path: &std::ffi::OsStr) -> Self {
+            let steps: Vec<Step> = text.lines().filter_map(parse_step).collect();
+            let mut go = path.to_os_string();
+            go.push(".go");
+            let mut cmd = path.to_os_string();
+            cmd.push(".cmd");
+            let mut ack = path.to_os_string();
+            ack.push(".cmd.ack");
+            Self {
+                steps,
+                at: 0,
+                now: [None; PADS],
+                from: 0,
+                go: go.into(),
+                cmd: cmd.into(),
+                ack: ack.into(),
+                asked: 0,
+                cmd_seq: 0,
+                live_until_ms: None,
+            }
+        }
+
+        pub(super) fn advance(&mut self, ms: u64) -> Pads {
+            while let Some(&step) = self.steps.get(self.at) {
+                match step {
+                    Step::Wait => {
+                        // Asked four times a second at most.
+                        if ms < self.asked.saturating_add(250) {
+                            break;
+                        }
+                        self.asked = ms;
+                        if !self.go.exists() {
+                            break;
+                        }
+                        self.from = ms;
+                    }
+                    Step::Live => {
+                        if self.live_until_ms.is_some_and(|until| ms >= until) {
+                            self.now[0] = Some(PadState::default());
+                            self.live_until_ms = None;
+                        }
+                        if ms >= self.asked.saturating_add(25) {
+                            self.asked = ms;
+                            if let Ok(text) = std::fs::read_to_string(&self.cmd)
+                                && let Some(command) = parse_live_command(&text)
+                            {
+                                match command {
+                                    LiveCommand::Done => {
+                                        let _ = std::fs::remove_file(&self.cmd);
+                                        self.now[0] = Some(PadState::default());
+                                        self.live_until_ms = None;
+                                        self.from = ms;
+                                        self.at += 1;
+                                        continue;
+                                    }
+                                    LiveCommand::Play(macro_path) => {
+                                        let _ = std::fs::remove_file(&self.cmd);
+                                        self.now[0] = Some(PadState::default());
+                                        self.live_until_ms = None;
+                                        if let Ok(macro_text) = std::fs::read_to_string(&macro_path) {
+                                            let mut spliced: Vec<Step> = Vec::new();
+                                            let mut last_at = 0u64;
+                                            for step in macro_text.lines().filter_map(parse_step) {
+                                                if let Step::Sample(at, slot, pad) = step {
+                                                    last_at = last_at.max(at);
+                                                    spliced.push(Step::Sample(at, slot, pad));
+                                                }
+                                            }
+                                            // Shift any trailing scripted steps after the macro's end so
+                                            // the macro completes cleanly before trailing orbit/walk steps run.
+                                            let tail_offset = last_at.saturating_add(100);
+                                            for step in &mut self.steps[self.at + 1..] {
+                                                if let Step::Sample(at, _, _) = step {
+                                                    *at = at.saturating_add(tail_offset);
+                                                }
+                                            }
+                                            let insert_at = self.at + 1;
+                                            self.steps.splice(insert_at..insert_at, spliced);
+                                        }
+                                        let _ = std::fs::write(&self.ack, "play");
+                                        self.from = ms;
+                                        self.at += 1;
+                                        continue;
+                                    }
+                                    LiveCommand::Hold { seq, duration_ms, pad } if seq > self.cmd_seq => {
+                                        self.cmd_seq = seq;
+                                        self.now[0] = Some(pad);
+                                        self.live_until_ms =
+                                            (duration_ms > 0).then(|| ms.saturating_add(duration_ms));
+                                        let _ = std::fs::write(&self.ack, seq.to_string());
+                                    }
+                                    LiveCommand::Hold { .. } => {}
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Step::Sample(at, slot, pad) => {
+                        if at > ms.saturating_sub(self.from) {
+                            break;
+                        }
+                        self.now[slot] = pad;
+                    }
+                }
+                self.at += 1;
+            }
+            self.now
+        }
+    }
+
     pub(super) fn replaying() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
@@ -264,47 +445,28 @@ mod padtape {
 
     pub(super) fn apply(pads: &mut Pads) {
         static REPLAY: OnceLock<Option<Mutex<Replay>>> = OnceLock::new();
-        static RECORD: OnceLock<Option<Mutex<Record>>> = OnceLock::new();
         let ms = start().elapsed().as_millis() as u64;
         let replay = REPLAY.get_or_init(|| {
             let path = std::env::var_os("VICTORY_INPUT_REPLAY").filter(|v| !v.is_empty())?;
             let text = std::fs::read_to_string(&path).ok()?;
-            let steps: Vec<_> = text
-                .lines()
-                .filter_map(|l| if l.trim() == "wait" { Some(None) } else { line(l).map(Some) })
-                .collect();
-            println!("input          replayed from a file: {} steps", steps.len());
-            let mut go = path.clone();
-            go.push(".go");
-            Some(Mutex::new(Replay { steps, at: 0, now: [None; PADS], from: 0, go: go.into(), asked: 0 }))
+            let replay = Replay::new(&text, &path);
+            println!("input          replayed from a file: {} steps", replay.steps.len());
+            Some(Mutex::new(replay))
         });
         if let Some(replay) = replay {
             let mut r = replay.lock().unwrap_or_else(|e| e.into_inner());
-            while let Some(&step) = r.steps.get(r.at) {
-                match step {
-                    None => {
-                        // Asked four times a second at most.
-                        if ms < r.asked + 250 {
-                            break;
-                        }
-                        r.asked = ms;
-                        if !r.go.exists() {
-                            break;
-                        }
-                        r.from = ms;
-                    }
-                    Some((at, slot, pad)) => {
-                        if at > ms - r.from {
-                            break;
-                        }
-                        r.now[slot] = pad;
-                    }
-                }
-                r.at += 1;
-            }
-            *pads = r.now;
+            *pads = r.advance(ms);
+        }
+    }
+
+    /// Records the effective gamepad readings (including merged MNK / keyboard-mouse
+    /// fallback pad on slot 0 when no physical controller is active) whenever
+    /// `VICTORY_INPUT_RECORD=<file>` is set and replay is inactive.
+    pub(super) fn record(pads: Pads) {
+        if replaying() {
             return;
         }
+        static RECORD: OnceLock<Option<Mutex<Record>>> = OnceLock::new();
         let record = RECORD.get_or_init(|| {
             let path = std::env::var_os("VICTORY_INPUT_RECORD").filter(|v| !v.is_empty())?;
             let file = std::fs::File::create(path).ok()?;
@@ -312,6 +474,7 @@ mod padtape {
             Some(Mutex::new(Record { file, last: None }))
         });
         if let Some(record) = record {
+            let ms = start().elapsed().as_millis() as u64;
             let mut r = record.lock().unwrap_or_else(|e| e.into_inner());
             for slot in 0..PADS {
                 if r.last.is_some_and(|last| last[slot] == pads[slot]) {
@@ -332,7 +495,7 @@ mod padtape {
                     ),
                 };
             }
-            r.last = Some(*pads);
+            r.last = Some(pads);
         }
     }
 }
@@ -965,6 +1128,7 @@ impl State {
                 .flatten()
                 .fold(merged(merged(base_fallback, look), overlay.pad), merged);
             let pad = apply_trigger_overrides(pad, overlay.lt_override, overlay.rt_override);
+            padtape::record([Some(pad), None, None, None]);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, (!pads_only).then_some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -973,6 +1137,7 @@ impl State {
         // device, and must not keep the keyboard's stand-in pad away.
         let mut any_pad = false;
         let mut first_merged = false;
+        let mut recorded_pads: [Option<PadState>; PADS] = [None; PADS];
         for (slot, pad) in pads.into_iter().enumerate() {
             // A pad that has never shown input is not a device: it neither
             // takes the keyboard's stand-in pad away nor shows up as a
@@ -1002,15 +1167,21 @@ impl State {
                     p
                 }
             });
+            recorded_pads[slot] = pad;
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| {
-            Value::Pad(apply_trigger_overrides(
+        let fallback_pad = (!any_pad).then(|| {
+            apply_trigger_overrides(
                 merged(merged(base_fallback, look), overlay.pad),
                 overlay.lt_override,
                 overlay.rt_override,
-            ))
+            )
         });
+        if let Some(fp) = fallback_pad {
+            recorded_pads[0] = Some(fp);
+        }
+        padtape::record(recorded_pads);
+        let fallback = fallback_pad.map(Value::Pad);
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, (!pads_only).then_some(Value::Keys(keys)), now, &mut events);
         events

@@ -1668,6 +1668,40 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - `cargo test --workspace --locked`: **2,156 passed, 0 test-layout/code regressions** (`victory-shader`: 486/486, `victory-gpu`: 898/898, `victory-hle`: 416/416, `victory`: 52/52, `xtask`: 6/6 `test_layout` + 6/6 `policy` unit checks; pre-existing upstream `frame_users.rs` hex-run warning in `repository_passes_policy` untouched).
 - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
 
+---
+
+## 2026-12-06 — Indoor Lighting Flicker Telemetry, `ambient`/`CS_RayMiss` HWRT Discovery (`a163a`) & Macro Replay Tooling
+
+### 1. Indoor Multi-Speed Orbit & Walkthrough Findings (`a161b` / `a162a` / `a162b` / `a163a`)
+- **Zero-compile preload verified live (`a161b`)**: `shaders hits=4234 misses=0`, `host pipeline library made=0 loaded=4561` (`0` live shader/PSO compiles).
+- **Wasted `ambient` stand-in under `VICTORY_HW_RT=1` (`a162a` vs `a163a`)**:
+  - `crates/victory-gpu/src/ambient.rs::on()` checked only `pipeline::builder_runs()` (software BVH builder) and omitted `hwrt::requested()`, while `ambient::specular()` defaulted to `Some(1.0, 0.0)` even when `VICTORY_AMBIENT=0`. Meanwhile `draw.rs::sky_miss_left_out()` dropped `CS_RayMiss` for opaque/alpha reflection layers even under `VICTORY_HW_RT=1`.
+  - Matched 26 s multi-speed indoor camera orbit A/B (`a162a` default vs `a163a` with `VICTORY_RAYMISS_KEEP=1, VICTORY_AMBIENT_SPECULAR=0`, native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`):
+    - `fps_avg`: `27.70 -> 32.65 FPS` (**`+4.95 FPS / +17.9%`**, peak `42.9 FPS`)
+    - `gpu_busy_ms`: `22.60 -> 18.52 ms` (**`-4.08 ms / -18.1%`**)
+    - `cpu_submit_ms`: `19.13 -> 17.30 ms` (**`-1.83 ms`**)
+    - Visual QA: `0` indoor lighting flicker on the indoor mirror/room orbit (`canopy_max=1.99`, `>=5: 0`).
+- **Two confirmed indoor lighting flicker signatures caught via native-resolution ROI peak scans (reproduced under default `VICTORY_HW_RT=1`, both `DLSS off` and `DLAA`)**:
+  1. **1–2 frame glass & adjacent glossy surface reflection strobe** (`a161b` peak #1/#3, `a162b` peak #3/#4/#6): repeats even while completely stationary.
+  2. **1-frame indoor floor direct-sunlight flash** (`hot=88–100%`, `ABA1=51–65`): entire interior floor receives direct sunlight for a single frame (shadow-caster/occlusion dropout), then snaps back to shadow on the very next frame; reproduces twice within 4 s on the recorded interior walkthrough macro.
+
+### 2. Macro Recording, Dynamic Splice Replay & Back-Buffer Snapshot Tooling
+- **`crates/victory-hle/src/modules/gameinput.rs` & `crates/victory-hle/tests/unit/modules/gameinput.rs`**:
+  - Added `padtape` `live` directive with bounded hold commands (`<seq> <ms> ...`), `done`, and `play <macro.padtape>` splicing (automatically offsetting trailing steps after the spliced macro) for deterministic scene-matched replay.
+  - Moved `VICTORY_INPUT_RECORD` recording into `State::poll` (`padtape::record`) so effective merged inputs (both physical gamepads and keyboard/mouse fallback pad on slot 0) are captured cleanly.
+  - Added unit test `padtape_live_parses_commands_auto_neutralizes_and_advances_on_done`.
+- **`crates/victory-gpu/src/host/recorder.rs` & `crates/victory-gpu/tests/unit/host/recorder.rs`**:
+  - Added one-shot `<trigger>.snap` -> `<trigger>.snap.ppm` (`320x180` binary PPM thumbnail) capture directly from the D3D12 back-buffer readback path (even while video gate is `Idle`, zero extra env vars, works regardless of desktop session or focus) for `<5 ms` spawn-scene matching against off-repo reference thumbnails.
+  - Added unit test `write_ppm_thumbnail_downsamples_rgba_cleanly`.
+
+### 3. Verification
+- `cargo test -p victory-hle --lib padtape_live --locked`: **PASS**.
+- `cargo test -p victory-gpu --lib host::recorder::tests --locked`: **2 passed, 0 failed**.
+- `cargo clippy -p victory-hle -p victory-gpu --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo build --release --locked -p victory`: **PASS** (live macro capture recorded `128` events from merged MNK/gamepad input and trimmed cleanly to a deterministic `38.2 s` replay macro).
+- `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
+
 
 
 

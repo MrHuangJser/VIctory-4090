@@ -39,3 +39,28 @@ fn pack_rgba8_handles_pitch_padding_and_swap_chain_formats() {
     assert!((120..=135).contains(&out1[2]), "got {}", out1[2]);
     assert_eq!(out1[3], 255);
 }
+
+#[test]
+fn write_ppm_thumbnail_downsamples_rgba_cleanly() {
+    let dir = std::env::temp_dir().join(format!("victory-rec-snap-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let out = dir.join("snap.ppm");
+    // 4x2 RGBA image: left half red (255,0,0), right half blue (0,0,255)
+    let mut rgba = vec![0u8; 4 * 2 * 4];
+    for y in 0..2 {
+        for x in 0..4 {
+            let i = (y * 4 + x) * 4;
+            if x < 2 {
+                rgba[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+    }
+    write_ppm_thumbnail(&rgba, 4, 2, 2, 1, &out).unwrap();
+    let bytes = std::fs::read(&out).unwrap();
+    let prefix = b"P6\n2 1\n255\n";
+    assert!(bytes.starts_with(prefix));
+    assert_eq!(&bytes[prefix.len()..], &[255, 0, 0, 0, 0, 255]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

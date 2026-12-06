@@ -991,3 +991,82 @@ fn effective_base_triggers_matches_one_pad_and_multi_pad_poll_rules() {
         (0.0, 1.0)
     );
 }
+
+#[test]
+fn padtape_live_parses_commands_auto_neutralizes_and_advances_on_done() {
+    let dir = std::env::temp_dir().join(format!("victory-padtape-live-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let tape = dir.join("pilot.padtape");
+    let cmd = dir.join("pilot.padtape.cmd");
+    let ack = dir.join("pilot.padtape.cmd.ack");
+    let _ = std::fs::remove_file(&cmd);
+    let _ = std::fs::remove_file(&ack);
+
+    assert_eq!(padtape::parse_live_command("done"), Some(padtape::LiveCommand::Done));
+    assert_eq!(padtape::parse_live_command("1 500 0x4 NaN 0 0 0 0 0"), None);
+    let parsed = padtape::parse_live_command("7 800 0x20 1.5 -0.2 -2.0 0.75 0.5 -0.25").unwrap();
+    assert_eq!(
+        parsed,
+        padtape::LiveCommand::Hold {
+            seq: 7,
+            duration_ms: 800,
+            pad: PadState {
+                buttons: 0x20,
+                left_trigger: 1.0,
+                right_trigger: 0.0,
+                left_x: -1.0,
+                left_y: 0.75,
+                right_x: 0.5,
+                right_y: -0.25,
+            },
+        }
+    );
+
+    let script = "0 0 0 0 0 0 0 0 0\nlive\n0 0 4 0 0 0 0 0 0\n";
+    let mut replay = padtape::Replay::new(script, tape.as_os_str());
+    let p0 = replay.advance(0);
+    assert_eq!(p0[0], Some(PadState::default()));
+
+    // Issue a 500ms forward walk command and verify ack + auto-neutral.
+    std::fs::write(&cmd, "1 500 0 0 0 0.0 0.8 0.25 0.0").unwrap();
+    let p1 = replay.advance(50);
+    assert_eq!(p1[0].unwrap().left_y, 0.8);
+    assert_eq!(p1[0].unwrap().right_x, 0.25);
+    assert_eq!(std::fs::read_to_string(&ack).unwrap(), "1");
+
+    // Still active before 550ms.
+    let p2 = replay.advance(500);
+    assert_eq!(p2[0].unwrap().left_y, 0.8);
+
+    // Auto-neutralized at 550ms without needing a second command.
+    let p3 = replay.advance(550);
+    assert_eq!(p3[0], Some(PadState::default()));
+
+    // Transition out of live into the trailing scripted step on `done`.
+    std::fs::write(&cmd, "done").unwrap();
+    let p4 = replay.advance(600);
+    assert_eq!(p4[0].unwrap().buttons, 0x4);
+    assert!(!cmd.exists());
+
+    // `play <file>` splices an external recorded macro and shifts trailing steps after it.
+    let macro_file = dir.join("spawn_test.padtape");
+    let rx_half = 0.5_f32.to_bits();
+    std::fs::write(
+        &macro_file,
+        format!("0 0 0 0 0 0 0 {rx_half:x} 0\n190 0 0 0 0 0 0 0 0\n"),
+    )
+    .unwrap();
+    let mut replay2 = padtape::Replay::new(script, tape.as_os_str());
+    let _ = replay2.advance(0);
+    std::fs::write(&cmd, format!("play {}", macro_file.display())).unwrap();
+    let pm0 = replay2.advance(100);
+    assert_eq!(pm0[0].unwrap().right_x, 0.5);
+    assert_eq!(std::fs::read_to_string(&ack).unwrap(), "play");
+    // Macro neutralizes at 100 + 0x190 (= 500ms); trailing button 0x4 runs at 100 + 0x190 + 100 (= 600ms).
+    let pm1 = replay2.advance(500);
+    assert_eq!(pm1[0], Some(PadState::default()));
+    let pm2 = replay2.advance(600);
+    assert_eq!(pm2[0].unwrap().buttons, 0x4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
