@@ -811,12 +811,14 @@ pub(crate) fn for_each_alias_in(first_block: usize, last_block: usize, mut f: im
         }
         return;
     }
+    let mut held: Option<(usize, std::sync::RwLockReadGuard<'_, Option<AliasMap>>)> = None;
     for block in first_block..last_block {
         if !ALIASED_BLOCKS.any(block, block + 1) {
             continue;
         }
         let phys = VIEW_TABLE.load(block);
         if phys == 0 {
+            held = None;
             if crate::watch::prof_refresh() {
                 ALIAS_FB_COUNT.fetch_add(1, Ordering::Relaxed);
             }
@@ -825,10 +827,17 @@ pub(crate) fn for_each_alias_in(first_block: usize, last_block: usize, mut f: im
             }
             continue;
         }
-        let shard = ALIAS_SHARDS[alias_shard_idx(phys)]
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(aliases) = shard.as_ref().and_then(|m| m.get(&phys)) {
+        let shard_idx = alias_shard_idx(phys);
+        if !held.as_ref().is_some_and(|&(idx, _)| idx == shard_idx) {
+            drop(held.take());
+            let guard = ALIAS_SHARDS[shard_idx]
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            held = Some((shard_idx, guard));
+        }
+        if let Some((_, shard)) = &held
+            && let Some(aliases) = shard.as_ref().and_then(|m| m.get(&phys))
+        {
             f(block, aliases.as_slice());
         }
     }

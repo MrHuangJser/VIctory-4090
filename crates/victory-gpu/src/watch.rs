@@ -1028,14 +1028,14 @@ fn refusals<T>(f: impl FnOnce(&mut std::collections::HashSet<(usize, usize)>) ->
     })
 }
 
-/// The pages of `[first, last)` the kernel says were written since it was
-/// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
-/// memory of one reservation. The caller holds the range ([`Asking`]).
-fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+/// Appends the pages of `[first, last)` the kernel says were written since it
+/// was last asked directly into `out`, returning `false` if the range is not
+/// write-watched memory of one reservation. The caller holds the range ([`Asking`]).
+fn kernel_written_into(first: usize, last: usize, out: &mut Vec<(usize, u16)>) -> bool {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     if refusals(|r| r.contains(&(first, last))) {
-        return None;
+        return false;
     }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
@@ -1082,7 +1082,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             });
             refusals(|r| r.insert((first, last)));
             shared_refused_insert(first, last);
-            return None;
+            return false;
         }
         if !WATCHED_BLOCKS.all(first, last) {
             WATCHED_BLOCKS.set_range(first, last);
@@ -1098,16 +1098,28 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(0, 1);
             tally(1, ((last - first) * (PAGE >> 10)) as u64);
         }
-        let mut pages: Vec<(usize, u16)> = Vec::new();
+        let base_len = out.len();
         for &at in &found[..count] {
             let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
-            match pages.last_mut() {
-                Some((last, parts)) if *last == page => *parts |= part,
-                _ => pages.push((page, part)),
+            if out.len() > base_len
+                && let Some((last, parts)) = out.last_mut()
+                && *last == page
+            {
+                *parts |= part;
+            } else {
+                out.push((page, part));
             }
         }
-        Some(pages)
+        true
     })
+}
+
+/// The pages of `[first, last)` the kernel says were written since it was
+/// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
+/// memory of one reservation. The caller holds the range ([`Asking`]).
+fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    let mut pages = Vec::new();
+    kernel_written_into(first, last, &mut pages).then_some(pages)
 }
 
 /// Confirmed `MEM_WRITE_WATCH` `VirtualAlloc` reservation intervals
@@ -1437,56 +1449,84 @@ pub(crate) fn ask_ahead_done() {
 /// pass, including lone ranges, and lets that asking stand until
 /// [`ask_once_end`].
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
+    #[derive(Default)]
+    struct AskScratch {
+        pieces: Vec<(usize, usize)>,
+        runs: Vec<(usize, usize, usize, usize)>,
+        asked: Vec<(usize, usize)>,
+        written: Vec<(usize, u16)>,
+    }
+    thread_local! {
+        static ASK_TLS: std::cell::RefCell<AskScratch> = const {
+            std::cell::RefCell::new(AskScratch {
+                pieces: Vec::new(),
+                runs: Vec::new(),
+                asked: Vec::new(),
+                written: Vec::new(),
+            })
+        };
+    }
     ask_once_end();
     crate::heap_hooks::tell_watch();
-    let owned_ranges = owned_snapshot();
-    let mut pieces: Vec<(usize, usize)> = Vec::new();
-    for &(start, end) in ranges {
-        if start >= end || published_after_tell(start, end) {
-            continue;
+    let mut scratch = ASK_TLS.with_borrow_mut(std::mem::take);
+    scratch.pieces.clear();
+    scratch.runs.clear();
+    scratch.asked.clear();
+    scratch.written.clear();
+    {
+        let has_owned = HAS_OWNED.load(std::sync::atomic::Ordering::Acquire);
+        let owned_guard = has_owned.then(|| OWNED.read().unwrap_or_else(|e| e.into_inner()));
+        let owned_slice: &[(usize, usize)] = owned_guard.as_deref().map_or(&[], Vec::as_slice);
+        for &(start, end) in ranges {
+            if start >= end || published_after_tell(start, end) {
+                continue;
+            }
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if !owned_slice.is_empty() && owned_in(owned_slice, first, last) {
+                continue;
+            }
+            if PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last) {
+                continue;
+            }
+            scratch.pieces.push((first, last));
         }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if owned_in(&owned_ranges, first, last) {
-            continue;
-        }
-        if PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last) {
-            continue;
-        }
-        pieces.push((first, last));
     }
-    if pieces.is_empty() {
+    if scratch.pieces.is_empty() {
+        ASK_TLS.with_borrow_mut(|slot| *slot = scratch);
         return;
     }
-    pieces.sort_unstable();
-    pieces.dedup();
+    scratch.pieces.sort_unstable();
+    scratch.pieces.dedup();
     let gap = ahead_gap();
-    let regions = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len() && can_merge_ask_run(&regions, first, last, pieces[k].0, pieces[k].1, gap) {
-            last = last.max(pieces[k].1);
-            k += 1;
+    {
+        let regions = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < scratch.pieces.len() {
+            let first = scratch.pieces[i].0;
+            let mut last = scratch.pieces[i].1;
+            let mut k = i + 1;
+            while k < scratch.pieces.len()
+                && can_merge_ask_run(&regions, first, last, scratch.pieces[k].0, scratch.pieces[k].1, gap)
+            {
+                last = last.max(scratch.pieces[k].1);
+                k += 1;
+            }
+            scratch.runs.push((i, k, first, last));
+            i = k;
         }
-        runs.push((i, k, first, last));
-        i = k;
     }
-    let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+    let _held = Askings::hold_or_all(merged(scratch.runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     // Keep `GetWriteWatch(..., RESET)` serial on `victory-ask`: calling it from
     // multiple threads concurrently hits Windows' process-wide working-set lock
     // convoy (3.95 ms -> 11.07 ms in Iter 6B).
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for &(i, k, ..) in &runs {
-        ask_run_all(&pieces[i..k], &mut asked, &mut written);
+    for &(i, k, ..) in &scratch.runs {
+        ask_run_all(&scratch.pieces[i..k], &mut scratch.asked, &mut scratch.written);
     }
-    let ahead = merged(asked);
-    note_hot(&written);
+    let ahead = merged(std::mem::take(&mut scratch.asked));
+    note_hot(&scratch.written);
     let jw_t = prof_refresh().then(std::time::Instant::now);
     let now = next_asking();
-    for (page, parts) in written {
+    for &(page, parts) in &scratch.written {
         note_global_page(page, parts, now);
     }
     advance_journal_committed(now);
@@ -1501,6 +1541,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if let Some(t) = jw_t {
         WPROF[8].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
+    ASK_TLS.with_borrow_mut(|slot| *slot = scratch);
 }
 
 /// `VICTORY_ASK_FIRST=1` (off by default; with [`once`]): a submission's one
@@ -1881,8 +1922,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if let Some(pages) = kernel_written(first, last) {
-        written.extend(pages);
+    if kernel_written_into(first, last, written) {
         asked.push((first, last));
         return;
     }
@@ -1905,8 +1945,7 @@ fn ask_run_all(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, writt
     if pieces.len() == 1 && (PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last)) {
         return;
     }
-    if let Some(pages) = kernel_written(first, last) {
-        written.extend(pages);
+    if kernel_written_into(first, last, written) {
         asked.push((first, last));
         return;
     }
@@ -2771,7 +2810,16 @@ fn settle_shard(shard: usize, g: &mut Guards) {
             PUBLISHED.clear(block);
             PROTECTED.clear(block);
         }
-        g.opened_at(block, at, hot);
+        let is_aliased = was_aliased || had_others;
+        let eff_hot = if is_aliased {
+            match (hot, hot_alias()) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            hot
+        };
+        g.opened_at(block, at, eff_hot);
         OPEN_DONE.clear(block);
         OPENING.clear(block);
     }
@@ -3474,6 +3522,33 @@ fn hot() -> Option<std::time::Duration> {
     }
 }
 
+/// How long a repeatedly-faulting **aliased** block rests before being
+/// re-protected (`VICTORY_GUARD_HOT_ALIAS=<milliseconds>`, opt-in; default `0`).
+///
+/// Resting hot aliases skips `VirtualProtect` syscalls in `cover_in_shard_mask`,
+/// but currently also keeps overlapping non-carded and `changes_only` shadows
+/// unpublished (`a145b`: `nc_mb` `9 -> 27.7 MB`, `card_sync` `1.0 -> 2.0 ms`),
+/// so it remains opt-in until scoped strictly to diff-copied carded blocks.
+fn hot_alias() -> Option<std::time::Duration> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        static HOT_ALIAS: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+        let keep = *HOT_ALIAS.get_or_init(|| {
+            let ms = std::env::var("VICTORY_GUARD_HOT_ALIAS")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|ms| *ms > 0.0)
+                .unwrap_or(0.0);
+            std::time::Duration::from_secs_f64(ms.min(1e6) / 1000.0)
+        });
+        (!keep.is_zero()).then_some(keep)
+    }
+}
+
 struct Guards {
     /// Blocks we made read-only.
     protected: Blocks,
@@ -3553,7 +3628,16 @@ impl Guards {
 
     /// A write fault opened `block`.
     fn opened(&mut self, block: usize) {
-        self.opened_at(block, std::time::Instant::now(), hot());
+        let is_aliased = (crate::inplace::aliased_word(block >> STRIPE_SHIFT) & (1u64 << (block & 63))) != 0;
+        let eff_hot = if is_aliased {
+            match (hot(), hot_alias()) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            hot()
+        };
+        self.opened_at(block, std::time::Instant::now(), eff_hot);
     }
 
     /// A write fault opened `block` at `at`; `hot`, as the faulting thread

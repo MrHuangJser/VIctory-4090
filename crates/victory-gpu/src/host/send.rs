@@ -86,13 +86,15 @@ fn make_pass(device: &ID3D12Device) -> Option<Pass> {
     }
 }
 
-/// Memory a submission's sends come from, mapped (either SysRAM `UPLOAD` or
-/// device-local ReBAR `GPU_UPLOAD` when `on_card` is true).
+/// Memory a submission's sends come from, mapped (either SysRAM `UPLOAD` /
+/// write-back `L0` when `is_wb` is true, or device-local ReBAR `GPU_UPLOAD`
+/// when `on_card` is true).
 pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
     on_card: bool,
+    is_wb: bool,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -161,6 +163,14 @@ fn on_card() -> bool {
     })
 }
 
+/// Whether SysRAM send buffers request CPU-cached `WRITE_BACK` `L0` custom
+/// heap memory (`VICTORY_SEND_WB`, default on via `toggled!`) so `send::take`
+/// writes at full L1/L2/L3 cache speed instead of stalling on write-combining
+/// buffers; falls back cleanly to standard `UPLOAD` + AVX2 non-temporal stores.
+fn write_back() -> bool {
+    crate::toggled!("VICTORY_SEND_WB")
+}
+
 fn bar_room_available(host: &Host, alloc: u64) -> bool {
     // BAR `GPU_UPLOAD` lives in discrete VRAM (not host RAM), so using it when
     // VRAM has headroom actually relieves host RAM pressure. Only gate on our
@@ -216,6 +226,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
                 data: data as usize,
                 size: alloc,
                 on_card: true,
+                is_wb: false,
             });
         }
     }
@@ -233,13 +244,14 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     } else {
         size.next_multiple_of(8 << 20)
     };
-    let (buffer, data, _) = host.upload_buffer_maybe_wb(size, false)?;
+    let (buffer, data, is_wb) = host.upload_buffer_maybe_wb(size, write_back())?;
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,
         data: data as usize,
         size,
         on_card: false,
+        is_wb,
     })
 }
 
@@ -287,15 +299,16 @@ pub(super) struct Own {
     used: u64,
 }
 
-/// Runs whose pairs are one piece of work.
-const RUNS_AT_A_TIME: usize = 4096;
+/// Runs whose pairs are one piece of work (1024 balances parallel fan-out
+/// across `victory-wide` workers without over-fragmenting PCIe BAR writes).
+const RUNS_AT_A_TIME: usize = 1024;
 
 /// Target byte size per parallel copy task into upload memory.
 const COPY_TASK_BYTES: usize = 128 << 10;
 /// Minimum total long-run copy bytes to parallelize when there is no scatter work.
 const PARALLEL_COPY_MIN_BYTES: u64 = 256 << 10;
 /// Minimum number of long runs to parallelize even when each is small.
-const PARALLEL_COPY_MIN_RUNS: usize = 64;
+const PARALLEL_COPY_MIN_RUNS: usize = 32;
 /// Minimum bytes for the many-small-runs path to create at least two tasks.
 const PARALLEL_COPY_SMALL_BYTES: u64 = COPY_TASK_BYTES as u64 + 1;
 
@@ -423,7 +436,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             (shadow, &ranges[start..end], to)
         })
         .collect();
-    let use_stream_wc = memory.on_card;
+    let use_stream_wc = memory.on_card || !memory.is_wb;
     let run_scatter = |i: usize| {
         #[repr(align(64))]
         struct PairStage([[u32; 2]; 512]);
@@ -598,7 +611,7 @@ impl Own {
                     });
                 }
             }
-            if self.memory.on_card && has_runs && has_pairs {
+            if (self.memory.on_card || self.memory.is_wb) && has_runs && has_pairs {
                 first_eb.push(D3D12_BUFFER_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC_COPY,
                     SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
@@ -682,11 +695,12 @@ impl Own {
                 last.push(transition(&shadow.buffer, was, read));
             }
         }
-        // `GPU_UPLOAD` BAR buffers start in `COMMON` (not `GENERIC_READ` like
-        // `UPLOAD` buffers): after implicit promotion to `COPY_SOURCE` by
-        // `CopyBufferRegion`, transition explicitly to `NON_PIXEL_SHADER_RESOURCE`
-        // before `SCATTER` reads pairs from the same buffer.
-        if self.memory.on_card && has_runs && has_pairs {
+        // `GPU_UPLOAD` BAR and `WRITE_BACK` `L0` custom-heap buffers start in
+        // `COMMON` (not `GENERIC_READ` like `UPLOAD` buffers): after implicit
+        // promotion to `COPY_SOURCE` by `CopyBufferRegion`, transition
+        // explicitly to `NON_PIXEL_SHADER_RESOURCE` before `SCATTER` reads
+        // pairs from the same buffer.
+        if (self.memory.on_card || self.memory.is_wb) && has_runs && has_pairs {
             first.push(transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, read));
         }
         // SAFETY: the caller's; live objects.

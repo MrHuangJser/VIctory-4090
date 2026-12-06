@@ -1121,6 +1121,43 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - **Dual Visual QA (`a144d`)**: Parent `read_file` + persistent Visual QA subagent signed off **PASS** across storyboard, `peak1`–`peak3`, and full gameplay clip (`0` character NaN blotches, `0` foliage dropouts, `0` split-recording state-restore glitches).
 - **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu` (`896` passed, `0` failed), `cargo xtask policy --staged` PASS.
 
+---
+
+## 2026-12-06 — `CPU-12C`: Async `victory-take` `send::take`, Guarded 4 KiB AVX2 `page_diff_copy`, Flat `Batch::ahead_spans`, `BIG_SPAN=32M` & Lock-Free `ask_once`/`cross::plan`
+
+### 1. Root-Cause Findings (`a145a`/`a145b` Profiling & Controlled A/B)
+- Profiling `victory-submit` (`20.28 ms/f` on `a144d`) exposed four directly attackable submission-thread bottlenecks:
+  1. **Guarded (`ww=0`) 64 KiB over-upload in `Shadow::take_all`**: the 174 MiB mapped-view constant + skinning ring uses 64 KiB `VirtualProtect` blocks; every dirty 64 KiB block blindly marked all 16 × 4 KiB pages dirty in `card.dirty` and copied `34–40 MB/f` across the PCIe BAR (`send::take = 2.05–2.64 ms/f`).
+  2. **Synchronous `send::take` on `victory-submit`**: even with `VICTORY_SUBMIT_SPLIT=1`, `Host::card_take` ran `send::take` synchronously on `victory-submit` (`card_copies_ms = 2.57 ms/f`) while `victory-wide` sat completely idle during the subsequent submission's `lane_wait` (`~8–10 ms/f`), `copy_spans`, `cross::plan`, and `ask_once`.
+  3. **Submission-thread metadata & lock churn**: `refresh_front` inserted ~15,200 spans/f into a second `HashMap` (`Batch::ahead`), `ask_first` double-locked `list.deferred()`, `cross::plan` re-locked every list to scan `Step::GpuWrite`, `watch::ask_once` allocated ~281 `Vec`s/f, `inplace::for_each_alias_in` re-locked `ALIAS_SHARDS` per block, and `stale_of_with` serialized `2–32 MiB` shadows.
+  4. **Eliminated hypothesis (`a145b`)**: enabling `VICTORY_GUARD_HOT_ALIAS=80` by default halved `pcov_d` `VirtualProtect` time (`6.49 -> 2.01–3.34 ms`), but leaving aliased blocks unpublished also affected overlapping non-carded and `changes_only` shadows, tripling `nc_mb` (`9.0 -> 27.7 MB`, `+1.9 ms` in `SPLIT[1]`), doubling `guard` calls (`325 -> 720`), and fragmenting `changes_only` scatters (`card_sync` GPU `1.0 -> 2.0 ms`). Kept `VICTORY_GUARD_HOT_ALIAS` strictly opt-in (`default 0`) until scoped exclusively to diff-copied carded blocks.
+
+### 2. Implemented Changes
+- **`crates/victory-gpu/src/shadow.rs`**:
+  - Added `VICTORY_GUARD_DIFF_COPY=1` (default on via `toggled!`) + `Shadow::can_diff_guarded()` + `Shadow::diff_copy_into()`: scans previously-copied guarded carded shadows in 4 KiB pages via AVX2 `safecopy::page_diff_copy` (coalescing 1-page gaps within a 64 KiB block to keep GPU `CopyBufferRegion` counts lean), slashing PCIe BAR upload volume by `-68%` (`34–40 MB -> 11.7 MB/f`) and `send::take` CPU time by `-65%` (`2.4 -> 0.83 ms/f`).
+- **`crates/victory-gpu/src/host.rs`**:
+  - Added `VICTORY_ASYNC_SEND_TAKE=1` (default on via `toggled!`) with dedicated `victory-take` worker (`AsyncSendTake`, `start_async_send_take`, `wait_send_taken`): dispatches `send::take` immediately at `card_take` (never queued behind `victory-send`'s prior `card_record`) and joins before `stale_under_flights_with` / `refresh_front` on the next submission, slashing `card_copies_ms` `2.57 -> 0.72 ms` (`-72%`).
+  - Replaced `refresh_front`'s `Batch::ahead` `HashMap` insertions with flat `Batch::ahead_spans: Vec<(usize, usize)>` indexed by `span_idx` (eliminating ~15,200 HashMap inserts/f).
+  - Collapsed `ask_first` double `list.deferred()` lock loop into 1 pass, cached `DeferredSummary::gpu_write_ranges`, and raised `stale_of_with` `BIG_SPAN` `2 MiB -> 32 MiB`.
+- **`crates/victory-gpu/src/host/cross.rs`, `crates/victory-gpu/src/host/send.rs`, `crates/victory-gpu/src/watch.rs`, `crates/victory-gpu/src/inplace.rs`**:
+  - `cross::plan` consumes `batch.gpu_write_ranges` directly (zero `list.deferred()` locks) and splits `has_writers` vs `!has_writers` loops in `stage_noncarded_conflicts`.
+  - Added `VICTORY_SEND_WB=1` (`write_back()` L0 fallback when `SEND_BAR=0`) and kept `COPY_TASK_BYTES=128K` / `RUNS_AT_A_TIME=1024`.
+  - Added zero-alloc `watch::kernel_written_into` + TLS `AskScratch` in `ask_once` and opt-in `VICTORY_GUARD_HOT_ALIAS` (`default 0`).
+  - Cached `ALIAS_SHARDS` shard read-guard across contiguous blocks in `inplace::for_each_alias_in`.
+
+### 3. Visible Recorded Verification (Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, 10 s Walk, 60 fps GPU NVENC + HUD)
+| Run | Configuration | Walk FPS (`min / max`) | `ft_p50 / p95 / p99` (ms) | `cpu_submit` | `card_copies` / `send MB` | `gpu_busy` / `card_sync` | `mem_peak` | Visual QA |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `a144d` | HEAD (`CPU-12B` baseline) | `27.76` (`22.6 / 29.7`) | `39.70 / 63.03 / 71.54` | `20.28 ms` | `2.57 ms` / `36 MB` | `22.09` / `1.0 ms` | `27,893 MB` | PASS |
+| `a145a` | `BIG_SPAN=32M` + `ask_once` TLS + `gpu_write_ranges` + `SEND_WB` | `26.85` (`21.5 / 29.6`) | `38.40 / 62.42 / 69.36` | `20.56 ms` | `2.72 ms` / `34–40 MB` | `22.83` / `1.0 ms` | `27,165 MB` | Clean; `64K/512` over-fragmented BAR |
+| `a145b` | + `GUARD_DIFF_COPY=1` + async `send::take` (on `victory-send`) + `HOT_ALIAS=80` | `27.20` (`20.7 / 31.0`) | `37.31 / 59.40 / 67.26` | `20.22 ms` | `0.70 ms` / `12.9 MB` | `23.14` / `2.0 ms` | `27,174 MB` | Diagnosed `HOT_ALIAS=80` `nc_mb`/`card_sync` regression |
+| **`a145c`** | **`CPU-12C` final (`victory-take` + `GUARD_DIFF_COPY=1` + `HOT_ALIAS=0` + `ahead_spans`)** | **`27.57`** (**`23.3`** `/ 29.1`, `399` rec frames) | `39.97 /` **`59.74`** `/ 71.70` | **`18.19 ms`** (**`-2.09 ms`**) | **`0.72 ms`** / **`11.7 MB`** (**`-68%`**) | `22.64` / `1.2 ms` | **`27,244 MB`** (`-649 MB`) | **PASS** (`canopy_max=5.07`, all 3 peaks birds/pan, `0` defects/errors) |
+
+- **Next bottleneck clearly isolated**: `cpu_submit_ms` dropped cleanly below GPU (`18.19 ms`, `bottleneck="gpu"`), exposing `VICTORY_THIN` `lane_wait(rec) = 10.64 ms/f` as the primary CPU frame-rate gate for `CPU-12D`.
+- **Dual Visual QA (`a145c`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across storyboard, `peak1`–`peak3`, and full gameplay clip (`0` character NaN blotches, `0` foliage dropouts, `0` white clay models, `0` errors).
+- **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu` PASS, `cargo xtask policy --staged` PASS.
+
+
 
 
 

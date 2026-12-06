@@ -359,6 +359,12 @@ enum Arena {
     Spilled,
 }
 
+/// Whether 4 KiB AVX2 diff-copy is enabled for guarded (`ww=0`) carded shadows
+/// (`VICTORY_GUARD_DIFF_COPY`, default on via `toggled!`).
+pub(crate) fn guard_diff_copy() -> bool {
+    crate::toggled!("VICTORY_GUARD_DIFF_COPY")
+}
+
 /// Whether the host copies of big title buffers are in the card's own
 /// memory (on by default since run 75 showed it holds: the BVH skinning
 /// list went from 50.5 to 4.5 ms on the card; `VICTORY_CARD_BUFFERS=0`
@@ -7208,9 +7214,27 @@ impl Shadow {
         const LONG: usize = 128 << 10;
         const PART: usize = 128 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        let diff_guarded = self.can_diff_guarded();
         if bytes < LONG {
-            for (from, to, known) in runs {
-                self.take(from, to, known);
+            if diff_guarded {
+                let mut dirty = Vec::new();
+                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+                for (from, to, known) in runs {
+                    if known {
+                        self.diff_copy_into(from, to, &mut dirty);
+                    } else {
+                        self.copy_bytes_only(from, to);
+                        let (lo, hi) = (from.max(start), to.min(end));
+                        if lo < hi {
+                            dirty.push((lo - start, hi - start));
+                        }
+                    }
+                }
+                self.card_changed_runs(dirty.into_iter());
+            } else {
+                for (from, to, known) in runs {
+                    self.take(from, to, known);
+                }
             }
             return bytes;
         }
@@ -7232,6 +7256,44 @@ impl Shadow {
         }
         if plain_bulk {
             let prof = crate::watch::prof_refresh();
+            if diff_guarded {
+                struct DirtySlots(Vec<std::cell::UnsafeCell<Vec<(usize, usize)>>>);
+                // SAFETY: each part index `i` is claimed exclusively by one worker
+                // in `wide_each_scoped(parts.len(), 1, ...)`.
+                unsafe impl Sync for DirtySlots {}
+                impl DirtySlots {
+                    #[allow(clippy::mut_from_ref)]
+                    unsafe fn slot_mut(&self, index: usize) -> &mut Vec<(usize, usize)> {
+                        // SAFETY: caller guarantees exclusive access to `index`.
+                        unsafe { &mut *self.0[index].get() }
+                    }
+                }
+                let slots = DirtySlots((0..parts.len()).map(|_| std::cell::UnsafeCell::new(Vec::new())).collect());
+                let slots_ref = &slots;
+                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+                wide_each_scoped(parts.len(), 1, &|lo, hi| {
+                    for (i, &(from, to, known)) in parts[lo..hi].iter().enumerate() {
+                        // SAFETY: `lo + i` is exclusively owned by this worker.
+                        let out = unsafe { slots_ref.slot_mut(lo + i) };
+                        let t = prof.then(std::time::Instant::now);
+                        if known {
+                            self.diff_copy_into(from, to, out);
+                        } else {
+                            self.copy_bytes_only(from, to);
+                            let (clo, chi) = (from.max(start), to.min(end));
+                            if clo < chi {
+                                out.push((clo - start, chi - start));
+                            }
+                        }
+                        if let Some(t) = t {
+                            REF_PROF[9].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                    }
+                });
+                let merged_runs = slots.0.into_iter().flat_map(|cell| cell.into_inner());
+                self.card_changed_runs(merged_runs);
+                return bytes;
+            }
             wide_each_scoped(parts.len(), 1, &|lo, hi| {
                 for &(from, to, _) in &parts[lo..hi] {
                     let t = prof.then(std::time::Instant::now);
@@ -7452,6 +7514,10 @@ impl Shadow {
             }
         }
         if !any_noted {
+            if self.can_diff_guarded() {
+                self.diff_copy_into(from, to, dirty_runs);
+                return false;
+            }
             self.copy_bytes_only(from, to);
             let (clo, chi) = (from.max(start), to.min(end));
             if clo < chi {
@@ -7464,12 +7530,17 @@ impl Shadow {
         }
         let (mut echo_same, mut echo_diff) = (0u64, 0u64);
         let mut mapping: Option<CpuMapping<'_>> = None;
+        let diff_guarded = self.can_diff_guarded();
         #[cfg(feature = "diagnostics")]
         let safe_changed = crate::safecopy::on() && crate::copystat::mode() == 0;
         #[cfg(not(feature = "diagnostics"))]
         let safe_changed = crate::safecopy::on();
         for (from, to, noted) in runs {
             if !noted {
+                if diff_guarded {
+                    self.diff_copy_into(from, to, dirty_runs);
+                    continue;
+                }
                 self.copy_bytes_only(from, to);
                 let (clo, chi) = (from.max(start), to.min(end));
                 if clo < chi {
@@ -7678,6 +7749,102 @@ impl Shadow {
             SEND[3].fetch_add(send_runs, Ordering::Relaxed);
         }
         to - from
+    }
+
+    /// Whether 4 KiB AVX2 diff-copy is enabled for guarded carded shadows
+    /// (`VICTORY_GUARD_DIFF_COPY`, default on via `toggled!`).
+    ///
+    /// Guarded (`ww=0`) mapped-view shadows have 64 KiB `VirtualProtect` block
+    /// granularity. Scanning `known` blocks via `safecopy::page_diff_copy`
+    /// narrows `card.dirty` and PCIe BAR uploads down to only the 4 KiB pages
+    /// that actually changed, and allows hot-alias blocks to rest without
+    /// causing redundant PCIe uploads across intra-frame submissions.
+    pub(crate) fn can_diff_guarded(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED
+            && !self.changes_only.load(Ordering::Relaxed)
+            && self.card.is_some()
+            && !crate::host::upcheck::on()
+            && crate::safecopy::on()
+            && !(self.write_combined()
+                && self.written.load(Ordering::Acquire)
+                && wc_no_back_cutoff().is_some_and(|min| self.len >= min))
+            && guard_diff_copy()
+    }
+
+    /// Scans `[from, to)` of a previously-copied guarded carded shadow in 4 KiB
+    /// pages via AVX2 `safecopy::page_diff_copy`, updating the CPU mirror and
+    /// appending only actually-changed 4 KiB sub-ranges into `dirty_runs`.
+    fn diff_copy_into(&self, from: usize, to: usize, dirty_runs: &mut Vec<(usize, usize)>) {
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return;
+        }
+        let mut mapping: Option<CpuMapping<'_>> = None;
+        let mut at = from;
+        while at < to {
+            let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+            let len = next - at;
+            let off = at - start;
+            let held_ptr = match &mut mapping {
+                Some(m) if m.covers(off, len) => m.ptr_at(off),
+                slot => {
+                    let chunk_end = (off / file_cpu::CHUNK_BYTES + 1) * file_cpu::CHUNK_BYTES;
+                    let map_len = (to - at).min(chunk_end.saturating_sub(off).max(len));
+                    slot.insert(self.card_data_range(off, map_len)).ptr_at(off)
+                }
+            };
+            if len == KERNEL_PAGE {
+                // SAFETY: `held_ptr` covers `KERNEL_PAGE` (4096, multiple of 128)
+                // bytes of our CPU mirror with exclusive access for this slice;
+                // `at` is title memory whose faults exit via `safecopy::failing_exit`.
+                let (ok, changed) = unsafe { crate::safecopy::page_diff_copy(at as *const u8, held_ptr, KERNEL_PAGE) };
+                if ok {
+                    if changed {
+                        let (lo, hi) = (off, next - start);
+                        // Coalesce 1-page (4 KiB) gaps between dirty pages in
+                        // the same 64 KiB block so GPU `card_sync` avoids
+                        // fragmented tiny `CopyBufferRegion` commands.
+                        match dirty_runs.last_mut() {
+                            Some((_, d_end))
+                                if *d_end == lo
+                                    || (*d_end + KERNEL_PAGE >= lo && (*d_end / PAGE) == (lo / PAGE)) =>
+                            {
+                                *d_end = hi;
+                            }
+                            _ => dirty_runs.push((lo, hi)),
+                        }
+                    }
+                    at = next;
+                    continue;
+                }
+            }
+            // Partial page or unmapped hole fallback: read safely (zeros for holes)
+            // and diff against `held`.
+            TITLE.with_borrow_mut(|title| {
+                if title.len() < len {
+                    title.resize(len, 0);
+                }
+                let buf = &mut title[..len];
+                buf.fill(0);
+                crate::host::copy_mapped(buf.as_mut_ptr(), at as *const u8, len, false);
+                // SAFETY: `held_ptr` covers `len` bytes inside `mapping` with
+                // exclusive slice ownership during this refresh.
+                let held = unsafe { std::slice::from_raw_parts_mut(held_ptr, len) };
+                if buf != held {
+                    held.copy_from_slice(buf);
+                    let (lo, hi) = (off, next - start);
+                    match dirty_runs.last_mut() {
+                        Some((_, d_end)) if *d_end == lo => *d_end = hi,
+                        _ => dirty_runs.push((lo, hi)),
+                    }
+                }
+            });
+            at = next;
+        }
     }
 
     /// Copies title memory `[from, to)` into the CPU mirror without marking

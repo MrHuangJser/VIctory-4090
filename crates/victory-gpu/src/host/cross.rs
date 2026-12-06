@@ -1007,7 +1007,7 @@ fn resolve_reader_overlaps<T: Clone>(
 /// landing flights in [`LINE`] for a submission's refreshed `batch` and `runs`.
 /// Drops the [`LINE`] lock immediately after snapshotting active writers so no
 /// downstream lock (`list.deferred()`, `shadow.pending`) is ever nested under `LINE`.
-pub(super) fn plan(batch: &Batch, runs: &[&HostList]) -> Plan {
+pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
     let mut out = Plan::default();
     if !on() || batch.spans.is_empty() {
         return out;
@@ -1177,37 +1177,10 @@ pub(super) fn plan(batch: &Batch, runs: &[&HostList]) -> Plan {
         PLAN_CANDS_TLS.with_borrow_mut(|v| *v = candidates);
         return out;
     }
-    // Only scan `runs` for `Step::GpuWrite` on candidate readers that might
-    // actually be written in this submission (`!pre_front_ready` or
-    // `front_given[span_idx] != 0`), avoiding ~100 deferred() locks/frame.
-    let mut reader_ptrs: Vec<usize> = candidates
-        .iter()
-        .filter(|&&(span_idx, ..)| !batch.pre_front_ready || batch.front_given.get(span_idx).copied().unwrap_or(1) != 0)
-        .map(|&(span_idx, ..)| Arc::as_ptr(&batch.spans[span_idx].0) as usize)
-        .collect();
-    reader_ptrs.sort_unstable();
-    reader_ptrs.dedup();
-    let mut reader_writes: Vec<(usize, usize, usize)> = Vec::new();
-    if !reader_ptrs.is_empty() {
-        for list in runs {
-            let def = list.deferred();
-            if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len())
-                && !summary.gpu_writes.iter().any(|k| reader_ptrs.binary_search(k).is_ok())
-            {
-                continue;
-            }
-            for step in &def.copies {
-                if let Step::GpuWrite(shadow, at, len) = step
-                    && *len > 0
-                {
-                    let ptr = Arc::as_ptr(shadow) as usize;
-                    if reader_ptrs.binary_search(&ptr).is_ok() {
-                        reader_writes.push((ptr, *at, at.saturating_add(*len)));
-                    }
-                }
-            }
-        }
-    }
+    // Use pre-collected `batch.gpu_write_ranges` (populated during `copy_spans`
+    // from `DeferredSummary::gpu_write_ranges`) instead of re-locking every
+    // `HostList::deferred()` mutex and rescanning `Deferred::copies`.
+    let reader_writes = &batch.gpu_write_ranges;
     out.ops.reserve(candidates.len());
     for &(span_idx, writer_idx, lo, hi) in &candidates {
         let reader = &batch.spans[span_idx].0;
@@ -1547,57 +1520,78 @@ pub(super) fn stage_noncarded_conflicts(
         }
         return None;
     }
-    // 64-bit fast signature over `writers` keys so the ~570K-iteration
-    // `flights × reads` scan skips the inner `writers` loop 99%+ of the time.
-    let mut writers_sig = 0u64;
-    let mut writers_bloom = super::NoncardedBloom::default();
     if has_writers {
+        // 64-bit fast signature over `writers` keys so the ~300K-iteration
+        // `flights × reads` scan skips the inner `writers` loop 99%+ of the time.
+        let mut writers_sig = 0u64;
+        let mut writers_bloom = super::NoncardedBloom::default();
         for (w, _, _) in writers {
             let k = Arc::as_ptr(w) as usize;
             writers_sig |= 1u64 << ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & 63);
             writers_bloom.insert(k);
         }
-    }
-    for (fence, reads) in flights {
-        for &(key, lo, hi, gpu_written) in reads.iter() {
-            if has_writers
-                && (writers_sig & (1u64 << ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & 63))) != 0
-                && writers_bloom.might_contain(key)
-            {
-                for (w, w_lo, w_hi) in writers {
-                    if Arc::as_ptr(w) as usize == key && !w.writes_pending_in(*w_lo, *w_hi) {
-                        let (s_start, s_size) = w.span();
-                        let (s_lo, s_hi) = (s_start as usize, (s_start + s_size) as usize);
-                        let f_lo = (lo & !PAGE_MASK).max(s_lo);
-                        let f_hi = (hi.saturating_add(PAGE_MASK) & !PAGE_MASK).min(s_hi);
-                        let ov_lo = (w_lo & !PAGE_MASK).max(f_lo);
-                        let ov_hi = (w_hi.saturating_add(PAGE_MASK) & !PAGE_MASK).min(f_hi);
-                        if ov_lo < ov_hi {
-                            let landing_touches =
-                                !landing_ranges.is_empty() && landing_ranges.iter().any(|&(a, b)| a < ov_hi && b > ov_lo);
-                            if landing_touches || !w.nothing_new_raw(&batch.ahead_snap, ov_lo, ov_hi - ov_lo) {
-                                max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
+        for (fence, reads) in flights {
+            for &(key, lo, hi, gpu_written) in reads.iter() {
+                if (writers_sig & (1u64 << ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & 63))) != 0
+                    && writers_bloom.might_contain(key)
+                {
+                    for (w, w_lo, w_hi) in writers {
+                        if Arc::as_ptr(w) as usize == key && !w.writes_pending_in(*w_lo, *w_hi) {
+                            let (s_start, s_size) = w.span();
+                            let (s_lo, s_hi) = (s_start as usize, (s_start + s_size) as usize);
+                            let f_lo = (lo & !PAGE_MASK).max(s_lo);
+                            let f_hi = (hi.saturating_add(PAGE_MASK) & !PAGE_MASK).min(s_hi);
+                            let ov_lo = (w_lo & !PAGE_MASK).max(f_lo);
+                            let ov_hi = (w_hi.saturating_add(PAGE_MASK) & !PAGE_MASK).min(f_hi);
+                            if ov_lo < ov_hi {
+                                let landing_touches =
+                                    !landing_ranges.is_empty() && landing_ranges.iter().any(|&(a, b)| a < ov_hi && b > ov_lo);
+                                if landing_touches || !w.nothing_new_raw(&batch.ahead_snap, ov_lo, ov_hi - ov_lo) {
+                                    max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
+                                }
                             }
                         }
                     }
                 }
+                if !any_noncarded_span || !batch.noncarded_bloom.might_contain(key) {
+                    continue;
+                }
+                let Some(&idx) = batch.spans_at.get(&key) else {
+                    continue;
+                };
+                let slot = span_slot[idx];
+                if slot == u32::MAX {
+                    span_slot[idx] = merged.len() as u32;
+                    merged.push((idx, fence, lo, hi, gpu_written));
+                } else {
+                    let entry = &mut merged[slot as usize];
+                    entry.1 = entry.1.max(fence);
+                    entry.2 = entry.2.min(lo);
+                    entry.3 = entry.3.max(hi);
+                    entry.4 |= gpu_written;
+                }
             }
-            if !any_noncarded_span || !batch.noncarded_bloom.might_contain(key) {
-                continue;
-            }
-            let Some(&idx) = batch.spans_at.get(&key) else {
-                continue;
-            };
-            let slot = span_slot[idx];
-            if slot == u32::MAX {
-                span_slot[idx] = merged.len() as u32;
-                merged.push((idx, fence, lo, hi, gpu_written));
-            } else {
-                let entry = &mut merged[slot as usize];
-                entry.1 = entry.1.max(fence);
-                entry.2 = entry.2.min(lo);
-                entry.3 = entry.3.max(hi);
-                entry.4 |= gpu_written;
+        }
+    } else if any_noncarded_span {
+        for (fence, reads) in flights {
+            for &(key, lo, hi, gpu_written) in reads.iter() {
+                if !batch.noncarded_bloom.might_contain(key) {
+                    continue;
+                }
+                let Some(&idx) = batch.spans_at.get(&key) else {
+                    continue;
+                };
+                let slot = span_slot[idx];
+                if slot == u32::MAX {
+                    span_slot[idx] = merged.len() as u32;
+                    merged.push((idx, fence, lo, hi, gpu_written));
+                } else {
+                    let entry = &mut merged[slot as usize];
+                    entry.1 = entry.1.max(fence);
+                    entry.2 = entry.2.min(lo);
+                    entry.3 = entry.3.max(hi);
+                    entry.4 |= gpu_written;
+                }
             }
         }
     }
@@ -1795,7 +1789,8 @@ pub(super) fn stage_noncarded_conflicts(
             }
         };
         if dirty_jobs.len() >= 2 {
-            crate::shadow::wide_each_scoped(dirty_jobs.len(), 1, &probe);
+            let grain = (dirty_jobs.len() / 12).clamp(1, 4);
+            crate::shadow::wide_each_scoped(dirty_jobs.len(), grain, &probe);
         } else {
             probe(0, dirty_jobs.len());
         }
