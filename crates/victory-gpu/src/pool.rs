@@ -1096,13 +1096,26 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
 }
 
 /// Textures made in the last second ([`fresh`]), and when.
-static RECENT: Mutex<VecDeque<(usize, u64)>> = Mutex::new(VecDeque::new());
+/// Holds both a chronological eviction queue and an `O(1)` lookup map so
+/// 35,000+ marina texture creations never degrade into an `O(N^2)` linear scan.
+struct RecentTextures {
+    order: VecDeque<(usize, u64)>,
+    seen: std::collections::HashMap<usize, u64>,
+}
+
+static RECENT: std::sync::LazyLock<Mutex<RecentTextures>> = std::sync::LazyLock::new(|| {
+    Mutex::new(RecentTextures {
+        order: VecDeque::new(),
+        seen: std::collections::HashMap::new(),
+    })
+});
 
 /// Whether `texture` was made in a block in the last second.
 pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
     let raw = texture.as_raw() as usize;
     let since = now().saturating_sub(1000);
-    RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().take_while(|r| r.1 >= since).any(|r| r.0 == raw)
+    let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    recent.seen.get(&raw).is_some_and(|&ts| ts >= since)
 }
 
 fn made_now(texture: &ID3D12Resource) {
@@ -1110,10 +1123,17 @@ fn made_now(texture: &ID3D12Resource) {
     let raw = texture.as_raw() as usize;
     {
         let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-        while recent.front().is_some_and(|r| r.1 + 1000 < now) {
-            recent.pop_front();
+        while let Some(&(old_raw, old_ts)) = recent.order.front() {
+            if old_ts + 1000 >= now {
+                break;
+            }
+            recent.order.pop_front();
+            if recent.seen.get(&old_raw) == Some(&old_ts) {
+                recent.seen.remove(&old_raw);
+            }
         }
-        recent.push_back((raw, now));
+        recent.order.push_back((raw, now));
+        recent.seen.insert(raw, now);
     }
     if !crate::descriptor::host::show_new_later() {
         return;
@@ -1122,11 +1142,19 @@ fn made_now(texture: &ID3D12Resource) {
     NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
     let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
     let finished = crate::host::submissions().1;
-    // Those every submission begun before them has left behind are no
-    // one's concern any more (and a raw pointer may come again).
-    unseen.retain(|_, b| *b > finished);
+    // Prune settled entries only when `finished` actually advances (or the map
+    // grows large) instead of scanning all 10k+ entries on every texture made
+    // while `finished` is frozen during world/BLAS loading. `begun_before`
+    // filters `begun > finished` on read and `insert` overwrites reused pointers.
+    let last_pruned = UNSEEN_PRUNED.load(Ordering::Relaxed);
+    if (finished > last_pruned && unseen.len() >= 256) || unseen.len() >= 16384 {
+        unseen.retain(|_, b| *b > finished);
+        UNSEEN_PRUNED.store(finished, Ordering::Relaxed);
+    }
     unseen.insert(raw, begun);
 }
+
+static UNSEEN_PRUNED: AtomicU64 = AtomicU64::new(0);
 
 /// Pooled textures made while submissions begun before them may still run:
 /// the submissions begun when each was made (with
@@ -1199,6 +1227,29 @@ fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static
     }
 }
 
+/// Shape key for caching `ID3D12Device::GetResourceAllocationInfo` across
+/// identical pooled texture descriptions (cuts ~55k driver COM queries during
+/// marina load down to ~200 unique shapes).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct AllocKey {
+    device: usize,
+    dimension: i32,
+    width: u64,
+    height: u32,
+    depth_or_array: u16,
+    mip_levels: u16,
+    format: i32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: i32,
+    flags: i32,
+    small: bool,
+}
+
+/// Cached `(size_in_bytes, alignment, desc_alignment)` from `GetResourceAllocationInfo`.
+static ALLOC_INFO: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<AllocKey, (u64, u64, u64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -1217,13 +1268,46 @@ pub(crate) unsafe fn texture(
     // each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
-        d.Alignment = 0;
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    }
+    let want_small = small_placement();
+    let alloc_key = AllocKey {
+        device: device.as_raw() as usize,
+        dimension: d.Dimension.0,
+        width: d.Width,
+        height: d.Height,
+        depth_or_array: d.DepthOrArraySize,
+        mip_levels: d.MipLevels,
+        format: d.Format.0,
+        sample_count: d.SampleDesc.Count,
+        sample_quality: d.SampleDesc.Quality,
+        layout: d.Layout.0,
+        flags: d.Flags.0,
+        small: want_small,
+    };
+    let (info_size, info_align) = if let Some(&(sz, al, desc_al)) = ALLOC_INFO
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&alloc_key)
+    {
+        d.Alignment = desc_al;
+        (sz, al)
+    } else {
+        d.Alignment = if want_small { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+        // SAFETY: plain queries.
+        let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+            d.Alignment = 0;
+            // SAFETY: plain query.
+            info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        }
+        if info.SizeInBytes != u64::MAX {
+            let mut cache = ALLOC_INFO.write().unwrap_or_else(|e| e.into_inner());
+            if cache.len() < 4096 {
+                cache.insert(alloc_key, (info.SizeInBytes, info.Alignment, d.Alignment));
+            }
+        }
+        (info.SizeInBytes, info.Alignment)
+    };
+    let info = D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: info_size, Alignment: info_align };
     if info.SizeInBytes == u64::MAX {
         return None;
     }

@@ -519,7 +519,23 @@ fn async_heap_textures_loop() {
     let mut last_seq = 0u64;
     let mut tex_list: Option<HostList> = None;
     let mut burst_more = false;
+    let mut priority_boosted = false;
     loop {
+        if burst_more != priority_boosted {
+            priority_boosted = burst_more;
+            let prio = if priority_boosted {
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+            } else {
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+            };
+            // SAFETY: setting our own background worker thread priority.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    prio,
+                );
+            }
+        }
         let (heap_at, gpu) = {
             let mut state = ASYNC_TEX_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
             if !burst_more {
@@ -539,7 +555,9 @@ fn async_heap_textures_loop() {
             std::thread::sleep(std::time::Duration::from_millis(1));
             continue;
         }
-        if PENDING_TEX_LIST_COUNT.load(Ordering::Acquire) >= 4 {
+        let pending = PENDING_TEX_LIST_COUNT.load(Ordering::Acquire);
+        let ahead_only = pending >= 16;
+        if ahead_only && !crate::texture::ahead::on() {
             // Wait for `victory-submit` to drain queued fallback texture lists
             // before recording more so staging memory stays bounded.
             let state = ASYNC_TEX_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -557,7 +575,7 @@ fn async_heap_textures_loop() {
             let Some(host) = heap.host().filter(|h| h.strides_gpu() == Some(gpu)) else {
                 return (true, false);
             };
-            run_heap_textures(list, heap, host, None, true)
+            run_heap_textures(list, heap, host, None, true, ahead_only)
         })
         .unwrap_or((true, false));
         if list.has_recorded_work() {
@@ -566,6 +584,12 @@ fn async_heap_textures_loop() {
             let mut q = PENDING_TEX_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             q.0.push(crate::list::Detached::from_host(ready));
             PENDING_TEX_LIST_COUNT.store(q.0.len(), Ordering::Release);
+        }
+        if ahead_only && !catchup_more {
+            burst_more = false;
+            let state = ASYNC_TEX_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = ASYNC_TEX_STATE.1.wait_timeout(state, std::time::Duration::from_millis(4));
+            continue;
         }
         burst_more = !served && catchup_more;
     }
@@ -4378,8 +4402,142 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         sync: Option<&mut BakeSync>,
     ) -> bool {
-        run_heap_textures(list, heap, host, sync, false).0
+        run_heap_textures(list, heap, host, sync, false, false).0
     }
+}
+
+/// Shared reference wrapper allowing scoped marina catch-up workers to call
+/// read-only and internally-synchronized methods on `Heap` and `HostHeap`
+/// while `SHADER_HEAPS.read()` is held by the parent `victory-heap-textures`
+/// thread.
+struct ParallelHeapRef<'a> {
+    heap: &'a crate::descriptor::Heap,
+    host: &'a crate::descriptor::host::HostHeap,
+}
+
+// SAFETY: `Heap` and `HostHeap` are already shared concurrently across all
+// `SHADER_HEAPS.read()` holders (`victory-list-*`, `victory-heap-textures`,
+// `uploads ahead`); `prep_fresh_ahead_slot` invokes only atomic/read-only
+// queries and internally-locked per-slot helpers (`show_later`, `ahead`).
+unsafe impl Sync for ParallelHeapRef<'_> {}
+
+enum FreshSlotOutcome {
+    Skipped,
+    Away(u32, u64),
+    Ahead {
+        index: u32,
+        write: u64,
+        bytes: u64,
+        recheck: (u64, u64, u64),
+    },
+    Fallback(u32, u64),
+    Stop,
+}
+
+fn tex_prep_workers() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_TEX_PREP_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(4, |n| n.clamp(1, 6))
+    })
+}
+
+fn prep_fresh_ahead_slot(
+    refs: &ParallelHeapRef<'_>,
+    index: u32,
+    write: u64,
+) -> FreshSlotOutcome {
+    if BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+        return FreshSlotOutcome::Stop;
+    }
+    let mark = refs.host.texture_slot_write(index);
+    if mark == Some(0) {
+        return FreshSlotOutcome::Skipped;
+    }
+    if mark.is_some_and(|cur| cur != write) {
+        return FreshSlotOutcome::Fallback(index, write);
+    }
+    let Some(handle) = refs.heap.handle(index) else {
+        return FreshSlotOutcome::Fallback(index, write);
+    };
+    let Some(held) = crate::descriptor::view(handle) else {
+        return FreshSlotOutcome::Fallback(index, write);
+    };
+    let View::Placed(false, resource_desc, desc) = &held else {
+        return FreshSlotOutcome::Fallback(index, write);
+    };
+    if resource_desc[0] == 1 {
+        return FreshSlotOutcome::Fallback(index, write);
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let first = crate::resource::first_mip(desc);
+    let len = crate::resource::placed_bytes_from(resource_desc, first).unwrap_or(1);
+    let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+    if mapped == 0 {
+        return FreshSlotOutcome::Away(index, write);
+    }
+    if mapped < len {
+        return FreshSlotOutcome::Fallback(index, write);
+    }
+    if !crate::residency::admit_texture_pass(false) {
+        return FreshSlotOutcome::Stop;
+    }
+    if (crate::resource::held_only() && refs.host.texture_slot_shows_other(index, handle))
+        || refs.host.texture_slot_made_from(index, handle)
+    {
+        return FreshSlotOutcome::Fallback(index, write);
+    }
+    let placed = crate::descriptor::host::placed_texture(&held);
+    if crate::residency::upload_refused() {
+        return FreshSlotOutcome::Stop;
+    }
+    let Some(View::Shader(resource, _)) = placed else {
+        return FreshSlotOutcome::Fallback(index, write);
+    };
+    let resource = resource as This;
+    if crate::texture::has_seed_pending(resource) {
+        return FreshSlotOutcome::Fallback(index, write);
+    }
+    let texture = crate::resource::host_resource(resource);
+    if crate::residency::upload_refused() {
+        return FreshSlotOutcome::Stop;
+    }
+    let Some(texture) = texture else {
+        return FreshSlotOutcome::Fallback(index, write);
+    };
+    if !crate::texture::title_written(texture)
+        || crate::texture::is_staged(resource)
+        || crate::texture::unchanged(resource, first)
+        || !crate::pool::fresh(texture)
+    {
+        return FreshSlotOutcome::Fallback(index, write);
+    }
+    let _ = crate::residency::take_staging_deferred();
+    let Some(taken) = crate::texture::ahead::take(resource, first, mapped) else {
+        let _ = crate::residency::take_staging_deferred();
+        if crate::residency::upload_refused() {
+            return FreshSlotOutcome::Stop;
+        }
+        return FreshSlotOutcome::Fallback(index, write);
+    };
+    use crate::texture::ahead::Taken;
+    let (job, is_new) = match &taken {
+        Taken::New(job) => (job, true),
+        Taken::Known(job) => (job, false),
+    };
+    refs.host.texture_slot_show_ahead(job, index, handle);
+    let (at, staged_len) = job.staged_memory();
+    let bytes = if is_new {
+        crate::texture::ahead::send(job);
+        crate::texture::unstage(resource);
+        job.staged_bytes()
+    } else {
+        0
+    };
+    let print = crate::texture::fingerprint(at, staged_len);
+    FreshSlotOutcome::Ahead { index, write, bytes, recheck: (at, staged_len, print) }
 }
 
 fn run_heap_textures(
@@ -4388,6 +4546,7 @@ fn run_heap_textures(
     host: &crate::descriptor::host::HostHeap,
     mut sync: Option<&mut BakeSync>,
     async_bg: bool,
+    ahead_only: bool,
 ) -> (bool, bool) {
     if async_bg && BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
         return (false, false);
@@ -4502,8 +4661,8 @@ fn run_heap_textures(
             before(0, || host.texture_slots_waiting(frame));
         }
         // (And what the queue knew of each, `known`: see `Tells`.)
-        let (mut due, mut known, census) =
-            before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+        let due_cap = if baking { 1 << 16 } else if async_bg { 8192 } else { 4096 };
+        let (mut due, mut known, census) = before(2, || host.texture_slots_due_known(frame, due_cap));
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -4604,11 +4763,11 @@ fn run_heap_textures(
         // A frame's runs of the pass (its own and the early ones, not those
         // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
         // ([`texspk_pass_ms`]). On the dedicated background worker during a
-        // fresh marina/streaming backlog (`catchup_active`), slice into 24 ms
-        // chunks so `SHADER_HEAPS.read()` releases frequently and fallback
-        // lists flush promptly without waiting on slow frames.
+        // fresh marina/streaming backlog (`catchup_active`), slice into 100 ms
+        // chunks so `texture_slots_due_known` lock overhead drops ~4x while
+        // `SHADER_HEAPS.read()` still yields promptly.
         let span = if async_bg && catchup_active {
-            std::time::Duration::from_millis(24)
+            std::time::Duration::from_millis(100)
         } else {
             match texspk_pass_ms() {
                 Some(cap) if frame_pass => {
@@ -4636,15 +4795,148 @@ fn run_heap_textures(
         let mut served = true;
         let mut hit_bytes = false;
         let mut uploaded_now = 0usize;
+        let mut pass_bytes = 0u64;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH), rechecks: Vec::new() };
         use crate::descriptor::host::Told;
-        for ((index, write), knew) in due.into_iter().zip(known) {
+        let bg_unbounded_frame = async_bg
+            && catchup_active
+            && !critical
+            && room
+            && crate::texture::live_staging_bytes() < (256 << 20);
+        // Parallel fresh marina/world-entry catch-up: spread `CreatePlacedResource`
+        // + staging + `ahead::take` + `fingerprint` across CCD1 workers so the
+        // 35,000+ fresh marina textures drain in ~1s (including during the BLAS
+        // load screen) instead of saturating a single `BELOW_NORMAL` thread.
+        let mut seq_items: Vec<((u32, u64), Option<crate::descriptor::host::Checked>)> = Vec::new();
+        let use_parallel = crate::toggled!("VICTORY_PARALLEL_TEX_CATCHUP")
+            && async_bg
+            && catchup_active
+            && !baking
+            && sync.is_none()
+            && room
+            && crate::descriptor::host::show_after()
+            && crate::texture::ahead::on()
+            && fresh_due >= 256
+            && tex_prep_workers() > 1;
+        if use_parallel {
+            let mut fresh_items = Vec::with_capacity(fresh_due);
+            seq_items.reserve(due.len().saturating_sub(fresh_due));
+            for (item, knew) in due.into_iter().zip(known) {
+                if knew.is_none() {
+                    fresh_items.push(item);
+                } else {
+                    seq_items.push((item, knew));
+                }
+            }
+            let refs = ParallelHeapRef { heap, host };
+            let workers = tex_prep_workers();
+            let mut stopped = false;
+            for chunk in fresh_items.chunks(1024) {
+                if BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+                    served = false;
+                    stopped = true;
+                    break;
+                }
+                let at_time = began.elapsed() > span;
+                let at_bytes = if bg_unbounded_frame {
+                    pass_bytes >= (384 << 20)
+                } else {
+                    SPENT.load(Ordering::Relaxed) >= bytes_at_most
+                };
+                if at_time || at_bytes || !room {
+                    HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+                    served = false;
+                    hit_bytes = at_bytes && !at_time;
+                    stopped = true;
+                    break;
+                }
+                let per = chunk.len().div_ceil(workers).max(1);
+                let batch_results: Vec<Vec<FreshSlotOutcome>> = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for (wi, sub) in chunk.chunks(per).enumerate() {
+                        let refs_ref = &refs;
+                        handles.push(
+                            std::thread::Builder::new()
+                                .name(format!("victory-tex-prep-{wi}"))
+                                .spawn_scoped(s, move || {
+                                    crate::cores::keep_off_the_frames_cores("victory-tex-prep");
+                                    let mut out = Vec::with_capacity(sub.len());
+                                    for &(index, write) in sub {
+                                        out.push(prep_fresh_ahead_slot(refs_ref, index, write));
+                                    }
+                                    out
+                                })
+                                .expect("scoped tex-prep worker"),
+                        );
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+                });
+                for worker_out in batch_results {
+                    for res in worker_out {
+                        match res {
+                            FreshSlotOutcome::Skipped => {}
+                            FreshSlotOutcome::Away(index, write) => {
+                                outcome(slot_outcome::TAKEN);
+                                HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                                outcome(slot_outcome::AWAY);
+                                rest(0, || host.texture_slot_gone(index));
+                                tells.tell(index, write, Told::Later(frame, most));
+                            }
+                            FreshSlotOutcome::Ahead { index, write, bytes, recheck: (at, len, print) } => {
+                                outcome(slot_outcome::TAKEN);
+                                outcome(slot_outcome::AHEAD);
+                                rest(0, || host.texture_slot_here(index));
+                                SPENT.fetch_add(bytes, Ordering::Relaxed);
+                                pass_bytes += bytes;
+                                since_asked += bytes;
+                                if room && since_asked >= 32 << 20 {
+                                    since_asked = 0;
+                                    (memory, room) = rest(6, || {
+                                        let current = crate::host::host().and_then(|h| h.video_memory());
+                                        (current, crate::resource::room(current))
+                                    });
+                                }
+                                HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                                HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+                                uploaded_now += 1;
+                                let (wait, looks) = first_look(at, RECHECK_FRAMES[0], 0);
+                                tells.tell(index, write, Told::Recheck(frame + wait, (at, len), print, looks, frame));
+                            }
+                            FreshSlotOutcome::Fallback(index, write) => {
+                                if ahead_only {
+                                    served = false;
+                                } else {
+                                    seq_items.push(((index, write), None));
+                                }
+                            }
+                            FreshSlotOutcome::Stop => {
+                                served = false;
+                                stopped = true;
+                            }
+                        }
+                    }
+                }
+                if stopped {
+                    break;
+                }
+            }
+            if stopped {
+                seq_items.clear();
+            }
+        } else {
+            seq_items = due.into_iter().zip(known).collect();
+        }
+        for ((index, write), knew) in seq_items {
             if async_bg && BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
                 served = false;
                 break;
             }
             let at_time = began.elapsed() > span;
-            let at_bytes = SPENT.load(Ordering::Relaxed) >= bytes_at_most;
+            let at_bytes = if bg_unbounded_frame {
+                pass_bytes >= (384 << 20)
+            } else {
+                SPENT.load(Ordering::Relaxed) >= bytes_at_most
+            };
             if at_time || at_bytes {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
                 served = false;
@@ -4886,6 +5178,10 @@ fn run_heap_textures(
                 && !sync_bake
                 && crate::descriptor::host::show_after()
                 && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
+            if ahead_only && (!late || shows_other) {
+                served = false;
+                continue;
+            }
             let (view, bake_key) = timed(6, || {
                 if sync_bake {
                     match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
@@ -4926,6 +5222,10 @@ fn run_heap_textures(
             };
             // A view over a texture the host copied into takes its levels
             // from it first (`crate::texture::seed_later`).
+            if ahead_only && crate::texture::has_seed_pending(resource) {
+                served = false;
+                continue;
+            }
             crate::texture::seed_pending(list, resource);
             let texture = timed(5, || crate::resource::host_resource(resource));
             if crate::residency::upload_refused() {
@@ -4967,6 +5267,10 @@ fn run_heap_textures(
                     }
                     // Its bytes are in, or on the way there in a list before.
                     if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
+                        if ahead_only {
+                            served = false;
+                            continue;
+                        }
                         if let Some(handle) = heap.handle(index) {
                             shown(1, || host.texture_slot_show_after(list, index, handle));
                         }
@@ -5012,6 +5316,10 @@ fn run_heap_textures(
             if ahead.is_none() && crate::residency::upload_refused() {
                 served = false;
                 break;
+            }
+            if ahead_only && ahead.is_none() {
+                served = false;
+                continue;
             }
             let late = late && ahead.is_none();
             let _ = crate::residency::take_staging_deferred();
@@ -5107,6 +5415,7 @@ fn run_heap_textures(
             });
             rest(6, || crate::texture::unstage(resource));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
+            pass_bytes += bytes;
             since_asked += bytes;
             if first_upload || (room && since_asked >= 32 << 20) {
                 since_asked = 0;
@@ -5140,12 +5449,12 @@ fn run_heap_textures(
             PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
         }
         // Only chain continuous background chunks during genuine large
-        // scene/marina load backlogs (`census[1] >= 4096` due slots with real
+        // scene/marina load backlogs (`census[1] >= 512` due slots with real
         // uploads making progress); normal gameplay runs once per frame wakeup.
         let burst_more = catchup_active
-            && census[1] >= 4096
+            && census[1] >= 512
             && uploaded_now > 0
-            && !hit_bytes
+            && (!hit_bytes || bg_unbounded_frame)
             && room
             && !critical;
         (served, burst_more)

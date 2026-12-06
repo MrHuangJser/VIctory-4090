@@ -700,6 +700,17 @@ pub(crate) fn seed_later(view: This, source: This) {
 /// If `view` is waiting for its levels ([`seed_later`]): they are copied
 /// now, through a buffer (the formats differ: a BC3 texture's blocks read as
 /// BC7). Whether something was recorded.
+/// Fast read-only check whether `view` has a pending cross-texture seed copy
+/// (`SEEDS`), so parallel fresh-texture catch-up workers can route seeded views
+/// to the sequential command-list path without touching `HostList`.
+pub(crate) fn has_seed_pending(view: This) -> bool {
+    if !SEEDS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let seeds = SEEDS.lock().unwrap_or_else(|e| e.into_inner());
+    seeds.as_ref().is_some_and(|m| m.contains_key(&(view as usize)))
+}
+
 pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     if !SEEDS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
         return false;

@@ -1261,6 +1261,43 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu` PASS, `cargo xtask policy --staged` PASS.
 - **Next milestone (`TEX-1`)**: Parallelize fresh `knew.is_none()` marina texture uploads and eliminate the load-screen `PENDING_TEX_LIST_COUNT >= 4` stall so the opening marina's `35,892` fresh textures (`1,218 MiB`) drain in `~1 s` instead of `5.5 s` on one `BELOW_NORMAL` thread.
 
+---
+
+## 2026-12-06 — `TEX-1`: Parallel Marina Texture Loader, Load-Screen Ahead Drain & `O(1)` Pool/Ahead Bookkeeping
+
+### 1. Root-Cause Findings (`a148i` Opening Marina Timeline Audit)
+- Inspecting exact UTC timestamps of `VICTORY_UPLOAD_AHEAD=1` vs `tlas_builds=1` in `a148i` pinpointed six compounding bottlenecks causing prolonged untextured / white-clay marina models:
+  1. **4.62 s load-screen stall on `PENDING_TEX_LIST_COUNT >= 4` (`draw.rs`)**: while `victory-submit` spent `4.15 s` building initial world BLAS, `victory-heap-textures` queued 4 fallback command lists and slept instead of continuing to drain ~35,000 `ahead::take`-eligible textures onto the independent D3D12 copy queue.
+  2. **Frozen-frame `SPENT` cap during load (`draw.rs`)**: `SPENT` only reset when `frame::current()` advanced; during the 4 s load screen `frame` stayed constant, capping background catch-up to `~191–384 MiB` of the marina's `1,100+ MiB` backlog until after Frame 1 rendered.
+  3. **`O(N^2)` `UNSEEN.retain` and `RECENT` scans (`pool.rs`)**: with `VICTORY_SHOW_NEW_LATER=1`, `made_now()` ran `unseen.retain(|_, b| *b > finished)` across 10k+ entries on every created texture while `finished` was frozen during BLAS build (~350M bucket visits), and `pool::fresh()` linearly scanned `RECENT` (~10k entries, 3x per texture).
+  4. **Uncached `GetResourceAllocationInfo` COM queries (`pool.rs`)**: every pooled texture issued 1–2 D3D12 `GetResourceAllocationInfo` calls (~55,000 COM queries for ~200 unique texture shapes).
+  5. **Single-threaded `BELOW_NORMAL` 24 ms slice (`draw.rs`)**: `run_heap_textures` ran all `CreatePlacedResource` + staging + `ahead::take` + fingerprinting on one thread with 24 ms slices (causing 106x `texture_slots_due_known` lock calls) and stopped `burst_more` at `census[1] >= 4096`.
+  6. **Under-provisioned copy queue (`texture/ahead.rs`)**: only 2 copy workers, `96 MiB` in-flight cap, `64`-texture batches, and a linear `Vec` `ON_THEIR_WAY` (`O(N*M)` `.retain()`).
+
+### 2. Implemented Changes
+- **`crates/victory-gpu/src/pool.rs`**:
+  - Replaced `RECENT` linear `VecDeque` scan with `RecentTextures` (`VecDeque` + `HashMap<usize, u64>`) for `O(1)` `pool::fresh()`.
+  - Gated `UNSEEN.retain` in `made_now()` to run only when `finished` advances (`UNSEEN_PRUNED`, `len >= 256`) or `len >= 16384`.
+  - Added `ALLOC_INFO` `RwLock<HashMap<AllocKey, (u64, u64, u64)>>` caching `GetResourceAllocationInfo` per texture shape.
+- **`crates/victory-gpu/src/texture.rs`, `crates/victory-gpu/src/texture/ahead.rs`**:
+  - Added lock-free fast-path `has_seed_pending(view)` in `texture.rs`.
+  - Converted `ON_THEIR_WAY` to `HashMap<u64, Arc<Job>>` (`O(1)` lookup/insert/remove), raised default copy-queue workers `2 -> 4` (`VICTORY_AHEAD_WORKERS`), raised `MOST` `96 -> 192 MiB` (`VICTORY_AHEAD_MB`, keeping `32 MiB` on `small_host_ram`), raised `BATCH` `64 -> 128` textures, and exposed `Job::staged_bytes()` / `Job::staged_memory()`.
+- **`crates/victory-gpu/src/draw.rs`**:
+  - Raised fallback-list cap `4 -> 16` and added `ahead_only` mode so `victory-heap-textures` keeps draining `ahead` uploads nonstop during BLAS load screens; boosted priority to `THREAD_PRIORITY_NORMAL` only during `burst_more` catch-up (dropping back to `BELOW_NORMAL` in steady state).
+  - Raised `async_bg` `texture_slots_due_known` cap `4096 -> 8192`, catch-up slice `24 -> 100 ms`, lowered `burst_more` drain floor `4096 -> 512`, and used per-pass `pass_bytes` (`384 MiB`) when `async_bg && catchup_active && !critical && room && live_staging < 256 MiB` so frozen load-screen frames drain completely.
+  - Added `VICTORY_PARALLEL_TEX_CATCHUP=1` (default ON via `toggled!`, `VICTORY_TEX_PREP_WORKERS=4`): scoped CCD1 workers parallelize fresh (`knew.is_none()`) `View::Placed` texture preparation (`mapped_bytes`, `placed_texture`, `host_resource`, `ahead::take`, `texture_slot_show_ahead`, `ahead::send`, `unstage`, `fingerprint`) in 1024-slot chunks, routing non-placed/partial/seeded/fallback slots to the existing sequential loop.
+
+### 3. Visible Recorded Verification (Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, Marina + 10 s Walk, 60 fps GPU NVENC + HUD)
+| Run | Configuration | `ahead 35,000` vs `tlas_builds=1` | `20k -> 35k` (`~733 MB`) | Marina `t=0.30 s` | Walk FPS (`min / max`) | `gpu_busy` / `util` | `mem_peak` | `rec_frames` | Visual QA |
+|---|---|---|---:|---|---:|---:|---:|---:|---|
+| `a148i` | HEAD (`CPU-12F`) | **`+3.31 s` AFTER TLAS #1** (`49` turned down) | `1.30 s` (`0.59 GB/s`) | Green (delayed) | `29.43` (`27.7 / 31.6`) | `21.30` / `60.0%` | `26,388 MB` | `1,540` | PASS (`ge10=0`) |
+| **`a149a`** | **`TEX-1` (`parallel catchup + ahead_only + O(1) pool + 4 copy workers`)** | **`-0.10 s` BEFORE TLAS #1!** (**`1`** turned down) | **`0.54 s`** (**`1.38 GB/s`**, `28k tex/s`) | **100% textured green from Frame 1 (`t=0.30 s`)** | `28.78` (`25.6 / 30.0`, 2nd `29.18`) | `21.57` / `61.8%` | `26,734 MB` | **`1,560`** (`+20`) | **PASS** (`unique=1189`, `max=6.5`, `ge10=0`, `0` freezes/blotches/white clay/errors) |
+
+- **Dual Visual QA (`a149a-tex1`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across opening marina (`0.30 s..11.50 s`, 100% lush textured foliage/boats/docks from the very first frame, `C0..C23` all active), walk storyboard (`34.5 s..45.8 s`), and stationary flicker strip (`0` character NaN blotches, `0` foliage dropouts, `0` white clay models, `0` errors).
+- **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu pool:: ahead::` PASS, `cargo xtask policy --staged` PASS.
+- **Next milestone (`CPU-12G`)**: `VICTORY_PROF_REFRESH=1` in `a149a` pinpointed `askw = 3.5–5.15 ms` + `FRONT wide = 8.5–9.5 ms` (`pcov = 7.0–9.9 ms`, `prot = 2.5 ms`, `glock = 2.8 ms`, `kok = 400 / 2.9 ms`) = **`12.8 ms/frame`** of write-watch/guard work on `victory-submit`, plus `lane_wait(rec) = 5.4–6.5 ms`.
+
+
 
 
 

@@ -12,10 +12,10 @@
 //! (a copy queue's copies leave it there), from which the card's shaders read
 //! it as any texture.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use Ordering::Relaxed;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -32,10 +32,36 @@ const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
-/// lists, as before.
-const MOST: u64 = 96 << 20;
-/// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (16 << 20, 64);
+/// lists, as before. 192 MiB keeps 4 copy-queue workers saturated during heavy
+/// marina/world-entry texture bursts without starving staging headroom.
+const MOST: u64 = 192 << 20;
+/// Bytes and textures of one submission at most (128 small textures pack
+/// ~4.5 MiB per copy list, halving copy-queue submissions/fences during load).
+const BATCH: (u64, usize) = (16 << 20, 128);
+
+fn most_bytes() -> u64 {
+    if crate::residency::small_host_ram() {
+        return 32 << 20;
+    }
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_AHEAD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb >= 16)
+            .map_or(MOST, |mb| mb << 20)
+    })
+}
+
+fn worker_count() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_AHEAD_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(4, |n| n.clamp(1, 8))
+    })
+}
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -68,6 +94,18 @@ impl Job {
             }
         }
     }
+
+    /// Bytes of title memory staged by this job (for parallel catch-up accounting
+    /// without racing `STAGING` removal).
+    pub(crate) fn staged_bytes(&self) -> u64 {
+        self.staging.read as u64
+    }
+
+    /// Title memory `(address, bytes)` covered by this job's staging buffer.
+    pub(crate) fn staged_memory(&self) -> (u64, u64) {
+        let (at, len) = self.staging.memory();
+        (at as u64, len as u64)
+    }
 }
 
 /// What a texture asked for here gets.
@@ -79,8 +117,8 @@ pub(crate) enum Taken {
 }
 
 static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()), Condvar::new());
-/// Those on their way, by host copy ([`HostTexture::serial`]).
-static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
+/// Those on their way, keyed by host copy serial ([`HostTexture::serial`]) for `O(1)` lookup/removal.
+static ON_THEIR_WAY: LazyLock<Mutex<HashMap<u64, Arc<Job>>>> = LazyLock::new(Default::default);
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
@@ -103,9 +141,9 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let copy = crate::resource::host_copy(resource)?;
     if copy.ahead.load(Ordering::Acquire) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+        return way.get(&copy.serial).map(|job| Taken::Known(job.clone()));
     }
-    let most = if crate::residency::small_host_ram() { 32 << 20 } else { MOST };
+    let most = most_bytes();
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
@@ -138,7 +176,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        way.push((job.copy.serial, job.clone()));
+        way.insert(job.copy.serial, job.clone());
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
     }
     Some(Taken::New(job))
@@ -178,7 +216,7 @@ pub(crate) fn listed(copy: &HostTexture) {
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+    while way.contains_key(&copy.serial) && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
@@ -204,7 +242,7 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            for n in 0..worker_count() {
                 let worker = Worker::new(n, &host.device, queue.clone()).ok()?;
                 std::thread::Builder::new()
                     .name(format!("uploads ahead {n}"))
@@ -372,7 +410,9 @@ fn finish(jobs: Vec<Arc<Job>>) {
     // their `FLIPS` entries so `drain()` observes every flip ready to apply.
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        for job in &jobs {
+            way.remove(&job.copy.serial);
+        }
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
         LANDED.notify_all();
     }
