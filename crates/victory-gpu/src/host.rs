@@ -17914,20 +17914,11 @@ impl Batch {
             let n_due = due.len();
             let n_small = spans.len() - n_large;
             let small_chunks = n_small.div_ceil(CHUNK);
-            crate::shadow::wide_each_scoped(n_due + n_large + small_chunks, 1, &|lo, hi| {
+            crate::shadow::wide_each_scoped(n_large + n_due + small_chunks, 1, &|lo, hi| {
                 let mut noops = 0u64;
                 for idx in lo..hi {
-                    if idx < n_due {
-                        let ti = prof.then(std::time::Instant::now);
-                        due[idx].refresh();
-                        if let Some(t) = ti {
-                            let ns = t.elapsed().as_nanos() as u64;
-                            FRONT_DETAIL[1].fetch_add(ns, Ordering::Relaxed);
-                            max_item.fetch_max(ns, Ordering::Relaxed);
-                            max_tex.fetch_max(ns, Ordering::Relaxed);
-                        }
-                    } else if idx < n_due + n_large {
-                        let (span_idx, from, to) = spans[idx - n_due];
+                    if idx < n_large {
+                        let (span_idx, from, to) = spans[idx];
                         let shadow = &all_spans[span_idx].0;
                         if shadow.nothing_new_raw(ahead_snap, from, to - from) {
                             noops += 1;
@@ -17949,8 +17940,17 @@ impl Batch {
                                 FRONT_LARGE_MAX[2].store(fl, Ordering::Relaxed);
                             }
                         }
+                    } else if idx < n_large + n_due {
+                        let ti = prof.then(std::time::Instant::now);
+                        due[idx - n_large].refresh();
+                        if let Some(t) = ti {
+                            let ns = t.elapsed().as_nanos() as u64;
+                            FRONT_DETAIL[1].fetch_add(ns, Ordering::Relaxed);
+                            max_item.fetch_max(ns, Ordering::Relaxed);
+                            max_tex.fetch_max(ns, Ordering::Relaxed);
+                        }
                     } else {
-                        let chunk_idx = idx - n_due - n_large;
+                        let chunk_idx = idx - n_large - n_due;
                         let s_lo = n_large + chunk_idx * CHUNK;
                         let s_hi = (s_lo + CHUNK).min(spans.len());
                         let ti = prof.then(std::time::Instant::now);
@@ -18485,7 +18485,7 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
-fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     read_with(src, dst, len, false)
 }
 

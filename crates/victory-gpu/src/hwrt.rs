@@ -601,11 +601,78 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     }
     let _vq_timer = PerfTimer::start(3);
     // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
-    // placeholders to Windows until something touches them: make them
-    // mappings of the host's before asking about the pages, as every touch
-    // the fault handler does not see must (`watch::materialize`).
+    // placeholders to Windows until touched. When soft-view hooks are active,
+    // treat soft runs as readable directly in the books (our geometry readers
+    // fetch them via `host::read` -> `soft_read`) instead of forcing
+    // `watch::materialize` (`MapViewOfFile3` + `UnmapViewOfFile` VAD churn).
     let rem = end.saturating_sub(cur);
-    crate::watch::materialize(cur as usize, rem as usize);
+    let soft_runs = if crate::watch::soft().is_some() {
+        if let (Ok(at), Ok(len)) = (usize::try_from(cur), usize::try_from(rem))
+            && at.checked_add(len).is_some()
+        {
+            crate::watch::soft_runs(at, len)
+        } else {
+            Vec::new()
+        }
+    } else {
+        crate::watch::materialize(cur as usize, rem as usize);
+        Vec::new()
+    };
+    if !soft_runs.is_empty() {
+        let mut s_idx = 0usize;
+        while cur < end {
+            if s_idx < soft_runs.len() {
+                let (s_at, s_len) = soft_runs[s_idx];
+                let s_end = (s_at.saturating_add(s_len)) as u64;
+                if (s_at as u64) <= cur {
+                    cur = cur.max(s_end).min(end);
+                    s_idx += 1;
+                    continue;
+                }
+            }
+            let gap_end = if s_idx < soft_runs.len() {
+                (soft_runs[s_idx].0 as u64).min(end)
+            } else {
+                end
+            };
+            let gap_rem = gap_end.saturating_sub(cur);
+            if let (Ok(at), Ok(len)) = (usize::try_from(cur), usize::try_from(gap_rem))
+                && at.checked_add(len).is_some()
+                && let Some(shown) = crate::inplace::shown_bytes(at, len)
+                && shown > 0
+            {
+                cur = cur.saturating_add(shown).min(gap_end);
+                if cur >= gap_end {
+                    continue;
+                }
+            }
+            if crate::safecopy::on() {
+                const OS_PAGE: u64 = 4096;
+                let mut ok_gap = true;
+                while cur < gap_end {
+                    let mut byte = 0u8;
+                    // SAFETY: `safecopy::on()` installed the VEH handler; a fault exits cleanly.
+                    let ok = unsafe { crate::safecopy::copy(&mut byte, cur as *const u8, 1) };
+                    if !ok {
+                        ok_gap = false;
+                        break;
+                    }
+                    let next = (cur & !(OS_PAGE - 1)).saturating_add(OS_PAGE);
+                    if next <= cur {
+                        cur = gap_end;
+                        break;
+                    }
+                    cur = next.min(gap_end);
+                }
+                if !ok_gap {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        return cur.saturating_sub(addr);
+    }
     // Lock-free fast path for committed mapped title views (`MAPPED_VIEWS`
     // bitmap in `inplace.rs`), avoiding `VirtualQuery` kernel transitions on
     // every meshlet IB / quant24 VB decode and `sweep_unused` probe.
@@ -693,6 +760,27 @@ fn title_readable(addr: u64, len: u64) -> bool {
     len > 0 && readable_len(addr, len) >= len
 }
 
+/// Whether `[addr, addr + len)` overlaps a `VICTORY_SOFT_VIEWS` range that
+/// must be read through `host::read` (`soft_read`) instead of raw pointer deref.
+#[inline]
+fn title_has_soft(addr: u64, len: u64) -> bool {
+    crate::watch::soft().is_some()
+        && usize::try_from(addr).ok().zip(usize::try_from(len).ok()).is_some_and(|(at, n)| {
+            n > 0 && at.checked_add(n).is_some() && !crate::watch::soft_runs(at, n).is_empty()
+        })
+}
+
+/// Copies `[addr, addr + len)` from title memory (including soft views) into
+/// `dst`, returning `true` when all `len` bytes were read cleanly.
+#[inline]
+fn read_title_into(addr: u64, len: usize, dst: &mut Vec<u8>) -> bool {
+    dst.resize(len, 0);
+    if len == 0 {
+        return true;
+    }
+    crate::host::read(addr as *const u8, dst.as_mut_ptr(), len)
+}
+
 #[inline]
 fn align_stage(stage: &mut Vec<u8>) -> u64 {
     let rem = stage.len() & 15;
@@ -727,11 +815,17 @@ fn decode_rockstar_meshlet_ib(
     if ib == 0 || req_tris == 0 || vertex_count == 0 || !title_readable(ib, 12) {
         return None;
     }
-    // SAFETY: `title_readable(ib, 12)` verified.
-    let (w0, w1) = unsafe {
-        let p = ib as *const u32;
-        (p.read_unaligned(), p.add(1).read_unaligned())
-    };
+    let mut hdr = [0u8; 12];
+    if title_has_soft(ib, 12) {
+        if !crate::host::read(ib as *const u8, hdr.as_mut_ptr(), 12) {
+            return None;
+        }
+    } else {
+        // SAFETY: `title_readable(ib, 12)` verified and not a soft view.
+        unsafe { std::ptr::copy_nonoverlapping(ib as *const u8, hdr.as_mut_ptr(), 12) };
+    }
+    let w0 = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+    let w1 = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
     let num_meshlets = w0 & 0x1_FFFF;
     let num_packed_tris = w1;
     let tris = req_tris.min(num_packed_tris);
@@ -744,13 +838,26 @@ fn decode_rockstar_meshlet_ib(
         return None;
     }
     let vi_addr = ib.checked_add(vertex_indices_off)?;
+    thread_local! {
+        static SOFT_HEAD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        static SOFT_VI: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let head_soft = title_has_soft(ib, vertex_indices_off);
+    let head_len = usize::try_from(vertex_indices_off).ok()?;
+    if head_soft && !SOFT_HEAD.with_borrow_mut(|buf| read_title_into(ib, head_len, buf)) {
+        return None;
+    }
+    let base_ptr: *const u8 = if head_soft {
+        SOFT_HEAD.with_borrow(|buf| buf.as_ptr())
+    } else {
+        ib as *const u8
+    };
     // Scan the already-verified meshlet headers (`[12, packed_tris_off)`) for the
     // tight upper bound on `base_vi` instead of probing 256 KiB unconditionally
     // past the end of small meshlet index buffers.
-    let base_ptr = ib as *const u8;
     let mut max_base_vi = 0u32;
     for m in 0..num_meshlets as usize {
-        // SAFETY: `title_readable(ib, vertex_indices_off)` covers `[12, packed_tris_off)`.
+        // SAFETY: `base_ptr` covers `vertex_indices_off` bytes (either TLS copy or readable title memory).
         let (m0, m1) = unsafe {
             let mp = base_ptr.add(12 + m * 16).cast::<u32>();
             (mp.read_unaligned(), mp.add(1).read_unaligned())
@@ -765,11 +872,22 @@ fn decode_rockstar_meshlet_ib(
     if max_vi_u16s == 0 {
         return None;
     }
+    let vi_bytes = max_vi_u16s * 2;
+    let vi_soft = title_has_soft(vi_addr, vi_bytes);
+    let vi_len = usize::try_from(vi_bytes).ok()?;
+    if vi_soft && !SOFT_VI.with_borrow_mut(|buf| read_title_into(vi_addr, vi_len, buf)) {
+        return None;
+    }
 
     let stage_off = align_stage(stage);
     stage.reserve((tris as usize) * 6);
-    let packed_ptr = (ib + packed_tris_off) as *const u32;
-    let vi_ptr = vi_addr as *const u16;
+    // SAFETY: `packed_tris_off <= vertex_indices_off` which `base_ptr` spans.
+    let packed_ptr = unsafe { base_ptr.add(packed_tris_off as usize).cast::<u32>() };
+    let vi_ptr: *const u16 = if vi_soft {
+        SOFT_VI.with_borrow(|buf| buf.as_ptr().cast::<u16>())
+    } else {
+        vi_addr as *const u16
+    };
     let mut bad_tris = 0u32;
 
     for t in 0..tris as usize {
@@ -861,9 +979,28 @@ fn decode_rockstar_quant24_vb(
     if !title_readable(vb_va, vbytes) {
         return None;
     }
-    // SAFETY: `title_readable(vb_va - 0x20, 0x20)` verified.
+    thread_local! {
+        static SOFT_VB: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let total_vb = 0x20u64.checked_add(vbytes)?;
+    let vb_soft = title_has_soft(vb_va - 0x20, total_vb);
+    if vb_soft {
+        let total_len = usize::try_from(total_vb).ok()?;
+        if !SOFT_VB.with_borrow_mut(|buf| read_title_into(vb_va - 0x20, total_len, buf)) {
+            return None;
+        }
+    }
+    let (hdr_ptr, src_base): (*const u32, *const u8) = if vb_soft {
+        SOFT_VB.with_borrow(|buf| {
+            // SAFETY: `total_len >= 0x20`.
+            (buf.as_ptr().cast::<u32>(), unsafe { buf.as_ptr().add(0x20) })
+        })
+    } else {
+        ((vb_va - 0x20) as *const u32, vb_va as *const u8)
+    };
+    // SAFETY: `hdr_ptr` covers `0x20` bytes (either TLS copy or `title_readable`).
     let (bias, swizzle, scale) = unsafe {
-        let h = (vb_va - 0x20) as *const u32;
+        let h = hdr_ptr;
         (
             [
                 f32::from_bits(h.read_unaligned()),
@@ -887,7 +1024,6 @@ fn decode_rockstar_quant24_vb(
     let out_bytes = (vcount as usize).checked_mul(12)?;
     stage.reserve(out_bytes);
     let new_len = out_start + out_bytes;
-    let src_base = vb_va as *const u8;
     let dst_base = stage.as_mut_ptr();
     let stride_usize = actual_stride as usize;
     let (b0, b1, b2) = (bias[0], bias[1], bias[2]);
@@ -968,6 +1104,34 @@ fn scan_std_ib_max(ib_va: u64, icount: u32, is_u16: bool) -> Option<u32> {
     let ibytes = u64::from(icount).saturating_mul(isize).max(4);
     if !title_readable(ib_va, ibytes) {
         return None;
+    }
+    if title_has_soft(ib_va, ibytes) {
+        thread_local! {
+            static SOFT_IB: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let len = usize::try_from(ibytes).ok()?;
+        return SOFT_IB.with_borrow_mut(|buf| {
+            if !read_title_into(ib_va, len, buf) {
+                return None;
+            }
+            if is_u16 {
+                Some(
+                    buf[..(icount as usize) * 2]
+                        .chunks_exact(2)
+                        .map(|c| u32::from(u16::from_le_bytes([c[0], c[1]])))
+                        .max()
+                        .unwrap_or(0),
+                )
+            } else {
+                Some(
+                    buf[..(icount as usize) * 4]
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .max()
+                        .unwrap_or(0),
+                )
+            }
+        });
     }
     if is_u16 {
         // SAFETY: `title_readable` verified `ibytes`.
@@ -4812,13 +4976,24 @@ impl HwRtManager {
                                 if tx.is_multiple_of(16) {
                                     (tx, false)
                                 } else if title_readable(transform3x4, 48) {
-                                    let tx_off = align_stage(&mut stage);
-                                    // SAFETY: `title_readable(transform3x4, 48)` verified.
-                                    let slice = unsafe {
-                                        std::slice::from_raw_parts(transform3x4 as *const u8, 48)
-                                    };
-                                    stage.extend_from_slice(slice);
-                                    (tx_off, true)
+                                    let mut tx_bytes = [0u8; 48];
+                                    if title_has_soft(transform3x4, 48) {
+                                        if !crate::host::read(transform3x4 as *const u8, tx_bytes.as_mut_ptr(), 48) {
+                                            (0, false)
+                                        } else {
+                                            let tx_off = align_stage(&mut stage);
+                                            stage.extend_from_slice(&tx_bytes);
+                                            (tx_off, true)
+                                        }
+                                    } else {
+                                        let tx_off = align_stage(&mut stage);
+                                        // SAFETY: `title_readable(transform3x4, 48)` verified and not a soft view.
+                                        let slice = unsafe {
+                                            std::slice::from_raw_parts(transform3x4 as *const u8, 48)
+                                        };
+                                        stage.extend_from_slice(slice);
+                                        (tx_off, true)
+                                    }
                                 } else {
                                     (0, false)
                                 }

@@ -685,7 +685,7 @@ impl LauncherConfig {
         set("VICTORY_TEXSPK_PASS_MS", "8");
         set("VICTORY_PASSES_HOT", "1");
         set("VICTORY_HELPER_PRIORITY", "1");
-        set("VICTORY_SOFT_VIEWS", "copies");
+        set("VICTORY_SOFT_VIEWS", "1");
         set("VICTORY_TEXTURE_POOL", "1");
         set("VICTORY_RIPE_BLOCKS", "0");
         set("VICTORY_TEXTURE_CATCHUP", "1");

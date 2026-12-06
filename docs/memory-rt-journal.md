@@ -1330,6 +1330,44 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu watch::` PASS, `cargo xtask policy --staged` PASS.
 - **Next milestone (`CPU-12G2`)**: Eliminate the remaining `FRONT wide = 8.0–9.0 ms` (`pcov = 5.5–7.0 ms` from `310+` per-frame `VirtualProtect` TLB shootdowns + `prot = 2.5 ms` + `glock = 2.5 ms`), `s1 = 2.6 ms`, and `spans = 1.45 ms` (`Arc::clone` overhead).
 
+---
+
+## 2026-12-06 — `CPU-12G2`: Default `VICTORY_SOFT_VIEWS=1`, Zero-Materialize `hwrt` Soft-View Reads & Large-First `FRONT wide`
+
+### 1. Root-Cause Findings (`a151a`–`a152d` Controlled A/B & Kernel/VAD Investigation)
+- Controlled visible A/B experiments (`a151a`–`a152d`) and primary Windows kernel verification (`MapViewOfFile3` / `MEM_WRITE_WATCH` is restricted to `MEM_PRIVATE`, rejected on `MEM_RESERVE_PLACEHOLDER` section views) isolated two solid wins and eliminated three tempting dead ends:
+  1. **`VICTORY_SOFT_VIEWS=1` (`SOFT_POOL | SOFT_COPIES`) default (`a151a-soft1`)**: `launcher_config.rs` previously defaulted to `VICTORY_SOFT_VIEWS="copies"`, leaving all `XMemMapPhysicalPages` pool views host-mapped (`0` alias blocks guarded in the books). Switching to `"1"` kept ~92,000 views in the books (~7,800/10 s unmapped with zero `MapViewOfFile3`/`UnmapViewOfFile` VAD churn and ~3,160 alias blocks guarded in the books per 10 s), immediately lifting walk FPS from `29.00 -> 29.94` (`fps_min 25.3 -> 28.0`, 2nd half `30.42`, stationary `32.8`), cutting `cpu_submit_ms` `19.58 -> 18.66 ms` and `ft_p50_ms` `35.0 -> 33.41 ms`, and raising `gpu_util` `61.7 -> 64.4%`.
+  2. **Zero-materialize `hwrt` geometry reads (`hwrt.rs`)**: `hwrt::readable_len` unconditionally called `watch::materialize`, forcing host mappings on soft pool views during meshlet IB / quant24 VB decoding. Handling `watch::soft_runs` directly in `readable_len` and reading soft ranges via `host::read` (`soft_read`) cut `hwrt vq_ms` by `-85%` (`4.7–5.1 ms -> 0.6–0.9 ms`), cut `q24_ms` (`3.0–3.6 -> 1.2–2.7 ms`), lowered `load_to_tlas_s` (`37.9 -> 36.6 s`), and reduced peak commit (`26,761 -> 26,422 MB`) and peak VRAM (`15,063 -> 14,738 MB`).
+  3. **Large-first scheduling in `Batch::refresh_front` (`host.rs`)**: launching `n_large` spans (`>= 128 KiB`, including the `174 MiB` carded shadow) ahead of `due` textures prevents giant shadows from starting behind texture tasks.
+  4. **Eliminated hypotheses (reverted cleanly after measurement)**:
+     - `VICTORY_GUARD_HOT=150,VICTORY_GUARD_HOT_ALIAS=150` (`a151b`): cut `pcov_d vp` (`310 -> 94`) and `lane_wait(empty)` (`4.8 -> 1.6 ms`), but leaving ~21 MiB of hot blocks resting across ~20 intra-frame submissions forced 20x/frame re-scanning (`SHADOW_SUM.takeMB` `100 -> 541 MB/f`, `cpu_submit_ms` `18.7 -> 32.3 ms`, `24.0 FPS`).
+     - 4 KiB 128-bit AES-NI page-hash diffing for non-carded guarded shadows (`a151c`): reduced `nc_mb` (`8.6 -> 6.0 MB`) but added `+1.8 ms` to `nc_dirty` (`0.61 -> 2.45 ms`) when `HOT=0`.
+     - Dedicated single-thread overlapped `victory-guard` (`guard_batch`, `a152a`/`a152b`): cut `pcov` (`8.5 -> 3.7 ms`, `2.3x` faster per `VirtualProtect`) and `glock` (`2.9 -> 0.86 ms`), but waiting `gdw = 2.0–2.9 ms` before `FRONT wide` serialized `VirtualProtect` ahead of memory copies (`gdw + FRONT wide = 9.7 ms` vs `8.5 ms` overlapped).
+  5. **New critical bottleneck exposed by `VICTORY_PROF_TABLES=1` (`a152c`)**: `draw_prof/f` revealed **`bind_tables = 94.4 thread-ms/f`** (`listed = 46.2 [hit=10.2, cold=14.6, rd=4.3, ~16 ms loop overhead]`, `key_hit = 8.9`, `direct = 7.9`, `cbv_other = 6.6`, `prep = 5.2`, ~17.5 ms unattributed) + **`bind_roots = 22.8 thread-ms/f`** (`rsrv = 14.3 [find=7.1/raw=5.0]`) = **`117.2 thread-ms/f`** across 6 CCD1 cores, directly driving `lane_wait(rec) = 6.8–9.2 ms/f`.
+
+### 2. Implemented Changes
+- **`crates/victory-core/src/launcher_config.rs`**:
+  - Changed default `VICTORY_SOFT_VIEWS` from `"copies"` to `"1"` (`SOFT_POOL | SOFT_COPIES`).
+- **`crates/victory-gpu/src/hwrt.rs` & `crates/victory-gpu/src/host.rs`**:
+  - Made `host::read` `pub(crate)`.
+  - Updated `hwrt::readable_len` to recognize `watch::soft_runs` without calling `watch::materialize` when soft views are active, and added `title_has_soft` / `read_title_into` TLS fallbacks in `decode_rockstar_meshlet_ib`, `decode_rockstar_quant24_vb`, `scan_std_ib_max`, and `transform3x4` (preserving the zero-copy pointer path when non-soft).
+  - Reordered `Batch::refresh_front` (`fused_sift`) in `host.rs` to schedule `n_large` spans before `n_due` textures.
+
+### 3. Visible Recorded Verification (Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, Marina + 10 s Walk, 60 fps GPU NVENC + HUD)
+| Run | Configuration | `load_to_tlas` | Walk FPS (`min / max`) | `ft_p50 / p99` (ms) | `cpu_submit` | `hwrt vq_ms` | `gpu_busy` / `util` | `mem_peak` / `vram` | Visual QA |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `a150b` | HEAD (`CPU-12G1`, `SOFT_VIEWS=copies`) | `~38 s` | `29.00` (`25.3 / 30.8`) | `35.0 / 63.4` | `19.58 ms` | `~5–715 ms` | `21.56` / `61.7%` | `26,609 / ~15,000 MB` | PASS |
+| `a151a` | `VICTORY_SOFT_VIEWS=1` probe | `37.9 s` | **`29.94`** (**`28.0 / 31.1`**, 2nd `30.42`) | **`33.4 / 57.5`** | **`18.66 ms`** | `4.7–5.1 ms` | `21.45` / **`64.4%`** | `26,761 / 15,063 MB` | PASS (`max=5.08, ge10=0`) |
+| `a151b` | + `HOT=150, HOT_ALIAS=150` + NC hash (reverted) | `37.2 s` | `24.00` (`20.7 / 26.6`) | `41.6 / 66.5` | `32.33 ms` | **`0.7–0.8 ms`** | `21.59` / `52.0%` | `26,971 / 15,240 MB` | Exposed `takeMB=541 MB` rest storm |
+| `a152a`/`b` | + `victory-guard` `guard_batch` (reverted) | `36.5 s` | `28.86 / 28.09` | `36.4 / 60.1` | `20.25 ms` | `0.6–1.0 ms` | `21.95` / `60.6%` | `26,970 / 15,175 MB` | Exposed lost `VirtualProtect`/copy overlap |
+| `a152c` | `GUARD_AHEAD=0` + `PROF_TABLES=1` X-ray | `37.6 s` | `27.29` (prof overhead) | `36.6 / 60.8` | `19.57 ms` | **`0.6–0.9 ms`** | `21.67` / `59.3%` | `27,030 / 15,268 MB` | Exposed `bind_tables=94.4 ms` + `bind_roots=22.8 ms` |
+| **`a152d`** | **`CPU-12G2` clean (`SOFT_VIEWS=1` + zero-materialize `hwrt` + large-first `FRONT`, `PROF=0`)** | **`36.6 s`** | `28.96` (`25.2 / 30.6`, stat **`31.5`**) | `35.4 / 59.9` | `19.40 ms` | **`0.6–0.9 ms`** (**`-85%`**) | `21.77` / `61.5%` | **`26,422 / 14,738 MB`** | **PASS** (`max=5.34, ge10=0`, `0` defects/errors) |
+
+- **Dual Visual QA (`a152d-cpu12g2`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across opening marina (`0.30 s..11.50 s`, green textured shoreline foliage from `t=0.30 s`, `C0..C23` active), walk storyboard (`32.8 s..44.1 s`), and stationary flicker strip (`0` character NaN blotches, `0` foliage dropouts, `0` white clay models, `0` HWRT glitches, `0` errors).
+- **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-core` + `cargo test --locked -p victory-gpu hwrt::` PASS, `cargo xtask policy --staged` PASS.
+- **Next milestones (`CPU-12H` & `GPU-6B`)**: Attack the two newly exposed giant bottlenecks directly: (1) slash `bind_tables` (`94.4 thread-ms`) + `bind_roots` (`22.8 thread-ms`) to drive `lane_wait(rec)` from `6.8 -> <= 3.0 ms`; (2) optimize top `cardmeter` compute shaders (`victory-shader`, preserving `VICTORY_NAN_SCRUB=1` and never enabling `BINOP_FAST(2)`/`FMAD(64)`) to drive `gpu_busy_ms` from `21.5 -> <= 16–18 ms`.
+
+
 
 
 
