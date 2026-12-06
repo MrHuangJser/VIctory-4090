@@ -1972,6 +1972,67 @@ fn blas_half_step_buckets_are_64k_aligned_and_poolable() {
 }
 
 #[test]
+fn blas_arena_buckets_are_256b_aligned_and_poolable() {
+    let cases = [
+        (1, 4 << 10),
+        (4 << 10, 4 << 10),
+        ((4 << 10) + 1, 6 << 10),
+        (6 << 10, 6 << 10),
+        ((6 << 10) + 1, 8 << 10),
+        (10 << 10, 12 << 10),
+        (14 << 10, 16 << 10),
+        (20 << 10, 24 << 10),
+        (30 << 10, 32 << 10),
+        (40 << 10, 48 << 10),
+        (50 << 10, 64 << 10),
+        (90 << 10, 96 << 10),
+        (100 << 10, 128 << 10),
+        (3 << 20, 3 << 20),
+        (4 << 20, 4 << 20),
+    ];
+    for (need, want) in cases {
+        let got = blas_arena_size(need);
+        assert_eq!(got, want, "need={need}");
+        assert!(got.is_multiple_of(256), "must stay 256-byte DXR aligned");
+        assert!(blas_slice_poolable(got), "got={got}");
+    }
+    assert!(!blas_slice_poolable(5 << 10));
+    assert!(!blas_slice_poolable(20 << 20));
+}
+
+#[test]
+fn blas_arena_packer_suballocates_packs_tails_and_rolls_over() {
+    let mut packer = ArenaPacker::<u64>::new(BLAS_ARENA_BYTES);
+    let make = |idx: u64| Some((idx + 1, 0x1_0000_0000 + idx * BLAS_ARENA_BYTES));
+
+    // Fill chunk 0 almost completely: 4 x 3 MiB + 1 x 3 MiB = 15 MiB used, 1 MiB tail left.
+    for i in 0..5 {
+        let (chunk, va) = packer.alloc_with(3 << 20, make).unwrap();
+        assert_eq!(chunk, 1);
+        assert_eq!(va, 0x1_0000_0000 + i * (3 << 20));
+    }
+    assert_eq!(packer.chunks_created, 1);
+
+    // 2 MiB does not fit in chunk 0's 1 MiB tail -> opens chunk 1 while keeping chunk 0 open.
+    let (chunk, va) = packer.alloc_with(2 << 20, make).unwrap();
+    assert_eq!(chunk, 2);
+    assert_eq!(va, 0x1_0000_0000 + BLAS_ARENA_BYTES);
+    assert_eq!(packer.chunks_created, 2);
+
+    // Subsequent 512 KiB slices pack into chunk 0's remaining 1 MiB tail without opening chunk 2.
+    let (c_a, va_a) = packer.alloc_with(512 << 10, make).unwrap();
+    let (c_b, va_b) = packer.alloc_with(512 << 10, make).unwrap();
+    assert_eq!(c_a, 1);
+    assert_eq!(c_b, 1);
+    assert_eq!(va_a, 0x1_0000_0000 + (15 << 20));
+    assert_eq!(va_b, 0x1_0000_0000 + (15 << 20) + (512 << 10));
+    assert_eq!(packer.chunks_created, 2);
+    // Chunk 0 is now completely full and retired from the open list; only chunk 1 remains.
+    assert_eq!(packer.open.len(), 1);
+    assert_eq!(packer.open[0].0, 2);
+}
+
+#[test]
 fn blas_compaction_copy_shrinks_and_traces_correctly() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(host) = host() else { return };

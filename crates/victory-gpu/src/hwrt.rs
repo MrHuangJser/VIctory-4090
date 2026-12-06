@@ -84,6 +84,15 @@ fn compact_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_COMPACT").is_none_or(|v| v != "0"))
 }
 
+/// Whether BLAS allocations <= [`BLAS_ARENA_MAX_ITEM`] (4 MiB) are suballocated
+/// at 256-byte alignment from shared 16 MiB `DEFAULT` arena buffers instead of
+/// issuing a dedicated 64 KiB+ `CreateCommittedResource` per BLAS
+/// (on by default; set `VICTORY_HW_RT_ARENA=0` to force dedicated buffers).
+fn blas_arena_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::toggled!("VICTORY_HW_RT_ARENA"))
+}
+
 /// Stage sync mask for acceleration structure reads/writes.
 /// `victory-shader` (`rayquery.rs`) only lowers `RayQuery` in compute shaders
 /// (`HwStage::Cs`), so scoping shading sync to `COMPUTE_SHADING` (instead of
@@ -1507,6 +1516,11 @@ struct HostAs {
     /// Host submission number of the command list that emitted the `compact_seq`
     /// readback copy (`0` until submitted; safe to read once `finished >= compact_sub`).
     compact_sub: AtomicU64,
+    /// True when this BLAS slice came from the compacted-BLAS arena/pool so drop
+    /// returns it to [`COMPACT_POOL`] instead of [`BLAS_POOL`] (keeps temporary
+    /// build arenas and permanent compacted arenas lifetime-separated and
+    /// guarantees `src.buffer != dst.buffer` during hardware compaction).
+    compact_pool: bool,
 }
 
 impl HostAs {
@@ -1704,13 +1718,29 @@ unsafe impl Sync for HostAs {}
 
 /// Largest BLAS buffer pooled for reuse; larger BLASes remain dedicated.
 const BLAS_POOL_MAX_ITEM: u64 = 16 << 20;
-/// Minimum BLAS pool bucket size (matches D3D12 64 KiB default-heap alignment).
+/// Minimum dedicated BLAS pool bucket size (matches D3D12 64 KiB default-heap alignment).
 const BLAS_POOL_MIN_ITEM: u64 = 64 << 10;
-/// Maximum idle VRAM retained in [`BLAS_POOL`] when VRAM is not pressured.
-const BLAS_POOL_MAX_BYTES: u64 = 256 << 20;
+/// Maximum idle VRAM retained in [`BLAS_POOL`] (build/dynamic slices) when VRAM is not pressured.
+const BLAS_POOL_MAX_BYTES: u64 = 192 << 20;
+/// Maximum idle VRAM retained in [`COMPACT_POOL`] (compacted static slices) when VRAM is not pressured.
+const COMPACT_POOL_MAX_BYTES: u64 = 64 << 20;
 /// Minimum submission lag before a dropped BLAS buffer may be overwritten or
-/// released from [`BLAS_POOL`] (~3 frames of submissions).
+/// released from [`BLAS_POOL`] / [`COMPACT_POOL`] (~3 frames of submissions).
 const BLAS_POOL_REUSE_LAG: u64 = 64;
+
+/// Size of each shared D3D12 `DEFAULT` buffer used to suballocate BLASes (16 MiB).
+/// Collapses ~3,000 committed WDDM kernel allocations into ~20-35 arena allocations
+/// while keeping per-chunk reclamation granular when evicted regions drain.
+const BLAS_ARENA_BYTES: u64 = 16 << 20;
+/// Minimum suballocated BLAS slice size (4 KiB: 16x smaller than committed 64 KiB
+/// granularity while remaining 256-byte DXR-aligned and keeping bucket count bounded).
+const BLAS_ARENA_MIN_ITEM: u64 = 4 << 10;
+/// Largest BLAS suballocated from a shared arena (4 MiB); larger BLASes use
+/// dedicated committed buffers via [`blas_alloc_size`].
+const BLAS_ARENA_MAX_ITEM: u64 = 4 << 20;
+/// Maximum partially-filled arena chunks retained for first-fit tail packing so
+/// an oversized request never strands usable tail space in an open chunk.
+const BLAS_ARENA_MAX_OPEN: usize = 4;
 
 fn blas_alloc_size(need: u64) -> u64 {
     if need <= BLAS_POOL_MIN_ITEM {
@@ -1733,6 +1763,115 @@ fn blas_alloc_size(need: u64) -> u64 {
 
 fn blas_poolable(size: u64) -> bool {
     (BLAS_POOL_MIN_ITEM..=BLAS_POOL_MAX_ITEM).contains(&size) && size == blas_alloc_size(size)
+}
+
+/// 256-byte-aligned half-step bucket size for suballocated BLAS slices
+/// (`4K, 6K, 8K, 12K, 16K, 24K, 32K, 48K, 64K, 96K, 128K, 192K, ..., 4M`).
+fn blas_arena_size(need: u64) -> u64 {
+    if need <= BLAS_ARENA_MIN_ITEM {
+        return BLAS_ARENA_MIN_ITEM;
+    }
+    let p = need.next_power_of_two();
+    let mid = p - (p >> 2);
+    if need <= mid { mid } else { p }
+}
+
+/// Whether `size` is a valid pooled BLAS bucket (either an arena slice bucket
+/// in `4 KiB..=4 MiB` or a dedicated committed bucket in `64 KiB..=16 MiB`).
+fn blas_slice_poolable(size: u64) -> bool {
+    ((BLAS_ARENA_MIN_ITEM..=BLAS_ARENA_MAX_ITEM).contains(&size) && size == blas_arena_size(size))
+        || blas_poolable(size)
+}
+
+/// Generic first-fit bump-arena packer over fixed-size chunks (`BLAS_ARENA_BYTES`).
+/// Keeps up to [`BLAS_ARENA_MAX_OPEN`] partially-filled chunks so a large rollover
+/// does not discard remaining tail space; chunks with `< BLAS_ARENA_MIN_ITEM`
+/// bytes left leave `open` and free automatically once every referencing slice drops.
+struct ArenaPacker<T> {
+    open: Vec<(T, u64, u64)>,
+    chunk_bytes: u64,
+    chunks_created: u64,
+}
+
+impl<T: Clone> ArenaPacker<T> {
+    fn new(chunk_bytes: u64) -> Self {
+        Self {
+            open: Vec::new(),
+            chunk_bytes,
+            chunks_created: 0,
+        }
+    }
+
+    fn alloc_with<F>(&mut self, size: u64, create: F) -> Option<(T, u64)>
+    where
+        F: FnOnce(u64) -> Option<(T, u64)>,
+    {
+        debug_assert!(size > 0 && size <= self.chunk_bytes && size.is_multiple_of(256));
+        if let Some(pos) = self
+            .open
+            .iter()
+            .position(|(_, _, cursor)| cursor.saturating_add(size) <= self.chunk_bytes)
+        {
+            let (buf, base_va, cursor) = &mut self.open[pos];
+            let va = *base_va + *cursor;
+            *cursor += size;
+            let out = (buf.clone(), va);
+            if self.chunk_bytes.saturating_sub(*cursor) < BLAS_ARENA_MIN_ITEM {
+                self.open.swap_remove(pos);
+            }
+            return Some(out);
+        }
+        let idx = self.chunks_created;
+        let (buf, base_va) = create(idx)?;
+        self.chunks_created += 1;
+        let out = (buf.clone(), base_va);
+        if self.chunk_bytes.saturating_sub(size) >= BLAS_ARENA_MIN_ITEM {
+            if self.open.len() >= BLAS_ARENA_MAX_OPEN
+                && let Some((fullest, _)) =
+                    self.open.iter().enumerate().max_by_key(|(_, (_, _, c))| *c)
+            {
+                self.open.swap_remove(fullest);
+            }
+            self.open.push((buf, base_va, size));
+        }
+        Some(out)
+    }
+}
+
+struct BlasArena {
+    label: &'static str,
+    packer: ArenaPacker<ID3D12Resource>,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded; accessed under `Mutex<BlasArena>`.
+unsafe impl Send for BlasArena {}
+
+impl BlasArena {
+    fn new(label: &'static str) -> Self {
+        Self {
+            label,
+            packer: ArenaPacker::new(BLAS_ARENA_BYTES),
+        }
+    }
+
+    fn alloc(&mut self, device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, u64)> {
+        let label = self.label;
+        let chunk_bytes = self.packer.chunk_bytes;
+        self.packer.alloc_with(size, |idx| {
+            let buf = create_default_buffer(
+                device,
+                chunk_bytes,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                || format!("hwrt {label} arena #{idx} ({} MiB)", chunk_bytes >> 20),
+            )
+            .ok()?;
+            // SAFETY: live resource.
+            let base_va = unsafe { buf.GetGPUVirtualAddress() };
+            STATS[26].fetch_add(1, Ordering::Relaxed);
+            Some((buf, base_va))
+        })
+    }
 }
 
 struct PooledBlas {
@@ -1825,6 +1964,7 @@ impl BlasPool {
 }
 
 static BLAS_POOL: Mutex<BlasPool> = Mutex::new(BlasPool::new());
+static COMPACT_POOL: Mutex<BlasPool> = Mutex::new(BlasPool::new());
 static BVH_BYTES: AtomicU64 = AtomicU64::new(0);
 static BVH_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
 static DECODED_IB_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -1835,7 +1975,7 @@ impl Drop for HostAs {
         if self.kind == AsKind::Blas && check_on() && self.submitted.load(Ordering::Acquire) {
             check::buried(self.gpu_va, self.console_va, self.size, self.let_go.load(Ordering::Relaxed));
         }
-        if self.kind == AsKind::Blas && blas_poolable(self.size) {
+        if self.kind == AsKind::Blas && blas_slice_poolable(self.size) {
             let (started, _) = crate::host::submissions();
             let lag = crate::host::bury_lag().max(BLAS_POOL_REUSE_LAG);
             let ready_sub = started
@@ -1847,10 +1987,17 @@ impl Drop for HostAs {
                 buffer: self.buffer.clone(),
                 gpu_va: self.gpu_va,
             };
-            let evicted = BLAS_POOL
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .give(entry, BLAS_POOL_MAX_BYTES);
+            let evicted = if self.compact_pool {
+                COMPACT_POOL
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .give(entry, COMPACT_POOL_MAX_BYTES)
+            } else {
+                BLAS_POOL
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .give(entry, BLAS_POOL_MAX_BYTES)
+            };
             if !evicted.is_empty() {
                 retire_resources(evicted);
             }
@@ -2249,6 +2396,12 @@ struct HwRtManager {
     recipes: Mutex<BTreeMap<u64, OwnedBuild>>,
     /// Monotonic slot allocator for `ScratchPool::compact_rb`.
     compact_next: AtomicU64,
+    /// Shared 16 MiB bump arena for build/dynamic BLAS slices (`<= 4 MiB`).
+    blas_arena: Mutex<BlasArena>,
+    /// Dedicated 16 MiB bump arena for compacted static BLASes (`<= 4 MiB`),
+    /// kept separate from `blas_arena` so temporary build memory and long-lived
+    /// compacted memory never fragment each other or alias during `COMPACT` copies.
+    compact_arena: Mutex<BlasArena>,
 }
 
 // SAFETY: D3D12 devices, roots, PSOs and synchronized maps are free-threaded.
@@ -2256,7 +2409,7 @@ unsafe impl Send for HwRtManager {}
 // SAFETY: as above.
 unsafe impl Sync for HwRtManager {}
 
-static STATS: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
+static STATS: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
@@ -2265,7 +2418,8 @@ static STATS: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
 // being idle, 17: built again from a kept build, 18: samples read, 19: sampled
 // instances naming a structure we did not have, 20: table_ring_hits,
 // 21: table_ring_uploads, 22: blas_pool_hits, 23: blas_pool_misses,
-// 24: blas_compacted, 25: blas_compact_saved_bytes
+// 24: blas_compacted, 25: blas_compact_saved_bytes,
+// 26: blas_arenas, 27: blas_arena_allocs
 
 /// Per-window (5 s) microsecond accumulators for `hwrt perf` summaries:
 /// 0: blas_prep_us, 1: q24_us, 2: mib_us, 3: vq_us, 4: table_us, 5: tlas_us.
@@ -2496,6 +2650,7 @@ impl HwRtManager {
         tracing::info!(
             tier = raytracing_tier(device).0,
             enhanced_barriers,
+            blas_arena = blas_arena_enabled(),
             idle_s = idle_ms() / 1000,
             empty_tlas = format_args!("{:#x}", empty_tlas.gpu_va),
             "hardware DXR 1.1 RT manager initialized (VICTORY_HW_RT=1)"
@@ -2535,6 +2690,8 @@ impl HwRtManager {
             live: Mutex::new(Liveness::default()),
             recipes: Mutex::new(BTreeMap::new()),
             compact_next: AtomicU64::new(0),
+            blas_arena: Mutex::new(BlasArena::new("blas")),
+            compact_arena: Mutex::new(BlasArena::new("compact")),
         })
     }
 
@@ -2607,6 +2764,7 @@ impl HwRtManager {
             recording_use: AtomicU32::new(0),
             compact_seq: AtomicU64::new(0),
             compact_sub: AtomicU64::new(0),
+            compact_pool: false,
         }))
     }
 
@@ -2851,6 +3009,7 @@ impl HwRtManager {
             update_scratch,
             geom_keys_from_descs(geoms),
             num_descs,
+            false,
         )
     }
 
@@ -2896,6 +3055,7 @@ impl HwRtManager {
             update_scratch,
             geom_keys,
             num_descs,
+            false,
         )
     }
 
@@ -2909,12 +3069,18 @@ impl HwRtManager {
         update_scratch: u64,
         geom_keys: Vec<GeomKey>,
         num_descs: u32,
+        compact_dest: bool,
     ) -> Option<AsLease> {
-        let alloc_size = blas_alloc_size(need);
-        let pooled = if blas_poolable(alloc_size) {
+        let use_arena = blas_arena_enabled() && need <= BLAS_ARENA_MAX_ITEM;
+        let alloc_size = if use_arena {
+            blas_arena_size(need)
+        } else {
+            blas_alloc_size(need)
+        };
+        let pooled = if blas_slice_poolable(alloc_size) {
             let finished = crate::host::submissions().1;
-            BLAS_POOL
-                .lock()
+            let pool = if compact_dest { &COMPACT_POOL } else { &BLAS_POOL };
+            pool.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take(alloc_size, finished)
         } else {
@@ -2927,17 +3093,31 @@ impl HwRtManager {
             }
             None => {
                 STATS[23].fetch_add(1, Ordering::Relaxed);
-                let buffer = create_default_buffer(
-                    &self.device,
-                    alloc_size,
-                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                    || format!("hwrt blas {console_va:#x} ({alloc_size}B)"),
-                )
-                .ok()?;
-                // SAFETY: live resource.
-                let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-                (buffer, gpu_va, alloc_size)
+                if use_arena {
+                    let arena = if compact_dest {
+                        &self.compact_arena
+                    } else {
+                        &self.blas_arena
+                    };
+                    let (buffer, gpu_va) = arena
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .alloc(&self.device, alloc_size)?;
+                    STATS[27].fetch_add(1, Ordering::Relaxed);
+                    (buffer, gpu_va, alloc_size)
+                } else {
+                    let buffer = create_default_buffer(
+                        &self.device,
+                        alloc_size,
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                        || format!("hwrt blas {console_va:#x} ({alloc_size}B)"),
+                    )
+                    .ok()?;
+                    // SAFETY: live resource.
+                    let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+                    (buffer, gpu_va, alloc_size)
+                }
             }
         };
         BVH_BYTES.fetch_add(actual_size, Ordering::Relaxed);
@@ -2961,6 +3141,7 @@ impl HwRtManager {
             recording_use: AtomicU32::new(1),
             compact_seq: AtomicU64::new(0),
             compact_sub: AtomicU64::new(0),
+            compact_pool: compact_dest,
         });
         if check_on() {
             check::reborn(gpu_va);
@@ -3040,6 +3221,7 @@ impl HwRtManager {
             recording_use: AtomicU32::new(1),
             compact_seq: AtomicU64::new(0),
             compact_sub: AtomicU64::new(0),
+            compact_pool: false,
         });
         let replaced = {
             let mut map = self.tlas_map.write().unwrap_or_else(|e| e.into_inner());
@@ -3682,11 +3864,21 @@ impl HwRtManager {
         let pressured = vram_pressured || host_pressured;
         if pressured {
             let finished = crate::host::submissions().1;
-            let keep = if host_pressured { 16 << 20 } else { 32 << 20 };
-            let trimmed = BLAS_POOL
+            let (keep_build, keep_compact) = if host_pressured {
+                (12 << 20, 4 << 20)
+            } else {
+                (24 << 20, 8 << 20)
+            };
+            let mut trimmed = BLAS_POOL
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .trim_ready(finished, keep);
+                .trim_ready(finished, keep_build);
+            trimmed.extend(
+                COMPACT_POOL
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .trim_ready(finished, keep_compact),
+            );
             if !trimmed.is_empty() {
                 retire_resources(trimmed);
             }
@@ -3925,6 +4117,7 @@ impl HwRtManager {
             tbl_hits = STATS[20].load(Ordering::Relaxed),
             tbl_ups = STATS[21].load(Ordering::Relaxed),
             blas_pool_hits = STATS[22].load(Ordering::Relaxed),
+            blas_arenas = STATS[26].load(Ordering::Relaxed),
             remap_missed = LAST_REMAP_MISSED.load(Ordering::Relaxed),
             "hwrt perf"
         );
@@ -4029,10 +4222,19 @@ impl HwRtManager {
             ..Default::default()
         };
 
+        let mut kept_bufs: Vec<*mut std::ffi::c_void> = Vec::with_capacity(8);
         for r in wave.iter() {
-            list.keep(&r.dest_as.buffer);
+            let dest_raw = r.dest_as.buffer.as_raw();
+            if !kept_bufs.contains(&dest_raw) {
+                kept_bufs.push(dest_raw);
+                list.keep(&r.dest_as.buffer);
+            }
             if let Some(ref src) = r.src_as {
-                list.keep(&src.buffer);
+                let src_raw = src.buffer.as_raw();
+                if !kept_bufs.contains(&src_raw) {
+                    kept_bufs.push(src_raw);
+                    list.keep(&src.buffer);
+                }
             }
             let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                 Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
@@ -4103,7 +4305,8 @@ impl HwRtManager {
         // Barriers, emit stage-scoped per-buffer barriers so graphics/pixel
         // pipelines keep running; otherwise emit one legacy UAV barrier.
         if let Some(list7) = self.enhanced_list7(list) {
-            let mut barriers: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(wave.len() + 1);
+            let mut barriers: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(8);
+            let mut seen_dest: Vec<*mut std::ffi::c_void> = Vec::with_capacity(8);
             // SAFETY: `scratch` and every `r.dest_as.buffer` stay live through `emit_buffer_barriers`.
             unsafe {
                 barriers.push(buf_barrier(
@@ -4114,13 +4317,17 @@ impl HwRtManager {
                     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                 ));
                 for r in wave.iter() {
-                    barriers.push(buf_barrier(
-                        &r.dest_as.buffer,
-                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                        SYNC_AS_READ,
-                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                        ACCESS_AS_RW,
-                    ));
+                    let raw = r.dest_as.buffer.as_raw();
+                    if !seen_dest.contains(&raw) {
+                        seen_dest.push(raw);
+                        barriers.push(buf_barrier(
+                            &r.dest_as.buffer,
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                            SYNC_AS_READ,
+                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                            ACCESS_AS_RW,
+                        ));
+                    }
                 }
                 emit_buffer_barriers(&list7, &barriers);
             }
@@ -4219,11 +4426,13 @@ impl HwRtManager {
                     D3D12_GLOBAL_BARRIER {
                         SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING
                             | D3D12_BARRIER_SYNC_COPY
+                            | D3D12_BARRIER_SYNC_RAYTRACING
+                            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
                             | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
                         SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
                         AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
                             | D3D12_BARRIER_ACCESS_COPY_DEST
-                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                            | ACCESS_AS_RW,
                         AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
                             | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
                             | ACCESS_AS_RW,
@@ -5711,6 +5920,8 @@ impl HwRtManager {
                     tbl_ups = STATS[21].load(Ordering::Relaxed),
                     blas_pool_hits = STATS[22].load(Ordering::Relaxed),
                     blas_pool_misses = STATS[23].load(Ordering::Relaxed),
+                    blas_arenas = STATS[26].load(Ordering::Relaxed),
+                    blas_arena_allocs = STATS[27].load(Ordering::Relaxed),
                     rehydrates = STATS[3].load(Ordering::Relaxed),
                     copies = STATS[4].load(Ordering::Relaxed),
                     compacted = STATS[24].load(Ordering::Relaxed),
@@ -6005,6 +6216,7 @@ impl HwRtManager {
                                 0,
                                 existing.geom_keys.clone(),
                                 existing.num_descs,
+                                true,
                             ) {
                                 list.keep(&existing.buffer);
                                 list.keep(&new_as.buffer);
