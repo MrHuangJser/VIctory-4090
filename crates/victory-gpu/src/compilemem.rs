@@ -362,4 +362,5 @@ fn line(g: &Gate) {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/compilemem.rs"]
 mod tests;

@@ -576,4 +576,5 @@ pub fn batch_clamps(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/replay/edit.rs"]
 mod tests;

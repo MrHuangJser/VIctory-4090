@@ -567,4 +567,5 @@ pub fn start(data: &Path, game: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/save_share.rs"]
 mod tests;

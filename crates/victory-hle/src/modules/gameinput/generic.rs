@@ -944,4 +944,5 @@ mod host {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/modules/gameinput/generic.rs"]
 mod tests;

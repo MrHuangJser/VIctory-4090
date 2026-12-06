@@ -611,4 +611,5 @@ impl Frame {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/replay/wire.rs"]
 pub(crate) mod tests;

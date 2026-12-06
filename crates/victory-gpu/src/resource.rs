@@ -5192,4 +5192,5 @@ pub(crate) fn test_buffer(width: u64) -> This {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/resource.rs"]
 mod tests;

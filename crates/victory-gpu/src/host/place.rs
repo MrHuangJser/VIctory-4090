@@ -837,4 +837,5 @@ impl HostList {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/host/place.rs"]
 mod tests;

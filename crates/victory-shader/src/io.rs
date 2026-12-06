@@ -651,4 +651,5 @@ impl Halves<'_> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/io.rs"]
 mod tests;

@@ -7276,4 +7276,5 @@ impl Module {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/emit/bitcode/opt.rs"]
 mod tests;

@@ -332,4 +332,5 @@ pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/upload.rs"]
 mod tests;

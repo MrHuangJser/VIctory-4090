@@ -325,7 +325,9 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
 }
 
 #[cfg(all(test, feature = "diagnostics"))]
+#[path = "../tests/unit/compose.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/compose/placement_tests.rs"]
 mod placement_tests;

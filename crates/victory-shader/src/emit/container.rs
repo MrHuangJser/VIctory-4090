@@ -416,4 +416,5 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/container.rs"]
 mod tests;

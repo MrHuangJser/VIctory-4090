@@ -1442,6 +1442,7 @@ impl<T> HeapRanges<T> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/draw/heap_range_tests.rs"]
 mod heap_range_tests;
 
 /// Textures brought up to date for shaders that pick them by index
@@ -1530,6 +1531,7 @@ fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/draw/first_upload_window_tests.rs"]
 mod first_upload_window_tests;
 
 /// The look count of a slot a look found changed with nothing told of it
@@ -8273,6 +8275,7 @@ fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/draw/thread_tests.rs"]
 mod thread_tests;
 
 /// The host command signature for one argument of `kind` with records
@@ -9151,13 +9154,17 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/draw.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/draw/scissor_clamp_tests.rs"]
 mod scissor_clamp_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/draw/record_hash_tests.rs"]
 mod record_hash_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/draw/zero_alloc_tests.rs"]
 mod zero_alloc_tests;

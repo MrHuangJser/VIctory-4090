@@ -1366,4 +1366,5 @@ fn root_signature_in(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/pipeline/host.rs"]
 mod tests;

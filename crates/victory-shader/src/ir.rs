@@ -1887,4 +1887,5 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/ir.rs"]
 mod tests;

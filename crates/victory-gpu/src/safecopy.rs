@@ -673,4 +673,5 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/safecopy.rs"]
 mod tests;

@@ -1389,4 +1389,5 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xg.rs"]
 mod tests;

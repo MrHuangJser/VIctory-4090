@@ -145,4 +145,5 @@ pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/lib.rs"]
 mod tests;

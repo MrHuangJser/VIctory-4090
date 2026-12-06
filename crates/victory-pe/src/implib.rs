@@ -66,4 +66,5 @@ impl ImportLibrary {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/implib.rs"]
 mod tests;

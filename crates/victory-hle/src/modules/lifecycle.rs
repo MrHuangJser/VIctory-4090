@@ -1050,4 +1050,5 @@ fn keys_or_mouse(message: u32) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/lifecycle.rs"]
 mod tests;

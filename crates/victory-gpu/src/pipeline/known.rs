@@ -675,4 +675,5 @@ impl GraphicsState {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/pipeline/known.rs"]
 mod tests;

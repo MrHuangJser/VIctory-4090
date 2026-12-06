@@ -715,4 +715,5 @@ pub(crate) fn readers() -> HleModule {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/media.rs"]
 mod tests;

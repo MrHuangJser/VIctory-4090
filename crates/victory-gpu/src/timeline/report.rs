@@ -824,4 +824,5 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/timeline/report.rs"]
 mod tests;

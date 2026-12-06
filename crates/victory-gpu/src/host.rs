@@ -1579,6 +1579,7 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/host.rs"]
 mod tests;
 
 /// Scratch buffers of batched clamps that lists which have run gave back
@@ -5669,6 +5670,7 @@ fn flagged_in_range(fetched: &[(usize, u32)], copy: usize, first: u32, pieces: u
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/host/relay_tests.rs"]
 mod relay_tests;
 
 /// The most host lists in the air before the flights are settled
@@ -7630,24 +7632,6 @@ fn land() {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn host_fence_completion_rejects_removed_device() {
-    assert!(!fence_reached(u64::MAX, 1));
-    assert!(!fence_reached(6, 7));
-    assert!(fence_reached(7, 7));
-    assert!(fence_reached(8, 7));
-}
-
-#[cfg(test)]
-#[test]
-fn a_lost_device_is_named_not_its_fence_value() {
-    let lost = fence_short("relay", u64::MAX, 312_701);
-    assert!(lost.starts_with("relay: the device was lost before fence value 312701"), "{lost}");
-    assert!(!lost.contains("18446744073709551615"), "{lost}");
-    assert_eq!(fence_short("relay", 6, 7), "relay: fence 6 did not reach 7");
-}
-
 /// Whether a fence's completed value shows `target` run. `u64::MAX` is not
 /// a value the card reaches: it is what `GetCompletedValue` answers when the
 /// device is gone.
@@ -8208,6 +8192,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 mod frame_log;
 #[cfg(test)]
+#[path = "../tests/unit/host/bus.rs"]
 mod bus;
 mod card_steps;
 mod cross;
@@ -8216,6 +8201,7 @@ pub(crate) mod indirects;
 mod font;
 pub mod hud;
 #[cfg(test)]
+#[path = "../tests/unit/host/membench.rs"]
 mod membench;
 pub(crate) mod place;
 mod pacing;
@@ -8253,6 +8239,7 @@ mod stamps;
 pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
 #[cfg(test)]
+#[path = "../tests/unit/host/late_tests.rs"]
 mod late_tests;
 
 /// Whether a title buffer copy that continues the one recorded before it
@@ -16201,6 +16188,7 @@ fn wide_refresh_enabled(setting: Option<&str>, logical_cpus: Option<usize>) -> b
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/host/wide_refresh_tests.rs"]
 mod wide_refresh_tests;
 
 /// A submission's refreshes not done yet, merged per buffer copy into the
@@ -16377,21 +16365,6 @@ fn largest_first<T>(jobs: &mut [T], bytes: impl Fn(&T) -> usize) {
     jobs[..=best].rotate_right(1);
 }
 
-#[test]
-fn promote_one_refresh_preserves_ties_and_all_other_jobs() {
-    for n in 0..65 {
-        let mut jobs: Vec<_> = (0..n).map(|i| (i, (i * 13) % 7)).collect();
-        let mut expected = jobs.clone();
-        if let Some(max) = expected.iter().map(|x| x.1).max() {
-            let at = expected.iter().position(|x| x.1 == max).unwrap();
-            let first = expected.remove(at);
-            expected.insert(0, first);
-        }
-        largest_first(&mut jobs, |x| x.1);
-        assert_eq!(jobs, expected);
-    }
-}
-
 /// Per copy what is refreshed in front of a submission's steps, as
 /// [`written_spans`]'s but of all copies, up to the copy's first write by
 /// shaders in each part of the submission (`Touch::Part`: another begins).
@@ -16499,6 +16472,7 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/host/written_spans_tests.rs"]
 mod written_spans_tests;
 
 /// Whether the fills of a submission's upload memory are done together on
@@ -20109,12 +20083,15 @@ fn title_window() -> Option<HWND> {
 /// Tests: what a present put into the back buffer, read back before the
 /// panel, notice and menu are drawn over it.
 #[cfg(test)]
+#[path = "../tests/unit/host/present_seen.rs"]
 mod present_seen;
 
 #[cfg(test)]
+#[path = "../tests/unit/host/packed_present_tests.rs"]
 mod packed_present_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/host/title_window_tests.rs"]
 mod title_window_tests;
 
 /// `state` without the bits the host texture's flags forbid: the console
@@ -21219,17 +21196,22 @@ fn pump() {
 }
 
 #[cfg(all(test, feature = "diagnostics"))]
+#[path = "../tests/unit/host/frame_times.rs"]
 mod frame_times;
 
 #[cfg(test)]
+#[path = "../tests/unit/host/trail.rs"]
 mod trail;
 
 #[cfg(test)]
+#[path = "../tests/unit/host/spare.rs"]
 mod spare;
 
 #[cfg(test)]
+#[path = "../tests/unit/host/refresh_tests.rs"]
 mod refresh_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/host/batch.rs"]
 mod batch;
 

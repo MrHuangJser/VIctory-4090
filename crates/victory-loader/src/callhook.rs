@@ -214,4 +214,5 @@ pub fn after_stub(after: After) -> Result<usize> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/callhook.rs"]
 mod tests;

@@ -232,4 +232,5 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/prepare.rs"]
 mod tests;

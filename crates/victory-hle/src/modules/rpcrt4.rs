@@ -300,4 +300,5 @@ pub(crate) fn module() -> crate::HleModule {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/rpcrt4.rs"]
 mod tests;

@@ -1326,7 +1326,9 @@ pub fn save_pipeline_cache() {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/pipeline.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/pipeline/safety_tests.rs"]
 mod safety_tests;

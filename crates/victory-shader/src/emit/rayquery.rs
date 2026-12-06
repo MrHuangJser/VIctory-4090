@@ -7926,6 +7926,6 @@ impl<'a> Lower<'a> {
 }
 
 #[cfg(test)]
-#[path = "rayquery/tests.rs"]
+#[path = "../../tests/unit/emit/rayquery.rs"]
 mod tests;
 

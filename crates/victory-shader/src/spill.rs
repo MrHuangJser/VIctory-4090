@@ -281,4 +281,5 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/spill.rs"]
 mod tests;

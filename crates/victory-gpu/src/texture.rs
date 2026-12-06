@@ -1928,6 +1928,7 @@ fn movie_alpha_plane_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/texture/movie_plane_tests.rs"]
 mod movie_plane_tests;
 
 impl Staging {
@@ -2745,33 +2746,6 @@ pub(crate) fn wholly_unmapped(at: usize, len: usize, _reading: &crate::watch::Re
     cursor >= end
 }
 
-#[cfg(test)]
-#[test]
-fn a_committed_middle_page_is_not_wholly_unmapped() {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-    };
-    const PAGE: usize = 4096;
-    // SAFETY: reserve a new private range for this test.
-    let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_NOACCESS) };
-    assert!(!base.is_null());
-    let middle = (base as usize + PAGE) as *mut std::ffi::c_void;
-    // SAFETY: the middle page is part of the reservation above.
-    assert_eq!(unsafe { VirtualAlloc(middle, PAGE, MEM_COMMIT, PAGE_READWRITE) }, middle);
-    {
-        let reading = crate::watch::title_memory_reading();
-        assert!(!wholly_unmapped(base as usize, 3 * PAGE, &reading));
-    }
-    // SAFETY: the middle page is this test's committed page.
-    assert_ne!(unsafe { VirtualFree(middle, PAGE, MEM_DECOMMIT) }, 0);
-    {
-        let reading = crate::watch::title_memory_reading();
-        assert!(wholly_unmapped(base as usize, 3 * PAGE, &reading));
-    }
-    // SAFETY: release the entire private reservation.
-    assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
-}
-
 /// How many bytes of `[at, at + len)` are committed memory: all of a
 /// texture that is there, some of one streaming in (its smaller mips lie
 /// at the start of its memory, and their pages are mapped first), none of
@@ -2941,19 +2915,28 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/texture/title_memory_tests.rs"]
 mod title_memory_tests;
 
 /// [`claim_upload`] (ported from Belobug/VIctory-Belobug-AMD 5d6bd84).
 #[cfg(test)]
+#[path = "../tests/unit/texture/prelude_upload_tests.rs"]
 mod prelude_upload_tests;
 
 /// How long this PC's card takes to make the allocations a staged texture needs, for
 /// `cargo test -p victory-gpu allocation_costs -- --ignored --nocapture`.
 #[cfg(test)]
+#[path = "../tests/unit/texture/allocation_costs.rs"]
 mod allocation_costs;
 
 #[cfg(test)]
+#[path = "../tests/unit/texture/partial_tests.rs"]
 mod partial_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/texture/alias_copy_tests.rs"]
 mod alias_copy_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/texture.rs"]
+mod tests;

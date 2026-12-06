@@ -114,7 +114,7 @@ cargo build --release --locked -p victory
 cargo build --locked --profile diag -p victory --features diagnostics
 ```
 
-> Verification gates for contributors:
+> Verification gates for contributors (test separation standard: [docs/testing-layout.md](docs/testing-layout.md)):
 > ```powershell
 > cargo xtask policy
 > cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -273,6 +273,7 @@ For the Steam overlay or Steam Input controller mapping: in Steam choose **Add a
 ## Further Documentation
 
 - [docs/architecture.md](docs/architecture.md) — cross-crate architecture and execution flow
+- [docs/testing-layout.md](docs/testing-layout.md) — 3-tier test layout standard (`src/` production-only + `<crate>/tests/unit/` mirror + `xtask` static gate)
 - [docs/asset-policy.md](docs/asset-policy.md) — Rule #1 zero-asset repository policy & enforcement
 - [docs/dlss.md](docs/dlss.md) — DLSS, Frame Generation, and Streamline details
 - [docs/memory-rt-journal.md](docs/memory-rt-journal.md) — 32 GB RAM, HWRT, and performance engineering journal

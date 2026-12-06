@@ -1651,4 +1651,5 @@ mod host {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/kernel.rs"]
 mod tests;

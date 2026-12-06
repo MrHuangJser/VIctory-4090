@@ -4629,4 +4629,5 @@ unsafe fn decode_bc6_avx512(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<()
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/bcpack.rs"]
 mod tests;

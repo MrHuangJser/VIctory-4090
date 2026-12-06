@@ -152,4 +152,5 @@ pub fn build_standard(kind: u16, sm: (u8, u8), dxil_version: u32, bitcode: &[u8]
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/dxil.rs"]
 mod tests;

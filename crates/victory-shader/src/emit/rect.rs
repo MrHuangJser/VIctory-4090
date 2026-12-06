@@ -280,4 +280,5 @@ fn not(s: &mut Shader, a: V) -> V {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/rect.rs"]
 mod tests;

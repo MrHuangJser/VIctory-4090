@@ -946,4 +946,5 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/capture.rs"]
 mod tests;

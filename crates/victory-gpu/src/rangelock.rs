@@ -162,5 +162,5 @@ impl Drop for RangeWrite<'_> {
 }
 
 #[cfg(test)]
-#[path = "rangelock/tests.rs"]
+#[path = "../tests/unit/rangelock.rs"]
 mod tests;

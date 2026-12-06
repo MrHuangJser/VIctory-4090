@@ -1461,4 +1461,5 @@ fn drained() {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/pipeline/make.rs"]
 mod tests;

@@ -1257,4 +1257,5 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/ambient.rs"]
 mod tests;

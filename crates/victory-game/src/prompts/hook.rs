@@ -443,4 +443,5 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/prompts/hook.rs"]
 mod tests;

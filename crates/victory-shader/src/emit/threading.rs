@@ -148,4 +148,5 @@ pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize,
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/threading.rs"]
 mod tests;

@@ -98,4 +98,5 @@ pub fn read_u64(data: &[u8], at: usize) -> Option<u64> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/layout.rs"]
 mod tests;

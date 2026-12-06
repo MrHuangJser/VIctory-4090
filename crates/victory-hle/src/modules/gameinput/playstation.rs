@@ -873,4 +873,5 @@ mod host {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/modules/gameinput/playstation.rs"]
 mod tests;

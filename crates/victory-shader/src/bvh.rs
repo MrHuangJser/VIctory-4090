@@ -290,4 +290,5 @@ pub fn half_to_f32(h: u16) -> f32 {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/bvh.rs"]
 pub(crate) mod tests;

@@ -761,4 +761,5 @@ impl LauncherConfig {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/launcher_config.rs"]
 mod tests;

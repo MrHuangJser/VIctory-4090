@@ -841,4 +841,5 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xcurl.rs"]
 mod tests;

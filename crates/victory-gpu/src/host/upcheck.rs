@@ -669,4 +669,5 @@ fn look(host: &Host) -> Option<u64> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/host/upcheck.rs"]
 mod tests;

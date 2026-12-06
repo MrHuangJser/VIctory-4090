@@ -68,4 +68,5 @@ pub(crate) fn with<R>(set: u32, f: impl FnOnce() -> R) -> R {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/cost.rs"]
 mod tests;

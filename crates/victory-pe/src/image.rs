@@ -438,4 +438,5 @@ fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/image.rs"]
 mod tests;

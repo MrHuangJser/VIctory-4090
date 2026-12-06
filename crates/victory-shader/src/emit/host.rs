@@ -119,6 +119,7 @@ fn pick_adapter<A>(all: Vec<(A, String, u64, bool)>, named: Option<&str>) -> Opt
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/host/adapter_tests.rs"]
 mod adapter_tests;
 
 impl Host {

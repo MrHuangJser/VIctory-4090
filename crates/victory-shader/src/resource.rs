@@ -3136,4 +3136,5 @@ pub fn written_uavs(program: &crate::NativeProgram) -> WrittenUavs {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/resource.rs"]
 pub(crate) mod tests;

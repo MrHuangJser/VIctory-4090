@@ -421,4 +421,5 @@ static DEVICE_VTABLE: Methods<19> = with_spare([
 ]);
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xuser.rs"]
 mod tests;

@@ -365,4 +365,5 @@ impl ImportResolver for SkipMovies<'_> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/bink.rs"]
 mod tests;

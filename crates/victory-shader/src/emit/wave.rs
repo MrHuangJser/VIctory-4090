@@ -897,4 +897,5 @@ pub(super) const WAVE_OR_V7_TO_S7: [u32; 20] = [
 ];
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/wave.rs"]
 mod tests;

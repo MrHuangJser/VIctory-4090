@@ -743,4 +743,5 @@ pub(crate) fn status() {
 /// anything else is sent. On the card it does not run without the layer,
 /// and no wait is longer than 1.5 s.
 #[cfg(test)]
+#[path = "../tests/unit/tiles.rs"]
 mod tests;

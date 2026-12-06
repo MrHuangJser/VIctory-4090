@@ -485,4 +485,5 @@ pub(crate) fn assert_room<const KIND: usize, const N: usize>(table: &Table<N>, o
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/object.rs"]
 mod tests;

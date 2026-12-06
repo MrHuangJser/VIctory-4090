@@ -785,4 +785,5 @@ pub(super) fn find(p: &Program, st: &Structured, why: bool) -> OwnBits {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/own_bits.rs"]
 mod tests;

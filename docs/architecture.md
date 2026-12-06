@@ -39,11 +39,13 @@ Converting them ahead of time from files is only a warm-up.
 | `victory-pipeline` | converter trait, content-addressed cache |
 | `victory-game` | the title-specific formats, build identities, hooks |
 | `apps/victory` | command-line front end |
-| `xtask` | asset-policy check, git hooks |
+| `xtask` | asset-policy check, test-layout gate (`src/` vs `tests/unit/`), git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
 
 Everything except `victory-game` is platform-level and can be tested with
-any Xbox Series title.
+any Xbox Series title. All crates strictly separate production code (`src/`)
+from white-box unit tests (`tests/unit/`, linked via `#[cfg(test)] #[path = "..."]`)
+and black-box integration tests (`tests/*.rs`); see [docs/testing-layout.md](testing-layout.md).
 
 ## Import resolution
 
@@ -101,6 +103,16 @@ the lanes take, from structurisation), and accessed with a non-uniform heap
 index in one pass. `victory translate`
 runs every shader it finds (containers, SGD5 files) through these and
 lists what they cannot handle yet.
+
+## Test Organization
+
+- All workspace crates strictly separate production source (`<crate>/src/`)
+  from test code (`<crate>/tests/`). White-box unit tests mirror `src/` under
+  `<crate>/tests/unit/` via `#[cfg(test)] #[path = "..."] mod tests;`, keeping
+  `super::*` visibility without polluting `src/` or release build times;
+  black-box integration tests sit at `<crate>/tests/*.rs`.
+- Enforced statically by `xtask/src/test_layout.rs` inside `cargo xtask policy`
+  and CI. Full rules and conventions live in [docs/testing-layout.md](testing-layout.md).
 
 ## External specs & AI research
 

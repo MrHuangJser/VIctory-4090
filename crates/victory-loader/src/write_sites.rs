@@ -297,4 +297,5 @@ pub unsafe fn apply_asked(name: &str, base: usize, size: usize) {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/write_sites.rs"]
 mod tests;

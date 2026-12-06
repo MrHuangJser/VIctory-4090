@@ -117,4 +117,5 @@ impl ImportResolver for HleResolver {
 // The registry is code-only, so the "Missing" outcome can be checked on any
 // host; host pass-through itself needs Windows.
 #[cfg(test)]
+#[path = "../tests/unit/lib.rs"]
 mod tests;

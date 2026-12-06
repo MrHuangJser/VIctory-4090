@@ -1895,4 +1895,5 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/structure.rs"]
 mod tests;

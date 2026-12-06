@@ -341,5 +341,5 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 }
 
 #[cfg(test)]
-#[path = "native_1440p/tests.rs"]
+#[path = "../tests/unit/native_1440p.rs"]
 mod tests;

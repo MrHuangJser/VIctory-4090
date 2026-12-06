@@ -1315,4 +1315,5 @@ pub(crate) const SCRATCH: &[(u16, &str)] = &[
 ];
 
 #[cfg(test)]
+#[path = "../../tests/unit/gfx10/opcodes.rs"]
 mod tests;

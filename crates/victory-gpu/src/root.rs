@@ -268,4 +268,5 @@ static FUNCTIONS: Table<24> = {
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::ROOT_SIGNATURE);
 
 #[cfg(test)]
+#[path = "../tests/unit/root.rs"]
 mod tests;

@@ -106,8 +106,9 @@ Running a title: the native launcher (`victory.exe` with no arguments, or `victo
 | File | Why it matters |
 |---|---|
 | `docs/architecture.md` | concise cross-crate architecture overview; read it before any cross-crate change |
+| `docs/testing-layout.md` | **mandatory 3-tier test separation standard** (`src/` pure production code, unit tests in `<crate>/tests/unit/`) |
 | `docs/ai-research-guide.md` | external spec matrix, sanitized web-search patterns, and subagent video/visual QA workflow |
-| `docs/asset-policy.md`, `xtask/src/policy.rs` | what may exist in the repo — the policy source is the authority |
+| `docs/asset-policy.md`, `xtask/src/policy.rs`, `xtask/src/test_layout.rs` | static policy gates (Rule #1 zero-asset + strict `src/` test separation) |
 | `apps/victory/src/main.rs` | the clap `Command` enum (`:198`); doc comments are the `--help` text |
 | `crates/victory-core/src/config.rs` | `Config::load`: env > `victory.toml` (`VICTORY_CONFIG`) > defaults |
 | `crates/victory-gpu/src/switch.rs` | `toggled!`/`asked_for!`, the only correct way to read a switch |
@@ -127,9 +128,18 @@ Running a title: the native launcher (`victory.exe` with no arguments, or `victo
 
 ## Testing & QA
 
-- Plain `cargo test` with the built-in harness: **1233 `#[test]` functions**, no tokio, criterion, proptest or snapshot tooling; mostly inline `#[cfg(test)] mod tests` beside the code, plus ten sibling `*_tests.rs` files in `crates/victory-shader/src/emit/` included as `#[cfg(all(test, windows))] mod valu_tests;`.
-- Integration tests: `crates/victory-loader/tests/{load_probe,title_dlls}.rs`, `crates/victory-hle/tests/no_dll_planting.rs`, `crates/victory-gpu/tests/replay{,_big}.rs`, `apps/victory/tests/census.rs`. `load_probe` builds `tests/fixtures/hle-probe` (a `cdylib` standalone crate, excluded from the workspace) by shelling out to `$CARGO` with its own `--target-dir`, because the outer cargo holds the lock on the main one.
-- **The suite must pass on a bare runner**: no game data, no GPU, no fixtures. Tests that need real files take paths from env vars and return early when unset; tests needing the adapter return early when `host()` is `None`, WARP ones when `WarpHarness::new()` is `None`. Never add a test that needs a title, and never commit reference data: a golden-style test pins its `(len, hash)` pairs in source (`crates/victory-shader/src/emit/bitcode.rs:1248-1257`).
+- **Mandatory test-separation rule (`docs/testing-layout.md`, statically enforced by `cargo xtask policy`)**: **NEVER write inline `#[test]` functions, inline `#[cfg(test)] mod tests { ... }` blocks, or test files inside `**/src/**`.** Production source under `src/` must stay 100% implementation code (small `#[cfg(test)]` private test-seam helpers without `#[test]` are allowed when needed). Every white-box unit test lives in `<crate>/tests/unit/` mirroring `src/` and is mounted via a single external declaration at the bottom of the implementation file:
+  ```rust
+  #[cfg(test)]
+  #[path = "../tests/unit/<module>.rs"]
+  mod tests;
+  ```
+  - Large modules split unit tests by topic under `<crate>/tests/unit/<module>/<topic>.rs` (e.g., `crates/victory-shader/tests/unit/emit/`, `crates/victory-gpu/tests/unit/host/`).
+  - Never create `<crate>/tests/unit/main.rs` (Cargo auto-discovers `tests/<subdir>/main.rs` as an integration test binary); name `src/main.rs`'s unit test file `tests/unit/app.rs`.
+  - Editing files in `tests/unit/` does not touch `src/`, never triggers `build.rs`, and never invalidates `VICTORY_TRANSLATOR` shader caches.
+- Plain `cargo test` with the built-in harness: **2,150+ `#[test]` functions** across Tier 1 (`<crate>/tests/unit/`), Tier 2 (`<crate>/tests/*.rs`), and Tier 3 (`#[ignore = "..."]` / `benches/`), with no tokio, criterion, proptest, or snapshot tooling.
+- Integration tests (Tier 2): `crates/victory-loader/tests/{load_probe,title_dlls}.rs`, `crates/victory-hle/tests/no_dll_planting.rs`, `crates/victory-gpu/tests/replay{,_big}.rs`, `apps/victory/tests/census.rs`. `load_probe` builds `tests/fixtures/hle-probe` (a `cdylib` standalone crate, excluded from the workspace) by shelling out to `$CARGO` with its own `--target-dir`, because the outer cargo holds the lock on the main one.
+- **The suite must pass on a bare runner**: no game data, no GPU, no fixtures. Tests that need real files take paths from env vars and return early when unset; tests needing the adapter return early when `host()` is `None`, WARP ones when `WarpHarness::new()` is `None`. Never add a test that needs a title, and never commit reference data: a golden-style test pins its `(len, hash)` pairs in source (`crates/victory-shader/tests/unit/emit/bitcode.rs`).
 - `#[ignore]` means "needs a rig", and the reason is the runbook: `#[ignore = "benchmark"]`, `#[ignore = "a measurement, not a check"]`, `#[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]`. Run them as `cargo test --release -p <crate> <name> -- --ignored --nocapture`. The only `[[bench]]` target is `cargo bench -p victory-shader` (`guard_runs`, `harness = false`, not run by CI).
 - **Coverage trap**: `cargo test --workspace` never compiles `crates/victory-gpu/tests/replay*.rs` — they are `#![cfg(all(windows, feature = "diagnostics"))]`, and CI only type-checks them in the `--all-features` clippy step. Use `cargo test -p victory-gpu --features diagnostics` when touching replay.
-- Before committing, assume `cargo xtask policy --staged` will run: a new `.bin`, `.png`, `.log` or any file over 640 KiB is refused, as is any long hex/base64 run. Allowed extensions are listed in `xtask/src/policy.rs:17-19`; the single exception in the tree is `crates/victory-formats/src/bcpack-tables.bin`, and `docs/asset-policy.md` says nothing else of that kind is accepted. A violation that lands needs a history rewrite, not a follow-up commit.
+- Before committing, assume `cargo xtask policy --staged` will run: it enforces BOTH Rule #1 (no `.bin`, `.png`, `.log`, files over 1 MiB, or long hex/base64 runs; single exception `crates/victory-formats/src/bcpack-tables.bin`) AND `xtask/src/test_layout.rs` (zero inline tests or test files inside `src/`). A Rule #1 violation that lands needs a history rewrite, not a follow-up commit.

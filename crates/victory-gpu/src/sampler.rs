@@ -184,4 +184,5 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/sampler.rs"]
 mod tests;

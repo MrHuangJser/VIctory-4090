@@ -565,4 +565,5 @@ impl Bars {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/streamline/fg_rect.rs"]
 mod tests;

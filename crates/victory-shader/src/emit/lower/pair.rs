@@ -304,4 +304,5 @@ impl Lower<'_> {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/emit/lower/pair.rs"]
 mod tests;

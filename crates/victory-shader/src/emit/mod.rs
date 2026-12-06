@@ -82,27 +82,35 @@
 
 mod bitcode;
 #[cfg(test)]
+#[path = "../../tests/unit/emit/census_tests.rs"]
 mod census_tests;
 mod container;
 mod cost;
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/crosslane_tests.rs"]
 mod crosslane_tests;
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/cube_lod_tests.rs"]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/diff_tests.rs"]
 mod diff_tests;
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/filter3d_tests.rs"]
 mod filter3d_tests;
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/intersect_tests.rs"]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lds;
 #[cfg(test)]
+#[path = "../../tests/unit/emit/lds_loop_tests.rs"]
 mod lds_loop_tests;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/permlane_tests.rs"]
 mod permlane_tests;
 mod rect;
 mod sampler;
@@ -111,18 +119,25 @@ mod threading;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/probe_tests.rs"]
 mod probe_tests;
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/size_tests.rs"]
 mod size_tests;
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/valu_tests.rs"]
 mod valu_tests;
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/water_tiles_tests.rs"]
 mod water_tiles_tests;
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/waterfall_tests.rs"]
 mod waterfall_tests;
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/wave64_tests.rs"]
 mod wave64_tests;
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/folded_tests.rs"]
 mod folded_tests;
 mod wave;
 
@@ -2322,10 +2337,13 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/mod.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/atomic_tests.rs"]
 mod atomic_tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/barycentric_tests.rs"]
 mod barycentric_tests;

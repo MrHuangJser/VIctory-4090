@@ -2304,4 +2304,5 @@ pub(super) fn log(frames: f64) {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/host/card_steps.rs"]
 mod tests;

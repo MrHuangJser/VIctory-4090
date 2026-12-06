@@ -652,8 +652,10 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/apu.rs"]
 mod tests;
 
 /// Sizes and offsets as the console lays them out.
 #[cfg(test)]
+#[path = "../../tests/unit/modules/apu/abi.rs"]
 mod abi;

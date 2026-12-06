@@ -845,4 +845,5 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/land.rs"]
 mod tests;

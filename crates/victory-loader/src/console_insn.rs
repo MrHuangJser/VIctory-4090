@@ -769,4 +769,5 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/console_insn.rs"]
 mod tests;

@@ -1455,7 +1455,9 @@ fn reconcile_row_interp(elems: &mut [SigElement]) {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/shader.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/shader/ray_query_tests.rs"]
 mod ray_query_tests;

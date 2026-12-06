@@ -115,7 +115,7 @@ cargo build --release --locked -p victory
 cargo build --locked --profile diag -p victory --features diagnostics
 ```
 
-> 校验代码健康与资产合规（开发者推荐）：
+> 校验代码健康、测试目录隔离与资产合规（开发者推荐；测试组织规范详见 [docs/testing-layout.md](docs/testing-layout.md)）：
 > ```powershell
 > cargo xtask policy
 > cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -274,6 +274,7 @@ $env:VICTORY_HW_RT = '1'
 ## 延伸文档
 
 - [docs/architecture.md](docs/architecture.md)：跨 crate 架构与数据流总览
+- [docs/testing-layout.md](docs/testing-layout.md)：三层测试目录规范（`src/` 纯实现代码 + `<crate>/tests/unit/` 白盒单测镜像 + `xtask` 静态门禁）
 - [docs/asset-policy.md](docs/asset-policy.md)：第一准则——零游戏资产仓库策略与静态检查规则
 - [docs/dlss.md](docs/dlss.md)：DLSS、帧生成与 Streamline 详细开关说明
 - [docs/memory-rt-journal.md](docs/memory-rt-journal.md)：本分支 32 GB 内存优化、DXR 硬件光追与性能迭代实验日志

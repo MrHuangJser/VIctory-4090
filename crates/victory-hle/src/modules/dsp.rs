@@ -297,8 +297,10 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/dsp.rs"]
 mod tests;
 
 /// Sizes and offsets as the console lays them out.
 #[cfg(test)]
+#[path = "../../tests/unit/modules/dsp/abi.rs"]
 mod abi;

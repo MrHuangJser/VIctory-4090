@@ -457,4 +457,5 @@ fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> Upscale {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/fidelityfx.rs"]
 mod tests;

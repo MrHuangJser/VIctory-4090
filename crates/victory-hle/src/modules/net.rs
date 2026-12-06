@@ -918,4 +918,5 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/net.rs"]
 mod tests;

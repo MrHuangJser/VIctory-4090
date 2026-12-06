@@ -379,4 +379,5 @@ fn isa(offset: usize, reason: &'static str) -> ShaderError {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/gfx10/mod.rs"]
 mod tests;

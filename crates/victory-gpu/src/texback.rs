@@ -771,4 +771,5 @@ pub(crate) fn land_batch(backs: &[Back]) {
 
 
 #[cfg(test)]
+#[path = "../tests/unit/texback.rs"]
 mod tests;

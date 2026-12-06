@@ -241,4 +241,5 @@ fn contours(bytes: &[u8]) -> Option<Vec<Contour<EmPoint>>> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/prompts/font.rs"]
 mod tests;

@@ -844,6 +844,7 @@ fn keyboard_selected_by(controls: Option<&str>, mnk: Option<&str>) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/run/prompt_choice_tests.rs"]
 mod prompt_choice_tests;
 
 #[cfg(windows)]
@@ -1218,18 +1219,23 @@ impl LoaderLock {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/run/package_tests.rs"]
 mod package_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/run/absent_tests.rs"]
 mod absent_tests;
 
 #[cfg(all(test, windows))]
+#[path = "../tests/unit/run.rs"]
 mod tests;
 
 #[cfg(all(test, windows))]
+#[path = "../tests/unit/run/startup_archive_tests.rs"]
 mod startup_archive_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/run/cpu_check_tests.rs"]
 mod cpu_check_tests;
 
 #[cfg(not(windows))]

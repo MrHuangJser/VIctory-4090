@@ -86,4 +86,5 @@ impl StaticSampler {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/sampler.rs"]
 mod tests;

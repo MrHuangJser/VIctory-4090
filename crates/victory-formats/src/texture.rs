@@ -1528,4 +1528,5 @@ impl Texture {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/texture.rs"]
 mod tests;

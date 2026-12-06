@@ -15158,4 +15158,5 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/lower.rs"]
 mod tests;

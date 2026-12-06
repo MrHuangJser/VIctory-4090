@@ -280,5 +280,6 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/frame_rate.rs"]
 mod tests;
 

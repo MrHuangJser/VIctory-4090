@@ -3435,16 +3435,21 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/streamline.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/streamline/card_tests.rs"]
 mod card_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/streamline/failing_tests.rs"]
 mod failing_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/streamline/rearm_tests.rs"]
 mod rearm_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/streamline/framegen_tests.rs"]
 mod framegen_tests;

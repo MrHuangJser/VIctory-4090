@@ -466,4 +466,5 @@ pub fn hook(symbol: &str, real: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/dxr.rs"]
 mod tests;

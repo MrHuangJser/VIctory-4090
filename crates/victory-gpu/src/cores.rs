@@ -1092,4 +1092,5 @@ pub(crate) mod log {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/cores.rs"]
 mod tests;

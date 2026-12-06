@@ -1852,4 +1852,5 @@ pub(crate) fn tick() {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/inplace.rs"]
 pub(crate) mod tests;

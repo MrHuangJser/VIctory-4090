@@ -762,4 +762,5 @@ pub unsafe fn install(base: usize) {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/mousehook.rs"]
 mod tests;

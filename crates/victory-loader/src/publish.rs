@@ -51,4 +51,5 @@ fn publish_staging(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/publish.rs"]
 mod tests;

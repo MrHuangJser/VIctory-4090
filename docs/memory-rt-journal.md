@@ -1639,6 +1639,35 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - `cargo clippy --workspace --all-targets --locked -- -D warnings` & `--all-features`: **PASS (0 warnings)**.
 - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
 
+---
+
+## 2026-12-06 — Unified 3-Tier Workspace Test Layout (`<crate>/tests/unit/`), Docs & `xtask` Static Guardrail
+
+### 1. Problem & Architecture
+- Code review found 120 implementation files still containing inline `#[cfg(test)] mod tests { ... }` blocks or bare top-level `#[test]` functions (plus 254 dedicated `tests.rs` / `*_tests.rs` / `abi.rs` files sitting inside `**/src/**`, creating single-file `<mod>/tests.rs` subfolder noise).
+- Adopted a clean **3-tier test layout** (`docs/testing-layout.md`) across all 11 workspace crates (`crates/*`, `apps/*`, `xtask`):
+  - **Tier 1 (`<crate>/tests/unit/<mirror-of-src>.rs`)**: White-box unit tests mirroring `src/`, linked via a single external `#[cfg(test)] #[path = "..."] mod tests;` declaration (preserving full `super::*` private visibility without leaking `pub`, keeping Release builds & `build.rs` hashes completely isolated from tests, and never auto-compiled as separate Cargo integration binaries — with `tests/unit/main.rs` explicitly forbidden in favor of `tests/unit/app.rs`).
+  - **Tier 2 (`<crate>/tests/*.rs`)**: Black-box integration tests.
+  - **Tier 3 (`#[ignore = "..."]` / `benches/`)**: Hardware/rig measurements and benchmarks.
+
+### 2. Changes
+- **Full workspace migration**:
+  - Moved **254** external test-only files out of `**/src/**` into `<crate>/tests/unit/` (including topic suites under `tests/unit/emit/`, `tests/unit/host/`, `tests/unit/modules/`).
+  - Extracted **93** remaining top-level inline `#[cfg(test)] mod ... { ... }` blocks plus **8** nested/bare `#[test]` sites (`victory-gpu/src/{host,texture}.rs`, `victory-hle/src/{host,modules/{files,gameinput,xgameui,xsystem}}.rs`, `apps/victory/src/translate.rs`) into `<crate>/tests/unit/`.
+  - Removed orphaned dead `crates/victory-hle/src/modules/gameinput/menu_pad/tests.rs` (no live `MenuPad` definition remained).
+  - Adjusted two crate-relative `include_str!` paths (`crates/victory-core/tests/unit/config.rs`, `crates/victory-hle/tests/unit/modules/mnk.rs`) and `#[path = "valu_tests/cost_checks.rs"]` in `crates/victory-shader/tests/unit/emit/valu_tests.rs`.
+- **Static enforcement (`xtask/src/test_layout.rs`, `xtask/src/policy.rs`, `xtask/tests/unit/test_layout.rs`)**:
+  - Added lexical Rust test-layout checker invoked automatically by `cargo xtask policy` (pre-commit hook + CI) forbidding `#[test]`, inline pure-test `mod ... { ... }`, test-named files/dirs inside `**/src/**`, unredirected test modules, and `tests/unit/main.rs`.
+- **Documentation**:
+  - Created `docs/testing-layout.md` and updated `AGENTS.md`, `docs/architecture.md`, `README.md`, and `README_EN.md` to make test separation a mandatory repository rule.
+
+### 3. Verification
+- Zero remaining violations in `**/src/**` (confirmed by both Python audit and `xtask/src/test_layout.rs`).
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo test --workspace --locked`: **2,156 passed, 0 test-layout/code regressions** (`victory-shader`: 486/486, `victory-gpu`: 898/898, `victory-hle`: 416/416, `victory`: 52/52, `xtask`: 6/6 `test_layout` + 6/6 `policy` unit checks; pre-existing upstream `frame_users.rs` hex-run warning in `repository_passes_policy` untouched).
+- `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
 
 
 

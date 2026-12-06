@@ -437,4 +437,5 @@ pub(crate) fn fresh() -> AtomicU8 {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/texture/ahead.rs"]
 mod tests;

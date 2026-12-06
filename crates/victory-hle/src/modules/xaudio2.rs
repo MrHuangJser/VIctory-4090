@@ -511,4 +511,5 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xaudio2.rs"]
 mod tests;

@@ -304,4 +304,5 @@ static EVENTS_VTABLE: Methods<12> = with_spare([
 ]);
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xgame.rs"]
 mod tests;

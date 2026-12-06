@@ -422,4 +422,5 @@ pub fn pair(value: Option<&str>) -> [f32; 2] {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/streamline/plan.rs"]
 mod tests;

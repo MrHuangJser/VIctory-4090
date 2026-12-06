@@ -982,4 +982,5 @@ static FUNCTIONS: Table<160> = {
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::DEVICE);
 
 #[cfg(test)]
+#[path = "../tests/unit/device.rs"]
 mod tests;

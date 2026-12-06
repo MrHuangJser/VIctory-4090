@@ -511,4 +511,5 @@ impl Store {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/titlewrite/decode.rs"]
 mod tests;

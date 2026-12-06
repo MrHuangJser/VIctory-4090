@@ -1537,4 +1537,5 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/pool.rs"]
 mod tests;

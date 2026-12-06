@@ -1813,9 +1813,11 @@ static VTABLE: Methods<39> = with_spare([
 ]);
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xasync.rs"]
 mod tests;
 
 /// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
 /// compiled against them).
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xasync/abi.rs"]
 mod abi;

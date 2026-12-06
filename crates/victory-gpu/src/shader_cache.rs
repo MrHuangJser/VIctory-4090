@@ -662,4 +662,5 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/shader_cache.rs"]
 mod tests;

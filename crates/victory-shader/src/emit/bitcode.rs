@@ -2200,4 +2200,5 @@ impl Writer {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/bitcode.rs"]
 mod tests;

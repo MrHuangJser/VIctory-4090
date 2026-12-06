@@ -241,4 +241,5 @@ macro_rules! method {
 pub(super) use method;
 
 #[cfg(test)]
+#[path = "../../tests/unit/replay/hook.rs"]
 mod tests;

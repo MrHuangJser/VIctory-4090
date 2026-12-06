@@ -539,9 +539,11 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 static HEAP: Counting = Counting;
 
 #[cfg(test)]
+#[path = "../tests/unit/copystat/command_tests.rs"]
 mod command_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/copystat/own_tests.rs"]
 mod own_tests;
 
 // The process's and the PC's memory in bytes live in procmem, which the
@@ -1375,6 +1377,7 @@ fn method_name(full: &str) -> &str {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/copystat/method_name_tests.rs"]
 mod method_name_tests;
 
 /// A list call on this thread that began at `started` has returned.
@@ -1827,4 +1830,5 @@ pub(crate) fn log(frames: f64) {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/copystat/memory_map_tests.rs"]
 mod memory_map_tests;

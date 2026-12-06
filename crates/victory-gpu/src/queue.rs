@@ -1540,4 +1540,5 @@ const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::QUEUE)
 const _: () = assert!(object::slots(&NEWER_FUNCTIONS) >= object::console_slots::QUEUE);
 
 #[cfg(test)]
+#[path = "../tests/unit/queue.rs"]
 mod tests;

@@ -4532,4 +4532,5 @@ const _: () = assert!(object::slots(&THIN_FUNCTIONS) >= object::console_slots::L
 const _: () = assert!(object::slots(&NEWER_THIN_FUNCTIONS) >= object::console_slots::LIST);
 
 #[cfg(test)]
+#[path = "../tests/unit/list.rs"]
 mod tests;

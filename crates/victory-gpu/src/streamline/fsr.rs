@@ -1186,4 +1186,5 @@ pub(crate) fn line_counts() -> Option<(u64, u64, u64, u64)> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/streamline/fsr.rs"]
 mod tests;

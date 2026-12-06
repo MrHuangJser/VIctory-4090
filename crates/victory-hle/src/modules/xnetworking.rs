@@ -225,9 +225,11 @@ static VTABLE: Methods<29> = with_spare([
 ]);
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xnetworking.rs"]
 mod tests;
 
 /// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
 /// compiled against them).
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xnetworking/abi.rs"]
 mod abi;

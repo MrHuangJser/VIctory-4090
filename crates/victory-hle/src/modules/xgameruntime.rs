@@ -432,4 +432,5 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xgameruntime.rs"]
 mod tests;

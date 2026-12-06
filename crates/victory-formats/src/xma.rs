@@ -4364,4 +4364,5 @@ fn to_i16(v: f32) -> i16 {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/xma.rs"]
 mod tests;

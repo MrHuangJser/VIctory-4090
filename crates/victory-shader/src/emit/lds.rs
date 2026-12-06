@@ -2090,4 +2090,5 @@ fn uniform_result_tz(inst: &Inst, v: Value) -> u32 {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/emit/lds.rs"]
 mod tests;

@@ -514,4 +514,5 @@ pub(super) fn report() {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/shadow/file_cpu.rs"]
 mod tests;

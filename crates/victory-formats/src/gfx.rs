@@ -522,4 +522,5 @@ pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> 
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/gfx.rs"]
 mod tests;

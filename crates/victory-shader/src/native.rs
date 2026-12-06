@@ -982,4 +982,5 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/native.rs"]
 mod tests;

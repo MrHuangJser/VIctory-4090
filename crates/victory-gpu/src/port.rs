@@ -336,4 +336,5 @@ pub(crate) fn log(frames: f64) {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/port.rs"]
 mod tests;

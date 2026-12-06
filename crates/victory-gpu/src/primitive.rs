@@ -205,4 +205,5 @@ fn f32_to_half(v: f32) -> u16 {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/primitive.rs"]
 mod tests;

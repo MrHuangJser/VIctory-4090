@@ -307,89 +307,13 @@ fn fill() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ram_pressure_has_hysteresis() {
-        assert!(ram_pressure(false, GIB, 4 * GIB));
-        assert!(ram_pressure(false, 4 * GIB, GIB - 1));
-        assert!(ram_pressure(true, 2 * GIB, 3 * GIB));
-        assert!(!ram_pressure(true, 3 * GIB, 2 * GIB));
-        assert!(!ram_pressure(false, 2 * GIB, GIB));
-    }
-
-    #[test]
-    fn card_pressure_has_hysteresis() {
-        assert!(card_pressure(false, 1000, 800));
-        assert!(card_pressure(true, 1000, 700));
-        assert!(!card_pressure(true, 1000, 649));
-        assert!(card_pressure(false, 0, 0));
-    }
-
-    #[test]
-    fn only_idle_pool_is_trimmed() {
-        let pool = Mutex::new(vec![1, 2, 3]);
-        trim_idle(&pool, 1);
-        assert_eq!(*pool.lock().unwrap(), vec![1]);
-        trim_idle(&pool, 0);
-        assert!(pool.lock().unwrap().is_empty());
-    }
-}
+#[path = "../tests/unit/ahead.rs"]
+mod tests;
 
 #[cfg(test)]
-mod card_tests {
-    use super::*;
-
-    #[test]
-    fn card_if_ready_stays_inert_without_starting_ahead_thread() {
-        if !CARD_WANTED.load(Ordering::Relaxed) {
-            assert!(card_if_ready().is_none());
-            assert!(!CARD_WANTED.load(Ordering::Relaxed));
-        }
-    }
-}
+#[path = "../tests/unit/ahead/card_tests.rs"]
+mod card_tests;
 
 #[cfg(test)]
-mod retry_tests {
-    use super::*;
-
-    #[test]
-    fn failed_refills_are_rate_limited_and_success_clears_the_gate() {
-        let start = Instant::now();
-        let mut gate = RetryGate::default();
-        let mut calls = 0;
-        // Deterministic virtual time; no sleeps or GPU needed.
-        for ms in 0..1000 {
-            let now = start + Duration::from_millis(ms);
-            if gate.ready(true, now) {
-                calls += 1;
-                gate.completed(now, false);
-            }
-        }
-        assert_eq!(calls, 20);
-        let now = start + Duration::from_secs(1);
-        assert!(gate.ready(true, now));
-        gate.completed(now, true);
-        assert!(gate.ready(true, now));
-        assert!(!gate.ready(false, now));
-    }
-
-    #[test]
-    fn failing_one_refill_lane_does_not_throttle_the_other() {
-        let start = Instant::now();
-        let mut shared = RetryGate::default();
-        let mut card = RetryGate::default();
-        shared.completed(start, false);
-        let before = start + RETRY_DELAY - Duration::from_millis(1);
-        assert!(!shared.ready(true, before));
-        for _ in 0..400 {
-            assert!(card.ready(true, before));
-            card.completed(before, true);
-        }
-        assert!(shared.ready(true, start + RETRY_DELAY));
-        card.completed(start + RETRY_DELAY, false);
-        assert!(!card.ready(true, start + RETRY_DELAY));
-        assert!(shared.ready(true, start + RETRY_DELAY));
-    }
-}
+#[path = "../tests/unit/ahead/retry_tests.rs"]
+mod retry_tests;

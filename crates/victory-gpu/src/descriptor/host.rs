@@ -9040,6 +9040,7 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/descriptor/host/changed_records_tests.rs"]
 mod changed_records_tests;
 
 /// Whether both are shader views of one texture the title placed in
@@ -9485,6 +9486,7 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/descriptor/host.rs"]
 mod tests;
 
 /// Global invalidation counter for thread-local [`ListViews`]: bumped on
@@ -11204,13 +11206,17 @@ impl Drop for FreshTableBatch<'_> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/descriptor/host/zero_alloc_tests.rs"]
 mod zero_alloc_tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/descriptor/host/bake_flip_tests.rs"]
 mod bake_flip_tests;
 
 #[cfg(all(test, windows))]
+#[path = "../../tests/unit/descriptor/host/audit_regressions.rs"]
 mod audit_regressions;
 
 #[cfg(test)]
+#[path = "../../tests/unit/descriptor/host/view_limit_tests.rs"]
 mod view_limit_tests;

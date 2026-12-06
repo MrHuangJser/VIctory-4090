@@ -271,4 +271,5 @@ fn account_trimmed(trimmed: Vec<(ID3D12Resource, u64)>) {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/host/uav_pool.rs"]
 mod tests;

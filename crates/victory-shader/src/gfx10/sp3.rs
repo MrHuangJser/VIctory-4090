@@ -699,4 +699,5 @@ fn valu(name: &str, v: &Valu, encoding: Encoding) -> String {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/gfx10/sp3.rs"]
 mod tests;

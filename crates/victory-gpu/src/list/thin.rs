@@ -2111,7 +2111,9 @@ mod repeat {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/list/thin/repeat_tests.rs"]
 mod repeat_tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/list/thin.rs"]
 mod tests;

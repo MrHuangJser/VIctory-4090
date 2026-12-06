@@ -1112,4 +1112,5 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/heap_hooks.rs"]
 mod tests;

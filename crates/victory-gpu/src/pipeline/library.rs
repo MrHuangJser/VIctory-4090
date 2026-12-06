@@ -1381,4 +1381,5 @@ pub(crate) fn note_used(key: &str) {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/pipeline/library.rs"]
 mod tests;

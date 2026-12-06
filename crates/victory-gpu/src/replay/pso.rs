@@ -334,4 +334,5 @@ pub(super) fn make(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/replay/pso.rs"]
 mod tests;

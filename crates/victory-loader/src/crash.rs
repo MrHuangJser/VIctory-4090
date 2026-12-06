@@ -955,4 +955,5 @@ fn memory_at(address: usize) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/crash.rs"]
 mod tests;

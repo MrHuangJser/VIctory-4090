@@ -2858,13 +2858,17 @@ static FUNCTIONS: Table<24> = {
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::DESCRIPTOR_HEAP);
 
 #[cfg(all(test, windows))]
+#[path = "../tests/unit/descriptor/safety_tests.rs"]
 mod safety_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/descriptor.rs"]
 mod tests;
 
 #[cfg(all(test, windows))]
+#[path = "../tests/unit/descriptor/audit_regressions.rs"]
 mod audit_regressions;
 
 #[cfg(all(test, windows))]
+#[path = "../tests/unit/descriptor/dynamic_slots_tests.rs"]
 mod dynamic_slots_tests;

@@ -424,7 +424,9 @@ pub(crate) fn key_caps(
 
 /// Hand-built movies for the tests of this module and of [`hook`].
 #[cfg(test)]
+#[path = "../tests/unit/prompts/fixtures.rs"]
 pub(crate) mod fixtures;
 
 #[cfg(test)]
+#[path = "../tests/unit/prompts.rs"]
 mod tests;

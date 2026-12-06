@@ -98,14 +98,5 @@ pub(crate) fn log(frames: f64) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn raw_views_need_sixteen_bytes() {
-        assert!(raw_ok(0x3500_0010));
-        assert!(raw_ok(0x3500_0100));
-        assert!(!raw_ok(0x3500_0008));
-        assert!(!raw_ok(0x3500_0004));
-    }
-}
+#[path = "../tests/unit/port_cbv.rs"]
+mod tests;

@@ -492,14 +492,5 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn ranges() {
-        assert_eq!(super::range("3..7"), Some((3, 7)));
-        assert_eq!(super::range("5"), Some((5, 5)));
-        assert_eq!(super::range("x"), None);
-        assert_eq!(super::pair("12,7", ','), Some((12, 7)));
-        assert_eq!(super::pair("12", ','), None);
-        assert_eq!(super::range("1..x"), None);
-    }
-}
+#[path = "../tests/unit/replay.rs"]
+mod tests;

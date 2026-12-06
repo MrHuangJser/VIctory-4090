@@ -6035,21 +6035,27 @@ fn writable(at: usize) -> bool {
 /// A runtime that keeps views in its books alone, for tests
 /// ([`use_soft_views`]; one set of hooks for the whole test process).
 #[cfg(test)]
+#[path = "../tests/unit/watch/test_books.rs"]
 pub(crate) mod test_books;
 
 #[cfg(test)]
+#[path = "../tests/unit/watch/parts_tests.rs"]
 mod parts_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/watch.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/watch/mapping_tests.rs"]
 mod mapping_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/watch/many_askers_tests.rs"]
 mod many_askers_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/watch/ask_holds.rs"]
 mod ask_holds;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6109,4 +6115,5 @@ fn wait_open_done_with(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/watch/blocks_all_tests.rs"]
 mod blocks_all_tests;

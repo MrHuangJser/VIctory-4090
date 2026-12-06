@@ -1672,8 +1672,10 @@ fn room(at: usize, len: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/heap_sites.rs"]
 mod tests;
 
 /// Executed tests of the stubs (Windows: the calls use its conventions).
 #[cfg(all(test, windows))]
+#[path = "../tests/unit/heap_sites/stub_tests.rs"]
 mod stub_tests;

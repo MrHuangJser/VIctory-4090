@@ -188,4 +188,5 @@ fn create_tempfile_in(dir: &Path, counter: &AtomicU64) -> io::Result<(PathBuf, F
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/cache.rs"]
 mod tests;

@@ -171,4 +171,5 @@ fn tally_image(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/census.rs"]
 mod tests;

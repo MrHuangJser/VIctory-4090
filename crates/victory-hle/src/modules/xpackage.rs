@@ -508,9 +508,11 @@ static VTABLE: Methods<50> = with_spare([
 ]);
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xpackage.rs"]
 mod tests;
 
 /// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
 /// compiled against them).
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xpackage/abi.rs"]
 mod abi;

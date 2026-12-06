@@ -167,4 +167,5 @@ pub fn build(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/dxbc.rs"]
 mod tests;

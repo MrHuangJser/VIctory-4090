@@ -819,4 +819,5 @@ fn flush_wc_stores() {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/host/send.rs"]
 mod tests;

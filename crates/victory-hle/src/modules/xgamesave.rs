@@ -1127,9 +1127,11 @@ static VTABLE: Methods<41> = with_spare([
 ]);
 
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xgamesave.rs"]
 mod tests;
 
 /// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
 /// compiled against them).
 #[cfg(test)]
+#[path = "../../tests/unit/modules/xgamesave/abi.rs"]
 mod abi;

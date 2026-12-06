@@ -1846,6 +1846,7 @@ fn card_piece_runs_of(start: usize, len: usize, ranges: &[(usize, usize)]) -> Ve
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/card_tests.rs"]
 mod card_tests;
 
 /// Whether the copy-back of what shaders wrote runs on a thread of its own,
@@ -2017,6 +2018,7 @@ fn push_dirty_runs(dirty: &mut Vec<(usize, usize)>, runs: impl IntoIterator<Item
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/relay_tests.rs"]
 mod relay_tests;
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
@@ -2132,6 +2134,7 @@ fn scan_boundary(start: usize, from: usize, at: usize) -> usize {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/difference_tests.rs"]
 mod difference_tests;
 
 /// The unit shader writes are looked for and put back in.
@@ -3392,6 +3395,7 @@ pub(crate) fn back_line(frames: f64) {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/wide_tests.rs"]
 mod wide_tests;
 
 /// What [`Shadow::copy_back`] does with a piece that differs from the
@@ -4157,6 +4161,7 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/merge_tests.rs"]
 mod merge_tests;
 
 /// Host copies alive (also those only a list, a descriptor pass or a
@@ -4214,6 +4219,7 @@ fn piece_at(start: usize, len: usize, piece: usize) -> (usize, usize) {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/piece_tests.rs"]
 mod piece_tests;
 
 /// The pages of `[a, e)` (title addresses, `a < e`) that a copy whose
@@ -4306,12 +4312,15 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/landing_tests.rs"]
 mod landing_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/parts_tests.rs"]
 mod parts_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/stale_tests.rs"]
 mod stale_tests;
 
 /// Copies of windows outside buffers let go since the start, and their
@@ -7787,6 +7796,7 @@ impl Shadow {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/land_tests.rs"]
 mod land_tests;
 
 struct Entry {
@@ -10411,15 +10421,19 @@ pub(crate) fn exact_line(frames: f64) {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/write_combined_tests.rs"]
 mod write_combined_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/gpu_readonly_tests.rs"]
 mod gpu_readonly_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/window_tests.rs"]
 mod window_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/exact_tests.rs"]
 mod exact_tests;
 
 /// For device-removed reports: the copy of title memory whose host range
@@ -10455,13 +10469,17 @@ pub(crate) fn near(va: u64) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/wide_chunk_tests.rs"]
 mod wide_chunk_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/arena_card_tests.rs"]
 mod arena_card_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/rcu_snap_tests.rs"]
 mod rcu_snap_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/shadow/file_backing_tests.rs"]
 mod file_backing_tests;

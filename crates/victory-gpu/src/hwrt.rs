@@ -6944,7 +6944,9 @@ mod check {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/hwrt/check_tests.rs"]
 mod check_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/hwrt.rs"]
 mod tests;

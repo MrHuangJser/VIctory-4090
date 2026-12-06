@@ -966,10 +966,12 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/indirect.rs"]
 pub(crate) mod tests;
 
 /// The benchmark of the clamp and its barriers (ignored by default).
 #[cfg(test)]
+#[path = "../tests/unit/indirect/bench.rs"]
 mod bench;
 
 /// What one small draw costs this card, bare and with one thing changed
@@ -984,4 +986,5 @@ mod bench;
 /// Run by name, no game needed:
 /// `cargo test -p victory-gpu --release -- --ignored bare_command_cost --nocapture`
 #[cfg(test)]
+#[path = "../tests/unit/indirect/bare_cost.rs"]
 mod bare_cost;
