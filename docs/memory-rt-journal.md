@@ -1297,6 +1297,40 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu pool:: ahead::` PASS, `cargo xtask policy --staged` PASS.
 - **Next milestone (`CPU-12G`)**: `VICTORY_PROF_REFRESH=1` in `a149a` pinpointed `askw = 3.5–5.15 ms` + `FRONT wide = 8.5–9.5 ms` (`pcov = 7.0–9.9 ms`, `prot = 2.5 ms`, `glock = 2.8 ms`, `kok = 400 / 2.9 ms`) = **`12.8 ms/frame`** of write-watch/guard work on `victory-submit`, plus `lane_wait(rec) = 5.4–6.5 ms`.
 
+---
+
+## 2026-12-06 — `CPU-12G1`: Fix `victory-ask` Priority Downgrade (`-3.0 ms` `askw`) & Coalesce `ComingBundle::ask_ranges`
+
+### 1. Root-Cause Findings (`a149a`, `a150a`–`a150d`)
+- Instrumenting `victory-ask` (`ASK_PROF`: enqueue-to-wakeup delay `q` + `ask_once` body `b` + range count `n`) and `SUB_PROF` under `VICTORY_PROF_REFRESH=1` uncovered a silent thread-priority regression:
+  1. **`cores::Priority::new()` overwrote `keep_ask_core`'s `THREAD_PRIORITY_HIGHEST (+2)` (`watch.rs:1641`)**: two lines after `keep_ask_core("victory-ask")` raised `victory-ask` to `THREAD_PRIORITY_HIGHEST`, `cores::Priority::new()` / `priority.keep()` immediately lowered it back to `THREAD_PRIORITY_ABOVE_NORMAL (+1)` — putting `victory-ask` behind `victory-send` (`7.8 ms/f`) and `victory-wide` on CCD1 and ballooning `victory-submit`'s blocking `askw` wait to `3.5–5.15 ms/frame`. Removing `cores::Priority` dropped `askw` to **`1.06–1.24 ms/frame`** (`q = 0.16–0.19 ms` across ~20 calls/f = `~8 µs`/wakeup, `b = 3.13–3.36 ms`).
+  2. **Uncoalesced `ComingBundle::ask_ranges` (`host/aside.rs`)**: `ComingBundle::from_refreshes` accumulated raw span ranges without sorting or merging overlapping/touching intervals before handing them to `watch::ask_first`. Sorting and coalescing `ask_ranges` on `victory-aside` keeps range deduplication off `victory-submit`.
+  3. **Eliminated hypotheses (`a150a`, `a150d`)**:
+     - Tracking `gpu_written_blocks` inside `Shadow::shader_writes` / `gpu_writes` (`a150a`) called `writable_subranges()` (acquiring `GPU_READONLY.read()` + allocating a `Vec`) on `victory-list-*` threads, adding `+1.8 ms` to `lane_wait(rec)` (`5.5 -> 7.8 ms`). Reverted cleanly.
+     - Probing `VICTORY_GUARD_HOT_ALIAS=6,VICTORY_GUARD_HOT=6` (`a150d`) confirmed the ~330 hot aliases still issued `310–342` `VirtualProtect` syscalls/frame (`pcov = 5.5–7.0 ms`, `~18–20 µs`/call cross-core TLB shootdown IPI on 24 threads) because they fault once per ~33 ms frame (> 6 ms). Also confirmed the `174 MiB` carded shadow is **not** `WC_NO_BACK` (`can_diff_guarded() == true`, clipped by `VICTORY_GPU_RO_SKIP`).
+
+### 2. Implemented Changes
+- **`crates/victory-gpu/src/watch.rs`**:
+  - Removed `cores::Priority::new()` / `priority.keep()` in `ask_slot()` so `victory-ask` retains `THREAD_PRIORITY_HIGHEST (+2)` from `keep_ask_core`.
+  - Added `ASK_PROF` (`[q_ns, b_ns, ranges]`) and `ask_prof_take()` under `VICTORY_PROF_REFRESH=1`.
+- **`crates/victory-gpu/src/host/aside.rs`**:
+  - Sorted and coalesced overlapping/touching intervals in `ComingBundle::from_refreshes` (`ask_ranges`).
+- **`crates/victory-gpu/src/host.rs`**:
+  - Extended `SUB_PROF` under `VICTORY_PROF_REFRESH=1` to report `askw={:.2}(q={:.2}+b={:.2}/n={:.0})`.
+
+### 3. Visible Recorded Verification (Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, Marina + 10 s Walk, 60 fps GPU NVENC + HUD)
+| Run | Configuration | Walk FPS (`min / max`, 2nd half) | `ft_p50 / p95 / p99` (ms) | `cpu_submit` | `askw` (`q+b`) | `gpu_busy` / `util` | `mem_peak` | `rec_frames` | Visual QA |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `a149a` | HEAD (`TEX-1` baseline) | `28.78` (`25.6 / 30.0`, `29.18`) | `35.0 / 58.3 / 61.1` | `21.59 ms` | `3.5–5.15 ms` | `21.57` / `61.8%` | `26,734 MB` | `1,560` | PASS (`ge10=0`) |
+| `a150a` | `askfix` + `gpu_written_blocks` (reverted) | `27.36` (`23.9 / 28.8`, `27.80`) | `37.0 / 56.5 / 64.2` | `21.01 ms` | `1.20 ms` | `22.19` / `60.0%` | `26,805 MB` | `1,532` | Reverted (`+1.8 ms` `lane_wait(rec)`) |
+| **`a150b`** | **`CPU-12G1` clean (`askfix` + coalesced `ask_ranges`)** | **`29.00`** (`25.3 / 30.8`, **`29.96`**) | `35.0 / 58.3 / 63.4` | **`19.58 ms`** (`-2.01`) | **`1.15–1.30 ms`** (`q=0.19+b=3.36`) | `21.56` / `61.7%` | **`26,609 MB`** | `1,435` | **PASS** (`max=4.71, ge5=0, ge10=0`, `0` defects/errors) |
+| `a150d` | `CPU-12G1` + `HOT_ALIAS=6,HOT=6,AHEAD_GAP_KB=256` | **`29.61`** (`26.8 / 31.1`, `29.86`) | **`34.8 / 55.9 / 59.3`** | **`19.31 ms`** (hit `17.7`) | **`1.06–1.20 ms`** (`q=0.16+b=3.13`) | **`21.29`** / **`62.1%`** | `26,703 MB` | **`1,576`** | **PASS** (`max=5.58, ge10=0`, `0` errors) |
+
+- **Dual Visual QA (`a150b-askfix`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across opening marina (`0.30 s..11.50 s`, green textured shoreline trees from `t=0.30 s`, `C0..C23` active), walk storyboard (`33.4 s..44.7 s`), and stationary flicker strip (`0` character NaN blotches, `0` foliage dropouts, `0` white clay models, `0` errors).
+- **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu watch::` PASS, `cargo xtask policy --staged` PASS.
+- **Next milestone (`CPU-12G2`)**: Eliminate the remaining `FRONT wide = 8.0–9.0 ms` (`pcov = 5.5–7.0 ms` from `310+` per-frame `VirtualProtect` TLB shootdowns + `prot = 2.5 ms` + `glock = 2.5 ms`), `s1 = 2.6 ms`, and `spans = 1.45 ms` (`Arc::clone` overhead).
+
+
 
 
 

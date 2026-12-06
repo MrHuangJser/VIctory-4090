@@ -48,6 +48,20 @@ impl ComingBundle {
             }
             spans.push((shadow, from, to, f));
         }
+        if ask_ranges.len() > 1 {
+            ask_ranges.sort_unstable();
+            let mut out = 0usize;
+            for i in 1..ask_ranges.len() {
+                let (lo, hi) = ask_ranges[i];
+                if lo <= ask_ranges[out].1 {
+                    ask_ranges[out].1 = ask_ranges[out].1.max(hi);
+                } else {
+                    out += 1;
+                    ask_ranges[out] = (lo, hi);
+                }
+            }
+            ask_ranges.truncate(out + 1);
+        }
         std::sync::Arc::new(Self { spans, ask_ranges })
     }
 }

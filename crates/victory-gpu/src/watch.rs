@@ -1581,7 +1581,7 @@ pub(crate) fn first() -> bool {
 /// `Arc<(Mutex, Condvar)>`, and `Vec` allocations, and uses bounded spinning
 /// before parking so short submissions avoid kernel scheduler wakeup latency.
 struct AskSlot {
-    state: Mutex<Vec<(usize, usize)>>,
+    state: Mutex<(Vec<(usize, usize)>, Option<std::time::Instant>)>,
     req_cv: Condvar,
     done_cv: Condvar,
     req_seq: std::sync::atomic::AtomicU64,
@@ -1590,10 +1590,18 @@ struct AskSlot {
     waiter_parked: std::sync::atomic::AtomicBool,
 }
 
+/// `VICTORY_PROF_REFRESH=1` breakdown of `victory-ask`:
+/// `[0]` = enqueue-to-worker-start scheduling delay ns, `[1]` = `ask_once` body ns, `[2]` = input ranges.
+static ASK_PROF: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub(crate) fn ask_prof_take() -> [u64; 3] {
+    std::array::from_fn(|i| ASK_PROF[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 impl AskSlot {
     fn new() -> Self {
         Self {
-            state: Mutex::new(Vec::new()),
+            state: Mutex::new((Vec::new(), None)),
             req_cv: Condvar::new(),
             done_cv: Condvar::new(),
             req_seq: std::sync::atomic::AtomicU64::new(0),
@@ -1637,14 +1645,15 @@ fn ask_slot() -> Option<&'static AskSlot> {
             .spawn(move || {
                 use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
                 crate::cores::keep_ask_core("victory-ask");
-                // (The submitting thread waits for it.)
-                let mut priority = crate::cores::Priority::new();
+                // Keep `THREAD_PRIORITY_HIGHEST` set by `keep_ask_core` (do NOT
+                // wrap in `cores::Priority`, which previously downgraded this
+                // thread back to `ABOVE_NORMAL` behind `victory-send`/`wide`).
                 let mut work_ranges: Vec<(usize, usize)> = Vec::new();
                 let mut seen = 0u64;
                 loop {
                     // Brief hot spin for tight back-to-back submissions before parking.
                     crate::shadow::spin_for(150, || slot.req_seq.load(Acquire) > seen);
-                    let target = {
+                    let (target, enqueued_at) = {
                         let mut g = slot.state.lock().unwrap_or_else(|e| e.into_inner());
                         while slot.req_seq.load(Acquire) <= seen {
                             slot.worker_parked.store(true, Relaxed);
@@ -1652,13 +1661,22 @@ fn ask_slot() -> Option<&'static AskSlot> {
                         }
                         slot.worker_parked.store(false, Relaxed);
                         let target = slot.req_seq.load(Acquire);
-                        std::mem::swap(&mut work_ranges, &mut *g);
-                        target
+                        std::mem::swap(&mut work_ranges, &mut g.0);
+                        (target, g.1.take())
                     };
-                    priority.keep();
+                    let body_t = if let Some(t0) = enqueued_at {
+                        ASK_PROF[0].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                        ASK_PROF[2].fetch_add(work_ranges.len() as u64, Relaxed);
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
                     // (However it ends, the submission that waits goes on: where no
                     // asking stands it makes its own.)
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&work_ranges)));
+                    if let Some(t) = body_t {
+                        ASK_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                    }
                     seen = target;
                     slot.done_seq.store(target, SeqCst);
                     if slot.waiter_parked.load(SeqCst) {
@@ -1701,8 +1719,9 @@ pub(crate) fn ask_first(ranges: &[(usize, usize)]) -> AskedFirst {
     }
     let (target, wake) = {
         let mut g = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-        g.clear();
-        g.extend_from_slice(ranges);
+        g.0.clear();
+        g.0.extend_from_slice(ranges);
+        g.1 = prof_refresh().then(std::time::Instant::now);
         let target = slot.req_seq.fetch_add(1, Release) + 1;
         let wake = slot.worker_parked.load(Relaxed);
         (target, wake)

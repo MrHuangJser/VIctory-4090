@@ -16355,6 +16355,7 @@ fn submit_split_line(frames: f64) -> (f64, f64, f64) {
         let rl: [f64; 5] = std::array::from_fn(|i| RELAY_PROF[i].swap(0, Ordering::Relaxed) as f64 / frames);
         let sp: [f64; 8] = std::array::from_fn(|i| SUBMIT_PROF[i].swap(0, Ordering::Relaxed) as f64 / frames);
         let aw: [f64; 2] = std::array::from_fn(|i| ASK_WAIT_PROF[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        let ap: [f64; 3] = crate::watch::ask_prof_take().map(|n| n as f64 / frames);
         let jg: [f64; 7] = std::array::from_fn(|i| JOB_GAP_PROF[i].swap(0, Ordering::Relaxed) as f64 / frames);
         tracing::info!(
             "refresh_prof/f: FRONT(sift={:.2} ask={:.2} wide={:.2} ms) AMONG(sift={:.2} ask={:.2} wide={:.2} ms) | \
@@ -16362,7 +16363,7 @@ fn submit_split_line(frames: f64) -> (f64, f64, f64) {
              takeMB={:.1} notwatch={:.2}ms/{:.0}/{:.1}MB) | \
              WATCH_SUM(guard={:.0} glock={:.2} prot={:.2} kref={:.0} kok={:.0}/{:.2}ms hold={:.2}ms jrd={:.2} jwr={:.2} uvq={:.2}/{:.0} pcov={:.2} pubk={:.2} phit={:.0}) | \
              RELAY_RB(tex={:.2} buf={:.2} card={:.2} own={:.2} rel={:.2} ms) | \
-             SUB_PROF(spans={:.2} xplan={:.2} askw={:.2} askm={:.2} ctake={:.2} stake={:.2} snap={:.2} placed={:.2} prel={:.2} xprep={:.2} | gap[com={:.2}(w={:.2}+m={:.2}) cut={:.2} pub={:.2} pres={:.2} sig={:.2}] ms)",
+             SUB_PROF(spans={:.2} xplan={:.2} askw={:.2}(q={:.2}+b={:.2}/n={:.0}) askm={:.2} ctake={:.2} stake={:.2} snap={:.2} placed={:.2} prel={:.2} xprep={:.2} | gap[com={:.2}(w={:.2}+m={:.2}) cut={:.2} pub={:.2} pres={:.2} sig={:.2}] ms)",
             fr[0] / 1e6, fr[1] / 1e6, fr[2] / 1e6,
             am[0] / 1e6, am[1] / 1e6, am[2] / 1e6,
             rp[0], rp[1] / 1e6, rp[2] / 1e6,
@@ -16371,7 +16372,7 @@ fn submit_split_line(frames: f64) -> (f64, f64, f64) {
             wp[0], wp[1] / 1e6, wp[2] / 1e6, wp[3], wp[4], wp[5] / 1e6, wp[6] / 1e6,
             wp[7] / 1e6, wp[8] / 1e6, wp[9] / 1e6, wp[12], wp[10] / 1e6, wp[11] / 1e6, wp[13],
             rl[0] / 1e6, rl[1] / 1e6, rl[2] / 1e6, rl[3] / 1e6, rl[4] / 1e6,
-            sp[0] / 1e6, sp[1] / 1e6, aw[0] / 1e6, aw[1] / 1e6, sp[2] / 1e6, sp[3] / 1e6, sp[4] / 1e6, sp[5] / 1e6, sp[6] / 1e6, sp[7] / 1e6,
+            sp[0] / 1e6, sp[1] / 1e6, aw[0] / 1e6, ap[0] / 1e6, ap[1] / 1e6, ap[2], aw[1] / 1e6, sp[2] / 1e6, sp[3] / 1e6, sp[4] / 1e6, sp[5] / 1e6, sp[6] / 1e6, sp[7] / 1e6,
             jg[0] / 1e6, jg[5] / 1e6, jg[6] / 1e6, jg[1] / 1e6, jg[2] / 1e6, jg[3] / 1e6, jg[4] / 1e6,
         );
         let fd: [f64; 9] = std::array::from_fn(|i| FRONT_DETAIL[i].swap(0, Ordering::Relaxed) as f64 / frames);
