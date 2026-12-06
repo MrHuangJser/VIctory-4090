@@ -16349,6 +16349,40 @@ fn refresh_front() -> bool {
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
 }
 
+/// Whether giant buffer refresh spans (`> 4 MiB`) in [`Batch::refresh_front`]
+/// are split along 4 MiB `GUARDS[shard]` / `file_cpu::CHUNK_BYTES` boundaries
+/// across `victory-wide` workers (`VICTORY_SPLIT_GIANT_SPANS=0` disables).
+fn split_giant_spans_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::toggled!("VICTORY_SPLIT_GIANT_SPANS"))
+}
+
+/// Splits any `(span_idx, from, to)` entry wider than `stripe` (power of two,
+/// 4 MiB in production) at `stripe`-aligned boundaries so each resulting sub-span
+/// lies within a single `GUARDS[shard]` stripe and fans out across `victory-wide`.
+/// Returns the number of extra sub-spans appended.
+fn split_giant_spans(spans: &mut Vec<(usize, usize, usize)>, stripe: usize) -> usize {
+    debug_assert!(stripe.is_power_of_two());
+    let orig_len = spans.len();
+    let mut extra = 0usize;
+    for i in 0..orig_len {
+        let (idx, from, to) = spans[i];
+        if to.saturating_sub(from) <= stripe {
+            continue;
+        }
+        let first_end = ((from / stripe) + 1).saturating_mul(stripe).min(to);
+        spans[i] = (idx, from, first_end);
+        let mut at = first_end;
+        while at < to {
+            let next = at.saturating_add(stripe).min(to);
+            spans.push((idx, at, next));
+            extra += 1;
+            at = next;
+        }
+    }
+    extra
+}
+
 /// Start the largest texture first in this CPU worker batch, leaving every
 /// other job in its original order. The byte count is an estimate: even a
 /// large texture may already be current. No GPU command list is reordered.
@@ -17473,6 +17507,18 @@ impl Batch {
         let t_sort = prof.then(std::time::Instant::now);
         if due.len() > 1 {
             largest_first(&mut due, |staging| staging.memory().1);
+        }
+        // Split giant buffer spans (`> 4 MiB`) along 4 MiB `GUARDS[shard]` /
+        // `file_cpu::CHUNK_BYTES` boundaries so a single 100–200 MiB heap shadow
+        // fans out across all `victory-wide` threads (and clean 4 MiB stripes
+        // skip lock-free via `nothing_new_raw`) instead of serialising on one
+        // worker (`a167a`: `peak=7.98ms/178176KB`, `tail_sum=8.51ms`).
+        if split_giant_spans_enabled() {
+            const GIANT_STRIPE: usize = 4 << 20;
+            let extra = split_giant_spans(&mut spans, GIANT_STRIPE);
+            if extra != 0 {
+                FLUSHES[1].fetch_add(extra as u64, Ordering::Relaxed);
+            }
         }
         // Partition large buffer spans (`>= 128 KiB`) to the front and sort
         // them largest-first so giant buffers start at t=0 across all workers

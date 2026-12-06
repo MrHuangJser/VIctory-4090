@@ -738,3 +738,39 @@ fn frame_of_refreshes() {
     #[cfg(feature = "diagnostics")]
     println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
 }
+
+#[test]
+fn split_giant_spans_aligns_to_4mib_stripes_without_gaps_or_overlap() {
+    const STRIPE: usize = 4 << 20;
+    let mut spans = vec![
+        (0, 0x1000, 0x1000 + (2 << 20)),
+        (1, 3 << 20, 13 << 20),
+        (2, 16 << 20, 20 << 20),
+        (3, (20 << 20) + 0x2000, (32 << 20) + 0x5000),
+    ];
+    let extra = super::split_giant_spans(&mut spans, STRIPE);
+    // Span 0 (2 MiB) untouched; span 1 (3M..13M -> [3..4, 4..8, 8..12, 12..13], +3);
+    // span 2 (4 MiB exact) untouched; span 3 (20M+8K..32M+20K -> [20M+8K..24M, 24..28, 28..32, 32..32M+20K], +3).
+    assert_eq!(extra, 6);
+    assert_eq!(spans.len(), 10);
+
+    // Verify exact partition and single-stripe containment for every split span.
+    for (target_idx, want_from, want_to) in [(1, 3 << 20, 13 << 20), (3, (20 << 20) + 0x2000, (32 << 20) + 0x5000)] {
+        let mut parts: Vec<(usize, usize)> = spans
+            .iter()
+            .filter(|&&(i, _, _)| i == target_idx)
+            .map(|&(_, a, b)| (a, b))
+            .collect();
+        parts.sort_unstable();
+        assert_eq!(parts.first().unwrap().0, want_from);
+        assert_eq!(parts.last().unwrap().1, want_to);
+        for w in parts.windows(2) {
+            assert_eq!(w[0].1, w[1].0, "contiguous split boundary");
+            assert!(w[0].1.is_multiple_of(STRIPE), "interior split must be stripe-aligned");
+        }
+        for &(a, b) in &parts {
+            assert!(a < b);
+            assert_eq!(a / STRIPE, (b - 1) / STRIPE, "each chunk stays inside one 4 MiB stripe");
+        }
+    }
+}

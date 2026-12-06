@@ -1782,27 +1782,39 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - `cargo build --release --locked -p victory`: **PASS**.
 - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
 
+---
 
+## 2026-12-06 — 4 MiB Stripe Splitting for Giant `refresh_front` Spans (`a167a` -> `a167b`)
 
+### 1. Root Cause & Fix
+- **Microsecond profiling (`a167a-prof-refresh`, `VICTORY_PROF_REFRESH=1`)**: `refresh_prof/f` exposed a single unsplit `178 MiB` span serialising `Batch::refresh_front` on one `victory-wide` thread (`FRONT wide = 9.61 ms` avg / `12.69 ms` max, `tail_sum = 6.66 ms` avg / `9.14 ms` max, `peak = 7.82 ms` avg on `178176 KB / card=1`) while 5 sibling worker threads sat idle.
+- **`crates/victory-gpu/src/host.rs` & `crates/victory-gpu/tests/unit/host/refresh_tests.rs`**:
+  - Added `split_giant_spans(&mut spans, 4 << 20)` gated by `VICTORY_SPLIT_GIANT_SPANS` (`crate::toggled!`, default ON), called right before `LARGE` partitioning in `Batch::refresh_front`.
+  - Any span wider than `4 MiB` (`GUARDS` shard stripe width) is sliced at exact `4 MiB`-aligned boundaries so each chunk hits a disjoint `GUARDS[shard]` lock, lock-free `Shadow::copy_stale_lockfree`, `diff_copy_into`, `take_landed_into`, and `card_dirty` range without overlap or gaps.
+  - Added unit test `split_giant_spans_aligns_to_4mib_stripes_without_gaps_or_overlap` in `crates/victory-gpu/tests/unit/host/refresh_tests.rs`.
 
+### 2. Verified Hardware A/B Results (RTX 4090 D, Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Matched `kitchen` 43 s Pad-Tape)
+| Metric (42 s full gameplay avg) | `a167a` (baseline) | `a167b` (`split_giant_spans`) | Delta |
+|---|---:|---:|---:|
+| **`fps_avg`** | `21.63` | **`23.38`** | **`+1.75 FPS (+8.1%)`** |
+| **`ft_p95_ms`** | `77.93 ms` | **`71.62 ms`** | **`-6.31 ms (-8.1%)`** |
+| **`cpu_submit_ms`** | `23.13 ms` | **`21.41 ms`** | **`-1.72 ms (-7.4%)`** |
+| **`refreshes_ms`** | `10.38 ms` | **`9.44 ms`** | **`-0.94 ms (-9.1%)`** |
+| **`FRONT wide` avg / max** | `9.61 / 12.69 ms` | **`8.74 / 11.84 ms`** | **`-0.87 ms (-9.1%)`** |
+| **`tail_sum` avg / max** | `6.66 / 9.14 ms` | **`5.45 / 7.78 ms`** | **`-1.21 ms (-18.2%)`** |
+| **`peak_span` avg / max** | `7.82 / 25.42 ms` | **`6.41 / 23.48 ms`** | **`-1.41 ms (-18.0%)`** |
+| **`pcov` avg** | `4.86 ms` | **`3.87 ms`** | **`-0.99 ms (-20.4%)`** |
+| **`gpu_util_pct`** | `51.93%` | **`55.21%`** | **`+3.28 pp`** |
+| **`rec_frames` (43 s) / errors** | `925 / 0` | **`1,000 / 0`** | **`+75 frames / 0 errors`** |
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- **Dual visual QA (`a167b`, parent + `flash` subagent)**: **PASS** — `0` geometry/buffer/shadow regressions, `0` NaN blotches, `0` glass/foliage strobing; `peak1..peak3` all confirmed camera pan / cabinet-corner parallax.
+- **Verification**:
+  - `cargo test -p victory-gpu --lib host::refresh_tests::split_giant_spans --locked`: **PASS**.
+  - `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+  - `cargo build --release --locked -p victory`: **PASS**.
+  - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+- **Next bottlenecks exposed by `a167a`/`a167b` (`VICTORY_PROF_TABLES=1` + `thin_prof/f`)**:
+  1. **Single compute list (`c=289..385`, `dsp=61..85`, `ind=8`) stalling `victory-list-*` for `60–144 ms`** (`maxop = 22–64 ms` on `op=12` `Dispatch` / `op=22` `ExecuteIndirect`), correlating 1:1 with every `70–145 ms` frame spike; `draw_prof/f` shows `bind_tables = 111–140 thread-ms/f` (`listed = 65–85 ms`, `rd = 20–33 ms`, `cold = 16–28 ms`, `cbv_other = 12–17 ms`).
+  2. **Concurrent `VirtualProtect` VAD-lock contention under 4 MiB splits** (`prot` thread-sum rose `2.94 -> 8.84 ms`), motivating hot-alias/batched guard optimisation.
+  3. **Isolated `GPU-6D` (`CARD_COMPARE_MULTI_SM6`)** to collapse `425` compare + `90` hash passes and trim `card_record` (`6.0–7.1 ms`).
 
