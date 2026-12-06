@@ -4890,7 +4890,10 @@ impl HostHeap {
 
     /// Batch counterpart of [`HostHeap::slot_tabled`] for a contiguous fresh
     /// table `[first, first + count)`, avoiding per-slot `frame::current()` and
-    /// `tabled_reread()` lookups across 130K+ dynamic slots per frame.
+    /// `tabled_reread()` lookups across 130K+ dynamic slots per frame. Skips
+    /// dirtying `self.tabled` cache lines when the slot was already stamped
+    /// within the last 4 frames (strictly inside `COPIED_FRAMES = 8` and
+    /// `TABLED_FRAMES = 240`, while preserving exact current-frame `TABLED_READ`).
     pub(crate) fn mark_slots_tabled(&self, first: u32, count: u32, frame: u64) {
         use std::sync::atomic::Ordering::Relaxed;
         let start = first as usize;
@@ -4901,7 +4904,8 @@ impl HostHeap {
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         for stamp in &self.tabled[start..end] {
             let old = stamp.load(Relaxed);
-            if old & !TABLED_READ != now {
+            let old_f = old & !TABLED_READ;
+            if old_f == 0 || (now.wrapping_sub(old_f) & !TABLED_READ) >= 4 {
                 stamp.store(now, Relaxed);
             }
         }
@@ -5382,6 +5386,7 @@ impl HostHeap {
                 cross_frame: false,
                 made_frame: crate::frame::current(),
                 last_used_frame: crate::frame::current(),
+                pinned: 0,
                 stride_word,
                 kept,
                 listed,
@@ -5668,7 +5673,8 @@ impl HostHeap {
         if !self.sampler && self.raw == 0 && staged_batch(false).is_some() {
             let frame = crate::frame::current();
             let epoch = list_views_generation(frame);
-            let mut retired = Vec::new();
+            let cur_pin = (self.id << 32) | (frame & 0xFFFF_FFFF);
+            let mut need_pin = index < self.count;
             let staged_ok = PENDING_TABLE_COPIES.with(|pending_cell| {
                 let mut pending = pending_cell.borrow_mut();
                 LIST_VIEWS.with(|views_cell| {
@@ -5690,8 +5696,13 @@ impl HostHeap {
                         views.raw_made.clear();
                     }
                     let key = (shadow.id(), range.first, u64::from(range.elements), false);
-                    let src_h = if let Some(&slot) = views.raw_made.get(&key) {
-                        views.raw_slot(slot)
+                    let src_h = if let Some((slot, pinned)) = views.raw_made.get_mut(&key) {
+                        let s = *slot;
+                        if !need_pin && *pinned != cur_pin {
+                            *pinned = cur_pin;
+                            need_pin = true;
+                        }
+                        views.raw_slot(s)
                     } else {
                         if views.raw_next >= ListViews::RAW_SLOTS {
                             pending.flush();
@@ -5719,7 +5730,8 @@ impl HostHeap {
                             host.device
                                 .CreateShaderResourceView(&shadow.buffer, Some(&desc), h);
                         }
-                        views.raw_made.insert(key, slot);
+                        views.raw_made.insert(key, (slot, if index >= self.count { cur_pin } else { 0 }));
+                        need_pin = true;
                         h
                     };
                     pending.push_src(self, Some(&host.device), index, src_h);
@@ -5730,17 +5742,24 @@ impl HostHeap {
                 })
             });
             if staged_ok {
-                self.write_stride(index, 1);
-                if index >= self.count {
-                    DYNAMIC_PIN_TLS.with(|tls| {
-                        let mut tls = tls.borrow_mut();
-                        self.pin_dynamic_ref_with(frame, &shadow.buffer, &mut tls, &mut retired);
-                    });
-                } else {
-                    self.keep_ref_batched(index, Some(&shadow.buffer), &mut retired);
+                // One-view root SRV tables bound via `Set*RootDescriptorTable` are
+                // never indexed through `SLOT_STRIDES`/`SLOT_TABLE_STRIDES`.
+                if index < self.count {
+                    self.write_stride(index, 1);
                 }
-                if !retired.is_empty() {
-                    crate::host::retire_resources(retired);
+                if need_pin {
+                    let mut retired = Vec::new();
+                    if index >= self.count {
+                        DYNAMIC_PIN_TLS.with(|tls| {
+                            let mut tls = tls.borrow_mut();
+                            self.pin_dynamic_ref_with(frame, &shadow.buffer, &mut tls, &mut retired);
+                        });
+                    } else {
+                        self.keep_ref_batched(index, Some(&shadow.buffer), &mut retired);
+                    }
+                    if !retired.is_empty() {
+                        crate::host::retire_resources(retired);
+                    }
                 }
                 return;
             }
@@ -5763,7 +5782,9 @@ impl HostHeap {
                     pending.flush();
                 }
             });
-            self.write_stride(index, 0);
+            if index < self.count {
+                self.write_stride(index, 0);
+            }
             if index < self.count
                 || self.kept_raw.get(index as usize).is_some_and(|h| {
                     h.load(std::sync::atomic::Ordering::Acquire) != 0
@@ -5796,7 +5817,8 @@ impl HostHeap {
         if !self.sampler && self.raw == 0 && staged_batch(false).is_some() {
             let frame = crate::frame::current();
             let epoch = list_views_generation(frame);
-            let mut retired = Vec::new();
+            let cur_pin = (self.id << 32) | (frame & 0xFFFF_FFFF);
+            let mut need_pin = index < self.count;
             let staged_ok = PENDING_TABLE_COPIES.with(|pending_cell| {
                 let mut pending = pending_cell.borrow_mut();
                 LIST_VIEWS.with(|views_cell| {
@@ -5818,8 +5840,13 @@ impl HostHeap {
                         views.raw_made.clear();
                     }
                     let key = (shadow.id(), range.first, u64::from(range.elements), true);
-                    let src_h = if let Some(&slot) = views.raw_made.get(&key) {
-                        views.raw_slot(slot)
+                    let src_h = if let Some((slot, pinned)) = views.raw_made.get_mut(&key) {
+                        let s = *slot;
+                        if !need_pin && *pinned != cur_pin {
+                            *pinned = cur_pin;
+                            need_pin = true;
+                        }
+                        views.raw_slot(s)
                     } else {
                         if views.raw_next >= ListViews::RAW_SLOTS {
                             pending.flush();
@@ -5851,7 +5878,8 @@ impl HostHeap {
                                 h,
                             );
                         }
-                        views.raw_made.insert(key, slot);
+                        views.raw_made.insert(key, (slot, if index >= self.count { cur_pin } else { 0 }));
+                        need_pin = true;
                         h
                     };
                     pending.push_src(self, Some(&host.device), index, src_h);
@@ -5862,17 +5890,22 @@ impl HostHeap {
                 })
             });
             if staged_ok {
-                self.write_stride(index, 1);
-                if index >= self.count {
-                    DYNAMIC_PIN_TLS.with(|tls| {
-                        let mut tls = tls.borrow_mut();
-                        self.pin_dynamic_ref_with(frame, &shadow.buffer, &mut tls, &mut retired);
-                    });
-                } else {
-                    self.keep_ref_batched(index, Some(&shadow.buffer), &mut retired);
+                if index < self.count {
+                    self.write_stride(index, 1);
                 }
-                if !retired.is_empty() {
-                    crate::host::retire_resources(retired);
+                if need_pin {
+                    let mut retired = Vec::new();
+                    if index >= self.count {
+                        DYNAMIC_PIN_TLS.with(|tls| {
+                            let mut tls = tls.borrow_mut();
+                            self.pin_dynamic_ref_with(frame, &shadow.buffer, &mut tls, &mut retired);
+                        });
+                    } else {
+                        self.keep_ref_batched(index, Some(&shadow.buffer), &mut retired);
+                    }
+                    if !retired.is_empty() {
+                        crate::host::retire_resources(retired);
+                    }
                 }
                 return;
             }
@@ -12167,6 +12200,11 @@ struct ListView {
     cross_frame: bool,
     made_frame: u64,
     last_used_frame: u64,
+    /// Packed `(heap_id << 32) | (frame & 0xFFFF_FFFF)` stamp proving this
+    /// entry's backing resource is already pinned in `DynamicPinRing` for
+    /// `(heap_id, frame)`, eliding `kept_ref()` + `FastSet::insert()` on
+    /// repeated dynamic-slot hits.
+    pinned: u64,
     stride_word: u32,
     kept: Kept,
     listed: Listed,
@@ -12220,30 +12258,28 @@ struct ListViews {
     /// of transient placed/exact views keeps `entries` compact and L2-resident
     /// instead of growing with `None` holes across a 32-frame epoch.
     free_entries: Vec<u32>,
-    /// Keys in `made` holding an `exact` `Arc<Shadow>`, drained on frame change
-    /// in O(exact_views_this_frame) without scanning persistent buffer views.
-    exact_keys: Vec<u64>,
-    /// Keys in `made` holding transient placed-buffer views (`View::Placed`),
-    /// pruned on frame rollover when idle (`last_used_frame + 1 < frame`) so
-    /// ~18K one-shot ring-buffer views/frame do not accumulate across a 32-frame
-    /// epoch and thrash L2/L3 cache (`a116a-cpu7c-xray`: `pb=18234`).
-    placed_buf_keys: Vec<u64>,
+    /// `(key, entry_idx)` pairs in `made` holding an `exact` `Arc<Shadow>`,
+    /// pruned on frame change via direct `entries[idx]` indexing without hash lookups.
+    exact_keys: Vec<(u64, u32)>,
+    /// `(key, entry_idx)` pairs in `made` holding transient placed-buffer views
+    /// (`View::Placed`), pruned on frame rollover via O(1) `entries[idx]` checks.
+    placed_buf_keys: Vec<(u64, u32)>,
     /// Per-recording CPU CBV descriptor cache backed by `[SLOTS .. SLOTS + CBV_SLOTS)`
-    /// inside `heap`, avoiding redundant `CreateConstantBufferView` COM calls when
-    /// `with_constants_held` deduplicates repeated CBVs within the same command list.
+    /// inside `heap`, storing `(slot, pinned_stamp)` to elide both COM creation
+    /// and repeated `DynamicPinRing` checks.
     cbv_next: u32,
-    cbv_made: std::collections::HashMap<(u64, u32), u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    cbv_made: std::collections::HashMap<(u64, u32), (u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Cross-list per-thread CPU cache for bounded root SRV/UAV raw buffer views
     /// backed by `[SLOTS + CBV_SLOTS .. SLOTS + CBV_SLOTS + RAW_SLOTS)` inside `heap`.
-    /// Keyed by `(shadow_id, first_element, num_elements, is_uav)`.
+    /// Keyed by `(shadow_id, first_element, num_elements, is_uav)` -> `(slot, pinned_stamp)`.
     raw_next: u32,
-    raw_made: std::collections::HashMap<(u64, u64, u64, bool), u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    raw_made: std::collections::HashMap<(u64, u64, u64, bool), (u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl ListViews {
     const SLOTS: u32 = 131_072;
     const CBV_SLOTS: u32 = 8192;
-    const RAW_SLOTS: u32 = 8192;
+    const RAW_SLOTS: u32 = 16_384;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -12293,9 +12329,9 @@ impl ListViews {
     }
 
     #[inline]
-    fn insert(&mut self, key: u64, val: ListView) -> Option<ListView> {
+    fn insert(&mut self, key: u64, val: ListView) -> (u32, Option<ListView>) {
         if let Some(&idx) = self.made.get(&key) {
-            return self.entries[idx as usize].replace(val);
+            return (idx, self.entries[idx as usize].replace(val));
         }
         let idx = if let Some(free) = self.free_entries.pop() {
             self.entries[free as usize] = Some(val);
@@ -12306,7 +12342,7 @@ impl ListViews {
             idx
         };
         self.made.insert(key, idx);
-        None
+        (idx, None)
     }
 
     #[inline]
@@ -12624,6 +12660,14 @@ pub(crate) fn set_defer_table_batch(defer: bool) -> bool {
     DEFER_TABLE_BATCH.replace(want)
 }
 
+/// Whether cross-draw batching is active on the current thread (`victory-list`
+/// thin worker).
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn defer_table_batch_active() -> bool {
+    DEFER_TABLE_BATCH.get()
+}
+
 /// Flushes any cross-draw staged fresh-table descriptor copies buffered on the
 /// current thread into their destination shader-visible descriptor heap and
 /// releases the cached heap reference. Must run before closing a command list
@@ -12648,6 +12692,7 @@ pub(crate) struct FreshTableBatch<'a> {
     frame: u64,
     epoch: (u64, u64),
     tex_gen: u64,
+    write_strides: bool,
 }
 
 /// Hoisted invariant snapshot shared across all table misses within a single
@@ -12686,12 +12731,19 @@ impl HostHeap {
     /// Begins a [`FreshTableBatch`] over contiguous dynamic slots in this heap.
     #[allow(dead_code)]
     pub(crate) fn begin_table_batch(&self) -> FreshTableBatch<'_> {
-        self.begin_table_batch_with(TableBatchContext::current())
+        self.begin_table_batch_with(TableBatchContext::current(), true)
     }
 
     /// Begins a [`FreshTableBatch`] using a pre-captured [`TableBatchContext`].
+    /// When `write_strides` is false, skips Write-Combined `SLOT_STRIDES`
+    /// stores on dynamic slots (`index >= self.count`) for stages that do not
+    /// bind `SLOT_STRIDES` or `SLOT_TABLE_STRIDES`.
     #[inline]
-    pub(crate) fn begin_table_batch_with(&self, ctx: TableBatchContext) -> FreshTableBatch<'_> {
+    pub(crate) fn begin_table_batch_with(
+        &self,
+        ctx: TableBatchContext,
+        write_strides: bool,
+    ) -> FreshTableBatch<'_> {
         FreshTableBatch {
             host: self,
             device: ctx.device,
@@ -12703,7 +12755,42 @@ impl HostHeap {
             frame: ctx.frame,
             epoch: ctx.epoch,
             tex_gen: ctx.tex_gen,
+            write_strides,
         }
+    }
+
+    /// Backfills `SLOT_STRIDES` for dynamic slot `index` from guest descriptor
+    /// record `(words, handle)` when a `FreshTable` originally staged for a
+    /// non-stride stage is later reused by a stage that binds `SLOT_STRIDES` or
+    /// `SLOT_TABLE_STRIDES`.
+    pub(crate) fn backfill_dynamic_stride(&self, index: u32, words: Option<[u32; 3]>, handle: u64) {
+        if self.sampler || index < self.count {
+            return;
+        }
+        let word = if let Some(words) = words {
+            if let Some((_, size)) = super::constant_from_record(words) {
+                if constant_bytes(size) > 0 {
+                    victory_shader::emit::VIEW_CONSTANT
+                } else {
+                    0
+                }
+            } else {
+                let key = view_key(words);
+                let cached = LIST_VIEWS.with(|views_cell| {
+                    views_cell
+                        .borrow()
+                        .as_ref()
+                        .and_then(|v| v.get(key))
+                        .map(|m| m.stride_word)
+                });
+                cached.unwrap_or_else(|| {
+                    super::with_view_at(words[1], words[2], view_stride_word).unwrap_or(0)
+                })
+            }
+        } else {
+            super::view(handle).map_or(0, |v| view_stride_word(&v))
+        };
+        self.write_stride(index, word);
     }
 }
 
@@ -12786,9 +12873,11 @@ fn prepare_list_views(
                 // ring-buffer entries so `EXACT` recycles them promptly.
                 let mut i = 0;
                 while i < views.exact_keys.len() {
-                    let key = views.exact_keys[i];
+                    let (key, idx) = views.exact_keys[i];
                     let keep = views
-                        .get(key)
+                        .entries
+                        .get(idx as usize)
+                        .and_then(Option::as_ref)
                         .is_some_and(|v| v.exact && v.last_used_frame + 1 >= frame);
                     if keep {
                         i += 1;
@@ -12810,10 +12899,12 @@ fn prepare_list_views(
                 // 1-frame TTL caused +5,500 cold `pb` misses/f).
                 let mut i = 0;
                 while i < views.placed_buf_keys.len() {
-                    let key = views.placed_buf_keys[i];
+                    let (key, idx) = views.placed_buf_keys[i];
                     let keep = views
-                        .get(key)
-                        .is_some_and(|v| v.last_used_frame + 4 >= frame);
+                        .entries
+                        .get(idx as usize)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|v| v.placed_buf && v.last_used_frame + 4 >= frame);
                     if keep {
                         i += 1;
                     } else {
@@ -12886,6 +12977,9 @@ impl FreshTableSession<'_, '_> {
         let twins = self.batch.host.twins.get(index as usize).is_some();
         let frame = self.batch.frame;
         let tex_gen = self.batch.tex_gen;
+        let cur_pin = (self.batch.host.id << 32) | (frame & 0xFFFF_FFFF);
+        let is_dynamic = index >= self.batch.host.count;
+        let write_stride = !is_dynamic || self.batch.write_strides;
         let key = view_key(words);
         let (heap_start, heap_step) = (views.start, views.step);
         let slot_at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -12911,18 +13005,23 @@ impl FreshTableSession<'_, '_> {
                     self.batch.host.clear_twin(index);
                 }
             }
-            self.batch.host.write_stride(index, stride_word);
-            let kept_ref = made.kept_ref();
-            if index >= self.batch.host.count {
-                if let Some(res) = kept_ref {
-                    self.batch.host.pin_dynamic_ref_with(
-                        frame,
-                        res,
-                        self.pin_tls,
-                        retired,
-                    );
+            if write_stride {
+                self.batch.host.write_stride(index, stride_word);
+            }
+            if is_dynamic {
+                if made.pinned != cur_pin {
+                    if let Some(res) = made.kept_ref() {
+                        self.batch.host.pin_dynamic_ref_with(
+                            frame,
+                            res,
+                            self.pin_tls,
+                            retired,
+                        );
+                    }
+                    made.pinned = cur_pin;
                 }
             } else {
+                let kept_ref = made.kept_ref();
                 let slab_pin = made
                     .buf_copy
                     .as_ref()
@@ -13001,20 +13100,24 @@ impl FreshTableSession<'_, '_> {
                         self.batch.host.clear_twin(index);
                     }
                 }
-                self.batch.host.write_stride(index, stride_word);
-                if index >= self.batch.host.count {
+                if write_stride {
+                    self.batch.host.write_stride(index, stride_word);
+                }
+                let pinned = if is_dynamic {
                     self.batch
                         .host
                         .pin_dynamic_ref_with(frame, &shadow.buffer, self.pin_tls, retired);
+                    cur_pin
                 } else {
                     let slab_pin = shadow.is_exact_slab().then(|| shadow.clone());
                     self.batch
                         .host
                         .keep_ref_slab_batched(index, Some(&shadow.buffer), slab_pin, retired);
-                }
+                    0
+                };
                 let buf_copy = Some((shadow, start, view_len));
                 on_hit(None, buf_copy.as_ref(), &mut listed, false);
-                let prev = views.insert(
+                let (idx, prev) = views.insert(
                     key,
                     ListView {
                         view: None,
@@ -13028,6 +13131,7 @@ impl FreshTableSession<'_, '_> {
                         cross_frame: !exact,
                         made_frame: frame,
                         last_used_frame: frame,
+                        pinned,
                         stride_word,
                         kept: None,
                         listed,
@@ -13037,10 +13141,10 @@ impl FreshTableSession<'_, '_> {
                 let prev_placed_buf = prev.as_ref().is_some_and(|old| old.placed_buf);
                 if exact {
                     if !prev_exact {
-                        views.exact_keys.push(key);
+                        views.exact_keys.push((key, idx));
                     }
                 } else if !prev_placed_buf {
-                    views.placed_buf_keys.push(key);
+                    views.placed_buf_keys.push((key, idx));
                 }
                 return ListedOutcome::Hit;
             }
@@ -13123,11 +13227,13 @@ impl FreshTableSession<'_, '_> {
                     self.batch.host.clear_twin(index);
                 }
             }
-            self.batch.host.write_stride(index, stride_word);
+            if write_stride {
+                self.batch.host.write_stride(index, stride_word);
+            }
             let kept_ref = kept
                 .as_ref()
                 .or_else(|| buf_copy.as_ref().map(|(s, _, _)| &s.buffer));
-            if index >= self.batch.host.count {
+            let pinned = if is_dynamic {
                 if let Some(res) = kept_ref {
                     self.batch.host.pin_dynamic_ref_with(
                         frame,
@@ -13136,6 +13242,7 @@ impl FreshTableSession<'_, '_> {
                         retired,
                     );
                 }
+                cur_pin
             } else {
                 let slab_pin = buf_copy
                     .as_ref()
@@ -13144,10 +13251,11 @@ impl FreshTableSession<'_, '_> {
                 self.batch
                     .host
                     .keep_ref_slab_batched(index, kept_ref, slab_pin, retired);
-            }
+                0
+            };
             on_hit(Some(view), buf_copy.as_ref(), &mut listed, false);
             let stored_view = buf_copy.is_none().then(|| Box::new(view.clone()));
-            let prev = views.insert(
+            let (idx, prev) = views.insert(
                 key,
                 ListView {
                     view: stored_view,
@@ -13161,6 +13269,7 @@ impl FreshTableSession<'_, '_> {
                     cross_frame,
                     made_frame: frame,
                     last_used_frame: frame,
+                    pinned,
                     stride_word,
                     kept,
                     listed,
@@ -13170,10 +13279,10 @@ impl FreshTableSession<'_, '_> {
             let prev_placed_buf = prev.as_ref().is_some_and(|old| old.placed_buf);
             if exact {
                 if !prev_exact {
-                    views.exact_keys.push(key);
+                    views.exact_keys.push((key, idx));
                 }
             } else if is_placed_buf && !prev_placed_buf {
-                views.placed_buf_keys.push(key);
+                views.placed_buf_keys.push((key, idx));
             }
             ListedOutcome::Hit
         }) else {
@@ -13195,9 +13304,17 @@ impl FreshTableSession<'_, '_> {
             && self.batch.stage.is_some()
         {
             let bytes = constant_bytes(size);
+            let is_dynamic = index >= self.batch.host.count;
+            let cur_pin = (self.batch.host.id << 32) | (self.batch.frame & 0xFFFF_FFFF);
+            let mut need_pin = !is_dynamic;
             let src_h = if let Some(views) = self.views.as_mut() {
-                if let Some(&slot) = views.cbv_made.get(&(gpu, bytes)) {
-                    Some(views.cbv_slot(slot))
+                if let Some((slot, pinned)) = views.cbv_made.get_mut(&(gpu, bytes)) {
+                    let s = *slot;
+                    if !need_pin && *pinned != cur_pin {
+                        *pinned = cur_pin;
+                        need_pin = true;
+                    }
+                    Some(views.cbv_slot(s))
                 } else {
                     if views.cbv_next >= ListViews::CBV_SLOTS {
                         self.pending.flush();
@@ -13213,7 +13330,8 @@ impl FreshTableSession<'_, '_> {
                     };
                     // SAFETY: valid CPU-only CBV slot inside this thread's `ListViews::heap`.
                     unsafe { device.CreateConstantBufferView(Some(&desc), h) };
-                    views.cbv_made.insert((gpu, bytes), slot);
+                    views.cbv_made.insert((gpu, bytes), (slot, if is_dynamic { cur_pin } else { 0 }));
+                    need_pin = true;
                     Some(h)
                 }
             } else if let Some(stage_h) = self.pending.alloc_stage(self.batch.host, self.batch.stage, index) {
@@ -13223,24 +13341,29 @@ impl FreshTableSession<'_, '_> {
                 };
                 // SAFETY: valid CPU-only staging slot in this thread's heap.
                 unsafe { device.CreateConstantBufferView(Some(&desc), stage_h) };
+                need_pin = true;
                 Some(stage_h)
             } else {
                 None
             };
             if let Some(h) = src_h {
                 self.pending.push_src(self.batch.host, self.batch.device, index, h);
-                self.batch.host.write_stride(
-                    index,
-                    if bytes > 0 {
-                        victory_shader::emit::VIEW_CONSTANT
+                if !is_dynamic || self.batch.write_strides {
+                    self.batch.host.write_stride(
+                        index,
+                        if bytes > 0 {
+                            victory_shader::emit::VIEW_CONSTANT
+                        } else {
+                            0
+                        },
+                    );
+                }
+                if need_pin {
+                    if is_dynamic {
+                        self.pin_dynamic_ref(buffer, retired);
                     } else {
-                        0
-                    },
-                );
-                if index >= self.batch.host.count {
-                    self.pin_dynamic_ref(buffer, retired);
-                } else {
-                    self.batch.host.keep_ref_batched(index, Some(buffer), retired);
+                        self.batch.host.keep_ref_batched(index, Some(buffer), retired);
+                    }
                 }
                 return;
             }
@@ -13268,11 +13391,14 @@ impl FreshTableSession<'_, '_> {
                 None
             };
             self.pending.push_src(self.batch.host, self.batch.device, index, stage_h);
-            self.batch
-                .host
-                .write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+            let is_dynamic = index >= self.batch.host.count;
+            if !is_dynamic || self.batch.write_strides {
+                self.batch
+                    .host
+                    .write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+            }
             let held = kept.flatten().or(stand_in);
-            if index >= self.batch.host.count {
+            if is_dynamic {
                 if let Some(res) = held.as_ref() {
                     self.pin_dynamic_ref(res, retired);
                 }
@@ -13293,8 +13419,11 @@ impl FreshTableSession<'_, '_> {
             && let Some(null_h) = cached_null_view()
         {
             self.pending.push_src(self.batch.host, self.batch.device, index, null_h);
-            self.batch.host.write_stride(index, 0);
-            if index < self.batch.host.count
+            let is_dynamic = index >= self.batch.host.count;
+            if !is_dynamic || self.batch.write_strides {
+                self.batch.host.write_stride(index, 0);
+            }
+            if !is_dynamic
                 || self.batch.host.kept_raw.get(index as usize).is_some_and(|h| {
                     h.load(std::sync::atomic::Ordering::Acquire) != 0
                 })
@@ -13614,6 +13743,7 @@ mod zero_alloc_tests {
             cross_frame: false,
             made_frame: frame,
             last_used_frame: frame,
+            pinned: 0,
             stride_word: 0,
             kept: None,
             listed: Listed {
@@ -13632,10 +13762,10 @@ mod zero_alloc_tests {
         prepare_list_views(&mut views, 1, 32, epoch, || flushes += 1);
         let k_active = view_key([1, 2, 3]);
         let k_idle = view_key([4, 5, 6]);
-        views.insert(k_active, make_exact(32));
-        views.insert(k_idle, make_exact(32));
-        views.exact_keys.push(k_active);
-        views.exact_keys.push(k_idle);
+        let (idx_active, _) = views.insert(k_active, make_exact(32));
+        let (idx_idle, _) = views.insert(k_idle, make_exact(32));
+        views.exact_keys.push((k_active, idx_active));
+        views.exact_keys.push((k_idle, idx_idle));
 
         // Next frame (33): both were used at frame 32 (32 + 1 >= 33), so neither is evicted yet.
         prepare_list_views(&mut views, 2, 33, epoch, || flushes += 1);
@@ -13650,7 +13780,7 @@ mod zero_alloc_tests {
         assert_eq!(flushes, 2, "evicting an idle exact entry flushes staged copies");
         assert!(views.get(k_active).is_some());
         assert!(views.get(k_idle).is_none());
-        assert_eq!(views.exact_keys, vec![k_active]);
+        assert_eq!(views.exact_keys, vec![(k_active, idx_active)]);
     }
 }
 

@@ -413,6 +413,9 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<RootViewBinding>,
+    /// True when this stage reads `SLOT_STRIDES` or `SLOT_TABLE_STRIDES` so
+    /// fresh dynamic descriptor table slots must populate `HostHeap::strides`.
+    pub(crate) needs_table_strides: bool,
 }
 
 impl Stage {
@@ -525,6 +528,8 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                needs_table_strides: t.root_srvs.contains(&victory_shader::emit::SLOT_TABLE_STRIDES)
+                    || t.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {

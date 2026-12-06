@@ -14741,6 +14741,26 @@ impl HostList {
         use_it: impl FnOnce(&ID3D12Resource, u64),
     ) -> bool {
         let key = (src as usize, len as usize);
+        let shared = card_steps::stage() > 0 && scratch_shared();
+        let aligned = len.max(1).next_multiple_of(256);
+        if shared && aligned <= SCRATCH_CHUNK {
+            let mut deferred = self.deferred();
+            if let Some((buffer, gpu)) = deferred.filled_held.get(&key) {
+                use_it(buffer, *gpu);
+                return true;
+            }
+            let Some((buffer, gpu, at, to)) = self.scratch_alloc_chunk(&self.shared_scratch, aligned) else {
+                return false;
+            };
+            use_it(&buffer, gpu);
+            let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
+            deferred
+                .copies
+                .push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
+            deferred.filled.insert(key, gpu);
+            deferred.filled_held.insert(key, (buffer, gpu));
+            return true;
+        }
         {
             let deferred = self.deferred();
             if let Some((buffer, gpu)) = deferred.filled_held.get(&key) {
@@ -14748,7 +14768,7 @@ impl HostList {
                 return true;
             }
         }
-        if card_steps::stage() > 0 && scratch_shared() {
+        if shared {
             let Some((buffer, gpu, at, to)) = self.scratch_alloc_from(&self.shared_scratch, len, true) else {
                 return false;
             };
@@ -15219,6 +15239,39 @@ impl HostList {
     /// GPU virtual address, byte offset in the buffer, and CPU pointer.
     fn scratch_alloc(&self, len: u64, need_buffer: bool) -> Option<(Option<ID3D12Resource>, u64, u64, *mut u8)> {
         self.scratch_alloc_from(&self.scratch, len, need_buffer)
+    }
+
+    /// Fast-path pooled chunk allocator for `aligned <= SCRATCH_CHUNK` that
+    /// never touches `self.deferred`, so callers holding `self.deferred` can
+    /// allocate without dropping and re-acquiring the deferred lock.
+    fn scratch_alloc_chunk(
+        &self,
+        scratch: &Mutex<Scratch>,
+        aligned: u64,
+    ) -> Option<(ID3D12Resource, u64, u64, *mut u8)> {
+        let host = host()?;
+        let mut s = scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = s.shared;
+        while s.current < s.chunks.len() && s.used + aligned > s.chunks[s.current].1 {
+            (s.current, s.used) = (s.current + 1, 0);
+        }
+        if s.current == s.chunks.len() {
+            let size = if s.chunks.is_empty() && aligned <= SCRATCH_FIRST {
+                SCRATCH_FIRST
+            } else {
+                SCRATCH_CHUNK
+            };
+            let (chunk, size) = take_chunk_kind(host, size, !shared && scratch_wb(host), shared)?;
+            s.chunks.push((chunk, size));
+            s.used = 0;
+        }
+        let chunk = &s.chunks[s.current].0;
+        let at = s.used;
+        let gpu = chunk.gpu + at;
+        let ptr = (chunk.data + at as usize) as *mut u8;
+        let out_buf = chunk.buffer.clone();
+        s.used += aligned;
+        Some((out_buf, gpu, at, ptr))
     }
 
     fn scratch_alloc_from(

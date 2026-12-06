@@ -996,6 +996,14 @@ pub(crate) struct State {
         (u64, u64),
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
+    /// Cached `(self.heaps[0], Heap, HostHeap)` for the currently bound view
+    /// heap, avoiding repeated `descriptor::heap()` + `OnceLock::get()` lookups
+    /// on every root SRV/UAV binding across ~25K calls/frame.
+    bound_view_heap: Option<(
+        usize,
+        &'static crate::descriptor::Heap,
+        &'static crate::descriptor::host::HostHeap,
+    )>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -1015,7 +1023,57 @@ impl Drop for State {
     }
 }
 
+/// Thread-local unused dynamic descriptor bump slab carried across consecutive
+/// lists on the same `victory-list` thin worker so small lists allocate slots
+/// lock-free and keep `PENDING_TABLE_COPIES` contiguous without locking
+/// `HostHeap::next` on every list start and close.
+#[cfg(not(test))]
+struct TlsDynamicSlab(Option<(usize, u64, u32, u32)>);
+
+#[cfg(not(test))]
+impl TlsDynamicSlab {
+    fn release(&mut self) {
+        if let Some((heap, id, next, rem)) = self.0.take()
+            && rem > 0
+        {
+            crate::descriptor::release_dynamic(heap, id, next, rem, false);
+        }
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for TlsDynamicSlab {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(not(test))]
+thread_local! {
+    static TLS_DYNAMIC_SLAB: std::cell::RefCell<TlsDynamicSlab> =
+        const { std::cell::RefCell::new(TlsDynamicSlab(None)) };
+}
+
 impl State {
+    #[inline]
+    fn current_view_heap(
+        &mut self,
+    ) -> Option<(&'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap)> {
+        let h = self.heaps[0];
+        if h == 0 {
+            return None;
+        }
+        if let Some((addr, heap, host)) = self.bound_view_heap
+            && addr == h
+        {
+            return Some((heap, host));
+        }
+        let heap = crate::descriptor::heap(h as This);
+        let host = heap.host()?;
+        self.bound_view_heap = Some((h, heap, host));
+        Some((heap, host))
+    }
+
     /// Appends `(heap, id, first, n)` to `self.dynamic`, coalescing contiguous
     /// ranges from the same host heap so `release_dynamic_batch` touches far
     /// fewer entries.
@@ -1032,18 +1090,53 @@ impl State {
         }
     }
 
-    /// Carves `n` contiguous dynamic slots from the per-list 256-slot bump
-    /// slab after the list's first allocation, falling back to exact `n` if
-    /// the heap is tight. Caller owns returning `(first, n)` via either
-    /// [`State::push_dynamic`] or [`SharedTables::add`].
+    /// Carves `n` contiguous dynamic slots from the worker's thread-local
+    /// 1024-slot bump slab (on thin workers) or the per-list 512-slot bump
+    /// slab, falling back to exact `n` if the heap is tight. Caller owns
+    /// returning `(first, n)` via [`State::push_dynamic`].
     fn alloc_dynamic_raw(
         &mut self,
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         n: u32,
     ) -> Option<u32> {
-        const SLAB: u32 = 512;
         let id = host.id();
+        #[cfg(not(test))]
+        if crate::descriptor::host::defer_table_batch_active() {
+            const TLS_SLAB: u32 = 1024;
+            let got = TLS_DYNAMIC_SLAB.with(|cell| {
+                let mut slab = cell.borrow_mut();
+                if let Some((h, hid, next, rem)) = &mut slab.0
+                    && *h == heap_key
+                    && *hid == id
+                    && *rem >= n
+                {
+                    let first = *next;
+                    *next += n;
+                    *rem -= n;
+                    return Some(first);
+                }
+                if n < TLS_SLAB {
+                    slab.release();
+                    if let Some(base) = host.dynamic(TLS_SLAB) {
+                        slab.0 = Some((heap_key, id, base + n, TLS_SLAB - n));
+                        return Some(base);
+                    }
+                }
+                None
+            });
+            if got.is_some() {
+                return got;
+            }
+            return host.dynamic(n).or_else(|| {
+                TLS_DYNAMIC_SLAB.with(|cell| cell.borrow_mut().release());
+                host.dynamic(n).or_else(|| {
+                    crate::host::settle_for_fence();
+                    host.dynamic(n)
+                })
+            });
+        }
+        const SLAB: u32 = 512;
         if let Some((h, hid, next, rem)) = &mut self.dynamic_slab
             && *h == heap_key
             && *hid == id
@@ -2221,6 +2314,7 @@ impl State {
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.root_view_cache.clear();
+        self.bound_view_heap = None;
         self.tables_gone = false;
         self.recording = 0;
     }
@@ -3204,6 +3298,7 @@ impl State {
             DRAW_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             *t = std::time::Instant::now();
         }
+        let mut bind_batch_ctx: Option<crate::descriptor::host::TableBatchContext> = None;
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -3211,7 +3306,14 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables_with_written(list, &t.tables, &t.written_uavs, compute);
+            let made = self.tables_with_written(
+                list,
+                &t.tables,
+                &t.written_uavs,
+                compute,
+                stage.needs_table_strides,
+                &mut bind_batch_ctx,
+            );
             STORES.set(true);
             IMAGE_STORES.set(true);
             #[cfg(feature = "diagnostics")]
@@ -3527,11 +3629,7 @@ impl State {
             self.set_root_uav(&list.list, compute, param, gpu);
             return true;
         }
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
-        };
-        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+        let Some((heap, host)) = self.current_view_heap() else {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
         };
@@ -3605,11 +3703,7 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
-        };
-        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+        let Some((heap, host)) = self.current_view_heap() else {
             once!("a root SRV without a bound view heap: the draw is dropped");
             return false;
         };
@@ -6365,7 +6459,8 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let all = victory_shader::WrittenUavs::all();
-        self.tables_with_written(list, plan, &all, compute)
+        let mut ctx = None;
+        self.tables_with_written(list, plan, &all, compute, true, &mut ctx)
     }
 
     fn tables_with_written(
@@ -6374,6 +6469,8 @@ impl State {
         plan: &TablePlan,
         written: &victory_shader::WrittenUavs,
         compute: bool,
+        needs_table_strides: bool,
+        batch_ctx: &mut Option<crate::descriptor::host::TableBatchContext>,
     ) -> Few<(u8, u32), 16> {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
@@ -6384,6 +6481,7 @@ impl State {
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         let mut resolved: Few<Option<(u64, &'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap)>, 8> =
             Few::default();
+        let mut any_direct = false;
         for group in &plan.groups {
             let slot = group.slot;
             let info = match self.roots_ref(compute).get(usize::from(slot)) {
@@ -6398,6 +6496,8 @@ impl State {
                 });
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+            } else if info.is_some() {
+                any_direct = true;
             }
             resolved.push(info);
         }
@@ -6420,7 +6520,7 @@ impl State {
             list.write_epoch()
                 .wrapping_add(crate::watch::changes().rotate_left(32))
         };
-        if !plan.direct.is_empty() {
+        if any_direct && !plan.direct.is_empty() {
             let mut cur_epoch = read_ready_epoch();
             let mut cur_w_epoch = read_write_ready_epoch();
             SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
@@ -6465,7 +6565,7 @@ impl State {
                                 if *bat != cur_w_epoch {
                                     *bat = cur_w_epoch;
                                     bseen.clear();
-                                } else if bseen.contains(&(handle, dkey)) {
+                                } else if !bseen.is_empty() && bseen.contains(&(handle, dkey)) {
                                     #[cfg(feature = "diagnostics")]
                                     crate::copystat::add(crate::copystat::C::TableEntriesSame, 1);
                                     continue;
@@ -6549,7 +6649,6 @@ impl State {
             }
             *t = std::time::Instant::now();
         }
-        let mut batch_ctx: Option<crate::descriptor::host::TableBatchContext> = None;
         let mut made = Few::default();
         for (g_idx, group) in plan.groups.iter().enumerate() {
             let slot = group.slot;
@@ -6629,6 +6728,20 @@ impl State {
                     TABLES_PROF_N[1].fetch_add(1, Ordering::Relaxed);
                 }
                 let first = known.first;
+                if needs_table_strides && !known.strides_written {
+                    for k in 0..n {
+                        let at = table + u64::from(k) * 32;
+                        let rec = if (k as usize) < stack_n {
+                            // SAFETY: `rec_words[..stack_n]` was initialized above.
+                            let w = unsafe { rec_words[k as usize].assume_init() };
+                            (w[0] == crate::descriptor::VIEW_TAG).then_some(w)
+                        } else {
+                            crate::descriptor::record_at(at)
+                        };
+                        host.backfill_dynamic_stride(first + k, rec, at);
+                    }
+                    known.strides_written = true;
+                }
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 let once = selected.is_empty() && (!group.has_uav || declare_once);
@@ -6770,7 +6883,6 @@ impl State {
                 if once
                     && !any_deferred
                     && !crate::residency::take_staging_deferred()
-                    && let Some(known) = self.fresh_tables.get_mut(&key)
                 {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
@@ -6827,7 +6939,7 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
-            let mut batch = host.begin_table_batch_with(ctx);
+            let mut batch = host.begin_table_batch_with(ctx, needs_table_strides);
             if let Some(pt) = prep_t {
                 TABLES_PROF[10].fetch_add(pt.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -7115,7 +7227,7 @@ impl State {
             let miss_depth = TESTED_DEPTH.get().1;
             TESTED_DEPTH.set((miss_depth_before.0, miss_depth_before.1 || miss_depth));
             let once = selected.is_empty() && (!group.has_uav || declare_once);
-            let mut ft = FreshTable::new(first, miss_buf_only);
+            let mut ft = FreshTable::new(first, miss_buf_only, needs_table_strides);
             if once && !miss_any_deferred && !crate::residency::take_staging_deferred() {
                 if miss_buf_only {
                     let mut buf_reader = reader;
@@ -8404,6 +8516,11 @@ struct FreshTable {
     /// `list.write_epoch() + watch::changes()` across texture state barriers,
     /// indirect batch opens, and `tested_depth` changes.
     buf_only: bool,
+    /// True once `HostHeap::strides` has been populated for this table's
+    /// dynamic slots (`first..first+n`). Stages without `SLOT_STRIDES` /
+    /// `SLOT_TABLE_STRIDES` skip WC stride writes; if a later stride-reading
+    /// stage reuses this table, its strides are backfilled on demand.
+    strides_written: bool,
     /// The list's epoch ([`HostList::epoch`], or [`HostList::write_epoch`] when
     /// `buf_only`) at which all its entries that these readers read were brought
     /// up to date, and whether that read the tested depth target.
@@ -8422,11 +8539,12 @@ impl Drop for FreshTable {
 }
 
 impl FreshTable {
-    fn new(first: u32, buf_only: bool) -> Self {
+    fn new(first: u32, buf_only: bool, strides_written: bool) -> Self {
         Self {
             first,
             mode: ReadyMode::Empty,
             buf_only,
+            strides_written,
             epoch: 0,
             ready: ReadyStorage { empty: () },
         }
@@ -9582,7 +9700,7 @@ mod zero_alloc_tests {
     fn ready_reader_layout_and_fresh_table_matching_and_clearing() {
         const { assert!(std::mem::size_of::<ReadyReader>() <= 24); }
 
-        let mut table = FreshTable::new(10, false);
+        let mut table = FreshTable::new(10, false, true);
         assert_eq!(table.ready_capacity(), 0);
         let r = |plan: usize, direct_len: u32, stores: bool, tested_depth: usize| ReadyReader {
             plan,
@@ -9822,7 +9940,7 @@ mod zero_alloc_tests {
         let base_ns = t_base.elapsed().as_nanos() as f64;
 
         // Optimized loop
-        let mut fast_table = FreshTable::new(0, false);
+        let mut fast_table = FreshTable::new(0, false, true);
         let mut fast_acc = 0u64;
         let t_fast = Instant::now();
         for i in 0..DRAWS {

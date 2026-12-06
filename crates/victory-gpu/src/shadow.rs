@@ -9198,22 +9198,37 @@ struct LooseSnapEntry {
 static BUFFERS_SNAP: Mutex<Option<(u64, Arc<[BufSnapEntry]>)>> = Mutex::new(None);
 static LOOSE_SNAP: Mutex<Option<(u64, Arc<[LooseSnapEntry]>)>> = Mutex::new(None);
 
-/// Small per-thread MRU of exact validity intervals `(lo, hi, buf_end, idx)`
-/// inside [`TlsBufSnap::snap`]. Any query `(address, end)` with
+/// Small per-thread MRU (`HOT_BUFS`) + direct-mapped 256 KiB-chunk cache
+/// (`BUF_DM`) of exact validity intervals `(lo, hi, buf_end, idx)` inside
+/// [`TlsBufSnap::snap`]. Any query `(address, end)` with
 /// `lo <= address < hi && end <= buf_end` is guaranteed to resolve to
 /// `snap[idx]` identically to `snap_buf_find`, avoiding binary search,
 /// `FOUND` pollution, and cross-CCD `Arc::downgrade`/`Weak::drop` bounces on
-/// hot ring-buffer heaps.
-const HOT_BUFS: usize = 16;
+/// hot ring-buffer heaps while cutting the miss scan before `TLS_LSNAP` from
+/// 16 iterations to 4 + 1.
+const HOT_BUFS: usize = 4;
+const BUF_DM: usize = 256;
 const HOT_EMPTY: (u64, u64, u64, usize) = (u64::MAX, 0, 0, 0);
 
-/// Small per-thread MRU of exact validity intervals inside [`TlsLooseSnap::snap`].
-/// Any query `(address, end)` matching `(bgen, mode)` with
-/// `lo <= address < hi && end <= win_end` is guaranteed to lie in a buffer-free
-/// gap of `BUFFERS` and resolve to `snap[idx]` identically to `snap_loose_find`,
-/// eliminating both `BUFFERS`/`LOOSE` binary searches and cross-CCD
-/// `Arc::downgrade`/`Weak::drop` bounces in `FOUND` on hot mesh/placed windows.
-const HOT_LOOSE: usize = 16;
+#[inline]
+fn buf_dm_slot(address: u64) -> usize {
+    let chunk = address >> 18;
+    ((chunk ^ (chunk >> 8)) as usize) & (BUF_DM - 1)
+}
+
+/// Direct-mapped per-thread cache of exact validity intervals inside
+/// [`TlsLooseSnap::snap`] indexed by 4 MiB cell (`address >> 22`). Covers up
+/// to 1 GiB of active loose mesh windows in O(1) without a linear MRU scan
+/// (previously `HOT_LOOSE = 16` thrashed on 100+ streamed mesh windows,
+/// forcing `root_srv_table` and cold `ListViews` lookups into dual binary
+/// searches).
+const LOOSE_DM: usize = 256;
+
+#[inline]
+fn loose_dm_slot(address: u64) -> usize {
+    let cell = address >> 22;
+    ((cell ^ (cell >> 8)) as usize) & (LOOSE_DM - 1)
+}
 
 #[derive(Clone, Copy)]
 struct LooseHot {
@@ -9238,12 +9253,61 @@ struct TlsBufSnap {
     bgen: u64,
     snap: Arc<[BufSnapEntry]>,
     hot: [(u64, u64, u64, usize); HOT_BUFS],
+    dm: Box<[(u64, u64, u64, usize); BUF_DM]>,
+}
+
+impl TlsBufSnap {
+    fn refresh(slot: &mut Option<Self>, bgen: u64) -> &mut Self {
+        if slot.as_ref().is_none_or(|s| s.bgen != bgen) {
+            let (sg, snap) = buffers_snap(bgen);
+            match slot {
+                Some(s) => {
+                    s.bgen = sg;
+                    s.snap = snap;
+                    s.hot.fill(HOT_EMPTY);
+                    s.dm.fill(HOT_EMPTY);
+                }
+                None => {
+                    *slot = Some(Self {
+                        bgen: sg,
+                        snap,
+                        hot: [HOT_EMPTY; HOT_BUFS],
+                        dm: Box::new([HOT_EMPTY; BUF_DM]),
+                    });
+                }
+            }
+        }
+        slot.as_mut().expect("refreshed above")
+    }
 }
 
 struct TlsLooseSnap {
     lgen: u64,
     snap: Arc<[LooseSnapEntry]>,
-    hot: [LooseHot; HOT_LOOSE],
+    cells: Box<[LooseHot; LOOSE_DM]>,
+}
+
+impl TlsLooseSnap {
+    fn refresh(slot: &mut Option<Self>, lgen: u64) -> &mut Self {
+        if slot.as_ref().is_none_or(|s| s.lgen != lgen) {
+            let (sg, snap) = loose_snap(lgen);
+            match slot {
+                Some(s) => {
+                    s.lgen = sg;
+                    s.snap = snap;
+                    s.cells.fill(LOOSE_HOT_EMPTY);
+                }
+                None => {
+                    *slot = Some(Self {
+                        lgen: sg,
+                        snap,
+                        cells: Box::new([LOOSE_HOT_EMPTY; LOOSE_DM]),
+                    });
+                }
+            }
+        }
+        slot.as_mut().expect("refreshed above")
+    }
 }
 
 thread_local! {
@@ -9486,21 +9550,11 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
         Miss(u64),
     }
     let bgen = load_changed(&BUFFERS_CHANGED);
-    // 1. O(1) hot-interval check inside `TLS_BSNAP` (covers dynamic ring buffers
-    //    even when every draw passes a unique offset inside the same heap).
+    // 1. O(1) hot-interval + direct-mapped check inside `TLS_BSNAP` (covers
+    //    dynamic ring buffers even when every draw passes a unique offset).
     let hot_res = TLS_BSNAP.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let s = match &mut *slot {
-            Some(s) if s.bgen == bgen => s,
-            slot => {
-                let (sg, snap) = buffers_snap(bgen);
-                slot.insert(TlsBufSnap {
-                    bgen: sg,
-                    snap,
-                    hot: [HOT_EMPTY; HOT_BUFS],
-                })
-            }
-        };
+        let s = TlsBufSnap::refresh(&mut slot, bgen);
         for i in 0..HOT_BUFS {
             let (lo, hi, buf_end, idx) = s.hot[i];
             if address >= lo && address < hi && end <= buf_end {
@@ -9512,6 +9566,15 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
                     None => BufRes::Unmade,
                 };
             }
+        }
+        let (lo, hi, buf_end, idx) = s.dm[buf_dm_slot(address)];
+        if address >= lo && address < hi && end <= buf_end {
+            s.hot.rotate_right(1);
+            s.hot[0] = (lo, hi, buf_end, idx);
+            return match s.snap[idx].shadow.as_ref().and_then(std::sync::Weak::upgrade) {
+                Some(shadow) => BufRes::Hit(s.bgen, shadow),
+                None => BufRes::Unmade,
+            };
         }
         BufRes::Miss(s.bgen)
     });
@@ -9529,34 +9592,27 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
         BufRes::Miss(sg) => sg,
     };
 
-    // 1.5. O(1) hot-interval check inside `TLS_LSNAP` (covers mesh vertex streams
-    //      and placed buffers in 4 MiB loose windows without binary searching
-    //      `BUFFERS`/`LOOSE` or bouncing `Arc::downgrade`/`Weak::drop` in `FOUND`).
+    // 1.5. O(1) direct-mapped 4 MiB cell lookup inside `TLS_LSNAP` (covers
+    //      mesh vertex streams and placed buffers across ~1 GiB of loose
+    //      windows without linear scanning or binary searching `BUFFERS`/`LOOSE`).
     let lgen = load_changed(&LOOSE_CHANGED);
     let unsized_ask = len <= 1;
     let want_any_loose = any && fine() && !unsized_ask;
     let loose_mode = u8::from(unsized_ask) | (u8::from(want_any_loose) << 1);
     let hot_loose = TLS_LSNAP.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let s = match &mut *slot {
-            Some(s) if s.lgen == lgen => s,
-            _ => return None,
-        };
-        for i in 0..HOT_LOOSE {
-            let h = s.hot[i];
-            if h.bgen == snap_bgen
-                && h.mode == loose_mode
-                && address >= h.lo
-                && address < h.hi
-                && end <= h.win_end
-            {
-                if i != 0 {
-                    s.hot[..=i].rotate_right(1);
-                }
-                return s.snap[h.idx].shadow.upgrade();
-            }
+        let slot = cell.borrow();
+        let s = slot.as_ref().filter(|s| s.lgen == lgen)?;
+        let h = s.cells[loose_dm_slot(address)];
+        if h.bgen == snap_bgen
+            && h.mode == loose_mode
+            && address >= h.lo
+            && address < h.hi
+            && end <= h.win_end
+        {
+            s.snap[h.idx].shadow.upgrade()
+        } else {
+            None
         }
-        None
     });
     if let Some(shadow) = hot_loose {
         fence_after_upgrade();
@@ -9606,8 +9662,10 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
             Ok((idx, lo, hi)) => {
                 let buf_end = s.snap[idx].end;
                 if lo < hi && lo < buf_end {
+                    let entry = (lo, hi, buf_end, idx);
                     s.hot.rotate_right(1);
-                    s.hot[0] = (lo, hi, buf_end, idx);
+                    s.hot[0] = entry;
+                    s.dm[buf_dm_slot(address)] = entry;
                 }
                 match s.snap[idx].shadow.as_ref().and_then(std::sync::Weak::upgrade) {
                     Some(shadow) => BufSearch::Hit(s.bgen, shadow),
@@ -9628,21 +9686,11 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
         BufSearch::Unmade => return None,
         BufSearch::Gap(sg, blo, bhi) => (sg, blo, bhi),
     };
-    // 4. Check lock-free flat RCU snapshot of `LOOSE` and populate `TLS_LSNAP::hot`.
+    // 4. Check lock-free flat RCU snapshot of `LOOSE` and populate `TLS_LSNAP::cells`.
     let lres = TLS_LSNAP.with(|cell| {
         let mut slot = cell.borrow_mut();
         let cur_lgen = load_changed(&LOOSE_CHANGED);
-        let s = match &mut *slot {
-            Some(s) if s.lgen == cur_lgen => s,
-            slot => {
-                let (sg, snap) = loose_snap(cur_lgen);
-                slot.insert(TlsLooseSnap {
-                    lgen: sg,
-                    snap,
-                    hot: [LOOSE_HOT_EMPTY; HOT_LOOSE],
-                })
-            }
-        };
+        let s = TlsLooseSnap::refresh(&mut slot, cur_lgen);
         let (idx, l_lo, l_hi, win_end) = snap_loose_find_with_bounds(
             &s.snap,
             address,
@@ -9658,8 +9706,7 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
         let hi = l_hi.min(buf_hi);
         let cached_hot = lo < hi && address >= lo && address < hi && end <= win_end;
         if cached_hot {
-            s.hot.rotate_right(1);
-            s.hot[0] = LooseHot {
+            s.cells[loose_dm_slot(address)] = LooseHot {
                 bgen: snap_bgen,
                 lo,
                 hi,
@@ -9842,17 +9889,7 @@ pub(crate) fn peek_overlapping_capped(address: u64, len: u64, limit: usize) -> O
     let bgen = load_changed(&BUFFERS_CHANGED);
     let b_ok = TLS_BSNAP.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let s = match &mut *slot {
-            Some(s) if s.bgen == bgen => s,
-            slot => {
-                let (sg, snap) = buffers_snap(bgen);
-                slot.insert(TlsBufSnap {
-                    bgen: sg,
-                    snap,
-                    hot: [HOT_EMPTY; HOT_BUFS],
-                })
-            }
-        };
+        let s = TlsBufSnap::refresh(&mut slot, bgen);
         let pos = s.snap.partition_point(|e| e.start < address);
         for e in &s.snap[pos..] {
             if e.start >= end {
@@ -9883,17 +9920,7 @@ pub(crate) fn peek_overlapping_capped(address: u64, len: u64, limit: usize) -> O
     let lgen = LOOSE_CHANGED.load(Ordering::SeqCst);
     let l_ok = TLS_LSNAP.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let s = match &mut *slot {
-            Some(s) if s.lgen == lgen => s,
-            slot => {
-                let (sg, snap) = loose_snap(lgen);
-                slot.insert(TlsLooseSnap {
-                    lgen: sg,
-                    snap,
-                    hot: [LOOSE_HOT_EMPTY; HOT_LOOSE],
-                })
-            }
-        };
+        let s = TlsLooseSnap::refresh(&mut slot, lgen);
         let snap = &s.snap;
         let pos = snap.partition_point(|e| e.start < address);
         for e in &snap[pos..] {

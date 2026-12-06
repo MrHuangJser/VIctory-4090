@@ -1367,6 +1367,44 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-core` + `cargo test --locked -p victory-gpu hwrt::` PASS, `cargo xtask policy --staged` PASS.
 - **Next milestones (`CPU-12H` & `GPU-6B`)**: Attack the two newly exposed giant bottlenecks directly: (1) slash `bind_tables` (`94.4 thread-ms`) + `bind_roots` (`22.8 thread-ms`) to drive `lane_wait(rec)` from `6.8 -> <= 3.0 ms`; (2) optimize top `cardmeter` compute shaders (`victory-shader`, preserving `VICTORY_NAN_SCRUB=1` and never enabling `BINOP_FAST(2)`/`FMAD(64)`) to drive `gpu_busy_ms` from `21.5 -> <= 16–18 ms`.
 
+---
+
+## 2026-12-06 — `CPU-12H`: Draw Binding, Direct-Mapped Shadow Lookup & Dynamic Slot Hot-Path Overhaul
+
+### 1. Root-Cause Findings (`a152c` `VICTORY_PROF_TABLES=1` X-Ray)
+- `draw_prof/f` + `tables_prof/f` pinned `117.2 thread-ms/f` (75% of all `150–158 thread-ms/f` thin list translation across CCD1) to five concrete bottlenecks:
+  1. **16-entry linear MRU thrashing in `shadow::found_lockfree`**: `HOT_LOOSE = 16` thrashed on 100+ active 4 MiB loose mesh windows, pushing `root_srv_table` (`rsrv.find = 3.7–7.1 ms`) and `16,449` cold placed-buffer views/f into `FOUND` + dual binary searches (`BUFFERS` + `LOOSE`).
+  2. **Unconditional `HostHeap::write_stride` on dynamic slots**: all `~116,685` fresh-table dynamic slots/f and all one-view root SRV/UAV dynamic slots dirtied the shared 1 MiB `stride_shadow` atomic array and issued Write-Combined `write_volatile` stores even though root SRV/UAV tables are never indexed via `SLOT_STRIDES`, and most pipeline stages do not bind `SLOT_STRIDES` or `SLOT_TABLE_STRIDES`.
+  3. **Per-slot `FastSet` pin lookups & hash-probed frame eviction in `ListViews`**: `stage_listed_with` (`73,453` hits/f), `raw_srv_batched`, and `constant_at` hashed `as_raw()` into `DYNAMIC_PIN_TLS` on every hit; `prepare_list_views` performed ~64K hash lookups/f across `placed_buf_keys` / `exact_keys` on frame rollover.
+  4. **Cross-core contention in `mark_slots_tabled`, `alloc_dynamic_raw`, and `with_constants_held`**: `mark_slots_tabled` dirtied the 4 MiB `HostHeap::tabled` atomic array every frame (`COPIED_FRAMES = 8`, `TABLED_FRAMES = 240`), `alloc_dynamic_raw` locked `HostHeap::next` on every list start/close, and cold CBVs acquired `HostList::deferred` twice per CBV.
+  5. **Redundant `plan.direct` / `fresh_tables` work**: `tables_with_written` entered `SAME_ENTRIES`/`SAME_BUF_ENTRIES` even when all groups were fresh, re-probed `fresh_tables` on epoch-miss hits, and re-resolved `heaps[0]` on every root SRV/UAV binding.
+
+### 2. Implemented Changes
+- **`crates/victory-gpu/src/shadow.rs`**:
+  - Replaced 16-entry linear scans in `TlsBufSnap` / `TlsLooseSnap` with a 4-entry MRU + 256-entry direct-mapped 256 KiB chunk cache (`BUF_DM`) for `BUFFERS` and a 256-entry direct-mapped 4 MiB cell cache (`LOOSE_DM`, covering up to 1 GiB of loose mesh windows in O(1)) for `LOOSE`, with in-place refresh on generation bumps.
+- **`crates/victory-gpu/src/pipeline/host.rs`**:
+  - Precomputed `Stage::needs_table_strides` once at pipeline creation (`root_srvs` contains `SLOT_TABLE_STRIDES` or `SLOT_STRIDES`).
+- **`crates/victory-gpu/src/descriptor/host.rs`**:
+  - Skipped dynamic-slot `write_stride` in `raw_srv_batched`, `null_raw_batched`, `raw_uav_batched`, and in `FreshTableSession` when `!write_strides`, with `HostHeap::backfill_dynamic_stride` for on-demand backfill if a stride-reading stage reuses a cached `FreshTable`.
+  - Added packed `(heap_id, frame)` `pinned` stamps on `ListView`, `ListViews::raw_made`, and `ListViews::cbv_made` to skip `kept_ref()` + `DYNAMIC_PIN_TLS` on repeat hits; bumped `ListViews::RAW_SLOTS` from `8192` to `16384`.
+  - Stored `(key, entry_idx)` in `exact_keys` and `placed_buf_keys` so `prepare_list_views` checks `entries[idx]` in O(1) without hash lookups on kept entries.
+  - Throttled `HostHeap::mark_slots_tabled` writes to 4-frame cadence (strictly inside `COPIED_FRAMES = 8` and `TABLED_FRAMES = 240`, preserving `TABLED_READ`).
+- **`crates/victory-gpu/src/draw.rs`**:
+  - Added `TLS_DYNAMIC_SLAB` (`1024`-slot thread-local unused slab on thin workers with `Drop` release and tight-heap flush) so small lists allocate dynamic slots lock-free and keep `PENDING_TABLE_COPIES` contiguous across lists.
+  - Added `State::bound_view_heap` cache, `FreshTable::strides_written` tracking/backfill, `any_direct` fast skip, non-empty `bseen` guard, single `fresh_tables` lookup on epoch-miss hits, and hoisted `TableBatchContext` across pipeline stages.
+- **`crates/victory-gpu/src/host.rs`**:
+  - Added single-lock `HostList::with_constants_held` fast path (`scratch_alloc_chunk`) for `aligned <= SCRATCH_CHUNK` shared scratch allocations, halving `HostList::deferred` lock acquisitions on cold CBVs.
+
+### 3. Visible Recorded Verification (`a153a-cpu12h`, Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, Marina + 10 s Walk, 60 fps GPU NVENC + HUD)
+| Run | Configuration | Thin List Translation (all threads/f) | Card Idle (`nothing queued`) | Walk FPS (`min / max`, 2nd) | `ft_p50 / p99` (ms) | `cpu_submit` | `gpu_busy` / `util` | `mem_peak` / `vram` | Visual QA |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `a152d` | `CPU-12G2` (`3902df6c`, `PROF=0`) | `150–158 ms` | `16.1 ms` (`59%` clock) | `28.96` (`25.2 / 30.6`) | `35.4 / 59.9` | `19.40 ms` | `21.77` / `61.5%` | `26,422 / 14,738 MB` | PASS |
+| **`a153a`** | **`CPU-12H` (`PROF=0`)** | **`102.0–116.1 ms` (`-30%`)** | **`9.3–10.7 ms` (`70–72%` clock)** | **`29.39`** (`25.4 / 30.9`, 2nd **`29.88`**, peak sample `30.8` / `ft_p50 29.1 ms`) | **`34.95 / 57.98`** | `19.68 ms` | `21.75` / **`62.6%`** (peak **`71%`**) | `26,703 / 14,923 MB` | **PASS** (`canopy_ge_10=0`, `peaks=[]`, `0` errors) |
+
+- **Dual Visual QA (`a153a-cpu12h`)**: Parent `read_file` + persistent `flash` Visual QA subagent independently signed off **PASS** across opening marina (`0.30 s..11.50 s`, fully textured shoreline trees/docks from `t=0.30 s`), walk storyboard (`34.4 s..45.7 s`, CCD1 bars cooled to green 30–50%, `0` character NaN blotches, `0` white models, clean RT reflections/shadows), and stationary flicker strip (`0` foliage dropouts, `0` geometry flicker, `0` errors).
+- **Key Observation for Next Step (`GPU-6B`)**: Peak walk samples already hit `ft_p50 = 29.1 ms` with `bottleneck="gpu"` (`gpu_util = 71%`, card clock `70–72%` busy, `gpu_busy_ms = 21.75 ms`). Attacking top `cardmeter` compute shaders + HWRT GPU cost (`GPU-6B`) is now the highest-leverage lever to slash `gpu_busy_ms` (`21.75 -> <= 16–18 ms`) and break past `35–40+ FPS`!
+
+
 
 
 
