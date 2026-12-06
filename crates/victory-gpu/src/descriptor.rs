@@ -1575,7 +1575,7 @@ fn shape_index_lock() -> &'static std::sync::RwLock<FastMap<Shape, u32>> {
 }
 
 #[inline]
-fn shape_get_lockfree(idx: usize) -> Option<Shape> {
+fn shape_ref_lockfree(idx: usize) -> Option<&'static Shape> {
     use std::sync::atomic::Ordering::Acquire;
     if idx >= SHAPES_LEN.load(Acquire) as usize {
         return None;
@@ -1585,8 +1585,29 @@ fn shape_get_lockfree(idx: usize) -> Option<Shape> {
         return None;
     }
     // SAFETY: `idx < SHAPES_LEN` (`Acquire`) guarantees `SHAPE_INDEX` writer
-    // initialized `page[idx % SHAPE_CHUNK]` before publishing `SHAPES_LEN` (`Release`).
-    Some(unsafe { *page.add(idx % SHAPE_CHUNK) })
+    // initialized `page[idx % SHAPE_CHUNK]` before publishing `SHAPES_LEN` (`Release`),
+    // and `SHAPE_PAGES` chunks live for `'static` and are never mutated afterwards.
+    Some(unsafe { &*page.add(idx % SHAPE_CHUNK) })
+}
+
+/// Zero-copy fast path for inline `PLACED` buffer records (`resource[0] == 1`)
+/// directly from [`SHAPE_PAGES`], avoiding 116-byte `Shape` and 128-byte
+/// `View::Placed` stack copies on the 15k+/frame cold placed-buffer path.
+#[inline]
+pub(super) fn placed_buffer_ref(i: u32, generation: u32) -> Option<(bool, u64, u64, &'static [u32; 10])> {
+    if (generation >> KIND_SHIFT) != PLACED {
+        return None;
+    }
+    let payload = payload(i, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let number = (payload >> PLACED_ADDRESS_BITS) as usize;
+    let (unordered, resource, rest) = shape_ref_lockfree(number)?;
+    if resource[0] != 1 {
+        return None;
+    }
+    let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    let desc10: &'static [u32; 10] = rest[..10].try_into().ok()?;
+    Some((*unordered, address, len, desc10))
 }
 
 fn shape_intern(shape: Shape) -> Option<u32> {
@@ -2382,39 +2403,19 @@ fn with_view_at<R>(i: u32, generation: u32, read: impl FnOnce(&View) -> R) -> Op
     }
 }
 
-/// The view of placed memory [`placed_words`] named, with the shape from this
-/// thread's copy ([`SHAPES_SEEN`]), reading the lock-free paged shape table
-/// ([`SHAPE_PAGES`]) with zero locks on first sight.
+/// The view of placed memory [`placed_words`] named, reading directly from the
+/// lock-free `'static` paged shape table ([`SHAPE_PAGES`]) with zero locks and
+/// zero per-thread `Vec<Option<Shape>>` duplication.
 fn placed_view(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
     let number = (payload >> PLACED_ADDRESS_BITS) as usize;
-    let shape = SHAPES_SEEN
-        .with(|s| s.borrow().get(number).copied().flatten())
-        .or_else(|| {
-            let shape = shape_get_lockfree(number)?;
-            SHAPES_SEEN.with(|s| {
-                let mut s = s.borrow_mut();
-                if number < SHAPES {
-                    if s.len() <= number {
-                        s.resize(number + 1, None);
-                    }
-                    s[number] = Some(shape);
-                }
-            });
-            Some(shape)
-        })?;
-    let (unordered, resource, rest) = shape;
+    let &(unordered, resource, rest) = shape_ref_lockfree(number)?;
     let mut desc = [0u32; 16];
     desc[..10].copy_from_slice(&rest[..10]);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
     desc[12..].copy_from_slice(&rest[10..]);
     Some(View::Placed(unordered, resource, desc))
-}
-
-thread_local! {
-    /// This thread's copy of the shapes by number ([`placed_view`]).
-    static SHAPES_SEEN: std::cell::RefCell<Vec<Option<Shape>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The words of the record at `handle`, if they are a view's.

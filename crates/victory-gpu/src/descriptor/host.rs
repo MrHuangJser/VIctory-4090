@@ -159,10 +159,11 @@ type FastSet<K> = std::collections::HashSet<
 
 thread_local! {
     /// Lock-free per-thread deduplication filter for [`DynamicPinRing`]:
-    /// `(host_heap_id, frame, pinned_raw_ptrs)`. Avoids mutex acquisition and
+    /// `(host_heap_id, frame, last_raw, pinned_raw_ptrs)`. Avoids mutex
+    /// acquisition, HashSet probing on repeated pointers across calls, and
     /// COM `AddRef`/`Release` cacheline bouncing on 99.5%+ of dynamic slot writes.
-    static DYNAMIC_PIN_TLS: std::cell::RefCell<(u64, u64, FastSet<usize>)> =
-        std::cell::RefCell::new((0, u64::MAX, FastSet::default()));
+    static DYNAMIC_PIN_TLS: std::cell::RefCell<(u64, u64, usize, FastSet<usize>)> =
+        std::cell::RefCell::new((0, u64::MAX, 0, FastSet::default()));
 }
 
 /// 4-frame deduplicated COM-resource pin ring for dynamic descriptor slots.
@@ -2726,6 +2727,37 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         0
     };
     (Some(bytes), kind)
+}
+
+/// Packed [`victory_shader::emit::SLOT_STRIDES`] word directly from a placed
+/// buffer descriptor's first 10 words (`unordered`: UAV vs SRV), avoiding
+/// constructing a temporary `View::Placed` on the cold placed-buffer fast path.
+#[inline]
+fn buffer_words_stride_word(unordered: bool, words: &[u32; 10]) -> u32 {
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    let (stride, raw) = if unordered {
+        (words[5], words[8] & 1 != 0)
+    } else {
+        (words[7], words[8] & 1 != 0)
+    };
+    let format = words[0];
+    let bytes = if stride > 0 {
+        stride
+    } else if raw {
+        1
+    } else {
+        crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
+    };
+    let kind = if stride == 0 && !raw {
+        match format {
+            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    bytes | kind
 }
 
 /// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`.
@@ -5545,30 +5577,30 @@ impl HostHeap {
     }
 
     /// Pins `resource` in this heap's 4-frame [`DynamicPinRing`] for the
-    /// current frame using an already-borrowed [`DYNAMIC_PIN_TLS`] table and a
-    /// per-batch `last_raw` cache so contiguous slots backed by the same buffer
-    /// skip even the TLS hash lookup.
+    /// current frame using an already-borrowed [`DYNAMIC_PIN_TLS`] table whose
+    /// persistent `last_raw` slot elides even the TLS hash lookup across
+    /// repeated calls referencing the same buffer.
     #[inline]
     fn pin_dynamic_ref_with(
         &self,
         frame: u64,
         resource: &ID3D12Resource,
-        last_raw: &mut usize,
-        tls: &mut (u64, u64, FastSet<usize>),
+        tls: &mut (u64, u64, usize, FastSet<usize>),
         retired: &mut Vec<ID3D12Resource>,
     ) {
         let raw = windows::core::Interface::as_raw(resource) as usize;
-        if raw == *last_raw {
+        let heap_id = self.id;
+        if tls.0 == heap_id && tls.1 == frame && tls.2 == raw {
             return;
         }
-        *last_raw = raw;
-        let heap_id = self.id;
         if tls.0 != heap_id || tls.1 != frame {
             tls.0 = heap_id;
             tls.1 = frame;
-            tls.2.clear();
+            tls.2 = 0;
+            tls.3.clear();
         }
-        if !tls.2.insert(raw) {
+        tls.2 = raw;
+        if !tls.3.insert(raw) {
             return;
         }
         self.dynamic_pins
@@ -5582,10 +5614,9 @@ impl HostHeap {
     /// cross-CCD COM refcount traffic on repeated dynamic slot writes.
     fn pin_dynamic_ref(&self, resource: &ID3D12Resource, retired: &mut Vec<ID3D12Resource>) {
         let frame = crate::frame::current();
-        let mut last_raw = 0usize;
         DYNAMIC_PIN_TLS.with(|tls| {
             let mut tls = tls.borrow_mut();
-            self.pin_dynamic_ref_with(frame, resource, &mut last_raw, &mut tls, retired);
+            self.pin_dynamic_ref_with(frame, resource, &mut tls, retired);
         });
     }
 
@@ -5700,16 +5731,9 @@ impl HostHeap {
             if staged_ok {
                 self.write_stride(index, 1);
                 if index >= self.count {
-                    let mut last_raw = 0usize;
                     DYNAMIC_PIN_TLS.with(|tls| {
                         let mut tls = tls.borrow_mut();
-                        self.pin_dynamic_ref_with(
-                            frame,
-                            &shadow.buffer,
-                            &mut last_raw,
-                            &mut tls,
-                            &mut retired,
-                        );
+                        self.pin_dynamic_ref_with(frame, &shadow.buffer, &mut tls, &mut retired);
                     });
                 } else {
                     self.keep_ref_batched(index, Some(&shadow.buffer), &mut retired);
@@ -5839,16 +5863,9 @@ impl HostHeap {
             if staged_ok {
                 self.write_stride(index, 1);
                 if index >= self.count {
-                    let mut last_raw = 0usize;
                     DYNAMIC_PIN_TLS.with(|tls| {
                         let mut tls = tls.borrow_mut();
-                        self.pin_dynamic_ref_with(
-                            frame,
-                            &shadow.buffer,
-                            &mut last_raw,
-                            &mut tls,
-                            &mut retired,
-                        );
+                        self.pin_dynamic_ref_with(frame, &shadow.buffer, &mut tls, &mut retired);
                     });
                 } else {
                     self.keep_ref_batched(index, Some(&shadow.buffer), &mut retired);
@@ -12623,29 +12640,61 @@ pub(crate) struct FreshTableBatch<'a> {
     frame: u64,
     epoch: (u64, u64),
     tex_gen: u64,
-    last_pinned_raw: usize,
+}
+
+/// Hoisted invariant snapshot shared across all table misses within a single
+/// `tables_with_written` call, avoiding repeated `frame::current()`,
+/// `list_views_generation`, `LIST_VIEWS_TEX_GEN`, `staged_batch`, and `host()`
+/// lookups on every fresh-table miss.
+#[derive(Clone, Copy)]
+pub(crate) struct TableBatchContext {
+    device: Option<&'static ID3D12Device>,
+    stage: Option<(usize, usize)>,
+    frame: u64,
+    epoch: (u64, u64),
+    tex_gen: u64,
+}
+
+impl TableBatchContext {
+    #[inline]
+    pub(crate) fn current() -> Self {
+        let frame = crate::frame::current();
+        Self {
+            device: host().map(|h| &h.device),
+            stage: staged_batch(false),
+            frame,
+            epoch: list_views_generation(frame),
+            tex_gen: LIST_VIEWS_TEX_GEN.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn frame(&self) -> u64 {
+        self.frame
+    }
 }
 
 impl HostHeap {
     /// Begins a [`FreshTableBatch`] over contiguous dynamic slots in this heap.
+    #[allow(dead_code)]
     pub(crate) fn begin_table_batch(&self) -> FreshTableBatch<'_> {
-        let device = host().map(|h| &h.device);
-        let stage = if !self.sampler && self.raw == 0 {
-            staged_batch(false)
-        } else {
-            None
-        };
-        let frame = crate::frame::current();
-        let epoch = list_views_generation(frame);
-        let tex_gen = LIST_VIEWS_TEX_GEN.load(std::sync::atomic::Ordering::Acquire);
+        self.begin_table_batch_with(TableBatchContext::current())
+    }
+
+    /// Begins a [`FreshTableBatch`] using a pre-captured [`TableBatchContext`].
+    #[inline]
+    pub(crate) fn begin_table_batch_with(&self, ctx: TableBatchContext) -> FreshTableBatch<'_> {
         FreshTableBatch {
             host: self,
-            device,
-            stage,
-            frame,
-            epoch,
-            tex_gen,
-            last_pinned_raw: 0,
+            device: ctx.device,
+            stage: if !self.sampler && self.raw == 0 {
+                ctx.stage
+            } else {
+                None
+            },
+            frame: ctx.frame,
+            epoch: ctx.epoch,
+            tex_gen: ctx.tex_gen,
         }
     }
 }
@@ -12656,7 +12705,7 @@ impl HostHeap {
 pub(crate) struct FreshTableSession<'a, 'b> {
     batch: &'b mut FreshTableBatch<'a>,
     views: Option<&'b mut ListViews>,
-    pin_tls: &'b mut (u64, u64, FastSet<usize>),
+    pin_tls: &'b mut (u64, u64, usize, FastSet<usize>),
     pending: &'b mut PendingTableCopies,
 }
 
@@ -12749,7 +12798,8 @@ fn prepare_list_views(
                 // Keep placed-buffer views warm across a 4-frame window so
                 // 2/3-frame ring-buffered descriptors do not cold-miss while
                 // bounding `views.made` and commit memory cleanly (`a143b`
-                // showed 16-frame TTL added +600 MB RAM with zero `pb` drop).
+                // showed 16-frame TTL added +600 MB RAM; `a146a` showed
+                // 1-frame TTL caused +5,500 cold `pb` misses/f).
                 let mut i = 0;
                 while i < views.placed_buf_keys.len() {
                     let key = views.placed_buf_keys[i];
@@ -12797,7 +12847,6 @@ impl FreshTableSession<'_, '_> {
         self.batch.host.pin_dynamic_ref_with(
             self.batch.frame,
             resource,
-            &mut self.batch.last_pinned_raw,
             self.pin_tls,
             retired,
         );
@@ -12860,7 +12909,6 @@ impl FreshTableSession<'_, '_> {
                     self.batch.host.pin_dynamic_ref_with(
                         frame,
                         res,
-                        &mut self.batch.last_pinned_raw,
                         self.pin_tls,
                         retired,
                     );
@@ -12877,6 +12925,116 @@ impl FreshTableSession<'_, '_> {
             }
             on_hit(made.view.as_deref(), made.buf_copy.as_ref(), &mut made.listed, true);
             return ListedOutcome::Hit;
+        }
+        // Zero-copy fast path for inline `PLACED` buffer views (~95% of all
+        // cold `ListViews` misses): reads `&'static Shape` directly from
+        // `SHAPE_PAGES` without copying 116-byte `Shape` or 128-byte `View::Placed`.
+        if let Some((unordered, address, len, desc10)) = super::placed_buffer_ref(words[1], words[2])
+            && len > 0
+        {
+            let twin = twins;
+            let slots_needed = 1 + u32::from(twin);
+            if views.next + slots_needed > ListViews::SLOTS {
+                if crate::watch::prof_refresh() {
+                    LIST_COLD_KIND[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.pending.flush();
+                views.clear_entries();
+            }
+            let at = views.next;
+            let twin_slot = twin.then(|| views.slot(at + 1));
+            let copy = if unordered {
+                buffer_uav_copy(address, len, uav_desc(desc10), views.slot(at), twin_slot)
+            } else {
+                buffer_srv_copy(address, len, srv_desc(desc10), views.slot(at), twin_slot)
+            };
+            if let Some((shadow, start, view_len)) = copy
+                && view_len > 0
+                && start >= address
+                && start - address < len
+            {
+                views.next = at + slots_needed;
+                let stride_word = buffer_words_stride_word(unordered, desc10);
+                if crate::watch::prof_refresh() {
+                    LIST_COLD_KIND[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let exact = shadow.is_exact();
+                if exact && crate::watch::prof_refresh() {
+                    LIST_COLD_KIND[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let (kind, is_buffer_srv) = if unordered {
+                    (Some(victory_shader::ResourceType::Uav), false)
+                } else {
+                    (Some(victory_shader::ResourceType::Srv), true)
+                };
+                let mut listed = Listed {
+                    kind,
+                    texture: false,
+                    is_buffer_srv,
+                    ready: (0, 0, false),
+                    ready_buf: 0,
+                    ready_uav: (0, false, false),
+                    tabled: None,
+                    tabled_rec: u64::MAX,
+                };
+                if batched {
+                    self.pending.push_src(self.batch.host, self.batch.device, index, views.slot(at));
+                } else {
+                    self.pending.flush();
+                    self.batch.host.copy_from(index, views.slot(at));
+                    if twin && twins {
+                        self.batch
+                            .host
+                            .copy_from(self.batch.host.raw + index, views.slot(at + 1));
+                        self.batch.host.twins[index as usize]
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else if twins {
+                        self.batch.host.clear_twin(index);
+                    }
+                }
+                self.batch.host.write_stride(index, stride_word);
+                if index >= self.batch.host.count {
+                    self.batch
+                        .host
+                        .pin_dynamic_ref_with(frame, &shadow.buffer, self.pin_tls, retired);
+                } else {
+                    let slab_pin = shadow.is_exact_slab().then(|| shadow.clone());
+                    self.batch
+                        .host
+                        .keep_ref_slab_batched(index, Some(&shadow.buffer), slab_pin, retired);
+                }
+                let buf_copy = Some((shadow, start, view_len));
+                on_hit(None, buf_copy.as_ref(), &mut listed, false);
+                let prev = views.insert(
+                    words,
+                    ListView {
+                        view: None,
+                        buf_copy,
+                        at,
+                        twin,
+                        is_buf: true,
+                        exact,
+                        placed_buf: !exact,
+                        tex_gen,
+                        cross_frame: !exact,
+                        made_frame: frame,
+                        last_used_frame: frame,
+                        stride_word,
+                        kept: None,
+                        listed,
+                    },
+                );
+                let prev_exact = prev.as_ref().is_some_and(|old| old.exact);
+                let prev_placed_buf = prev.as_ref().is_some_and(|old| old.placed_buf);
+                if exact {
+                    if !prev_exact {
+                        views.exact_keys.push(words);
+                    }
+                } else if !prev_placed_buf {
+                    views.placed_buf_keys.push(words);
+                }
+                return ListedOutcome::Hit;
+            }
         }
         let Some(outcome) = super::with_view_at(words[1], words[2], |view| {
             if matches!(view, View::Constant(..)) || tlas_view_va(view).is_some() {
@@ -12965,7 +13123,6 @@ impl FreshTableSession<'_, '_> {
                     self.batch.host.pin_dynamic_ref_with(
                         frame,
                         res,
-                        &mut self.batch.last_pinned_raw,
                         self.pin_tls,
                         retired,
                     );

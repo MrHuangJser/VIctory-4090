@@ -615,6 +615,7 @@ impl HostList {
             from: scratch.map(|s| s.2 as usize),
         }));
         deferred.title_written();
+        self.bump_refresh_gen();
         self.has_placed.store(true, Ordering::Relaxed);
         self.bump_write_epoch();
         self.changed_something();

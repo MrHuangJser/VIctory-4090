@@ -1908,6 +1908,19 @@ pub(crate) struct HostList {
     /// mutex+hash checks for per-recording state (`WINDOW_USE`, `QUIET_USE`,
     /// `BATCH_USE`, `heap_buffers`, `heap_strides`).
     reset_gen: std::sync::atomic::AtomicU64,
+    /// Monotonic token bumped on `reset`, `title_written`, `take_coming`,
+    /// `defer_gpu_write`, and non-empty `commit_in_list_writes`. Lets
+    /// [`HostList::defer_refresh`] elide `self.deferred()` mutex + HashMap
+    /// lookups on duplicate shadow refreshes via a small thread-local cache.
+    refresh_gen: std::sync::atomic::AtomicU64,
+    /// Fast atomic flag mirroring `!deferred.pending_list_writes.is_empty()`
+    /// so `commit_in_list_writes` / `discard_pending_writes` skip locking
+    /// `deferred` on the ~95% of draws with no shader UAV writes.
+    has_pending_writes: std::sync::atomic::AtomicBool,
+    /// Fast atomic state mirroring `deferred.batch_writes`:
+    /// `0` = `None`, `1` = `Some(empty)`, `2` = `Some(non_empty)`. Lets
+    /// `batch_written` and `note_batch_write` skip locking `deferred`.
+    batch_write_state: std::sync::atomic::AtomicU8,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// Whether this recording has any `Step::Placed` copy (`place::HostList::place_constant`).
@@ -8817,6 +8830,9 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 reset_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
+                refresh_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
+                has_pending_writes: std::sync::atomic::AtomicBool::new(false),
+                batch_write_state: std::sync::atomic::AtomicU8::new(0),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
@@ -13173,6 +13189,7 @@ impl HostList {
             .copies
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
         deferred.refreshed_last.clear();
+        self.bump_refresh_gen();
         deferred.build_summary();
     }
 
@@ -13276,6 +13293,9 @@ impl HostList {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.reset_gen.store(next_epoch(), Ordering::Relaxed);
+        self.bump_refresh_gen();
+        self.has_pending_writes.store(false, Ordering::Relaxed);
+        self.batch_write_state.store(0, Ordering::Relaxed);
         self.bump_write_epoch();
         self.changed_something();
         self.has_placed.store(false, Ordering::Relaxed);
@@ -13453,6 +13473,13 @@ impl HostList {
     #[inline]
     pub(crate) fn reset_gen(&self) -> u64 {
         self.reset_gen.load(Ordering::Relaxed)
+    }
+
+    /// Invalidates the thread-local [`HostList::defer_refresh`] fast-hit cache
+    /// whenever `refreshed_last` or `in_list_writes` changes.
+    #[inline]
+    pub(crate) fn bump_refresh_gen(&self) {
+        self.refresh_gen.store(next_epoch(), Ordering::Release);
     }
 
     /// A title call that may record into the list (all but indirect
@@ -14332,6 +14359,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
+        self.bump_refresh_gen();
         self.bump_write_epoch();
         self.changed_something();
     }
@@ -14448,12 +14476,40 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        #[derive(Clone, Copy, Default)]
+        struct RefreshCacheEntry {
+            list: usize,
+            epoch: u64,
+            shadow: usize,
+            lo: usize,
+            hi: usize,
+        }
+        thread_local! {
+            static DEFER_REFRESH_TLS: [std::cell::Cell<RefreshCacheEntry>; 16] =
+                const { [const { std::cell::Cell::new(RefreshCacheEntry { list: 0, epoch: 0, shadow: 0, lo: 0, hi: 0 }) }; 16] };
+        }
         let ptr = std::sync::Arc::as_ptr(shadow) as usize;
         let end = address.saturating_add(len);
+        let list_ptr = std::ptr::from_ref(self) as usize;
+        let rgen = self.refresh_gen.load(Ordering::Acquire);
+        let slot = (ptr >> 6) & 15;
+        let tls_hit = DEFER_REFRESH_TLS.with(|arr| {
+            let e = arr[slot].get();
+            e.list == list_ptr && e.epoch == rgen && e.shadow == ptr && address >= e.lo && end <= e.hi
+        });
+        if tls_hit {
+            return;
+        }
+        let cache_store = |lo: usize, hi: usize| {
+            DEFER_REFRESH_TLS.with(|arr| {
+                arr[slot].set(RefreshCacheEntry { list: list_ptr, epoch: rgen, shadow: ptr, lo, hi });
+            });
+        };
         let track_sync = len > 0 && cross::same_list_sync_on() && !shadow.in_place() && shadow.is_backed();
         let to_sync = {
             let mut deferred = self.deferred();
-            let has_in_list_writes = track_sync && !deferred.in_list_writes.is_empty();
+            let no_in_list_writes = deferred.in_list_writes.is_empty();
+            let has_in_list_writes = track_sync && !no_in_list_writes;
             // Fast path: when no same-list GPU writes exist yet and `refreshed_last`
             // already covers (or abuts/overlaps) `[address, end)`, both `copies`
             // and `refreshed_bounds` are updated under a single lock acquisition.
@@ -14463,6 +14519,9 @@ impl HostList {
             {
                 let prev_end = prev_addr.saturating_add(*prev_len);
                 if address >= *prev_addr && end <= prev_end {
+                    if no_in_list_writes {
+                        cache_store(*prev_addr, prev_end);
+                    }
                     return;
                 }
                 if address <= prev_end && end >= *prev_addr {
@@ -14484,6 +14543,9 @@ impl HostList {
                                 })
                                 .or_insert((r_lo, r_hi));
                         }
+                    }
+                    if no_in_list_writes {
+                        cache_store(new_addr, new_end);
                     }
                     return;
                 }
@@ -14522,11 +14584,17 @@ impl HostList {
                         return;
                     }
                 } else {
-                    Self::record_refresh_step(&mut deferred, shadow, ptr, address, len, end);
+                    let (c_lo, c_hi) = Self::record_refresh_step(&mut deferred, shadow, ptr, address, len, end);
+                    if no_in_list_writes {
+                        cache_store(c_lo, c_hi);
+                    }
                     return;
                 }
             } else {
-                Self::record_refresh_step(&mut deferred, shadow, ptr, address, len, end);
+                let (c_lo, c_hi) = Self::record_refresh_step(&mut deferred, shadow, ptr, address, len, end);
+                if no_in_list_writes {
+                    cache_store(c_lo, c_hi);
+                }
                 return;
             }
         };
@@ -14549,20 +14617,20 @@ impl HostList {
         address: usize,
         len: usize,
         end: usize,
-    ) {
+    ) -> (usize, usize) {
         if let Some(&idx) = deferred.refreshed_last.get(&ptr)
             && let Some(Step::Refresh(_, prev_addr, prev_len)) = deferred.copies.get_mut(idx)
         {
             let prev_end = prev_addr.saturating_add(*prev_len);
             if address >= *prev_addr && end <= prev_end {
-                return;
+                return (*prev_addr, prev_end);
             }
             if address <= prev_end && end >= *prev_addr {
                 let new_addr = (*prev_addr).min(address);
                 let new_end = prev_end.max(end);
                 *prev_addr = new_addr;
                 *prev_len = new_end - new_addr;
-                return;
+                return (new_addr, new_end);
             }
         }
         let key = (ptr, address, len);
@@ -14573,6 +14641,7 @@ impl HostList {
                 .push(Step::Refresh(shadow.clone(), address, len));
             deferred.refreshed_last.insert(ptr, idx);
         }
+        (address, end)
     }
 
     /// Notes a shader UAV write declared while binding a Draw/Dispatch command
@@ -14602,13 +14671,19 @@ impl HostList {
         {
             *p_lo = (*p_lo).min(lo);
             *p_hi = (*p_hi).max(hi);
+            self.has_pending_writes.store(true, Ordering::Relaxed);
             return;
         }
         deferred.pending_list_writes.push((shadow.clone(), lo, hi));
+        self.has_pending_writes.store(true, Ordering::Relaxed);
     }
 
     /// Drops shader writes collected for a command that was not recorded.
     pub(crate) fn discard_pending_writes(&self) {
+        if !self.has_pending_writes.load(Ordering::Relaxed) {
+            return;
+        }
+        self.has_pending_writes.store(false, Ordering::Relaxed);
         let mut deferred = self.deferred();
         if !deferred.pending_list_writes.is_empty() {
             deferred.pending_list_writes.clear();
@@ -14633,9 +14708,10 @@ impl HostList {
     /// refresh/descriptor read caches are invalidated so the next read triggers
     /// inline same-list GPU forwarding.
     pub(crate) fn commit_in_list_writes(&self) {
-        if !cross::same_list_sync_on() {
+        if !cross::same_list_sync_on() || !self.has_pending_writes.load(Ordering::Relaxed) {
             return;
         }
+        self.has_pending_writes.store(false, Ordering::Relaxed);
         let invalidated = {
             let mut deferred = self.deferred();
             if deferred.pending_list_writes.is_empty() {
@@ -14664,6 +14740,7 @@ impl HostList {
                     deferred.in_list_writes.push((writer, lo, hi, seq));
                 }
             }
+            self.bump_refresh_gen();
             if !hit_readers.is_empty() {
                 for &r_ptr in &hit_readers {
                     deferred.refreshed_last.remove(&r_ptr);
@@ -14694,9 +14771,14 @@ impl HostList {
         let mut deferred = self.deferred();
         if let Some(log) = &mut deferred.batch_writes {
             log.note(address as u64, len as u64);
+            if len > 0 {
+                self.batch_write_state.store(2, Ordering::Relaxed);
+            }
         }
         let ptr = std::sync::Arc::as_ptr(shadow) as usize;
-        deferred.refreshed_last.remove(&ptr);
+        if deferred.refreshed_last.remove(&ptr).is_some() {
+            self.bump_refresh_gen();
+        }
         let key = (ptr, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
@@ -14708,21 +14790,30 @@ impl HostList {
     /// (`VICTORY_INDIRECT_BATCH=3`).
     pub(crate) fn batch_opened(&self) {
         self.deferred().batch_writes = Some(crate::indirect::batch::WriteLog::default());
+        self.batch_write_state.store(1, Ordering::Relaxed);
         self.changed_something();
     }
 
     /// Shaders of the list write `len` bytes from title `address` on, in
     /// memory no step is deferred for (title memory itself).
     pub(crate) fn note_batch_write(&self, address: u64, len: u64) {
+        if len == 0 || self.batch_write_state.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         if let Some(log) = &mut self.deferred().batch_writes {
             log.note(address, len);
+            self.batch_write_state.store(2, Ordering::Relaxed);
         }
     }
 
     /// Whether shaders may have written any of `len` bytes from title
     /// `address` on since the last batched clamp (true if none was noted).
     pub(crate) fn batch_written(&self, address: u64, len: u64) -> bool {
-        self.deferred().batch_writes.as_ref().is_none_or(|log| log.touches(address, len))
+        match self.batch_write_state.load(Ordering::Relaxed) {
+            1 => false,
+            0 => true,
+            _ => self.deferred().batch_writes.as_ref().is_none_or(|log| log.touches(address, len)),
+        }
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -15353,6 +15444,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
+        self.bump_refresh_gen();
         drop(deferred);
         self.bump_write_epoch();
         self.changed_something();

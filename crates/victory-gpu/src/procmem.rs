@@ -193,10 +193,16 @@ fn heaps() -> (u64, u64, usize) {
     }
 }
 
-/// Whether the line is made (`VICTORY_PROCESS_MEMORY=0`: not).
+/// Whether the line is made (`VICTORY_PROCESS_MEMORY=1` / `0`; default off in
+/// non-diagnostics release builds because walking ~113k virtual regions with
+/// `VirtualQuery` takes ~750–800 ms every 5 s and contends on the Windows
+/// process address-space lock against `watch::guard` and `CreateCommittedResource`).
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_PROCESS_MEMORY") {
+        Some(v) => v != "0",
+        None => cfg!(feature = "diagnostics"),
+    })
 }
 
 /// Starts the line on a thread of its own; called with the frame-rate

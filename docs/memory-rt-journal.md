@@ -1157,6 +1157,42 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - **Dual Visual QA (`a145c`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across storyboard, `peak1`–`peak3`, and full gameplay clip (`0` character NaN blotches, `0` foliage dropouts, `0` white clay models, `0` errors).
 - **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu` PASS, `cargo xtask policy --staged` PASS.
 
+---
+
+## 2026-12-06 — `CPU-12D`: Release `procmem` VAD-Lock Elimination, Zero-Copy `placed_buffer_ref`, `FreshTable::buf_only`, Lock-Free `HostList` Fast Paths & Persistent `DYNAMIC_PIN_TLS`
+
+### 1. Root-Cause Findings (`a146a` Profiling & Controlled A/B)
+- Profiling `VICTORY_THIN` (`VICTORY_PROF_TABLES=1` on `a146a`) exposed two major CPU bottlenecks and ruled out two over-aggressive tweaks:
+  1. **796 ms / 5 s Windows kernel VAD-lock storm in release builds (`procmem.rs`)**: `VICTORY_PROCESS_MEMORY` defaulted to ON even in non-diagnostics release builds, walking ~112,900 virtual memory regions via `VirtualQuery` for `744–796 ms` every 5 seconds. Every walk contended on the Windows process address-space lock against `watch::guard` (`VirtualProtect`) and `CreateCommittedResource`, spiking `rsrv.find` from `2.4 ms` to `45.7 ms`, `rec_max` to `76.9 ms`, `refreshes_ms` from `7.8 -> 12.4 ms`, and `ft_p99` to `98.8 ms`.
+  2. **Per-draw thin-list overhead (`draw_prof/f` + `tables_prof/f`)**: `bind_tables` (`97–113 thread-ms/f`) spent `~19 ms` on cold placed-buffer staging (116-byte `Shape` copies + 128-byte `View::Placed` construction + `SHAPES_SEEN` per-thread Vec bloat), `~10.8 ms` on `key_hit` (re-validating read-only buffer-SRV tables whenever `list.epoch()` bumped on texture barriers or batch opens, plus double-`u128` `RecordHash::add`), `~7 ms` on per-miss `begin_table_batch` atomic/TLS lookups, and ~66k/f redundant `HostList::deferred()` mutex acquisitions in `defer_refresh`, `commit_in_list_writes`, `discard_pending_writes`, and `batch_written`.
+  3. **Eliminated regressions (`a146a`)**: lowering `split_recording` (`320/240/4 -> 160/120/6`) and shrinking `placed_buf_keys` TTL (`4 -> 1` frame) shattered `fresh_tables` / `ListViews` locality and evicted 2/3-frame ring-buffered descriptors (`+5,500` cold `pb`/f, `+29 thread-ms/f` thin-list time). Both were reverted to `320/240/4` and 4-frame TTL.
+
+### 2. Implemented Changes
+- **`crates/victory-gpu/src/procmem.rs`**:
+  - Default `VICTORY_PROCESS_MEMORY` to OFF in non-diagnostics release builds (`cfg!(feature = "diagnostics")` when unset; still overrideable via `VICTORY_PROCESS_MEMORY=1` / `0`), eliminating the 750–800 ms / 5 s `VirtualQuery` VAD-lock storm.
+- **`crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/host/place.rs`**:
+  - Added `HostList::refresh_gen: AtomicU64` + 16-slot `[Cell<RefreshCacheEntry>; 16]` thread-local fast-hit cache inside `HostList::defer_refresh` (populated only when `in_list_writes.is_empty()` and invalidated on `reset`, `title_written`, `take_coming`, `commit_in_list_writes`, and `defer_gpu_write`).
+  - Added lock-free `HostList::has_pending_writes: AtomicBool` fast skip in `commit_in_list_writes` / `discard_pending_writes` and `HostList::batch_write_state: AtomicU8` fast skip in `batch_written` / `note_batch_write`.
+- **`crates/victory-gpu/src/descriptor.rs`, `crates/victory-gpu/src/descriptor/host.rs`**:
+  - Replaced per-thread `SHAPES_SEEN` `Vec<Option<Shape>>` duplication with lock-free zero-copy `&'static Shape` access (`shape_ref_lockfree` / `placed_buffer_ref`) directly over immutable `SHAPE_PAGES`, adding a zero-copy cold `PLACED` buffer SRV/UAV fast path in `FreshTableSession::stage_listed_with`.
+  - Stored persistent `last_raw` directly inside `DYNAMIC_PIN_TLS` so repeated root SRV/UAV and table dynamic slot writes skip `HashSet` probing across calls.
+  - Added `TableBatchContext` + `HostHeap::begin_table_batch_with` so invariant frame/epoch/device/stage lookups are hoisted once per `tables_with_written` call.
+- **`crates/victory-gpu/src/draw.rs`, `crates/victory-gpu/src/list/thin.rs`**:
+  - Added `FreshTable::buf_only` so pure read-only buffer-SRV + CBV tables validate against `list.write_epoch() + watch::changes()` (immune to texture state barriers, batch opens, and `tested_depth` changes).
+  - Replaced double-`u128` `RecordHash::add` with a single-`u128` wyhash fold and raised `alloc_dynamic_raw` `SLAB` from `256 -> 512`.
+  - Added walk-phase (`frame >= 400`) rate-limited slow-op / slow-`ExecuteIndirect` diagnostics under `VICTORY_PROF_TABLES=1`.
+
+### 3. Visible Recorded Verification (Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, 10 s Walk, 60 fps GPU NVENC + HUD)
+| Run | Configuration | Walk FPS (`min / max`) | `ft_p50 / p95 / p99` (ms) | `cpu_submit` | `refreshes` / `cpu_back` | `gpu_busy` / `util` | `mem_peak` | Visual QA |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `a145c` | HEAD (`CPU-12C` baseline) | `27.57` (`23.3 / 29.1`, `399` rec) | `39.97 / 59.74 / 71.70` | `18.19 ms` | `8.24 / 8.70 ms` | `22.64` / `60.2%` | `27,244 MB` | PASS |
+| `a146a` | `PROF_TABLES=1` X-ray (`160/120/6` + TTL=1 + `procmem` on) | `26.01` (`22.9 / 27.9`) | `37.60 / 60.76 / 70.05` | `19.38 ms` | `8.95 / 9.32 ms` | `22.96` / `61.4%` | `28,528 MB` | Exposed `procmem` 796 ms VAD storm + `160/120/6`/TTL=1 `+5.5k pb` regression |
+| **`a146b`** | **`CPU-12D` final (`procmem` off + zero-copy `placed_buffer_ref` + `buf_only` + lock-free `HostList` + `320/240/4` + TTL=4)** | **`28.16`** (`22.4 /` **`30.8`**, **`402`** rec; 2nd half **`28.66`**) | **`37.11 / 58.10 / 66.93`** | **`17.64 ms`** (`-0.55 ms`) | **`7.80 / 8.60 ms`** | `22.62` / `61.3%` | **`26,760 MB`** (`-484 MB`) | **PASS** (`canopy_max=10.42` peak1 gull wings, peak2 character pan, peak3 gull sky; `0` blotches/dropouts/errors) |
+
+- **Dual Visual QA (`a146b`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across storyboard, `peak1`–`peak3`, and full gameplay clip (`0` character NaN blotches, `0` foliage dropouts, `0` white clay models, `0` errors).
+- **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu` PASS, `cargo xtask policy --staged` PASS.
+
+
 
 
 

@@ -988,7 +988,8 @@ fn is_unsplittable_op(op: u64) -> bool {
 /// `2..=4` independent `Recording`s with exact state-restore preludes so
 /// multiple `victory-list-*` threads translate it in parallel (`a144b` vs
 /// `a144c` confirmed `320/240/4` cuts `>5ms` lists in half vs `420/360/3`
-/// without increasing walk-phase cold placed-buffer misses).
+/// without increasing walk-phase cold placed-buffer misses (`a146a` showed
+/// `160/120/6` shattered `fresh_tables`/`ListViews` and added +5.5k `pb`/f).
 fn split_recording(rec: Arc<Recording>) -> Vec<Arc<Recording>> {
     const MIN_WORDS: usize = 4_000;
     const MIN_WORK_OPS: usize = 320;
@@ -1863,6 +1864,12 @@ fn translate_prof(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, 
             if ns > max_op_ns {
                 max_op_ns = ns;
                 max_op = op;
+            }
+            if ns >= 4_000_000 && crate::asked_for!("VICTORY_PROF_TABLES") && crate::frame::current() >= 400 {
+                static SLOW_OP_LOGS: AtomicU64 = AtomicU64::new(0);
+                if SLOW_OP_LOGS.fetch_add(1, Relaxed) < 24 {
+                    tracing::info!(op, ms = format_args!("{:.2}", ns as f64 / 1e6), calls, "thin slow op");
+                }
             }
         }
     }
