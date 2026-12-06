@@ -757,6 +757,33 @@ pub(crate) fn early(p: &Arc<Pending>) {
     early_start(p);
 }
 
+/// If `host` has a pixel shader whose sample-masked (`-mask`) variant is in
+/// the early list from an earlier run, adopts and starts it at pipeline
+/// creation so masked draws during gameplay find it already loaded from the
+/// pipeline library instead of compiling/loading mid-frame.
+pub(crate) fn early_masked(host: &Pending) -> Option<Arc<Pending>> {
+    let ps = host.shaders.iter().position(|s| s.stage == "pixel")?;
+    let mut key = blake3::Hasher::new();
+    for (i, s) in host.shaders.iter().enumerate() {
+        key.update(s.stage.as_bytes());
+        key.update(s.hash.as_bytes());
+        if i == ps {
+            key.update(b"-mask");
+        }
+    }
+    key.update(host.graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+    let masked_key = &key.finalize().to_hex()[..32];
+    if !super::library::wanted_early(masked_key) {
+        return None;
+    }
+    let mut shaders = host.shaders.clone();
+    shaders[ps] = shaders[ps].masked();
+    let graphics = host.graphics.as_deref().map(|g| Box::new(g.clone()));
+    let masked = adopt(Pending::new(shaders, graphics));
+    early_start(&masked);
+    Some(masked)
+}
+
 fn early_start(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;

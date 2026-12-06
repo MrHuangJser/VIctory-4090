@@ -1076,6 +1076,52 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - **Visual QA (`CanopyScan` + Parent + Subagent)**: `unique=320 max=3.08 >=5:0 >=10:0 >=15:0` (`peak1`=foreground sign, `peak2`=character close-up, `peak3`=lamppost/palms), `0` NaN blotches, `0` white clay models, `0` foliage dropouts.
 - **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-hle -p victory-gpu` (`416+2` + `896` passed, `0` failed).
 
+---
+
+## 2026-12-06 — `CPU-12B`: Parallel Giant-Recording Split (`VICTORY_THIN_SPLIT`), Submit-Time Coming Splice, Per-List `reset_gen` Fast Paths, `-mask` Early Pre-Warming & `VICTORY_SUBMIT_FRAMES=2`
+
+### 1. Root-Cause Findings (`PROF_REFRESH` & `rec_max` X-Ray Audit)
+- Instrumented `list::thin` with `rec_max` + `cold/f` X-ray (`a143b`) and measured why `lane_wait(rec)` was stalling `victory-submit` for `12.1–17.7 ms/f` on `a142a`:
+  1. **Single-thread giant Direct recordings**: every frame had 7–8 giant geometry/indirect lists (`740–1,222` `ExecuteIndirect` + `200–339` `DispatchMesh` ops) running on one `victory-list-*` thread for **`21.6–50.6 ms`** (`>5ms = 6.8–10.0 lists/f`).
+  2. **`HostList::close()` stalling inside `take_coming()`**: `HostList::close()` synchronously waited on `heap_buffer_pass` (`take_coming()`), spiking `reset_close` to `13.0–14.7 ms` (up to `20.64 ms` single-list stalls).
+  3. **Missing `-mask` early boot pre-warming**: `pipeline::hand_out` only started `make::early(&host)` for unmasked pipelines, never checking `library::wanted_early` for the pixel-masked (`-mask`) variant created lazily in `host_pipeline_masked` (`pipeline.rs:605`). Consequently, `~135` `-mask` pipelines loaded/compiled mid-walk on every run.
+  4. **Eliminated hypotheses (kept off / reverted)**:
+     - Soft-spilling `victory-list-*` onto CCD0 (`VICTORY_LIST_SOFT_CCD=1`, `a143a`/`a143b`): verified Microsoft Learn's `SetThreadSelectedCpuSets` ∩ `SetThreadAffinityMask` hard-intersection rule; true soft spill stole 3D V-Cache cores from `victory-wide`, spiking `refreshes_ms` to `13.0 ms` and regressing walk FPS (`26.27 -> 25.74`). Kept opt-in via `asked_for!`.
+     - Raising `placed_buf_keys` TTL `4 -> 16` frames (`a143a`/`a143b`): `0` reduction in cold `pb` misses (`15,070/f`, because placed buffer descriptors are one-shot per-frame dynamic ring addresses reused within the same frame) while adding `+600 MB` commit (`28,926 MB`). Restored `4`-frame TTL.
+     - Tightening `split_recording` thresholds from `320/240/4` to `420/360/3` (`a144c`): left `350–419`-op indirect lists unsplit, doubled `>5ms` lists (`2.5 -> 6.0/f`), and did not reduce walk `pb` misses (`17.4K -> 17.6K`). Kept `320/240/4`.
+
+### 2. Implemented Changes
+- **`crates/victory-gpu/src/list/thin.rs`**:
+  - Added `VICTORY_THIN_SPLIT=1` (default on via `toggled!`): `split_recording()` splits large closed Direct recordings (`kind == 0`, `>= 4,000` words, `>= 320` draw/dispatch ops, no `UPLOAD`/`EXTERNAL`/`HWRT`/`WAIT_VALUE*`) into `2..=4` parallel sub-recordings (`TARGET_OPS_PER_SLICE=240`) with exact D3D12 `ShadowState` prelude replay (`pipeline`, `heaps`, `targets`, `viewports`, `scissors`, `topology`, `blend_factor`, `stencil_ref`, `depth_bounds`, `sample_mask`, `index_buffer`, `vertex_buffers`, `graphics`/`compute` root tables/views/constants).
+  - Added `VICTORY_PROF_REFRESH` `rec_max` + `cold/f` telemetry.
+- **`crates/victory-gpu/src/host.rs`**:
+  - Added `VICTORY_COMING_AT_SUBMIT=1` (default on via `toggled!`): defers `HostList::take_coming()` out of `HostList::close()` into `Host::execute_parts_inner()` and `Host::submit()`, rebuilding `deferred.build_summary()` after splice.
+  - Added monotonic `HostList::reset_gen` token, switched `Deferred::textures` to `AddressHash`, and replaced `HostList::constants_held` with zero-double-lock `HostList::with_constants_held`.
+- **`crates/victory-gpu/src/draw.rs` & `crates/victory-gpu/src/descriptor.rs`**:
+  - Added per-recording `reset_gen` fast-path caches in `draw::State` (`window_list_gen`, `batch_list_gen`, `quiet_list_gen`, `heap_buffers_ready`, `heap_strides_ready`) eliminating thousands of per-draw `list.first_use()` mutex+hash probes while preserving `HostList::untouched()` semantics.
+  - Added inline `descriptor::constant_from_record` fast path, offset-based `USER_VIEW_BIAS` (`s.offset(address) & 15`), zero-address skip in `root_srv_table`, `HEAP_ROUND` `16 -> 32`, and `self.sample_mask = None` reset in `State::reset`.
+- **`crates/victory-gpu/src/shadow.rs`**:
+  - Replaced `mfence` on x86-64 `shadow::find` with `fence_after_upgrade()` (`compiler_fence(SeqCst)` after `Weak::upgrade`'s `lock cmpxchg`), widened `HOT_BUFS`/`HOT_LOOSE` `8 -> 16`, and guarded `BUFFERS_CHANGED` bumps in `unregister`/`in_place_let_go`.
+- **`crates/victory-gpu/src/pipeline/make.rs` & `crates/victory-gpu/src/pipeline.rs`**:
+  - Added `make::early_masked(&host)` called at pipeline creation (`hand_out`) to adopt and pre-warm previously used `-mask` variants during loading (`0` mid-walk `-mask` loads/compiles), and switched `host_pipeline_masked` to `make::adopt`.
+- **`crates/victory-gpu/src/queue/behind.rs`**:
+  - Promoted default `VICTORY_SUBMIT_FRAMES` from `1` to `2` so the title overlaps recording the next frame while `victory-submit` finishes the prior one.
+- **`crates/victory-gpu/src/cores.rs`**:
+  - Added opt-in `VICTORY_LIST_SOFT_CCD=1` (`asked_for!`, default off to preserve hard CCD1 isolation in `VcacheSubmit`).
+
+### 3. Visible Recorded Verification (Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, 10 s Walk, 60 fps GPU NVENC + HUD)
+| Run | Configuration | Walk FPS (`min / max`) | `ft_p50 / p95 / p99` (ms) | `cpu_submit` | `lane_wait(empty/rec)` | `gpu_busy` / `util` | `mem_peak` | Visual QA |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `a142a` | HEAD (`CPU-12A` baseline) | `26.27` (`14.1 / 27.7`) | `40.28 / 66.09 / 78.25` | `18.94 ms` | `2.1–3.4 / 12.1–17.7 ms` | `22.34 / 55.5%` | `28,320 MB` | PASS |
+| `a144a` | `THIN_SPLIT(320/240/4)` + `COMING_AT_SUBMIT` (`sf=1`) | `26.10` (`28.9` pk) | `38.43 / 68.95 / 78.31` | `20.14 ms` | `2.7–5.2 / 4.9–9.2 ms` | `22.95 / 60.2%` | `~26,500 MB` | PASS (`canopy_max=4.36 >=5:0`) |
+| `a144b` | Same + `VICTORY_SUBMIT_FRAMES=2` | `26.62` (`16.2 / 28.9`) | `39.31 / 64.19 / 70.91` | `20.71 ms` | `2.1–4.2 / 4.3–8.5 ms` | `23.12 / 59.3%` | `28,499 MB` | PASS (`canopy_max=4.22 >=5:0`) |
+| `a144c` | `early_masked` (1st run: `made=255` new `-mask` PSOs cached) + `420/360/3` | `25.68` (`28.0` pk; `32.4` stat) | `41.08 / 66.14 / 74.84` | `20.53 ms` | `2.2–4.3 / 6.3–13.4 ms` | `22.74 / 55.6%` | `27,273 MB` | `0` mid-walk `-mask` loads; diagnosed `420/360/3` regression & compiler RAM spike |
+| **`a144d`** | **`CPU-12B` final (`320/240/4` + `early_masked` warm `made=0` + `sf=2`)** | **`27.76`** (**`22.6 / 29.7`**; `32.7` stat) | **`39.70 / 63.03 / 71.54`** | `20.28 ms` | **`2.2–4.4 / 4.5–8.0 ms`** (`-55%`) | **`22.09`** / `56.3%` | **`27,893 MB`** (`-427 MB`) | **PASS** (`unique=396`, `canopy_max=4.82 >=5:0`, `0` blotches/dropouts/errors) |
+
+- **Dual Visual QA (`a144d`)**: Parent `read_file` + persistent Visual QA subagent signed off **PASS** across storyboard, `peak1`–`peak3`, and full gameplay clip (`0` character NaN blotches, `0` foliage dropouts, `0` split-recording state-restore glitches).
+- **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu` (`896` passed, `0` failed), `cargo xtask policy --staged` PASS.
+
+
 
 
 

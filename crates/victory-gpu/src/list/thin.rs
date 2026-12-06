@@ -448,11 +448,56 @@ impl Recording {
         }
         #[cfg(all(windows, not(test)))]
         let _defer = DeferGuard(crate::descriptor::host::set_defer_table_batch(true));
+        let prof = crate::asked_for!("VICTORY_PROF_REFRESH");
+        let rec_began = prof.then(std::time::Instant::now);
+        let mut ran_any = false;
+        let mut rec_calls = 0u64;
+        let mut rec_ind_ns = 0u64;
+        let mut rec_ind_n = 0u64;
+        let mut rec_drw_ns = 0u64;
+        let mut rec_drw_n = 0u64;
+        let mut rec_dsp_ns = 0u64;
+        let mut rec_dsp_n = 0u64;
+        let mut rec_rc_ns = 0u64;
+        let mut rec_hwrt_ns = 0u64;
+        let mut rec_max_op_ns = 0u64;
+        let mut rec_max_op = 0u64;
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
+                    if let Some(t) = rec_began
+                        && ran_any
+                    {
+                        let us = t.elapsed().as_micros() as u64;
+                        let prev = REC_MAX_US.fetch_max(us, Relaxed);
+                        if us > prev {
+                            let mut slow = held(&REC_MAX_INFO);
+                            if us > slow.us {
+                                *slow = SlowRec {
+                                    us,
+                                    calls: rec_calls,
+                                    ind_us: rec_ind_ns / 1000,
+                                    ind_n: rec_ind_n,
+                                    drw_us: rec_drw_ns / 1000,
+                                    drw_n: rec_drw_n,
+                                    dsp_us: rec_dsp_ns / 1000,
+                                    dsp_n: rec_dsp_n,
+                                    rc_us: rec_rc_ns / 1000,
+                                    hwrt_us: rec_hwrt_ns / 1000,
+                                    max_op_us: rec_max_op_ns / 1000,
+                                    max_op: rec_max_op,
+                                };
+                            }
+                        }
+                        if us >= 2000 {
+                            REC_SLOW[0].fetch_add(1, Relaxed);
+                        }
+                        if us >= 5000 {
+                            REC_SLOW[1].fetch_add(1, Relaxed);
+                        }
+                    }
                     return;
                 };
                 if inner.back == 0 {
@@ -460,7 +505,23 @@ impl Recording {
                 }
                 (chunk, inner.back as This)
             };
-            let closed = self.translate_on(back, &chunk);
+            ran_any = true;
+            let (closed, chunk_prof) = self.translate_on(back, &chunk);
+            if let Some(cp) = chunk_prof {
+                rec_calls += cp.calls;
+                rec_ind_ns += cp.ind_ns;
+                rec_ind_n += cp.ind_n;
+                rec_drw_ns += cp.drw_ns;
+                rec_drw_n += cp.drw_n;
+                rec_dsp_ns += cp.dsp_ns;
+                rec_dsp_n += cp.dsp_n;
+                rec_rc_ns += cp.rc_ns;
+                rec_hwrt_ns += cp.hwrt_ns;
+                if cp.max_op_ns > rec_max_op_ns {
+                    rec_max_op_ns = cp.max_op_ns;
+                    rec_max_op = cp.max_op;
+                }
+            }
             self.translated(chunk, closed, true);
         }
     }
@@ -497,18 +558,21 @@ impl Recording {
             }
             inner.back as This
         };
-        let closed = self.translate_on(back, &words);
+        let (closed, _) = self.translate_on(back, &words);
         self.translated(words, closed, false);
     }
 
     /// [`translate`] of a stream, counted; whether it closed the list.
-    fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+    fn translate_on(&self, back: This, stream: &[u64]) -> (bool, Option<ChunkProf>) {
         let began = std::time::Instant::now();
         let span = crate::timeline::span("translate list chunk");
         #[cfg(not(test))]
-        let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
+        let (calls, closed, cprof) = translate_prof(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
-        let (calls, closed) = tests::translate(back, stream);
+        let (calls, closed, cprof) = {
+            let (c, cl) = tests::translate(back, stream);
+            (c, cl, None)
+        };
         span.end();
         let us = began.elapsed().as_micros() as u64;
         STATS[0].fetch_add(calls, Relaxed);
@@ -517,7 +581,7 @@ impl Recording {
         if repeat::on() {
             held(&self.inner).us += us;
         }
-        closed
+        (closed, cprof)
     }
 
     /// A stream is translated (`handed`: one that was handed over).
@@ -652,6 +716,393 @@ fn start() {
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
 }
 
+/// Whether giant Direct command-list recordings (`>= 320` draw/dispatch ops)
+/// are split into 2..=4 parallel sub-recordings with state-restore preludes at
+/// `ExecuteCommandLists` (`VICTORY_THIN_SPLIT`, default on; `a143b` showed
+/// single giant geometry lists taking 22–50 ms on one worker thread).
+fn split_large() -> bool {
+    crate::toggled!("VICTORY_THIN_SPLIT")
+}
+
+/// Shadow of title D3D12 command-list state tracked while splitting a giant
+/// closed recording into parallel sub-recordings.
+#[derive(Clone, Default)]
+enum ShadowRoot {
+    #[default]
+    None,
+    Table(u64),
+    View(u64),
+    Constants(Vec<u32>),
+}
+
+#[derive(Default)]
+struct ShadowState {
+    pipeline: u64,
+    topology: Option<u64>,
+    stencil_ref: Option<u64>,
+    depth_bounds: Option<[u64; 2]>,
+    sample_mask: Option<u64>,
+    viewports: Option<Vec<u64>>,
+    scissors: Option<Vec<u64>>,
+    blend_factor: Option<Vec<u64>>,
+    heaps: Option<Vec<u64>>,
+    targets: Option<Vec<u64>>,
+    index_buffer: Option<Vec<u64>>,
+    vertex_views: [VertexView; 32],
+    vertex_mask: u32,
+    graphics: Vec<ShadowRoot>,
+    compute: Vec<ShadowRoot>,
+}
+
+impl ShadowState {
+    fn set_root(roots: &mut Vec<ShadowRoot>, slot: usize, val: ShadowRoot) {
+        if slot >= 64 {
+            return;
+        }
+        if roots.len() <= slot {
+            roots.resize_with(slot + 1, ShadowRoot::default);
+        }
+        roots[slot] = val;
+    }
+
+    fn set_constants(roots: &mut Vec<ShadowRoot>, slot: usize, offset: usize, vals: &[u32]) {
+        if slot >= 64 || offset + vals.len() > 64 {
+            return;
+        }
+        if roots.len() <= slot {
+            roots.resize_with(slot + 1, ShadowRoot::default);
+        }
+        let v = match &mut roots[slot] {
+            ShadowRoot::Constants(v) => v,
+            other => {
+                *other = ShadowRoot::Constants(Vec::new());
+                match other {
+                    ShadowRoot::Constants(v) => v,
+                    _ => unreachable!(),
+                }
+            }
+        };
+        if v.len() < offset + vals.len() {
+            v.resize(offset + vals.len(), 0);
+        }
+        v[offset..offset + vals.len()].copy_from_slice(vals);
+    }
+
+    fn push_cmd(out: &mut Vec<u64>, op: u64, args: &[u64]) {
+        out.push(op | (args.len() as u64) << 16);
+        out.extend_from_slice(args);
+    }
+
+    fn push_cmd_with(out: &mut Vec<u64>, op: u64, args: &[u64], bytes: &[u8]) {
+        let at = out.len();
+        out.push(0);
+        out.extend_from_slice(args);
+        if !bytes.is_empty() {
+            let from = out.len();
+            out.resize(from + bytes.len().div_ceil(8), 0);
+            // SAFETY: freshly grown destination slice holds `bytes.len()` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().add(from).cast(), bytes.len());
+            }
+        }
+        let len = (out.len() - at - 1) as u64;
+        out[at] = op | len << 16;
+    }
+
+    fn apply(&mut self, op: u64, full: &[u64], w: &[u64]) -> bool {
+        if op == RESET || op == Plain::SET_PIPELINE as u64 {
+            self.pipeline = w.first().copied().unwrap_or(0);
+        } else if op == Plain::TOPOLOGY as u64 {
+            self.topology = w.first().copied();
+        } else if op == Plain::STENCIL_REF as u64 {
+            self.stencil_ref = w.first().copied();
+        } else if op == Plain::DEPTH_BOUNDS as u64 && w.len() >= 2 {
+            self.depth_bounds = Some([w[0], w[1]]);
+        } else if op == Plain::SAMPLE_MASK as u64 {
+            self.sample_mask = w.first().copied();
+        } else if op == Plain::GRAPHICS_TABLE as u64 && w.len() >= 2 {
+            Self::set_root(&mut self.graphics, w[0] as usize, ShadowRoot::Table(w[1]));
+        } else if op == Plain::COMPUTE_TABLE as u64 && w.len() >= 2 {
+            Self::set_root(&mut self.compute, w[0] as usize, ShadowRoot::Table(w[1]));
+        } else if op == Plain::GRAPHICS_VIEW as u64 && w.len() >= 2 {
+            Self::set_root(&mut self.graphics, w[0] as usize, ShadowRoot::View(w[1]));
+        } else if op == Plain::COMPUTE_VIEW as u64 && w.len() >= 2 {
+            Self::set_root(&mut self.compute, w[0] as usize, ShadowRoot::View(w[1]));
+        } else if op == Plain::GRAPHICS_CONSTANT as u64 && w.len() >= 3 {
+            Self::set_constants(&mut self.graphics, w[0] as usize, w[2] as usize, &[w[1] as u32]);
+        } else if op == Plain::COMPUTE_CONSTANT as u64 && w.len() >= 3 {
+            Self::set_constants(&mut self.compute, w[0] as usize, w[2] as usize, &[w[1] as u32]);
+        } else if op == GRAPHICS_CONSTANTS && w.len() >= 2 {
+            let slot = w[0] as u32 as usize;
+            let offset = (w[0] >> 32) as u32 as usize;
+            let count = w[1] as usize;
+            if count > 0 {
+                if (w.len() - 2) * 8 < count * 4 {
+                    return false;
+                }
+                // SAFETY: `w[2..]` contains at least `count * 4` bytes of `u32` values.
+                let vals = unsafe { std::slice::from_raw_parts(w[2..].as_ptr().cast::<u32>(), count) };
+                Self::set_constants(&mut self.graphics, slot, offset, vals);
+            }
+        } else if op == COMPUTE_CONSTANTS && w.len() >= 2 {
+            let slot = w[0] as u32 as usize;
+            let offset = (w[0] >> 32) as u32 as usize;
+            let count = w[1] as usize;
+            if count > 0 {
+                if (w.len() - 2) * 8 < count * 4 {
+                    return false;
+                }
+                // SAFETY: `w[2..]` contains at least `count * 4` bytes of `u32` values.
+                let vals = unsafe { std::slice::from_raw_parts(w[2..].as_ptr().cast::<u32>(), count) };
+                Self::set_constants(&mut self.compute, slot, offset, vals);
+            }
+        } else if op == VIEWPORTS {
+            self.viewports = Some(full.to_vec());
+        } else if op == SCISSORS {
+            self.scissors = Some(full.to_vec());
+        } else if op == BLEND_FACTOR {
+            self.blend_factor = Some(full.to_vec());
+        } else if op == HEAPS {
+            self.heaps = Some(full.to_vec());
+        } else if op == TARGETS {
+            self.targets = Some(full.to_vec());
+        } else if op == INDEX_BUFFER {
+            self.index_buffer = Some(full.to_vec());
+        } else if op == VERTEX_BUFFERS && w.len() >= 2 {
+            let start = w[0] as u32 as usize;
+            let count = (w[0] >> 32) as u32 as usize;
+            let given = w[1] != 0;
+            if !given {
+                for i in 0..count {
+                    if let Some(slot) = self.vertex_views.get_mut(start + i) {
+                        *slot = VertexView::default();
+                        self.vertex_mask &= !(1u32 << (start + i));
+                    }
+                }
+            } else if count > 0 {
+                if (w.len() - 2) * 8 < count * size_of::<VertexView>() {
+                    return false;
+                }
+                // SAFETY: `w[2..]` holds `count` `VertexView` structs written by `put_with`.
+                let views = unsafe { std::slice::from_raw_parts(w[2..].as_ptr().cast::<VertexView>(), count) };
+                for (i, &v) in views.iter().enumerate() {
+                    if let Some(slot) = self.vertex_views.get_mut(start + i) {
+                        *slot = v;
+                        self.vertex_mask |= 1u32 << (start + i);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn emit_prelude(&self, out: &mut Vec<u64>) {
+        Self::push_cmd(out, RESET, &[self.pipeline]);
+        if let Some(cmd) = &self.heaps {
+            out.extend_from_slice(cmd);
+        }
+        if let Some(cmd) = &self.targets {
+            out.extend_from_slice(cmd);
+        }
+        if let Some(cmd) = &self.viewports {
+            out.extend_from_slice(cmd);
+        }
+        if let Some(cmd) = &self.scissors {
+            out.extend_from_slice(cmd);
+        }
+        if let Some(v) = self.topology {
+            Self::push_cmd(out, Plain::TOPOLOGY as u64, &[v]);
+        }
+        if let Some(cmd) = &self.blend_factor {
+            out.extend_from_slice(cmd);
+        }
+        if let Some(v) = self.stencil_ref {
+            Self::push_cmd(out, Plain::STENCIL_REF as u64, &[v]);
+        }
+        if let Some(bounds) = self.depth_bounds {
+            Self::push_cmd(out, Plain::DEPTH_BOUNDS as u64, &bounds);
+        }
+        if let Some(v) = self.sample_mask {
+            Self::push_cmd(out, Plain::SAMPLE_MASK as u64, &[v]);
+        }
+        if let Some(cmd) = &self.index_buffer {
+            out.extend_from_slice(cmd);
+        }
+        if self.vertex_mask != 0 {
+            let count = (32 - self.vertex_mask.leading_zeros()) as usize;
+            // SAFETY: `self.vertex_views[..count]` is plain POD bytes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(self.vertex_views.as_ptr().cast::<u8>(), count * size_of::<VertexView>())
+            };
+            Self::push_cmd_with(out, VERTEX_BUFFERS, &[(count as u64) << 32, 1], bytes);
+        }
+        for (is_compute, roots) in [(false, &self.graphics), (true, &self.compute)] {
+            for (slot, root) in roots.iter().enumerate() {
+                let s = slot as u64;
+                match root {
+                    ShadowRoot::None => {}
+                    ShadowRoot::Table(h) => {
+                        let op = if is_compute { Plain::COMPUTE_TABLE } else { Plain::GRAPHICS_TABLE } as u64;
+                        Self::push_cmd(out, op, &[s, *h]);
+                    }
+                    ShadowRoot::View(a) => {
+                        let op = if is_compute { Plain::COMPUTE_VIEW } else { Plain::GRAPHICS_VIEW } as u64;
+                        Self::push_cmd(out, op, &[s, *a]);
+                    }
+                    ShadowRoot::Constants(vals) if !vals.is_empty() => {
+                        let op = if is_compute { COMPUTE_CONSTANTS } else { GRAPHICS_CONSTANTS };
+                        // SAFETY: `vals` is a contiguous `u32` slice.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), vals.len() * 4)
+                        };
+                        Self::push_cmd_with(out, op, &[s, vals.len() as u64], bytes);
+                    }
+                    ShadowRoot::Constants(_) => {}
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_split_work_op(op: u64) -> bool {
+    op == Plain::EXECUTE_INDIRECT as u64
+        || op == Plain::DRAW as u64
+        || op == Plain::DRAW_INDEXED as u64
+        || op == Plain::DISPATCH_MESH as u64
+        || op == Plain::DISPATCH_MESH_X as u64
+        || op == Plain::DISPATCH as u64
+        || op == Plain::DISPATCH_X as u64
+}
+
+#[inline]
+fn is_unsplittable_op(op: u64) -> bool {
+    op == UPLOAD
+        || op == EXTERNAL
+        || op == HWRT
+        || op == Plain::WAIT_VALUE as u64
+        || op == Plain::WAIT_VALUE64 as u64
+}
+
+/// Splits a giant deferred Direct recording (`>= 320` draw/dispatch ops) into
+/// `2..=4` independent `Recording`s with exact state-restore preludes so
+/// multiple `victory-list-*` threads translate it in parallel (`a144b` vs
+/// `a144c` confirmed `320/240/4` cuts `>5ms` lists in half vs `420/360/3`
+/// without increasing walk-phase cold placed-buffer misses).
+fn split_recording(rec: Arc<Recording>) -> Vec<Arc<Recording>> {
+    const MIN_WORDS: usize = 4_000;
+    const MIN_WORK_OPS: usize = 320;
+    const TARGET_OPS_PER_SLICE: usize = 240;
+    const MAX_SLICES: usize = 4;
+
+    if rec.kind != 0 || rec.done() {
+        return vec![rec];
+    }
+    let (work_ops, chunks): (usize, Vec<Vec<u64>>) = {
+        let mut inner = held(&rec.inner);
+        if inner.scheduled || inner.back != 0 || inner.words < MIN_WORDS || inner.chunks.is_empty() {
+            drop(inner);
+            return vec![rec];
+        }
+        // Pass 1: validate structure & count work ops before taking chunks out.
+        let mut work_ops = 0usize;
+        let mut resets = 0usize;
+        let mut closes = 0usize;
+        let mut first_op = u64::MAX;
+        let mut last_op = u64::MAX;
+        for chunk in &inner.chunks {
+            let mut i = 0;
+            while i < chunk.len() {
+                let head = chunk[i];
+                let (op, len) = (head & 0xffff, (head >> 16) as usize);
+                if i + 1 + len > chunk.len() || is_unsplittable_op(op) {
+                    drop(inner);
+                    return vec![rec];
+                }
+                if first_op == u64::MAX {
+                    first_op = op;
+                }
+                last_op = op;
+                if op == RESET {
+                    resets += 1;
+                } else if op == CLOSE {
+                    closes += 1;
+                } else if is_split_work_op(op) {
+                    work_ops += 1;
+                }
+                i += 1 + len;
+            }
+        }
+        if work_ops < MIN_WORK_OPS || resets != 1 || closes != 1 || first_op != RESET || last_op != CLOSE {
+            drop(inner);
+            return vec![rec];
+        }
+        (work_ops, inner.chunks.drain(..).collect())
+    };
+
+    // Pass 2: build `slices` sub-recordings with exact D3D12 state preludes.
+    let slices = (work_ops / TARGET_OPS_PER_SLICE).clamp(2, MAX_SLICES);
+    let target = work_ops.div_ceil(slices);
+
+    let mut state = ShadowState::default();
+    let mut parts: Vec<Vec<u64>> = Vec::with_capacity(slices);
+    let mut cur: Vec<u64> = Vec::with_capacity(DEFER_CHUNK);
+    let mut cur_ops = 0usize;
+    let mut ok = true;
+
+    'outer: for chunk in &chunks {
+        let mut i = 0;
+        while i < chunk.len() {
+            let head = chunk[i];
+            let (op, len) = (head & 0xffff, (head >> 16) as usize);
+            let full = &chunk[i..i + 1 + len];
+            let w = &chunk[i + 1..i + 1 + len];
+            i += 1 + len;
+
+            if !state.apply(op, full, w) {
+                ok = false;
+                break 'outer;
+            }
+            cur.extend_from_slice(full);
+            if is_split_work_op(op) {
+                cur_ops += 1;
+                if cur_ops >= target && parts.len() + 1 < slices {
+                    ShadowState::push_cmd(&mut cur, CLOSE, &[]);
+                    parts.push(cur);
+                    cur = Vec::with_capacity(DEFER_CHUNK);
+                    state.emit_prelude(&mut cur);
+                    cur_ops = 0;
+                }
+            }
+        }
+    }
+    if !ok {
+        // Put original chunks back intact and fall back without splitting.
+        held(&rec.inner).chunks.extend(chunks);
+        return vec![rec];
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    give_back(chunks);
+
+    let mut out = Vec::with_capacity(parts.len());
+    for words in parts {
+        let wlen = words.len();
+        let sub = Arc::new(Recording::new(rec.kind));
+        {
+            let mut inner = held(&sub.inner);
+            inner.words = wlen;
+            inner.chunks.push_back(words);
+            inner.handed = 1;
+        }
+        out.push(sub);
+    }
+    THIN_SPLITS[0].fetch_add(1, Relaxed);
+    THIN_SPLITS[1].fetch_add(out.len() as u64, Relaxed);
+    out
+}
+
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out). When [`translate_at_submit`] is active, all recordings in the
 /// submission are scheduled onto [`READY`] together right here so workers
@@ -659,23 +1110,32 @@ fn start() {
 /// descriptors and upload data.
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
     let mut to_schedule: Vec<(usize, Arc<Recording>)> = Vec::new();
-    let recs: Arc<[Arc<Recording>]> = lists
-        .iter()
-        .filter(|l| !l.is_null())
-        .filter_map(|&l| {
-            // SAFETY: the title passes its lists, which nobody records into now.
-            let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
-            front.close();
-            front.submitted = true;
-            let rec = front.recording.clone()?;
-            if front.defer_until_submit
-                && let Some(weight) = rec.mark_ready()
-            {
-                to_schedule.push((weight, rec.clone()));
+    let mut recs: Vec<Arc<Recording>> = Vec::with_capacity(lists.len());
+    let do_split = split_large();
+    for &l in lists {
+        if l.is_null() {
+            continue;
+        }
+        // SAFETY: the title passes its lists, which nobody records into now.
+        let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
+        front.close();
+        front.submitted = true;
+        let Some(rec) = front.recording.clone() else {
+            continue;
+        };
+        if front.defer_until_submit {
+            let parts = if do_split { split_recording(rec) } else { vec![rec] };
+            for part in parts {
+                if let Some(weight) = part.mark_ready() {
+                    to_schedule.push((weight, part.clone()));
+                }
+                recs.push(part);
             }
-            Some(rec)
-        })
-        .collect();
+        } else {
+            recs.push(rec);
+        }
+    }
+    let recs: Arc<[Arc<Recording>]> = recs.into();
     let n = to_schedule.len();
     if n > 0 {
         if n > 1 {
@@ -724,9 +1184,23 @@ pub(crate) fn line(frames: f64) {
         let c: Vec<f64> = THIN_PROF_N.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
         let bind_ms = p[3] + p[4] + p[5] + p[6] + p[7] + p[8];
         let bind_c = c[3] + c[4] + c[5] + c[6] + c[7] + c[8];
+        let max_rec_ms = REC_MAX_US.swap(0, Relaxed) as f64 / 1000.0;
+        let slow2 = REC_SLOW[0].swap(0, Relaxed) as f64 / frames;
+        let slow5 = REC_SLOW[1].swap(0, Relaxed) as f64 / frames;
+        let sp0 = THIN_SPLITS[0].swap(0, Relaxed) as f64 / frames;
+        let sp1 = THIN_SPLITS[1].swap(0, Relaxed) as f64 / frames;
+        let sr = std::mem::take(&mut *held(&REC_MAX_INFO));
+        let ck: Vec<f64> = crate::descriptor::host::LIST_COLD_KIND
+            .iter()
+            .map(|a| a.swap(0, Relaxed) as f64 / frames)
+            .collect();
         tracing::info!(
-            "thin_prof/f (thread-ms / calls): draw={:.1}ms/{:.0} dispatch={:.1}ms/{:.0} indirect={:.1}ms/{:.0} bind={:.1}ms/{:.0} [pipe={:.1} tbl={:.1} vc={:.1} rtv={:.1} bar={:.1} st={:.1}] reset_close={:.1}ms/{:.0} hwrt={:.1}ms/{:.0} other={:.1}ms/{:.0}",
-            p[0], c[0], p[1], c[1], p[2], c[2], bind_ms, bind_c, p[3], p[4], p[5], p[6], p[7], p[8], p[9], c[9], p[10], c[10], p[11], c[11]
+            "thin_prof/f (thread-ms / calls): draw={:.1}ms/{:.0} dispatch={:.1}ms/{:.0} indirect={:.1}ms/{:.0} bind={:.1}ms/{:.0} [pipe={:.1} tbl={:.1} vc={:.1} rtv={:.1} bar={:.1} st={:.1}] reset_close={:.1}ms/{:.0} hwrt={:.1}ms/{:.0} other={:.1}ms/{:.0} | rec_max={:.2}ms[c={} ind={:.1}/{}, drw={:.1}/{}, dsp={:.1}/{}, rc={:.1}, hwrt={:.1}, maxop={:.2}ms/op={}] (>2ms={:.1}/f >5ms={:.1}/f split={:.1}->{:.1}/f) | cold/f(ot={:.0} ob={:.0} pt={:.0} pb={:.0} exact={:.0} ep={:.2} ov={:.2})",
+            p[0], c[0], p[1], c[1], p[2], c[2], bind_ms, bind_c, p[3], p[4], p[5], p[6], p[7], p[8], p[9], c[9], p[10], c[10], p[11], c[11],
+            max_rec_ms, sr.calls, sr.ind_us as f64 / 1000.0, sr.ind_n, sr.drw_us as f64 / 1000.0, sr.drw_n,
+            sr.dsp_us as f64 / 1000.0, sr.dsp_n, sr.rc_us as f64 / 1000.0, sr.hwrt_us as f64 / 1000.0,
+            sr.max_op_us as f64 / 1000.0, sr.max_op, slow2, slow5, sp0, sp1,
+            ck[0], ck[1], ck[2], ck[3], ck[6], ck[4], ck[5]
         );
         crate::draw::prof_line(frames);
     }
@@ -742,6 +1216,59 @@ pub(crate) fn line(frames: f64) {
 /// 9=reset/close, 10=hwrt, 11=other.
 static THIN_PROF: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static THIN_PROF_N: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// Longest single `Recording::run` in this log window (us) and count of runs >= 2 ms / >= 5 ms.
+static REC_MAX_US: AtomicU64 = AtomicU64::new(0);
+static REC_SLOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static THIN_SPLITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static REC_MAX_INFO: Mutex<SlowRec> = Mutex::new(SlowRec::ZERO);
+
+#[derive(Default, Clone, Copy)]
+struct SlowRec {
+    us: u64,
+    calls: u64,
+    ind_us: u64,
+    ind_n: u64,
+    drw_us: u64,
+    drw_n: u64,
+    dsp_us: u64,
+    dsp_n: u64,
+    rc_us: u64,
+    hwrt_us: u64,
+    max_op_us: u64,
+    max_op: u64,
+}
+
+impl SlowRec {
+    const ZERO: Self = Self {
+        us: 0,
+        calls: 0,
+        ind_us: 0,
+        ind_n: 0,
+        drw_us: 0,
+        drw_n: 0,
+        dsp_us: 0,
+        dsp_n: 0,
+        rc_us: 0,
+        hwrt_us: 0,
+        max_op_us: 0,
+        max_op: 0,
+    };
+}
+
+#[derive(Default, Clone, Copy)]
+struct ChunkProf {
+    calls: u64,
+    ind_ns: u64,
+    ind_n: u64,
+    drw_ns: u64,
+    drw_n: u64,
+    dsp_ns: u64,
+    dsp_n: u64,
+    rc_ns: u64,
+    hwrt_ns: u64,
+    max_op_ns: u64,
+    max_op: u64,
+}
 
 #[inline]
 fn prof_bucket(op: u64) -> usize {
@@ -1202,12 +1729,20 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
+#[cfg(test)]
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+    let (calls, closed, _) = translate_prof(list, stream, left);
+    (calls, closed)
+}
+
+fn translate_prof(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, Option<ChunkProf>) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     let prof = crate::asked_for!("VICTORY_PROF_REFRESH");
     let mut local_ns = [0u64; 12];
     let mut local_n = [0u64; 12];
+    let mut max_op_ns = 0u64;
+    let mut max_op = 0u64;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -1321,20 +1856,40 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
         }
         if let Some(t0) = t0 {
+            let ns = t0.elapsed().as_nanos() as u64;
             let b = prof_bucket(op);
-            local_ns[b] += t0.elapsed().as_nanos() as u64;
+            local_ns[b] += ns;
             local_n[b] += 1;
+            if ns > max_op_ns {
+                max_op_ns = ns;
+                max_op = op;
+            }
         }
     }
-    if prof {
+    let cprof = if prof {
         for b in 0..12 {
             if local_n[b] > 0 {
                 THIN_PROF[b].fetch_add(local_ns[b] / 1000, Relaxed);
                 THIN_PROF_N[b].fetch_add(local_n[b], Relaxed);
             }
         }
-    }
-    (calls, closed)
+        Some(ChunkProf {
+            calls,
+            ind_ns: local_ns[2],
+            ind_n: local_n[2],
+            drw_ns: local_ns[0],
+            drw_n: local_n[0],
+            dsp_ns: local_ns[1],
+            dsp_n: local_n[1],
+            rc_ns: local_ns[9],
+            hwrt_ns: local_ns[10],
+            max_op_ns,
+            max_op,
+        })
+    } else {
+        None
+    };
+    (calls, closed, cprof)
 }
 
 /// The table of a list whose calls are written down: that of the others with

@@ -924,11 +924,12 @@ fn runs_most() -> usize {
 }
 
 /// How many presents may be in the line when a present call returns
-/// (`VICTORY_SUBMIT_FRAMES`; 1: the frame before is sent, this one may not be;
-/// 0: both are).
+/// (`VICTORY_SUBMIT_FRAMES`; 2 by default so the title overlaps recording the
+/// next frame while the submit thread finishes the previous one; 1: the frame
+/// before is sent, this one may not be; 0: both are).
 fn frames_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
+    *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(2))
 }
 
 fn number(name: &str) -> Option<usize> {

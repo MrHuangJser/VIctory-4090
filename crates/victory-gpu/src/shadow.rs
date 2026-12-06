@@ -8568,6 +8568,23 @@ static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 /// How often [`LOOSE`] was mutated (window inserted, moved, grown, or evicted).
 static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
 
+/// On x86-64 (TSO), `Weak::upgrade()` executes `lock cmpxchg`, which is already
+/// a full hardware memory barrier draining the store buffer; a compiler fence
+/// suffices to order the subsequent `BUFFERS_CHANGED`/`LOOSE_CHANGED` re-check
+/// without emitting a redundant `mfence` on every `shadow::find` call.
+#[inline]
+fn fence_after_upgrade() {
+    #[cfg(target_arch = "x86_64")]
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+#[inline]
+fn load_changed(counter: &AtomicU64) -> u64 {
+    counter.load(Ordering::Acquire)
+}
+
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
 
@@ -8617,7 +8634,7 @@ static LOOSE_SNAP: Mutex<Option<(u64, Arc<[LooseSnapEntry]>)>> = Mutex::new(None
 /// `snap[idx]` identically to `snap_buf_find`, avoiding binary search,
 /// `FOUND` pollution, and cross-CCD `Arc::downgrade`/`Weak::drop` bounces on
 /// hot ring-buffer heaps.
-const HOT_BUFS: usize = 8;
+const HOT_BUFS: usize = 16;
 const HOT_EMPTY: (u64, u64, u64, usize) = (u64::MAX, 0, 0, 0);
 
 /// Small per-thread MRU of exact validity intervals inside [`TlsLooseSnap::snap`].
@@ -8626,7 +8643,7 @@ const HOT_EMPTY: (u64, u64, u64, usize) = (u64::MAX, 0, 0, 0);
 /// gap of `BUFFERS` and resolve to `snap[idx]` identically to `snap_loose_find`,
 /// eliminating both `BUFFERS`/`LOOSE` binary searches and cross-CCD
 /// `Arc::downgrade`/`Weak::drop` bounces in `FOUND` on hot mesh/placed windows.
-const HOT_LOOSE: usize = 8;
+const HOT_LOOSE: usize = 16;
 
 #[derive(Clone, Copy)]
 struct LooseHot {
@@ -8898,7 +8915,7 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
         Unmade,
         Miss(u64),
     }
-    let bgen = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let bgen = load_changed(&BUFFERS_CHANGED);
     // 1. O(1) hot-interval check inside `TLS_BSNAP` (covers dynamic ring buffers
     //    even when every draw passes a unique offset inside the same heap).
     let hot_res = TLS_BSNAP.with(|cell| {
@@ -8932,8 +8949,8 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
         BufRes::Hit(sg, shadow) => {
             // Whoever takes the map to let a copy go finds it held now, or had
             // counted before: then it is not handed out.
-            std::sync::atomic::fence(Ordering::SeqCst);
-            if BUFFERS_CHANGED.load(Ordering::SeqCst) == sg {
+            fence_after_upgrade();
+            if load_changed(&BUFFERS_CHANGED) == sg {
                 return Some(shadow);
             }
             return None;
@@ -8945,7 +8962,7 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
     // 1.5. O(1) hot-interval check inside `TLS_LSNAP` (covers mesh vertex streams
     //      and placed buffers in 4 MiB loose windows without binary searching
     //      `BUFFERS`/`LOOSE` or bouncing `Arc::downgrade`/`Weak::drop` in `FOUND`).
-    let lgen = LOOSE_CHANGED.load(Ordering::SeqCst);
+    let lgen = load_changed(&LOOSE_CHANGED);
     let unsized_ask = len <= 1;
     let want_any_loose = any && fine() && !unsized_ask;
     let loose_mode = u8::from(unsized_ask) | (u8::from(want_any_loose) << 1);
@@ -8972,9 +8989,9 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
         None
     });
     if let Some(shadow) = hot_loose {
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if BUFFERS_CHANGED.load(Ordering::SeqCst) == snap_bgen
-            && LOOSE_CHANGED.load(Ordering::SeqCst) == lgen
+        fence_after_upgrade();
+        if load_changed(&BUFFERS_CHANGED) == snap_bgen
+            && load_changed(&LOOSE_CHANGED) == lgen
         {
             note_loose_use(&shadow, address, end, unsized_ask);
             return Some(shadow);
@@ -8994,9 +9011,9 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
         }
     });
     if let Some(shadow) = hit {
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if BUFFERS_CHANGED.load(Ordering::SeqCst) == snap_bgen
-            && LOOSE_CHANGED.load(Ordering::SeqCst) == lgen
+        fence_after_upgrade();
+        if load_changed(&BUFFERS_CHANGED) == snap_bgen
+            && load_changed(&LOOSE_CHANGED) == lgen
         {
             note_loose_use(&shadow, address, end, unsized_ask);
             return Some(shadow);
@@ -9032,8 +9049,8 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
     });
     let (snap_bgen, buf_lo, buf_hi) = match bres {
         BufSearch::Hit(sg, shadow) => {
-            std::sync::atomic::fence(Ordering::SeqCst);
-            if BUFFERS_CHANGED.load(Ordering::SeqCst) == sg {
+            fence_after_upgrade();
+            if load_changed(&BUFFERS_CHANGED) == sg {
                 return Some(shadow);
             }
             return None;
@@ -9044,7 +9061,7 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
     // 4. Check lock-free flat RCU snapshot of `LOOSE` and populate `TLS_LSNAP::hot`.
     let lres = TLS_LSNAP.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let cur_lgen = LOOSE_CHANGED.load(Ordering::SeqCst);
+        let cur_lgen = load_changed(&LOOSE_CHANGED);
         let s = match &mut *slot {
             Some(s) if s.lgen == cur_lgen => s,
             slot => {
@@ -9084,9 +9101,9 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
         s.snap[idx].shadow.upgrade().map(|sh| (s.lgen, sh, cached_hot))
     });
     if let Some((snap_lgen, shadow, cached_hot)) = lres {
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if BUFFERS_CHANGED.load(Ordering::SeqCst) == snap_bgen
-            && LOOSE_CHANGED.load(Ordering::SeqCst) == snap_lgen
+        fence_after_upgrade();
+        if load_changed(&BUFFERS_CHANGED) == snap_bgen
+            && load_changed(&LOOSE_CHANGED) == snap_lgen
         {
             note_loose_use(&shadow, address, end, unsized_ask);
             if !cached_hot {
@@ -9128,7 +9145,10 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    if map.remove(&(start, resource)).is_some() {
+        BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -9163,9 +9183,14 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
-        let mut map = buffers();
+        let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+        let mut bumped = false;
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                if !bumped {
+                    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+                    bumped = true;
+                }
                 gone.extend(entry.shadow.take());
             }
         }
@@ -9244,7 +9269,7 @@ pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
 pub(crate) fn peek_overlapping_capped(address: u64, len: u64, limit: usize) -> Option<Vec<Arc<Shadow>>> {
     let end = address.checked_add(len.max(1))?;
     let mut out = Vec::new();
-    let bgen = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let bgen = load_changed(&BUFFERS_CHANGED);
     let b_ok = TLS_BSNAP.with(|cell| {
         let mut slot = cell.borrow_mut();
         let s = match &mut *slot {

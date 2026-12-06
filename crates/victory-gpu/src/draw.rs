@@ -880,9 +880,21 @@ pub(crate) struct State {
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
+    /// `HostList::reset_gen` that [`Self::window`] belongs to, replacing
+    /// per-indirect `list.first_use(WINDOW_USE)` mutex+hash lookups.
+    window_list_gen: u64,
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// `HostList::reset_gen` that [`Self::batch`] belongs to.
+    batch_list_gen: u64,
+    /// `HostList::reset_gen` that [`Self::quiet`] belongs to.
+    quiet_list_gen: u64,
+    /// Per-recording cache `(reset_gen, heaps, gpu)` for [`Self::heap_buffers`]
+    /// and [`Self::heap_strides`], skipping `list.first_use()` mutex+hash on
+    /// every subsequent draw/dispatch/indirect in the same recording.
+    heap_buffers_ready: (u64, [usize; 2], u64),
+    heap_strides_ready: (u64, [usize; 2], u64),
     /// Nothing that writes through shaders, copies or clears was recorded
     /// in this host list since its last full wait ([`quiet_waits`]).
     quiet: bool,
@@ -1157,7 +1169,7 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Passes after which every buffer slot of the heap was looked at again.
-const HEAP_ROUND: u64 = 16;
+const HEAP_ROUND: u64 = 32;
 
 /// The host copy and range the buffer view of each of a heap's slots reads
 /// ([`State::heap_buffers`]), by slot.
@@ -1992,6 +2004,7 @@ impl State {
         crate::descriptor::release_dynamic_batch(&self.dynamic, true);
         self.dynamic.clear();
         self.pipeline = pipeline as usize;
+        self.sample_mask = None;
         self.heaps = [0; 2];
         self.graphics.clear();
         self.compute.clear();
@@ -2014,7 +2027,12 @@ impl State {
         self.stencil = None;
         self.depth_bounds = None;
         self.window = None;
+        self.window_list_gen = 0;
         self.batch = None;
+        self.batch_list_gen = 0;
+        self.quiet_list_gen = 0;
+        self.heap_buffers_ready = (0, [0; 2], 0);
+        self.heap_strides_ready = (0, [0; 2], 0);
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
@@ -2582,11 +2600,9 @@ impl State {
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    ((s.gpu(address) - base) & 15) as u32
-                }),
+                Some(&Root::View(address)) if address != 0 => {
+                    crate::shadow::find(address, 1).map_or(0, |s| (s.offset(address) & 15) as u32)
+                }
                 _ => 0,
             };
         }
@@ -3449,7 +3465,9 @@ impl State {
         } else {
             let prof = crate::asked_for!("VICTORY_PROF_TABLES");
             let ft = prof.then(std::time::Instant::now);
-            let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+            let shadow = address
+                .filter(|&a| a != 0)
+                .and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
             if let Some(t) = ft {
                 ROOTS_PROF[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -3535,7 +3553,11 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        let rgen = list.reset_gen();
+        if self.heap_buffers_ready.0 == rgen && self.heap_buffers_ready.1 == self.heaps {
+            return Some(self.heap_buffers_ready.2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3544,6 +3566,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        self.heap_buffers_ready = (rgen, self.heaps, gpu);
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
@@ -3596,7 +3619,11 @@ impl State {
     /// The GPU address of the bound view heap's stride/kind table without
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
-    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+    fn heap_strides(&mut self, list: &HostList) -> Option<u64> {
+        let rgen = list.reset_gen();
+        if self.heap_strides_ready.0 == rgen && self.heap_strides_ready.1 == self.heaps {
+            return Some(self.heap_strides_ready.2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3605,6 +3632,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        self.heap_strides_ready = (rgen, self.heaps, gpu);
         // Tag bit 1 (distinct from `heap_buffers`'s `| 1` and aligned guest pointers).
         if list.first_use(gpu as usize | 2)
             && let Some(buffer) = host.strides_buffer()
@@ -6367,125 +6395,129 @@ impl State {
                     // nothing changed in the list since. Non-listable views
                     // (CBV/RTAS) are returned directly to skip a second lock.
                     let direct_view = if let Some(words) = record_words {
-                        let outcome = session.stage_listed_with(
-                            words,
-                            index,
-                            &mut retired,
-                            |view, buf_copy, listed, hit| {
-                                if let Some(t) = slot_t {
-                                    let ns = t.elapsed().as_nanos() as u64;
-                                    if hit {
-                                        stage_hit_ns += ns;
-                                    } else {
-                                        stage_cold_ns += ns;
-                                    }
-                                    TABLES_PROF_N[if hit { 4 } else { 5 }]
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-                                let kind = used
-                                    .map(|u| u.kind)
-                                    .or_else(|| is_selected.then_some(listed.kind).flatten());
-                                if let Some(kind) = kind {
-                                    let tested = TESTED_DEPTH.get();
-                                    if kind == ResourceType::Srv
-                                        && listed.is_buffer_srv
-                                        && listed.ready_buf == cur_write_epoch
-                                    {
-                                        if prof {
-                                            TABLES_PROF_N[6].fetch_add(1, Ordering::Relaxed);
-                                        }
-                                    } else if kind == ResourceType::Srv
-                                        && listed.ready.0 == cur_ready_epoch
-                                        && listed.ready.1 == tested.0
-                                    {
-                                        if prof {
-                                            TABLES_PROF_N[6].fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        if listed.ready.2 {
-                                            TESTED_DEPTH.set((tested.0, true));
-                                        }
-                                    } else {
-                                        let (buf_w, img_w) = if !entry_span.is_empty() {
-                                            group.span_uav_writes(entry_span, written)
+                        if let Some((address, size)) = crate::descriptor::constant_from_record(words) {
+                            Some(View::Constant(address, size))
+                        } else {
+                            let outcome = session.stage_listed_with(
+                                words,
+                                index,
+                                &mut retired,
+                                |view, buf_copy, listed, hit| {
+                                    if let Some(t) = slot_t {
+                                        let ns = t.elapsed().as_nanos() as u64;
+                                        if hit {
+                                            stage_hit_ns += ns;
                                         } else {
-                                            (dyn_buf_writes, dyn_img_writes)
-                                        };
-                                        let bw = stores_on && buf_w;
-                                        let iw = img_stores_on && img_w;
-                                        if kind == ResourceType::Uav
-                                            && declare_once
-                                            && listed.ready_uav == (cur_ready_epoch, bw, iw)
+                                            stage_cold_ns += ns;
+                                        }
+                                        TABLES_PROF_N[if hit { 4 } else { 5 }]
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    let kind = used
+                                        .map(|u| u.kind)
+                                        .or_else(|| is_selected.then_some(listed.kind).flatten());
+                                    if let Some(kind) = kind {
+                                        let tested = TESTED_DEPTH.get();
+                                        if kind == ResourceType::Srv
+                                            && listed.is_buffer_srv
+                                            && listed.ready_buf == cur_write_epoch
                                         {
                                             if prof {
                                                 TABLES_PROF_N[6].fetch_add(1, Ordering::Relaxed);
                                             }
-                                        } else {
-                                            let rd_t = prof.then(std::time::Instant::now);
+                                        } else if kind == ResourceType::Srv
+                                            && listed.ready.0 == cur_ready_epoch
+                                            && listed.ready.1 == tested.0
+                                        {
                                             if prof {
-                                                TABLES_PROF_N[7].fetch_add(1, Ordering::Relaxed);
+                                                TABLES_PROF_N[6].fetch_add(1, Ordering::Relaxed);
                                             }
-                                            let _ = crate::residency::take_staging_deferred();
-                                            TESTED_DEPTH.set((tested.0, false));
-                                            readable_listed_uav(list, kind, view, buf_copy, bw, iw);
-                                            cur_ready_epoch = read_ready_epoch();
-                                            cur_write_epoch = list.write_epoch();
-                                            let depth = TESTED_DEPTH.get().1;
-                                            TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                                            let deferred = crate::residency::take_staging_deferred();
-                                            miss_any_deferred |= deferred;
-                                            if !deferred {
-                                                if kind == ResourceType::Srv && listed.is_buffer_srv {
-                                                    listed.ready_buf = cur_write_epoch;
-                                                } else if kind == ResourceType::Srv {
-                                                    listed.ready = (cur_ready_epoch, tested.0, depth);
-                                                } else if kind == ResourceType::Uav && declare_once {
-                                                    listed.ready_uav = (cur_ready_epoch, bw, iw);
+                                            if listed.ready.2 {
+                                                TESTED_DEPTH.set((tested.0, true));
+                                            }
+                                        } else {
+                                            let (buf_w, img_w) = if !entry_span.is_empty() {
+                                                group.span_uav_writes(entry_span, written)
+                                            } else {
+                                                (dyn_buf_writes, dyn_img_writes)
+                                            };
+                                            let bw = stores_on && buf_w;
+                                            let iw = img_stores_on && img_w;
+                                            if kind == ResourceType::Uav
+                                                && declare_once
+                                                && listed.ready_uav == (cur_ready_epoch, bw, iw)
+                                            {
+                                                if prof {
+                                                    TABLES_PROF_N[6].fetch_add(1, Ordering::Relaxed);
+                                                }
+                                            } else {
+                                                let rd_t = prof.then(std::time::Instant::now);
+                                                if prof {
+                                                    TABLES_PROF_N[7].fetch_add(1, Ordering::Relaxed);
+                                                }
+                                                let _ = crate::residency::take_staging_deferred();
+                                                TESTED_DEPTH.set((tested.0, false));
+                                                readable_listed_uav(list, kind, view, buf_copy, bw, iw);
+                                                cur_ready_epoch = read_ready_epoch();
+                                                cur_write_epoch = list.write_epoch();
+                                                let depth = TESTED_DEPTH.get().1;
+                                                TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                                let deferred = crate::residency::take_staging_deferred();
+                                                miss_any_deferred |= deferred;
+                                                if !deferred {
+                                                    if kind == ResourceType::Srv && listed.is_buffer_srv {
+                                                        listed.ready_buf = cur_write_epoch;
+                                                    } else if kind == ResourceType::Srv {
+                                                        listed.ready = (cur_ready_epoch, tested.0, depth);
+                                                    } else if kind == ResourceType::Uav && declare_once {
+                                                        listed.ready_uav = (cur_ready_epoch, bw, iw);
+                                                    }
+                                                }
+                                                if let Some(rt) = rd_t {
+                                                    rd_run_ns += rt.elapsed().as_nanos() as u64;
                                                 }
                                             }
-                                            if let Some(rt) = rd_t {
-                                                rd_run_ns += rt.elapsed().as_nanos() as u64;
+                                        }
+                                    }
+                                    // (Told once per record and frame; with
+                                    // `VICTORY_TABLED_REREAD=1` also of a slot the queue
+                                    // holds again since, or if its host slot was unmade.)
+                                    if let Some(title) = title_first
+                                        && listed.texture
+                                    {
+                                        let key = (u64::from(words[2]) << 32) | u64::from(words[1]);
+                                        let need_mirror = kind.is_some() && !host.is_quick_key(title + k, key);
+                                        if listed.tabled_rec != cur_frame
+                                            || listed.tabled != Some((title + k, kind.is_some()))
+                                            || need_mirror
+                                            || (tabled_reread
+                                                && kind.is_some()
+                                                && host.texture_slot_queued(title + k))
+                                        {
+                                            let tb_t = prof.then(std::time::Instant::now);
+                                            listed.tabled = Some((title + k, kind.is_some()));
+                                            listed.tabled_rec = cur_frame;
+                                            host.texture_slot_tabled(title + k, kind.is_some());
+                                            if need_mirror {
+                                                host.mirror_after(list, title + k, at);
+                                            }
+                                            if let Some(tt) = tb_t {
+                                                tabled_ns += tt.elapsed().as_nanos() as u64;
                                             }
                                         }
                                     }
-                                }
-                                // (Told once per record and frame; with
-                                // `VICTORY_TABLED_REREAD=1` also of a slot the queue
-                                // holds again since, or if its host slot was unmade.)
-                                if let Some(title) = title_first
-                                    && listed.texture
-                                {
-                                    let key = (u64::from(words[2]) << 32) | u64::from(words[1]);
-                                    let need_mirror = kind.is_some() && !host.is_quick_key(title + k, key);
-                                    if listed.tabled_rec != cur_frame
-                                        || listed.tabled != Some((title + k, kind.is_some()))
-                                        || need_mirror
-                                        || (tabled_reread
-                                            && kind.is_some()
-                                            && host.texture_slot_queued(title + k))
-                                    {
-                                        let tb_t = prof.then(std::time::Instant::now);
-                                        listed.tabled = Some((title + k, kind.is_some()));
-                                        listed.tabled_rec = cur_frame;
-                                        host.texture_slot_tabled(title + k, kind.is_some());
-                                        if need_mirror {
-                                            host.mirror_after(list, title + k, at);
-                                        }
-                                        if let Some(tt) = tb_t {
-                                            tabled_ns += tt.elapsed().as_nanos() as u64;
-                                        }
+                                },
+                            );
+                            match outcome {
+                                crate::descriptor::host::ListedOutcome::Hit => {
+                                    if let Some(t) = slot_t {
+                                        listed_ns += t.elapsed().as_nanos() as u64;
                                     }
+                                    continue;
                                 }
-                            },
-                        );
-                        match outcome {
-                            crate::descriptor::host::ListedOutcome::Hit => {
-                                if let Some(t) = slot_t {
-                                    listed_ns += t.elapsed().as_nanos() as u64;
-                                }
-                                continue;
+                                crate::descriptor::host::ListedOutcome::Direct(view) => Some(view),
+                                crate::descriptor::host::ListedOutcome::Empty => None,
                             }
-                            crate::descriptor::host::ListedOutcome::Direct(view) => Some(view),
-                            crate::descriptor::host::ListedOutcome::Empty => None,
                         }
                     } else {
                         crate::descriptor::view(at)
@@ -7098,10 +7130,14 @@ impl State {
     /// or is kept anyway ([`quiet_waits`]).
     pub(crate) fn wait_needed(&mut self, list: &HostList) -> bool {
         const QUIET_USE: usize = usize::MAX - 0x79;
-        if list.first_use(QUIET_USE) {
-            self.quiet = false;
-            self.gfx_dirty = true;
-            self.uav_synced.clear();
+        let rgen = list.reset_gen();
+        if self.quiet_list_gen != rgen {
+            self.quiet_list_gen = rgen;
+            if list.first_use(QUIET_USE) {
+                self.quiet = false;
+                self.gfx_dirty = true;
+                self.uav_synced.clear();
+            }
         }
         let needed = !self.quiet;
         self.quiet = true;
@@ -7127,10 +7163,14 @@ impl State {
         out: &mut [&'a ID3D12Resource],
     ) -> (usize, D3D12_BARRIER_SYNC) {
         const QUIET_USE: usize = usize::MAX - 0x79;
-        if list.first_use(QUIET_USE) {
-            self.quiet = false;
-            self.gfx_dirty = true;
-            self.uav_synced.clear();
+        let rgen = list.reset_gen();
+        if self.quiet_list_gen != rgen {
+            self.quiet_list_gen = rgen;
+            if list.first_use(QUIET_USE) {
+                self.quiet = false;
+                self.gfx_dirty = true;
+                self.uav_synced.clear();
+            }
         }
         let sync_before = if self.gfx_dirty {
             D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY
@@ -7164,7 +7204,12 @@ impl State {
             self.bar.other_work();
         }
         self.window = None;
+        self.window_list_gen = 0;
         self.batch = None;
+        self.batch_list_gen = 0;
+        self.quiet_list_gen = 0;
+        self.heap_buffers_ready = (0, [0; 2], 0);
+        self.heap_strides_ready = (0, [0; 2], 0);
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -7192,8 +7237,12 @@ impl State {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
-        if list.first_use(BATCH_USE) {
-            self.batch = None;
+        let rgen = list.reset_gen();
+        if self.batch_list_gen != rgen {
+            self.batch_list_gen = rgen;
+            if list.first_use(BATCH_USE) {
+                self.batch = None;
+            }
         }
         // A draw after dispatches waits for them.
         if kind != DISPATCH {
@@ -7361,7 +7410,14 @@ impl State {
             && !p.stages.iter().any(|stage| stage.translated().stores);
         // Another host list (a new one after a cut, or this one after its
         // reset) has another scratch buffer, or this one's with old bytes.
-        if !windowed || list.first_use(WINDOW_USE) {
+        let win_gen = list.reset_gen();
+        let new_win_list = if self.window_list_gen != win_gen {
+            self.window_list_gen = win_gen;
+            list.first_use(WINDOW_USE)
+        } else {
+            false
+        };
+        if !windowed || new_win_list {
             self.window = None;
         }
         let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;

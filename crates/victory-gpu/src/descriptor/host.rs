@@ -12207,7 +12207,7 @@ struct ListViews {
     placed_buf_keys: Vec<[u32; 3]>,
     /// Per-recording CPU CBV descriptor cache backed by `[SLOTS .. SLOTS + CBV_SLOTS)`
     /// inside `heap`, avoiding redundant `CreateConstantBufferView` COM calls when
-    /// `constants_held` deduplicates repeated CBVs within the same command list.
+    /// `with_constants_held` deduplicates repeated CBVs within the same command list.
     cbv_next: u32,
     cbv_made: std::collections::HashMap<(u64, u32), u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Cross-list per-thread CPU cache for bounded root SRV/UAV raw buffer views
@@ -12747,10 +12747,9 @@ fn prepare_list_views(
             }
             if !views.placed_buf_keys.is_empty() {
                 // Keep placed-buffer views warm across a 4-frame window so
-                // 2/3-frame ring-buffered descriptors and descriptors rotating
-                // across 8 `THIN` worker threads do not cold-miss every frame
-                // (`a123b`: `pb=18054`), while still bounding `views.made` well
-                // below `ListViews::SLOTS` (131,072).
+                // 2/3-frame ring-buffered descriptors do not cold-miss while
+                // bounding `views.made` and commit memory cleanly (`a143b`
+                // showed 16-frame TTL added +600 MB RAM with zero `pb` drop).
                 let mut i = 0;
                 while i < views.placed_buf_keys.len() {
                     let key = views.placed_buf_keys[i];

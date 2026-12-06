@@ -614,7 +614,7 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
             let mut shaders = p.shaders.clone();
             shaders[ps] = shaders[ps].masked();
             let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
-            Some(Arc::new(make::Pending::new(shaders, graphics)))
+            Some(make::adopt(make::Pending::new(shaders, graphics)))
         })
         .as_ref()?;
     make::made_or_start(masked)
@@ -756,6 +756,14 @@ fn hand_out(
     #[cfg(windows)]
     make::early(&host);
     #[cfg(windows)]
+    let masked = {
+        let slot = OnceLock::new();
+        if let Some(early) = make::early_masked(&host) {
+            let _ = slot.set(Some(early));
+        }
+        slot
+    };
+    #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
     if builder {
@@ -770,7 +778,7 @@ fn hand_out(
         #[cfg(windows)]
         host,
         #[cfg(windows)]
-        masked: OnceLock::new(),
+        masked,
         #[cfg(windows)]
         builder,
         shaders,

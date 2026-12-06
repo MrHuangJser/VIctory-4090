@@ -1903,6 +1903,11 @@ pub(crate) struct HostList {
     /// already deferred remain valid across texture state transitions and
     /// indirect batch opens.
     write_epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic globally-unique token bumped only on [`HostList::new`] and
+    /// [`HostList::reset`], letting `draw::State` skip per-draw `first_use`
+    /// mutex+hash checks for per-recording state (`WINDOW_USE`, `QUIET_USE`,
+    /// `BATCH_USE`, `heap_buffers`, `heap_strides`).
+    reset_gen: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// Whether this recording has any `Step::Placed` copy (`place::HostList::place_constant`).
@@ -5137,13 +5142,13 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
-    /// Scratch memory [`HostList::constants_held`] (and shared [`HostList::fill_scratch`])
+    /// Scratch memory [`HostList::with_constants_held`] (and shared [`HostList::fill_scratch`])
     /// fills since the list last wrote title memory (source, bytes): `(buffer, gpu_va)`.
     /// Deduplicates repeated constant-buffer views within one command list so
     /// `fill()` and `card_steps` copy each unique CBV once instead of per draw.
     filled_held: std::collections::HashMap<(usize, usize), (ID3D12Resource, u64), std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -8673,6 +8678,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                reset_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
@@ -10718,6 +10724,12 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        for &i in &order {
+            let list = lists[i].host();
+            if list.has_coming.load(Ordering::Acquire) {
+                list.take_coming();
+            }
+        }
         late_threads();
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
@@ -11309,6 +11321,11 @@ impl Host {
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         let called = std::time::Instant::now();
+        for &list in runs {
+            if list.has_coming.load(Ordering::Acquire) {
+                list.take_coming();
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // One submission at a time from preparation to copy-back: snapshots
@@ -12785,6 +12802,14 @@ impl Host {
     }
 }
 
+/// Whether `HostList::take_coming` waits at submission (`execute_parts_inner` /
+/// `submit`) instead of blocking `HostList::close` on a `victory-list-*` worker
+/// (`VICTORY_COMING_AT_SUBMIT`, default on; `a143b` measured up to 20.6 ms
+/// blocked inside `Close` waiting on `heap_buffer_pass`).
+fn coming_at_submit() -> bool {
+    crate::toggled!("VICTORY_COMING_AT_SUBMIT")
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -12918,7 +12943,7 @@ impl HostList {
         self.batches_common();
         self.between_common();
         self.card_budget_out();
-        if self.has_coming.load(Ordering::Acquire) {
+        if !coming_at_submit() && self.has_coming.load(Ordering::Acquire) {
             self.take_coming();
         }
         self.deferred().build_summary();
@@ -12981,7 +13006,7 @@ impl HostList {
             .copies
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
         deferred.refreshed_last.clear();
-        deferred.summary = None;
+        deferred.build_summary();
     }
 
     /// A new host list for one of the title's lists (`crate::list::detach`),
@@ -13083,6 +13108,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
+        self.reset_gen.store(next_epoch(), Ordering::Relaxed);
         self.bump_write_epoch();
         self.changed_something();
         self.has_placed.store(false, Ordering::Relaxed);
@@ -13254,6 +13280,12 @@ impl HostList {
     /// Monotonic epoch bumped only on reset or title-memory writes.
     pub(crate) fn write_epoch(&self) -> u64 {
         self.write_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Globally-unique token bumped only on list creation or [`HostList::reset`].
+    #[inline]
+    pub(crate) fn reset_gen(&self) -> u64 {
+        self.reset_gen.load(Ordering::Relaxed)
     }
 
     /// A title call that may record into the list (all but indirect
@@ -14177,9 +14209,12 @@ impl HostList {
         Some(gpu)
     }
 
-    /// Like [`HostList::constants_held`], borrowing the cached `ID3D12Resource`
-    /// directly on `filled_held` hits to avoid cross-thread COM `AddRef`/`Release`
-    /// traffic on repeated table CBVs.
+    /// Scratch memory that holds the `len` bytes of title memory at `src` as
+    /// of the list's submission, for the constant view in `slot` (a title
+    /// heap's address, and the slot): borrows the cached `ID3D12Resource`
+    /// directly on `filled_held` hits and invokes `use_it` before caching on
+    /// misses to eliminate redundant `deferred()` lock acquisitions and COM
+    /// `AddRef`/`Release` pairs on repeated and cold table CBVs.
     pub(crate) fn with_constants_held(
         &self,
         src: *const u8,
@@ -14195,35 +14230,27 @@ impl HostList {
                 return true;
             }
         }
-        if let Some((buffer, gpu)) = self.constants_held(src, len, slot) {
-            use_it(&buffer, gpu);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Scratch memory that holds the `len` bytes of title memory at `src` as
-    /// of the list's submission, for the constant view in `slot` (a title
-    /// heap's address, and the slot): the buffer and the GPU address.
-    pub(crate) fn constants_held(&self, src: *const u8, len: u64, slot: (usize, u32)) -> Option<(ID3D12Resource, u64)> {
-        let key = (src as usize, len as usize);
-        if let Some(hit) = self.deferred().filled_held.get(&key).cloned() {
-            return Some(hit);
-        }
         if card_steps::stage() > 0 && scratch_shared() {
-            let (buffer, gpu, at, to) = self.scratch_alloc_from(&self.shared_scratch, len, true)?;
+            let Some((buffer, gpu, at, to)) = self.scratch_alloc_from(&self.shared_scratch, len, true) else {
+                return false;
+            };
             let buffer = buffer.expect("need_buffer");
+            use_it(&buffer, gpu);
             let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
             let mut deferred = self.deferred();
-            deferred.copies.push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
+            deferred
+                .copies
+                .push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
             deferred.filled.insert(key, gpu);
-            deferred.filled_held.insert(key, (buffer.clone(), gpu));
-            return Some((buffer, gpu));
+            deferred.filled_held.insert(key, (buffer, gpu));
+            return true;
         }
-        let (buffer, gpu, to) = self.scratch_held(len)?;
+        let Some((buffer, gpu, to)) = self.scratch_held(len) else {
+            return false;
+        };
+        use_it(&buffer, gpu);
         self.defer_constants(to, src, len as usize, slot);
-        Some((buffer, gpu))
+        true
     }
 
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
@@ -15109,7 +15136,10 @@ impl HostList {
 
     /// Runs `f` against this list's `used` set under one uncontended per-list lock.
     #[cfg(not(feature = "diagnostics"))]
-    pub(crate) fn all_used(&self, f: impl FnOnce(&std::collections::HashSet<usize>) -> bool) -> bool {
+    pub(crate) fn all_used(
+        &self,
+        f: impl FnOnce(&std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>) -> bool,
+    ) -> bool {
         f(&self.deferred().textures)
     }
 

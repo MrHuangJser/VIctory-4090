@@ -1735,6 +1735,20 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
+/// Fast-path decoder for inline `CONSTANT` descriptor records (`[VIEW_TAG, i, generation]`)
+/// so `draw::State::bind_tables` handles CBVs directly without probing `ListViews::made`
+/// or calling `with_view_at`.
+#[inline]
+pub(crate) fn constant_from_record(words: [u32; 3]) -> Option<(u64, u32)> {
+    if words[0] != VIEW_TAG || (words[2] >> KIND_SHIFT) != CONSTANT {
+        return None;
+    }
+    let payload = payload(words[1], words[2]);
+    let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
+    let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
+    Some((payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size))
+}
+
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];

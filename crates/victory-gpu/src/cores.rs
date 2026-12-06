@@ -215,6 +215,13 @@ static SUBMIT_SET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 static SUBMIT_MASK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Worker CPU sets on the non-title CCD (excluding `victory-submit`'s dedicated core).
 static OFF_TITLE_SETS: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
+/// Hard affinity mask covering all cores except `victory-submit`'s dedicated core
+/// (`title_mask | workers_mask` = `0xfff3ff` on 7900X3D), paired with all 22
+/// non-submit CPU set IDs and worker-CCD logical processor indices (physical
+/// cores first) so `victory-list-*` can softly prefer CCD1 via
+/// `SetThreadIdealProcessor` while freely spilling onto idle V-Cache cores
+/// without ever touching `victory-submit`'s physical core.
+static ALL_BUT_SUBMIT: std::sync::OnceLock<(Vec<u32>, usize, Vec<u8>)> = std::sync::OnceLock::new();
 /// Default CPU sets actually given to the process (for tests).
 static PROCESS_SETS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
 
@@ -264,6 +271,30 @@ pub(crate) fn place_process() {
                 if let Some((proc_sets, title_mask, sub_id, sub_mask, workers_sets, workers_mask)) = plan {
                     // SAFETY: our own process and a list of the system's own set ids.
                     if unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), proc_sets.as_ptr(), proc_sets.len() as u32) } != 0 {
+                        let mut all_sets = Vec::with_capacity(proc_sets.len() + workers_sets.len());
+                        all_sets.extend_from_slice(&proc_sets);
+                        all_sets.extend_from_slice(&workers_sets);
+                        // Order worker-CCD logical processors with primary (even)
+                        // physical cores first, then SMT siblings, for ideal-processor hints.
+                        let mut worker_lps: Vec<(u8, u8)> = sets
+                            .iter()
+                            .filter(|s| workers_sets.contains(&s.0))
+                            .map(|s| (s.3, s.2))
+                            .collect();
+                        worker_lps.sort_unstable();
+                        let mut primary = Vec::new();
+                        let mut smt = Vec::new();
+                        let mut seen_core = u8::MAX;
+                        for (core, lp) in worker_lps {
+                            if core != seen_core {
+                                primary.push(lp);
+                                seen_core = core;
+                            } else {
+                                smt.push(lp);
+                            }
+                        }
+                        primary.extend(smt);
+                        let _ = ALL_BUT_SUBMIT.set((all_sets, title_mask | workers_mask, primary));
                         let _ = PROCESS_SETS.set(proc_sets);
                         let _ = OFF_TITLE_SETS.set((workers_sets, workers_mask));
                         SUBMIT_SET.store(sub_id, std::sync::atomic::Ordering::Release);
@@ -672,29 +703,71 @@ fn list_on_other_ccd() -> bool {
     })
 }
 
+/// Opt-in soft-CCD1 placement for `victory-list-*` (`VICTORY_LIST_SOFT_CCD=1`,
+/// default off: hard CCD1 isolation in `VcacheSubmit` avoids stealing V-Cache
+/// cores from `victory-wide`, measured `a143b`).
+fn list_soft_ccd() -> bool {
+    crate::asked_for!("VICTORY_LIST_SOFT_CCD")
+}
+
 /// Priority and core selection for command-list translators (`victory-list-*`).
 /// When placed on one V-Cache CCD, inherits its CPU sets and yields via `BELOW_NORMAL`,
 /// unless `VICTORY_LIST_CCD=other` isolates them onto the other CCD at full priority.
 pub(crate) fn keep_list_worker(what: &str) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadAffinityMask, SetThreadIdealProcessor, SetThreadPriority,
+        SetThreadSelectedCpuSets, THREAD_PRIORITY_NORMAL,
+    };
     let isolated_other = list_on_other_ccd() && placed().is_some() && OFF_TITLE_SETS.get().is_none();
-    if isolated_other {
+    let soft_vcache_list = off_title_ccd_mode() == OffTitleCcd::VcacheSubmit
+        && list_soft_ccd()
+        && ALL_BUT_SUBMIT.get().is_some();
+    if soft_vcache_list
+        && let Some((all_sets, mask, worker_lps)) = ALL_BUT_SUBMIT.get()
+    {
+        // Note: on Windows, `SetThreadSelectedCpuSets` and `SetThreadAffinityMask`
+        // intersect as HARD constraints. Pass ALL non-submit CPU sets (22 LPs on
+        // 7900X3D) so the thread can freely spill onto idle CCD0 cores, and use
+        // `SetThreadIdealProcessor` for a true SOFT preference toward CCD1 cores.
+        // SAFETY: our own thread and valid system CPU set ids / bitmask excluding submit core.
+        let _ = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), all_sets.as_ptr(), all_sets.len() as u32) };
+        if *mask != 0 {
+            // SAFETY: our own thread and valid non-submit affinity mask.
+            let _ = unsafe { SetThreadAffinityMask(GetCurrentThread(), *mask) };
+        }
+        if !worker_lps.is_empty() {
+            static NEXT_IDEAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let idx = NEXT_IDEAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let lp = u32::from(worker_lps[idx % worker_lps.len()]);
+            // SAFETY: our own thread and a valid group-0 logical processor index.
+            let _ = unsafe { SetThreadIdealProcessor(GetCurrentThread(), lp) };
+        }
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                what,
+                sets = all_sets.len(),
+                mask = %format!("{mask:#x}"),
+                worker_lps = ?worker_lps,
+                "list translators allowed on all non-submit cores with soft CCD1 ideal-processor hints (VICTORY_LIST_SOFT_CCD=1)"
+            );
+        }
+    } else if isolated_other {
         keep_off_the_frames_cores(what);
     } else {
         select_fast_cores(what, 3);
     }
     let env = std::env::var("VICTORY_LIST_PRIORITY").ok();
-    // Only demote list translators to BELOW_NORMAL when they share the title's
-    // V-Cache CCD; when isolated onto the worker CCD (`OFF_TITLE_SETS` or
-    // `VICTORY_LIST_CCD=other`), they are on the critical path of feeding the
-    // GPU (`a124b` 163 ms / 74% GPU util vs `a127a`/`a129a` starved at NORMAL)
-    // and must keep full helper priority (+1).
+    // When spilling onto CCD0 under `soft_vcache_list`, run at NORMAL (0) unless
+    // explicitly overridden so `victory-wide`/`victory-land` (+1), `victory-send` (+1),
+    // and `victory-ask` (+2) always preempt list workers cleanly.
     let shares_title_ccd =
         PLACED.load(std::sync::atomic::Ordering::Acquire) && OFF_TITLE_SETS.get().is_none() && !isolated_other;
-    if let Some(priority) = list_priority_for(shares_title_ccd, env.as_deref(), helper_priority()) {
+    let default_prio = if soft_vcache_list { Some(THREAD_PRIORITY_NORMAL) } else { helper_priority() };
+    if let Some(priority) = list_priority_for(shares_title_ccd, env.as_deref(), default_prio) {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
-        tracing::debug!(what, priority, set, isolated_other, "list translator priority (VICTORY_LIST_PRIORITY)");
+        tracing::debug!(what, priority, set, isolated_other, soft_vcache_list, "list translator priority (VICTORY_LIST_PRIORITY)");
     }
 }
 
