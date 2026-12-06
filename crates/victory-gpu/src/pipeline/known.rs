@@ -36,6 +36,10 @@ const PIPELINES: &str = "known-pipelines.bin";
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+/// Bit 7 of a shader's stage byte in `known-pipelines.bin`: this shader is the
+/// sample-masked (`-mask`) variant (`Shader::masked`). `known-shaders.bin`
+/// stores raw containers shared by both variants and leaves this bit clear.
+const MASKED_BIT: u8 = 0x80;
 
 /// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
 fn on() -> bool {
@@ -87,7 +91,7 @@ impl Book {
         for s in shaders {
             let hash = *blake3::hash(&s.container).as_bytes();
             let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
-            entry.push(stage);
+            entry.push(if s.masked { stage | MASKED_BIT } else { stage });
             entry.extend(hash);
             if self.shaders.insert(hash) {
                 let new = &mut self.new[0];
@@ -268,6 +272,135 @@ pub fn count(dir: &Path) -> usize {
     n
 }
 
+/// Derives and appends missing sample-masked (`-mask`) pipeline records to
+/// `known-pipelines.bin` for any key listed in `early-pipelines.txt` whose
+/// unmasked pixel-bearing counterpart is already known.
+///
+/// Older runs only recorded unmasked pipelines in `known-pipelines.bin`, so
+/// `victory preload` / `warm --used` skipped every `-mask` key in
+/// `early-pipelines.txt` and left ~268 masked pixel shaders and ~400 masked
+/// mesh PSOs to translate/compile live at world entry. Running this before
+/// `warm::run` and `warm::into_library` lets preload warm them immediately
+/// without waiting for another gameplay run.
+pub fn record_early_masked(dir: &Path) -> usize {
+    let Ok(early_text) = std::fs::read_to_string(dir.join("early-pipelines.txt")) else {
+        return 0;
+    };
+    let mut early: HashSet<[u8; 16]> = HashSet::new();
+    for line in early_text.lines() {
+        let key = line.trim();
+        if key.len() == 32 && let Some(id) = parse_key16(key) {
+            early.insert(id);
+        }
+    }
+    if early.is_empty() {
+        return 0;
+    }
+    let mut existing: HashSet<[u8; 16]> = HashSet::new();
+    let mut candidates: Vec<Vec<u8>> = Vec::new();
+    if walk_pipelines(dir, |_, bytes| {
+        if let Some(id) = bytes.first_chunk::<16>().copied() {
+            existing.insert(id);
+            // Only unmasked records with at least one pixel shader can derive a -mask twin.
+            if entry_has_unmasked_pixel(bytes) {
+                candidates.push(bytes.to_vec());
+            }
+        }
+    })
+    .is_err()
+    {
+        return 0;
+    }
+    let mut to_append = Vec::new();
+    let mut added = 0usize;
+    for entry in candidates {
+        let Some((masked_id, ps_offset)) = derive_masked_entry(&entry) else {
+            continue;
+        };
+        if !early.contains(&masked_id) || !existing.insert(masked_id) {
+            continue;
+        }
+        let mut masked_entry = entry;
+        masked_entry[..16].copy_from_slice(&masked_id);
+        masked_entry[ps_offset] |= MASKED_BIT;
+        to_append.extend((masked_entry.len() as u32).to_le_bytes());
+        to_append.extend(&masked_entry);
+        added += 1;
+    }
+    if !to_append.is_empty()
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(PIPELINES))
+        && f.write_all(&to_append).is_err()
+    {
+        return 0;
+    }
+    added
+}
+
+fn parse_key16(hex: &str) -> Option<[u8; 16]> {
+    let mut out = [0u8; 16];
+    for (at, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * at..2 * at + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn entry_has_unmasked_pixel(entry: &[u8]) -> bool {
+    let Some(&count) = entry.get(16) else { return false };
+    let mut has_pixel = false;
+    for i in 0..usize::from(count) {
+        let Some(&stage_byte) = entry.get(17 + i * 33) else { return false };
+        if (stage_byte & MASKED_BIT) != 0 {
+            return false;
+        }
+        if STAGES.get(usize::from(stage_byte)) == Some(&"pixel") {
+            has_pixel = true;
+        }
+    }
+    has_pixel
+}
+
+/// Computes the exact `Pending::new` / `early_masked` 16-byte key for the
+/// sample-masked twin of an unmasked `known-pipelines.bin` entry, returning
+/// `(masked_id, byte_offset_of_pixel_stage_byte)`.
+fn derive_masked_entry(entry: &[u8]) -> Option<([u8; 16], usize)> {
+    let &count = entry.get(16)?;
+    let count = usize::from(count);
+    let mut ps_idx = None;
+    let mut h = blake3::Hasher::new();
+    for i in 0..count {
+        let off = 17 + i * 33;
+        let head = entry.get(off..off + 33)?;
+        let stage_byte = head[0];
+        if (stage_byte & MASKED_BIT) != 0 {
+            return None;
+        }
+        let stage_name = *STAGES.get(usize::from(stage_byte))?;
+        h.update(stage_name.as_bytes());
+        // `Shader::hash` is the first 16 lowercase hex chars of blake3(container),
+        // i.e. the first 8 bytes of the stored 32-byte container hash.
+        let mut hex16 = [0u8; 16];
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for (j, &b) in head[1..9].iter().enumerate() {
+            hex16[2 * j] = HEX[usize::from(b >> 4)];
+            hex16[2 * j + 1] = HEX[usize::from(b & 0x0f)];
+        }
+        h.update(&hex16);
+        if ps_idx.is_none() && stage_name == "pixel" {
+            ps_idx = Some(i);
+            h.update(b"-mask");
+        }
+    }
+    let ps_idx = ps_idx?;
+    let g_off = 17 + count * 33;
+    let &has_graphics = entry.get(g_off)?;
+    if has_graphics != 0 {
+        let g = GraphicsState::get(entry.get(g_off + 1..)?)?;
+        h.update(g.describe().as_bytes());
+    }
+    let id: [u8; 16] = h.finalize().as_bytes()[..16].try_into().ok()?;
+    Some((id, 17 + ps_idx * 33))
+}
+
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
     let mut all = Vec::new();
@@ -382,9 +515,12 @@ fn parse(
     for _ in 0..count {
         let (head, after) = rest.split_first_chunk::<33>()?;
         rest = after;
+        let masked = (head[0] & MASKED_BIT) != 0;
+        let stage = STAGES.get(usize::from(head[0] & !MASKED_BIT))?;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        let s = super::shader(stage, &read(&hash)?);
+        shaders.push(if masked { s.masked() } else { s });
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {

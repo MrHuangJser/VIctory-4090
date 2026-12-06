@@ -355,6 +355,10 @@ impl Pending {
         &self.key
     }
 
+    pub(super) fn shaders(&self) -> &[Arc<Shader>] {
+        &self.shaders
+    }
+
     /// Whether it goes to the screen list and waits up to the screen's
     /// budget.
     fn waits_as_screen(&self) -> bool {

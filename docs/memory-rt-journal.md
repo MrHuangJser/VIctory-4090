@@ -1609,6 +1609,36 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - `cargo xtask policy --staged`: **PASS (0 violations)**; `git diff Cargo.lock` empty.
 - Note: live release binary overwrite (`target\release\victory.exe`) was deferred because the user had the GUI launcher + `preload` actively running; once closed, rebuild `cargo build --release --locked -p victory` to pick up the slimmed defaults and semantic cache keys.
 
+---
+
+## 2026-12-06 — Fix Sample-Masked (`-mask`) Pipeline Preload Gap (`known.rs` / `pipeline.rs` / `warm.rs`)
+
+### 1. Root Cause
+- Auditing CLI `victory warm --used` vs GUI `victory preload` (`apps/victory/src/main.rs::Command::Preload`) plus live world-entry shader logs revealed two distinct gaps:
+  1. `victory warm --used` only ran Step 2 (`warm::run` driver PSO cache), skipping Step 1 (`translate::precompile`) and Step 3 (`warm::into_library` writing `host-pipelines.bin`).
+  2. Even full GUI `victory preload` missed all sample-masked (`-mask`) mesh/pixel pipelines: `pipeline::hand_out` and `pipeline::host_pipeline_masked` never called `known::note` for masked `Pending` variants, and `known-pipelines.bin` had no bit to encode `Shader::masked`. As a result, **406** masked keys recorded in `early-pipelines.txt` (backed by **268** `-mask` pixel shaders) were absent from `known-pipelines.bin`, so `preload` skipped them and the title translated them live on world entry (up to `311 ms` per shader).
+
+### 2. Changes
+- **`crates/victory-gpu/src/pipeline/known.rs`**:
+  - Added backward-compatible `MASKED_BIT = 0x80` on the per-shader `stage` byte inside `known-pipelines.bin` (`known-shaders.bin` keeps the unmasked container stage index `0..7` since raw containers are shared).
+  - Updated `parse()` to restore `Shader::masked()` whenever `MASKED_BIT` is set.
+  - Added `record_early_masked(dir)` which derives and appends any missing `-mask` records to `known-pipelines.bin` directly from existing unmasked pixel-bearing entries whose masked `Pending` key appears in `early-pipelines.txt` (idempotent, zero re-run needed).
+- **`crates/victory-gpu/src/pipeline/make.rs` & `crates/victory-gpu/src/pipeline.rs`**:
+  - Exposed `Pending::shaders(&self)` and called `known::note` when creating masked pipelines in both `hand_out` (`make::early_masked`) and `host_pipeline_masked`.
+- **`apps/victory/src/warm.rs`**:
+  - Invoked `known::record_early_masked(&dir)` at the start of both `warm::run` and `warm::into_library`.
+- **`crates/victory-gpu/src/pipeline/known/tests.rs`**:
+  - Added `masked_pipelines_round_trip_and_backfill_from_early_list`.
+
+### 3. Verification
+- `cargo test -p victory-gpu --lib pipeline::known --locked`: **6 passed, 0 failed**.
+- Full 3-stage `victory preload --config <toml> --jobs 16`:
+  - Stage 1 (`precompile`): `25,790` shaders cached in `64 s`.
+  - Stage 2 (`warm --used`): **`backfilled 406 sample-masked early pipelines into known-pipelines.bin`**, warmed all `2,166` remaining early pipelines in `31 s` (`0` refused, `0` crashes).
+  - Stage 3 (`into_library`): `6,864` of `8,517` early+slow pipelines written to `host-pipelines.bin` (`1,014 MB`) in `203 s`.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` & `--all-features`: **PASS (0 warnings)**.
+- `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
 
 
 

@@ -104,6 +104,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let began = Instant::now();
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let masked_added = known::record_early_masked(&dir);
+    if masked_added > 0 {
+        println!("backfilled {masked_added} sample-masked early pipelines into known-pipelines.bin");
+    }
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     // The driver keeps what is made here by program path and card: made by
     // another copy of this program, or on the other card of a PC with two, a
@@ -358,6 +362,10 @@ fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
 pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
+    let masked_added = known::record_early_masked(&dir);
+    if masked_added > 0 {
+        println!("backfilled {masked_added} sample-masked early pipelines into known-pipelines.bin");
+    }
     known::use_library(cfg.cache_subdir("shaders")?);
     let keys = known::keys(&dir);
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();

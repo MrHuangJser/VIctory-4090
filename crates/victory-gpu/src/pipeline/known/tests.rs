@@ -145,3 +145,44 @@ fn a_torn_end_is_cut_before_anything_is_added() {
     assert_eq!(walk_shaders(&dir, |_, _, _, _| ()), 37 + 12);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn masked_pipelines_round_trip_and_backfill_from_early_list() {
+    let dir = scratch("masked-backfill");
+    let mesh = super::super::shader("mesh", b"fake mesh container");
+    let pixel = super::super::shader("pixel", b"fake pixel container");
+    let g = GraphicsState { sample_mask: 0xffff_ffff, ..Default::default() };
+    let unmasked = super::super::make::Pending::new(vec![mesh.clone(), pixel.clone()], Some(Box::new(g.clone())));
+    let masked = super::super::make::Pending::new(vec![mesh.clone(), pixel.masked()], Some(Box::new(g.clone())));
+    assert_ne!(unmasked.key(), masked.key());
+
+    // Write only the unmasked pipeline into known-pipelines.bin (simulating legacy runs).
+    let mut gbytes = Vec::new();
+    g.put(&mut gbytes);
+    let mut book = Book::new(dir.clone());
+    book.read(HashSet::new(), HashSet::new());
+    let unmasked_id = parse_key16(unmasked.key()).unwrap();
+    book.note(unmasked_id, &[mesh.clone(), pixel.clone()], Some(&gbytes));
+    flush(&Mutex::new(book));
+    assert_eq!(count(&dir), 1);
+
+    // Put the masked key in early-pipelines.txt, backfill, and confirm idempotency.
+    std::fs::write(dir.join("early-pipelines.txt"), format!("{}\n", masked.key())).unwrap();
+    assert_eq!(record_early_masked(&dir), 1);
+    assert_eq!(record_early_masked(&dir), 0);
+    assert_eq!(count(&dir), 2);
+    assert!(keys(&dir).iter().any(|k| k == masked.key()));
+
+    // Recipes for the masked key must restore `masked == true` on the pixel shader only.
+    let wanted: HashSet<String> = [masked.key().to_owned()].into_iter().collect();
+    let recs = recipes(&dir, &wanted);
+    assert_eq!(recs.len(), 1);
+    let (rec_shaders, rec_g) = &recs[0];
+    assert_eq!(rec_shaders.len(), 2);
+    assert_eq!(rec_shaders[0].stage, "mesh");
+    assert!(!rec_shaders[0].masked);
+    assert_eq!(rec_shaders[1].stage, "pixel");
+    assert!(rec_shaders[1].masked);
+    assert_eq!(rec_g.as_ref().unwrap().describe(), g.describe());
+    let _ = std::fs::remove_dir_all(&dir);
+}
