@@ -1222,6 +1222,46 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - **Dual Visual QA (`a147b`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across storyboard and `peak1`–`peak3` (`0` character NaN blotches, `0` foliage dropouts, `0` white clay models, `0` buffer/mesh corruption, `0` errors).
 - **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu` PASS, `cargo xtask policy --staged` PASS.
 
+---
+
+## 2026-12-06 — `CPU-12F`: CCD1 Physical-Core Pinning (Defeating X3D Core Parking), Zero-Splice `ComingBundle`, Async Present Handoff & `1 MiB` Ahead Gap
+
+### 1. Root-Cause Findings (`a148e`–`a148i` Controlled A/B & Opening Marina Recording)
+- Enabling opening-marina-to-walk 60 fps direct-GPU NVENC recording (`run_bench.ps1` starting at TLAS-first marina entry) and `VICTORY_PROF_REFRESH=1` (`ASK_WAIT_PROF` / `JOB_GAP_PROF`) exposed two major CPU scheduling/synchronization bottlenecks and caught one correctness regression before commit:
+  1. **AMD 3D V-Cache (`amd3dvcacheSvc`) CCD1 core parking (`a148g`)**: under Windows 11 Balanced power plan + Game Mode, when the title window held foreground focus, Windows parked 4 of 6 CCD1 physical cores (`C16..C23 = 0%`). Because all ~18 CCD1 worker threads (`victory-list-*`, `victory-heap-textures`, `uploads ahead`, `victory-aside`, `victory-pipelines-*`) shared the wide CCD1 mask (`0xfff000`), Windows crushed them onto the two unparked physical cores (`C12..C15`), collapsing walk FPS to `15.37` (`cpu_submit = 34.67 ms`, `1,006` total rendered frames) and leaving marina shoreline trees as white clay at `t=1.9 s`. Hard-pinning `victory-list-0..5` one-per-physical-core from highest core down (`C22..C12`, `wrap=false` so `list-6..7` float across `0xfff000`) and round-robin pinning background CCD1 workers (`keep_off_the_frames_cores`) forces Windows to immediately unpark all 6 CCD1 physical cores (`C0..C23` all active) with no OS service or power-plan changes.
+  2. **Synchronous `Coming` splice/clone overhead on `victory-submit` (`gap[com]`)**: `take_coming()` spliced ~10,725 `Coming` copy records into `Deferred::copies`, cloned 10,725 `Arc<Shadow>` handles, and rebuilt `DeferredSummary` synchronously on `victory-submit` (`gap[com] = 3.52 ms`, merge `m = 1.1–1.4 ms`). Holding `coming_bundle: Option<(usize, Arc<ComingBundle>)>` at its exact insertion point `at` eliminated the splice/clone work (`gap[com] m = 0.00 ms`, total `gap[com] = 0.20–0.51 ms`).
+  3. **1-frame foliage dropout caught by Dual Visual QA (`a148e`) and fixed (`a148f`+)**: `CanopyScan` (`peak1 = 12.98` at `t=6.48 s`) + ROI peak inspection caught a 1-frame tree dropout because `card_steps::does_of` omitted `Does::Refresh` for `coming_bundle` when `has_copy == true`, causing `elsewhere()` to miss bindless shadows aliasing GPU-taken `Step::Copy` destinations. Iterating `Deferred::copies` with exact `(at, cb)` split in `card_steps::does_of`, `copy_spans`, `run_deferred`, `refresh_front`, and `refresh_ahead`, plus capturing `texture.state`/`overlay.state` synchronously on `victory-submit` before `publish_present`, eliminated the dropout (`canopy_ge_10 = 0` across `a148f`–`a148i`).
+  4. **Eliminated hypotheses**: `32 MiB` `ahead_gap` (`a148b`), `12` thin threads (`a148b`), `SharedPlacedBufCache` (`a148b`), moving `aside`/`views` onto CCD0 (`a148d`), and wrapping `list-6..7` onto pinned cores rather than floating (`a148h` vs `a148i`).
+
+### 2. Implemented Changes
+- **`crates/victory-gpu/src/cores.rs`**:
+  - Added `VICTORY_CCD1_CORE_PIN=1` (default ON under `OffTitleCcd`): builds `WORKER_CORES` (per-physical-core `(cpu_set_ids, lp_bitmask)` buckets on CCD1, ordered highest physical core down). Pins `victory-list-0..5` one-per-physical-core (`wrap=false`, leaving `list-6..7` floating across full CCD1) and pins background workers (`keep_off_the_frames_cores`) round-robin across `WORKER_CORES` (`wrap=true`).
+- **`crates/victory-gpu/src/host/aside.rs`, `draw.rs`, `host.rs`, `host/cross.rs`, `host/card_steps.rs`**:
+  - Introduced `ComingBundle` stored as `Option<(usize, Arc<ComingBundle>)>` on `Deferred` with exact `(at, cb)` split traversal across `card_steps::does_of`, `copy_spans`, `run_deferred`, `refresh_front`, and `refresh_ahead`.
+  - Updated `BufferSweep` (`draw.rs`): `VICTORY_HEAP_ROUND = 128`, incremental `by_shadow: ByCopy<ShadowSpan>`, deferred `dirty_bounds` tightening (every 32 passes / `>= 512`), cached `Arc<ComingBundle>`, moved `watch::look_at_holes()` after `told.found()`, and raised `victory-aside` to `THREAD_PRIORITY_ABOVE_NORMAL`.
+- **`crates/victory-gpu/src/host.rs`, `queue/behind.rs`, `screenshot.rs`, `streamline.rs`, `streamline/fsr.rs`**:
+  - Added `VICTORY_ASYNC_PRESENT=1`: offloads steady-state `Job::Present` onto `victory-send` using monotonic `(number, fence)` + `Late::Run` reservation under `host.submitted`, capturing `texture.state` and `overlay.state` synchronously on `victory-submit` before handoff (`gap[pres] = 0.00 ms`, `0` errors).
+  - Added `ASK_WAIT_PROF` (`askw`/`askm`) and `JOB_GAP_PROF` (`gap[com(w+m), cut, pub, pres, sig]`) under `VICTORY_PROF_REFRESH=1`.
+- **`crates/victory-gpu/src/watch.rs`**:
+  - Lowered `VICTORY_AHEAD_GAP_KB` default from `8192` to `1024` (`1 MiB`), reducing `kok` from `3.27–3.34 ms` to `2.84–2.99 ms`.
+- **`crates/victory-gpu/src/descriptor/host.rs`**:
+  - Replaced `[u32; 3]` keys in `ListViews` with compact `u64` `view_key(words)` (`words[2] << 32 | words[1]`).
+
+### 3. Visible Recorded Verification (Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, Marina + 10 s Walk, 60 fps GPU NVENC + HUD)
+| Run | Configuration | Marina `t=1.9 s` | Walk FPS (`min / max`) | `ft_p50 / p95 / p99` (ms) | `cpu_submit` | `gap[com]` (`w+m`) | `gpu_busy` / `util` | `mem_peak` | `rec_frames` | Visual QA |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `a147b` | HEAD (`CPU-12E` baseline) | not rec | `29.59` (`26.4 / 31.0`) | `34.9 / 54.0 / 57.3` | `18.09 ms` | `~3.5 ms` | `21.92` / `63.4%` | `27,341 MB` | `420` (walk) | PASS (`ge10=0`) |
+| `a148e` | `ComingBundle` v1 (missing `does_of`) | not rec | `29.86` (`26.2 / 31.3`) | `33.8 / 49.5 / 51.5` | `18.79 ms` | `1.21 (0.14+1.07)` | `22.20` / `65.6%` | `27,211 MB` | `431` (walk) | **CAUGHT 1-frame tree dropout (`peak1=12.98` @ `6.48 s`)** -> fixed |
+| `a148f` | Fixed `does_of` + `(at, cb)` split | not rec | `27.93` (`24.7 / 29.1`) | `37.5 / 51.4 / 54.4` | `20.90 ms` | **`0.27 (0.27+0.00)`** | `24.78` / `66.3%` | `27,617 MB` | `396` (walk) | PASS (`ge10=0`, `peak1=9.35` gull) |
+| `a148g` | Marina+walk rec ON (exposed CCD1 parking) | WHITE CLAY (`C16..23=0%`) | `15.37` (`13.0 / 17.8`) | `76.8 / 143.7 / 154.8` | `34.67 ms` | `0.78 (0.77+0.00)` | `23.24` / `32.3%` | `26,838 MB` | `1,006` (full) | Exposed `amd3dvcacheSvc` CCD1 parking (`C16..23=0%`) |
+| `a148h` | + `VICTORY_CCD1_CORE_PIN=1` (`wrap=true`) | GREEN (`C0..23` active) | `28.96` (`25.6 / 31.9`) | `35.7 / 51.7 / 56.2` | `20.30 ms` | `0.33–0.51 (m=0.00)` | `21.81` / `61.3%` | `26,807 MB` | **`1,573`** (`+56.4%`) | PASS (`unique=1188`, `max=3.17`, `ge5=0`) |
+| **`a148i`** | **`CPU-12F` final (`wrap=false` for `list-6..7` float)** | **GREEN by `t=0.30 s`** (`C0..23` active) | **`29.43`** (**`27.7`** `/ 31.6`; 2nd half **`29.76`**) | `35.5 / 52.5 / 56.3` | `20.22 ms` | **`0.20–0.31 (m=0.00)`** | **`21.30`** `/ 60.0%` | **`26,388 MB`** (`-953 MB`) | **`1,540`** (`+53.1%`) | **PASS** (`unique=1087`, `ge10=0`, `0` blotches/dropouts/errors) |
+
+- **Dual Visual QA (`a148i`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across opening marina (`0.30 s..11.50 s`, all shoreline trees green and textured, `C0..C23` active), walk storyboard (`33.5 s..44.8 s`), and stationary flicker strip (`0` character NaN blotches, `0` foliage dropouts, `0` white clay models, `0` errors).
+- **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu` PASS, `cargo xtask policy --staged` PASS.
+- **Next milestone (`TEX-1`)**: Parallelize fresh `knew.is_none()` marina texture uploads and eliminate the load-screen `PENDING_TEX_LIST_COUNT >= 4` stall so the opening marina's `35,892` fresh textures (`1,218 MiB`) drain in `~1 s` instead of `5.5 s` on one `BELOW_NORMAL` thread.
+
+
 
 
 

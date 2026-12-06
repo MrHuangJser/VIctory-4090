@@ -369,7 +369,23 @@ fn copied_reads(copies: &[Writer], runs: &[&HostList]) -> Option<Seen> {
     }
     let span = |w: &Writer| w.shadow.as_ref().map_or((0, 0), |s| s.span());
     for list in runs {
-        for step in list.deferred().copies.iter() {
+        let def = list.deferred();
+        if let Some((_, cb)) = &def.coming_bundle {
+            for &(ref shadow, from, to, _) in &cb.spans {
+                for w in copies.iter().filter(|w| meet((w.from, w.to), (from, to))) {
+                    if w.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow)) {
+                        continue;
+                    }
+                    let (start, size) = shadow.span();
+                    return Some(Seen {
+                        host: false,
+                        copy: span(w),
+                        other: (start, size),
+                    });
+                }
+            }
+        }
+        for step in def.copies.iter() {
             match step {
                 Step::Refresh(shadow, at, len) => {
                     for w in copies.iter().filter(|w| meet((w.from, w.to), (*at, *at + *len))) {
@@ -789,7 +805,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
         }
         false
     };
-    let mut push_step = |list_idx: u32, i: usize, step: &Step| {
+    let mut push_step = |does: &mut Vec<Does>, steps: &mut Vec<(u32, u32)>, list_idx: u32, i: usize, step: &Step| {
         does.push(match step {
             &Step::Copy(dst, src, len) => {
                 let src_hit = quick_touches(src, src + len);
@@ -851,13 +867,33 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
             if let Some(indices) = def.non_refresh_fast() {
                 for &idx_u32 in indices {
                     let i = idx_u32 as usize;
-                    push_step(list_idx, i, &def.copies[i]);
+                    push_step(&mut does, &mut steps, list_idx, i, &def.copies[i]);
                 }
                 continue;
             }
         }
-        for (i, step) in def.copies.iter().enumerate() {
-            push_step(list_idx, i, step);
+        if has_copy
+            && let Some((at, cb)) = &def.coming_bundle
+        {
+            let split = (*at).min(def.copies.len());
+            for (i, step) in def.copies[..split].iter().enumerate() {
+                push_step(&mut does, &mut steps, list_idx, i, step);
+            }
+            for &(ref shadow, from, to, _) in &cb.spans {
+                does.push(Does::Refresh {
+                    shadow: Arc::as_ptr(shadow) as usize,
+                    from,
+                    to,
+                });
+                steps.push((list_idx, u32::MAX));
+            }
+            for (i, step) in def.copies[split..].iter().enumerate() {
+                push_step(&mut does, &mut steps, list_idx, split + i, step);
+            }
+        } else {
+            for (i, step) in def.copies.iter().enumerate() {
+                push_step(&mut does, &mut steps, list_idx, i, step);
+            }
         }
     }
     (does, steps)

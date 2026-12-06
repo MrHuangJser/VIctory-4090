@@ -16,15 +16,51 @@ use super::*;
 /// A host copy, and the title memory of it (from, to).
 pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 
+/// Pre-aggregated bindless heap refresh bundle produced on `victory-aside` and
+/// shared via `Arc` so `HostList::take_coming()` attaches all ~10,700 bindless
+/// refreshes in O(1) without splicing `Deferred::copies`, cloning `Arc<Shadow>`s,
+/// or rebuilding `DeferredSummary` on `victory-submit`.
+#[derive(Default)]
+pub(crate) struct ComingBundle {
+    /// Unique `(shadow, from, to, flags)` entries (`flags`: bit 2 = noncarded,
+    /// bit 3 = `asked_ahead`).
+    pub(crate) spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u8)>,
+    /// Pre-filtered `(from, to)` spans of `asked_ahead()` shadows for `ask_first`.
+    pub(crate) ask_ranges: Vec<(usize, usize)>,
+}
+
+impl ComingBundle {
+    pub(crate) fn from_refreshes(refreshes: Vec<Refresh>) -> std::sync::Arc<Self> {
+        let mut spans = Vec::with_capacity(refreshes.len());
+        let mut ask_ranges = Vec::with_capacity(refreshes.len());
+        for (shadow, from_u64, to_u64) in refreshes {
+            let (from, to) = (from_u64 as usize, to_u64 as usize);
+            if from >= to {
+                continue;
+            }
+            let mut f = 0u8;
+            if !shadow.carded() && !shadow.in_place() {
+                f |= 4;
+            }
+            if shadow.asked_ahead() {
+                f |= 8;
+                ask_ranges.push((from, to));
+            }
+            spans.push((shadow, from, to, f));
+        }
+        std::sync::Arc::new(Self { spans, ask_ranges })
+    }
+}
+
 /// What is being found, until it is.
-pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);
+pub(crate) struct Coming(Mutex<Option<std::sync::Arc<ComingBundle>>>, std::sync::Condvar);
 
 /// Since the last frame line: microseconds lists waited at their close (or submission).
 pub(crate) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Coming {
     /// What was found.
-    pub(crate) fn wait(&self) -> Vec<Refresh> {
+    pub(crate) fn wait(&self) -> std::sync::Arc<ComingBundle> {
         let began = std::time::Instant::now();
         let _waiting = crate::timeline::span("a list waits for the heap's views");
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -37,7 +73,7 @@ impl Coming {
         }
     }
 
-    fn found(&self, what: Vec<Refresh>) {
+    fn found(&self, what: std::sync::Arc<ComingBundle>) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
         self.1.notify_all();
     }
@@ -47,22 +83,32 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// `work` begins on the thread for it, one after another; here and now if
 /// there is no such thread.
-pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std::sync::Arc<Coming> {
+pub(crate) fn begin(work: impl FnOnce() -> std::sync::Arc<ComingBundle> + Send + 'static) -> std::sync::Arc<Coming> {
     static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
     let coming = std::sync::Arc::new(Coming(Mutex::new(None), std::sync::Condvar::new()));
     let told = coming.clone();
     let job: Job = Box::new(move || {
         // (However it ends, the list that waits goes on.)
         let _aside = crate::timeline::span("beside: the heap's views");
-        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default();
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+            .unwrap_or_else(|_| std::sync::Arc::new(ComingBundle::default()));
         told.found(found);
+        // Run periodic placeholder-hole probing AFTER waking `victory-submit`
+        // so `VirtualQuery` never sits on `take_coming()`'s critical path.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(crate::watch::look_at_holes));
     });
     let thread = THREAD.get_or_init(|| {
         let (send, jobs) = std::sync::mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("victory-aside".into())
             .spawn(move || {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
                 crate::cores::keep_on_fast_cores("victory-aside");
+                // SAFETY: this thread's own priority; `victory-submit` blocks on
+                // `take_coming()`, so `victory-aside` must preempt list workers.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
                 // (The submitting thread waits for its pass at the lists' close.)
                 let mut priority = crate::cores::Priority::new();
                 jobs.into_iter().for_each(|job| {
@@ -93,12 +139,12 @@ mod tests {
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let coming = begin(move || {
             let _ = wait.recv();
-            Vec::new()
+            std::sync::Arc::new(ComingBundle::default())
         });
         assert!(coming.0.lock().unwrap().is_none());
         go.send(()).unwrap();
-        assert!(coming.wait().is_empty());
-        assert!(begin(|| panic!("a panic of the work")).wait().is_empty());
-        assert!(begin(Vec::new).wait().is_empty());
+        assert!(coming.wait().spans.is_empty());
+        assert!(begin(|| panic!("a panic of the work")).wait().spans.is_empty());
+        assert!(begin(|| std::sync::Arc::new(ComingBundle::default())).wait().spans.is_empty());
     }
 }

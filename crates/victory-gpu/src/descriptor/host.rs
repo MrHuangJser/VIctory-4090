@@ -5339,7 +5339,8 @@ impl HostHeap {
                 self.keep_ref(index, made.kept.as_ref());
                 made.listed
             };
-            if let Some(made) = views.get(&words) {
+            let key = view_key(words);
+            if let Some(made) = views.get(key) {
                 return Some(emit(made, views));
             }
             let view = super::view_at(words[1], words[2])?;
@@ -5386,7 +5387,7 @@ impl HostHeap {
                 listed,
             };
             let result = emit(&entry, views);
-            views.insert(words, entry);
+            views.insert(key, entry);
             Some(result)
         })
     }
@@ -12080,6 +12081,11 @@ static LIST_VIEWS_TEX_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 pub(crate) static LIST_COLD_KIND: [std::sync::atomic::AtomicU64; 7] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
+#[inline]
+fn view_key(words: [u32; 3]) -> u64 {
+    u64::from(words[2]) << 32 | u64::from(words[1])
+}
+
 #[allow(dead_code)]
 pub(crate) fn invalidate_list_views() {
     LIST_VIEWS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -12208,7 +12214,7 @@ struct ListViews {
     step: usize,
     start: usize,
     next: u32,
-    made: std::collections::HashMap<[u32; 3], u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    made: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     entries: Vec<Option<ListView>>,
     /// Recycled `entries` indices freed by [`Self::remove`] so per-frame eviction
     /// of transient placed/exact views keeps `entries` compact and L2-resident
@@ -12216,12 +12222,12 @@ struct ListViews {
     free_entries: Vec<u32>,
     /// Keys in `made` holding an `exact` `Arc<Shadow>`, drained on frame change
     /// in O(exact_views_this_frame) without scanning persistent buffer views.
-    exact_keys: Vec<[u32; 3]>,
+    exact_keys: Vec<u64>,
     /// Keys in `made` holding transient placed-buffer views (`View::Placed`),
     /// pruned on frame rollover when idle (`last_used_frame + 1 < frame`) so
     /// ~18K one-shot ring-buffer views/frame do not accumulate across a 32-frame
     /// epoch and thrash L2/L3 cache (`a116a-cpu7c-xray`: `pb=18234`).
-    placed_buf_keys: Vec<[u32; 3]>,
+    placed_buf_keys: Vec<u64>,
     /// Per-recording CPU CBV descriptor cache backed by `[SLOTS .. SLOTS + CBV_SLOTS)`
     /// inside `heap`, avoiding redundant `CreateConstantBufferView` COM calls when
     /// `with_constants_held` deduplicates repeated CBVs within the same command list.
@@ -12275,19 +12281,19 @@ impl ListViews {
     }
 
     #[inline]
-    fn get(&self, key: &[u32; 3]) -> Option<&ListView> {
-        let &idx = self.made.get(key)?;
+    fn get(&self, key: u64) -> Option<&ListView> {
+        let &idx = self.made.get(&key)?;
         self.entries.get(idx as usize)?.as_ref()
     }
 
     #[inline]
-    fn get_mut(&mut self, key: &[u32; 3]) -> Option<&mut ListView> {
-        let &idx = self.made.get(key)?;
+    fn get_mut(&mut self, key: u64) -> Option<&mut ListView> {
+        let &idx = self.made.get(&key)?;
         self.entries.get_mut(idx as usize)?.as_mut()
     }
 
     #[inline]
-    fn insert(&mut self, key: [u32; 3], val: ListView) -> Option<ListView> {
+    fn insert(&mut self, key: u64, val: ListView) -> Option<ListView> {
         if let Some(&idx) = self.made.get(&key) {
             return self.entries[idx as usize].replace(val);
         }
@@ -12304,8 +12310,8 @@ impl ListViews {
     }
 
     #[inline]
-    fn remove(&mut self, key: &[u32; 3]) -> Option<ListView> {
-        let idx = self.made.remove(key)?;
+    fn remove(&mut self, key: u64) -> Option<ListView> {
+        let idx = self.made.remove(&key)?;
         let old = self.entries.get_mut(idx as usize).and_then(Option::take);
         if old.is_some() {
             self.free_entries.push(idx);
@@ -12348,10 +12354,11 @@ thread_local! {
 /// The view the record `words` names, as this thread made it for `recording`.
 #[allow(dead_code)]
 pub(crate) fn listed_view(_recording: u64, words: [u32; 3]) -> Option<View> {
+    let key = view_key(words);
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref()?;
-        views.get(&words)?.view.as_deref().cloned()
+        views.get(key)?.view.as_deref().cloned()
     })
 }
 
@@ -12363,10 +12370,11 @@ pub(crate) fn with_listed_view<R>(
     words: [u32; 3],
     f: impl FnOnce(&View) -> R,
 ) -> Option<R> {
+    let key = view_key(words);
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref()?;
-        let made = views.get(&words)?;
+        let made = views.get(key)?;
         Some(f(made.view.as_deref()?))
     })
 }
@@ -12392,7 +12400,7 @@ impl ListedLookup<'_> {
         ) -> R,
     ) -> Option<R> {
         let views = self.views.as_mut()?;
-        let made = views.get_mut(&words)?;
+        let made = views.get_mut(view_key(words))?;
         if !made.valid_for(self.frame, self.tex_gen) {
             return None;
         }
@@ -12780,7 +12788,7 @@ fn prepare_list_views(
                 while i < views.exact_keys.len() {
                     let key = views.exact_keys[i];
                     let keep = views
-                        .get(&key)
+                        .get(key)
                         .is_some_and(|v| v.exact && v.last_used_frame + 1 >= frame);
                     if keep {
                         i += 1;
@@ -12789,7 +12797,7 @@ fn prepare_list_views(
                             on_evict();
                             flushed = true;
                         }
-                        views.remove(&key);
+                        views.remove(key);
                         views.exact_keys.swap_remove(i);
                     }
                 }
@@ -12804,7 +12812,7 @@ fn prepare_list_views(
                 while i < views.placed_buf_keys.len() {
                     let key = views.placed_buf_keys[i];
                     let keep = views
-                        .get(&key)
+                        .get(key)
                         .is_some_and(|v| v.last_used_frame + 4 >= frame);
                     if keep {
                         i += 1;
@@ -12813,7 +12821,7 @@ fn prepare_list_views(
                             on_evict();
                             flushed = true;
                         }
-                        views.remove(&key);
+                        views.remove(key);
                         views.placed_buf_keys.swap_remove(i);
                     }
                 }
@@ -12878,11 +12886,12 @@ impl FreshTableSession<'_, '_> {
         let twins = self.batch.host.twins.get(index as usize).is_some();
         let frame = self.batch.frame;
         let tex_gen = self.batch.tex_gen;
+        let key = view_key(words);
         let (heap_start, heap_step) = (views.start, views.step);
         let slot_at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: heap_start + i as usize * heap_step,
         };
-        if let Some(made) = views.get_mut(&words)
+        if let Some(made) = views.get_mut(key)
             && made.valid_for(frame, tex_gen)
         {
             made.last_used_frame = frame;
@@ -13006,7 +13015,7 @@ impl FreshTableSession<'_, '_> {
                 let buf_copy = Some((shadow, start, view_len));
                 on_hit(None, buf_copy.as_ref(), &mut listed, false);
                 let prev = views.insert(
-                    words,
+                    key,
                     ListView {
                         view: None,
                         buf_copy,
@@ -13028,10 +13037,10 @@ impl FreshTableSession<'_, '_> {
                 let prev_placed_buf = prev.as_ref().is_some_and(|old| old.placed_buf);
                 if exact {
                     if !prev_exact {
-                        views.exact_keys.push(words);
+                        views.exact_keys.push(key);
                     }
                 } else if !prev_placed_buf {
-                    views.placed_buf_keys.push(words);
+                    views.placed_buf_keys.push(key);
                 }
                 return ListedOutcome::Hit;
             }
@@ -13139,7 +13148,7 @@ impl FreshTableSession<'_, '_> {
             on_hit(Some(view), buf_copy.as_ref(), &mut listed, false);
             let stored_view = buf_copy.is_none().then(|| Box::new(view.clone()));
             let prev = views.insert(
-                words,
+                key,
                 ListView {
                     view: stored_view,
                     buf_copy,
@@ -13161,10 +13170,10 @@ impl FreshTableSession<'_, '_> {
             let prev_placed_buf = prev.as_ref().is_some_and(|old| old.placed_buf);
             if exact {
                 if !prev_exact {
-                    views.exact_keys.push(words);
+                    views.exact_keys.push(key);
                 }
             } else if is_placed_buf && !prev_placed_buf {
-                views.placed_buf_keys.push(words);
+                views.placed_buf_keys.push(key);
             }
             ListedOutcome::Hit
         }) else {
@@ -13621,8 +13630,8 @@ mod zero_alloc_tests {
         let epoch = (1, 1);
         let mut flushes = 0u32;
         prepare_list_views(&mut views, 1, 32, epoch, || flushes += 1);
-        let k_active = [1, 2, 3];
-        let k_idle = [4, 5, 6];
+        let k_active = view_key([1, 2, 3]);
+        let k_idle = view_key([4, 5, 6]);
         views.insert(k_active, make_exact(32));
         views.insert(k_idle, make_exact(32));
         views.exact_keys.push(k_active);
@@ -13631,16 +13640,16 @@ mod zero_alloc_tests {
         // Next frame (33): both were used at frame 32 (32 + 1 >= 33), so neither is evicted yet.
         prepare_list_views(&mut views, 2, 33, epoch, || flushes += 1);
         assert_eq!(flushes, 1, "only initial epoch setup should flush");
-        assert!(views.get(&k_active).is_some());
-        assert!(views.get(&k_idle).is_some());
-        assert!(views.get(&k_active).unwrap().valid_for(33, 1));
-        views.get_mut(&k_active).unwrap().last_used_frame = 33;
+        assert!(views.get(k_active).is_some());
+        assert!(views.get(k_idle).is_some());
+        assert!(views.get(k_active).unwrap().valid_for(33, 1));
+        views.get_mut(k_active).unwrap().last_used_frame = 33;
 
         // Frame 34: k_active was touched at 33 (kept), k_idle stayed at 32 (evicted).
         prepare_list_views(&mut views, 3, 34, epoch, || flushes += 1);
         assert_eq!(flushes, 2, "evicting an idle exact entry flushes staged copies");
-        assert!(views.get(&k_active).is_some());
-        assert!(views.get(&k_idle).is_none());
+        assert!(views.get(k_active).is_some());
+        assert!(views.get(k_idle).is_none());
         assert_eq!(views.exact_keys, vec![k_active]);
     }
 }

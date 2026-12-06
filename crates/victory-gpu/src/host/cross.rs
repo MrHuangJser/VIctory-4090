@@ -442,7 +442,23 @@ pub(super) fn cut_for_intra_raw(runs: &[&HostList]) -> Option<usize> {
     for (idx, list) in runs.iter().enumerate() {
         let def = list.deferred();
         if idx > 0 && !written.is_empty() {
-            let hit = if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
+            let coming_hit = def.coming_bundle.as_ref().is_some_and(|(_, cb)| {
+                cb.spans.iter().any(|(shadow, from, to, _)| {
+                    if *to <= min_w || *from >= max_w {
+                        return false;
+                    }
+                    let (r_start, r_len) = shadow.span();
+                    let lo = (*from).max(r_start as usize);
+                    let hi = (*to).min((r_start + r_len) as usize);
+                    if lo >= hi {
+                        return false;
+                    }
+                    let r_ptr = Arc::as_ptr(shadow) as usize;
+                    written.iter().any(|&(w_ptr, a, b)| (w_ptr == 0 || w_ptr != r_ptr) && a < hi && b > lo)
+                })
+            });
+            let hit = coming_hit
+                || if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
                 summary.spans.iter().any(|(shadow, from, to, ..)| {
                     if *to <= min_w || *from >= max_w {
                         return false;

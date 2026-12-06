@@ -401,6 +401,12 @@ pub fn mfg_loaded() -> bool {
     MFG_LOADED.load(Acquire)
 }
 
+/// Whether any Streamline/DLSS-G or FSR frame-generation hook is active on the
+/// swap chain (used to keep frame-token sequencing synchronous with Present).
+pub(crate) fn fg_active() -> bool {
+    FG_READY.load(Acquire) || fsr::fg_active() || fsr::ml_active()
+}
+
 /// Streamline's watchdog noticed that the combined diagnostic skipped its present hook.
 static CHECK_PRESENT_MISSING: AtomicBool = AtomicBool::new(false);
 

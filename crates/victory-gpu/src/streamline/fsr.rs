@@ -375,6 +375,11 @@ pub(crate) fn ml_active() -> bool {
     ML_ACTIVE.load(Acquire)
 }
 
+/// Whether the FSR 3 frame-generation swap chain is active.
+pub(crate) fn fg_active() -> bool {
+    SWAP_CHAIN.load(Acquire)
+}
+
 /// `VICTORY_FIDELITYFX_DIR`, or a `fidelityfx` folder beside our exe.
 pub(crate) fn dir_from_env() -> PathBuf {
     match std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()) {

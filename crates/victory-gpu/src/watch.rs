@@ -1213,18 +1213,25 @@ fn can_merge_ask_run(
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
-/// range). Overridable via `VICTORY_AHEAD_GAP_MB` (default 8 MiB; 64 MiB
-/// regressed `asking the write watch` from 3.7 ms to 6.1-7.0 ms in a99a
-/// because larger spans crossed distinct `VirtualAlloc` regions and forced
-/// bisection + wider kernel page walks).
+/// range), whereas bridging multi-MB gaps scans and resets unrelated hot
+/// pages (`a148b`: 32 MiB gap regressed `kok` 3.27 -> 4.66 ms). Overridable
+/// via `VICTORY_AHEAD_GAP_KB` or `VICTORY_AHEAD_GAP_MB` (default 1024 KiB).
 fn ahead_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| {
-        let mb = std::env::var("VICTORY_AHEAD_GAP_MB")
+        if let Some(kb) = std::env::var("VICTORY_AHEAD_GAP_KB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(8);
-        (mb.clamp(0, 512) << 20) / PAGE
+        {
+            return (kb.clamp(0, 512 * 1024) << 10) / PAGE;
+        }
+        if let Some(mb) = std::env::var("VICTORY_AHEAD_GAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            return (mb.clamp(0, 512) << 20) / PAGE;
+        }
+        (1024usize << 10) / PAGE
     })
 }
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).

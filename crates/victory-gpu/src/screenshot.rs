@@ -17,17 +17,31 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 static PENDING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static HAS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Asks for the next presented frame to be saved as a PNG at `path`.
 pub fn request(path: PathBuf) {
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(path);
+    HAS_PENDING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Lock-free check whether any screenshot request is queued.
+pub(crate) fn pending() -> bool {
+    HAS_PENDING.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Where the frame being presented now is to be saved, if a screenshot is
 /// asked for (one per frame).
 pub(crate) fn take() -> Option<PathBuf> {
+    if !HAS_PENDING.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    (!pending.is_empty()).then(|| pending.remove(0))
+    let out = (!pending.is_empty()).then(|| pending.remove(0));
+    if pending.is_empty() {
+        HAS_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    }
+    out
 }
 
 /// Records a copy of subresource `sub` of `texture` (in the copy-source

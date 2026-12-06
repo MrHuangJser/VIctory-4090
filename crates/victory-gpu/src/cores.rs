@@ -215,6 +215,64 @@ static SUBMIT_SET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 static SUBMIT_MASK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Worker CPU sets on the non-title CCD (excluding `victory-submit`'s dedicated core).
 static OFF_TITLE_SETS: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
+/// Per-physical-core `(cpu_set_ids, lp_bitmask)` buckets on the worker CCD,
+/// ordered from highest physical core down to lowest (e.g. Core 11..Core 6 on
+/// 7900X3D) so hard-affinitizing worker threads across distinct physical cores
+/// forces Windows 11 / AMD 3D V-Cache PPM to unpark every CCD1 core instead of
+/// piling all workers onto the 2 unparked cores `C12..C15`.
+static WORKER_CORES: std::sync::OnceLock<Vec<(Vec<u32>, usize)>> = std::sync::OnceLock::new();
+
+fn ccd1_core_pin() -> bool {
+    crate::toggled!("VICTORY_CCD1_CORE_PIN")
+}
+
+/// Pins the calling worker thread to one physical core (both SMT siblings) on
+/// the worker CCD across [`WORKER_CORES`], forcing Windows core parking (AMD
+/// 3D V-Cache PPM) to unpark all CCD1 physical cores while keeping per-thread
+/// TLS caches L2-resident. When `wrap` is `false`, threads beyond
+/// `WORKER_CORES.len()` return `false` so overflow workers (e.g. `list-6..7` on
+/// a 6-core CCD1) float across the full unparked CCD1 instead of doubling up
+/// on the same physical core.
+fn pin_worker_physical_core(
+    what: &str,
+    counter: &std::sync::atomic::AtomicUsize,
+    wrap: bool,
+) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadAffinityMask, SetThreadSelectedCpuSets,
+    };
+    if !ccd1_core_pin() {
+        return false;
+    }
+    let Some(cores) = WORKER_CORES.get() else {
+        return false;
+    };
+    if cores.is_empty() {
+        return false;
+    }
+    let idx = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !wrap && idx >= cores.len() {
+        return false;
+    }
+    let (set_ids, mask) = &cores[idx % cores.len()];
+    // SAFETY: our own thread and valid single-core CPU set IDs / bitmask.
+    let _ = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), set_ids.as_ptr(), set_ids.len() as u32) };
+    if *mask != 0 {
+        // SAFETY: our own thread and valid single-core affinity bitmask.
+        let _ = unsafe { SetThreadAffinityMask(GetCurrentThread(), *mask) };
+    }
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let masks: Vec<String> = cores.iter().map(|(_, m)| format!("{m:#x}")).collect();
+        tracing::info!(
+            what,
+            physical_cores = cores.len(),
+            core_masks = ?masks,
+            "CCD1 physical-core pinning active (VICTORY_CCD1_CORE_PIN=1): unparking all worker-CCD cores"
+        );
+    }
+    true
+}
 /// Hard affinity mask covering all cores except `victory-submit`'s dedicated core
 /// (`title_mask | workers_mask` = `0xfff3ff` on 7900X3D), paired with all 22
 /// non-submit CPU set IDs and worker-CCD logical processor indices (physical
@@ -294,6 +352,20 @@ pub(crate) fn place_process() {
                             }
                         }
                         primary.extend(smt);
+                        let mut worker_cores_map: std::collections::BTreeMap<u8, (Vec<u32>, usize)> =
+                            std::collections::BTreeMap::new();
+                        for s in sets.iter().filter(|s| workers_sets.contains(&s.0)) {
+                            let entry = worker_cores_map.entry(s.3).or_insert_with(|| (Vec::new(), 0usize));
+                            entry.0.push(s.0);
+                            if u32::from(s.2) < usize::BITS {
+                                entry.1 |= 1usize << s.2;
+                            }
+                        }
+                        // Highest physical core first (C22,C23 -> C12,C13 on 7900X3D) so
+                        // cores parked first by AMD 3D V-Cache PPM get workers first.
+                        let worker_cores: Vec<(Vec<u32>, usize)> =
+                            worker_cores_map.into_values().rev().collect();
+                        let _ = WORKER_CORES.set(worker_cores);
                         let _ = ALL_BUT_SUBMIT.set((all_sets, title_mask | workers_mask, primary));
                         let _ = PROCESS_SETS.set(proc_sets);
                         let _ = OFF_TITLE_SETS.set((workers_sets, workers_mask));
@@ -525,6 +597,10 @@ pub(crate) fn keep_off_the_frames_cores(what: &str) {
         GetCurrentThread, SetThreadAffinityMask, SetThreadSelectedCpuSets,
     };
     if let Some((workers, mask)) = OFF_TITLE_SETS.get() {
+        static BG_CORE_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if pin_worker_physical_core(what, &BG_CORE_NEXT, true) {
+            return;
+        }
         // SAFETY: our own thread and valid system CPU set ids / mask on the worker CCD.
         let _ = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), workers.as_ptr(), workers.len() as u32) };
         if *mask != 0 {
@@ -754,6 +830,11 @@ pub(crate) fn keep_list_worker(what: &str) {
         }
     } else if isolated_other {
         keep_off_the_frames_cores(what);
+    } else if OFF_TITLE_SETS.get().is_some() {
+        static LIST_CORE_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if !pin_worker_physical_core(what, &LIST_CORE_NEXT, false) {
+            select_fast_cores(what, 3);
+        }
     } else {
         select_fast_cores(what, 3);
     }

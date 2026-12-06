@@ -1168,8 +1168,31 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Passes after which every buffer slot of the heap was looked at again.
-const HEAP_ROUND: u64 = 32;
+/// Passes after which every buffer slot of the heap was looked at again
+/// (`VICTORY_HEAP_ROUND`, default 128; written/removed slots are always caught
+/// immediately on the next pass via `HostHeap::buffer_changes`).
+const HEAP_ROUND: u64 = 128;
+
+fn heap_round() -> u64 {
+    static ROUND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ROUND.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_ROUND")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(HEAP_ROUND)
+            .clamp(8, 1024)
+    })
+}
+
+/// Aggregated span for one host `Shadow` across all active bindless heap slots
+/// in [`BufferSweep`], maintained incrementally so `heap_buffer_pass` skips
+/// re-hashing all ~94K slots every frame.
+struct ShadowSpan {
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+    from: u64,
+    to: u64,
+    count: u32,
+}
 
 /// The host copy and range the buffer view of each of a heap's slots reads
 /// ([`State::heap_buffers`]), by slot.
@@ -1191,6 +1214,16 @@ impl<T> Default for HeapRanges<T> {
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Incremental per-shadow `(from, to, refcount)` table keyed by `Arc::as_ptr`.
+    by_shadow: crate::host::ByCopy<ShadowSpan>,
+    /// Shadows whose min/max endpoint slot changed/dropped while `count > 0`,
+    /// tightened periodically (every 32 passes) so steady-state frames avoid
+    /// scanning all ~94K `ranges.dense` entries every frame.
+    dirty_bounds: crate::host::ByCopy<()>,
+    /// Cached immutable `ComingBundle` reused across frames when `by_shadow`
+    /// did not add, remove, widen, or tighten any shadow span.
+    cached_bundle: Option<std::sync::Arc<crate::host::aside::ComingBundle>>,
+    bundle_dirty: bool,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
     last_spans: usize,
@@ -1202,27 +1235,36 @@ impl<T> HeapRanges<T> {
         self.dense.clear();
     }
 
-    fn remove(&mut self, slot: usize) {
+    fn remove(&mut self, slot: usize) -> Option<(T, u64, u64)> {
         if slot >= self.index.len() {
-            return;
+            return None;
         }
         let idx = self.index[slot];
         if idx == u32::MAX {
-            return;
+            return None;
         }
         self.index[slot] = u32::MAX;
         let idx = idx as usize;
-        self.dense.swap_remove(idx);
+        let (_, old) = self.dense.swap_remove(idx);
         if let Some((moved_slot, _)) = self.dense.get(idx) {
             self.index[*moved_slot as usize] = idx as u32;
         }
+        Some(old)
     }
 
-    fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
+    fn get(&self, slot: u32) -> Option<&(T, u64, u64)> {
+        let idx = *self.index.get(slot as usize)?;
+        if idx == u32::MAX {
+            None
+        } else {
+            Some(&self.dense[idx as usize].1)
+        }
+    }
+
+    fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) -> Option<(T, u64, u64)> {
         let slot_idx = slot as usize;
         let Some(range) = range else {
-            self.remove(slot_idx);
-            return;
+            return self.remove(slot_idx);
         };
         if slot_idx >= self.index.len() {
             self.index.resize(slot_idx + 1, u32::MAX);
@@ -1231,13 +1273,15 @@ impl<T> HeapRanges<T> {
         if idx == u32::MAX {
             self.index[slot_idx] = self.dense.len() as u32;
             self.dense.push((slot, range));
+            None
         } else {
-            self.dense[idx as usize].1 = range;
+            Some(std::mem::replace(&mut self.dense[idx as usize].1, range))
         }
     }
 
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
+    #[cfg(test)]
     fn forget_part(&mut self, part: u32, parts: u32) {
         let mut slot = part as usize;
         let step = parts as usize;
@@ -1833,28 +1877,69 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) -> bool {
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
-fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
+fn heap_buffer_pass(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    frame: u64,
+) -> std::sync::Arc<crate::host::aside::ComingBundle> {
     let started = std::time::Instant::now();
     // Per host heap: the host copy and range each slot's buffer view
     // reads, kept from pass to pass. Only the slots written since the
     // last pass are looked at again (83,000 slots a pass otherwise, 0.1 s
-    // at best); all of them every 16 passes, because a view of a
+    // at best); all of them every HEAP_ROUND passes, because a view of a
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
+    let BufferSweep {
+        passes,
+        ranges,
+        by_shadow,
+        dirty_bounds,
+        cached_bundle,
+        bundle_dirty,
+        unwatched,
+        last_spans,
+    } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0;
     let slots = if all {
         ranges.clear();
+        by_shadow.clear();
+        dirty_bounds.clear();
+        *cached_bundle = None;
+        *bundle_dirty = true;
         host.buffer_slots()
     } else {
-        // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
-        let mut slots = host.buffer_slots_of(part, parts);
-        slots.extend(changed);
-        slots
+        // The written ones, and this pass's part of the others (without clearing
+        // unchanged slots from `ranges`/`by_shadow` first; remove only `part`
+        // slots that dropped out of `host.buffers`).
+        let round = heap_round();
+        let (part, parts) = ((*passes % round) as u32, round as u32);
+        let mut part_slots = host.buffer_slots_of(part, parts);
+        part_slots.sort_unstable();
+        let mut slot = part as usize;
+        let step = parts as usize;
+        while slot < ranges.index.len() {
+            if ranges.index[slot] != u32::MAX
+                && part_slots.binary_search(&(slot as u32)).is_err()
+                && let Some((old_s, old_a, old_b)) = ranges.remove(slot)
+            {
+                let old_key = std::sync::Arc::as_ptr(&old_s) as usize;
+                if let Some(bucket) = by_shadow.get_mut(&old_key) {
+                    bucket.count = bucket.count.saturating_sub(1);
+                    if bucket.count == 0 {
+                        by_shadow.remove(&old_key);
+                        dirty_bounds.remove(&old_key);
+                        *bundle_dirty = true;
+                    } else if old_a == bucket.from || old_b == bucket.to {
+                        dirty_bounds.insert(old_key, ());
+                    }
+                }
+            }
+            slot += step;
+        }
+        part_slots.extend(changed);
+        part_slots
     };
     *passes += 1;
     // Whether the device was there before the pass: a view that removes
@@ -1914,69 +1999,129 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             range
         });
-        ranges.set(index, range);
+        // Skip identical unchanged slots (~99% of periodic sweep slots).
+        if let (Some((cur_s, cur_a, cur_b)), Some((new_s, new_a, new_b))) = (ranges.get(index), range.as_ref())
+            && std::sync::Arc::ptr_eq(cur_s, new_s)
+            && *cur_a == *new_a
+            && *cur_b == *new_b
+        {
+            continue;
+        }
+        let new_meta = range.as_ref().map(|(s, a, b)| (s.clone(), std::sync::Arc::as_ptr(s) as usize, *a, *b));
+        if let Some((old_s, old_a, old_b)) = ranges.set(index, range) {
+            let old_key = std::sync::Arc::as_ptr(&old_s) as usize;
+            if let Some(bucket) = by_shadow.get_mut(&old_key) {
+                bucket.count = bucket.count.saturating_sub(1);
+                if bucket.count == 0 {
+                    by_shadow.remove(&old_key);
+                    dirty_bounds.remove(&old_key);
+                    *bundle_dirty = true;
+                } else if old_a == bucket.from || old_b == bucket.to {
+                    dirty_bounds.insert(old_key, ());
+                }
+            }
+        }
+        if let Some((new_s, new_key, new_a, new_b)) = new_meta {
+            match by_shadow.entry(new_key) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    let b = e.get_mut();
+                    b.count += 1;
+                    let prev_from = b.from;
+                    let prev_to = b.to;
+                    b.from = b.from.min(new_a);
+                    b.to = b.to.max(new_b);
+                    if b.from != prev_from || b.to != prev_to {
+                        *bundle_dirty = true;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(ShadowSpan { shadow: new_s, from: new_a, to: new_b, count: 1 });
+                    *bundle_dirty = true;
+                }
+            }
+        }
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
-    // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-        std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
-    let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
+    // Tighten conservative endpoints periodically (every 32 passes or when >= 512
+    // shadows queued) so 97% of frames skip scanning all ~94K `ranges.dense` entries.
+    if !dirty_bounds.is_empty() && ((*passes).is_multiple_of(32) || dirty_bounds.len() >= 512) {
+        for &key in dirty_bounds.keys() {
+            if let Some(b) = by_shadow.get_mut(&key) {
+                b.from = u64::MAX;
+                b.to = 0;
+            }
+        }
+        for (shadow, from, to) in ranges.ranges() {
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            if dirty_bounds.contains_key(&key)
+                && let Some(b) = by_shadow.get_mut(&key)
+            {
+                b.from = b.from.min(*from);
+                b.to = b.to.max(*to);
+            }
+        }
+        dirty_bounds.clear();
+        *bundle_dirty = true;
     }
-    let copies = spans.len();
+    let views = ranges.dense.len() as u32;
+    let copies = by_shadow.len();
     *last_spans = copies;
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
-    // Memory that is not write-watched is copied whole by every refresh.
-    // It was once refreshed only every 120 frames (unmapped pages read
-    // one by one cost 14 GB a frame in run 11, before they were
-    // remembered): streamed geometry then drew from stale buffers, and
-    // the garbage ended runs (the card stopped answering 14-90 frames
-    // into the opening cutscene; with every frame it ran on). The pass
-    // costs some 30 ms a frame this way.
+    let bytes: u64 = by_shadow.values().map(|s| s.to.saturating_sub(s.from)).sum();
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| {
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
-    if every > 1 {
-        let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
-        for (_, (shadow, from, to)) in spans {
-            if shadow.unwatched() {
-                let id = shadow.id();
-                if let Some(&(last, low, high)) = unwatched.get(&id)
-                    && frame >= last && frame - last < every && low <= from && to <= high
-                {
-                    next_unwatched.insert(id, (last, low, high));
+    let bundle = if every == 1 && !*bundle_dirty && let Some(cached) = cached_bundle.as_ref() {
+        cached.clone()
+    } else {
+        let mut found = Vec::with_capacity(copies);
+        if every > 1 {
+            let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
+            for s in by_shadow.values() {
+                if s.from >= s.to {
                     continue;
                 }
-                next_unwatched.insert(id, (frame, from, to));
+                if s.shadow.unwatched() {
+                    let id = s.shadow.id();
+                    if let Some(&(last, low, high)) = unwatched.get(&id)
+                        && frame >= last && frame - last < every && low <= s.from && s.to <= high
+                    {
+                        next_unwatched.insert(id, (last, low, high));
+                        continue;
+                    }
+                    next_unwatched.insert(id, (frame, s.from, s.to));
+                }
+                let end = s.to.min(s.from + s.shadow.left(s.from));
+                found.push((s.shadow.clone(), s.from, end));
             }
-            let end = to.min(from + shadow.left(from));
-            found.push((shadow, from, end));
+            *unwatched = next_unwatched;
+            crate::host::aside::ComingBundle::from_refreshes(found)
+        } else {
+            if !unwatched.is_empty() {
+                unwatched.clear();
+            }
+            for s in by_shadow.values() {
+                if s.from >= s.to {
+                    continue;
+                }
+                let end = s.to.min(s.from + s.shadow.left(s.from));
+                found.push((s.shadow.clone(), s.from, end));
+            }
+            let built = crate::host::aside::ComingBundle::from_refreshes(found);
+            *cached_bundle = Some(built.clone());
+            *bundle_dirty = false;
+            built
         }
-        *unwatched = next_unwatched;
-    } else {
-        if !unwatched.is_empty() {
-            unwatched.clear();
-        }
-        for (_, (shadow, from, to)) in spans {
-            let end = to.min(from + shadow.left(from));
-            found.push((shadow, from, end));
-        }
-    }
+    };
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
-    crate::watch::look_at_holes();
+    // `crate::watch::look_at_holes()` runs on `victory-aside` AFTER `told.found(found)`
+    // wakes `victory-submit`, keeping its `VirtualQuery` off the critical path.
     #[cfg(feature = "diagnostics")]
     for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
         sum.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
@@ -1995,7 +2140,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             "buffer views of the heap made ready for shaders that pick them by index"
         );
     }
-    found
+    bundle
 }
 
 impl State {
@@ -3595,7 +3740,7 @@ impl State {
                 heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame))
             })
                 .flatten()
-                .unwrap_or_default()
+                .unwrap_or_else(|| std::sync::Arc::new(crate::host::aside::ComingBundle::default()))
         });
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();

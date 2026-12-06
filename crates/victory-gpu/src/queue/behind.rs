@@ -855,22 +855,50 @@ impl Work for Job {
                 }
             }
             Job::Signal(fence, value) => {
+                let t = crate::watch::prof_refresh().then(Instant::now);
                 if !crate::host::late_signal(fence.as_this(), value) {
                     crate::fence::set(fence.as_this(), value);
                 }
+                if let Some(t) = t {
+                    crate::host::JOB_GAP_PROF[4].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                }
             }
             Job::Present(texture, overlay, shown) => {
+                let t = crate::watch::prof_refresh().then(Instant::now);
                 if let Some((texture, state)) = texture {
-                    // (Where its lists were not translated when the title
-                    // presented: the state they left it in.)
+                    // SAFETY: live texture resource.
+                    let desc = unsafe { texture.texture.GetDesc() };
+                    let placement_whole = shown.placement[0].is_whole(desc.Width, desc.Height);
+                    let can_async = crate::host::async_present_enabled_for(
+                        &texture.texture,
+                        overlay.is_some(),
+                        placement_whole,
+                        shown.frame,
+                    );
+                    // Capture texture states synchronously on `victory-submit` before
+                    // handing off to `victory-send` so Frame N+1 preparing cannot race
+                    // against `texture.state` reads for Frame N's present copy.
                     let state = if state == u32::MAX { texture.state.load(Relaxed) } else { state };
-                    let over = overlay.as_ref().map(|(ov, ov_state)| {
-                        let st = if *ov_state == u32::MAX { ov.state.load(Relaxed) } else { *ov_state };
-                        (&ov.texture, st)
+                    let overlay = overlay.map(|(ov, ov_state)| {
+                        let st = if ov_state == u32::MAX { ov.state.load(Relaxed) } else { ov_state };
+                        (ov, st)
                     });
-                    super::show_planes(&texture.texture, state, over, shown);
+                    let run_present = move || {
+                        let over = overlay.as_ref().map(|(ov, st)| (&ov.texture, *st));
+                        super::show_planes(&texture.texture, state, over, shown);
+                        QUEUED.fetch_sub(1, Relaxed);
+                    };
+                    if can_async {
+                        crate::host::publish_present(run_present);
+                    } else {
+                        run_present();
+                    }
+                } else {
+                    QUEUED.fetch_sub(1, Relaxed);
                 }
-                QUEUED.fetch_sub(1, Relaxed);
+                if let Some(t) = t {
+                    crate::host::JOB_GAP_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                }
             }
         }
         // (The mark was this submission's alone.)
@@ -1033,6 +1061,7 @@ pub(super) fn drain() {
     }
     let began = Instant::now();
     LANE.drain();
+    crate::host::wait_published_sent();
     STATS[DRAINING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     STATS[DRAINS].fetch_add(1, Relaxed);
 }
