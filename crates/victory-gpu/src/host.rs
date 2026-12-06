@@ -20543,6 +20543,107 @@ impl Host {
         }
     }
 
+    /// A `D3D12_HEAP_TYPE_GPU_UPLOAD` buffer heap in CPU-visible VRAM for
+    /// suballocating loose window buffers via [`Self::placed_mapped_card_buffer`],
+    /// avoiding per-window `CreateCommittedResource` WDDM stalls on `victory-list`
+    /// workers.
+    pub(crate) fn mapped_card_heap(&self, size: u64) -> Option<ID3D12Heap> {
+        if !self.mapped_card_memory() {
+            return None;
+        }
+        let align = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size.max(align).next_multiple_of(align),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: align,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | buffer_not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation in CPU-visible VRAM (`D3D12_HEAP_TYPE_GPU_UPLOAD`).
+        let made = unsafe {
+            self.device.CreateHeap(&desc, &mut heap).and_then(|()| {
+                let h = heap.as_ref().ok_or_else(windows::core::Error::empty)?;
+                buffer_resident(&self.device, h)?;
+                buffer_mapped(&self.device)
+            })
+        };
+        match made {
+            Ok(()) => heap,
+            Err(e) => {
+                tracing::warn!(error = %e, size, "no GPU_UPLOAD heap in card memory");
+                None
+            }
+        }
+    }
+
+    /// Places a persistently mapped buffer at `offset` (64 KiB aligned) inside
+    /// an already-resident `D3D12_HEAP_TYPE_GPU_UPLOAD` heap from
+    /// [`Self::mapped_card_heap`].
+    pub(crate) fn placed_mapped_card_buffer(
+        &self,
+        heap: &ID3D12Heap,
+        offset: u64,
+        size: u64,
+        written: bool,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: if written {
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            } else {
+                D3D12_RESOURCE_FLAG_NONE
+            },
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: `heap` is a live resident `GPU_UPLOAD` buffer heap, `offset` is
+        // 64 KiB aligned, `[offset, offset + size)` fits in `heap`, and the
+        // persistent mapping stays valid while `buffer` and `heap` live.
+        let made = unsafe {
+            self.device
+                .CreatePlacedResource(
+                    heap,
+                    offset,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+                .and_then(|()| {
+                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    b.Map(0, None, Some(&mut data))
+                })
+        };
+        #[cfg(feature = "diagnostics")]
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::book::made(b, || "a placed mapped card buffer".into());
+        }
+        match made {
+            Ok(()) => Some((buffer?, data.cast())),
+            Err(e) => {
+                tracing::warn!(error = %e, offset, size, "no placed buffer in card memory the CPU maps");
+                None
+            }
+        }
+    }
+
     /// Non-blocking check whether the main direct-queue fence has reached `value`.
     pub(crate) fn fence_reached(&self, value: u64) -> bool {
         if value == 0 {

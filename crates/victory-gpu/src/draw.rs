@@ -3991,13 +3991,23 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
-        if first {
+        let first = if !is_bake {
+            if early_ms == 0 || FRAME.load(Ordering::Relaxed) == frame {
+                return;
+            }
+            if FRAME.swap(frame, Ordering::Relaxed) == frame {
+                return;
+            }
             BAKED_MS.store(0, Ordering::Relaxed);
-        }
-        if !is_bake && !(first && early_ms > 0) {
-            return;
-        }
+            true
+        } else {
+            let f = FRAME.load(Ordering::Relaxed) != frame
+                && FRAME.swap(frame, Ordering::Relaxed) != frame;
+            if f {
+                BAKED_MS.store(0, Ordering::Relaxed);
+            }
+            f
+        };
         let Some(heap) = self
             .heaps
             .iter()

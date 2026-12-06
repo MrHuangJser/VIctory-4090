@@ -1192,6 +1192,37 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - **Dual Visual QA (`a146b`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across storyboard, `peak1`–`peak3`, and full gameplay clip (`0` character NaN blotches, `0` foliage dropouts, `0` white clay models, `0` errors).
 - **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu` PASS, `cargo xtask policy --staged` PASS.
 
+---
+
+## 2026-12-06 — `CPU-12E`: `64 MiB` `GPU_UPLOAD` BAR Placed-Heap Pool (`BarHeapPool`) & Lock-Free `early_textures` Frame Gate
+
+### 1. Root-Cause Findings (`a146a`/`a146b` & `a147a` Controlled A/B)
+- Inspecting `draw_prof/f` during streaming walk segments (`a146a`/`a146b`) pinpointed why `rec_max` spiked to `21–85 ms` (`maxop = 6–20 ms` on `DISPATCH_MESH`/`EXECUTE_INDIRECT`) and `lane_wait(rec)` reached `9.5–17.3 ms/f`:
+  1. **Per-window `CreateCommittedResource(D3D12_HEAP_TYPE_GPU_UPLOAD)` stalls in `shadow::window_mapped_for`**: as new geometry streamed in during walking (`+412` to `+608 MiB/s` VRAM jumps), `shadow::made_window` allocated hundreds of `1–6 MiB` BAR windows via individual `CreateCommittedResource` + `Map` calls synchronously on `victory-list-*` threads (`rsrv.find` spiked `2.0 -> 45.7 ms/f`), and `recycle_loose_windows` rejected `shadow.mapped == true` so evicted BAR windows were destroyed rather than reused. Per Microsoft DirectX-Specs (`D3D12_HEAP_TYPE_GPU_UPLOAD`) and NVIDIA DX12 Best Practices, suballocating `CreatePlacedResource` inside large `CreateHeap(D3D12_HEAP_TYPE_GPU_UPLOAD)` heaps eliminates per-allocation WDDM/driver stalls.
+  2. **Cross-core `lock xchg` storm in `draw::State::early_textures`**: every graphics draw unconditionally executed `FRAME.swap(frame, Relaxed)` on a shared global cache line (~9,000 atomic RMWs/frame across 8 dual-CCD `victory-list-*` workers).
+  3. **Eliminated hypotheses (`a147a`)**:
+     - Parallelizing `watch::guard_inner` across 4 MiB stripes via `wide_each_scoped` caused 6 worker threads to invoke `VirtualProtect` concurrently against Windows's process-wide VAD lock, inflating `WATCH_SUM.prot` by `3.4x` (`2.50 -> 8.48 ms`) and regressing `cpu_submit_ms` (`17.64 -> 20.10 ms`). Reverted cleanly.
+     - Scoping `hot_alias` via `NON_DIFF_BLOCK` did not reduce `pcov_d` because the `174 MiB` write-combined carded shadow currently returns `false` from `can_diff_guarded()` under `VICTORY_WC_NO_BACK` and also overlaps `card=0` loose windows. Deferred to a dedicated `CPU-12F` investigation.
+
+### 2. Implemented Changes
+- **`crates/victory-gpu/src/host.rs`**:
+  - Added `Host::mapped_card_heap(size)` (`CreateHeap` with `D3D12_HEAP_TYPE_GPU_UPLOAD | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS`) and `Host::placed_mapped_card_buffer(heap, offset, size, written)` (`CreatePlacedResource` + persistent `Map`).
+- **`crates/victory-gpu/src/shadow.rs`**:
+  - Added `BarHeapPool` / `BarHeapSlot` (`VICTORY_BAR_WINDOW_HEAP`, default ON via `toggled!`, clean fallback to `mapped_card_buffer` if disabled or unsupported): suballocates `64 KiB`-aligned loose BAR windows from `64 MiB` `D3D12_HEAP_TYPE_GPU_UPLOAD` heaps with virgin OS-zeroed bump allocation, sorted coalescing free lists for variable-sized recycled slots (zeroed on reuse), a background `victory-bar-heaps` pre-warmer thread so `CreateHeap` stays off `victory-list-*`, pressure trimming in `trim_bar_heaps`, and safe drop ordering (`Shadow::buffer` declared before `Shadow::bar_slot`, destroyed after GPU retirement via `host::retire`).
+- **`crates/victory-gpu/src/draw.rs`**:
+  - Replaced unconditional per-draw `FRAME.swap(frame, Relaxed)` in `State::early_textures` with a read-shared `FRAME.load(Relaxed) == frame` fast exit for non-bake draws.
+
+### 3. Visible Recorded Verification (Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, 10 s Walk, 60 fps GPU NVENC + HUD)
+| Run | Configuration | Walk FPS (`min / max`) | `ft_p50 / p95 / p99` (ms) | `lane_wait(rec)` / `rec_max` | `cpu_submit` / `refreshes` | `gpu_busy` / `util` | `mem_peak` | Visual QA |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `a146b` | HEAD (`CPU-12D` baseline) | `28.16` (`22.4 / 30.8`, `402` rec) | `37.11 / 58.10 / 66.93` | `9.5–17.3 / 21–85 ms` | `17.64 / 7.80 ms` | `22.62` / `61.3%` | `26,760 MB` | PASS |
+| `a147a` | `BarHeapPool` + parallel `guard_inner` (regressive) | `28.19` (`24.9 / 30.3`, `403` rec) | `36.18 / 55.29 / 58.67` | `5.5–6.8 / 9.6–11.0 ms` | `20.10 / 9.26 ms` | `22.94` / `63.6%` | `27,474 MB` | Exposed parallel `VirtualProtect` VAD lock (`prot 2.5->8.5 ms`) |
+| **`a147b`** | **`CPU-12E` final (`BarHeapPool` + lock-free `early_textures`, serial `guard_inner`)** | **`29.59`** (**`26.4 / 31.0`**, **`420`** rec; 2nd half **`30.22`**) | **`34.88 / 53.95 / 57.25`** | **`5.4–6.3 / 7.8–10.9 ms`** | `18.09 / 8.23 ms` | **`21.92`** / **`63.4%`** (peak `69%`) | `27,341 MB` | **PASS** (`canopy_max=5.79`, `ge_10=0`, `placed_fresh=3144`, `reused=914`, `fallbacks=0`, `0` defects/errors) |
+
+- **Dual Visual QA (`a147b`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across storyboard and `peak1`–`peak3` (`0` character NaN blotches, `0` foliage dropouts, `0` white clay models, `0` buffer/mesh corruption, `0` errors).
+- **Pre-commit CI**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`) PASS, `cargo test --locked -p victory-gpu` PASS, `cargo xtask policy --staged` PASS.
+
+
 
 
 
