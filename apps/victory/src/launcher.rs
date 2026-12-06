@@ -208,6 +208,7 @@ unsafe extern "system" {
     fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
     fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
     fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> i32;
+    fn AllowSetForegroundWindow(process_id: u32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -1014,8 +1015,19 @@ impl LauncherState {
 
         // Update render resolution label
         let (ow, oh, rw, rh, ratio) = self.cfg.compute_resolutions();
+        let (eff_dlss, auto_dlss_for_fg) = self.cfg.effective_dlss_mode();
         let res_msg = if rw == ow && rh == oh {
-            format!("预计内部渲染分辨率：{ow} × {oh}（原生 100%）")
+            if auto_dlss_for_fg {
+                format!("预计内部渲染分辨率：{ow} × {oh}（原生 100%，帧生成自动启用 DLAA）")
+            } else {
+                format!("预计内部渲染分辨率：{ow} × {oh}（原生 100%）")
+            }
+        } else if auto_dlss_for_fg {
+            format!(
+                "预计内部渲染分辨率：{rw} × {rh}（{:.1}% → 输出 {ow} × {oh}，帧生成自动启用 DLSS {}）",
+                ratio * 100.0,
+                eff_dlss.to_ascii_uppercase()
+            )
         } else {
             format!("预计内部渲染分辨率：{rw} × {rh}（{:.1}% → 输出 {ow} × {oh}）", ratio * 100.0)
         };
@@ -1051,10 +1063,12 @@ impl LauncherState {
             RtMode::SwRt => "SW RT",
             RtMode::Off => "RT 关",
         };
-        let dlss_s = if self.cfg.dlss_mode.eq_ignore_ascii_case("off") {
+        let dlss_s = if eff_dlss == "off" {
             "原生".to_owned()
+        } else if auto_dlss_for_fg {
+            format!("DLSS {}(自动)", eff_dlss.to_ascii_uppercase())
         } else {
-            format!("DLSS {}", self.cfg.dlss_mode.to_ascii_uppercase())
+            format!("DLSS {}", eff_dlss.to_ascii_uppercase())
         };
         let fg_s = if self.cfg.framegen_mult >= 2 {
             format!("FG {}×", self.cfg.framegen_mult)
@@ -1086,7 +1100,7 @@ impl LauncherState {
         let hud_cfg = hud_config_from_launcher(&self.cfg);
         let snap = hud::preview_snapshot(
             [ow, oh],
-            &self.cfg.dlss_mode,
+            &eff_dlss,
             &self.cfg.dlss_preset,
             self.cfg.framegen_mult,
             &self.cfg.framegen_type,
@@ -1227,10 +1241,13 @@ fn launch_game_detached(hwnd: HWND, config_path: &Path, program_dir: &Path, cfg:
     }
     cmd.creation_flags(CREATE_NEW_CONSOLE);
     match cmd.spawn() {
-        Ok(_) => {
-            // Keep launcher open (minimised) so the user can adjust settings later.
-            // SAFETY: valid top-level window handle.
+        Ok(child) => {
+            // Grant the spawned game process foreground activation rights before
+            // minimising the launcher: NVIDIA DLSS-G suppresses generated frames
+            // (1x) whenever the game window does not hold foreground focus.
+            // SAFETY: valid child PID and live top-level launcher window handle.
             unsafe {
+                AllowSetForegroundWindow(child.id());
                 wm::ShowWindow(hwnd, wm::SW_MINIMIZE);
             }
         }

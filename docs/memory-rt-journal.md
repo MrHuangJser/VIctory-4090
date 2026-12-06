@@ -1510,7 +1510,42 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 | **`a159c`** | **`CPU-13B` final (`vcache_all`, `VP_SERIAL=0`)** | **`28.89`** (**`26.9 / 29.8`**, `28.86 / 28.92` steady) | **`34.46 / 51.61 / 55.42 / 64.0`** (**`-5.7 / -5.9 ms` tail**) | **`19.21 / 8.98 ms`** (`18.7 / 8.6` steady) | **`2.5–3.0 / 4.4–5.2 ms`** | `21.80` / **`63.2%`** | `27,471 MB` | **PASS** (`unique=1070, canopy_max=4.47, >=5:0, >=10:0`, `0` errors) |
 
 - **Dual Visual QA (`a159c-vcache-all-novp`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across opening marina (`0.30 s..11.50 s`, textured green shoreline trees & boats from `t=0.30 s`), walk storyboard (`32.7 s..43.9 s`, `0` character NaN blotches, clean RT shadows/reflections), and stationary flicker strip (`canopy_max_score = 4.47`, `canopy_ge_5_0 = 0`, `canopy_ge_10_0 = 0`, `0` errors).
-- **Next Major Attack (`GPU-6C` — Wave64 DXIL Bloat & Top Compute Hotspots)**: With `gpu_busy_ms = 21.8 ms` sitting squarely in the closed frame latency loop alongside `victory-relay` (`11 ms`) and `victory-submit` (`19 ms`), offline DXIL census of top GPU shaders exposed massive `5.7x–9.7x` DXIL instruction/select bloat on Wave64 compute shaders running on Wave32 RTX 4090 D (`#02 be6ce5d849d51127`: `11,622 -> 72,414` insts with `15,011` `guard_select` & `29,227` `select`; `#18 0a5ecfee6b79e13b`: `5,212 -> 32,248` insts; `#08 b8f3f7979d6bbc50`: `607 -> 5,898` insts & `820` `lds_store`), plus `#01 48426bae580a080c` (`1.11 ms` in only `83` console insts). Next: dissect `#01` and eliminate Wave64 `guard_select`/LDS/register bloat across all pipelines.
+- **Next Major Attack (`GPU-6C` — Wave64 DXIL Bloat & Top Compute Hotspots)**: With `gpu_busy_ms = 21.8 ms` sitting squarely in the closed frame latency loop alongside `victory-relay` (`11 ms`) and `victory-submit` (`19 ms`), offline DXIL census of top GPU shaders exposed massive `5.7x–9.7x` DXIL instruction/select bloat on Wave64 compute shaders running on Wave32 RTX 4090 D (`#02 be6ce5d849d51127`: `11,622 -> 72,414` insts with `15,011` `guard_select` & `29,227` `select`; `#18 0a5ecfee6b79e13b`: `5,212 -> 32,248` insts; `#08 b8f3f7979d6bbc50`: `607 -> 5,898` insts & `820` `lds_store`), plus `#01 48426bae580a080c` (`1.11 ms` in only `83` console insts).
+
+---
+
+## 2026-12-06 — Reverted `GPU-6C` Trial & Launcher Frame Generation Fix (`2x` Verified on Hardware)
+
+### 1. Eliminated / Reverted Trial: Monolithic `GPU-6C` Bundle (`a160a` / `a160b`)
+- **What was tested together**: selective folded EXEC widening (`fold.rs` + `emit/mod.rs`: `#02` widened EXEC branches `361/361 -> 18/361`, `wave_op 572 -> 229`), `rebranch_guarded_clusters` texture heuristic + `hoist_handles` `4 -> 8` (`opt.rs`), zero-WFI 12-slot `CARD_COMPARE_MULTI_SM6` (`host/card.rs`: passed 12-slot bit-exact RTX 4090 D test and cut `card_sync` dispatches `92 -> 13` `-86%` and `card_check` dispatches `373 -> 34` `-91%`), and buffer-scoped legacy barrier narrowing (`list.rs`, `place.rs`).
+- **First-ever `VICTORY_BARRIER_STATS=1` X-ray (`a160a`)**:
+  - `narrow_detail/f: in[glob=0.0 tex_nonuav_w=258.0 tex_uav_srv=970.0 tex_uav=405.5 buf=1463.5] out[glob=9.0 buf=2343.5 leg_tex_uav=638.0 tex_tr=546.5 tex_same=672.5 sync_all=0.0]`.
+  - Legacy `ResourceBarrier`: `662 calls/f` (`global UAV 5`, `per-res UAV 638`, `transition 1,312`, `aliasing 26`).
+  - Enhanced `Barrier`: `488 calls/f` (`global 19`, `buffer 2,822`, `texture 0`).
+- **Measured result (`a160b`, warm `4,143 / 4,143` pipelines, `0` failures, visible recorded run)**:
+  - Visuals: PASS (clean green marina from `t=0.30 s`, `0` character blotches, `canopy_max = 4.99`, `>= 5: 0`).
+  - Performance: **REGRESSED** vs `a159c` (`3e670922`): `fps_avg = 24.58` vs `28.89`, `gpu_busy_ms = 22.11` (`title 20.8 + card_sync 1.0 + card_check 0.6`) vs `21.80` (`20.0 + 1.2 + 0.5`), `cpu_submit_ms = 24.02` vs `19.21`, `cpu_back_ms = 14.69` vs `10.5`, `mem_peak = 28,309` vs `27,471 MB`.
+- **Action taken**: Cleanly reverted the entire `GPU-6C` bundle back to `3e670922`. Going forward, adopt a strict **small-step** methodology (one isolated change per benchmarked round; e.g., test 12-slot `CARD_COMPARE_MULTI_SM6` alone without shader/barrier changes).
+
+### 2. Launcher Frame Generation Bug Diagnosis & Fix ("打开帧生成没效果")
+- **Root Cause #1 (Primary — Series X `dlss_mode = "off"` + Frame Generation enabled)**:
+  - In `crates/victory-core/src/launcher_config.rs`, `build_launch_env()` omitted `VICTORY_DLSS=1` whenever the user kept `dlss_mode = "off"` while turning on Frame Generation (`framegen_mult >= 2`).
+  - On Series X, `apps/victory/src/run.rs::upscaler_mode` intentionally omits the title's FidelityFX patch when `available.dlss == false` (the title's shipping FSR DLL only carries 1080p Series S tables and aborts on Series X sizes). Without `ffxDispatch`, Streamline never received depth/motion vectors (`0 presents with it on, 0 frames shown`), and `scene_upscaled_lately()` remained `false`, allowing `VICTORY_MOVIE_GATE=1` to hold off `100%` of presents once the intro Bink opened.
+- **Root Cause #2 (Foreground Activation & Series S Movie-Gate Parity)**:
+  - NVIDIA DLSS-G suppresses frame interpolation (`num_frames_actually_presented == 1`) whenever the game window does not hold Windows foreground focus (confirmed via `victory upscaler-check --validate-framegen --combined`: `window focused for 0/50 measured presents; DLSS-G does not interpolate unfocused`). When the GUI launcher spawned `victory.exe run` and immediately minimised itself, it did not grant foreground permission to the child PID (`AllowSetForegroundWindow`).
+  - Additionally, `streamline.rs::scene_upscaled_lately()` only tracked `LAST_UPSCALE` (updated in `record_mode()` when DLSS SR runs), not `note()` (Series S with DLSS off + FG on), which could leave `VICTORY_MOVIE_GATE=1` holding off presents on Series S.
+- **Fixes**:
+  - `crates/victory-core/src/launcher_config.rs`: added `LauncherConfig::effective_dlss_mode(&self) -> (String, bool)` promoting Series X `dlss_mode = "off"` + `framegen_mult >= 2` to `"dlaa"` (100% native resolution for `<= 1440p` outputs) or `"quality"` (for `4K`, matching `run.rs::for_scene`), and promoting `"off"`/`"dlaa"` to `"quality"` for FSR 3 FG; wired into `compute_resolutions()` and `build_launch_env()`, plus unit test `framegen_with_dlss_off_auto_enables_dlss_on_series_x`.
+  - `apps/victory/src/launcher.rs`: updated `refresh_dynamic_views()` (render resolution label, summary bar, HUD preview) to reflect `effective_dlss_mode()` with an explicit auto-enabled indicator, and called `AllowSetForegroundWindow(child.id())` before minimising the launcher on game spawn.
+  - `apps/victory/src/run.rs`: surfaced `upscaler_mode` fallback reasons via `victory_hle::start_notice::add`.
+  - `crates/victory-gpu/src/streamline.rs`: added `LAST_SCENE_NOTE` updated in `note()` and checked in `scene_upscaled_lately()` so `VICTORY_MOVIE_GATE=1` also stays open during non-DLSS `note()` gameplay (Series S).
+- **Hardware Verification (RTX 4090 D, Series X `2560x1440`, exact GUI config `dlss_mode = "off"`, `framegen_mult = 2`, `framegen_type = "dlss"`, `movie_gate = true`, visible foreground focus + 60 fps GPU NVENC recording)**:
+  - `DLSS: upscaling recorded in place of the title's FidelityFX render=[2560, 1440] output=[2560, 1440] mode="DLAA"` (`0` failures).
+  - `DLSS Frame Generation switched on=true times=2 code=0 result="ok"`, `slDLSSGGetState: status=0x0 presented=2 generate_max=1`.
+  - Steady telemetry: exact `2.00x` every second (`27 presents -> 54 frames shown`, `24 -> 48`, `27 -> 54`), `0` rearms, `0` movie-gate hold-offs.
+  - Visual HUD + frame inspection: Marina `BASE 28.8 FPS -> FG SHOWN 57.6 FPS (DLSS 2X, DLAA 100%, HWRT ON)` with lush green foliage and zero white models; live character run `BASE 25.7 FPS -> FG SHOWN 51.3 FPS (DLSS 2X)` with zero black blotches.
+- **Static & Test Gates**: verified with `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test -p victory-core --locked`, `cargo test -p victory-gpu --lib -- streamline --locked`, and `cargo xtask policy --staged`.
+
 
 
 

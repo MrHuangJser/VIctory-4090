@@ -1638,6 +1638,7 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
     pending.retain(|n| id.saturating_sub(n.id) < 16);
     pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms, view_space_to_meters: up.view_space_to_meters, pose: None });
     drop(pending);
+    *LAST_SCENE_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     host.mark_upscale(id);
 }
 
@@ -1851,6 +1852,12 @@ fn take_movie_plane_at(frame: u64, now_ms: u64) -> bool {
     active
 }
 
+/// Last timestamp a 3D upscale was noted for frame generation (including runs
+/// where the title's own FidelityFX upscales instead of DLSS, e.g. Series S
+/// with DLSS off and FG on), so `scene_upscaled_lately` does not latch the
+/// movie gate closed during live gameplay.
+static LAST_SCENE_NOTE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
 /// The title's 3D scene was upscaled in the last [`SCENE_UPSCALED_MS`]: it is playing, not
 /// showing a full-screen movie, whatever Bink handles it holds open. A looping in-world video
 /// (a television, a screen behind the menu) decodes every frame and held frame generation off
@@ -1860,8 +1867,12 @@ fn scene_upscaled_lately() -> bool {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_MOVIE_GATE_SCENE").is_none_or(|v| v != "0")) {
         return false;
     }
-    let last = LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()).map(|l| l.4);
-    last.is_some_and(|at| at.elapsed() <= std::time::Duration::from_millis(SCENE_UPSCALED_MS))
+    let recent = |at: std::time::Instant| at.elapsed() <= std::time::Duration::from_millis(SCENE_UPSCALED_MS);
+    let last_dlss = LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()).map(|l| l.4);
+    if last_dlss.is_some_and(recent) {
+        return true;
+    }
+    LAST_SCENE_NOTE.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(recent)
 }
 
 /// How recent an upscaling of the scene keeps the movie gate open ([`scene_upscaled_lately`]):
@@ -3435,6 +3446,7 @@ mod tests {
         BINK_IDLE_UNTIL_MS.store(0, Relaxed);
         BINK_MOVIES_OPEN.store(0, Relaxed);
         *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_SCENE_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// An in-world Bink video decodes every frame while the 3D scene is upscaled: that is

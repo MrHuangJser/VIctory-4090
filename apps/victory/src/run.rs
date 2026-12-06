@@ -408,6 +408,7 @@ pub fn run(
     }
     if let Some(why) = changed {
         println!("upscaling      {why}");
+        victory_hle::start_notice::add(&[why]);
     }
     // What this card does for frame generation (also on the picture for the first seconds).
     for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {

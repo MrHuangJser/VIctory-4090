@@ -451,6 +451,48 @@ impl LauncherConfig {
         self.console.trim().eq_ignore_ascii_case("series-s")
     }
 
+    /// Resolves the effective DLSS mode string (`"off"`, `"dlaa"`, `"quality"`, ...)
+    /// and whether DLSS was automatically enabled to feed depth/motion vectors into
+    /// Frame Generation on Series X.
+    ///
+    /// On Series X, the title's shipping FidelityFX DLL carries Series S (1080p)
+    /// tables only, so `run.rs::upscaler_mode` leaves the FidelityFX path out
+    /// unless `VICTORY_DLSS=1` takes over `ffxDispatch`. Without `ffxDispatch`,
+    /// Streamline / FSR 3 Frame Generation never receives depth or motion vectors
+    /// and stays at 0 generated frames for the entire session. When the user picks
+    /// `dlss_mode = "off"` with Frame Generation enabled on Series X, promote to
+    /// `dlaa` (100% native resolution) on <=1440p outputs or `quality` on 4K (and
+    /// `quality` for FSR 3 FG, which requires upscaling rather than DLAA).
+    pub fn effective_dlss_mode(&self) -> (String, bool) {
+        let mut mode = self.dlss_mode.trim().to_ascii_lowercase();
+        if self.is_series_s() && mode == "dlaa" {
+            mode = "quality".to_owned();
+        }
+        let fg_type = self.framegen_type.trim().to_ascii_lowercase();
+        if !self.is_series_s() && self.framegen_mult >= 2 {
+            let res_trim = self.res_preset.trim();
+            let is_4k = res_trim.eq_ignore_ascii_case("4k") || res_trim.eq_ignore_ascii_case("3840x2160");
+            match fg_type.as_str() {
+                "fsr4" => {}
+                "fsr" => {
+                    if matches!(mode.as_str(), "" | "off" | "dlaa") {
+                        return ("quality".to_owned(), true);
+                    }
+                }
+                _ => {
+                    if matches!(mode.as_str(), "" | "off") {
+                        let promoted = if is_4k { "quality" } else { "dlaa" };
+                        return (promoted.to_owned(), true);
+                    }
+                }
+            }
+        }
+        if mode.is_empty() {
+            mode = "off".to_owned();
+        }
+        (mode, false)
+    }
+
     /// Computes `(output_w, output_h, render_w, render_h, scale_ratio)` for display & preview.
     pub fn compute_resolutions(&self) -> (u32, u32, u32, u32, f64) {
         let (ow, oh) = if self.is_series_s() {
@@ -464,7 +506,7 @@ impl LauncherConfig {
                 _ => (2560, 1440),
             }
         };
-        let dlss = self.dlss_mode.trim().to_ascii_lowercase();
+        let (dlss, _) = self.effective_dlss_mode();
         let ratio = if self.is_series_s() {
             match dlss.as_str() {
                 "balanced" => 626.0 / 1080.0,
@@ -555,10 +597,7 @@ impl LauncherConfig {
             set("VICTORY_NATIVE_SIZE", "3840x2160");
         }
 
-        let mut dlss_mode = self.dlss_mode.trim().to_ascii_lowercase();
-        if self.is_series_s() && dlss_mode == "dlaa" {
-            dlss_mode = "quality".to_owned();
-        }
+        let (dlss_mode, _) = self.effective_dlss_mode();
         let dlss_on = !matches!(dlss_mode.as_str(), "" | "off");
         if dlss_on {
             set("VICTORY_DLSS", "1");
@@ -876,5 +915,46 @@ mod tests {
         cfg.dlss_mode = "off".to_owned();
         let (ow, oh, rw, rh, _) = cfg.compute_resolutions();
         assert_eq!((ow, oh, rw, rh), (2560, 1440, 2560, 1440));
+    }
+
+    #[test]
+    fn framegen_with_dlss_off_auto_enables_dlss_on_series_x() {
+        // 1440p + DLSS off + DLSS FG 2x -> auto-enables DLSS DLAA (100% native)
+        let mut cfg = LauncherConfig {
+            console: "series-x".to_owned(),
+            res_preset: "2560x1440".to_owned(),
+            dlss_mode: "off".to_owned(),
+            framegen_mult: 2,
+            framegen_type: "dlss".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.effective_dlss_mode(), ("dlaa".to_owned(), true));
+        let env = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
+        assert_eq!(env.get("VICTORY_DLSS").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_DLSS_MODE").map(String::as_str), Some("dlaa"));
+        assert_eq!(env.get("VICTORY_FRAMEGEN").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("2"));
+        assert_eq!(env.get("VICTORY_STREAMLINE_DIR").map(String::as_str), Some(r"C:\sl"));
+
+        // 4K + DLSS off + DLSS FG 2x -> promotes to Quality (4K full-size exceeds RT heap)
+        cfg.res_preset = "3840x2160".to_owned();
+        assert_eq!(cfg.effective_dlss_mode(), ("quality".to_owned(), true));
+        let env4k = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
+        assert_eq!(env4k.get("VICTORY_DLSS").map(String::as_str), Some("1"));
+        assert_eq!(env4k.get("VICTORY_DLSS_MODE").map(String::as_str), Some("quality"));
+
+        // 1440p + DLSS off + FSR 3 FG 2x -> promotes to Quality (FSR 3 FG requires upscaling)
+        cfg.res_preset = "2560x1440".to_owned();
+        cfg.framegen_type = "fsr".to_owned();
+        assert_eq!(cfg.effective_dlss_mode(), ("quality".to_owned(), true));
+        let env_fsr = cfg.build_launch_env(Some(Path::new(r"C:\sl")), Some(Path::new(r"C:\ffx")), None);
+        assert_eq!(env_fsr.get("VICTORY_DLSS").map(String::as_str), Some("1"));
+        assert_eq!(env_fsr.get("VICTORY_DLSS_MODE").map(String::as_str), Some("quality"));
+        assert_eq!(env_fsr.get("VICTORY_FSR_FRAMEGEN").map(String::as_str), Some("1"));
+
+        // Series S does NOT force DLSS when user leaves DLSS off
+        cfg.console = "series-s".to_owned();
+        cfg.framegen_type = "dlss".to_owned();
+        assert_eq!(cfg.effective_dlss_mode(), ("off".to_owned(), false));
     }
 }
