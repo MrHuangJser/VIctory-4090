@@ -316,8 +316,8 @@ bounded warm-up/timing measurements, see [the deterministic SR check](upscaler-v
 NVIDIA's place: Streamline then reports DLSS Frame Generation as supported, and
 the mod makes the frames itself (FSR 3.1 based), so the F1 menu's 2X to 6X run
 on an RTX 20 or 30. NVIDIA does not support this. Tried: DLSS Enabler 4.9.0 on
-an RTX 2080 8 GB, driver 621.40, Windows 11, with the script launcher
-(`PLAY_FRAMEGEN.cmd`, `scripts\play-nvidia.ps1`).
+an RTX 2080 8 GB, driver 621.40, Windows 11, with the launcher of that time (since
+replaced by the native launcher, `victory.exe gui` / `victory.exe launch`).
 
 1. Its `version.dll` goes beside `target\release\victory.exe` as `winmm.dll`:
    victory.exe imports `winmm.dll`, not `version.dll`, so a `version.dll` there
@@ -336,7 +336,7 @@ an RTX 2080 8 GB, driver 621.40, Windows 11, with the script launcher
 4. `nvidia-sdk\Streamline\bin\x64\nvngx_dlssg.dll` renamed out of the way. With
    it there and NVIDIA's DLSS upscaling on, the mod stopped every start during
    the device hand-over (0xC0000409, 0xC0000374). These cards do not run that
-   file anyway; `Get-NVIDIA-DLSS.cmd` puts it back.
+   file anyway; `victory.exe get-dlss` puts it back.
 
 The mod stays off in a process with a console window or console output, so the
 launcher starts the layer without a window and reads its output through a pipe

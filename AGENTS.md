@@ -87,7 +87,7 @@ cargo xtask install-hooks     # git config core.hooksPath .githooks
 
 Narrower checks while iterating: `cargo test -p victory-shader --lib`, `cargo test -p victory-gpu`, `cargo clippy -p victory-gpu --all-targets -- -D warnings`. There is **no `cargo fmt` gate** anywhere (CI, hook, docs), and the tree is far from rustfmt-clean: `cargo fmt --all -- --check` reports 3777 diff hunks, starting in `apps/victory/src/main.rs:73`. Never run `cargo fmt` here, and do not reformat lines you did not otherwise change.
 
-Running a title: `victory run <exe> --console series-s|series-x --execute`, or the launchers `scripts\play-foxhound.ps1 -Exe <exe>` (`play-nvidia.ps1` is the same script under its old name) and `PLAY_FRAMEGEN.cmd`.
+Running a title: the native launcher (`victory.exe` with no arguments, or `victory gui`), headless from its saved config with `victory launch [--config <toml>]` (`victory-launcher.toml` in `VICTORY_HOME`), or the raw `victory run <exe> --console series-s|series-x --execute`. The old PowerShell/cmd launchers (`play-foxhound.ps1`, `PLAY_FRAMEGEN.cmd`, `Play-MyRig.cmd`) are gone.
 
 ## Code Conventions & Common Patterns
 
@@ -122,7 +122,7 @@ Running a title: `victory run <exe> --console series-s|series-x --execute`, or t
 - **Windows-only in practice.** Nothing fails to compile elsewhere (there is no `compile_error!`), but `cfg(not(windows))` paths are stubs and CI only runs `windows-latest`. Never claim Linux support from green CI; `docs/linux-proton.md` covers cross-building with `cargo xwin` plus Proton.
 - **Cargo only; `--locked` everywhere.** Commit `Cargo.lock` with any dependency change. Note that the lockfile is hashed into `VICTORY_TRANSLATOR` (`crates/victory-gpu/build.rs:24-28`), so churning it invalidates every user's shader cache.
 - **`cargo xtask` is the repo tool** (`.cargo/config.toml` aliases it to `run --quiet --package xtask --`).
-- **Vendor SDKs are never in the tree.** `Get-NVIDIA-DLSS.cmd` (Streamline, `nvngx_dlss.dll`, `sl.interposer.dll` → `nvidia-sdk\`), `Get-AMD-FSR.cmd` (FidelityFX → `amd-sdk\`) and `victory get-d3d12` (Agility SDK → `D3D12\` beside the exe) fetch them at run time. They are not needed to build.
+- **Vendor SDKs are never in the tree.** `victory get-dlss` (Streamline, `nvngx_dlss.dll`, `sl.interposer.dll` → `nvidia-sdk\`), `victory get-fsr` (FidelityFX → `amd-sdk\`) and `victory get-d3d12` (Agility SDK → `D3D12\` beside the exe) fetch them at run time (the scripts behind them, `scripts/get-*.ps1`, are embedded with `include_str!` in `apps/victory/src/play.rs` and must stay). They are not needed to build.
 - **Line endings**: `*.ps1` and `*.cmd` are CRLF, everything else LF (`.gitattributes`).
 
 ## Testing & QA

@@ -160,7 +160,7 @@ these shaders.
 
 ## DLSS Super Resolution (checked without the title)
 
-`Get-NVIDIA-DLSS.cmd` and the built-in download run Windows PowerShell, which
+`victory.exe get-dlss` and the launcher's built-in download run Windows PowerShell, which
 a Proton prefix does not have. `scripts/get-nvidia-dlss.sh` does the same on
 Linux (curl and python3): it fetches NVIDIA's Streamline release from NVIDIA's
 GitHub and puts the eight files and NVIDIA's licences where `victory.exe`

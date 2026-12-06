@@ -16,14 +16,11 @@
   - [2. 获取第三方运行时 SDK（按需）](#2-获取第三方运行时-sdk按需)
   - [3. 离线预编译着色器与管线缓存](#3-离线预编译着色器与管线缓存)
 - [启动方式](#启动方式)
-  - [方式一：PowerShell 主力启动脚本（推荐）](#方式一powershell-主力启动脚本推荐)
-  - [方式二：32 GB 内存 + 硬件光追专用脚本](#方式二32-gb-内存--硬件光追专用脚本)
-  - [方式三：一键批处理启动器](#方式三一键批处理启动器)
-  - [方式四：单文件 `victory.exe` / CLI 直接运行](#方式四单文件-victoryexe--cli-直接运行)
-  - [方式五：通过 Steam 启动（手柄 / Steam Input）](#方式五通过-steam-启动手柄--steam-input)
+  - [方式一：原生启动器 GUI（推荐）](#方式一原生启动器-gui推荐)
+  - [方式二：无界面按配置启动（`victory launch`）](#方式二无界面按配置启动victory-launch)
+  - [方式三：底层 CLI 直接运行（调试用）](#方式三底层-cli-直接运行调试用)
+  - [方式四：通过 Steam 启动（手柄 / Steam Input）](#方式四通过-steam-启动手柄--steam-input)
 - [启动参数与环境变量参考](#启动参数与环境变量参考)
-  - [`play-foxhound.ps1` / `play-nvidia.ps1` 参数](#play-foxhoundps1--play-nvidiaps1-参数)
-  - [`play-memory-rt.ps1` 专属参数](#play-memory-rtps1-专属参数)
   - [`victory.exe` 核心子命令](#victoryexe-核心子命令)
   - [常用 `VICTORY_*` 环境变量开关](#常用-victory_-环境变量开关)
 - [运行内快捷键与交互说明](#运行内快捷键与交互说明)
@@ -127,57 +124,36 @@ cargo build --locked --profile diag -p victory --features diagnostics
 
 ### 2. 获取第三方运行时 SDK（按需）
 
-由于许可证限制，本仓库不包含任何 NVIDIA、AMD 或 Microsoft 的闭源二进制 DLL；编译阶段也不依赖它们。运行时按需执行一次对应脚本即可从官方渠道拉取并校验哈希/签名：
+由于许可证限制，本仓库不包含任何 NVIDIA、AMD 或 Microsoft 的闭源二进制 DLL；编译阶段也不依赖它们。启动器在需要时会自动拉取，也可手动通过 `victory.exe` 内置命令从官方渠道拉取并校验哈希/签名：
 
 ```powershell
 # 拉取 NVIDIA Streamline / DLSS / DLSS Frame Generation（约 70 MB → nvidia-sdk\）
-.\Get-NVIDIA-DLSS.cmd
+.\target\release\victory.exe get-dlss
 
 # 按需：拉取 AMD FidelityFX FSR 3 帧生成 DLL（约 30 MB → amd-sdk\，适用于 RTX 20/30 或偏好 FSR 3）
-.\Get-AMD-FSR.cmd
+.\target\release\victory.exe get-fsr
 
-# 按需：仅 Windows 10 需要，拉取 Microsoft D3D12 Agility SDK（约 22 MB → target\release\D3D12\）
-.\Get-D3D12.cmd
+# 按需：仅 Windows 10 需要，拉取 Microsoft D3D12 Agility SDK（约 22 MB → victory.exe 旁的 D3D12\）
+.\target\release\victory.exe get-d3d12
 ```
-
-也可直接通过 `victory.exe` 内置命令拉取：`victory.exe get-dlss`、`victory.exe get-fsr`、`victory.exe get-d3d12`。
 
 ### 3. 离线预编译着色器与管线缓存
 
 每次**首次运行新版本、更新显卡驱动或修改着色器翻译开关**后，驱动编译新管线会造成明显卡顿。推荐提前离线预编译并写入内容寻址缓存：
 
-#### 方法 A：通过 PowerShell 脚本一键预编译（推荐，自动带入当前启动开关）
+- **启动器 GUI（推荐）**：在原生启动器中点击 **预编译 / Preload**，会自动套用当前启动器配置中的着色器与运行时开关，保证缓存键与实际启动一致；同一界面也提供 **清空着色器缓存**。
+- **命令行**：
 
 ```powershell
-# 仅离线预编译着色器 + 历史运行过的管线，完成后自动退出（不启动窗口）
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -PreloadOnly
+# 1. 预编译（shaders + warm），--config 让缓存键与 `victory launch` 使用的配置一致
+.\target\release\victory.exe preload 'D:\MyContent' --config "$env:VICTORY_HOME\victory-launcher.toml"
 
-# 预编译全部已知管线（覆盖最全面，首次耗时较长，支持中断后断点续传）
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -PreloadOnly -PreloadAll
-
-# 如同时使用硬件光追，请加上 -HwRt 确保按 HWRT 对应的开关生成缓存
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -HwRt -PreloadOnly
-
-# 预编译完成后直接进入运行
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -Preload
-
-# 仅重新预热历史运行记录过的管线（换驱动后极速恢复）
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -WarmUsed
-```
-
-#### 方法 B：使用 `victory.exe` 独立 CLI 预编译
-
-```powershell
-# 1. 离线将 RDNA2/GFX10 着色器全部转译为 PC DXIL 并写入 cache_dir
-.\target\release\victory.exe shaders 'D:\MyContent' --jobs 16
-
-# 2. 根据历史记录的管线清单预编译 D3D12 驱动 PSO 缓存（--used 仅预热实际绘制过的管线）
-.\target\release\victory.exe warm --used --jobs 12
-
-# 3. 组合命令：依次执行 shaders + warm（等价于脚本的 -PreloadOnly）
-.\target\release\victory.exe preload 'D:\MyContent' --used --jobs 12
-# 或预热全部已知管线：
+# 2. 预热全部已知管线（覆盖最全面，首次耗时较长，中断后可断点续传）
 .\target\release\victory.exe preload 'D:\MyContent' --all --jobs 12
+
+# 3. 分步执行：仅转译着色器 / 仅预热历史绘制过的管线（换驱动后极速恢复）
+.\target\release\victory.exe shaders 'D:\MyContent' --jobs 16
+.\target\release\victory.exe warm --used --jobs 12
 
 # 4. 开发者验证：使用 dxil.dll 校验转译产物的 DXIL 合法性
 .\target\release\victory.exe translate 'D:\MyContent' --validate --jobs 16
@@ -186,164 +162,70 @@ cargo build --locked --profile diag -p victory --features diagnostics
 .\target\release\victory.exe clear-shaders
 ```
 
-> **提示**：预编译缓存按翻译器指纹、显卡与驱动版本隔离；如仅需释放空间或排查异常，可执行 `victory.exe clear-shaders`（或在 F1 菜单选择 `CLEAR SHADER CACHE`）。
+> **提示**：预编译缓存按翻译器指纹、显卡与驱动版本隔离；如仅需释放空间或排查异常，可执行 `victory.exe clear-shaders`。
 
 ---
 
 ## 启动方式
 
-> 请在**普通权限**终端窗口中运行，勿以管理员权限盲目启动，避免路径与输入权限异常。
+> 请在**普通权限**下运行，勿以管理员权限盲目启动，避免路径与输入权限异常。
 
-### 方式一：PowerShell 主力启动脚本（推荐）
+### 方式一：原生启动器 GUI（推荐）
 
-`scripts\play-foxhound.ps1`（与 `scripts\play-nvidia.ps1` 为同一启动器）是功能最全的启动入口，若尚未编译 `victory.exe` 会在首次运行时自动触发 `cargo build`：
+直接双击 `target\release\victory.exe`（无参数时默认打开启动器，等价于 `victory.exe gui`）：
+
+- 选择目标可执行文件、主机配置（Series X / Series S）、分辨率、DLSS 档位、帧生成后端与倍率、光追模式（`HWRT` / `SWRT` / 关闭）；
+- 选择性能预设：**`rtx4090`**（默认，RTX 4090 + 3D V-Cache 双 CCD 调优）、`balanced`、`safe`，并可单独开关提交拆分、ReBAR 直写、窄 Barrier 等选项；
+- 在“自定义环境变量”中追加或覆盖任意 `VICTORY_*` 开关；配置 HUD 位置与显示项；
+- 所有设置保存在 `victory-launcher.toml`（位于 `VICTORY_HOME`，未设置时为 `%LOCALAPPDATA%\victory`）。
+
+### 方式二：无界面按配置启动（`victory launch`）
+
+复用启动器保存的 TOML 配置直接启动，不打开 GUI，适合脚本化与自动化基准测试：
 
 ```powershell
-# 1. 默认启动：Series X 配置，原生 2560x1440，DLSS Quality，不锁帧
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe'
+# 使用默认配置（VICTORY_HOME\victory-launcher.toml）
+.\target\release\victory.exe launch
 
-# 2. 开启 DLSS 质量 + DLSS 帧生成（RTX 40 支持 2x；RTX 50 支持 2x-6x）
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -Dlss quality -FrameGen -FrameGenX 2
-
-# 3. 原生 1440p + 硬件光线追踪（DXR 1.1），关闭 DLSS（纯原生画质）
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -Res 1440 -Dlss off -HwRt
-
-# 4. RTX 4090 / 32 GB RAM + 3D V-Cache 推荐高性能原生 HWRT 启动命令
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -Res 1440 -Dlss off -HwRt -NoMenu -More @{
-    VICTORY_SUBMIT_SPLIT      = '1'
-    VICTORY_OFF_LINE          = '1'
-    VICTORY_ASK_FIRST         = '1'
-    VICTORY_SWEEP_AHEAD       = '1'
-    VICTORY_TABLE_SAME        = '1'
-    VICTORY_INDIRECT_BATCH    = '3'
-    VICTORY_CARD_STEPS_JOIN   = '256'
-    VICTORY_PLACED_FILLS      = '1'
-    VICTORY_NARROW_BARRIERS   = '1'
-    VICTORY_LAND_SKIP         = '1'
-    VICTORY_SEND_BAR          = '1'
-    VICTORY_SNAP_BESIDE       = '1'
-    VICTORY_WC_BAR            = '1'
-    VICTORY_WINDOWS_BAR_MB    = '6144'
-    VICTORY_CARD_CPU_HEAP     = '1'
-    VICTORY_WINDOW_KB         = '1024'
-    VICTORY_WINDOW_TAILS      = '1'
-    VICTORY_WAIT_SPIN         = '250'
-    VICTORY_THIN_COALESCE     = '1'
-    VICTORY_DUE_INDEX         = '1'
-    VICTORY_CLOSE_LEAN        = '2'
-    VICTORY_HW_RT_TUNE_FLAGS  = '1'
-    VICTORY_SUBMIT_CORE_ALONE = '1'
-    VICTORY_THIN_THREADS      = '8'
-}
-
-# 5. Series S 轻量配置（内部 1280x720，更低显存占用）
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -SeriesS -Dlss balanced
+# 使用指定配置文件（例如为 A/B 对比准备多份配置）
+.\target\release\victory.exe launch --config 'D:\victory-data\bench-launcher.toml'
 ```
 
-### 方式二：32 GB 内存 + 硬件光追专用脚本
-
-`scripts\play-memory-rt.ps1` 封装了 `play-foxhound.ps1`，默认开启硬件 DXR 光追与文件映射分页内存控制（未设置 `VICTORY_HOME` 时默认写入 `%LOCALAPPDATA%\victory\memory-rt`）：
+### 方式三：底层 CLI 直接运行（调试用）
 
 ```powershell
-# 默认：Series X 4K 输出 + DLSS Performance + 2x 帧生成 + HWRT + 内存优化
-.\scripts\play-memory-rt.ps1 -Exe 'D:\MyContent\target.exe'
-
-# 原生 1440p + 关闭 DLSS/帧生成 + 保留 HWRT 与内存优化
-.\scripts\play-memory-rt.ps1 -Exe 'D:\MyContent\target.exe' -Res 1440 -Dlss off -NoFrameGen
-
-# 诊断模式（使用 diag 构建 + DRED 设备丢失面包屑定位）
-.\scripts\play-memory-rt.ps1 -Exe 'D:\MyContent\target.exe' -Dred
-```
-
-### 方式三：一键批处理启动器
-
-- **`PLAY_FRAMEGEN.cmd`**：交互式 1–6 模式菜单（自动查找目标目录或读取仓库内 `game_dir.txt`，自动校验备份存档与拉取 SDK）。
-  - `PLAY_FRAMEGEN.cmd check`：仅检查环境与路径是否就绪。
-  - `PLAY_FRAMEGEN.cmd 1`：直接以模式 1（Series X 1440p + DLSS Quality + 帧生成）启动。
-- **`Play-MyRig.cmd`**（调用 `scripts\play-rig.ps1`）：自动检测本机提交内存、CPU 拓扑与显存并匹配参数；传入 `-Summary` 可直接解析日志输出帧率、卡顿与内存摘要。
-
-### 方式四：单文件 `victory.exe` / CLI 直接运行
-
-```powershell
-# 1. 将 target\release\victory.exe 复制到目标目录中双击（等价于 victory.exe play）
-# 2. 或在命令行显式运行：
-.\target\release\victory.exe play --exe 'D:\MyContent\target.exe'
-
-# 3. 底层原始启动（无预设包装，适合精细调试）：
+# 无预设包装的原始启动，适合精细调试；开关全部通过 VICTORY_* 环境变量传入
+$env:VICTORY_HW_RT = '1'
 .\target\release\victory.exe run 'D:\MyContent\target.exe' --console series-x --execute
 
-# 4. 查看当前生效的缓存/存档/数据目录配置：
+# 查看当前生效的缓存/存档/数据目录配置
 .\target\release\victory.exe config
 ```
 
-### 方式五：通过 Steam 启动（手柄 / Steam Input）
+### 方式四：通过 Steam 启动（手柄 / Steam Input）
 
-若需要 Steam 覆盖层或 Steam Input 虚拟手柄映射：
-
-1. 编译 Steam 包装器：`scripts\build-steam-launcher.cmd`（生成 `scripts\play-foxhound.exe`）；
-2. 在 Steam 中选择 **添加非 Steam 游戏 → 浏览**，选中 `scripts\play-foxhound.exe`；
-3. 在属性 → 启动选项中填入目标路径及参数，例如：
-   ```text
-   "D:\MyContent\target.exe" -HwRt -Dlss quality -FrameGen
-   ```
-   （也可写入 `scripts\play-args.txt`，每行一个参数；传递多个环境变量用逗号分隔：`-More VICTORY_GAMEPAD_LOG=1,VICTORY_AMBIENT=0`）。
+若需要 Steam 覆盖层或 Steam Input 虚拟手柄映射：在 Steam 中选择 **添加非 Steam 游戏 → 浏览**，选中 `target\release\victory.exe`，并在属性 → 启动选项中填入 `launch`（可追加 `--config <路径>`），即可跳过 GUI 直接按已保存配置启动。
 
 ---
 
 ## 启动参数与环境变量参考
 
-### `play-foxhound.ps1` / `play-nvidia.ps1` 参数
-
-| 参数 | 可选值 / 默认值 | 说明 |
-| --- | --- | --- |
-| `-Exe <路径>` | **必填** | 用户自备目标可执行文件的完整路径 |
-| `-Build` | `release`（默认） / `diag` | 选择发布版或诊断版 `victory.exe`（`diag` 包含抓帧、时间线与 DRED 能力但略慢） |
-| `-SeriesS` | 开关（默认关闭） | 切换为 Series S 配置文件（内部 1280x720，资源占用更低） |
-| `-Res` | `1440`（默认） / `1080to1440` / `4k` | Series X 分辨率模式：原生 `2560x1440` / 内部 `1080p` 放大至 `1440p` / 原生 `3840x2160` |
-| `-Dlss` | `quality`（默认） / `off` / `dlaa` / `balanced` / `performance` / `ultraperformance` | DLSS 超分辨率档位；`off` 为关闭 DLSS（使用原始渲染/原生放大） |
-| `-HwRt` | 开关（默认关闭） | 开启原生 DXR 1.1 硬件光线追踪（`VICTORY_HW_RT=1`，同时关闭近似环境光 `VICTORY_AMBIENT=0`） |
-| `-FrameGen` | 开关（默认关闭） | 启动时即开启帧生成（需同时开启 DLSS） |
-| `-FrameGenX` | `2`–`6`（默认 `2`） | 帧生成倍率（RTX 40 原生最高 `2`；`3`–`6` 需 RTX 50） |
-| `-FrameGenReady` | 开关（默认关闭） | 启动时初始化 Streamline 交换链但不输出插帧，便于在 F1 菜单内热切换（会略有帧率代价） |
-| `-FgType` | `auto`（默认） / `dlss` / `fsr` | 选择帧生成后端：`auto` 在 RTX 40/50 用 DLSS FG、旧卡回退 AMD FSR 3；`fsr` 强制 FSR 3（最高 2x） |
-| `-Fps` | `1`–`1000`（默认 `1000`） | 目标帧率上限；`1000` 表示解除帧率限制（并自动同步模拟步长），`30` 为主机原生速率 |
-| `-FixedStep` | 开关（默认关闭） | 仅修改框架时钟（`VICTORY_FRAME_INTERVAL_US`）而不修改模拟步长 |
-| `-Preload` | 开关 | 启动前执行 `victory preload` 预编译着色器与管线，完成后自动进入运行 |
-| `-PreloadOnly` | 开关 | 仅执行预编译并退出，不启动主程序 |
-| `-PreloadAll` | 开关 | 与 `-Preload` / `-PreloadOnly` 联用，预热全部已知管线（而不只是历史绘制过的管线） |
-| `-WarmUsed` | 开关 | 仅运行 `victory warm --used` 预热历史用到的管线并退出 |
-| `-Splash <文件或URL>` / `-NoPreloadWindow` | 字符串 / 开关 | 自定义预编译进度窗口背景图 / 关闭图形进度窗仅在控制台输出 |
-| `-NoMenu` | 开关 | 忽略 `victory-settings.txt` 中 F1 菜单保存的配置，严格使用本次命令行参数（适合 A/B 基准测试） |
-| `-More` | Hashtable 或 `NAME=VAL,...` | 追加或覆盖任意 `VICTORY_*` 环境变量；留空值（`NAME=`）可清除该开关 |
-
-### `play-memory-rt.ps1` 专属参数
-
-| 参数 | 说明 |
-| --- | --- |
-| `-NoHwRt` | 关闭硬件光线追踪（用于 A/B 对照） |
-| `-NoMemory` | 关闭文件映射分页与自适应视图缓存策略（用于 A/B 对照） |
-| `-Dred` | 自动切换到 `diag` 构建并开启 `VICTORY_D3D12_DRED=1` 与同步日志，用于定位 GPU 设备丢失 |
-| `-NoRtEvict` | 禁用 HWRT 空闲结构驱逐（`VICTORY_HW_RT_EVICT=0`） |
-| `-RtCheck` | 开启 BLAS/TLAS 生命周期自检（`VICTORY_HW_RT_CHECK=1`） |
-| `-SubmitSplit` | 开启双线程提交准备/发送分离（`VICTORY_SUBMIT_SPLIT=1`） |
-| `-PortConstants` | 开启 32 位原地常量堆（实验项，硬件光追下默认关闭） |
-| `-NoCardStepsJoin` | 禁用常量环 GPU→GPU 拷贝合并 |
-
 ### `victory.exe` 核心子命令
 
 | 子命令 | 用途 |
 | --- | --- |
-| `victory play` | 以内置预设启动当前目录或指定路径的目标程序（双击 `victory.exe` 的默认动作） |
-| `victory run <exe> --execute [--console series-x\|series-s]` | 准备、映射、绑定并执行目标程序 |
-| `victory preload [paths...] [--used \| --all] [--jobs N]` | 离线转译着色器并预编译 D3D12 驱动管线缓存 |
+| `victory gui` | 打开原生启动器（无参数运行 `victory.exe` 的默认动作） |
+| `victory launch [--config <toml>]` | 按启动器 TOML 配置无界面启动目标程序 |
+| `victory run <exe> --execute [--console series-x\|series-s]` | 准备、映射、绑定并执行目标程序（底层调试入口） |
+| `victory preload [paths...] [--config <toml>] [--used \| --all] [--jobs N]` | 离线转译着色器并预编译 D3D12 驱动管线缓存 |
 | `victory shaders [paths...] [--jobs N]` | 仅离线转译着色器至内容寻址缓存 |
 | `victory warm [--used] [--jobs N] [--limit N] [--again]` | 根据管线记录表预热驱动 PSO 缓存 |
 | `victory translate [paths...] [--validate] [--pipelines] [--jobs N]` | 批量测试着色器转译并用 `dxil.dll` 验证 |
 | `victory clear-shaders` | 清除已生成的着色器与管线缓存 |
 | `victory config` | 打印并校验当前生效的目录配置（`VICTORY_HOME` / `victory.toml`） |
 | `victory get-dlss` / `get-fsr` / `get-d3d12` / `get-mfg` | 按需从官方上游拉取并校验运行时组件 |
-| `victory upscaler-check [--validate] [--validate-framegen]` | 脱离目标程序单独验证本机 DLSS / Frame Generation 工作状态 |
-| `victory pads [--seconds N]` | 实时打印已连接手柄与按键编号，辅助配置 `VICTORY_PAD_BUTTONS` |
+| `victory upscaler-check [--device] [--present]` | 脱离目标程序单独验证本机 DLSS / Frame Generation 工作状态 |
+| `victory pads` | 实时打印已连接手柄与按键编号，辅助配置 `VICTORY_PAD_BUTTONS` |
 | `victory inspect <file>` / `victory census` | 检查 PE 镜像结构、导入表与 HLE 覆盖率 |
 
 ### 常用 `VICTORY_*` 环境变量开关

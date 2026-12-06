@@ -16,14 +16,11 @@
   - [2. Fetching Third-Party Runtime SDKs (Optional)](#2-fetching-third-party-runtime-sdks-optional)
   - [3. Offline Shader & Pipeline Pre-Compilation](#3-offline-shader--pipeline-pre-compilation)
 - [How to Launch](#how-to-launch)
-  - [Option 1: PowerShell Primary Launcher (Recommended)](#option-1-powershell-primary-launcher-recommended)
-  - [Option 2: 32 GB RAM + Hardware RT Dedicated Script](#option-2-32-gb-ram--hardware-rt-dedicated-script)
-  - [Option 3: One-Click Batch Launchers](#option-3-one-click-batch-launchers)
-  - [Option 4: Standalone `victory.exe` / Direct CLI](#option-4-standalone-victoryexe--direct-cli)
-  - [Option 5: Launching via Steam (Steam Input / Controllers)](#option-5-launching-via-steam-steam-input--controllers)
+  - [Option 1: Native Launcher GUI (Recommended)](#option-1-native-launcher-gui-recommended)
+  - [Option 2: Headless Launch from Config (`victory launch`)](#option-2-headless-launch-from-config-victory-launch)
+  - [Option 3: Low-Level CLI (Debugging)](#option-3-low-level-cli-debugging)
+  - [Option 4: Launching via Steam (Steam Input / Controllers)](#option-4-launching-via-steam-steam-input--controllers)
 - [Launch Parameters & Environment Variables](#launch-parameters--environment-variables)
-  - [`play-foxhound.ps1` / `play-nvidia.ps1` Parameters](#play-foxhoundps1--play-nvidiaps1-parameters)
-  - [`play-memory-rt.ps1` Parameters](#play-memory-rtps1-parameters)
   - [`victory.exe` Core Subcommands](#victoryexe-core-subcommands)
   - [Common `VICTORY_*` Environment Switches](#common-victory_-environment-switches)
 - [In-App Hotkeys & Controls](#in-app-hotkeys--controls)
@@ -126,217 +123,109 @@ cargo build --locked --profile diag -p victory --features diagnostics
 
 ### 2. Fetching Third-Party Runtime SDKs (Optional)
 
-Proprietary NVIDIA, AMD, and Microsoft SDK DLLs are **never** stored in this repository and are **not** required to compile. Fetch them on demand from their official upstream repositories (verified by signature / SHA-256):
+Due to licensing, this repository ships no NVIDIA, AMD, or Microsoft closed-source DLLs, and the build does not need them. The launcher fetches them on demand, or you can fetch them manually (hash/signature verified) with the built-in `victory.exe` commands:
 
 ```powershell
 # NVIDIA Streamline / DLSS / DLSS Frame Generation (~70 MB -> nvidia-sdk\)
-.\Get-NVIDIA-DLSS.cmd
+.\target\release\victory.exe get-dlss
 
 # Optional: AMD FidelityFX FSR 3 Frame Generation (~30 MB -> amd-sdk\, for RTX 20/30 or FSR 3 preference)
-.\Get-AMD-FSR.cmd
+.\target\release\victory.exe get-fsr
 
-# Optional (Windows 10 only): Microsoft D3D12 Agility SDK (~22 MB -> target\release\D3D12\)
-.\Get-D3D12.cmd
+# Optional, Windows 10 only: Microsoft D3D12 Agility SDK (~22 MB -> D3D12\ beside victory.exe)
+.\target\release\victory.exe get-d3d12
 ```
-
-Equivalently via `victory.exe`: `victory.exe get-dlss`, `victory.exe get-fsr`, `victory.exe get-d3d12`.
 
 ### 3. Offline Shader & Pipeline Pre-Compilation
 
-After building a new version, updating GPU drivers, or changing translation switches, compiling pipelines on the fly causes heavy initial stutter. Pre-warm the content-addressed shader cache and driver PSO cache offline:
+After **a new build, a driver update, or a change of shader-translation switches**, compiling new pipelines in the driver causes noticeable hitches. Pre-compile them into the content-addressed cache ahead of time:
 
-#### Method A: Launcher Preload Flags (Recommended — inherits exact launch switches)
-
-```powershell
-# Translate all shaders + warm pipelines recorded by earlier runs, then exit
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -PreloadOnly
-
-# Translate all shaders + warm EVERY known pipeline (slower, full coverage, resumable)
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -PreloadOnly -PreloadAll
-
-# Add -HwRt when pre-compiling for Hardware Ray Tracing runs
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -HwRt -PreloadOnly
-
-# Pre-compile and immediately start the title
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -Preload
-
-# Re-warm only previously used pipelines (fast recovery after a driver update)
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -WarmUsed
-```
-
-#### Method B: Direct `victory.exe` CLI Commands
+- **Launcher GUI (recommended)**: click **Preload** in the native launcher. It applies the shader/runtime switches of the current launcher config so cache keys match the real launch; the same window also offers **Clear Shader Cache**.
+- **Command line**:
 
 ```powershell
-# 1. Translate all RDNA2/GFX10 shaders into cache_dir
-.\target\release\victory.exe shaders 'D:\MyContent' --jobs 16
+# 1. Preload (shaders + warm); --config keeps cache keys identical to `victory launch`
+.\target\release\victory.exe preload 'D:\MyContent' --config "$env:VICTORY_HOME\victory-launcher.toml"
 
-# 2. Warm host D3D12 pipelines from the pipeline book (--used = pipelines drawn in prior runs)
-.\target\release\victory.exe warm --used --jobs 12
-
-# 3. Combined shaders + warm step
-.\target\release\victory.exe preload 'D:\MyContent' --used --jobs 12
-# Or warm every known pipeline:
+# 2. Warm every known pipeline (most complete; long the first time, resumable)
 .\target\release\victory.exe preload 'D:\MyContent' --all --jobs 12
 
-# 4. Validate emitted DXIL against dxil.dll
+# 3. Step by step: translate shaders only / warm only previously drawn pipelines (fast after a driver update)
+.\target\release\victory.exe shaders 'D:\MyContent' --jobs 16
+.\target\release\victory.exe warm --used --jobs 12
+
+# 4. Developer validation: check translated DXIL with dxil.dll
 .\target\release\victory.exe translate 'D:\MyContent' --validate --jobs 16
 
-# 5. Clear shader & pipeline caches (keeps settings, saves, and logs intact)
+# 5. Clear shader & pipeline caches (settings, saves and logs are kept)
 .\target\release\victory.exe clear-shaders
 ```
+
+> **Tip**: caches are keyed by translator fingerprint, GPU, and driver version; run `victory.exe clear-shaders` to free space or rule out cache issues.
 
 ---
 
 ## How to Launch
 
-> Run from a standard (non-Administrator) PowerShell or Command Prompt window.
+> Run as a **normal user**; do not launch as Administrator, to avoid path and input permission issues.
 
-### Option 1: PowerShell Primary Launcher (Recommended)
+### Option 1: Native Launcher GUI (Recommended)
 
-`scripts\play-foxhound.ps1` (also available as `scripts\play-nvidia.ps1`) is the main launcher and automatically runs `cargo build` on first launch if `victory.exe` does not exist yet:
+Double-click `target\release\victory.exe` (with no arguments it opens the launcher, same as `victory.exe gui`):
+
+- Pick the title executable, console profile (Series X / Series S), resolution, DLSS mode, frame generation backend & multiplier, and ray tracing mode (`HWRT` / `SWRT` / off);
+- Pick a performance preset: **`rtx4090`** (default, tuned for RTX 4090 + dual-CCD 3D V-Cache), `balanced`, or `safe`, and toggle individual options (submit split, ReBAR direct writes, narrow barriers, ...);
+- Add or override any `VICTORY_*` switch under custom environment overrides, and configure the HUD position and items;
+- Everything is saved to `victory-launcher.toml` (in `VICTORY_HOME`, else `%LOCALAPPDATA%\victory`).
+
+### Option 2: Headless Launch from Config (`victory launch`)
+
+Reuse the launcher's saved TOML config without opening the GUI — ideal for scripting and automated benchmarks:
 
 ```powershell
-# 1. Default: Series X profile, native 2560x1440, DLSS Quality, uncapped frame pacing
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe'
+# Default config (VICTORY_HOME\victory-launcher.toml)
+.\target\release\victory.exe launch
 
-# 2. DLSS Quality + DLSS Frame Generation (2x on RTX 40; 2x-6x on RTX 50)
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -Dlss quality -FrameGen -FrameGenX 2
-
-# 3. Native 1440p + DXR 1.1 Hardware Ray Tracing, no DLSS
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -Res 1440 -Dlss off -HwRt
-
-# 4. Recommended RTX 4090 / 32 GB RAM / 3D V-Cache high-performance native HWRT preset
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -Res 1440 -Dlss off -HwRt -NoMenu -More @{
-    VICTORY_SUBMIT_SPLIT      = '1'
-    VICTORY_OFF_LINE          = '1'
-    VICTORY_ASK_FIRST         = '1'
-    VICTORY_SWEEP_AHEAD       = '1'
-    VICTORY_TABLE_SAME        = '1'
-    VICTORY_INDIRECT_BATCH    = '3'
-    VICTORY_CARD_STEPS_JOIN   = '256'
-    VICTORY_PLACED_FILLS      = '1'
-    VICTORY_NARROW_BARRIERS   = '1'
-    VICTORY_LAND_SKIP         = '1'
-    VICTORY_SEND_BAR          = '1'
-    VICTORY_SNAP_BESIDE       = '1'
-    VICTORY_WC_BAR            = '1'
-    VICTORY_WINDOWS_BAR_MB    = '6144'
-    VICTORY_CARD_CPU_HEAP     = '1'
-    VICTORY_WINDOW_KB         = '1024'
-    VICTORY_WINDOW_TAILS      = '1'
-    VICTORY_WAIT_SPIN         = '250'
-    VICTORY_THIN_COALESCE     = '1'
-    VICTORY_DUE_INDEX         = '1'
-    VICTORY_CLOSE_LEAN        = '2'
-    VICTORY_HW_RT_TUNE_FLAGS  = '1'
-    VICTORY_SUBMIT_CORE_ALONE = '1'
-    VICTORY_THIN_THREADS      = '8'
-}
-
-# 5. Series S lightweight profile (internal 1280x720, lower VRAM usage)
-.\scripts\play-foxhound.ps1 -Exe 'D:\MyContent\target.exe' -SeriesS -Dlss balanced
+# A specific config file (e.g. several configs for A/B comparisons)
+.\target\release\victory.exe launch --config 'D:\victory-data\bench-launcher.toml'
 ```
 
-### Option 2: 32 GB RAM + Hardware RT Dedicated Script
-
-`scripts\play-memory-rt.ps1` wraps `play-foxhound.ps1` with DXR 1.1 hardware ray tracing and bounded file-backed memory settings enabled by default (stores data under `VICTORY_HOME`, defaulting to `%LOCALAPPDATA%\victory\memory-rt`):
+### Option 3: Low-Level CLI (Debugging)
 
 ```powershell
-# Default: Series X 4K output, DLSS Performance, 2x Frame Gen, HWRT, bounded memory
-.\scripts\play-memory-rt.ps1 -Exe 'D:\MyContent\target.exe'
-
-# Native 1440p, no DLSS / no Frame Gen, HWRT + bounded memory
-.\scripts\play-memory-rt.ps1 -Exe 'D:\MyContent\target.exe' -Res 1440 -Dlss off -NoFrameGen
-
-# Diagnostics build + DRED device-removed tracing
-.\scripts\play-memory-rt.ps1 -Exe 'D:\MyContent\target.exe' -Dred
-```
-
-### Option 3: One-Click Batch Launchers
-
-- **`PLAY_FRAMEGEN.cmd`**: interactive preset menu (modes 1–6; `PLAY_FRAMEGEN.cmd check` inspects paths and SDK readiness; reads `game_dir.txt` if present).
-- **`Play-MyRig.cmd`** (`scripts\play-rig.ps1`): inspects host RAM, VRAM, and CPU cores to pick safe defaults; supports `-Summary` to summarize frame rate, stutters, and memory from a run log.
-
-### Option 4: Standalone `victory.exe` / Direct CLI
-
-```powershell
-# Double-clicking victory.exe inside your local content folder invokes `victory play`
-.\target\release\victory.exe play --exe 'D:\MyContent\target.exe'
-
-# Low-level runner (no launcher preset switches)
+# Raw launch without presets; all switches come from VICTORY_* environment variables
+$env:VICTORY_HW_RT = '1'
 .\target\release\victory.exe run 'D:\MyContent\target.exe' --console series-x --execute
 
-# Inspect resolved directories
+# Show the resolved cache/save/data directory configuration
 .\target\release\victory.exe config
 ```
 
-### Option 5: Launching via Steam (Steam Input / Controllers)
+### Option 4: Launching via Steam (Steam Input / Controllers)
 
-1. Build the Steam wrapper once: `scripts\build-steam-launcher.cmd` (produces `scripts\play-foxhound.exe`).
-2. In Steam: **Games → Add a Non-Steam Game → Browse** → select `scripts\play-foxhound.exe`.
-3. Under **Properties → Launch Options**, pass the title executable path and flags:
-   ```text
-   "D:\MyContent\target.exe" -HwRt -Dlss quality -FrameGen
-   ```
-   Alternatively, put one argument per line in `scripts\play-args.txt`. Multiple `-More` env overrides can be comma-separated: `-More VICTORY_GAMEPAD_LOG=1,VICTORY_AMBIENT=0`.
+For the Steam overlay or Steam Input controller mapping: in Steam choose **Add a Non-Steam Game → Browse**, select `target\release\victory.exe`, and set the launch options to `launch` (optionally `--config <path>`) to start straight from the saved config without the GUI.
 
 ---
 
 ## Launch Parameters & Environment Variables
 
-### `play-foxhound.ps1` / `play-nvidia.ps1` Parameters
-
-| Flag | Values / Default | Description |
-| --- | --- | --- |
-| `-Exe <path>` | **Required** | Full path to the user-supplied title executable |
-| `-Build` | `release` (default) / `diag` | Select release or diagnostics (`--features diagnostics`) binary |
-| `-SeriesS` | Switch (off) | Use Series S profile (1280x720 internal, lower memory/VRAM) |
-| `-Res` | `1440` (default) / `1080to1440` / `4k` | Series X resolution: native 2560x1440 / 1080p scene upscaled to 1440p / native 3840x2160 |
-| `-Dlss` | `quality` (default) / `off` / `dlaa` / `balanced` / `performance` / `ultraperformance` | DLSS Super Resolution mode (`off` disables DLSS) |
-| `-HwRt` | Switch (off) | Enable native DXR 1.1 hardware ray tracing (`VICTORY_HW_RT=1`, `VICTORY_AMBIENT=0`) |
-| `-FrameGen` | Switch (off) | Enable Frame Generation from startup (requires DLSS) |
-| `-FrameGenX` | `2`–`6` (default `2`) | Frame Generation multiplier (2x on RTX 40; up to 6x on RTX 50) |
-| `-FrameGenReady` | Switch (off) | Initialize Streamline swapchain for live F1 toggling while starting off |
-| `-FgType` | `auto` (default) / `dlss` / `fsr` | Frame Generation backend (`auto` picks DLSS on RTX 40/50 and FSR 3 on older cards) |
-| `-Fps` | `1`–`1000` (default `1000`) | Target FPS cap (`1000` = uncapped with coupled simulation step; `30` = native console rate) |
-| `-FixedStep` | Switch (off) | Override frame clock only (`VICTORY_FRAME_INTERVAL_US`) without changing simulation rate |
-| `-Preload` | Switch | Run `victory preload` before launching the title |
-| `-PreloadOnly` | Switch | Run `victory preload` and exit without launching the title |
-| `-PreloadAll` | Switch | With `-Preload` / `-PreloadOnly`, warm every known pipeline (`victory preload --all`) |
-| `-WarmUsed` | Switch | Run `victory warm --used` and exit |
-| `-Splash <file\|URL>` / `-NoPreloadWindow` | String / Switch | Custom preload splash background / disable preload GUI window |
-| `-NoMenu` | Switch | Ignore saved F1 menu settings (`victory-settings.txt`); ideal for controlled benchmarks |
-| `-More` | Hashtable or `NAME=VAL,...` | Add or override any `VICTORY_*` env var (`NAME=` unsets it) |
-
-### `play-memory-rt.ps1` Parameters
-
-| Flag | Description |
-| --- | --- |
-| `-NoHwRt` | Disable DXR hardware ray tracing (for A/B comparisons) |
-| `-NoMemory` | Disable file-backed pages and adaptive virtual view caches |
-| `-Dred` | Use `diag` build with `VICTORY_D3D12_DRED=1` and synchronous logging |
-| `-NoRtEvict` | Keep all built HWRT acceleration structures resident (`VICTORY_HW_RT_EVICT=0`) |
-| `-RtCheck` | Enable BLAS/TLAS lifetime verification (`VICTORY_HW_RT_CHECK=1`) |
-| `-SubmitSplit` | Enable two-thread prepare/send submission pipeline (`VICTORY_SUBMIT_SPLIT=1`) |
-| `-PortConstants` | Enable experimental 32-bit in-place graphics heap (off by default under HWRT) |
-| `-NoCardStepsJoin` | Disable coalescing adjacent GPU→GPU constant-ring copies |
-
 ### `victory.exe` Core Subcommands
 
 | Subcommand | Purpose |
 | --- | --- |
-| `victory play` | Launch with built-in defaults (invoked automatically when double-clicking `victory.exe`) |
-| `victory run <exe> --execute [--console series-x\|series-s]` | Prepare, map, bind, and execute a title binary |
-| `victory preload [paths...] [--used \| --all] [--jobs N]` | Offline shader translation + D3D12 pipeline warming |
-| `victory shaders [paths...] [--jobs N]` | Offline RDNA2→DXIL shader translation only |
-| `victory warm [--used] [--jobs N] [--limit N] [--again]` | Pre-compile recorded pipelines into the GPU driver cache |
-| `victory translate [paths...] [--validate] [--pipelines] [--jobs N]` | Translate shaders and validate DXIL via `dxil.dll` |
-| `victory clear-shaders` | Remove cached translated shaders and pipeline libraries |
-| `victory config` | Display and validate resolved paths (`VICTORY_HOME` / `victory.toml`) |
-| `victory get-dlss` / `get-fsr` / `get-d3d12` / `get-mfg` | Fetch and verify optional third-party runtime files |
-| `victory upscaler-check [--validate] [--validate-framegen]` | Verify DLSS / Frame Generation standalone without a title |
-| `victory pads [--seconds N]` | Live gamepad input & button-index inspector |
-| `victory inspect <file>` / `victory census` | PE inspection and HLE import coverage census |
+| `victory gui` | Open the native launcher (default when `victory.exe` runs without arguments) |
+| `victory launch [--config <toml>]` | Launch the title headless from a launcher TOML config |
+| `victory run <exe> --execute [--console series-x\|series-s]` | Prepare, map, bind and execute the title (low-level debugging entry) |
+| `victory preload [paths...] [--config <toml>] [--used \| --all] [--jobs N]` | Translate shaders offline and pre-build D3D12 driver pipeline caches |
+| `victory shaders [paths...] [--jobs N]` | Translate shaders into the content-addressed cache only |
+| `victory warm [--used] [--jobs N] [--limit N] [--again]` | Warm the driver PSO cache from the recorded pipeline book |
+| `victory translate [paths...] [--validate] [--pipelines] [--jobs N]` | Batch-test shader translation and validate with `dxil.dll` |
+| `victory clear-shaders` | Delete generated shader & pipeline caches |
+| `victory config` | Print and check the resolved directory configuration (`VICTORY_HOME` / `victory.toml`) |
+| `victory get-dlss` / `get-fsr` / `get-d3d12` / `get-mfg` | Fetch and verify runtime components from official upstreams |
+| `victory upscaler-check [--device] [--present]` | Check DLSS / Frame Generation on this PC without the title |
+| `victory pads` | Show connected pads and live button numbers for `VICTORY_PAD_BUTTONS` |
+| `victory inspect <file>` / `victory census` | Inspect PE structure, imports and HLE coverage |
 
 ### Common `VICTORY_*` Environment Switches
 
