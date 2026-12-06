@@ -977,24 +977,27 @@ fn is_split_work_op(op: u64) -> bool {
 
 #[inline]
 fn is_unsplittable_op(op: u64) -> bool {
-    op == UPLOAD
-        || op == EXTERNAL
+    // Note: `UPLOAD` only pushes its `Box<Upload>` onto the sub-recording's
+    // `HostList::uploads` to keep upload memory alive until the submission's
+    // GPU fence retires; all split sub-recordings run in the same submission.
+    op == EXTERNAL
         || op == HWRT
         || op == Plain::WAIT_VALUE as u64
         || op == Plain::WAIT_VALUE64 as u64
 }
 
-/// Splits a giant deferred Direct recording (`>= 320` draw/dispatch ops) into
-/// `2..=4` independent `Recording`s with exact state-restore preludes so
-/// multiple `victory-list-*` threads translate it in parallel (`a144b` vs
-/// `a144c` confirmed `320/240/4` cuts `>5ms` lists in half vs `420/360/3`
-/// without increasing walk-phase cold placed-buffer misses (`a146a` showed
-/// `160/120/6` shattered `fresh_tables`/`ListViews` and added +5.5k `pb`/f).
+/// Splits a giant deferred Direct recording (`>= 240` draw/dispatch ops) into
+/// `2..=6` independent `Recording`s with exact state-restore preludes so
+/// multiple `victory-list-*` threads translate it in parallel. Post `CPU-13A`
+/// (cross-list `shared_root_srvs`, persistent `cbv_made`, 64 B `ListView`),
+/// raising `MAX_SLICES` to `6` and lowering the entry threshold to `240/180`
+/// splits both `248`-indirect single lists and `1,400+`-indirect mega-lists
+/// to cut `rec_max` and `lane_wait: rec` without `a146a`'s `160/120` fragmentation.
 fn split_recording(rec: Arc<Recording>) -> Vec<Arc<Recording>> {
-    const MIN_WORDS: usize = 4_000;
-    const MIN_WORK_OPS: usize = 320;
-    const TARGET_OPS_PER_SLICE: usize = 240;
-    const MAX_SLICES: usize = 4;
+    const MIN_WORDS: usize = 2_400;
+    const MIN_WORK_OPS: usize = 240;
+    const TARGET_OPS_PER_SLICE: usize = 180;
+    const MAX_SLICES: usize = 6;
 
     if rec.kind != 0 || rec.done() {
         return vec![rec];

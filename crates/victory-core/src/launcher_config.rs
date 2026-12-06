@@ -725,7 +725,12 @@ impl LauncherConfig {
             set("VICTORY_OFF_LINE", "1");
             set("VICTORY_ASK_FIRST", "1");
             set("VICTORY_SUBMIT_CORE_ALONE", "1");
-            set("VICTORY_OFF_TITLE_CCD", "vcache");
+            // Post CPU-13A (`VICTORY_THIN` ~100 thread-ms/f, ~42% CCD1 util): keep
+            // the title 100% alone on CCD0's 5 V-Cache cores (`C0..C9`) and
+            // `victory-submit` on dedicated V-Cache core `C10`, moving all Rust
+            // helpers (`wide`/`wide-sub`/`land`/`relay`/`list`/`send`/`ask`) onto
+            // the 5.6 GHz worker CCD with prioritized scheduling.
+            set("VICTORY_OFF_TITLE_CCD", "vcache_all");
             set("VICTORY_WIDE_THREADS", "6");
             set("VICTORY_RYZEN_PREP", "1");
             set("VICTORY_CLOSE_LEAN", "2");

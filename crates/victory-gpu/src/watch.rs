@@ -3963,6 +3963,9 @@ struct AliasScratch {
 }
 
 /// Processes one 4 MiB stripe `(w, cur, to)` of a view guard pass.
+/// Cross-shard aliases are appended to `deferred_aliases` as `(parent_shard,
+/// parent_block, other_pages)` so [`guard_inner`] batches and coalesces them
+/// across ALL stripes of `[first, last)` once.
 /// Returns `(was_clean, shard_committed_epoch)`.
 #[allow(clippy::too_many_arguments)]
 fn guard_stripe(
@@ -3972,7 +3975,7 @@ fn guard_stripe(
     rest: std::time::Duration,
     commit_inline: bool,
     need: &mut Vec<usize>,
-    deferred_aliases: &mut Vec<(usize, Vec<usize>)>,
+    deferred_aliases: &mut Vec<(usize, usize, Vec<usize>)>,
     alias_scratch: &mut AliasScratch,
     all_written: &mut Vec<usize>,
     all_publishable: &mut Vec<usize>,
@@ -4057,7 +4060,6 @@ fn guard_stripe(
     }
     let prot_w = g.protected.word(w);
     need.clear();
-    deferred_aliases.clear();
     let mut need_mask = 0u64;
     let mut prot_cover_mask = 0u64;
     for bit in BitsOf(written_w) {
@@ -4131,71 +4133,90 @@ fn guard_stripe(
         all_publishable.extend(BitsOf(pub_w).map(|bit| word_base + bit));
     }
     drop(g);
-    if !deferred_aliases.is_empty() {
-        // Protect each alias shard independently (one shard lock at a time,
-        // avoiding multi-shard `GuardSet::lock` convoys across `VirtualProtect`
-        // syscalls), then re-lock only shard `s` to verify coverage via SeqCst
-        // `PROTECTED`/`ALIASED`/`OPENING`/`TOLD`/`BESIDE` bits.
-        let rest_dur = rest;
-        let prof = prof_refresh();
-        let mut by_shard: Vec<(usize, usize)> = Vec::new();
-        for (_, others) in deferred_aliases.iter() {
-            for &other in others {
-                let ob = other / BLOCK;
-                by_shard.push((guard_shard(ob), ob));
-            }
+    if !commit_inline {
+        all_written.extend(BitsOf(written_w).map(|bit| word_base + bit));
+    }
+    (false, committed)
+}
+
+/// Protects all cross-shard `deferred_aliases` collected across every stripe
+/// of [`guard_inner`] in one sorted/coalesced pass per alias shard, then
+/// re-locks each distinct parent shard once to verify coverage and publish.
+fn finish_deferred_aliases(
+    deferred_aliases: &mut Vec<(usize, usize, Vec<usize>)>,
+    rest_dur: std::time::Duration,
+    commit_inline: bool,
+    all_publishable: &mut Vec<usize>,
+) -> u64 {
+    let prof = prof_refresh();
+    let mut by_shard: Vec<(usize, usize)> = Vec::new();
+    for (_, _, others) in deferred_aliases.iter() {
+        for &other in others {
+            let ob = other / BLOCK;
+            by_shard.push((guard_shard(ob), ob));
         }
-        by_shard.sort_unstable();
-        by_shard.dedup();
-        let mut shard_vp: Vec<usize> = Vec::new();
-        let mut i = 0;
-        while i < by_shard.len() {
-            let sh = by_shard[i].0;
-            let chunk_start = i;
-            while i < by_shard.len() && by_shard[i].0 == sh {
-                i += 1;
-            }
-            shard_vp.clear();
-            let mut gs = guard_lock_timed(sh);
-            for &(_, ob) in &by_shard[chunk_start..i] {
-                gs.alias(ob);
-                if !OPENING.any(ob, ob + 1)
-                    && !gs.protected.contains(ob)
-                    && !gs.left_alone(ob)
-                    && !gs.rests(ob, rest_dur)
-                {
-                    if soft_block(ob) {
-                        PROTECTED.set(ob);
-                        gs.protected.insert(ob);
-                        SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    } else {
-                        if prof
-                            && gs
-                                .opened
-                                .get(&ob)
-                                .is_some_and(|&(at, _)| at.elapsed() < std::time::Duration::from_millis(100))
-                        {
-                            PCOV_PROF[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        shard_vp.push(ob);
+    }
+    by_shard.sort_unstable();
+    by_shard.dedup();
+    let mut shard_vp: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < by_shard.len() {
+        let sh = by_shard[i].0;
+        let chunk_start = i;
+        while i < by_shard.len() && by_shard[i].0 == sh {
+            i += 1;
+        }
+        shard_vp.clear();
+        let mut gs = guard_lock_timed(sh);
+        for &(_, ob) in &by_shard[chunk_start..i] {
+            gs.alias(ob);
+            if !OPENING.any(ob, ob + 1)
+                && !gs.protected.contains(ob)
+                && !gs.left_alone(ob)
+                && !gs.rests(ob, rest_dur)
+            {
+                if soft_block(ob) {
+                    PROTECTED.set(ob);
+                    gs.protected.insert(ob);
+                    SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    if prof
+                        && gs
+                            .opened
+                            .get(&ob)
+                            .is_some_and(|&(at, _)| at.elapsed() < std::time::Duration::from_millis(100))
+                    {
+                        PCOV_PROF[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
+                    shard_vp.push(ob);
                 }
-            }
-            let mut j = 0;
-            while j < shard_vp.len() {
-                let run_lo = shard_vp[j];
-                let mut run_hi = run_lo + 1;
-                j += 1;
-                while j < shard_vp.len() && shard_vp[j] == run_hi {
-                    run_hi += 1;
-                    j += 1;
-                }
-                protect_alias_run(&mut gs, run_lo, run_hi, prof);
             }
         }
+        let mut j = 0;
+        while j < shard_vp.len() {
+            let run_lo = shard_vp[j];
+            let mut run_hi = run_lo + 1;
+            j += 1;
+            while j < shard_vp.len() && shard_vp[j] == run_hi {
+                run_hi += 1;
+                j += 1;
+            }
+            protect_alias_run(&mut gs, run_lo, run_hi, prof);
+        }
+    }
+    deferred_aliases.sort_unstable_by_key(|a| a.0);
+    let mut committed = 0u64;
+    let mut deferred_clean: Vec<usize> = Vec::new();
+    let mut p = 0;
+    while p < deferred_aliases.len() {
+        let s = deferred_aliases[p].0;
+        let group_start = p;
+        while p < deferred_aliases.len() && deferred_aliases[p].0 == s {
+            p += 1;
+        }
+        deferred_clean.clear();
         let mut g = guard_lock_timed(s);
-        let mut deferred_clean: Vec<usize> = Vec::new();
-        for (block, others) in deferred_aliases.drain(..) {
+        for &(_, block, ref others) in &deferred_aliases[group_start..p] {
             if !g.protected.contains(block)
                 || unsettled(block, block + 1)
                 || BESIDE.any(block, block + 1)
@@ -4248,10 +4269,8 @@ fn guard_stripe(
             }
         }
     }
-    if !commit_inline {
-        all_written.extend(BitsOf(written_w).map(|bit| word_base + bit));
-    }
-    (false, committed)
+    deferred_aliases.clear();
+    committed
 }
 
 fn guard_inner(start: usize, end: usize, commit_inline: bool) -> Option<(Vec<usize>, Vec<usize>, u64)> {
@@ -4285,7 +4304,7 @@ fn guard_inner(start: usize, end: usize, commit_inline: bool) -> Option<(Vec<usi
     let mut all_clean = true;
     let mut cur = first;
     let mut need: Vec<usize> = Vec::new();
-    let mut deferred_aliases: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut deferred_aliases: Vec<(usize, usize, Vec<usize>)> = Vec::new();
     let mut alias_scratch = AliasScratch::default();
     while cur < last {
         let w = cur >> STRIPE_SHIFT;
@@ -4306,6 +4325,15 @@ fn guard_inner(start: usize, end: usize, commit_inline: bool) -> Option<(Vec<usi
         all_clean &= clean;
         max_committed = max_committed.max(committed);
         cur = to;
+    }
+    if !deferred_aliases.is_empty() {
+        let deferred_committed = finish_deferred_aliases(
+            &mut deferred_aliases,
+            rest,
+            commit_inline,
+            &mut all_publishable,
+        );
+        max_committed = max_committed.max(deferred_committed);
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -4421,7 +4449,7 @@ fn cover_in_shard_mask(
     shard: usize,
     word_base: usize,
     aliased_mask: u64,
-    deferred_aliases: &mut Vec<(usize, Vec<usize>)>,
+    deferred_aliases: &mut Vec<(usize, usize, Vec<usize>)>,
     scratch: &mut AliasScratch,
 ) -> bool {
     let mut all = true;
@@ -4471,7 +4499,7 @@ fn cover_in_shard_mask(
                 deferred += 1;
                 g.clean.remove(block);
                 let others: Vec<usize> = all_views.iter().copied().filter(|&at| at != self_page).collect();
-                deferred_aliases.push((block, others));
+                deferred_aliases.push((shard, block, others));
                 return;
             }
             let mut covered = true;

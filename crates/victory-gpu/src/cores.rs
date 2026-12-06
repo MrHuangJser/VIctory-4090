@@ -737,6 +737,21 @@ pub(crate) fn keep_ask_core(what: &str) {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
 }
 
+/// [`keep_on_fast_cores`] for background copy-back / landing workers
+/// (`victory-relay`, `victory-land`). When dual-CCD isolation places workers on
+/// the worker CCD, keeps them at `THREAD_PRIORITY_NORMAL` so background readback
+/// never preempts critical-path `victory-wide`, `victory-send`, or `victory-ask`.
+pub(crate) fn keep_background_on_fast_cores(what: &str) {
+    if OFF_TITLE_SETS.get().is_some() && !stays_on_title_vcache(off_title_ccd_mode(), what) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+        select_fast_cores(what, 2);
+        // SAFETY: our own thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+        return;
+    }
+    ask(what, 2);
+}
+
 /// [`keep_on_fast_cores`] for one of the threads a submission's preparing or
 /// a landing shares its work with.
 pub(crate) fn keep_helper_on_fast_cores(what: &str) {
@@ -839,12 +854,18 @@ pub(crate) fn keep_list_worker(what: &str) {
         select_fast_cores(what, 3);
     }
     let env = std::env::var("VICTORY_LIST_PRIORITY").ok();
-    // When spilling onto CCD0 under `soft_vcache_list`, run at NORMAL (0) unless
-    // explicitly overridden so `victory-wide`/`victory-land` (+1), `victory-send` (+1),
+    // When spilling onto CCD0 under `soft_vcache_list`, or sharing CCD1 with
+    // `victory-wide`/`victory-wide-sub` under `VcacheAll`, run at NORMAL (0)
+    // unless explicitly overridden so `victory-wide` (+1), `victory-send` (+1),
     // and `victory-ask` (+2) always preempt list workers cleanly.
     let shares_title_ccd =
         PLACED.load(std::sync::atomic::Ordering::Acquire) && OFF_TITLE_SETS.get().is_none() && !isolated_other;
-    let default_prio = if soft_vcache_list { Some(THREAD_PRIORITY_NORMAL) } else { helper_priority() };
+    let shares_wide_ccd = off_title_ccd_mode() == OffTitleCcd::VcacheAll && OFF_TITLE_SETS.get().is_some();
+    let default_prio = if soft_vcache_list || shares_wide_ccd {
+        Some(THREAD_PRIORITY_NORMAL)
+    } else {
+        helper_priority()
+    };
     if let Some(priority) = list_priority_for(shares_title_ccd, env.as_deref(), default_prio) {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
@@ -936,11 +957,21 @@ fn helpers_raised() -> bool {
 /// each piece of work; it asks the system only when the switch has changed.
 pub(crate) struct Priority {
     applied: Option<bool>,
+    background: bool,
 }
 
 impl Priority {
     pub(crate) fn new() -> Self {
-        let mut priority = Self { applied: None };
+        let mut priority = Self { applied: None, background: false };
+        priority.keep();
+        priority
+    }
+
+    /// Background helper priority (`victory-land`): stays `NORMAL` when isolated
+    /// onto the worker CCD so readback merges never preempt `victory-wide` or
+    /// `victory-send`, while preserving `VICTORY_HELPER_PRIORITY` on single-CCD CPUs.
+    pub(crate) fn background() -> Self {
+        let mut priority = Self { applied: None, background: true };
         priority.keep();
         priority
     }
@@ -949,7 +980,7 @@ impl Priority {
         use windows_sys::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
         };
-        let on = helpers_raised();
+        let on = helpers_raised() && !(self.background && OFF_TITLE_SETS.get().is_some());
         if self.applied == Some(on) {
             return;
         }

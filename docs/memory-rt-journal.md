@@ -1476,6 +1476,42 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
 - **Dual Visual QA (`a158b-cpu13a-fix`)**: Parent `read_file` + persistent `flash` Visual QA subagent independently signed off **PASS** across opening marina (`0.30 s..11.50 s`, textured from `t=0.30 s`, `0` white clay), walk storyboard (`34.4 s..45.7 s`, `0` character NaN blotches, CCD1 bars dropped to `~40–45%`), and stationary strip (`canopy_max_score = 4.35`, `canopy_ge_5_0 = 0`, `canopy_ge_10_0 = 0`).
 - **Key Architectural Finding from `a158b` HUD + Log**: Cutting CCD1 utilization from `~75%` down to `~42%` exposed that **neither `victory-submit` (`C10 = 58%`) nor CCD1 (`42%`) nor the RTX 4090 D (`61%`) is saturated** — instead, `C8/C9` on CCD0 (`title_ccd = 0x3ff`) is pegged at `85–94%` while `the card's clock` shows `10.6–11.0 ms` idle (`4.4–5.0 ms` during submit, `6.2–6.6 ms` outside submit) and `victory-submit` spends `19.3 ms` (`refreshes = 8.9 ms` with `VirtualProtect` `pcov = 6.5 ms` + `put_under_writes = 3.4 ms` + `ask = 3.3 ms`) while `victory-send` works `7–9 ms`. Next: attack `VirtualProtect` (`pcov` + `put_under_writes` + title VEH write faults on CCD0!) and `GPU-6C` (`gpu_busy_ms 21 -> <= 16–18 ms`).
 
+---
+
+## 2026-12-06 — `CPU-13B`: Full Dual-CCD `vcache_all` Priority Isolation, Cross-Stripe Alias Coalescing, Lock-Free `dirty_free_runs` & 6-Slice `UPLOAD`-Aware Recording Splitting
+
+### 1. Root-Cause Findings & Controlled A/B Isolation (`a159a` / `a159b` / `a159c`)
+- **CCD0 contention & priority hierarchy (`cores.rs`, `land.rs`, `host.rs`, `launcher_config.rs`)**:
+  - Under `VICTORY_OFF_TITLE_CCD=vcache`, `17` `ABOVE_NORMAL` Rust helper threads (`6` `victory-wide` + `6` `victory-wide-sub` + `4` `victory-land` + `1` `victory-relay`) shared CCD0's `5` physical V-Cache cores (`C0..C9`) with the Xbox title while CCD1 (`C12..C23`) ran at only `~42%` after `CPU-13A`.
+  - Moving all Rust helpers onto CCD1 (`VICTORY_OFF_TITLE_CCD=vcache_all`) with an explicit priority hierarchy (`victory-ask` `HIGHEST (+2)` > `victory-wide`/`victory-wide-sub`/`victory-send` `ABOVE_NORMAL (+1)` > `victory-list-*`/`victory-land`/`victory-relay` `NORMAL (0)`), capping `sub_wide_threads` to `2..=4`, and keeping `card.staging` CCD1 L3-local beat `vcache` by `+2.65 FPS` (`29.11` vs `26.46` in matched `a159a` vs `a159b`), cut `victory-send` `card_record` from `6.7–6.9 ms` to `4.4–5.2 ms` (`-2.0 ms`), and cut `put_under_writes` (`SPLIT[1]`) from `3.2–4.5 ms` to `2.3–3.0 ms` (`-1.2 ms`).
+- **Eliminated hypothesis (`VP_PROTECT_LOCK` inside `GUARDS[shard]`)**:
+  - Adding a global `VP_PROTECT_LOCK` inside `GUARDS[shard]` around `VirtualProtect(..., PAGE_READONLY)` (`a159a`/`a159b`) serialized shard-holding `victory-wide` threads across OS mutex wakeups, regressing `refreshes_ms` by `+1.9 to +3.8 ms` (`a159b` `vcache`: `12.71 ms`, peaks `18.2 ms`; `a159a` `vcache_all`: `10.89 ms`).
+  - Turning it off (`a159c`, `VICTORY_VP_SERIAL=0`) immediately restored `refreshes_ms` to `8.98 ms` (`8.6–8.9 ms` steady), dropped `cpu_submit_ms` to `19.21 ms` (`18.7–19.0 ms` steady), and set new best frame-time percentiles (`ft_p50 = 34.46 ms`, `ft_p95 = 51.61 ms`, `ft_p99 = 55.42 ms`, `ft_max = 64.0 ms`). Removed `VP_PROTECT_LOCK` before committing while retaining cross-stripe `finish_deferred_aliases` coalescing.
+
+### 2. Implemented Changes
+- **`crates/victory-gpu/src/cores.rs`, `crates/victory-gpu/src/land.rs`, `crates/victory-gpu/src/host.rs`, `crates/victory-core/src/launcher_config.rs`**:
+  - Added `keep_background_on_fast_cores` and `Priority::background()` so `victory-relay` and `victory-land` stay at `THREAD_PRIORITY_NORMAL` when isolated on the worker CCD, never preempting `victory-wide`, `victory-send`, or `victory-ask`.
+  - Defaulted `victory-list-*` to `THREAD_PRIORITY_NORMAL` under `OffTitleCcd::VcacheAll` (unless `VICTORY_LIST_PRIORITY` overrides it) so `victory-wide` (`+1`), `victory-send` (`+1`), and `victory-ask` (`+2`) preempt list translators cleanly.
+  - Switched the `submit_split` launcher preset default (`launcher_config.rs`) from `"vcache"` to `"vcache_all"` (giving the title 100% exclusive ownership of `C0..C9` and `victory-submit` dedicated core `C10`).
+- **`crates/victory-gpu/src/watch.rs`**:
+  - Hoisted `deferred_aliases` out of per-4-MiB-stripe `guard_stripe` into a single cross-stripe `finish_deferred_aliases` pass at the end of `guard_inner`, sorting/deduping remote alias blocks across the full buffer to lock each remote alias shard and parent shard once and coalesce contiguous cross-stripe alias runs.
+- **`crates/victory-gpu/src/shadow.rs`**:
+  - Capped `sub_wide_threads()` at `wide_threads().clamp(2, 4)` to avoid oversubscribing 6 physical CCD1 cores with 12 `ABOVE_NORMAL` threads.
+  - Made `Shadow::dirty_free_runs` lock-free (removing unnecessary `self.copy_lock.lock()`, matching `copy_stale_lockfree` with `Ordering::Acquire` + `ranged_seq` seqlock) and skipped `again_at` vector pushes for guarded shadows (`next != 1`).
+- **`crates/victory-gpu/src/list/thin.rs`**:
+  - Removed `UPLOAD` from `is_unsplittable_op` (each `Box<Upload>` remains owned by its sub-recording's `HostList::uploads` under the same submission fence) and tuned `split_recording` to `MIN_WORDS = 2_400`, `MIN_WORK_OPS = 240`, `TARGET_OPS_PER_SLICE = 180`, `MAX_SLICES = 6` to split both `248`-op single lists and `1,400+`-op mega-lists.
+
+### 3. Visible Recorded Verification (`a159a` / `a159b` / `a159c` vs `a158b`, Native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, Seed 42, Marina + 10 s Walk, 60 fps GPU NVENC + HUD)
+| Run | Configuration | Walk FPS (`min / max`) | `ft_p50 / p95 / p99 / max` (ms) | `cpu_submit` / `refreshes` | `s1` / `send_rec` | `gpu_busy` / `util` | `mem_peak` | Visual QA |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `a158b` | `CPU-13A` baseline (`33d19a86`, `vcache`) | `28.28` (`25.6 / 29.3`) | `37.15 / 57.27 / 61.35 / 70.2` | `19.93 / 9.53 ms` | `3.2–4.5 / 6.7–6.9 ms` | `22.07` / `59.7%` | `27,232 MB` | PASS (`canopy_max=4.35 >=5:0`) |
+| `a159a` | `CPU-13B` (`vcache_all`, `VP_SERIAL=1`) | `29.11` (`27.1 / 31.8`) | `35.84 / 55.61 / 62.05 / 72.7` | `20.67 / 10.89 ms` | `2.3–2.9 / 4.7–5.9 ms` | `21.71` / `61.1%` | `27,315 MB` | PASS (`peak1`=pole pan, `0` defects) |
+| `a159b` | `CPU-13B` A/B (`vcache`, `VP_SERIAL=1`) | `26.46` (`23.5 / 29.3`) | `42.68 / 67.46 / 75.72 / 97.8` | `23.80 / 12.71 ms` | `2.9–3.6 / 5.7–7.5 ms` | `22.15` / `52.7%` | `27,005 MB` | Isolated `+3.8 ms` `VP_SERIAL` convoy (`peak1`=flying gull) |
+| **`a159c`** | **`CPU-13B` final (`vcache_all`, `VP_SERIAL=0`)** | **`28.89`** (**`26.9 / 29.8`**, `28.86 / 28.92` steady) | **`34.46 / 51.61 / 55.42 / 64.0`** (**`-5.7 / -5.9 ms` tail**) | **`19.21 / 8.98 ms`** (`18.7 / 8.6` steady) | **`2.5–3.0 / 4.4–5.2 ms`** | `21.80` / **`63.2%`** | `27,471 MB` | **PASS** (`unique=1070, canopy_max=4.47, >=5:0, >=10:0`, `0` errors) |
+
+- **Dual Visual QA (`a159c-vcache-all-novp`)**: Parent `read_file` + persistent `flash` Visual QA subagent signed off **PASS** across opening marina (`0.30 s..11.50 s`, textured green shoreline trees & boats from `t=0.30 s`), walk storyboard (`32.7 s..43.9 s`, `0` character NaN blotches, clean RT shadows/reflections), and stationary flicker strip (`canopy_max_score = 4.47`, `canopy_ge_5_0 = 0`, `canopy_ge_10_0 = 0`, `0` errors).
+- **Next Major Attack (`GPU-6C` — Wave64 DXIL Bloat & Top Compute Hotspots)**: With `gpu_busy_ms = 21.8 ms` sitting squarely in the closed frame latency loop alongside `victory-relay` (`11 ms`) and `victory-submit` (`19 ms`), offline DXIL census of top GPU shaders exposed massive `5.7x–9.7x` DXIL instruction/select bloat on Wave64 compute shaders running on Wave32 RTX 4090 D (`#02 be6ce5d849d51127`: `11,622 -> 72,414` insts with `15,011` `guard_select` & `29,227` `select`; `#18 0a5ecfee6b79e13b`: `5,212 -> 32,248` insts; `#08 b8f3f7979d6bbc50`: `607 -> 5,898` insts & `820` `lds_store`), plus `#01 48426bae580a080c` (`1.11 ms` in only `83` console insts). Next: dissect `#01` and eliminate Wave64 `guard_select`/LDS/register bloat across all pipelines.
+
 
 
 

@@ -289,19 +289,23 @@ impl Pool {
             // (A helper that is not there is only missed.)
             let _ = std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || {
                 if name == "victory-land" {
-                    crate::cores::keep_helper_on_fast_cores(name);
+                    crate::cores::keep_background_on_fast_cores(name);
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
                 }
-                pool.help()
+                pool.help(name == "victory-land")
             });
         }
         pool
     }
 
-    fn help(&self) {
+    fn help(&self, background: bool) {
         // (The thread that calls `each` waits for this one's share.)
-        let mut priority = crate::cores::Priority::new();
+        let mut priority = if background {
+            crate::cores::Priority::background()
+        } else {
+            crate::cores::Priority::new()
+        };
         let mut state = self.state();
         loop {
             let Some(work) = state.work else {

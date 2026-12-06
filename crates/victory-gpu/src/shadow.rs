@@ -2963,7 +2963,7 @@ fn workers() -> &'static Workers {
 }
 
 fn sub_wide_threads() -> usize {
-    wide_threads().clamp(2, 6)
+    wide_threads().clamp(2, 4)
 }
 
 const SUB_SLOTS: usize = 8;
@@ -7065,21 +7065,23 @@ impl Shadow {
             if next != prev {
                 self.watched.store(next, Ordering::Relaxed);
             }
-            let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Lock-free read-only scan of `self.copied` + `self.ranged` (matching
+            // `copy_stale_lockfree`, safe because `self.copied` uses Acquire
+            // atomics and `self.ranged` uses the `ranged_seq` seqlock).
             let ranged = self.ranged(g_from, g_to);
             let first_page = g_from / PAGE;
             let last_page = (g_to - 1) / PAGE;
             let (mut gap_runs, mut cur_run) = (Vec::new(), None::<(usize, bool)>);
             let mut again_at: Vec<(usize, u64)> = Vec::new();
             crate::watch::for_each_written_epoch(first_page, last_page + 1, |page, write| {
-                let cur = self.copied[page - base].load(Ordering::Relaxed);
+                let cur = self.copied[page - base].load(Ordering::Acquire);
                 let taken = cur.max(ranged);
                 if taken == 0 || write > taken {
                     if (page * PAGE).max(start) >= g_from && ((page + 1) * PAGE).min(end) <= g_to {
                         out.stamp.push((page - base, now));
                     }
                     let again = taken != 0;
-                    if again {
+                    if again && next == 1 {
                         again_at.push((page, taken));
                     }
                     if let Some((first, known)) = cur_run

@@ -8186,7 +8186,7 @@ fn relay_timing() -> bool {
 /// anything a caller of [`Host::settle`] may hold: resetting the landed
 /// lists and looking at what queues hold are left to [`late_helper`].
 fn relay_worker() {
-    crate::cores::keep_on_fast_cores("victory-relay");
+    crate::cores::keep_background_on_fast_cores("victory-relay");
     let Some(host) = host() else {
         return;
     };
