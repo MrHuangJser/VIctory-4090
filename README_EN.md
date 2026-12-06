@@ -64,17 +64,17 @@ This repository builds directly upon the work of several open-source projects (s
 
 ## Highlights of This Fork
 
-- **Native DXR 1.1 Hardware Ray Tracing (`VICTORY_HW_RT=1`)**: fixes DXIL `RayQuery` matrix opcodes, guards Committed getters, and hardens BLAS/TLAS lifetime & deferred reclamation on RTX RT cores.
-- **Bounded Memory Footprint for 32 GB RAM Hosts**: combines pageable CPU shadow mirrors (`VICTORY_CARD_CPU_HEAP=1`), optional file-backed physical pages/views, `LOOSE_SPARE` 64 MiB GPU-rested L0 buffer recycling, and 1 MiB window gridding (`VICTORY_WINDOW_KB=1024`), holding native `2560x1440` + HWRT peak committed RAM below **30 GB** (~29.3–29.5 GB measured) with zero OOMs.
-- **Flicker & Synchronization Fixes**: resolves `refresh_front` / `flush_one` write-hoisting races that caused exterior/window foliage flickering.
-- **CPU Submit & Data-Path Optimizations**:
-  - Parallel `DeferredSummary` + `non_refresh` step indexing inside `HostList::close()` to skip ~35,000 `Step::Refresh` iterations/frame across `card_steps` and `run_deferred`;
-  - Split `LIST_VIEWS_TEX_GEN` from buffer descriptor view generations and expanded `ListViews` slots so texture evictions do not wipe buffer views;
-  - 8-lane AES-NI 128-byte texture digest hashing (`texture::digest`);
-  - Zen 4/5 AVX-512 BCPack and XMA decoders in `victory-formats`;
-  - Dual-CCD V-Cache aware `VICTORY_SUBMIT_CORE_ALONE=1` isolating `victory-submit` onto a dedicated V-Cache physical core while keeping all other physical cores free across both CCDs.
-- **Upscaling & Multi-Backend Frame Generation**: runtime-loaded NVIDIA Streamline (DLSS Super Resolution + DLSS Frame Generation 2x–6x on RTX 40/50) and AMD FidelityFX FSR 3 Frame Generation (2x, also available on RTX 20/30).
-- **Controls & Diagnostics**: built-in **F1** settings menu, **F3** live performance/memory HUD, native 1:1 mouse/keyboard controls, and Xbox / DualSense / generic HID gamepad support.
+- **Native DXR 1.1 Hardware Ray Tracing (`VICTORY_HW_RT=1`)**: fixes DXIL `RayQuery` matrix opcodes, guards Committed getters, hardens BLAS/TLAS lifetime & deferred reclamation, adds zero-materialize `hwrt` soft geometry reads (`-85% vq_ms`), and narrows HWRT barriers.
+- **Bounded Memory Footprint for 32 GB RAM Hosts**: defaults `VICTORY_SOFT_VIEWS=1` with pageable CPU shadow mirrors (`VICTORY_CARD_CPU_HEAP=1`), `BarHeapPool` 64 MiB `GPU_UPLOAD` suballocation, `LOOSE_SPARE` recycling, and 1 MiB window gridding (`VICTORY_WINDOW_KB=1024`), holding native `2560x1440` + HWRT peak committed RAM around **`~26.4–27.5 GB`** with zero OOMs.
+- **Visual Correctness & Streaming Texture Catch-Up**:
+  - Eliminates character NaN blotches (`VICTORY_FAST_FLOAT=188` + `VICTORY_NAN_SCRUB=1` without `BINOP_FAST`/`FMAD`), adds SM 6.0 wave-shuffle `CARD_COMPARE`, and resolves cross-submission/barrier/UAV foliage dropouts;
+  - Parallel streaming texture catch-up (`TEX-1`: multi-threaded prep + 4-worker / `192 MiB` async copy queue + `O(1)` pool/ahead bookkeeping & `GetResourceAllocationInfo` cache) eliminates prolonged untextured white-clay models at scene entry.
+- **CPU Submit, Recording & Dual-CCD Scheduling (`CPU-10B` → `CPU-13B`)**:
+  - Dual-CCD `vcache_all` isolation & thread priority hierarchy: isolates title threads on CCD0 V-Cache cores and `victory-submit` on a dedicated core while moving all Rust worker threads onto CCD1 (`VICTORY_CCD1_CORE_PIN=1`);
+  - `SharedRootSrvs` persistent cross-list/cross-frame root SRV slot cache, 64B `ListView`, persistent `cbv_made`, `TLS_DYNAMIC_SLAB`, 256/2048-entry direct-mapped shadow caches, and `UPLOAD`-aware 6-slice `split_recording`;
+  - Parallel `DeferredSummary`, O(1) `ComingBundle` attachment, async steady-state `Present`, `VICTORY_ASK_FIRST`, AVX2 `soft_read_wc`, 4 KiB guarded diff-copy, 8-lane AES-NI `texture::digest`, and AVX-512 BCPack/XMA decoders.
+- **GPU Shader & Barrier Optimizations (`GPU-6A` / `GPU-6B`)**: batched draw/dispatch texture state barriers (`StateBarrierGuard`), bounded loop counter elision, and trimmed LDS write clamps.
+- **Upscaling, Frame Generation & Built-in Tooling**: native Win32 GUI launcher, runtime-loaded NVIDIA Streamline (DLSS SR + DLSS FG 2x–6x) and AMD FSR 3 (2x), **F1** settings overlay, **F3** live telemetry HUD (with per-core CCD bars), direct-GPU NVENC recording (`VICTORY_GPU_RECORD`), native 1:1 mouse/keyboard, and Xbox / DualSense / HID gamepad support.
 
 ---
 

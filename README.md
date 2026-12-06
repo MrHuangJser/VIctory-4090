@@ -64,17 +64,18 @@
 
 ## 核心特性与本分支优化
 
-- **原生 DXR 1.1 硬件光线追踪（`VICTORY_HW_RT=1`）**：修复 DXIL `RayQuery` 矩阵操作码与 Committed 状态保护，强化 BLAS/TLAS 生命周期与延迟回收，支持在 RTX 显卡 RT Core 上直接执行硬件光追。
-- **32 GB 内存受控运行**：引入按需页文件/虚拟视图缓存、64 MiB GPU 复用的 `LOOSE_SPARE` 缓冲池与 `VICTORY_CARD_CPU_HEAP` 可分页镜像，在原生 `2560x1440` + HWRT 场景下可将进程峰值提交内存稳定控制在 **30 GB 以内**（实测约 `29.3–29.5 GB`），避免 32 GB 物理内存主机发生 OOM。
-- **刷新闪烁与可见性修复**：修复 `refresh_front` 与 `flush_one` 跨提交/跨写入边界的悬空同步缺陷，消除室外观景/窗口植被闪烁。
-- **CPU 提交与数据通路加速**：
-  - `HostList::close()` 并行构建 `DeferredSummary` 与 `non_refresh` 索引，大幅削减 `card_steps` 与 `run_deferred` 扫描开销；
-  - 拆分 `LIST_VIEWS_TEX_GEN` 与缓冲视图代号，扩大 `ListViews` 容量，避免纹理换出误清缓冲描述符缓存；
-  - `texture::digest` 采用 8 路 AES-NI 128 字节硬件哈希；
-  - `victory-formats` 集成 Zen 4/5 AVX-512 BCPack 与 XMA 解码加速；
-  - `VICTORY_SUBMIT_CORE_ALONE=1` 在双 CCD 3D V-Cache 处理器（如 Ryzen 9 7900X3D/7950X3D）上优先为 `victory-submit` 保留独立 V-Cache 物理核，同时释放其余全部物理核心供主程序与工作线程使用。
-- **NVIDIA DLSS 与多后端帧生成**：按需动态加载 NVIDIA Streamline（DLSS Super Resolution + RTX 40/50 DLSS Frame Generation 2x–6x）或 AMD FidelityFX FSR 3 帧生成（2x，支持 RTX 20/30 等无 DLSS FG 显卡）。
-- **开箱即用的控制与观测**：内置 **F1** 实时设置菜单、**F3** 帧率/提交/显存/内存监测面板、原生 1:1 键鼠视角控制与 Xbox / DualSense / 通用 HID 手柄支持。
+- **原生 DXR 1.1 硬件光线追踪（`VICTORY_HW_RT=1`）**：修复 DXIL `RayQuery` 矩阵操作码与 Committed 状态保护，强化 BLAS/TLAS 生命周期与延迟回收，支持零物化 `hwrt` 软视图几何读取（`vq_ms` 降约 85%）并收窄 HWRT Barrier。
+- **32 GB 内存受控运行**：默认开启 `VICTORY_SOFT_VIEWS=1`、按需文件映射视图、64 MiB `GPU_UPLOAD` `BarHeapPool`、`LOOSE_SPARE` 缓冲池与 `VICTORY_CARD_CPU_HEAP` 可分页镜像，在原生 `2560x1440` + HWRT 下将进程峰值提交内存压至 **`~26.4–27.5 GB`**，避免 32 GB 主机发生 OOM。
+- **画质与贴图加载修复**：
+  - 修复人物黑斑（`VICTORY_FAST_FLOAT=188` + `VICTORY_NAN_SCRUB=1`，禁用破坏精度的 `BINOP_FAST`/`FMAD`）、SM 6.0 `CARD_COMPARE` 波洗牌，以及跨提交/Barrier/UAV 同步导致的树冠与植被闪烁；
+  - 并行场景贴图预加载（`TEX-1`：多线程并行准备 + 4 线程 / `192 MiB` 异步拷贝队列 + `O(1)` 池化与 `GetResourceAllocationInfo` 缓存），消除开场漫长白模等待。
+- **CPU 提交、录制与双 CCD 调度加速（`CPU-10B` → `CPU-13B`）**：
+  - 双 CCD `vcache_all` 隔离与线程优先级分层：主程序独占 CCD0 3D V-Cache 核心、`victory-submit` 独占独立核心，其余 Rust 后台/录制/拷贝线程全部隔离到 CCD1 并防止系统服务休眠核心（`VICTORY_CCD1_CORE_PIN=1`）；
+  - `SharedRootSrvs` 跨列表共享只读根 SRV 槽位、64 字节紧凑 `ListView`、持久化 `cbv_made`、`TLS_DYNAMIC_SLAB`、256/2048 项 O(1) 直映 shadow 缓存，以及支持 `UPLOAD` 的 6 分片 `split_recording`；
+  - `HostList::close()` 并行 `DeferredSummary`、O(1) `ComingBundle` 零拷贝挂载、稳态异步 Present、`VICTORY_ASK_FIRST` 并行写监视、AVX2 `soft_read_wc` 与 4 KiB 写保护差分拷贝；
+  - `texture::digest` 8 路 AES-NI 硬件哈希与 `victory-formats` Zen 4/5 AVX-512 BCPack/XMA 解码加速。
+- **GPU 着色器与 Barrier 优化（`GPU-6A` / `GPU-6B`）**：合并 Draw/Dispatch 纹理状态 Barrier（`StateBarrierGuard`），消除有界循环冗余检查并裁剪 LDS 写越界 clamp。
+- **NVIDIA DLSS、多后端帧生成与开箱即用观测**：支持 Win32 原生 GUI 启动器、NVIDIA Streamline（DLSS SR + RTX 40/50 DLSS FG 2x–6x）与 AMD FSR 3（2x）；内置 **F1** 实时设置菜单、**F3** 性能/CCD 核心占用监测面板、直接 GPU 硬件 NVENC 录制（`VICTORY_GPU_RECORD`）、原生 1:1 键鼠与全手柄支持。
 
 ---
 
