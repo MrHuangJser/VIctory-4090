@@ -465,8 +465,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 /// yet is filled with what is there all the same ([`fill_unlocked`]): a list
 /// has recorded the upload from it by then.
 fn no_wait() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_TEXTURE_NO_WAIT")
 }
 
 /// Since the last frame-rate line, with [`no_wait`]: refreshes that read

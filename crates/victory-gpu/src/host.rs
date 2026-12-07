@@ -5834,7 +5834,7 @@ fn split_send() -> bool {
     // The copy queue is asked for last: only a run with the switch on makes
     // it here, before the first submission is published, and the answer
     // stays (the thread that lands flights takes the same one).
-    crate::asked_for!("VICTORY_SUBMIT_SPLIT")
+    crate::prod_default!("VICTORY_SUBMIT_SPLIT")
         && relay_exact()
         && relay_copy()
         && host_made().is_some_and(|host| host.relay_copying().is_some())

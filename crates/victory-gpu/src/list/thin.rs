@@ -115,10 +115,10 @@ fn bakes(pipeline: This) -> bool {
     in_order() > 0 && !pipeline.is_null() && bakes(pipeline)
 }
 
-/// Whether it is asked for.
+/// Whether thin command-list recording is active (on by default in production;
+/// set `VICTORY_THIN=0` to disable).
 pub(crate) fn wanted() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_THIN")
 }
 
 /// What a title list keeps: the recording being written and the words of it

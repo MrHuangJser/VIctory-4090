@@ -156,10 +156,11 @@ pub(super) fn trim() {
 /// default.
 fn on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    // Unset: on when the shared budget is small.
+    // Unset: on in production (falls back cleanly to SysRAM WRITE_BACK when
+    // Resizable BAR / `GPU_UPLOAD` is unavailable or VRAM exceeds 82%).
     *ON.get_or_init(|| match std::env::var_os("VICTORY_SEND_BAR") {
         Some(v) => v == "1",
-        None => crate::residency::shared_is_small(),
+        None => !cfg!(test) || crate::residency::shared_is_small(),
     })
 }
 

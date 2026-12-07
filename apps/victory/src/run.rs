@@ -351,7 +351,7 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
-    if execute && std::env::var_os("VICTORY_SHADOW_FILE").is_some_and(|v| v == "1") {
+    if execute && std::env::var_os("VICTORY_SHADOW_FILE").is_none_or(|v| v != "0") {
         victory_hle::modules::d3d12x::use_shadow_file_dir(cfg.cache_subdir("shadow-files")?);
     }
     if let Some(dir) = cfg.prepare_page_files()? {

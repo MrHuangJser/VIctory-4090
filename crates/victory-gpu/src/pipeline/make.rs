@@ -199,21 +199,41 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
     None
 }
 
+/// Default shader hashes left out in production unless `VICTORY_LEAVE_OUT` is
+/// explicitly overridden (`0`/`none`/`off`/empty disables all exclusions):
+/// - `02384a60fda6f2d0`: `CS_DefragHeap_ComputeRelocations` (11.85 ms spin on wave32)
+/// - `731a39171b568298`: heat-haze pass (smears under DLSS)
+const DEFAULT_LEAVE_OUT: [&str; 2] = ["02384a60fda6f2d0", "731a39171b568298"];
+
 /// Shader hashes whose pipelines are left out in every build
-/// (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`; `VICTORY_SKIP_PIPELINES` does
-/// the same in diagnostics builds only). The decal heap's
-/// `CS_DefragHeap_ComputeRelocations` (02384a60fda6f2d0), translatable for
-/// 32-lane hosts through host waves that meet by spinning, took 11.85 ms of
-/// the card a frame in the first gameplay area (timing run, 2026-11-26).
+/// (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`, or `0`/`none`/`off` to run all;
+/// `VICTORY_SKIP_PIPELINES` does the same in diagnostics builds only).
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    HASHES.get_or_init(|| {
-        std::env::var("VICTORY_LEAVE_OUT")
-            .unwrap_or_default()
-            .split(',')
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .collect()
+    HASHES.get_or_init(|| match std::env::var("VICTORY_LEAVE_OUT") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("0")
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                Vec::new()
+            } else {
+                trimmed
+                    .split(',')
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .collect()
+            }
+        }
+        Err(_) => {
+            if cfg!(test) {
+                Vec::new()
+            } else {
+                DEFAULT_LEAVE_OUT.iter().map(|s| (*s).to_owned()).collect()
+            }
+        }
     })
 }
 

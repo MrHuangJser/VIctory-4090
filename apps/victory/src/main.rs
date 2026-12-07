@@ -667,6 +667,19 @@ fn main() -> Result<()> {
                 let sl = play::streamline_dir(&program_dir, home_opt.as_deref());
                 let ffx = play::fidelityfx_dir(&program_dir, home_opt.as_deref());
                 let env = cfg.build_launch_env(sl.as_deref(), ffx.as_deref(), None);
+                // Strip any inherited stale VICTORY_* keys before applying exact config
+                // so preload shader cache keys match `launch_from_config` identically.
+                let stale: Vec<_> = std::env::vars_os()
+                    .map(|(k, _)| k)
+                    .filter(|k| {
+                        k.to_str()
+                            .is_some_and(|n| n.len() >= 8 && n[..8].eq_ignore_ascii_case("VICTORY_"))
+                    })
+                    .collect();
+                for k in stale {
+                    // SAFETY: single-threaded preload setup before worker threads start.
+                    unsafe { std::env::remove_var(k) };
+                }
                 for (k, v) in env {
                     // SAFETY: single-threaded preload setup before worker threads start.
                     unsafe { std::env::set_var(k, v) };

@@ -186,11 +186,20 @@ enum OffTitleCcd {
 fn off_title_ccd_mode() -> OffTitleCcd {
     static MODE: std::sync::OnceLock<OffTitleCcd> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_OFF_TITLE_CCD").ok().as_deref().map(str::trim) {
+        Some("0") | Some("off") | Some("OFF") | Some("false") | Some("none") => OffTitleCcd::Off,
         Some("1") => OffTitleCcd::WorkerCcd,
         Some("vcache") | Some("vcache_submit") => OffTitleCcd::VcacheSubmit,
         Some("vcache_all") => OffTitleCcd::VcacheAll,
+        None if !cfg!(test) => OffTitleCcd::VcacheAll,
         _ => OffTitleCcd::Off,
     })
+}
+
+/// Number of physical cores on the non-title worker CCD when dual-CCD
+/// isolation (`VICTORY_OFF_TITLE_CCD`) is active, so worker pools can match
+/// the worker CCD's physical core count automatically.
+pub(crate) fn worker_physical_cores() -> Option<usize> {
+    WORKER_CORES.get().map(Vec::len).filter(|&n| n > 0)
 }
 
 /// Workers that scan or merge title memory directly benefit from sharing the

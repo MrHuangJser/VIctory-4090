@@ -312,18 +312,7 @@ impl Default for LauncherConfig {
             nan_scrub: true,
             hud: HudSettings::default(),
             tuning: EngineTuning::default(),
-            custom_env: vec![
-                EnvOverride {
-                    enabled: true,
-                    key: "VICTORY_HW_RT_TUNE_FLAGS".to_owned(),
-                    value: "1".to_owned(),
-                },
-                EnvOverride {
-                    enabled: true,
-                    key: "VICTORY_PERF_SUMMARY".to_owned(),
-                    value: "1".to_owned(),
-                },
-            ],
+            custom_env: Vec::new(),
         }
     }
 }
@@ -558,9 +547,10 @@ impl LauncherConfig {
             set("VICTORY_DATA_DIR", self.data_dir.trim());
         }
 
-        // 2. Console, GPU, window, controls
-        let console = if self.is_series_s() { "series-s" } else { "series-x" };
-        set("VICTORY_CONSOLE", console);
+        // 2. Console, GPU, window, controls (`series-x` is the built-in default)
+        if self.is_series_s() {
+            set("VICTORY_CONSOLE", "series-s");
+        }
         if !self.adapter.trim().is_empty() {
             set("VICTORY_ADAPTER", self.adapter.trim());
         }
@@ -665,30 +655,31 @@ impl LauncherConfig {
             set("VICTORY_FRAME_INTERVAL_US", &us.to_string());
         } else {
             set("VICTORY_FRAME_INTERVAL_MS", "0");
+            set("VICTORY_TITLE_FPS", "59");
         }
 
         // 4. Ray tracing & lighting
         // (`VICTORY_HW_RT_TUNE_FLAGS`, `VICTORY_AMBIENT_SPECULAR`, `VICTORY_NAN_SCRUB`,
         // `VICTORY_EARLY_DEPTH`, and `VICTORY_FAST_FLOAT=188` are built-in production
-        // defaults so `victory warm` and `victory launch` share identical shader cache keys.)
+        // defaults so `victory warm` and `victory launch` share identical shader cache keys.
+        // Under HWRT/SWRT, `ambient` is inactive by default so `VICTORY_AMBIENT` /
+        // `VICTORY_AMBIENT_AIR` are only emitted when ray tracing is off.)
         match self.rt_mode {
             RtMode::HwRt => {
                 set("VICTORY_HW_RT", "1");
-                set("VICTORY_AMBIENT", "0");
             }
             RtMode::SwRt => {
                 set("VICTORY_BVH_BUILDER", "1");
-                set("VICTORY_AMBIENT", "0");
             }
             RtMode::Off => {
                 set("VICTORY_BVH_MISS", "1");
                 if !self.ambient.trim().is_empty() {
                     set("VICTORY_AMBIENT", self.ambient.trim());
                 }
+                if !self.ambient_air.trim().is_empty() {
+                    set("VICTORY_AMBIENT_AIR", self.ambient_air.trim());
+                }
             }
-        }
-        if !self.ambient_air.trim().is_empty() {
-            set("VICTORY_AMBIENT_AIR", self.ambient_air.trim());
         }
         if !self.water_light {
             set("VICTORY_WATER_LIGHT", "0");
@@ -697,46 +688,56 @@ impl LauncherConfig {
             set("VICTORY_NAN_SCRUB", "0");
         }
 
-        // 5. In-game performance HUD (launcher-only control; no F1/F2/F3 hotkeys)
-        set("VICTORY_HUD", if self.hud.enabled { "1" } else { "0" });
+        // 5. In-game performance HUD (initial state from launcher; live `F3` hotkey toggle).
+        // `HudConfig::from_env()` defaults to off / `top-left` / `logical` / all 6 items,
+        // so only emit keys that differ from those defaults.
         if self.hud.enabled {
-            set("VICTORY_HUD_POS", self.hud.position.trim());
-            set("VICTORY_HUD_CPU_MODE", self.hud.cpu_mode.trim());
+            set("VICTORY_HUD", "1");
+            let pos = self.hud.position.trim();
+            if !pos.is_empty() && !pos.eq_ignore_ascii_case("top-left") {
+                set("VICTORY_HUD_POS", pos);
+            }
+            let cpu_mode = self.hud.cpu_mode.trim();
+            if !cpu_mode.is_empty() && !cpu_mode.eq_ignore_ascii_case("logical") {
+                set("VICTORY_HUD_CPU_MODE", cpu_mode);
+            }
             let csv = self.hud.items_csv();
-            if !csv.is_empty() {
+            if !csv.is_empty() && csv != "fps,features,res,gpu,mem,cpu" {
                 set("VICTORY_HUD_ITEMS", &csv);
             }
         }
 
-        // 6. High-level engine tuning toggles (stable runtime defaults live in
-        // `victory-gpu` / `victory-hle` / `victory-shader` and remain overridable
-        // via `custom_env`).
-        set("VICTORY_TITLE_FPS", "59");
-        set("VICTORY_THIN", if self.tuning.thin_lists { "1" } else { "0" });
-        if self.tuning.submit_split {
-            set("VICTORY_SUBMIT_SPLIT", "1");
-            set("VICTORY_OFF_TITLE_CCD", "vcache_all");
-            set("VICTORY_WIDE_THREADS", "6");
-            set("VICTORY_PIPELINE_WORKERS", "6");
+        // 6. High-level engine tuning opt-outs.
+        // All proven optimal runtime defaults (`THIN`, `SUBMIT_SPLIT`, `OFF_TITLE_CCD=vcache_all`,
+        // `SEND_BAR`, `WC_BAR`, `NARROW_BARRIERS`, `SHADOW_FILE`, `LEAVE_OUT`, `TEXTURE_NO_WAIT`,
+        // `WC_NO_BACK`, adaptive `WIDE_THREADS` / `PIPELINE_WORKERS`) are built into production
+        // defaults so bare `victory run` and GUI `Rtx4090` launch behave identically out of the
+        // box; emit explicit `=0` overrides only when a preset or checkbox turns a feature off.
+        if !self.tuning.thin_lists {
+            set("VICTORY_THIN", "0");
         }
-        if self.tuning.rebar_direct {
-            set("VICTORY_SEND_BAR", "1");
-            set("VICTORY_WC_BAR", "1");
+        if !self.tuning.submit_split {
+            set("VICTORY_SUBMIT_SPLIT", "0");
+            set("VICTORY_OFF_TITLE_CCD", "0");
         }
-        if self.tuning.narrow_barriers {
-            set("VICTORY_NARROW_BARRIERS", "1");
+        if !self.tuning.rebar_direct {
+            set("VICTORY_SEND_BAR", "0");
+            set("VICTORY_WC_BAR", "0");
         }
-        if self.tuning.shadow_file {
-            set("VICTORY_SHADOW_FILE", "1");
+        if !self.tuning.narrow_barriers {
+            set("VICTORY_NARROW_BARRIERS", "0");
         }
-        if self.tuning.leave_out_passes {
-            set("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298");
+        if !self.tuning.shadow_file {
+            set("VICTORY_SHADOW_FILE", "0");
         }
-        if self.tuning.texture_no_wait {
-            set("VICTORY_TEXTURE_NO_WAIT", "1");
+        if !self.tuning.leave_out_passes {
+            set("VICTORY_LEAVE_OUT", "0");
         }
-        if self.tuning.wc_no_back {
-            set("VICTORY_WC_NO_BACK", "1");
+        if !self.tuning.texture_no_wait {
+            set("VICTORY_TEXTURE_NO_WAIT", "0");
+        }
+        if !self.tuning.wc_no_back {
+            set("VICTORY_WC_NO_BACK", "0");
         }
         if self.tuning.preset == PerfPreset::Safe {
             // Production default is spotless `188` (`0xbc`); Safe preset reverts

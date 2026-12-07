@@ -95,12 +95,19 @@ fn parse_narrow_barriers(raw: Option<&str>) -> u8 {
     mask
 }
 
-/// Active sub-mode bitmask for `VICTORY_NARROW_BARRIERS`.
+/// Active sub-mode bitmask for `VICTORY_NARROW_BARRIERS` (all sub-modes active
+/// by default in production; set `VICTORY_NARROW_BARRIERS=0` to disable).
 pub(crate) fn narrow_mask() -> u8 {
     static MASK: OnceLock<u8> = OnceLock::new();
-    *MASK.get_or_init(|| {
-        let raw = std::env::var("VICTORY_NARROW_BARRIERS").ok();
-        parse_narrow_barriers(raw.as_deref())
+    *MASK.get_or_init(|| match std::env::var("VICTORY_NARROW_BARRIERS").ok() {
+        Some(raw) => parse_narrow_barriers(Some(&raw)),
+        None => {
+            if cfg!(test) {
+                0
+            } else {
+                NARROW_ALL
+            }
+        }
     })
 }
 

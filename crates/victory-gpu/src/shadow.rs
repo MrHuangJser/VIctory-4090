@@ -251,9 +251,9 @@ impl CardCpu {
         !crate::host::upcheck::on()
     }
 
-    /// `VICTORY_SHADOW_FILE=1`: CPU-only twins can take sparse file-backed
-    /// views; their submission snapshots and GPU buffers are unchanged.
-    fn file_enabled() -> bool { crate::asked_for!("VICTORY_SHADOW_FILE") }
+    /// `VICTORY_SHADOW_FILE`: CPU-only twins use sparse file-backed mappings by
+    /// default in production (`VICTORY_SHADOW_FILE=0` disables).
+    fn file_enabled() -> bool { crate::prod_default!("VICTORY_SHADOW_FILE") }
 
     fn private_enabled() -> bool {
         (Self::file_enabled() || crate::prod_default!("VICTORY_CARD_CPU_HEAP")) && Self::cpu_only()
@@ -832,7 +832,7 @@ fn window_mapped_most() -> u64 {
             4096
         } else if crate::residency::small_host_ram() {
             3072
-        } else if !cfg!(test) && std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v != "0") {
+        } else if !cfg!(test) && wc_bar_env().is_some_and(|v| v != "0") {
             6144
         } else {
             0
@@ -2389,7 +2389,12 @@ fn wide_threads() -> usize {
         tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
         Some(n)
     });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    asked.unwrap_or_else(|| {
+        if let Some(worker_cores) = crate::cores::worker_physical_cores() {
+            return worker_cores.clamp(2, 8);
+        }
+        std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8)
+    })
 }
 
 fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usize, chunks: usize) {
@@ -3797,8 +3802,7 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 /// - Another host copy of the same bytes (a texture placed there) does not
 ///   see what shaders wrote through title memory.
 fn wc_no_back() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+    crate::prod_default!("VICTORY_WC_NO_BACK")
 }
 
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
@@ -3844,10 +3848,18 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// fifth of the budget is free; the PC's memory of the CPU's side is saved.
 /// Copies already made, or turned down for room, keep their two sides or
 /// stay in the PC's memory.
-fn wc_bar(len: u64) -> bool {
+fn wc_bar_env() -> Option<&'static str> {
     static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let mode = MODE.get_or_init(|| std::env::var("VICTORY_WC_BAR").ok());
-    wc_bar_allowed(mode.as_deref(), wc_no_back_cutoff(), len)
+    MODE.get_or_init(|| match std::env::var("VICTORY_WC_BAR") {
+        Ok(v) => Some(v),
+        Err(_) if !cfg!(test) => Some("1".to_owned()),
+        Err(_) => None,
+    })
+    .as_deref()
+}
+
+fn wc_bar(len: u64) -> bool {
+    wc_bar_allowed(wc_bar_env(), wc_no_back_cutoff(), len)
 }
 
 fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64) -> bool {
@@ -8891,7 +8903,7 @@ fn window() -> u64 {
         let kb = std::env::var("VICTORY_WINDOW_KB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .or_else(|| (!cfg!(test) && std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v != "0")).then_some(1024));
+            .or_else(|| (!cfg!(test) && wc_bar_env().is_some_and(|v| v != "0")).then_some(1024));
         grid(kb)
     })
 }

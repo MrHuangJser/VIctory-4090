@@ -72,7 +72,7 @@
   - `HostList::close()` 并行 `DeferredSummary`、O(1) `ComingBundle` 零拷贝挂载、稳态异步 Present、`VICTORY_ASK_FIRST` 并行写监视、AVX2 `soft_read_wc` 与 4 KiB 写保护差分拷贝；
   - `texture::digest` 8 路 AES-NI 硬件哈希与 `victory-formats` Zen 4/5 AVX-512 BCPack/XMA 解码加速。
 - **GPU 着色器与 Barrier 优化（`GPU-6A` / `GPU-6B`）**：合并 Draw/Dispatch 纹理状态 Barrier（`StateBarrierGuard`），消除有界循环冗余检查并裁剪 LDS 写越界 clamp。
-- **NVIDIA DLSS、多后端帧生成与开箱即用观测**：支持 Win32 原生 GUI 启动器、NVIDIA Streamline（DLSS SR + RTX 40/50 DLSS FG 2x–6x）与 AMD FSR 3（2x）；内置 **F1** 实时设置菜单、**F3** 性能/CCD 核心占用监测面板、直接 GPU 硬件 NVENC 录制（`VICTORY_GPU_RECORD`）、原生 1:1 键鼠与全手柄支持。
+- **NVIDIA DLSS、多后端帧生成与开箱即用观测**：支持 Win32 原生 GUI 启动器（开箱默认启用 `RTX 4090` 性能预设、DXR 1.1 硬件光追与全部稳态引擎优化，裸跑 `victory run` 同样内置核心运行期默认值）、NVIDIA Streamline（DLSS SR + RTX 40/50 DLSS FG 2x–6x）与 AMD FSR 3（2x）；内置 **F3** 实时性能/CCD 核心占用 HUD 开关、直接 GPU 硬件 NVENC 录制（`VICTORY_GPU_RECORD`）、原生 1:1 键鼠与全手柄支持。
 
 ---
 

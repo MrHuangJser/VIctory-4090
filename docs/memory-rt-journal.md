@@ -1887,5 +1887,35 @@ Auditing every `shadow.card` / `cards()` / `carded()` branch across `crates/vict
   - `cargo test --workspace --locked`: **2,165 passed, 0 regressions** (`victory-shader`: `489 passed, 0 failed`; `victory-gpu`: `904 passed, 0 failed`; all other crates `0` failures; only pre-existing untouched `victory-loader/src/heap_sites/frame_users.rs` triggers whole-tree `repository_passes_policy`).
   - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
 
+---
+
+## 2026-12-07 — Out-of-Box Optimal Production Defaults, Env Slimming & Preload Sanitization
+
+### 1. Audit Findings
+- Audited every `VICTORY_*` key emitted by `LauncherConfig::build_launch_env()` against compiled crate defaults and verified fresh-build UX for both GUI (`victory.exe` / `victory launch`) and bare CLI (`victory run`):
+  1. `LauncherConfig::default().custom_env` shipped two redundant/dead entries: `VICTORY_HW_RT_TUNE_FLAGS=1` (already `prod_default!` in `hwrt.rs`) and `VICTORY_PERF_SUMMARY=1` (read nowhere in the codebase; `perf summary` logs unconditionally).
+  2. Under `RtMode::HwRt` / `RtMode::SwRt`, `VICTORY_AMBIENT=0` (unset already parses to `Set::Off`) and `VICTORY_AMBIENT_AIR=1.5` (inactive under RT; previously triggered wasted startup `Role::Air` before first TLAS) were redundant.
+  3. `VICTORY_CONSOLE=series-x`, default `VICTORY_HUD_POS`/`CPU_MODE`/`ITEMS`, and hardcoded `VICTORY_WIDE_THREADS=6` / `VICTORY_PIPELINE_WORKERS=6` duplicated or throttled built-in adaptive crate defaults across different CPU core counts.
+  4. GUI `ID_BTN_PRELOAD` (`apps/victory/src/launcher.rs`) and CLI `victory preload --config` (`apps/victory/src/main.rs`) did not strip inherited stale `VICTORY_*` variables before applying launcher config (unlike `launch`), risking shader cache key mismatches if a user's shell held stale vars.
+  5. Core proven runtime engine optimizations (`THIN`, `SUBMIT_SPLIT`, `OFF_TITLE_CCD=vcache_all`, `SEND_BAR`, `WC_BAR`, `NARROW_BARRIERS`, `SHADOW_FILE`, `LEAVE_OUT`, `TEXTURE_NO_WAIT`, `WC_NO_BACK`) were only injected by the launcher, leaving bare `victory run` on slow/high-RAM legacy defaults.
+
+### 2. Changes
+- **Promoted 10 proven runtime engine switches to production defaults** (off in `#[cfg(test)]`, overridable via `=0`/`off`, zero `victory-shader` changes -> **zero shader cache invalidation**, safe auto-fallbacks on non-ReBAR GPUs and non-dual-CCD CPUs):
+  - `crates/victory-gpu/src/list/thin.rs` + `crates/victory-gpu/src/streamline.rs` (`VICTORY_THIN`), `crates/victory-gpu/src/host.rs` (`VICTORY_SUBMIT_SPLIT`), `crates/victory-gpu/src/cores.rs` (`VICTORY_OFF_TITLE_CCD=vcache_all` + `worker_physical_cores()`), `crates/victory-gpu/src/host/send.rs` (`VICTORY_SEND_BAR`), `crates/victory-gpu/src/shadow.rs` (`VICTORY_SHADOW_FILE`, `VICTORY_WC_BAR` shared helper, `VICTORY_WC_NO_BACK`, worker-CCD-aware `wide_threads()`), `crates/victory-gpu/src/host/place.rs` (`VICTORY_NARROW_BARRIERS`), `crates/victory-gpu/src/texture.rs` (`VICTORY_TEXTURE_NO_WAIT`), `crates/victory-gpu/src/pipeline/make.rs` (`VICTORY_LEAVE_OUT` default `02384a60fda6f2d0,731a39171b568298`), and `apps/victory/src/run.rs` (`VICTORY_SHADOW_FILE`).
+- **Slimmed `crates/victory-core/src/launcher_config.rs` & updated tests (`crates/victory-core/tests/unit/launcher_config.rs`)**:
+  - Cleared default `custom_env` (`Vec::new()`), omitted redundant `series-x` / `AMBIENT` / `AMBIENT_AIR` (under RT) / default HUD sub-keys / hardcoded `WIDE_THREADS=6` & `PIPELINE_WORKERS=6`, emitted `VICTORY_TITLE_FPS=59` only when `fps_cap == 0`, and switched Section 6 engine toggles to emit explicit `=0` opt-outs only for `Balanced`/`Safe` or unchecked boxes. Default `Rtx4090` launch env dropped from `~32` keys to **`~10–13` keys**.
+- **Sanitized `Preload` env inheritance**: stripped inherited `VICTORY_*` vars in both `apps/victory/src/launcher.rs` (`ID_BTN_PRELOAD`) and `apps/victory/src/main.rs` (`Command::Preload --config`).
+- **Docs**: updated `README.md` (`F1` menu reference -> native GUI launcher + `F3` HUD toggle).
+
+### 3. Verification
+- `cargo test -p victory-core --locked`: **28 passed, 0 failed**.
+- `cargo test -p victory --locked`: **55 passed, 0 failed**.
+- `cargo test -p victory-gpu --lib --locked`: **904 passed, 0 failed**.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo build --release --locked -p victory`: **PASS** (`victory-shader` untouched, shader cache fingerprint preserved).
+- `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
+
 
 

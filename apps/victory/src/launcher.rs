@@ -1669,6 +1669,16 @@ fn handle_command(id: u16, code: u16) {
             let Ok(program) = std::env::current_exe() else { return };
             let mut cmd = std::process::Command::new(program);
             cmd.arg("preload").arg(&folder_s);
+            // Strip any inherited stale VICTORY_* keys so preload shader cache
+            // keys match `launch_game_detached` identically.
+            for (k, _) in std::env::vars_os() {
+                if let Some(name) = k.to_str()
+                    && name.len() >= 8
+                    && name[..8].eq_ignore_ascii_case("VICTORY_")
+                {
+                    cmd.env_remove(&k);
+                }
+            }
             for (k, v) in env_map {
                 cmd.env(k, v);
             }
