@@ -446,6 +446,138 @@ fn warp_card_compare_batch_matches_single_pass() {
     run_both(&mut warp, scattered, 2);
 }
 
+/// [`crate::host::CARD_COMPARE_MULTI_SM6`] produces bit-exact identical
+/// `differs` dwords and stored `hashes` to [`crate::host::CARD_COMPARE`]
+/// across all 12 slots, mixed modes (0/1/2), varying buffer sizes, non-zero
+/// `skew`s, and non-zero `job_base`.
+#[test]
+fn card_compare_multi_sm6_matches_single_pass_across_12_slots() {
+    let Some(mut gpu) = WarpHarness::on(false).or_else(WarpHarness::new) else {
+        return;
+    };
+    let Ok(multi_code) = crate::hlsl::compile_compute_sm6("card compare multi sm6", crate::host::CARD_COMPARE_MULTI_SM6)
+    else {
+        return;
+    };
+    let single = compile_cs(&gpu.device, crate::host::CARD_COMPARE).expect("CARD_COMPARE must compile");
+    // SAFETY: bytecode and embedded root signature stay alive through creation.
+    let multi = unsafe {
+        let bytes = multi_code.as_slice();
+        let root: ID3D12RootSignature = gpu.device.CreateRootSignature(0, bytes).expect("multi root");
+        let pso = gpu
+            .device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                },
+                ..Default::default()
+            })
+            .expect("multi pso");
+        Clamp { root, pso }
+    };
+    const SLOTS: usize = crate::host::CARD_MULTI_SLOTS;
+    const PIECE: usize = 64 << 10;
+    const PIECES: u32 = 3;
+    let mut nows = Vec::with_capacity(SLOTS);
+    let mut h_single = Vec::with_capacity(SLOTS);
+    let mut h_multi = Vec::with_capacity(SLOTS);
+    let mut sizes = Vec::with_capacity(SLOTS);
+    let mut skews = Vec::with_capacity(SLOTS);
+    for s in 0..SLOTS {
+        let skew = ((s as u32) * 4096) & 0xFFFF;
+        let size = PIECE * 2 + ((s + 1) * 2048);
+        let (nb, nptr, ngpu) = gpu.shared_buffer(size as u64);
+        let (hsb, hsptr, hsgpu) = gpu.shared_buffer(16 * u64::from(PIECES));
+        let (hmb, hmptr, hmgpu) = gpu.shared_buffer(16 * u64::from(PIECES));
+        let content: Vec<u8> = (0..size).map(|i| ((i * (37 + s * 7)) ^ (i >> 6) ^ (s * 19 + 0x5A)) as u8).collect();
+        // SAFETY: mapping covers `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), nptr, size) };
+        nows.push((nb, nptr, ngpu));
+        h_single.push((hsb, hsptr, hsgpu));
+        h_multi.push((hmb, hmptr, hmgpu));
+        sizes.push(size);
+        skews.push(skew);
+    }
+    let (_d_single, d_single_ptr, d_single_gpu) = gpu.shared_buffer(1024);
+    let (_d_multi, d_multi_ptr, d_multi_gpu) = gpu.shared_buffer(1024);
+    let (_jobs, jobs_ptr, jobs_gpu) = gpu.upload_buffer(4096);
+    let run_pass = |gpu: &mut WarpHarness, plan: &[(usize, u32, u32, u32)]| {
+        let job_base_slot = 5u32; // non-zero 8-byte slot offset
+        // SAFETY: open list, live buffers, exact root signatures.
+        unsafe {
+            for i in 0..64usize {
+                d_single_ptr.cast::<u32>().add(i).write_volatile(0xDEAD_BEEF);
+                d_multi_ptr.cast::<u32>().add(i).write_volatile(0xDEAD_BEEF);
+            }
+            gpu.list.SetComputeRootSignature(&single.root);
+            gpu.list.SetPipelineState(&single.pso);
+            gpu.list.SetComputeRootUnorderedAccessView(3, d_single_gpu);
+            for &(s, piece, out_slot, mode) in plan {
+                gpu.list.SetComputeRootShaderResourceView(1, nows[s].2);
+                gpu.list.SetComputeRootUnorderedAccessView(2, h_single[s].2);
+                let constants = [piece, skews[s], sizes[s] as u32, 1u32, out_slot * 4, mode];
+                gpu.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                gpu.list.Dispatch(1, 1, 1);
+            }
+            let mut out = jobs_ptr.cast::<[u32; 2]>().add(job_base_slot as usize).cast::<[u32; 4]>();
+            for &(s, piece, out_slot, mode) in plan {
+                let meta = (s as u32) | ((mode & 3) << 4) | (skews[s] << 8);
+                out.write([piece, out_slot * 4, sizes[s] as u32, meta]);
+                out = out.add(1);
+            }
+            gpu.list.SetComputeRootSignature(&multi.root);
+            gpu.list.SetPipelineState(&multi.pso);
+            gpu.list.SetComputeRootShaderResourceView(1, jobs_gpu);
+            gpu.list.SetComputeRootUnorderedAccessView(2, d_multi_gpu);
+            for s in 0..SLOTS {
+                gpu.list.SetComputeRootShaderResourceView(3 + s as u32, nows[s].2);
+                gpu.list.SetComputeRootUnorderedAccessView(15 + s as u32, h_multi[s].2);
+            }
+            let job_base = job_base_slot * 8;
+            gpu.list.SetComputeRoot32BitConstants(0, 1, (&job_base as *const u32).cast(), 0);
+            gpu.list.Dispatch(plan.len() as u32, 1, 1);
+        }
+        gpu.submit_and_wait();
+        // SAFETY: GPU completed both dispatches.
+        unsafe {
+            let d_s = std::slice::from_raw_parts(d_single_ptr.cast::<u32>().cast_const(), 64);
+            let d_m = std::slice::from_raw_parts(d_multi_ptr.cast::<u32>().cast_const(), 64);
+            assert_eq!(d_s, d_m, "multi differs mismatch");
+            for s in 0..SLOTS {
+                let hs = std::slice::from_raw_parts(h_single[s].1.cast_const(), 16 * PIECES as usize);
+                let hm = std::slice::from_raw_parts(h_multi[s].1.cast_const(), 16 * PIECES as usize);
+                assert_eq!(hs, hm, "multi hashes mismatch on slot {s}");
+            }
+        }
+    };
+    let mut init_plan = Vec::new();
+    for s in 0..SLOTS {
+        for p in 0..PIECES {
+            init_plan.push((s, p, 0, 0));
+        }
+    }
+    run_pass(&mut gpu, &init_plan);
+    let mut cmp_plan = Vec::new();
+    let mut out_idx = 0u32;
+    for s in 0..SLOTS {
+        for p in 0..PIECES {
+            let mode = if (s + p as usize).is_multiple_of(2) { 1 } else { 2 };
+            cmp_plan.push((s, p, out_idx, mode));
+            out_idx += 1;
+        }
+    }
+    run_pass(&mut gpu, &cmp_plan);
+    // Mutate distinct bytes across even and odd slots and re-verify modes 1 and 2.
+    for s in (0..SLOTS).step_by(2) {
+        // SAFETY: offset is inside `nows[s]` (`size > 2 * PIECE`).
+        unsafe { nows[s].1.add(PIECE + s * 13 + 7).write_volatile(0xEE ^ s as u8) };
+    }
+    run_pass(&mut gpu, &cmp_plan);
+    run_pass(&mut gpu, &cmp_plan);
+}
+
 /// What the passes over copies in the card's memory cost on the card
 /// (ignored: a measurement): rounds of a few passes of some pieces and a
 /// wait, as a frame has them. `VICTORY_BENCH_CS=<file>` times another

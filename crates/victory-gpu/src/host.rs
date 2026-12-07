@@ -4223,6 +4223,11 @@ struct CardShared {
     /// scattered spans of one copy into a single dispatch.
     batch_root: ID3D12RootSignature,
     batch_pso: ID3D12PipelineState,
+    /// 12-slot multi-buffer SM 6.0 variant ([`CARD_COMPARE_MULTI_SM6`]):
+    /// collapses up to 12 distinct `(shadow, before)` buffers into a single
+    /// compute dispatch so small per-shadow dispatches run in parallel across
+    /// all GPU SMs instead of draining serially.
+    multi: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// Persistent upload ring of `[piece, out_at_bytes]` job entries read by
     /// [`CARD_COMPARE_BATCH`] for `card_sync` (buffer, mapping, bytes). A plan
     /// writes only the entries it took ([`take_card_jobs`]).
@@ -4724,6 +4729,206 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
 }
 "#;
+
+/// Maximum distinct `(shadow, before)` buffer pairs dispatched in one
+/// [`CARD_COMPARE_MULTI_SM6`] pass (1 root constant + 13 SRVs + 13 UAVs =
+/// 53 / 64 root-signature dwords, zero descriptor heap needed).
+pub(crate) const CARD_MULTI_SLOTS: usize = 12;
+
+/// Whether multi-buffer 12-slot SM 6.0 card hashing/comparison is enabled
+/// (`VICTORY_CARD_COMPARE_MULTI=0` disables; on by default).
+fn card_compare_multi() -> bool {
+    crate::toggled!("VICTORY_CARD_COMPARE_MULTI")
+}
+
+/// 12-slot multi-buffer SM 6.0 wave-shuffle variant of [`CARD_COMPARE_BATCH_SM6`]:
+/// executes scattered 64 KiB piece hashes/compares across up to 12 distinct
+/// `(now, hashes)` buffer pairs in a single `Dispatch`, eliminating GPU wave
+/// drain stalls between tiny per-shadow dispatches while remaining bit-identical
+/// to [`CARD_COMPARE`] and [`torn::hash`].
+pub(crate) const CARD_COMPARE_MULTI_SM6: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b0), SRV(t12), UAV(u12), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), SRV(t9), SRV(t10), SRV(t11), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5), UAV(u6), UAV(u7), UAV(u8), UAV(u9), UAV(u10), UAV(u11)"
+cbuffer Multi : register(b0) {
+    uint job_base;
+};
+ByteAddressBuffer jobs : register(t12);
+RWByteAddressBuffer differs : register(u12);
+ByteAddressBuffer now0 : register(t0);
+ByteAddressBuffer now1 : register(t1);
+ByteAddressBuffer now2 : register(t2);
+ByteAddressBuffer now3 : register(t3);
+ByteAddressBuffer now4 : register(t4);
+ByteAddressBuffer now5 : register(t5);
+ByteAddressBuffer now6 : register(t6);
+ByteAddressBuffer now7 : register(t7);
+ByteAddressBuffer now8 : register(t8);
+ByteAddressBuffer now9 : register(t9);
+ByteAddressBuffer now10 : register(t10);
+ByteAddressBuffer now11 : register(t11);
+RWByteAddressBuffer hashes0 : register(u0);
+RWByteAddressBuffer hashes1 : register(u1);
+RWByteAddressBuffer hashes2 : register(u2);
+RWByteAddressBuffer hashes3 : register(u3);
+RWByteAddressBuffer hashes4 : register(u4);
+RWByteAddressBuffer hashes5 : register(u5);
+RWByteAddressBuffer hashes6 : register(u6);
+RWByteAddressBuffer hashes7 : register(u7);
+RWByteAddressBuffer hashes8 : register(u8);
+RWByteAddressBuffer hashes9 : register(u9);
+RWByteAddressBuffer hashes10 : register(u10);
+RWByteAddressBuffer hashes11 : register(u11);
+groupshared uint4 parts[128];
+static const uint4 K_MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+uint4 mix_hash(uint4 h, uint4 v) {
+    h = (h ^ v) * K_MUL;
+    return h.yzwx ^ (h >> 15);
+}
+#define LOAD_PIECE(NOW) \
+    [loop] \
+    for (; at + 28672u < hi; at += 32768u) { \
+        uint4 v0 = NOW.Load4(at + 0u); \
+        uint4 v1 = NOW.Load4(at + 4096u); \
+        uint4 v2 = NOW.Load4(at + 8192u); \
+        uint4 v3 = NOW.Load4(at + 12288u); \
+        uint4 v4 = NOW.Load4(at + 16384u); \
+        uint4 v5 = NOW.Load4(at + 20480u); \
+        uint4 v6 = NOW.Load4(at + 24576u); \
+        uint4 v7 = NOW.Load4(at + 28672u); \
+        h = mix_hash(h, v0); \
+        h = mix_hash(h, v1); \
+        h = mix_hash(h, v2); \
+        h = mix_hash(h, v3); \
+        h = mix_hash(h, v4); \
+        h = mix_hash(h, v5); \
+        h = mix_hash(h, v6); \
+        h = mix_hash(h, v7); \
+    } \
+    [loop] \
+    for (; at < hi; at += 4096u) { \
+        h = mix_hash(h, NOW.Load4(at)); \
+    }
+#define FINISH_PIECE(HASHES) \
+    if (compare != 0u) { \
+        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u); \
+        bool changed = any(h != HASHES.Load4(piece * 16u)); \
+        differs.Store(out_at, (folded << 1u) | (changed ? 1u : 0u)); \
+        if (compare == 2u && changed) HASHES.Store4(piece * 16u, h); \
+    } else { \
+        HASHES.Store4(piece * 16u, h); \
+    }
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint4 job = jobs.Load4(job_base + id.x * 16u);
+    uint piece = job.x;
+    uint out_at = job.y;
+    uint size = job.z;
+    uint meta = job.w;
+    uint slot = meta & 15u;
+    uint compare = (meta >> 4u) & 3u;
+    uint skew = meta >> 8u;
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
+    uint at = lo + thread * 16u;
+    switch (slot) {
+        case 0u: { LOAD_PIECE(now0) } break;
+        case 1u: { LOAD_PIECE(now1) } break;
+        case 2u: { LOAD_PIECE(now2) } break;
+        case 3u: { LOAD_PIECE(now3) } break;
+        case 4u: { LOAD_PIECE(now4) } break;
+        case 5u: { LOAD_PIECE(now5) } break;
+        case 6u: { LOAD_PIECE(now6) } break;
+        case 7u: { LOAD_PIECE(now7) } break;
+        case 8u: { LOAD_PIECE(now8) } break;
+        case 9u: { LOAD_PIECE(now9) } break;
+        case 10u: { LOAD_PIECE(now10) } break;
+        default: { LOAD_PIECE(now11) } break;
+    }
+    if (thread >= 128u) parts[thread - 128u] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 128u) {
+        h = mix_hash(h, parts[thread]);
+        if (thread >= 64u) parts[thread] = h;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 64u) {
+        h = mix_hash(h, parts[thread + 64u]);
+        if (thread >= 32u) parts[thread - 32u] = h;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 32u) {
+        h = mix_hash(h, parts[thread]);
+        if (WaveGetLaneCount() >= 32u) {
+            [unroll]
+            for (uint s = 16u; s > 0u; s >>= 1u) {
+                uint4 o = WaveReadLaneAt(h, (thread + s) & 31u);
+                h = mix_hash(h, o);
+            }
+        }
+    }
+    if (WaveGetLaneCount() < 32u) {
+        GroupMemoryBarrierWithGroupSync();
+        if (thread < 32u) parts[thread] = h;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll]
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (thread < s) {
+                h = mix_hash(h, parts[thread + s]);
+                parts[thread] = h;
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+    if (thread != 0u) return;
+    switch (slot) {
+        case 0u: { FINISH_PIECE(hashes0) } break;
+        case 1u: { FINISH_PIECE(hashes1) } break;
+        case 2u: { FINISH_PIECE(hashes2) } break;
+        case 3u: { FINISH_PIECE(hashes3) } break;
+        case 4u: { FINISH_PIECE(hashes4) } break;
+        case 5u: { FINISH_PIECE(hashes5) } break;
+        case 6u: { FINISH_PIECE(hashes6) } break;
+        case 7u: { FINISH_PIECE(hashes7) } break;
+        case 8u: { FINISH_PIECE(hashes8) } break;
+        case 9u: { FINISH_PIECE(hashes9) } break;
+        case 10u: { FINISH_PIECE(hashes10) } break;
+        default: { FINISH_PIECE(hashes11) } break;
+    }
+}
+"#;
+
+/// Dispatches `count` pre-written 16-byte `[piece, out_at_bytes, size, meta]`
+/// entries starting at 8-byte slot `first_slot` via [`CARD_COMPARE_MULTI_SM6`].
+///
+/// # Safety
+/// The list is open with `multi` root/PSO, `jobs`, `differs`, and all 12
+/// `(now, hashes)` root descriptors bound, and all job entries lie within
+/// `jobs`, `now*`, `hashes*`, and `differs`.
+unsafe fn card_multi_pass(
+    list: &ID3D12GraphicsCommandList,
+    first_slot: u32,
+    count: u32,
+) -> u64 {
+    const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    let mut done = 0u32;
+    let mut dispatches = 0u64;
+    while done < count {
+        let n = (count - done).min(MOST);
+        let job_base = (first_slot + done * 2) * 8;
+        // SAFETY: the caller's.
+        unsafe {
+            list.SetComputeRoot32BitConstants(0, 1, (&job_base as *const u32).cast(), 0);
+            list.Dispatch(n, 1, 1);
+        }
+        done += n;
+        dispatches += 1;
+    }
+    dispatches
+}
 
 /// Dispatches `count` pre-written `[piece, out_at_bytes]` entries starting at
 /// job index `first_job` via [`CARD_COMPARE_BATCH`]. Returns the number of
@@ -8753,11 +8958,13 @@ impl Host {
             .or_else(|_| crate::hlsl::compile_for("card compare", CARD_COMPARE, "main", "cs_5_1"))?;
         let batch_code = crate::hlsl::compile_compute_sm6("card compare batch sm6", CARD_COMPARE_BATCH_SM6)
             .or_else(|_| crate::hlsl::compile_for("card compare batch", CARD_COMPARE_BATCH, "main", "cs_5_1"))?;
+        let multi_code = crate::hlsl::compile_compute_sm6("card compare multi sm6", CARD_COMPARE_MULTI_SM6).ok();
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission. Twice that for `[piece, out_at_bytes]` batch jobs.
+        // in one submission. Four times that so 16-byte multi-buffer jobs fit
+        // every piece without spilling.
         const RESULTS: u64 = 1 << 20;
-        const JOBS: u64 = RESULTS * 2;
+        const JOBS: u64 = RESULTS * 4;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         let differs_vram = self.uav_buffer_local(RESULTS).ok_or_else(windows::core::Error::empty)?;
@@ -8793,12 +9000,29 @@ impl Host {
             name(&pso, || crate::replay::play::COMPARE.into());
             #[cfg(feature = "diagnostics")]
             name(&batch_pso, || crate::replay::play::COMPARE_BATCH.into());
+            let multi = multi_code.and_then(|mc| {
+                let mb = mc.as_slice();
+                let m_root: ID3D12RootSignature = self.device.CreateRootSignature(0, mb).ok()?;
+                let m_pso: ID3D12PipelineState = self
+                    .device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&m_root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: mb.as_ptr().cast(),
+                            BytecodeLength: mb.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .ok()?;
+                Some((m_root, m_pso))
+            });
             Ok((
                 CardShared {
                     root,
                     pso,
                     batch_root,
                     batch_pso,
+                    multi,
                     jobs: (jobs, jobs_data as usize, JOBS),
                     check_jobs: (check_jobs, check_jobs_data as usize, JOBS),
                     differs: (differs, data as usize, RESULTS),
@@ -8857,6 +9081,9 @@ struct CheckJob {
     check: Prelude,
     entries: Vec<CheckEntry>,
     groups: Vec<(CheckBatchKey, Option<(u32, u32)>, Vec<usize>)>,
+    /// Reserved start 8-byte slot in `shared.check_jobs` when dispatching all
+    /// `entries` through 12-slot [`CARD_COMPARE_MULTI_SM6`].
+    multi_first_slot: Option<u32>,
     /// Deduplicated `(shadow.buffer, before_buffer)` pairs for targeted Enhanced
     /// buffer barriers (`None` when > 32 unique buffers -> scoped global fallback).
     barrier_bufs: Option<(Vec<ID3D12Resource>, Vec<ID3D12Resource>)>,
@@ -8883,6 +9110,7 @@ fn record_check_job(job: CheckJob) -> CheckDone {
         check,
         entries,
         groups,
+        multi_first_slot,
         barrier_bufs,
         at_start,
         at_end,
@@ -9006,50 +9234,100 @@ fn record_check_job(job: CheckJob) -> CheckDone {
             }
             let differs_gpu = shared.differs_vram.GetGPUVirtualAddress();
             let jobs_gpu = shared.check_jobs.0.GetGPUVirtualAddress();
-            let mut bound_batch: Option<bool> = None;
-            let mut last_bound = (0u64, 0u64);
-            for (key, batch_pieces, indices) in groups {
-                if let Some((total_pieces, first_job)) = batch_pieces {
-                    if bound_batch != Some(true) {
-                        list.SetComputeRootSignature(&shared.batch_root);
-                        list.SetPipelineState(&shared.batch_pso);
-                        list.SetComputeRootShaderResourceView(2, jobs_gpu);
-                        list.SetComputeRootUnorderedAccessView(4, differs_gpu);
-                        bound_batch = Some(true);
-                        last_bound = (0, 0);
+            if let (Some((m_root, m_pso)), Some(mut cur_slot)) = (shared.multi.as_ref(), multi_first_slot) {
+                let mut by_buf: Vec<(u64, u64, Vec<usize>)> = Vec::new();
+                for (idx, e) in entries.iter().enumerate() {
+                    if let Some((_, _, idxs)) = by_buf
+                        .iter_mut()
+                        .find(|(b, h, _)| *b == e.buf_gpu && *h == e.before_gpu)
+                    {
+                        idxs.push(idx);
+                    } else {
+                        by_buf.push((e.buf_gpu, e.before_gpu, vec![idx]));
                     }
-                    if last_bound != (key.buf_gpu, key.before_gpu) {
-                        list.SetComputeRootShaderResourceView(1, key.buf_gpu);
-                        list.SetComputeRootUnorderedAccessView(3, key.before_gpu);
-                        last_bound = (key.buf_gpu, key.before_gpu);
+                }
+                list.SetComputeRootSignature(m_root);
+                list.SetPipelineState(m_pso);
+                list.SetComputeRootShaderResourceView(1, jobs_gpu);
+                list.SetComputeRootUnorderedAccessView(2, differs_gpu);
+                for chunk in by_buf.chunks(CARD_MULTI_SLOTS) {
+                    let (pad_buf, pad_before) = (chunk[0].0, chunk[0].1);
+                    for s in 0..CARD_MULTI_SLOTS {
+                        let (buf_gpu, before_gpu) = chunk
+                            .get(s)
+                            .map_or((pad_buf, pad_before), |&(b, h, _)| (b, h));
+                        list.SetComputeRootShaderResourceView(3 + s as u32, buf_gpu);
+                        list.SetComputeRootUnorderedAccessView(15 + s as u32, before_gpu);
                     }
-                    let mut out = (shared.check_jobs.1 as *mut [u32; 2]).add(first_job as usize);
-                    for idx in indices {
-                        let e = &entries[idx];
-                        for p in 0..e.span.pieces {
-                            out.write([e.span.first + p, (e.at + p) * 4]);
-                            out = out.add(1);
+                    let start_slot = cur_slot;
+                    let mut out = (shared.check_jobs.1 as *mut [u32; 2])
+                        .add(start_slot as usize)
+                        .cast::<[u32; 4]>();
+                    let mut chunk_pieces = 0u32;
+                    for (s, (_, _, idxs)) in chunk.iter().enumerate() {
+                        for &idx in idxs {
+                            let e = &entries[idx];
+                            debug_assert!(e.span.skew < (1 << 24));
+                            let meta = (s as u32) | ((e.mode & 3) << 4) | (e.span.skew << 8);
+                            for p in 0..e.span.pieces {
+                                out.write([e.span.first + p, (e.at + p) * 4, e.hash_size, meta]);
+                                out = out.add(1);
+                                chunk_pieces += 1;
+                            }
                         }
                     }
-                    let dispatches = card_batch_pass(list, key.skew, key.size, first_job, total_pieces, key.mode);
-                    CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
-                } else {
-                    if bound_batch != Some(false) {
-                        list.SetComputeRootSignature(&shared.root);
-                        list.SetPipelineState(&shared.pso);
-                        list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                        bound_batch = Some(false);
-                        last_bound = (0, 0);
+                    if chunk_pieces > 0 {
+                        let dispatches = card_multi_pass(list, start_slot, chunk_pieces);
+                        CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
+                        cur_slot += chunk_pieces * 2;
                     }
-                    if last_bound != (key.buf_gpu, key.before_gpu) {
-                        list.SetComputeRootShaderResourceView(1, key.buf_gpu);
-                        list.SetComputeRootUnorderedAccessView(2, key.before_gpu);
-                        last_bound = (key.buf_gpu, key.before_gpu);
-                    }
-                    for idx in indices {
-                        let e = &entries[idx];
-                        card_pass(list, &e.span, key.size, e.at, key.mode);
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                let mut bound_batch: Option<bool> = None;
+                let mut last_bound = (0u64, 0u64);
+                for (key, batch_pieces, indices) in groups {
+                    if let Some((total_pieces, first_job)) = batch_pieces {
+                        if bound_batch != Some(true) {
+                            list.SetComputeRootSignature(&shared.batch_root);
+                            list.SetPipelineState(&shared.batch_pso);
+                            list.SetComputeRootShaderResourceView(2, jobs_gpu);
+                            list.SetComputeRootUnorderedAccessView(4, differs_gpu);
+                            bound_batch = Some(true);
+                            last_bound = (0, 0);
+                        }
+                        if last_bound != (key.buf_gpu, key.before_gpu) {
+                            list.SetComputeRootShaderResourceView(1, key.buf_gpu);
+                            list.SetComputeRootUnorderedAccessView(3, key.before_gpu);
+                            last_bound = (key.buf_gpu, key.before_gpu);
+                        }
+                        let mut out = (shared.check_jobs.1 as *mut [u32; 2]).add(first_job as usize);
+                        for idx in indices {
+                            let e = &entries[idx];
+                            for p in 0..e.span.pieces {
+                                out.write([e.span.first + p, (e.at + p) * 4]);
+                                out = out.add(1);
+                            }
+                        }
+                        let dispatches = card_batch_pass(list, key.skew, key.size, first_job, total_pieces, key.mode);
+                        CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
+                    } else {
+                        if bound_batch != Some(false) {
+                            list.SetComputeRootSignature(&shared.root);
+                            list.SetPipelineState(&shared.pso);
+                            list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                            bound_batch = Some(false);
+                            last_bound = (0, 0);
+                        }
+                        if last_bound != (key.buf_gpu, key.before_gpu) {
+                            list.SetComputeRootShaderResourceView(1, key.buf_gpu);
+                            list.SetComputeRootUnorderedAccessView(2, key.before_gpu);
+                            last_bound = (key.buf_gpu, key.before_gpu);
+                        }
+                        for idx in indices {
+                            let e = &entries[idx];
+                            card_pass(list, &e.span, key.size, e.at, key.mode);
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -9256,6 +9534,7 @@ impl Host {
         let mut ranges: Vec<CardRange> = Vec::with_capacity(prepared_ranges.len());
         let mut entries: Vec<CheckEntry> = Vec::new();
         let mut groups: Vec<(CheckBatchKey, Option<(u32, u32)>, Vec<usize>)> = Vec::new();
+        let mut multi_first_slot: Option<u32> = None;
         let mut seen_shadow_ptrs: Vec<usize> = Vec::new();
         let mut barrier_shadows: Vec<ID3D12Resource> = Vec::new();
         let mut barrier_befores: Vec<ID3D12Resource> = Vec::new();
@@ -9321,7 +9600,9 @@ impl Host {
             work.out += 1;
             if any_compared {
                 let mut raw_groups: Vec<(CheckBatchKey, u64, Vec<usize>)> = Vec::new();
+                let mut total_pieces_all = 0u64;
                 for (idx, e) in entries.iter().enumerate() {
+                    total_pieces_all += u64::from(e.span.pieces);
                     let key = CheckBatchKey {
                         buf_gpu: e.buf_gpu,
                         before_gpu: e.before_gpu,
@@ -9336,21 +9617,33 @@ impl Host {
                         raw_groups.push((key, u64::from(e.span.pieces), vec![idx]));
                     }
                 }
-                groups.reserve(raw_groups.len());
-                for (key, total_pieces_u64, indices) in raw_groups {
-                    let reserved = (indices.len() > 1)
-                        .then(|| u32::try_from(total_pieces_u64).ok())
-                        .flatten()
-                        .and_then(|t| {
-                            if t <= jobs_cap.saturating_sub(work.check_jobs_taken) {
-                                let first = work.check_jobs_taken;
-                                work.check_jobs_taken += t;
-                                Some((t, first))
-                            } else {
-                                None
-                            }
-                        });
-                    groups.push((key, reserved, indices));
+                let try_multi = shared.multi.is_some()
+                    && card_compare_multi()
+                    && raw_groups.len() >= 2
+                    && total_pieces_all > 0;
+                if try_multi
+                    && let Some(need_slots) = u32::try_from(total_pieces_all).ok().and_then(|t| t.checked_mul(2))
+                    && need_slots <= jobs_cap.saturating_sub(work.check_jobs_taken)
+                {
+                    multi_first_slot = Some(work.check_jobs_taken);
+                    work.check_jobs_taken += need_slots;
+                } else {
+                    groups.reserve(raw_groups.len());
+                    for (key, total_pieces_u64, indices) in raw_groups {
+                        let reserved = (indices.len() > 1)
+                            .then(|| u32::try_from(total_pieces_u64).ok())
+                            .flatten()
+                            .and_then(|t| {
+                                if t <= jobs_cap.saturating_sub(work.check_jobs_taken) {
+                                    let first = work.check_jobs_taken;
+                                    work.check_jobs_taken += t;
+                                    Some((t, first))
+                                } else {
+                                    None
+                                }
+                            });
+                        groups.push((key, reserved, indices));
+                    }
                 }
             }
             any_compared.then(|| (work.check.pop(), at_start, at))
@@ -9365,6 +9658,7 @@ impl Host {
                 check,
                 entries,
                 groups,
+                multi_first_slot,
                 barrier_bufs,
                 at_start,
                 at_end,
@@ -9620,10 +9914,11 @@ impl Host {
                         crate::barstat::rb(list, &sent);
                     }
                     let mut post_hash_eb: Vec<D3D12_BUFFER_BARRIER> = Vec::new();
-                    let mut bound_batch: Option<bool> = None;
                     let differs_gpu = shared.differs_vram.GetGPUVirtualAddress();
                     let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
                     let jobs_cap = (shared.jobs.2 / 8) as u32;
+                    let mut sync_items: Vec<(u64, u64, u32, Vec<crate::shadow::CardSpan>, u64)> = Vec::new();
+                    let mut sync_total_pieces = 0u64;
                     for (shadow, ranges) in &dirty {
                         let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
                             continue;
@@ -9653,43 +9948,8 @@ impl Host {
                             continue;
                         }
                         CARD_PASSES[1].fetch_add(total_pieces_u64, Ordering::Relaxed);
-                        let batch_pieces = (runs.len() > 1)
-                            .then(|| u32::try_from(total_pieces_u64).ok())
-                            .flatten()
-                            .and_then(|t| Some((t, take_card_jobs(t, jobs_cap, &mut out_counted)?)));
-                        if let Some((total_pieces, first_job)) = batch_pieces {
-                            if bound_batch != Some(true) {
-                                list.SetComputeRootSignature(&shared.batch_root);
-                                list.SetPipelineState(&shared.batch_pso);
-                                list.SetComputeRootShaderResourceView(2, jobs_gpu);
-                                list.SetComputeRootUnorderedAccessView(4, differs_gpu);
-                                bound_batch = Some(true);
-                            }
-                            list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
-                            list.SetComputeRootUnorderedAccessView(3, before_gpu);
-                            let mut out = (shared.jobs.1 as *mut [u32; 2]).add(first_job as usize);
-                            for run in &runs {
-                                for p in 0..run.pieces {
-                                    out.write([run.first + p, 0]);
-                                    out = out.add(1);
-                                }
-                            }
-                            let dispatches = card_batch_pass(list, runs[0].skew, size as u32, first_job, total_pieces, 0);
-                            CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
-                        } else {
-                            if bound_batch != Some(false) {
-                                list.SetComputeRootSignature(&shared.root);
-                                list.SetPipelineState(&shared.pso);
-                                list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                                bound_batch = Some(false);
-                            }
-                            list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
-                            list.SetComputeRootUnorderedAccessView(2, before_gpu);
-                            CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                            for run in runs {
-                                card_pass(list, &run, size as u32, 0, 0);
-                            }
-                        }
+                        sync_total_pieces += total_pieces_u64;
+                        sync_items.push((shadow.buffer_gpu(), before_gpu, size as u32, runs, total_pieces_u64));
                         if enhanced_list7.is_some() {
                             // Synchronize `card_pass` SRV reads on `shadow.buffer`
                             // before subsequent title lists write it, and flush
@@ -9713,6 +9973,94 @@ impl Host {
                                     Offset: 0,
                                     Size: u64::MAX,
                                 });
+                            }
+                        }
+                    }
+                    let multi_slot = (shared.multi.is_some()
+                        && card_compare_multi()
+                        && sync_items.len() >= 2
+                        && sync_total_pieces > 0)
+                        .then(|| {
+                            let need = u32::try_from(sync_total_pieces).ok()?.checked_mul(2)?;
+                            take_card_jobs(need, jobs_cap, &mut out_counted)
+                        })
+                        .flatten();
+                    if let (Some((m_root, m_pso)), Some(mut cur_slot)) = (shared.multi.as_ref(), multi_slot) {
+                        list.SetComputeRootSignature(m_root);
+                        list.SetPipelineState(m_pso);
+                        list.SetComputeRootShaderResourceView(1, jobs_gpu);
+                        list.SetComputeRootUnorderedAccessView(2, differs_gpu);
+                        for chunk in sync_items.chunks(CARD_MULTI_SLOTS) {
+                            let (pad_buf, pad_before) = (chunk[0].0, chunk[0].1);
+                            for s in 0..CARD_MULTI_SLOTS {
+                                let (buf_gpu, before_gpu) = chunk
+                                    .get(s)
+                                    .map_or((pad_buf, pad_before), |item| (item.0, item.1));
+                                list.SetComputeRootShaderResourceView(3 + s as u32, buf_gpu);
+                                list.SetComputeRootUnorderedAccessView(15 + s as u32, before_gpu);
+                            }
+                            let start_slot = cur_slot;
+                            let mut out = (shared.jobs.1 as *mut [u32; 2])
+                                .add(start_slot as usize)
+                                .cast::<[u32; 4]>();
+                            let mut chunk_pieces = 0u32;
+                            for (s, item) in chunk.iter().enumerate() {
+                                let size = item.2;
+                                for run in &item.3 {
+                                    debug_assert!(run.skew < (1 << 24));
+                                    let meta = (s as u32) | (run.skew << 8);
+                                    for p in 0..run.pieces {
+                                        out.write([run.first + p, 0, size, meta]);
+                                        out = out.add(1);
+                                        chunk_pieces += 1;
+                                    }
+                                }
+                            }
+                            if chunk_pieces > 0 {
+                                let dispatches = card_multi_pass(list, start_slot, chunk_pieces);
+                                CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
+                                cur_slot += chunk_pieces * 2;
+                            }
+                        }
+                    } else {
+                        let mut bound_batch: Option<bool> = None;
+                        for (buf_gpu, before_gpu, size, runs, total_pieces_u64) in sync_items {
+                            let batch_pieces = (runs.len() > 1)
+                                .then(|| u32::try_from(total_pieces_u64).ok())
+                                .flatten()
+                                .and_then(|t| Some((t, take_card_jobs(t, jobs_cap, &mut out_counted)?)));
+                            if let Some((total_pieces, first_job)) = batch_pieces {
+                                if bound_batch != Some(true) {
+                                    list.SetComputeRootSignature(&shared.batch_root);
+                                    list.SetPipelineState(&shared.batch_pso);
+                                    list.SetComputeRootShaderResourceView(2, jobs_gpu);
+                                    list.SetComputeRootUnorderedAccessView(4, differs_gpu);
+                                    bound_batch = Some(true);
+                                }
+                                list.SetComputeRootShaderResourceView(1, buf_gpu);
+                                list.SetComputeRootUnorderedAccessView(3, before_gpu);
+                                let mut out = (shared.jobs.1 as *mut [u32; 2]).add(first_job as usize);
+                                for run in &runs {
+                                    for p in 0..run.pieces {
+                                        out.write([run.first + p, 0]);
+                                        out = out.add(1);
+                                    }
+                                }
+                                let dispatches = card_batch_pass(list, runs[0].skew, size, first_job, total_pieces, 0);
+                                CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
+                            } else {
+                                if bound_batch != Some(false) {
+                                    list.SetComputeRootSignature(&shared.root);
+                                    list.SetPipelineState(&shared.pso);
+                                    list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                                    bound_batch = Some(false);
+                                }
+                                list.SetComputeRootShaderResourceView(1, buf_gpu);
+                                list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                                CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                                for run in runs {
+                                    card_pass(list, &run, size, 0, 0);
+                                }
                             }
                         }
                     }
@@ -13530,10 +13878,16 @@ impl HostList {
         }
     }
 
+    /// Whether a mesh pipeline is currently bound on this list.
+    #[inline]
+    pub(crate) fn is_mesh_bound(&self) -> bool {
+        self.mesh_bound.load(Ordering::Relaxed)
+    }
+
     /// If a mesh pipeline is bound, the rest pipeline in its place
     /// ([`crate::mesh_rest`]): before anything else is recorded.
     pub(crate) fn leave_mesh(&self) {
-        if !self.mesh_bound.swap(false, Ordering::Relaxed) {
+        if !self.mesh_bound.load(Ordering::Relaxed) || !self.mesh_bound.swap(false, Ordering::Relaxed) {
             return;
         }
         if crate::mesh_rest::record(&self.list) {
@@ -14404,7 +14758,14 @@ impl HostList {
     /// until the list next writes title memory.
     pub(crate) fn fill_scratch(&self, src: *const u8, len: u64) -> Option<u64> {
         let key = (src as usize, len as usize);
-        let known = self.deferred().filled.get(&key).copied();
+        let known = {
+            let deferred = self.deferred();
+            deferred
+                .filled_held
+                .get(&key)
+                .map(|&(_, gpu)| gpu)
+                .or_else(|| deferred.filled.get(&key).copied())
+        };
         if known.is_some() {
             return known;
         }
@@ -14426,7 +14787,6 @@ impl HostList {
         let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
-        deferred.filled.insert(key, gpu);
         deferred.filled_held.insert(key, (buffer, gpu));
         Some(gpu)
     }
@@ -14461,7 +14821,6 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
-            deferred.filled.insert(key, gpu);
             deferred.filled_held.insert(key, (buffer, gpu));
             return true;
         }
@@ -14483,7 +14842,6 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
-            deferred.filled.insert(key, gpu);
             deferred.filled_held.insert(key, (buffer, gpu));
             return true;
         }

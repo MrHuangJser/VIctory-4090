@@ -1134,7 +1134,7 @@ impl State {
                 }
                 if n < TLS_SLAB {
                     slab.release();
-                    if let Some(base) = host.dynamic(TLS_SLAB) {
+                    if let Some(base) = host.dynamic_quiet(TLS_SLAB) {
                         slab.0 = Some((heap_key, id, base + n, TLS_SLAB - n));
                         return Some(base);
                     }
@@ -1167,7 +1167,7 @@ impl State {
         }
         if !self.dynamic.is_empty() && n < SLAB {
             self.trim_dynamic_slab();
-            if let Some(base) = host.dynamic(SLAB) {
+            if let Some(base) = host.dynamic_quiet(SLAB) {
                 self.dynamic_slab = Some((heap_key, id, base + n, SLAB - n));
                 return Some(base);
             }
@@ -3163,7 +3163,7 @@ impl State {
         // kind (`crate::mesh_rest`); one the rest pipeline took the place of
         // is bound again, with its root signature (and the topology, which a
         // rest draw sets).
-        if !p.mesh {
+        if !p.mesh && list.is_mesh_bound() {
             crate::list::flush_state_barriers(list);
             list.leave_mesh();
         }

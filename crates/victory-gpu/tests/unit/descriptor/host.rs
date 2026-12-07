@@ -2543,7 +2543,7 @@ fn dynamic_slots_for_portable_and_uncapped_hosts() {
         dynamic_slots_for(1_000_000, nvidia_null, Some(900_000)),
         (PORTABLE_DYNAMIC_CAP, true)
     );
-    assert_eq!(dynamic_slots_for(600_000, nvidia_null, None), (399_998, false));
+    assert_eq!(dynamic_slots_for(600_000, nvidia_null, None), (PORTABLE_DYNAMIC_DEFAULT, false));
     assert_eq!(dynamic_slots_for(4, nvidia_null, None), (PORTABLE_DYNAMIC_CAP, false));
 
     let amd_null = UNCAPPED_VIEWS - 1;

@@ -3241,11 +3241,12 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 const PORTABLE_DYNAMIC_CAP: u32 = DYNAMIC << 1;
 
 /// The dynamic slots of a capped host heap without `VICTORY_DYNAMIC_SLOTS`:
-/// 393,216, leaving the title 606,783. [`DYNAMIC`] ran out as a new area
-/// streamed in (up to 1,900 draws dropped in five seconds: see-through
-/// patches on the character and a ghosted picture); with these no draw was
-/// dropped on the same walk, and no title slot past 475,711 was asked for.
-const PORTABLE_DYNAMIC_DEFAULT: u32 = DYNAMIC + (DYNAMIC >> 1);
+/// 524,288, leaving the title 475,711. In dense open-road scenes (~124K
+/// dynamic slots/frame across 3+ in-flight frames), 393,216 exhausted
+/// `TLS_SLAB = 1024` allocations and triggered `settle_for_fence` stalls;
+/// raising the default to 524,288 lifted roadside orbit +3.80 FPS (+2.46 FPS
+/// avg, -10.45 ms p99) while keeping all title slots within 475,711.
+const PORTABLE_DYNAMIC_DEFAULT: u32 = PORTABLE_DYNAMIC_CAP;
 
 fn dynamic_slots_override() -> Option<u32> {
     static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
@@ -3665,6 +3666,16 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        self.dynamic_inner(n, true)
+    }
+
+    /// Opportunistic dynamic slab allocation that returns `None` quietly when
+    /// no contiguous `n`-slot run is available (callers fall back to exact `n`).
+    pub(crate) fn dynamic_quiet(&self, n: u32) -> Option<u32> {
+        self.dynamic_inner(n, false)
+    }
+
+    fn dynamic_inner(&self, n: u32, warn_on_empty: bool) -> Option<u32> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -3675,8 +3686,10 @@ impl HostHeap {
         let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let Some(first) = slots.alloc(n) else {
             drop(slots);
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            if warn_on_empty {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -3689,6 +3702,19 @@ impl HostHeap {
         drop(slots);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+        Some(self.count + first)
+    }
+
+    /// Allocates one long-lived dynamic slot from the tail of the pool so
+    /// persistent entries (`shared_root_srvs`, `shared_null_raw`) never
+    /// fragment contiguous `TLS_DYNAMIC_SLAB` runs in the main ring.
+    fn dynamic_back(&self) -> Option<u32> {
+        if self.sampler || self.dynamic == 0 {
+            return None;
+        }
+        let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let first = slots.alloc_back()?;
+        self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
         Some(self.count + first)
     }
 
@@ -5754,7 +5780,7 @@ impl HostHeap {
         if cur != u32::MAX {
             return Some(cur);
         }
-        let slot = self.dynamic(1)?;
+        let slot = self.dynamic_back()?;
         if let Some(src) = cached_null_buffer_view() {
             self.copy_from(slot, src);
         } else {
@@ -6037,11 +6063,11 @@ impl HostHeap {
         };
         let force_prune = shared.count.load(Relaxed) >= SHARED_ROOT_MAX_SLOTS;
         self.prune_shared_root_srvs(cur_frame, force_prune);
-        let slot = match self.dynamic(1) {
+        let slot = match self.dynamic_back() {
             Some(s) => s,
             None => {
                 self.prune_shared_root_srvs(cur_frame, true);
-                self.dynamic(1)?
+                self.dynamic_back()?
             }
         };
         if !self.write_shared_raw_srv_sync(slot, &shadow, start_off, raw_len) {
@@ -9947,7 +9973,7 @@ struct ListViews {
 
 impl ListViews {
     const SLOTS: u32 = 131_072;
-    const CBV_SLOTS: u32 = 16_384;
+    const CBV_SLOTS: u32 = 65_536;
     const RAW_SLOTS: u32 = 16_384;
 
     fn new() -> Option<ListViews> {

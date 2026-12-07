@@ -863,14 +863,15 @@ pub(crate) fn keep_list_worker(what: &str) {
         select_fast_cores(what, 3);
     }
     let env = std::env::var("VICTORY_LIST_PRIORITY").ok();
-    // When spilling onto CCD0 under `soft_vcache_list`, or sharing CCD1 with
-    // `victory-wide`/`victory-wide-sub` under `VcacheAll`, run at NORMAL (0)
-    // unless explicitly overridden so `victory-wide` (+1), `victory-send` (+1),
-    // and `victory-ask` (+2) always preempt list workers cleanly.
+    // When spilling onto CCD0 under `soft_vcache_list`, run at NORMAL (0) so
+    // title threads are never preempted; under `VcacheAll` (isolated on CCD1),
+    // keep `victory-list-*` at `helper_priority()` (`+1`, matching `victory-wide`
+    // and `victory-send`, strictly above background `victory-relay`/`victory-land`
+    // at `0`, and strictly below `victory-ask` at `+2`). Verified on `data-road`
+    // (`b157` vs `b154`: `29.31 -> 30.66 FPS`, `cpu_submit 19.64 -> 18.85 ms`).
     let shares_title_ccd =
         PLACED.load(std::sync::atomic::Ordering::Acquire) && OFF_TITLE_SETS.get().is_none() && !isolated_other;
-    let shares_wide_ccd = off_title_ccd_mode() == OffTitleCcd::VcacheAll && OFF_TITLE_SETS.get().is_some();
-    let default_prio = if soft_vcache_list || shares_wide_ccd {
+    let default_prio = if soft_vcache_list {
         Some(THREAD_PRIORITY_NORMAL)
     } else {
         helper_priority()

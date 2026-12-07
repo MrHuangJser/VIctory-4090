@@ -1973,3 +1973,41 @@ Auditing every `shadow.card` / `cards()` / `carded()` branch across `crates/vict
 - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS (0 warnings)**.
 - `cargo build --release --locked -p victory`: **PASS** (`victory-shader` untouched -> zero shader cache invalidation).
 - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
+---
+
+## 2026-12-07 — `data-road` CPU Opt #1/#2 & GPU-6D 12-Slot Multi-Buffer `CARD_COMPARE_MULTI_SM6`
+
+### 1. Changes Implemented
+- **CPU Opt #1 — 524K Dynamic Descriptor Slots, Reverse Tail Allocator & `u64` Run Scanner (`crates/victory-gpu/src/descriptor/slots.rs`, `descriptor/host.rs`, `draw.rs`)**:
+  - Raised `PORTABLE_DYNAMIC_DEFAULT` to `PORTABLE_DYNAMIC_CAP` (`524_288`, eliminating dynamic-slot exhaustion warnings and `settle_for_fence()` stalls in dense open-road scenes).
+  - Added `DynamicSlots::alloc_back(&mut self)` (reverse tail allocator with `back_cursor`) and `HostHeap::dynamic_back()` so long-lived 1-slot allocations (`shared_null_raw_slot`, `with_shared_root_srv`) pack at the heap tail without fragmenting contiguous multi-slot slabs.
+  - Replaced byte-at-a-time free-run scanning in `find_free_run` with a safe 8-byte `u64` word scan and switched opportunistic slab refills (`TLS_SLAB`/`SLAB`) to `HostHeap::dynamic_quiet()`.
+- **CPU Opt #2 — `VcacheAll` `victory-list-*` Priority, Single CBV Map, 64K `CBV_SLOTS` & Lock-Free `leave_mesh` Guard (`crates/victory-gpu/src/cores.rs`, `host.rs`, `descriptor/host.rs`, `draw.rs`)**:
+  - Kept `victory-list-*` (`THIN` command-list translators) at `helper_priority()` (`ABOVE_NORMAL +1`, matching `victory-wide`/`victory-send`, above background `victory-relay`/`victory-land` at `0`, below `victory-ask` at `+2`) under `OffTitleCcd::VcacheAll`.
+  - Eliminated duplicate `deferred.filled.insert` on shared CBVs in `fill_scratch_shared` / `with_constants_held` (`fill_scratch` now checks `filled_held` first), raised `ListViews::CBV_SLOTS` from `16_384` to `65_536`, and guarded `flush_state_barriers`/`leave_mesh` on `!p.mesh && list.is_mesh_bound()` (relaxed load before swap).
+- **GPU-6D — Isolated 12-Slot Multi-Buffer SM 6.0 `CARD_COMPARE_MULTI_SM6` (`crates/victory-gpu/src/host.rs`)**:
+  - Added `CARD_COMPARE_MULTI_SM6` (`CARD_MULTI_SLOTS = 12`, `VICTORY_CARD_COMPARE_MULTI`, default on via `toggled!`) using a zero-descriptor-heap 53/64-DWORD root signature (`b0` 1 root const + `t12` jobs + `u12` differs + `t0..t11` + `u0..u11`) and 16-byte `uint4` job descriptors (`[piece, out_at, size, slot|(mode<<4)|(skew<<8)]`), padding unused tail slots safely with `chunk[0]`.
+  - Wired into both `prepare_card_check`/`record_check_job` and `card_record` (`card_sync`), collapsing `card_sync` hash dispatches from `~90/f` to `19–21/f` and `card_check` compare dispatches from `~370/f` to `42–43/f`, with safe fallback to single-buffer `CARD_COMPARE_BATCH_SM6` / `cs_5_1`.
+- **Unit tests (`crates/victory-gpu/tests/unit/descriptor/{slots,host}.rs`, `tests/unit/indirect.rs`)**:
+  - Added `alloc_back_packs_tail_without_fragmenting_contiguous_slabs`, `word_scan_matches_exact_alignment_and_wrap_boundaries`, and `card_compare_multi_sm6_matches_single_pass_across_12_slots` (verified with `VICTORY_D3D12_DEBUG=1` across all 12 slots, modes 0/1/2, non-zero skews, and non-zero `job_base`).
+
+### 2. Controlled Benchmarks & Rejected Experiments (Open-Road Roadside + 360° Orbit, 1440p, `-Dlss off`, `VICTORY_HW_RT=1`)
+- **Recorded full-speed A/B progression (direct GPU 60 fps NVENC + HUD on, HEVC `libx265 crf24` compressed before offline VideoQA/FlickerScan)**:
+  | Run | Change | `fps_avg` (`1st` / `2nd`) | `cpu_submit` | `gpu_busy` | `mem_peak` | Visual QA / Errors |
+  |---|---|---|---:|---:|---:|---|
+  | `b150` | Clean baseline (`99cb8780`) | `26.59` (`29.01` / `24.18`) | `~22.8 ms` | `~23.7 ms` | `~27.4 GB` | Spotless, `0` errors |
+  | `b158-cpu-opt2` | + CPU Opt #1 + CPU Opt #2 | `27.24` (`28.58` / `25.98`) | `22.00 ms` | `23.71 ms` | `~27.2 GB` | `canopy_ge_10=0`, spotless, `0` errors |
+  | `b159-gpu-multi` | + GPU-6D 12-slot `CARD_COMPARE_MULTI_SM6` | **`28.01`** (`29.34` / `26.69`, max `31.6`) | **`21.12 ms`** (`-0.88 ms`) | **`22.14 ms`** (`-1.57 ms`, sync `1.0–1.1 ms`, compare `0.5–0.6 ms`) | **`27,358 MB`** (`vram 15,540`, `shared 1,608`) | `unique=1315`, `canopy_ge_10=0`, spotless, `0` errors |
+- **Unrecorded intermediate A/B (`b151` -> `b157-listprio1`)**: confirmed `VcacheAll` `victory-list-*` `+1` priority alone lifted `29.31 -> 30.66 FPS` (`+1.93 FPS` vs `b151` `28.73`), `cpu_submit 19.64 -> 18.85 ms`, `refreshes 9.24 -> 8.75 ms`.
+- **Rejected hypotheses (reverted / not adopted)**:
+  - `VICTORY_OFF_TITLE_CCD=vcache` (`b152`): regressed `28.73 -> 27.41 FPS`; kept `vcache_all`.
+  - Cross-thread 4×64 sharded `GlobalPlacedBufCache` (`b155`): regressed `list::thin` `150 -> 188.7 ms` (`+38 ms`) from cross-core cache-line bouncing; reverted cleanly.
+  - `VICTORY_THIN_THREADS=6` (`b156`): regressed `29.31 -> 29.23 FPS` (`2nd=27.44` vs `28.87`, `submit=20.04` vs `19.64 ms`); kept default `8`.
+
+### 3. Verification
+- `VICTORY_D3D12_DEBUG=1 cargo test -p victory-gpu --lib --locked -- card_compare`: **3 passed, 0 failed, 0 D3D12 debug errors**.
+- `cargo test -p victory-gpu --lib --locked -- cores descriptor::slots descriptor::host`: **94 passed, 0 failed**.
+- `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo test -p victory-gpu --lib --locked -- cores descriptor::slots descriptor::host card_compare`: **97 passed, 0 failed**.
+- `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.

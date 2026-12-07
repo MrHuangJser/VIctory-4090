@@ -12,6 +12,10 @@ pub(crate) struct DynamicSlots {
     len: u32,
     /// Next-fit search cursor (`0..len`, or `0` when `len == 0`).
     cursor: u32,
+    /// Reverse next-fit hint for permanent/long-lived 1-slot allocations
+    /// (`alloc_back`), packing them at the tail so they never fragment
+    /// contiguous multi-slot bump slabs in `[0..back)`.
+    back_cursor: u32,
     /// Number of currently free slots (`0..=len`).
     free: u32,
     /// Shortest request length that found no contiguous free run since slots
@@ -21,12 +25,74 @@ pub(crate) struct DynamicSlots {
     taken: Vec<bool>,
 }
 
+/// Finds the first index `i` in `slice` where `slice[i..i + count]` are all
+/// `false`, scanning 8 bytes per step on aligned/unaligned `u64` words.
+#[inline]
+fn find_free_run(slice: &[bool], count: usize) -> Option<usize> {
+    let n = slice.len();
+    if count == 0 || count > n {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut run = 0usize;
+    while i + 8 <= n {
+        let w = u64::from_ne_bytes([
+            u8::from(slice[i]),
+            u8::from(slice[i + 1]),
+            u8::from(slice[i + 2]),
+            u8::from(slice[i + 3]),
+            u8::from(slice[i + 4]),
+            u8::from(slice[i + 5]),
+            u8::from(slice[i + 6]),
+            u8::from(slice[i + 7]),
+        ]);
+        if w == 0 {
+            run += 8;
+            if run >= count {
+                return Some(i + 8 - run);
+            }
+            i += 8;
+            continue;
+        }
+        // Fast-skip an all-taken 8-slot block (`0x0101_0101_0101_0101`).
+        if w == 0x0101_0101_0101_0101 {
+            run = 0;
+            i += 8;
+            continue;
+        }
+        for k in 0..8 {
+            if slice[i + k] {
+                run = 0;
+            } else {
+                run += 1;
+                if run == count {
+                    return Some(i + k + 1 - count);
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        if slice[i] {
+            run = 0;
+        } else {
+            run += 1;
+            if run == count {
+                return Some(i + 1 - count);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 impl DynamicSlots {
     /// Creates an allocator managing `len` initially free slots (`0..len`).
     pub(crate) fn new(len: u32) -> Self {
         Self {
             len,
             cursor: 0,
+            back_cursor: len,
             free: len,
             too_long: u32::MAX,
             taken: vec![false; len as usize],
@@ -56,30 +122,46 @@ impl DynamicSlots {
         }
         let count = n as usize;
         let cursor = self.cursor as usize;
-        let second_end = cursor.saturating_add(count - 1).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts {
-            if at != last.wrapping_add(1) {
-                run = 0;
+        let first = if let Some(rel) = find_free_run(&self.taken[cursor..end], count) {
+            cursor + rel
+        } else {
+            let second_end = cursor.saturating_add(count - 1).min(end);
+            if let Some(at) = find_free_run(&self.taken[..second_end], count) {
+                at
+            } else {
+                self.too_long = self.too_long.min(n);
+                return None;
             }
-            last = at;
-            run = if self.taken[at] { 0 } else { run + 1 };
-            if run == count {
-                found = Some(at + 1 - count);
-                break;
-            }
-        }
-        let Some(first) = found else {
-            self.too_long = self.too_long.min(n);
-            return None;
         };
         self.taken[first..first + count].fill(true);
         self.free -= n;
         self.cursor = ((first + count) % end) as u32;
         Some(first as u32)
+    }
+
+    /// Allocates a single long-lived slot from the tail of the dynamic range
+    /// downward (`len - 1` toward `0`) without moving `cursor`. Keeps permanent
+    /// or slowly-pruned entries (such as `shared_root_srvs`) packed at the top
+    /// of the heap instead of punching 1-slot holes through contiguous
+    /// 1024-slot `TLS_DYNAMIC_SLAB` regions.
+    pub(crate) fn alloc_back(&mut self) -> Option<u32> {
+        let end = self.taken.len();
+        if end == 0 || self.free == 0 || 1 >= self.too_long {
+            return None;
+        }
+        let start = (self.back_cursor as usize).min(end);
+        let found = self.taken[..start]
+            .iter()
+            .rposition(|&t| !t)
+            .or_else(|| self.taken[start..end].iter().rposition(|&t| !t).map(|i| start + i));
+        let Some(at) = found else {
+            self.too_long = 1;
+            return None;
+        };
+        self.taken[at] = true;
+        self.free -= 1;
+        self.back_cursor = at as u32;
+        Some(at as u32)
     }
 
     /// Releases `n` slots starting at relative index `at`. Safe with
@@ -98,6 +180,10 @@ impl DynamicSlots {
             slots.fill(false);
             self.free += given;
             self.too_long = u32::MAX;
+            let hi = end as u32;
+            if hi > self.back_cursor {
+                self.back_cursor = hi;
+            }
         }
         given
     }
