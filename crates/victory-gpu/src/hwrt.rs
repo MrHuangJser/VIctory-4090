@@ -1521,6 +1521,10 @@ struct HostAs {
     /// build arenas and permanent compacted arenas lifetime-separated and
     /// guarantees `src.buffer != dst.buffer` during hardware compaction).
     compact_pool: bool,
+    /// True when this slice was suballocated from a shared 16 MiB [`BlasArena`]
+    /// rather than a dedicated committed buffer, so [`BlasPool::trim_ready`]
+    /// only drops it when the entire backing arena can be released.
+    from_arena: bool,
 }
 
 impl HostAs {
@@ -1591,6 +1595,39 @@ fn idle_ms_explicit() -> bool {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .is_some()
     })
+}
+
+/// Effective `(idle_ms, target_bvh)` for [`HwRtManager::sweep`].
+///
+/// Explicit `VICTORY_HW_RT_IDLE_S` overrides (including `0` to disable idle
+/// eviction) are honoured verbatim. Under default settings, BLAS idle eviction
+/// stays off while `bvh_bytes <= target_bvh`, then steps down from the 300 s
+/// baseline to 45 s under VRAM/host pressure (`> 1 GiB`) or 90 s unpressured
+/// (`> 1.5 GiB`). Because [`HwRtManager::sweep`] still gates eviction on
+/// `oldest_tlas_age < effective_idle` and retains referenced BLASes in each
+/// TLAS's graveyard, long-lived secondary TLASes never see dangling BLAS VAs
+/// while streamed-out neighborhoods stop accumulating unboundedly during the
+/// first five minutes of play.
+fn effective_bvh_idle_ms(
+    configured_ms: u64,
+    explicit: bool,
+    pressured: bool,
+    bvh_bytes: u64,
+) -> (u64, u64) {
+    const PRESSURE_IDLE_MS: u64 = 45_000;
+    const OVER_HEADROOM_IDLE_MS: u64 = 90_000;
+    let target_bvh: u64 = if pressured { 1024 << 20 } else { 1536 << 20 };
+    if explicit || configured_ms == 0 {
+        return (configured_ms, target_bvh);
+    }
+    let effective = if pressured && bvh_bytes > target_bvh {
+        configured_ms.min(PRESSURE_IDLE_MS)
+    } else if bvh_bytes > target_bvh {
+        configured_ms.min(OVER_HEADROOM_IDLE_MS)
+    } else {
+        configured_ms
+    };
+    (effective, target_bvh)
 }
 
 /// How often each TLAS (by its address) stamps BLAS liveness from its copied
@@ -1879,6 +1916,7 @@ struct PooledBlas {
     size: u64,
     buffer: ID3D12Resource,
     gpu_va: u64,
+    from_arena: bool,
 }
 
 // SAFETY: D3D12 resources are free-threaded; accessed under `BLAS_POOL` mutex.
@@ -1899,7 +1937,7 @@ impl BlasPool {
         }
     }
 
-    fn take(&mut self, size: u64, finished: u64) -> Option<(ID3D12Resource, u64, u64)> {
+    fn take(&mut self, size: u64, finished: u64) -> Option<(ID3D12Resource, u64, u64, bool)> {
         // Exact bucket first, then fall back to the smallest ready half-step
         // bucket up to `2 * size` so finer 64 KiB buckets never fragment reuse.
         let max_size = size.saturating_mul(2).min(BLAS_POOL_MAX_ITEM);
@@ -1908,7 +1946,7 @@ impl BlasPool {
                 let entry = q.pop_front()?;
                 self.bytes = self.bytes.saturating_sub(entry.size);
                 BVH_POOL_BYTES.fetch_sub(entry.size, Ordering::Relaxed);
-                return Some((entry.buffer, entry.gpu_va, entry.size));
+                return Some((entry.buffer, entry.gpu_va, entry.size, entry.from_arena));
             }
         }
         None
@@ -1950,12 +1988,65 @@ impl BlasPool {
         if self.bytes <= target_bytes {
             return dropped;
         }
+        // Pass 1: release ready dedicated committed buffers first — each frees
+        // real VRAM immediately without stranding holes inside a 16 MiB arena.
         for q in self.buckets.values_mut() {
-            while self.bytes > target_bytes && q.front().is_some_and(|e| e.ready_sub <= finished) {
-                if let Some(old) = q.pop_front() {
-                    self.bytes = self.bytes.saturating_sub(old.size);
-                    BVH_POOL_BYTES.fetch_sub(old.size, Ordering::Relaxed);
-                    dropped.push(old.buffer);
+            let mut i = 0;
+            while i < q.len() && self.bytes > target_bytes {
+                if q[i].ready_sub <= finished && !q[i].from_arena {
+                    if let Some(old) = q.remove(i) {
+                        self.bytes = self.bytes.saturating_sub(old.size);
+                        BVH_POOL_BYTES.fetch_sub(old.size, Ordering::Relaxed);
+                        dropped.push(old.buffer);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if self.bytes <= target_bytes {
+            return dropped;
+        }
+        // Pass 2: for suballocated 16 MiB arena slices, only drop an arena's
+        // ready slices when every remaining COM reference to that arena buffer
+        // lives in ready pool entries (no live `HostAs`, no open packer chunk,
+        // and no non-ready pool entry pins it). Dropping individual slices from
+        // a still-live arena frees 0 bytes of VRAM and strands reusable holes.
+        let mut ready_by_arena: HashMap<usize, (u32, ID3D12Resource)> = HashMap::new();
+        for q in self.buckets.values() {
+            for e in q.iter() {
+                if e.from_arena && e.ready_sub <= finished {
+                    let raw = windows::core::Interface::as_raw(&e.buffer) as usize;
+                    ready_by_arena
+                        .entry(raw)
+                        .and_modify(|(cnt, _)| *cnt += 1)
+                        .or_insert_with(|| (1, e.buffer.clone()));
+                }
+            }
+        }
+        let mut reclaimable_arenas: HashSet<usize> = HashSet::new();
+        for (raw, (ready_cnt, sample)) in ready_by_arena {
+            // `sample` holds one temporary COM reference during the probe.
+            let total_refs = crate::host::references(&sample);
+            if total_refs <= ready_cnt.saturating_add(1) {
+                reclaimable_arenas.insert(raw);
+            }
+        }
+        if reclaimable_arenas.is_empty() {
+            return dropped;
+        }
+        for q in self.buckets.values_mut() {
+            let mut i = 0;
+            while i < q.len() {
+                let raw = windows::core::Interface::as_raw(&q[i].buffer) as usize;
+                if q[i].from_arena && q[i].ready_sub <= finished && reclaimable_arenas.contains(&raw) {
+                    if let Some(old) = q.remove(i) {
+                        self.bytes = self.bytes.saturating_sub(old.size);
+                        BVH_POOL_BYTES.fetch_sub(old.size, Ordering::Relaxed);
+                        dropped.push(old.buffer);
+                    }
+                } else {
+                    i += 1;
                 }
             }
         }
@@ -1986,6 +2077,7 @@ impl Drop for HostAs {
                 size: self.size,
                 buffer: self.buffer.clone(),
                 gpu_va: self.gpu_va,
+                from_arena: self.from_arena,
             };
             let evicted = if self.compact_pool {
                 COMPACT_POOL
@@ -2765,6 +2857,7 @@ impl HwRtManager {
             compact_seq: AtomicU64::new(0),
             compact_sub: AtomicU64::new(0),
             compact_pool: false,
+            from_arena: false,
         }))
     }
 
@@ -3086,7 +3179,7 @@ impl HwRtManager {
         } else {
             None
         };
-        let (buffer, gpu_va, actual_size) = match pooled {
+        let (buffer, gpu_va, actual_size, from_arena) = match pooled {
             Some(reused) => {
                 STATS[22].fetch_add(1, Ordering::Relaxed);
                 reused
@@ -3104,7 +3197,7 @@ impl HwRtManager {
                         .unwrap_or_else(|e| e.into_inner())
                         .alloc(&self.device, alloc_size)?;
                     STATS[27].fetch_add(1, Ordering::Relaxed);
-                    (buffer, gpu_va, alloc_size)
+                    (buffer, gpu_va, alloc_size, true)
                 } else {
                     let buffer = create_default_buffer(
                         &self.device,
@@ -3116,7 +3209,7 @@ impl HwRtManager {
                     .ok()?;
                     // SAFETY: live resource.
                     let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-                    (buffer, gpu_va, alloc_size)
+                    (buffer, gpu_va, alloc_size, false)
                 }
             }
         };
@@ -3142,6 +3235,7 @@ impl HwRtManager {
             compact_seq: AtomicU64::new(0),
             compact_sub: AtomicU64::new(0),
             compact_pool: compact_dest,
+            from_arena,
         });
         if check_on() {
             check::reborn(gpu_va);
@@ -3222,6 +3316,7 @@ impl HwRtManager {
             compact_seq: AtomicU64::new(0),
             compact_sub: AtomicU64::new(0),
             compact_pool: false,
+            from_arena: false,
         });
         let replaced = {
             let mut map = self.tlas_map.write().unwrap_or_else(|e| e.into_inner());
@@ -3844,16 +3939,14 @@ impl HwRtManager {
     /// ([`tlas_in_use`]) let their graveyard go even when `idle_ms() == 0`.
     fn sweep(&self, now: u64) {
         let idle = idle_ms();
-        let may_evict = {
+        let explicit = idle_ms_explicit();
+        let (first_ok_ms, last_ok_ms) = {
             let mut lv = self.live.lock().unwrap_or_else(|e| e.into_inner());
             if now.saturating_sub(lv.last_sweep_ms) < 1000 {
                 return;
             }
             lv.last_sweep_ms = now;
-            idle > 0
-                && lv.first_ok_ms != 0
-                && now.saturating_sub(lv.first_ok_ms) >= idle
-                && now.saturating_sub(lv.last_ok_ms) <= 3000
+            (lv.first_ok_ms, lv.last_ok_ms)
         };
         let vram_pressured = crate::host::host()
             .and_then(|h| h.video_memory())
@@ -3883,15 +3976,22 @@ impl HwRtManager {
                 retire_resources(trimmed);
             }
         }
-        // Under default settings (`VICTORY_HW_RT_IDLE_S` unset), only LRU-evict
-        // mapped BLASes past generous headroom (1 GiB pressured / 1.5 GiB normal)
-        // when every live TLAS is actively rebuilt within the idle window
-        // (matching dakisback2 f2617c2 to prevent dangling BLAS VAs inside
-        // long-lived TLASes and `remap_missed` RT dropouts).
-        let target_bvh: u64 = if pressured { 1024 << 20 } else { 1536 << 20 };
-        let over_bvh_headroom = idle_ms_explicit() || BVH_BYTES.load(Ordering::Relaxed) > target_bvh;
-        let may_evict = may_evict && over_bvh_headroom;
-        let cutoff = now.saturating_sub(idle);
+        // Under default settings (`VICTORY_HW_RT_IDLE_S` unset), LRU-evict
+        // idle BLASes once BVH bytes pass headroom (1 GiB pressured / 1.5 GiB
+        // normal) using a pressure-aware idle window (45 s pressured / 90 s
+        // unpressured) while still requiring every live TLAS to have rebuilt
+        // inside `effective_idle` (`oldest_tlas_age < effective_idle`) so
+        // long-lived secondary TLASes never see dangling BLAS VAs.
+        let bvh_bytes = BVH_BYTES.load(Ordering::Relaxed);
+        let (effective_idle, target_bvh) =
+            effective_bvh_idle_ms(idle, explicit, pressured, bvh_bytes);
+        let over_bvh_headroom = explicit || bvh_bytes > target_bvh;
+        let may_evict = effective_idle > 0
+            && first_ok_ms != 0
+            && now.saturating_sub(first_ok_ms) >= effective_idle
+            && now.saturating_sub(last_ok_ms) <= 3000
+            && over_bvh_headroom;
+        let cutoff = now.saturating_sub(effective_idle);
         let mut gone: Vec<Arc<HostAs>> = Vec::new();
         let mut stale: Vec<Arc<HostAs>> = Vec::new();
         let mut held_tlases: Vec<Arc<HostAs>> = Vec::new();
@@ -3929,12 +4029,12 @@ impl HwRtManager {
                 }
             }
             if let (Some(rec), Some(sub)) = (rec.as_mut(), sub.as_mut())
-                && (idle_ms_explicit() || oldest_tlas_age < idle)
+                && (explicit || oldest_tlas_age < effective_idle)
             {
-                let mut to_reclaim = if idle_ms_explicit() {
+                let mut to_reclaim = if explicit {
                     u64::MAX
                 } else {
-                    BVH_BYTES.load(Ordering::Relaxed).saturating_sub(target_bvh)
+                    bvh_bytes.saturating_sub(target_bvh)
                 };
                 let mut cold: Vec<(u64, u64, u64)> = sub
                     .iter()
@@ -3943,7 +4043,7 @@ impl HwRtManager {
                         (last < cutoff).then_some((last, va, e.size))
                     })
                     .collect();
-                if !idle_ms_explicit() {
+                if !explicit {
                     cold.sort_unstable_by_key(|&(last, ..)| last);
                 }
                 for (_, va, sz) in cold {

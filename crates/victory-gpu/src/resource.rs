@@ -3083,6 +3083,10 @@ pub(crate) fn let_go_idle() {
                 if free {
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
+                    // Clear `used` as in the main loop (issue #12) so already-evicted
+                    // streamed-out textures are not re-sorted and re-locked on every
+                    // subsequent over-line sweep.
+                    r.host.used.store(0, Relaxed);
                     made.take()
                 } else {
                     None
@@ -3163,19 +3167,22 @@ pub(crate) fn let_go_idle() {
             }
         }
         let gone = {
-            let mut made = if host_idle.is_some() {
+            let mut made = if unmapped_only {
                 let Ok(made) = r.host.made.try_lock() else { continue };
                 made
             } else {
                 r.host.made.lock().unwrap_or_else(|e| e.into_inner())
             };
+            if made.is_none() {
+                r.host.used.store(0, Relaxed);
+            }
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
-                let pressure_gone = if host_idle.is_some() {
+                let pressure_gone = if unmapped_only {
                     let Backing::Address(address) = r.backing else { continue };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
                         continue;
@@ -3573,6 +3580,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let Some(cutoff) = cutoff else {
         return (0, 0);
     };
+    // Back off expensive full `TEXTURES` + `SHADER_HEAPS` scans for 5 s when the
+    // previous pass found zero evictable and zero table-kept slots (e.g. all
+    // remaining idle copies are pinned by bindless slots with `VICTORY_SAMPLED_EVICT=0`).
+    const EMPTY_BACKOFF_MS: u64 = 5_000;
+    static NEXT_RETRY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !slot_evict_backoff_due(forced, now_ms, NEXT_RETRY_MS.load(Relaxed)) {
+        return (0, 0);
+    }
     // Held to the end: a texture leaves the table before it is freed, under
     // this lock (`Drop for Resource`).
     let all = textures();
@@ -3594,7 +3609,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             continue;
         }
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((host, _)) = made.as_ref()
+        if made.is_none() {
+            r.host.used.store(0, Relaxed);
+        } else if let Some((host, _)) = made.as_ref()
             && std::sync::Arc::strong_count(host) == 1
         {
             copies.push((at, stamp & 0xffff_ffff, host.bytes));
@@ -3603,6 +3620,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     drop(all);
     if copies.is_empty() {
+        NEXT_RETRY_MS.store(if forced { 0 } else { now_ms.saturating_add(EMPTY_BACKOFF_MS) }, Relaxed);
         return (0, 0);
     }
     let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
@@ -3673,9 +3691,20 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         }
     }
     if n > 0 {
+        NEXT_RETRY_MS.store(0, Relaxed);
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
+    } else if !forced && kept == 0 {
+        NEXT_RETRY_MS.store(now_ms.saturating_add(EMPTY_BACKOFF_MS), Relaxed);
+    } else {
+        NEXT_RETRY_MS.store(0, Relaxed);
     }
     (n, bytes)
+}
+
+/// Whether [`slot_evict`] should run a full heap scan now (`forced` always runs).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn slot_evict_backoff_due(forced: bool, now_ms: u64, next_retry_ms: u64) -> bool {
+    forced || now_ms >= next_retry_ms
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the

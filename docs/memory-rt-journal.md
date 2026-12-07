@@ -1950,3 +1950,26 @@ Auditing every `shadow.card` / `cards()` / `carded()` branch across `crates/vict
   - Default `VICTORY_HW_RT_IDLE_S = 300 s` gates `may_evict` on `now - first_ok_ms >= 300_000 ms`, so for the first 5 minutes `idle_evictions` stays **`0`** even when VRAM > 85% and `live_as` climbs `1,868 (242 MB, 16 arenas)` → **`11,736 (2,368 MB, 178 × 16 MiB arenas = 2,848 MB)`**.
   - Additionally, `BlasPool::trim_ready` (`hwrt.rs:3865-3885`) drops suballocated `<= 4 MiB` arena slices from `BLAS_POOL`/`COMPACT_POOL` while sibling BLASes still pin the same 16 MiB `ID3D12Resource`, freeing 0 bytes of VRAM while stranding reusable holes (`~480 MB` gap between `2,848 MB` arenas and `2,368 MB` live BLASes).
   - **Planned fix**: introduce `effective_bvh_idle_ms` (keeping explicit `VICTORY_HW_RT_IDLE_S` verbatim and preserving `oldest_tlas_age < effective_idle` + `TlasHold::graveyard` safety) stepping default idle timeout down to `45 s` under pressure (`> 1 GiB` BVH) / `90 s` unpressured (`> 1.5 GiB` BVH), and make `BlasPool::trim_ready` release dedicated buffers first and only drop arena slices when an entire backing 16 MiB arena can be freed (`references <= ready_cnt + 1`).
+
+---
+
+## 2026-12-07 — Fixed Texture Sweep Unmapped-Condition Bug & HWRT Pressure BLAS Eviction / Arena Non-Stranding
+
+### 1. Changes Implemented
+- **`crates/victory-gpu/src/resource.rs`**:
+  - Fixed `let_go_idle` (`lines 3166, 3178`): replaced `if host_idle.is_some()` with `if unmapped_only` so VRAM-pressured sweeps (`idle_sweep_policy` returning `unmapped_only = false`) actually evict idle mapped textures instead of running `texture_layout` + `VirtualQuery` (`wholly_unmapped`) on `114,833` textures for `52–131 ms/s` while evicting zero bytes.
+  - Added `r.host.used.store(0, Relaxed)` in the `STREAMED_OUT` reclaim pass (`line 3085`) and when `made.is_none()` in `let_go_idle` and `slot_evict`, preventing already-freed placed textures from being repeatedly re-sorted and locked (issue #12).
+  - Added `slot_evict_backoff_due` (5 s backoff after a non-forced `slot_evict` pass finds `0` evictable and `0` table-kept slots) to stop per-second full `TEXTURES` + `SHADER_HEAPS` lock contention when all remaining slotted copies are bindless-pinned (`VICTORY_SAMPLED_EVICT=0`).
+- **`crates/victory-gpu/src/hwrt.rs`**:
+  - Added `effective_bvh_idle_ms`: keeps explicit `VICTORY_HW_RT_IDLE_S` overrides (including `0`) verbatim and preserves the `oldest_tlas_age < effective_idle` + `TlasHold::graveyard` safety invariants, while stepping default idle timeout down from `300 s` to `45 s` under VRAM/host pressure (`BVH_BYTES > 1 GiB`) and `90 s` unpressured (`BVH_BYTES > 1.5 GiB`). Reclaims streamed-out BLASes during the first 5 minutes instead of letting `live_as` grow unboundedly to `2.4–2.85 GB`.
+  - Tracked `HostAs::from_arena` / `PooledBlas::from_arena` and updated `BlasPool::trim_ready` to drop ready dedicated buffers first and only drop ready 16 MiB arena slices when every remaining COM reference to that arena lives in ready pool entries (`references <= ready_cnt + 1`), preventing arena-hole stranding while reclaiming fully drained 16 MiB arenas whole.
+- **Unit tests (`crates/victory-gpu/tests/unit/resource.rs`, `crates/victory-gpu/tests/unit/hwrt.rs`)**:
+  - Added `slot_evict_backoff_defers_empty_scans_but_allows_forced_flush`, `effective_bvh_idle_ms_scales_under_pressure_and_respects_explicit_override`, and `blas_pool_trim_ready_preserves_live_arena_slices_and_reclaims_drained_arenas`.
+
+### 2. Verification
+- `cargo test -p victory-gpu --lib --locked -- resource::tests hwrt::tests`: **64 passed, 0 failed** (with Windows Kits `dxcompiler.dll` on `PATH`).
+- `cargo test -p victory-gpu --features diagnostics --lib --locked -- hwrt wbi descriptor::host`: **108 passed, 0 failed**.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo build --release --locked -p victory`: **PASS** (`victory-shader` untouched -> zero shader cache invalidation).
+- `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.

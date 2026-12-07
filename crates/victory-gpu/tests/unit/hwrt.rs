@@ -1592,7 +1592,7 @@ fn blas_pool_enforces_reuse_lag_fifo_and_byte_cap() {
         .expect("create pool test buffer");
         // SAFETY: live D3D12 resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-        PooledBlas { ready_sub, size, buffer, gpu_va }
+        PooledBlas { ready_sub, size, buffer, gpu_va, from_arena: false }
     };
 
     let mut pool = BlasPool::new();
@@ -1606,9 +1606,10 @@ fn blas_pool_enforces_reuse_lag_fifo_and_byte_cap() {
     // Not ready before `finished >= 100`.
     assert!(pool.take(64 << 10, 99).is_none());
     // Ready at `finished == 100`, FIFO pops `e1` first while `e2` stays gated.
-    let (_, popped_va, popped_sz) = pool.take(64 << 10, 100).expect("e1 ready at 100");
+    let (_, popped_va, popped_sz, popped_arena) = pool.take(64 << 10, 100).expect("e1 ready at 100");
     assert_eq!(popped_va, va1);
     assert_eq!(popped_sz, 64 << 10);
+    assert!(!popped_arena);
     assert!(pool.take(64 << 10, 149).is_none());
 
     // Byte cap evicts oldest entry (`e2` at ready_sub=150) when exceeding 128 KiB.
@@ -1628,7 +1629,7 @@ fn blas_pool_enforces_reuse_lag_fifo_and_byte_cap() {
     let e4 = mk(128 << 10, 210);
     let va4 = e4.gpu_va;
     assert!(pool.give(e4, 256 << 10).is_empty());
-    let (_, big_va, big_sz) = pool.take(64 << 10, 210).expect("128K bucket satisfies 64K ask");
+    let (_, big_va, big_sz, _) = pool.take(64 << 10, 210).expect("128K bucket satisfies 64K ask");
     assert_eq!((big_va, big_sz), (va4, 128 << 10));
     assert_eq!(pool.bytes, 0);
 }
@@ -2259,4 +2260,99 @@ g_out.Store4(0, uint4(
     mgr.table_delta.lock().unwrap_or_else(|e| e.into_inner()).note_evict();
     mgr.as_map_version.fetch_add(1, Ordering::Release);
     let _ = (&verts, &pb_dummy, &inst_dst);
+}
+
+#[test]
+fn effective_bvh_idle_ms_scales_under_pressure_and_respects_explicit_override() {
+    const MIB: u64 = 1 << 20;
+    // Unpressured below 1.5 GiB headroom: keeps full 300 s baseline.
+    assert_eq!(effective_bvh_idle_ms(300_000, false, false, 900 * MIB), (300_000, 1536 * MIB));
+    assert_eq!(effective_bvh_idle_ms(300_000, false, false, 1536 * MIB), (300_000, 1536 * MIB));
+    // Unpressured over 1.5 GiB: steps down to 90 s.
+    assert_eq!(effective_bvh_idle_ms(300_000, false, false, 1600 * MIB), (90_000, 1536 * MIB));
+    // Pressured below 1 GiB: still keeps 300 s.
+    assert_eq!(effective_bvh_idle_ms(300_000, false, true, 1024 * MIB), (300_000, 1024 * MIB));
+    // Pressured over 1 GiB: steps down to 45 s so streamed-out BLASes reclaim before OOM.
+    assert_eq!(effective_bvh_idle_ms(300_000, false, true, 1100 * MIB), (45_000, 1024 * MIB));
+    // Explicit override (including 0 = never) is always honoured verbatim.
+    assert_eq!(effective_bvh_idle_ms(0, true, true, 3000 * MIB), (0, 1024 * MIB));
+    assert_eq!(effective_bvh_idle_ms(180_000, true, true, 3000 * MIB), (180_000, 1024 * MIB));
+    assert_eq!(effective_bvh_idle_ms(15_000, true, false, 500 * MIB), (15_000, 1536 * MIB));
+}
+
+#[test]
+fn blas_pool_trim_ready_preserves_live_arena_slices_and_reclaims_drained_arenas() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(host) = crate::host::host() else { return };
+    if !supported(&host.device) {
+        return;
+    }
+    let arena_a = create_default_buffer(
+        &host.device,
+        256 << 10,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        || "hwrt trim arena A".into(),
+    )
+    .expect("arena A");
+    let arena_b = create_default_buffer(
+        &host.device,
+        256 << 10,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        || "hwrt trim arena B".into(),
+    )
+    .expect("arena B");
+    // SAFETY: live D3D12 resources.
+    let (va_a, va_b) = unsafe { (arena_a.GetGPUVirtualAddress(), arena_b.GetGPUVirtualAddress()) };
+
+    let mut pool = BlasPool::new();
+    // Arena A stays externally pinned by `arena_a` (simulating a live sibling BLAS).
+    assert!(pool
+        .give(
+            PooledBlas {
+                ready_sub: 10,
+                size: 64 << 10,
+                buffer: arena_a.clone(),
+                gpu_va: va_a,
+                from_arena: true,
+            },
+            1 << 20,
+        )
+        .is_empty());
+    // Arena B has 2 pooled slices and zero external references after `drop(arena_b)`.
+    assert!(pool
+        .give(
+            PooledBlas {
+                ready_sub: 10,
+                size: 64 << 10,
+                buffer: arena_b.clone(),
+                gpu_va: va_b,
+                from_arena: true,
+            },
+            1 << 20,
+        )
+        .is_empty());
+    assert!(pool
+        .give(
+            PooledBlas {
+                ready_sub: 10,
+                size: 64 << 10,
+                buffer: arena_b,
+                gpu_va: va_b + (64 << 10),
+                from_arena: true,
+            },
+            1 << 20,
+        )
+        .is_empty());
+
+    // `trim_ready` must reclaim both slices of drained Arena B while keeping
+    // pinned Arena A's slice reusable so no hole is stranded.
+    let dropped = pool.trim_ready(10, 0);
+    assert_eq!(dropped.len(), 2, "only the completely drained arena's slices should drop");
+    assert_eq!(pool.bytes, 64 << 10, "pinned arena's slice must remain pooled for reuse");
+    let (_, reused_va, _, reused_arena) = pool.take(64 << 10, 10).expect("arena A slice still pooled");
+    assert_eq!(reused_va, va_a);
+    assert!(reused_arena);
+    drop(arena_a);
 }

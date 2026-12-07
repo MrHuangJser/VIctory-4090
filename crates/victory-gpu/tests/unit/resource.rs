@@ -2158,3 +2158,11 @@ fn a_texture_asked_for_without_memory_is_not_cut_from_a_block() {
         "the card cuts a reserved texture into tiles; one placed in a block has none"
     );
 }
+
+#[test]
+fn slot_evict_backoff_defers_empty_scans_but_allows_forced_flush() {
+    assert!(slot_evict_backoff_due(false, 10_000, 0));
+    assert!(slot_evict_backoff_due(false, 10_000, 10_000));
+    assert!(!slot_evict_backoff_due(false, 10_000, 15_000));
+    assert!(slot_evict_backoff_due(true, 10_000, 15_000));
+}
