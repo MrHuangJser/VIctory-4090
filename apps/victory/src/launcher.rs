@@ -6,10 +6,10 @@
 //!
 //! Features:
 //! - Persistent configuration stored in `victory-launcher.toml` (`victory-core`).
-//! - 5 tabbed pages: Paths & System, Graphics / DLSS / FrameGen / Ray Tracing,
+//! - 4 tabbed pages: Paths & System, Graphics / DLSS / FrameGen / Ray Tracing,
 //!   Performance HUD (with a live 1:1 pixel-identical WYSIWYG preview rendered
-//!   by `victory_hle::hud`), Performance Presets & Engine Switches, and Custom
-//!   `VICTORY_*` Environment Editor + Live Effective ENV Preview.
+//!   by `victory_hle::hud`), and Advanced Run Mode & Custom `VICTORY_*`
+//!   Environment Editor + Live Effective ENV Preview.
 //! - Spawns a clean `victory.exe run <exe> --console <model> --execute` child
 //!   process so Win32 GUI/Shell DLLs never fragment the title's reserved virtual
 //!   address space.
@@ -23,7 +23,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use victory_core::launcher_config::{EngineTuning, EnvOverride, LauncherConfig, PerfPreset, RtMode};
+use victory_core::launcher_config::{EnvOverride, LauncherConfig, RtMode, RunMode};
 use victory_hle::hud::{self, HudConfig, HudCpuMode, HudItems, HudPosition};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -342,10 +342,6 @@ const ID_GET_FSR: u16 = 311;
 const ID_MOVIE_GATE: u16 = 312;
 const ID_MFG_UNLOCK: u16 = 313;
 const ID_RT_MODE: u16 = 314;
-const ID_AMBIENT_AIR: u16 = 315;
-const ID_AMBIENT: u16 = 316;
-const ID_WATER_LIGHT: u16 = 317;
-const ID_NAN_SCRUB: u16 = 318;
 
 // Page 2: Performance HUD + live WYSIWYG preview
 const ID_HUD_ENABLE: u16 = 401;
@@ -359,18 +355,8 @@ const ID_HUD_MEM: u16 = 408;
 const ID_HUD_CPU: u16 = 409;
 const ID_HUD_PREVIEW: u16 = 410;
 
-// Page 3: Performance Presets & Engine Switches
-const ID_PERF_PRESET: u16 = 501;
-const ID_OPT_THIN: u16 = 502;
-const ID_OPT_SUBMIT: u16 = 503;
-const ID_OPT_REBAR: u16 = 504;
-const ID_OPT_NARROW: u16 = 505;
-const ID_OPT_SHADOW: u16 = 506;
-const ID_OPT_LEAVE_OUT: u16 = 507;
-const ID_OPT_TEX_NOWAIT: u16 = 508;
-const ID_OPT_WC_NOBACK: u16 = 509;
-
-// Page 4: Custom ENV editor & preview
+// Page 3: Advanced Run Mode & Custom ENV editor + preview
+const ID_RUN_MODE: u16 = 501;
 const ID_ENV_KEY: u16 = 601;
 const ID_ENV_VAL: u16 = 602;
 const ID_ENV_ADD: u16 = 603;
@@ -445,19 +431,7 @@ const FG_TYPE_OPTS: &[(&str, &str)] = &[
 const RT_OPTS: &[(RtMode, &str)] = &[
     (RtMode::HwRt, "硬件光追 DXR 1.1 (VICTORY_HW_RT=1)"),
     (RtMode::SwRt, "软件 BVH 光追 (VICTORY_BVH_BUILDER=1)"),
-    (RtMode::Off, "关闭光追（环境光估算，速度最快）"),
-];
-const AMBIENT_AIR_OPTS: &[(&str, &str)] = &[
-    ("1.5", "1.5（HWRT 推荐）"),
-    ("1", "1.0（压低雾光）"),
-    ("2", "2.0"),
-    ("", "不限制"),
-];
-const AMBIENT_OPTS: &[(&str, &str)] = &[
-    ("0.8", "0.8（光追关闭推荐）"),
-    ("1", "1.0（偏亮）"),
-    ("0.5", "0.5（偏暗）"),
-    ("0", "0（关闭环境光）"),
+    (RtMode::Off, "关闭光追（自动环境光估算，速度最快）"),
 ];
 const HUD_POS_OPTS: &[(&str, &str)] = &[
     ("top-left", "左上角"),
@@ -469,10 +443,9 @@ const HUD_CPU_OPTS: &[(&str, &str)] = &[
     ("logical", "逻辑核热力柱 + 数值"),
     ("physical", "物理核双列进度条"),
 ];
-const PRESET_OPTS: &[(PerfPreset, &str)] = &[
-    (PerfPreset::Rtx4090, "RTX 4090 / 高端显卡满血预设（推荐）"),
-    (PerfPreset::Balanced, "标准均衡预设（中端显卡通用）"),
-    (PerfPreset::Safe, "兼容排查预设（关闭实验加速）"),
+const RUN_MODE_OPTS: &[(RunMode, &str)] = &[
+    (RunMode::Optimal, "默认最优（推荐：全内置加速与内存优化直接生效）"),
+    (RunMode::Safe, "安全兼容模式（排障用：关闭多线程录制 / ReBAR / 激进浮点）"),
 ];
 
 struct PreviewState {
@@ -514,7 +487,7 @@ struct LauncherState {
     status_label: HWND,
     summary_label: HWND,
     preview_hwnd: HWND,
-    pages: [Vec<HWND>; 5],
+    pages: [Vec<HWND>; 4],
     current_page: usize,
 }
 
@@ -859,18 +832,6 @@ impl LauncherState {
             .position(|(v, _)| *v == self.cfg.rt_mode)
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_RT_MODE), rt_idx);
-        let air_idx = AMBIENT_AIR_OPTS
-            .iter()
-            .position(|(v, _)| *v == self.cfg.ambient_air)
-            .unwrap_or(0);
-        set_combo_idx(get_ctrl(h, ID_AMBIENT_AIR), air_idx);
-        let amb_idx = AMBIENT_OPTS
-            .iter()
-            .position(|(v, _)| *v == self.cfg.ambient)
-            .unwrap_or(0);
-        set_combo_idx(get_ctrl(h, ID_AMBIENT), amb_idx);
-        set_checked(get_ctrl(h, ID_WATER_LIGHT), self.cfg.water_light);
-        set_checked(get_ctrl(h, ID_NAN_SCRUB), self.cfg.nan_scrub);
 
         // Page 2: HUD
         set_checked(get_ctrl(h, ID_HUD_ENABLE), self.cfg.hud.enabled);
@@ -891,20 +852,12 @@ impl LauncherState {
         set_checked(get_ctrl(h, ID_HUD_MEM), self.cfg.hud.show_memory);
         set_checked(get_ctrl(h, ID_HUD_CPU), self.cfg.hud.show_cpu_cores);
 
-        // Page 3: Tuning
-        let p_idx = PRESET_OPTS
+        // Page 3: Advanced Run Mode & Custom ENV
+        let m_idx = RUN_MODE_OPTS
             .iter()
-            .position(|(v, _)| *v == self.cfg.tuning.preset)
+            .position(|(v, _)| *v == self.cfg.run_mode)
             .unwrap_or(0);
-        set_combo_idx(get_ctrl(h, ID_PERF_PRESET), p_idx);
-        set_checked(get_ctrl(h, ID_OPT_THIN), self.cfg.tuning.thin_lists);
-        set_checked(get_ctrl(h, ID_OPT_SUBMIT), self.cfg.tuning.submit_split);
-        set_checked(get_ctrl(h, ID_OPT_REBAR), self.cfg.tuning.rebar_direct);
-        set_checked(get_ctrl(h, ID_OPT_NARROW), self.cfg.tuning.narrow_barriers);
-        set_checked(get_ctrl(h, ID_OPT_SHADOW), self.cfg.tuning.shadow_file);
-        set_checked(get_ctrl(h, ID_OPT_LEAVE_OUT), self.cfg.tuning.leave_out_passes);
-        set_checked(get_ctrl(h, ID_OPT_TEX_NOWAIT), self.cfg.tuning.texture_no_wait);
-        set_checked(get_ctrl(h, ID_OPT_WC_NOBACK), self.cfg.tuning.wc_no_back);
+        set_combo_idx(get_ctrl(h, ID_RUN_MODE), m_idx);
 
         self.refresh_env_listbox(None);
         drop(_guard);
@@ -942,10 +895,6 @@ impl LauncherState {
         self.cfg.movie_gate = get_checked(get_ctrl(h, ID_MOVIE_GATE));
         self.cfg.mfg_unlocker = get_checked(get_ctrl(h, ID_MFG_UNLOCK));
         self.cfg.rt_mode = RT_OPTS[get_combo_idx(get_ctrl(h, ID_RT_MODE)).min(RT_OPTS.len() - 1)].0;
-        self.cfg.ambient_air = AMBIENT_AIR_OPTS[get_combo_idx(get_ctrl(h, ID_AMBIENT_AIR)).min(AMBIENT_AIR_OPTS.len() - 1)].0.to_owned();
-        self.cfg.ambient = AMBIENT_OPTS[get_combo_idx(get_ctrl(h, ID_AMBIENT)).min(AMBIENT_OPTS.len() - 1)].0.to_owned();
-        self.cfg.water_light = get_checked(get_ctrl(h, ID_WATER_LIGHT));
-        self.cfg.nan_scrub = get_checked(get_ctrl(h, ID_NAN_SCRUB));
 
         self.cfg.hud.enabled = get_checked(get_ctrl(h, ID_HUD_ENABLE));
         self.cfg.hud.position = HUD_POS_OPTS[get_combo_idx(get_ctrl(h, ID_HUD_POS)).min(HUD_POS_OPTS.len() - 1)].0.to_owned();
@@ -957,15 +906,7 @@ impl LauncherState {
         self.cfg.hud.show_memory = get_checked(get_ctrl(h, ID_HUD_MEM));
         self.cfg.hud.show_cpu_cores = get_checked(get_ctrl(h, ID_HUD_CPU));
 
-        self.cfg.tuning.preset = PRESET_OPTS[get_combo_idx(get_ctrl(h, ID_PERF_PRESET)).min(PRESET_OPTS.len() - 1)].0;
-        self.cfg.tuning.thin_lists = get_checked(get_ctrl(h, ID_OPT_THIN));
-        self.cfg.tuning.submit_split = get_checked(get_ctrl(h, ID_OPT_SUBMIT));
-        self.cfg.tuning.rebar_direct = get_checked(get_ctrl(h, ID_OPT_REBAR));
-        self.cfg.tuning.narrow_barriers = get_checked(get_ctrl(h, ID_OPT_NARROW));
-        self.cfg.tuning.shadow_file = get_checked(get_ctrl(h, ID_OPT_SHADOW));
-        self.cfg.tuning.leave_out_passes = get_checked(get_ctrl(h, ID_OPT_LEAVE_OUT));
-        self.cfg.tuning.texture_no_wait = get_checked(get_ctrl(h, ID_OPT_TEX_NOWAIT));
-        self.cfg.tuning.wc_no_back = get_checked(get_ctrl(h, ID_OPT_WC_NOBACK));
+        self.cfg.run_mode = RUN_MODE_OPTS[get_combo_idx(get_ctrl(h, ID_RUN_MODE)).min(RUN_MODE_OPTS.len() - 1)].0;
     }
 
     fn refresh_env_listbox(&self, select: Option<usize>) {
@@ -1805,11 +1746,10 @@ fn handle_command(id: u16, code: u16) {
             st.cfg.home_dir = keep_home;
             st.sync_ui_from_cfg();
         }
-        ID_PERF_PRESET if code == CBN_SELCHANGE => {
-            let idx = get_combo_idx(get_ctrl(st.hwnd, ID_PERF_PRESET)).min(PRESET_OPTS.len() - 1);
-            let preset = PRESET_OPTS[idx].0;
-            st.cfg.tuning = EngineTuning::for_preset(preset);
-            st.sync_ui_from_cfg();
+        ID_RUN_MODE if code == CBN_SELCHANGE => {
+            let idx = get_combo_idx(get_ctrl(st.hwnd, ID_RUN_MODE)).min(RUN_MODE_OPTS.len() - 1);
+            st.cfg.run_mode = RUN_MODE_OPTS[idx].0;
+            st.refresh_dynamic_views();
         }
         ID_ENV_TOGGLE if code == BN_CLICKED => {
             let lb = get_ctrl(st.hwnd, ID_ENV_LIST);
@@ -1879,8 +1819,7 @@ fn build_controls(st: &mut LauncherState) {
         "1. 游戏路径与目录",
         "2. 画质 / DLSS / 帧生成 / 光追",
         "3. 性能统计 HUD（实时预览）",
-        "4. 性能预设与引擎开关",
-        "5. 自定义环境变量 (ENV)",
+        "4. 高级配置与自定义 ENV",
     ];
     for (idx, title) in tab_titles.iter().enumerate() {
         let mut w = wide(title);
@@ -2003,23 +1942,29 @@ fn build_controls(st: &mut LauncherState) {
 
     // Bottom-right: Ray Tracing & Lighting
     p1.push(create_child(h, "BUTTON", "光线追踪与光照", BS_GROUPBOX, 0, 476, 336, 438, 254, 0, fb, d));
-    p1.push(create_child(h, "STATIC", "光追模式：", SS_LEFT, 0, 494, 370, 106, 20, 0, f, d));
-    let cb_rt = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 604, 366, 290, 160, ID_RT_MODE, f, d);
+    p1.push(create_child(h, "STATIC", "光追模式：", SS_LEFT, 0, 494, 370, 96, 20, 0, f, d));
+    let cb_rt = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 594, 366, 300, 160, ID_RT_MODE, f, d);
     fill_combo(cb_rt, &RT_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
     p1.push(cb_rt);
 
-    p1.push(create_child(h, "STATIC", "空气雾上限：", SS_LEFT, 0, 494, 412, 106, 20, 0, f, d));
-    let cb_air = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 604, 408, 290, 160, ID_AMBIENT_AIR, f, d);
-    fill_combo(cb_air, &AMBIENT_AIR_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p1.push(cb_air);
-
-    p1.push(create_child(h, "STATIC", "无光追环境光：", SS_LEFT, 0, 494, 454, 106, 20, 0, f, d));
-    let cb_amb = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 604, 450, 290, 160, ID_AMBIENT, f, d);
-    fill_combo(cb_amb, &AMBIENT_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p1.push(cb_amb);
-
-    p1.push(create_child(h, "BUTTON", "启用水体深度光照 (VICTORY_WATER_LIGHT)", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 494, 496, 390, 24, ID_WATER_LIGHT, f, d));
-    p1.push(create_child(h, "BUTTON", "启用 NaN / Inf 像素清理（防止黑块扩散）", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 494, 530, 390, 24, ID_NAN_SCRUB, f, d));
+    p1.push(create_child(
+        h,
+        "STATIC",
+        "内置默认项（无需手动勾选）：\n\
+         • 水体深度光照与 NaN / Inf 防黑块清理已默认直接应用；\n\
+         • 硬件 / 软件光追开启时自动使用游戏原生光追光照；\n\
+         • 关闭光追时自动启用推荐环境光估算（0.8 / 空气雾上限 1.5）；\n\
+         • 多线程录制、提交拆分、ReBAR 直传、窄屏障与页池等引擎加速均已内置默认开启，如需微调请前往「4. 高级配置与自定义 ENV」。",
+        SS_LEFT,
+        0,
+        494,
+        414,
+        400,
+        158,
+        0,
+        f,
+        d,
+    ));
 
     // ---- Page 2: Performance HUD + Live 1:1 WYSIWYG Preview ----
     let p2 = &mut st.pages[2];
@@ -2043,69 +1988,57 @@ fn build_controls(st: &mut LauncherState) {
     p2.push(create_child(h, "BUTTON", "GPU 占用百分比与帧耗时 (ms)", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 382, 310, 24, ID_HUD_GPU, f, d));
     p2.push(create_child(h, "BUTTON", "显存 (VRAM) 与系统内存 (RAM) 占用", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 416, 310, 24, ID_HUD_MEM, f, d));
     p2.push(create_child(h, "BUTTON", "CPU 总占用与按核心实时负载分布", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 450, 310, 24, ID_HUD_CPU, f, d));
-    p2.push(create_child(h, "STATIC", "说明：游戏内已移除 F1/F2/F3 调试快捷键，右侧预览图与游戏内像素渲染完全一致。", SS_LEFT, 0, 44, 502, 310, 52, 0, f, d));
+    p2.push(create_child(h, "STATIC", "说明：游戏内按 F3 可实时显隐性能 HUD（已移除旧版 F1/F2 调试菜单），右侧预览图与游戏内像素渲染完全一致。", SS_LEFT, 0, 44, 502, 310, 52, 0, f, d));
 
     // Right side: Live 1:1 WYSIWYG HUD Preview Viewport
     p2.push(create_child(h, "BUTTON", "性能统计 HUD 实时预览（随画面与勾选动态刷新）", BS_GROUPBOX, 0, 384, 90, 530, 502, 0, fb, d));
     st.preview_hwnd = create_child(h, "VictoryHudPreview", "", 0, 0, 398, 118, 502, 460, ID_HUD_PREVIEW, f, d);
     p2.push(st.preview_hwnd);
 
-    // ---- Page 3: Performance Presets & Engine Switches ----
+    // ---- Page 3: Advanced Run Mode & Custom ENV Editor + Live Preview ----
     let p3 = &mut st.pages[3];
-    p3.push(create_child(h, "BUTTON", "一键性能配置预设", BS_GROUPBOX, 0, 26, 90, 888, 76, 0, fb, d));
-    p3.push(create_child(h, "STATIC", "选择预设：", SS_LEFT, 0, 44, 124, 90, 20, 0, f, d));
-    let cb_preset = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 140, 120, 420, 160, ID_PERF_PRESET, f, d);
-    fill_combo(cb_preset, &PRESET_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p3.push(cb_preset);
-    p3.push(create_child(h, "STATIC", "切换预设将自动调整下方核心开关，\n也可逐项自由微调。", SS_LEFT, 0, 574, 114, 326, 38, 0, f, d));
+    p3.push(create_child(h, "BUTTON", "引擎运行模式（全部实测稳定加速与内存优化已内置默认启用）", BS_GROUPBOX, 0, 26, 90, 888, 72, 0, fb, d));
+    p3.push(create_child(h, "STATIC", "运行模式：", SS_LEFT, 0, 42, 122, 84, 20, 0, f, d));
+    let cb_mode = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 128, 118, 488, 160, ID_RUN_MODE, f, d);
+    fill_combo(cb_mode, &RUN_MODE_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
+    p3.push(cb_mode);
+    p3.push(create_child(h, "STATIC", "日常保持默认即可；\n单项微调请在下方 ENV 添加。", SS_LEFT, 0, 632, 112, 266, 38, 0, f, d));
 
-    p3.push(create_child(h, "BUTTON", "引擎加速开关（常用实测稳定项）", BS_GROUPBOX, 0, 26, 180, 888, 412, 0, fb, d));
-    p3.push(create_child(h, "BUTTON", "THIN 多线程命令录制（8 线程并行 + 合批提交）  [VICTORY_THIN=1]", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 46, 218, 840, 26, ID_OPT_THIN, f, d));
-    p3.push(create_child(h, "BUTTON", "提交拆分 + 独立提交核 + Ryzen 调优  [SUBMIT_SPLIT / SUBMIT_CORE_ALONE]", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 46, 258, 840, 26, ID_OPT_SUBMIT, f, d));
-    p3.push(create_child(h, "BUTTON", "ReBAR 直传上传缓冲（GPU_UPLOAD 6 GB 窗）  [SEND_BAR / WC_BAR]", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 46, 298, 840, 26, ID_OPT_REBAR, f, d));
-    p3.push(create_child(h, "BUTTON", "窄 GPU 屏障 + 间接绘制 3 级合批  [NARROW_BARRIERS=1 / INDIRECT_BATCH=3]", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 46, 338, 840, 26, ID_OPT_NARROW, f, d));
-    p3.push(create_child(h, "BUTTON", "文件映射影子页池（降低进程峰值提交内存）  [SHADOW_FILE=1 / VIEW_CACHE_MB=0]", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 46, 378, 840, 26, ID_OPT_SHADOW, f, d));
-    p3.push(create_child(h, "BUTTON", "跳过人脸重定位与热浪 Pass（省 GPU 耗时、防拖影）  [VICTORY_LEAVE_OUT]", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 46, 418, 840, 26, ID_OPT_LEAVE_OUT, f, d));
-    p3.push(create_child(h, "BUTTON", "纹理加载异步不阻塞（消除镜头切换卡顿）  [VICTORY_TEXTURE_NO_WAIT=1]", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 46, 458, 840, 26, ID_OPT_TEX_NOWAIT, f, d));
-    p3.push(create_child(h, "BUTTON", "大写入缓冲驻留显存免回传  [VICTORY_WC_NO_BACK=1]", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 46, 498, 840, 26, ID_OPT_WC_NOBACK, f, d));
+    p3.push(create_child(h, "BUTTON", "自定义环境变量覆写（最高优先级，可逐条启停）", BS_GROUPBOX, 0, 26, 170, 888, 218, 0, fb, d));
+    p3.push(create_child(h, "STATIC", "变量名：", SS_LEFT, 0, 42, 202, 60, 20, 0, f, d));
+    p3.push(create_child(h, "EDIT", "", wm::WS_TABSTOP | ES_AUTOHSCROLL, wm::WS_EX_CLIENTEDGE, 104, 198, 280, 24, ID_ENV_KEY, fm, d));
+    p3.push(create_child(h, "STATIC", "值：", SS_LEFT, 0, 394, 202, 30, 20, 0, f, d));
+    p3.push(create_child(h, "EDIT", "", wm::WS_TABSTOP | ES_AUTOHSCROLL, wm::WS_EX_CLIENTEDGE, 426, 198, 166, 24, ID_ENV_VAL, fm, d));
+    p3.push(create_child(h, "BUTTON", "添加 / 更新", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 602, 197, 100, 26, ID_ENV_ADD, f, d));
+    p3.push(create_child(h, "BUTTON", "启停切换", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 710, 197, 94, 26, ID_ENV_TOGGLE, f, d));
+    p3.push(create_child(h, "BUTTON", "删除选中", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 812, 197, 86, 26, ID_ENV_DEL, f, d));
 
-    // ---- Page 4: Custom ENV Editor + Live Preview ----
-    let p4 = &mut st.pages[4];
-    p4.push(create_child(h, "BUTTON", "自定义环境变量覆写（最高优先级，可逐条启停）", BS_GROUPBOX, 0, 26, 90, 888, 250, 0, fb, d));
-    p4.push(create_child(h, "STATIC", "变量名：", SS_LEFT, 0, 42, 122, 60, 20, 0, f, d));
-    p4.push(create_child(h, "EDIT", "", wm::WS_TABSTOP | ES_AUTOHSCROLL, wm::WS_EX_CLIENTEDGE, 104, 118, 280, 24, ID_ENV_KEY, fm, d));
-    p4.push(create_child(h, "STATIC", "值：", SS_LEFT, 0, 394, 122, 30, 20, 0, f, d));
-    p4.push(create_child(h, "EDIT", "", wm::WS_TABSTOP | ES_AUTOHSCROLL, wm::WS_EX_CLIENTEDGE, 426, 118, 166, 24, ID_ENV_VAL, fm, d));
-    p4.push(create_child(h, "BUTTON", "添加 / 更新", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 602, 117, 100, 26, ID_ENV_ADD, f, d));
-    p4.push(create_child(h, "BUTTON", "启停切换", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 710, 117, 94, 26, ID_ENV_TOGGLE, f, d));
-    p4.push(create_child(h, "BUTTON", "删除选中", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 812, 117, 86, 26, ID_ENV_DEL, f, d));
-
-    p4.push(create_child(
+    p3.push(create_child(
         h,
         "LISTBOX",
         "",
         wm::WS_TABSTOP | wm::WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
         wm::WS_EX_CLIENTEDGE,
         42,
-        154,
+        234,
         856,
-        172,
+        142,
         ID_ENV_LIST,
         fm,
         d,
     ));
 
-    p4.push(create_child(h, "BUTTON", "最终生效环境变量实时预览（只读）", BS_GROUPBOX, 0, 26, 352, 888, 240, 0, fb, d));
-    p4.push(create_child(
+    p3.push(create_child(h, "BUTTON", "最终生效环境变量实时预览（只读）", BS_GROUPBOX, 0, 26, 396, 888, 196, 0, fb, d));
+    p3.push(create_child(
         h,
         "EDIT",
         "",
         wm::WS_TABSTOP | wm::WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
         wm::WS_EX_CLIENTEDGE,
         42,
-        378,
+        422,
         856,
-        200,
+        158,
         ID_ENV_PREVIEW,
         fm,
         d,

@@ -12,21 +12,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::policy::{ensure_outside_repo, is_within};
 
-/// Built-in performance tuning presets selectable in the launcher GUI.
+/// Built-in engine runtime mode selectable in the launcher GUI.
+///
+/// All proven performance and memory optimizations (`THIN`, `SUBMIT_SPLIT`,
+/// `OFF_TITLE_CCD=vcache_all`, `SEND_BAR`/`WC_BAR`, `NARROW_BARRIERS`,
+/// `SHADOW_FILE`, `LEAVE_OUT`, `TEXTURE_NO_WAIT`, `WC_NO_BACK`, `FAST_FLOAT=188`,
+/// `NAN_SCRUB=1`, `EARLY_DEPTH=1`) are built into production defaults so
+/// `Optimal` emits zero engine tuning overrides. `Safe` disables aggressive
+/// optimizations for troubleshooting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum PerfPreset {
+pub enum RunMode {
     #[default]
-    Rtx4090,
-    Balanced,
+    #[serde(alias = "rtx4090", alias = "balanced")]
+    Optimal,
     Safe,
 }
 
-impl PerfPreset {
+impl RunMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Rtx4090 => "rtx4090",
-            Self::Balanced => "balanced",
+            Self::Optimal => "optimal",
             Self::Safe => "safe",
         }
     }
@@ -88,14 +94,6 @@ fn default_dlss_mode() -> String {
 
 fn default_fg_type() -> String {
     "auto".to_owned()
-}
-
-fn default_ambient_air() -> String {
-    "1.5".to_owned()
-}
-
-fn default_ambient() -> String {
-    "0.8".to_owned()
 }
 
 fn default_hud_pos() -> String {
@@ -170,67 +168,6 @@ impl HudSettings {
     }
 }
 
-/// Engine tuning toggles editable in the launcher GUI.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct EngineTuning {
-    pub preset: PerfPreset,
-    pub thin_lists: bool,
-    pub submit_split: bool,
-    pub rebar_direct: bool,
-    pub narrow_barriers: bool,
-    pub shadow_file: bool,
-    pub leave_out_passes: bool,
-    pub texture_no_wait: bool,
-    pub wc_no_back: bool,
-}
-
-impl Default for EngineTuning {
-    fn default() -> Self {
-        Self::for_preset(PerfPreset::Rtx4090)
-    }
-}
-
-impl EngineTuning {
-    pub fn for_preset(preset: PerfPreset) -> Self {
-        match preset {
-            PerfPreset::Rtx4090 => Self {
-                preset,
-                thin_lists: true,
-                submit_split: true,
-                rebar_direct: true,
-                narrow_barriers: true,
-                shadow_file: true,
-                leave_out_passes: true,
-                texture_no_wait: true,
-                wc_no_back: true,
-            },
-            PerfPreset::Balanced => Self {
-                preset,
-                thin_lists: true,
-                submit_split: false,
-                rebar_direct: false,
-                narrow_barriers: true,
-                shadow_file: false,
-                leave_out_passes: true,
-                texture_no_wait: true,
-                wc_no_back: true,
-            },
-            PerfPreset::Safe => Self {
-                preset,
-                thin_lists: false,
-                submit_split: false,
-                rebar_direct: false,
-                narrow_barriers: false,
-                shadow_file: false,
-                leave_out_passes: true,
-                texture_no_wait: true,
-                wc_no_back: false,
-            },
-        }
-    }
-}
-
 /// Complete persistent configuration edited by the native Windows launcher GUI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -268,16 +205,10 @@ pub struct LauncherConfig {
     pub movie_gate: bool,
     pub mfg_unlocker: bool,
     pub rt_mode: RtMode,
-    #[serde(default = "default_ambient")]
-    pub ambient: String,
-    #[serde(default = "default_ambient_air")]
-    pub ambient_air: String,
-    pub water_light: bool,
-    pub nan_scrub: bool,
 
-    // Performance HUD & engine tuning & custom ENV overrides
+    // Performance HUD, runtime mode & custom ENV overrides
     pub hud: HudSettings,
-    pub tuning: EngineTuning,
+    pub run_mode: RunMode,
     pub custom_env: Vec<EnvOverride>,
 }
 
@@ -306,12 +237,8 @@ impl Default for LauncherConfig {
             movie_gate: false,
             mfg_unlocker: false,
             rt_mode: RtMode::HwRt,
-            ambient: default_ambient(),
-            ambient_air: default_ambient_air(),
-            water_light: true,
-            nan_scrub: true,
             hud: HudSettings::default(),
-            tuning: EngineTuning::default(),
+            run_mode: RunMode::Optimal,
             custom_env: Vec::new(),
         }
     }
@@ -659,11 +586,13 @@ impl LauncherConfig {
         }
 
         // 4. Ray tracing & lighting
-        // (`VICTORY_HW_RT_TUNE_FLAGS`, `VICTORY_AMBIENT_SPECULAR`, `VICTORY_NAN_SCRUB`,
-        // `VICTORY_EARLY_DEPTH`, and `VICTORY_FAST_FLOAT=188` are built-in production
-        // defaults so `victory warm` and `victory launch` share identical shader cache keys.
-        // Under HWRT/SWRT, `ambient` is inactive by default so `VICTORY_AMBIENT` /
-        // `VICTORY_AMBIENT_AIR` are only emitted when ray tracing is off.)
+        // Water depth lighting always runs, and `VICTORY_HW_RT_TUNE_FLAGS`,
+        // `VICTORY_AMBIENT_SPECULAR`, `VICTORY_NAN_SCRUB`, `VICTORY_EARLY_DEPTH`,
+        // and `VICTORY_FAST_FLOAT=188` are built-in production defaults so
+        // `victory warm`, `victory run`, and `victory launch` share identical
+        // shader cache keys. Under HWRT/SWRT, `ambient` is inactive by default;
+        // when ray tracing is off, apply the proven stand-in defaults (`0.8` /
+        // air ceiling `1.5`, overridable via `custom_env`).
         match self.rt_mode {
             RtMode::HwRt => {
                 set("VICTORY_HW_RT", "1");
@@ -673,19 +602,9 @@ impl LauncherConfig {
             }
             RtMode::Off => {
                 set("VICTORY_BVH_MISS", "1");
-                if !self.ambient.trim().is_empty() {
-                    set("VICTORY_AMBIENT", self.ambient.trim());
-                }
-                if !self.ambient_air.trim().is_empty() {
-                    set("VICTORY_AMBIENT_AIR", self.ambient_air.trim());
-                }
+                set("VICTORY_AMBIENT", "0.8");
+                set("VICTORY_AMBIENT_AIR", "1.5");
             }
-        }
-        if !self.water_light {
-            set("VICTORY_WATER_LIGHT", "0");
-        }
-        if !self.nan_scrub {
-            set("VICTORY_NAN_SCRUB", "0");
         }
 
         // 5. In-game performance HUD (initial state from launcher; live `F3` hotkey toggle).
@@ -707,41 +626,20 @@ impl LauncherConfig {
             }
         }
 
-        // 6. High-level engine tuning opt-outs.
+        // 6. Runtime mode opt-outs.
         // All proven optimal runtime defaults (`THIN`, `SUBMIT_SPLIT`, `OFF_TITLE_CCD=vcache_all`,
         // `SEND_BAR`, `WC_BAR`, `NARROW_BARRIERS`, `SHADOW_FILE`, `LEAVE_OUT`, `TEXTURE_NO_WAIT`,
-        // `WC_NO_BACK`, adaptive `WIDE_THREADS` / `PIPELINE_WORKERS`) are built into production
-        // defaults so bare `victory run` and GUI `Rtx4090` launch behave identically out of the
-        // box; emit explicit `=0` overrides only when a preset or checkbox turns a feature off.
-        if !self.tuning.thin_lists {
+        // `WC_NO_BACK`, adaptive `WIDE_THREADS` / `PIPELINE_WORKERS`, `FAST_FLOAT=188`) are built
+        // into production defaults so `RunMode::Optimal` emits zero engine tuning overrides; only
+        // `RunMode::Safe` emits troubleshooting opt-outs.
+        if self.run_mode == RunMode::Safe {
             set("VICTORY_THIN", "0");
-        }
-        if !self.tuning.submit_split {
             set("VICTORY_SUBMIT_SPLIT", "0");
             set("VICTORY_OFF_TITLE_CCD", "0");
-        }
-        if !self.tuning.rebar_direct {
             set("VICTORY_SEND_BAR", "0");
             set("VICTORY_WC_BAR", "0");
-        }
-        if !self.tuning.narrow_barriers {
             set("VICTORY_NARROW_BARRIERS", "0");
-        }
-        if !self.tuning.shadow_file {
-            set("VICTORY_SHADOW_FILE", "0");
-        }
-        if !self.tuning.leave_out_passes {
-            set("VICTORY_LEAVE_OUT", "0");
-        }
-        if !self.tuning.texture_no_wait {
-            set("VICTORY_TEXTURE_NO_WAIT", "0");
-        }
-        if !self.tuning.wc_no_back {
             set("VICTORY_WC_NO_BACK", "0");
-        }
-        if self.tuning.preset == PerfPreset::Safe {
-            // Production default is spotless `188` (`0xbc`); Safe preset reverts
-            // explicitly to strict IEEE (`0`).
             set("VICTORY_FAST_FLOAT", "0");
         }
 

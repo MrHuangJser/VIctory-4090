@@ -1919,3 +1919,34 @@ Auditing every `shadow.card` / `cards()` / `carded()` branch across `crates/vict
 
 
 
+
+---
+
+## 2026-12-07 — Launcher UI / Config / Env / AB Simplification & Mid-Session Memory/Stutter Bug Audit
+
+### 1. Launcher UI, `LauncherConfig`, Env & `ab.rs` Simplification
+- **Removed redundant built-in defaults from `LauncherConfig` (`crates/victory-core/src/launcher_config.rs`) and Win32 Launcher (`apps/victory/src/launcher.rs`)**:
+  - Removed obsolete RT/lighting controls (`water_light`, `nan_scrub`, `ambient`, `ambient_air` and the misleading `1.5 (HWRT 推荐)` label). Under `RtMode::HwRt` / `SwRt`, `ambient` is inactive; under `RtMode::Off`, proven stand-in defaults (`VICTORY_AMBIENT=0.8`, `VICTORY_AMBIENT_AIR=1.5`) are injected automatically and remain overridable via `custom_env`.
+  - Replaced the 8 redundant built-in-default engine checkboxes (`EngineTuning` / `PerfPreset` / old Tab 4) with a single `RunMode` (`Optimal` / `Safe`) selector in the consolidated 4-tab layout (`1. Paths`, `2. Graphics / DLSS / FG / RT`, `3. Performance HUD`, `4. Advanced Run Mode & Custom ENV`). `RunMode::Optimal` emits zero engine-tuning overrides; legacy `victory-launcher.toml` files containing removed fields continue to deserialize cleanly via serde's default unknown-field skipping.
+  - Fixed the stale HUD tab caption in `apps/victory/src/launcher.rs` and `README.md` / `README_EN.md` to accurately reflect the live `F3` HUD toggle and removal of legacy `F1`/`F2` menus.
+- **Cleaned obsolete env / `VICTORY_AB` hooks (zero `victory-shader` changes → zero shader cache invalidation)**:
+  - Removed dead `VICTORY_WATER_LIGHT=0` pipeline-exclusion branch (`WATER_LIGHT` / `water_light_left_out`) from `crates/victory-gpu/src/pipeline/make.rs` (water tiled light has been fixed since `foxhound 0.2.0-pre.3`).
+  - Removed obsolete `#[cfg(feature = "diagnostics")]` `ab::pick("VICTORY_AMBIENT_RT")` hook (`BAND` / `band_now`) from `crates/victory-gpu/src/ambient.rs`, and removed stale `VICTORY_AB` comments on `off_line` / `split_send` in `crates/victory-gpu/src/host.rs`.
+  - Kept zero-cost `OnceLock` internal `=0` escape hatches on core GPU subsystems (`THIN`, `SUBMIT_SPLIT`, `SEND_BAR`/`WC_BAR`, `NARROW_BARRIERS`, `SHADOW_FILE`, `LEAVE_OUT`, `TEXTURE_NO_WAIT`, `WC_NO_BACK`, `NAN_SCRUB`) for `RunMode::Safe`, regression A/B testing, and `#[cfg(test)]` isolation.
+
+### 2. Root-Cause Audit of Mid/Late-Session Memory Climb & Frame-Time Spikes (Queued for Next Commit)
+- **Observed regression (5-minute release GUI playthrough, `39555488`, 1440p HWRT + DLSS DLAA + FG 2x, 31.1 GiB host RAM / 24 GB VRAM)**:
+  - Process commit climbed `26,370 MB` (`06:00:01`) → `28,514 MB` (`06:00:14`) → `31,233 MB` (`06:01:18`, crossing physical RAM) → **`35,079 MB`** (`06:03:52`).
+  - VRAM climbed `14,325 MB` → `17,866 MB` (`06:01:18`) → **`21,078 MB` / `21,840 MB` budget (96.5%)**, spilling **`1,992–2,386 MB`** into shared SysRAM.
+  - Frame rate degraded from `30–34 FPS` (`ft_p99=44–51 ms`) to **`18.6–24.9 FPS`** with **`ft_p99 = 118–157 ms`** once per second.
+- **Confirmed Bug #1 (`crates/victory-gpu/src/resource.rs:3166, 3178, 3083-3086, 3578-3675`) — Texture Sweep Condition Mismatch (`+2.35 GB` VRAM leak + `52–131 ms` 1 Hz stall)**:
+  - At `06:00:17`, free host RAM dropped below `8 GiB` (`3,044 MiB`), causing `residency::host_texture_idle_ms()` to return `Some(1_000)`.
+  - At `06:00:57`, VRAM crossed the 80% room line (`17,479 MB`); `idle_sweep_policy(host_idle, card_rule)` correctly set `unmapped_only = false` so mapped idle textures would be evicted to protect VRAM.
+  - However, commit `0efd23e3` checked **`if host_idle.is_some()`** instead of **`if unmapped_only`** inside `let_go_idle` (`resource.rs:3166, 3178`), sending every mapped idle texture into `if !wholly_unmapped(...) { continue; }`. Result: **0 mapped textures evicted** while `victory-sweep` held the global `TEXTURES` mutex for **`52.57 ms` avg / `131.6 ms` max** every second scanning `114,833` idle textures with `texture_layout` + `VirtualQuery`, growing texture copies to `4,185 MB` (`148,988` copies) + `669 MB` free blocks and driving `ft_p99` to `118–157 ms`.
+  - Secondary defects in the same path: `STREAMED_OUT` reclaim (`resource.rs:3083-3086`) omitted `r.host.used.store(0, Relaxed)` (re-introducing issue #12 re-sorting of already-freed textures); `slot_evict()` also rescanned `TEXTURES` + every `SHADER_HEAPS` slot mutex every 1 s despite finding `0` evictable and `0` table-kept slots (all `31,619` slotted copies bindless-pinned with `VICTORY_SAMPLED_EVICT=0`).
+  - **Planned fix**: change lines `3166`/`3178` from `host_idle.is_some()` to `unmapped_only`, clear `r.host.used = 0` on `STREAMED_OUT` reclaim and `made.is_none()`, and add a 5 s backoff to `slot_evict` after empty non-forced passes.
+- **Confirmed Bug #2 (`crates/victory-gpu/src/hwrt.rs:1579, 3846-3894, 1948-1963`) — Unbounded First-5-Minute HWRT BLAS Growth & Arena Stranding (`+2.4–2.85 GB` VRAM)**:
+  - Because the title suballocates BLAS VAs out of a fixed streaming arena (`releases_evicting = 0`), `HwRtManager::sweep` idle eviction is the sole reclamation path for streamed-out geometry.
+  - Default `VICTORY_HW_RT_IDLE_S = 300 s` gates `may_evict` on `now - first_ok_ms >= 300_000 ms`, so for the first 5 minutes `idle_evictions` stays **`0`** even when VRAM > 85% and `live_as` climbs `1,868 (242 MB, 16 arenas)` → **`11,736 (2,368 MB, 178 × 16 MiB arenas = 2,848 MB)`**.
+  - Additionally, `BlasPool::trim_ready` (`hwrt.rs:3865-3885`) drops suballocated `<= 4 MiB` arena slices from `BLAS_POOL`/`COMPACT_POOL` while sibling BLASes still pin the same 16 MiB `ID3D12Resource`, freeing 0 bytes of VRAM while stranding reusable holes (`~480 MB` gap between `2,848 MB` arenas and `2,368 MB` live BLASes).
+  - **Planned fix**: introduce `effective_bvh_idle_ms` (keeping explicit `VICTORY_HW_RT_IDLE_S` verbatim and preserving `oldest_tlas_age < effective_idle` + `TlasHold::graveyard` safety) stepping default idle timeout down to `45 s` under pressure (`> 1 GiB` BVH) / `90 s` unpressured (`> 1.5 GiB` BVH), and make `BlasPool::trim_ready` release dedicated buffers first and only drop arena slices when an entire backing 16 MiB arena can be freed (`references <= ready_cnt + 1`).

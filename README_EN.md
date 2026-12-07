@@ -174,8 +174,8 @@ After **a new build, a driver update, or a change of shader-translation switches
 Double-click `target\release\victory.exe` (with no arguments it opens the launcher, same as `victory.exe gui`):
 
 - Pick the title executable, console profile (Series X / Series S), resolution, DLSS mode, frame generation backend & multiplier, and ray tracing mode (`HWRT` / `SWRT` / off);
-- Pick a performance preset: **`rtx4090`** (default, tuned for RTX 4090 + dual-CCD 3D V-Cache), `balanced`, or `safe`, and toggle individual options (submit split, ReBAR direct writes, narrow barriers, ...);
-- Add or override any `VICTORY_*` switch under custom environment overrides, and configure the HUD position and items;
+- Proven engine optimizations, 32 GB memory safeguards, water depth lighting, and NaN/Inf scrubbing are built-in production defaults; the Advanced tab exposes only a clean `Optimal` / `Safe` run-mode toggle plus custom `VICTORY_*` overrides and live effective-env preview;
+- Configure and 1:1 live-preview the in-game performance HUD (toggled live with `F3`);
 - Everything is saved to `victory-launcher.toml` (in `VICTORY_HOME`, else `%LOCALAPPDATA%\victory`).
 
 ### Option 2: Headless Launch from Config (`victory launch`)
@@ -229,7 +229,7 @@ For the Steam overlay or Steam Input controller mapping: in Steam choose **Add a
 
 ### Common `VICTORY_*` Environment Switches
 
-> Switches are read once at startup and cached (except `LIVE` items in the F1 menu).
+> Switches are read once at startup and cached; proven performance and memory safeguards are built into production defaults so most users need no manual overrides.
 
 | Category | Variable | Example Value | Purpose |
 | --- | --- | --- | --- |
@@ -261,8 +261,7 @@ For the Steam overlay or Steam Input controller mapping: in Steam choose **Add a
 
 | Hotkey | Action |
 | --- | --- |
-| **F1** | Toggle settings menu (arrow keys + Enter; saved to `victory-settings.txt`) |
-| **F3** | Toggle real-time performance, GPU/CPU submit, RAM & VRAM HUD |
+| **F3** | Toggle real-time performance, GPU/CPU per-core, RAM & VRAM HUD |
 | **F8** | Toggle vehicle camera auto-center bypass live |
 | **F9** | Manually toggle mouse cursor capture |
 | **`[` / `]`** | Decrease / increase mouse sensitivity by 15% |

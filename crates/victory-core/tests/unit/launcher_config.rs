@@ -54,9 +54,10 @@ fn build_launch_env_respects_hwrt_dlss_hud_and_custom_overrides() {
     // Built-in production defaults (`FAST_FLOAT=188`, `NAN_SCRUB=1`, `EARLY_DEPTH=1`,
     // `THIN=1`, `SUBMIT_SPLIT=1`, `OFF_TITLE_CCD=vcache_all`, `SEND_BAR=1`, `WC_BAR=1`,
     // `NARROW_BARRIERS=1`, `SHADOW_FILE=1`, `LEAVE_OUT`, `TEXTURE_NO_WAIT=1`,
-    // `WC_NO_BACK=1`, `HW_RT_TUNE_FLAGS=1`) are omitted on default Rtx4090 preset.
+    // `WC_NO_BACK=1`, `HW_RT_TUNE_FLAGS=1`) are omitted on default `RunMode::Optimal`.
     assert_eq!(env.get("VICTORY_CONSOLE"), None);
     assert_eq!(env.get("VICTORY_AMBIENT"), None);
+    assert_eq!(env.get("VICTORY_WATER_LIGHT"), None);
     assert_eq!(env.get("VICTORY_FAST_FLOAT"), None);
     assert_eq!(env.get("VICTORY_NAN_SCRUB"), None);
     assert_eq!(env.get("VICTORY_EARLY_DEPTH"), None);
@@ -70,28 +71,53 @@ fn build_launch_env_respects_hwrt_dlss_hud_and_custom_overrides() {
     // Custom override beats GUI field.
     assert_eq!(env.get("VICTORY_AMBIENT_AIR").map(String::as_str), Some("2.0"));
 
-    // Balanced preset explicitly opts out of split/ReBAR/shadow-file production defaults.
-    cfg.tuning = EngineTuning::for_preset(PerfPreset::Balanced);
-    let bal_env = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
-    assert_eq!(bal_env.get("VICTORY_THIN"), None);
-    assert_eq!(bal_env.get("VICTORY_SUBMIT_SPLIT").map(String::as_str), Some("0"));
-    assert_eq!(bal_env.get("VICTORY_OFF_TITLE_CCD").map(String::as_str), Some("0"));
-    assert_eq!(bal_env.get("VICTORY_SEND_BAR").map(String::as_str), Some("0"));
-    assert_eq!(bal_env.get("VICTORY_WC_BAR").map(String::as_str), Some("0"));
-    assert_eq!(bal_env.get("VICTORY_SHADOW_FILE").map(String::as_str), Some("0"));
+    // Turning RT off automatically supplies stand-in ambient defaults (`0.8` / `1.5`),
+    // while `custom_env` still overrides them cleanly.
+    cfg.rt_mode = RtMode::Off;
+    let off_env = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
+    assert_eq!(off_env.get("VICTORY_BVH_MISS").map(String::as_str), Some("1"));
+    assert_eq!(off_env.get("VICTORY_AMBIENT").map(String::as_str), Some("0.8"));
+    assert_eq!(off_env.get("VICTORY_AMBIENT_AIR").map(String::as_str), Some("2.0"));
 
-    // Safe preset explicitly disables fast-float and all aggressive engine defaults;
-    // disabling nan_scrub emits `0`, and disabling leave_out_passes emits `0`.
-    cfg.tuning = EngineTuning::for_preset(PerfPreset::Safe);
-    cfg.tuning.leave_out_passes = false;
-    cfg.nan_scrub = false;
+    // Safe run mode explicitly disables aggressive engine and float defaults.
+    cfg.rt_mode = RtMode::HwRt;
+    cfg.run_mode = RunMode::Safe;
     let safe_env = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
     assert_eq!(safe_env.get("VICTORY_FAST_FLOAT").map(String::as_str), Some("0"));
-    assert_eq!(safe_env.get("VICTORY_NAN_SCRUB").map(String::as_str), Some("0"));
     assert_eq!(safe_env.get("VICTORY_THIN").map(String::as_str), Some("0"));
+    assert_eq!(safe_env.get("VICTORY_SUBMIT_SPLIT").map(String::as_str), Some("0"));
+    assert_eq!(safe_env.get("VICTORY_OFF_TITLE_CCD").map(String::as_str), Some("0"));
+    assert_eq!(safe_env.get("VICTORY_SEND_BAR").map(String::as_str), Some("0"));
+    assert_eq!(safe_env.get("VICTORY_WC_BAR").map(String::as_str), Some("0"));
     assert_eq!(safe_env.get("VICTORY_NARROW_BARRIERS").map(String::as_str), Some("0"));
     assert_eq!(safe_env.get("VICTORY_WC_NO_BACK").map(String::as_str), Some("0"));
-    assert_eq!(safe_env.get("VICTORY_LEAVE_OUT").map(String::as_str), Some("0"));
+}
+
+#[test]
+fn legacy_toml_with_removed_rt_and_tuning_fields_loads_cleanly() {
+    let legacy = r#"
+console = "series-x"
+res_preset = "2560x1440"
+rt_mode = "hw-rt"
+ambient = "0.8"
+ambient_air = "1.5"
+water_light = true
+nan_scrub = true
+
+[tuning]
+preset = "rtx4090"
+thin_lists = true
+submit_split = true
+rebar_direct = true
+narrow_barriers = true
+shadow_file = true
+leave_out_passes = true
+texture_no_wait = true
+wc_no_back = true
+"#;
+    let parsed: LauncherConfig = toml::from_str(legacy).expect("legacy TOML must still deserialize");
+    assert_eq!(parsed.rt_mode, RtMode::HwRt);
+    assert_eq!(parsed.run_mode, RunMode::Optimal);
 }
 
 #[test]

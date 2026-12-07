@@ -175,8 +175,8 @@ cargo build --locked --profile diag -p victory --features diagnostics
 直接双击 `target\release\victory.exe`（无参数时默认打开启动器，等价于 `victory.exe gui`）：
 
 - 选择目标可执行文件、主机配置（Series X / Series S）、分辨率、DLSS 档位、帧生成后端与倍率、光追模式（`HWRT` / `SWRT` / 关闭）；
-- 选择性能预设：**`rtx4090`**（默认，RTX 4090 + 3D V-Cache 双 CCD 调优）、`balanced`、`safe`，并可单独开关提交拆分、ReBAR 直写、窄 Barrier 等选项；
-- 在“自定义环境变量”中追加或覆盖任意 `VICTORY_*` 开关；配置 HUD 位置与显示项；
+- 核心引擎加速、32 GB 内存页池、水体深度光照与 NaN 防黑块清理均已内置默认生效，高级页仅保留「默认最优 / 安全兼容模式」切换与自定义 `VICTORY_*` 环境变量覆写；
+- 在“性能统计 HUD”页实时 1:1 预览并配置 HUD 位置、CPU 核心视图与显示模块；
 - 所有设置保存在 `victory-launcher.toml`（位于 `VICTORY_HOME`，未设置时为 `%LOCALAPPDATA%\victory`）。
 
 ### 方式二：无界面按配置启动（`victory launch`）
@@ -230,7 +230,7 @@ $env:VICTORY_HW_RT = '1'
 
 ### 常用 `VICTORY_*` 环境变量开关
 
-> 所有 `VICTORY_*` 开关在启动时读取一次并缓存（标有 `LIVE` 的 F1 菜单项除外）。
+> 所有 `VICTORY_*` 开关在启动时读取一次并缓存；表中大多数性能优化与内存防护开关已在生产构建中内置默认开启，无需手动配置。
 
 | 分类 | 环境变量 | 推荐 / 典型值 | 说明 |
 | --- | --- | --- | --- |
@@ -262,8 +262,7 @@ $env:VICTORY_HW_RT = '1'
 
 | 按键 | 功能 |
 | --- | --- |
-| **F1** | 打开/关闭内置设置菜单（方向键选择、`Enter` 确认，设置保存在 `victory-settings.txt`） |
-| **F3** | 显示/隐藏实时性能与内存统计面板（FPS、帧生成倍率、提交耗时、GPU 占用、内存/显存） |
+| **F3** | 显示/隐藏实时性能与内存统计面板（FPS、帧生成倍率、GPU/CPU 核心占用、内存/显存） |
 | **F8** | 实时切换载具视角自动回正绕过 |
 | **F9** | 手动切换鼠标光标捕获 |
 | **`[` / `]`** | 实时降低 / 提高 15% 鼠标灵敏度 |

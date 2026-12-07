@@ -5726,9 +5726,8 @@ struct Sent {
 
 /// Whether the descriptor slots a published submission's steps on the card
 /// fill ([`card_steps::Slots`]) are written by [`sender`], not by the line's
-/// thread (opt-in with `VICTORY_OFF_LINE=1`, and only with [`split_send`];
-/// unset: written on the line's thread, exactly as before; `VICTORY_AB` can
-/// switch it in diagnostics builds).
+/// thread (on by default in production when [`split_send`] is active;
+/// `VICTORY_OFF_LINE=0` writes them on the line's thread).
 ///
 /// Ported from Biskwit/VIctory-reloaded (commit 821867c, "perf(host): the
 /// card steps' slots and list closes off the line", GPL-3.0-or-later), where
@@ -5828,9 +5827,6 @@ pub(crate) fn off_line() -> bool {
 /// from [`SENDS`] and does every one; a failed send or signal, a lost card or
 /// a panic on it is [`fail`], as on the one thread before.
 fn split_send() -> bool {
-    // With `VICTORY_AB` naming it (diagnostics builds) it goes on and off
-    // while the title runs; a submission sent here first waits for those
-    // published ([`wait_sent`]).
     // The copy queue is asked for last: only a run with the switch on makes
     // it here, before the first submission is published, and the answer
     // stays (the thread that lands flights takes the same one).

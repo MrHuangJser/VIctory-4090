@@ -169,7 +169,7 @@ pub(crate) fn on(role: Role) -> bool {
         return false;
     }
     let builder = rays_active();
-    runs(role, true, matches!(set, Set::Estimate(_)), builder, builder && band_now().is_some())
+    runs(role, true, matches!(set, Set::Estimate(_)), builder, builder && rt_band().is_some())
 }
 
 /// [`on`] from what it depends on: `any` stand-in set, the diffuse one an
@@ -195,10 +195,6 @@ struct Band {
     least: f32,
     most: f32,
 }
-
-/// What `VICTORY_AMBIENT_RT` is when only `VICTORY_AB` names it.
-#[cfg(feature = "diagnostics")]
-const BAND: Band = Band { least: 0.7, most: 1.5 };
 
 fn parse_band(set: &str) -> Option<Band> {
     let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
@@ -228,20 +224,10 @@ fn rt_band() -> Option<Band> {
     })
 }
 
-/// The band now: with `VICTORY_AB` naming `VICTORY_AMBIENT_RT` (diagnostics
-/// builds), on and off while the title runs, at its value or 0.7,1.5.
-fn band_now() -> Option<Band> {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_AMBIENT_RT") {
-        return on.then(|| rt_band().unwrap_or(BAND));
-    }
-    rt_band()
-}
-
 /// The multiples of the estimate the title's leftover light is kept
 /// between ([`bounds_of`]).
 fn bounds() -> (f32, f32) {
-    match band_now() {
+    match rt_band() {
         Some(band) => bounds_of(Some(band), rays_active()),
         None => bounds_of(None, false),
     }
