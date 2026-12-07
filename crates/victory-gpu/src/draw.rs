@@ -1018,6 +1018,15 @@ pub(crate) struct State {
         (u32, u64),
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
+    /// Direct-mapped inline L1 fast cache for shared root SRVs by root slot
+    /// (`(heap_ptr, addr_biased, write_epoch, gpu_handle_ptr)`), avoiding
+    /// HashMap probes on hot repeat binds in the same command list.
+    shared_root_fast_gfx: [(usize, u64, u64, u64); 32],
+    shared_root_fast_cmp: [(usize, u64, u64, u64); 32],
+    /// Per-list cache for `SLOT_TLAS_BASE..=SLOT_TLAS_MAX`:
+    /// `(console_va, tlas_map_epoch, host_gpu_va)` avoiding repeat `tlas_map`
+    /// locks across HWRT draws in the same command list.
+    last_tlas: [(u64, u64, u64); 8],
     /// Per-list lock-free cache of shared CBV scratch `(src_addr, size) -> (gpu, res_raw)`
     /// already entered into `HostList::deferred.filled_held`, keyed by
     /// `list_cbv_gen == list.refresh_gen()`.
@@ -1290,6 +1299,9 @@ impl State {
         self.recording = 0;
         self.root_srv_slots.clear();
         self.shared_root_ready.clear();
+        self.shared_root_fast_gfx = [(0, 0, 0, 0); 32];
+        self.shared_root_fast_cmp = [(0, 0, 0, 0); 32];
+        self.last_tlas = [(0, 0, 0); 8];
         self.root_uav_slots.clear();
         self.root_view_cache.clear();
         self.tables_gone = true;
@@ -2253,6 +2265,9 @@ impl State {
         self.fresh_tables.clear();
         self.root_srv_slots.clear();
         self.shared_root_ready.clear();
+        self.shared_root_fast_gfx = [(0, 0, 0, 0); 32];
+        self.shared_root_fast_cmp = [(0, 0, 0, 0); 32];
+        self.last_tlas = [(0, 0, 0); 8];
         self.bound_psos.clear();
         self.bound_psos_gen = 0;
         self.list_cbv_cache.clear();
@@ -3454,7 +3469,9 @@ impl State {
                     {
                         // Ours: a hardware-RT RayQuery TLAS SRV mapped from the
                         // title's descriptor table entry holding the console
-                        // TLAS GPU VA.
+                        // TLAS GPU VA. `hwrt::tlas_gpu_va` is pure lookup + keep
+                        // (no GPU commands), so texture barrier batching stays
+                        // intact and repeat binds hit `self.last_tlas`.
                         let console_va = t
                             .host
                             .tlas_srvs
@@ -3464,8 +3481,21 @@ impl State {
                                 self.view_address(compute, table_slot, table_dword)
                             })
                             .unwrap_or(0);
-                        crate::list::flush_state_barriers(list);
-                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        let tlas_idx = usize::from(slot - victory_shader::emit::SLOT_TLAS_BASE);
+                        let tlas_epoch = crate::hwrt::tlas_map_epoch();
+                        let gpu = if let Some(&(cva, ep, cached_gpu)) = self.last_tlas.get(tlas_idx)
+                            && ep == tlas_epoch
+                            && cva == console_va
+                            && cached_gpu != 0
+                        {
+                            cached_gpu
+                        } else {
+                            let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                            if let Some(entry) = self.last_tlas.get_mut(tlas_idx) {
+                                *entry = (console_va, tlas_epoch, gpu);
+                            }
+                            gpu
+                        };
                         if gpu != 0 {
                             self.set_root_srv(l, compute, param, gpu);
                         } else {
@@ -3478,13 +3508,13 @@ impl State {
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                        if tabled && !self.root_srv_table(list, None, slot, param, compute, false) {
                             return false;
                         }
                         continue;
                     };
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                        if !self.root_srv_table(list, Some(address), slot, param, compute, biased) {
                             return false;
                         }
                         continue;
@@ -3698,6 +3728,7 @@ impl State {
         &mut self,
         list: &HostList,
         address: Option<u64>,
+        root_slot: u8,
         param: u32,
         compute: bool,
         biased: bool,
@@ -3708,16 +3739,37 @@ impl State {
         };
         // A view that begins early is another view than one that does not
         // (title addresses stay below bit 63).
-        let key = (
-            std::ptr::from_ref(heap) as usize,
-            address.unwrap_or(0) | u64::from(biased) << 63,
-        );
+        let heap_ptr = std::ptr::from_ref(heap) as usize;
+        let addr_key = address.unwrap_or(0) | u64::from(biased) << 63;
+        let key = (heap_ptr, addr_key);
         if crate::descriptor::host::shared_root_srv_enabled() {
             let cur = list.write_epoch();
+            let fast_idx = usize::from(root_slot & 31);
+            let fast_table = if compute {
+                &self.shared_root_fast_cmp
+            } else {
+                &self.shared_root_fast_gfx
+            };
+            let (fh, fa, fe, fgpu) = fast_table[fast_idx];
+            if fh == heap_ptr && fa == addr_key && fe == cur && fgpu != 0 {
+                self.set_root_table(
+                    &list.list,
+                    compute,
+                    param,
+                    D3D12_GPU_DESCRIPTOR_HANDLE { ptr: fgpu },
+                );
+                return true;
+            }
             if let Some(&(slot, ready_epoch)) = self.shared_root_ready.get(&key)
                 && ready_epoch == cur
             {
                 let handle = host.gpu_handle(slot);
+                let fast_mut = if compute {
+                    &mut self.shared_root_fast_cmp
+                } else {
+                    &mut self.shared_root_fast_gfx
+                };
+                fast_mut[fast_idx] = (heap_ptr, addr_key, cur, handle.ptr);
                 self.set_root_table(&list.list, compute, param, handle);
                 return true;
             }
@@ -3729,6 +3781,12 @@ impl State {
             }) {
                 self.shared_root_ready.insert(key, (slot, cur));
                 let handle = host.gpu_handle(slot);
+                let fast_mut = if compute {
+                    &mut self.shared_root_fast_cmp
+                } else {
+                    &mut self.shared_root_fast_gfx
+                };
+                fast_mut[fast_idx] = (heap_ptr, addr_key, cur, handle.ptr);
                 self.set_root_table(&list.list, compute, param, handle);
                 return true;
             }

@@ -166,7 +166,8 @@ impl Front {
     /// push chunks to [`READY`] until [`submitted`]).
     fn begin_with_defer(&mut self, kind: u32, pipeline: This, defer: bool) {
         self.leave();
-        let recording = Arc::new(Recording::new(kind));
+        let affinity = mix_affinity(std::ptr::from_ref(self) as usize);
+        let recording = Arc::new(Recording::new(kind, affinity));
         if !defer {
             let mut live = held(&LIVE);
             if live.len() >= 256 && live.len().is_power_of_two() {
@@ -292,11 +293,7 @@ impl Front {
             }
         };
         if schedule {
-            {
-                let mut ready = held(&READY);
-                ready.push_back(recording.clone());
-                crate::timeline::point("recording queued", std::sync::Arc::as_ptr(recording) as u64);
-            }
+            enqueue_one(recording.clone());
             WORK.notify_one();
         }
     }
@@ -313,8 +310,96 @@ impl Front {
 
 /// Streams' memory to use again.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+/// Per-worker affinity queues with work stealing so the same title command
+/// lists (and split mega-list slices) consistently land on the same worker's
+/// warm `ListViews` / `cbv_made` / `TLS_SHARED_ROOT_SRVS` / `TLS_PINNED`
+/// caches without cross-thread descriptor locks, while idle workers still
+/// steal heavy work immediately.
+struct ReadyPool {
+    lanes: Vec<VecDeque<Arc<Recording>>>,
+    total: usize,
+}
+
+impl ReadyPool {
+    const fn new() -> Self {
+        Self { lanes: Vec::new(), total: 0 }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    #[cfg(test)]
+    fn pop_front(&mut self) -> Option<Arc<Recording>> {
+        self.pop_for(0, false)
+    }
+
+    fn ensure_lanes(&mut self, n: usize) {
+        let want = n.max(1);
+        if self.lanes.len() < want {
+            self.lanes.resize_with(want, VecDeque::new);
+        }
+    }
+
+    fn push(&mut self, rec: Arc<Recording>, use_affinity: bool) {
+        if self.lanes.is_empty() {
+            self.ensure_lanes(WORKER_COUNT.load(Relaxed).max(1));
+        }
+        let lane = if use_affinity {
+            rec.affinity % self.lanes.len()
+        } else {
+            0
+        };
+        crate::timeline::point("recording queued", std::sync::Arc::as_ptr(&rec) as u64);
+        self.lanes[lane].push_back(rec);
+        self.total += 1;
+    }
+
+    fn pop_for(&mut self, worker: usize, use_affinity: bool) -> Option<Arc<Recording>> {
+        if self.total == 0 {
+            return None;
+        }
+        if use_affinity
+            && let Some(home) = self.lanes.get_mut(worker)
+            && let Some(rec) = home.pop_front()
+        {
+            self.total -= 1;
+            return Some(rec);
+        }
+        // Steal from the front of the fullest sibling lane so the heaviest
+        // LPT-sorted recording starts immediately whenever any worker is idle.
+        let best = self
+            .lanes
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, q)| q.len())
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(idx, _)| idx)?;
+        let rec = self.lanes[best].pop_front()?;
+        self.total -= 1;
+        Some(rec)
+    }
+}
+
+#[inline]
+fn mix_affinity(ptr: usize) -> usize {
+    let x = (ptr >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^ (x >> 32)
+}
+
+fn affinity_enabled() -> bool {
+    crate::toggled!("VICTORY_THIN_AFFINITY")
+}
+
+fn enqueue_one(rec: Arc<Recording>) {
+    let mut ready = held(&READY);
+    ready.push(rec, affinity_enabled());
+}
+
 /// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+static READY: Mutex<ReadyPool> = Mutex::new(ReadyPool::new());
+static WORKER_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(8);
 static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
@@ -337,6 +422,7 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
     kind: u32,
+    affinity: usize,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
@@ -368,9 +454,10 @@ struct Inner {
 }
 
 impl Recording {
-    fn new(kind: u32) -> Self {
+    fn new(kind: u32, affinity: usize) -> Self {
         Recording {
             kind,
+            affinity,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
@@ -396,10 +483,7 @@ impl Recording {
     #[cfg(test)]
     fn kick(self: &Arc<Self>) {
         if self.mark_ready().is_some() {
-            {
-                let mut ready = held(&READY);
-                ready.push_back(self.clone());
-            }
+            enqueue_one(self.clone());
             WORK.notify_one();
         }
     }
@@ -689,6 +773,9 @@ fn back_list(kind: u32) -> This {
 
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    WORKER_COUNT.store(threads, Relaxed);
+    held(&READY).ensure_lanes(threads);
+    let use_affinity = affinity_enabled();
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_list_worker("victory-list");
@@ -697,7 +784,7 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
+                        match ready.pop_for(i, use_affinity) {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
@@ -1091,9 +1178,9 @@ fn split_recording(rec: Arc<Recording>) -> Vec<Arc<Recording>> {
     give_back(chunks);
 
     let mut out = Vec::with_capacity(parts.len());
-    for words in parts {
+    for (slice_idx, words) in parts.into_iter().enumerate() {
         let wlen = words.len();
-        let sub = Arc::new(Recording::new(rec.kind));
+        let sub = Arc::new(Recording::new(rec.kind, rec.affinity.wrapping_add(slice_idx)));
         {
             let mut inner = held(&sub.inner);
             inner.words = wlen;
@@ -1149,10 +1236,10 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             to_schedule.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         }
         {
+            let use_affinity = affinity_enabled();
             let mut ready = held(&READY);
             for (_, rec) in to_schedule {
-                crate::timeline::point("recording queued", std::sync::Arc::as_ptr(&rec) as u64);
-                ready.push_back(rec);
+                ready.push(rec, use_affinity);
             }
         }
         if n == 1 {

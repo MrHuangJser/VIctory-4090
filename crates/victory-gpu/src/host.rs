@@ -5158,6 +5158,11 @@ struct Deferred {
     /// Current per-recording GPU buffer `(buffer, capacity, used)` for
     /// inline placed constant snapshots ([`place`]).
     placed_cbv: Option<(ID3D12Resource, u64, u64)>,
+    /// Active shared scratch chunk `(buffer, base_gpu, base_ptr, cap, used)`
+    /// bump-allocated directly under the already-held `deferred` guard in
+    /// `with_constants_held` / `fill_scratch_shared` (zero `shared_scratch`
+    /// mutex lock and zero extra COM clone per CBV).
+    active_shared: Option<(ID3D12Resource, u64, usize, u64, u64)>,
     /// Device-local buffers of `HostList::between` left in `COPY_SOURCE` until
     /// `HostList::close` returns them to `COMMON`.
     between_uavs: Vec<(ID3D12Resource, u64)>,
@@ -5595,6 +5600,7 @@ impl Deferred {
         self.framegen_camera = Default::default();
         self.placed_written.clear();
         self.placed_cbv = None;
+        self.active_shared = None;
         self.summary = None;
         self.coming_bundle = None;
     }
@@ -14913,6 +14919,28 @@ impl HostList {
     }
 
     fn fill_scratch_shared(&self, key: (usize, usize), src: *const u8, len: u64) -> Option<u64> {
+        let aligned = len.max(1).next_multiple_of(256);
+        if aligned <= SCRATCH_CHUNK {
+            let mut deferred = self.deferred();
+            let need_new = !deferred
+                .active_shared
+                .as_ref()
+                .is_some_and(|(_, _, _, cap, used)| *used + aligned <= *cap);
+            if need_new {
+                let (buffer, base_gpu, base_ptr, cap) = self.scratch_take_shared_chunk(aligned)?;
+                deferred.active_shared = Some((buffer, base_gpu, base_ptr, cap, 0));
+            }
+            let (buffer, base_gpu, base_ptr, _, used) = deferred.active_shared.as_mut().unwrap();
+            let at = *used;
+            *used += aligned;
+            let gpu = *base_gpu + at;
+            let to = *base_ptr + at as usize;
+            let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
+            let held = buffer.clone();
+            deferred.copies.push(Step::Fill(to, src as usize, len as usize, Some(fill)));
+            deferred.filled_held.insert(key, (held, gpu));
+            return Some(gpu);
+        }
         let (buffer, gpu, at, to) = self.scratch_alloc_from(&self.shared_scratch, len, true)?;
         let buffer = buffer.expect("need_buffer");
         let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
@@ -14950,14 +14978,27 @@ impl HostList {
                 use_it(buffer, g);
                 return Some(Some((g, res_raw)));
             }
-            let (buffer, gpu, at, to) = self.scratch_alloc_chunk(&self.shared_scratch, aligned)?;
-            let res_raw = windows::core::Interface::as_raw(&buffer) as usize;
-            use_it(&buffer, gpu);
+            let need_new = !deferred
+                .active_shared
+                .as_ref()
+                .is_some_and(|(_, _, _, cap, used)| *used + aligned <= *cap);
+            if need_new {
+                let (buffer, base_gpu, base_ptr, cap) = self.scratch_take_shared_chunk(aligned)?;
+                deferred.active_shared = Some((buffer, base_gpu, base_ptr, cap, 0));
+            }
+            let (buffer, base_gpu, base_ptr, _, used) = deferred.active_shared.as_mut().unwrap();
+            let at = *used;
+            *used += aligned;
+            let gpu = *base_gpu + at;
+            let to = *base_ptr + at as usize;
+            let res_raw = windows::core::Interface::as_raw(buffer) as usize;
+            use_it(buffer, gpu);
             let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
+            let held = buffer.clone();
             deferred
                 .copies
-                .push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
-            deferred.filled_held.insert(key, (buffer, gpu));
+                .push(Step::Fill(to, src as usize, len as usize, Some(fill)));
+            deferred.filled_held.insert(key, (held, gpu));
             return Some(Some((gpu, res_raw)));
         }
         {
@@ -15438,9 +15479,29 @@ impl HostList {
         self.scratch_alloc_from(&self.scratch, len, need_buffer)
     }
 
+    /// Acquires a whole pooled shared scratch chunk from `self.shared_scratch`
+    /// for lock-free inline bump allocation inside `Deferred::active_shared`
+    /// (called once per 64 KiB / 4 MiB chunk instead of per CBV).
+    fn scratch_take_shared_chunk(&self, aligned: u64) -> Option<(ID3D12Resource, u64, usize, u64)> {
+        let host = host()?;
+        let mut s = self.shared_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let size = if s.chunks.is_empty() && aligned <= SCRATCH_FIRST {
+            SCRATCH_FIRST
+        } else {
+            SCRATCH_CHUNK
+        };
+        let (chunk, size) = take_chunk_kind(host, size, false, true)?;
+        let out = (chunk.buffer.clone(), chunk.gpu, chunk.data, size);
+        s.chunks.push((chunk, size));
+        s.current = s.chunks.len();
+        s.used = 0;
+        Some(out)
+    }
+
     /// Fast-path pooled chunk allocator for `aligned <= SCRATCH_CHUNK` that
     /// never touches `self.deferred`, so callers holding `self.deferred` can
     /// allocate without dropping and re-acquiring the deferred lock.
+    #[allow(dead_code)]
     fn scratch_alloc_chunk(
         &self,
         scratch: &Mutex<Scratch>,

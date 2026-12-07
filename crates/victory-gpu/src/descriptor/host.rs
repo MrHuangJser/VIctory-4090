@@ -7310,7 +7310,7 @@ fn staged_batch(sampler: bool) -> Option<(usize, usize)> {
                 let heap: ID3D12DescriptorHeap = unsafe {
                     host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: 256,
+                        NumDescriptors: PendingTableCopies::CHUNK,
                         ..Default::default()
                     })
                 }
@@ -9562,9 +9562,13 @@ pub(crate) fn invalidate_list_texture_views() {
 }
 
 #[inline]
-fn list_views_generation(frame: u64) -> (u64, u64) {
+fn list_views_generation(_frame: u64) -> (u64, u64) {
+    // Do not wipe all workers' `ListViews` / `cbv_made` / `raw_made` every 32
+    // frames: `exact_keys` (1f TTL), `placed_buf_keys` (4f TTL), CPU slot
+    // recycling, and the periodic idle sweep bound memory cleanly without 1s
+    // cache-rebuild spikes.
     (
-        frame >> 5,
+        0,
         LIST_VIEWS_GEN.load(std::sync::atomic::Ordering::Acquire),
     )
 }
@@ -9967,8 +9971,14 @@ struct ListViews {
     entries: Vec<Option<ListView>>,
     /// Recycled `entries` indices freed by [`Self::remove`] so per-frame eviction
     /// of transient placed/exact views keeps `entries` compact and L2-resident
-    /// instead of growing with `None` holes across a 32-frame epoch.
+    /// instead of growing with `None` holes across epochs.
     free_entries: Vec<u32>,
+    /// Recycled single-slot CPU descriptor indices freed by [`Self::remove`]
+    /// (always pushed after `PendingTableCopies::flush` so no queued copy
+    /// references them). Prevents monotonic `next` exhaustion on 131,072 slots.
+    free_slots_1: Vec<u32>,
+    /// Recycled 2-slot (twinned) CPU descriptor indices freed by [`Self::remove`].
+    free_slots_2: Vec<u32>,
     /// `(key, entry_idx)` pairs in `made` holding an `exact` `Arc<Shadow>`,
     /// pruned on frame change via direct `entries[idx]` indexing without hash lookups.
     exact_keys: Vec<(u64, u32)>,
@@ -10017,6 +10027,8 @@ impl ListViews {
                 made: Default::default(),
                 entries: Vec::new(),
                 free_entries: Vec::new(),
+                free_slots_1: Vec::new(),
+                free_slots_2: Vec::new(),
                 exact_keys: Vec::new(),
                 placed_buf_keys: Vec::new(),
                 cbv_next: 0,
@@ -10060,10 +10072,44 @@ impl ListViews {
     fn remove(&mut self, key: u64) -> Option<ListView> {
         let idx = self.made.remove(&key)?;
         let old = self.entries.get_mut(idx as usize).and_then(Option::take);
-        if old.is_some() {
+        if let Some(ref lv) = old {
             self.free_entries.push(idx);
+            if lv.is_twin() {
+                self.free_slots_2.push(lv.at());
+            } else {
+                self.free_slots_1.push(lv.at());
+            }
         }
         old
+    }
+
+    /// Peeks a CPU descriptor slot range (`1` or `2` contiguous slots) without
+    /// consuming it yet. Returns `(slot_index, from_free_list)`.
+    #[inline]
+    fn peek_slots(&self, twin: bool) -> Option<(u32, bool)> {
+        if twin {
+            if let Some(&at) = self.free_slots_2.last() {
+                return Some((at, true));
+            }
+        } else if let Some(&at) = self.free_slots_1.last() {
+            return Some((at, true));
+        }
+        let slots_needed = 1 + u32::from(twin);
+        (self.next + slots_needed <= Self::SLOTS).then_some((self.next, false))
+    }
+
+    /// Commits the slot range previously returned by [`Self::peek_slots`].
+    #[inline]
+    fn commit_slots(&mut self, twin: bool, from_free: bool) {
+        if from_free {
+            if twin {
+                let _ = self.free_slots_2.pop();
+            } else {
+                let _ = self.free_slots_1.pop();
+            }
+        } else {
+            self.next += 1 + u32::from(twin);
+        }
     }
 
     #[inline]
@@ -10072,6 +10118,8 @@ impl ListViews {
         self.made.clear();
         self.entries.clear();
         self.free_entries.clear();
+        self.free_slots_1.clear();
+        self.free_slots_2.clear();
         self.exact_keys.clear();
         self.placed_buf_keys.clear();
     }
@@ -10194,7 +10242,7 @@ pub(crate) enum ListedOutcome {
     Empty,
 }
 
-/// Thread-local cross-draw descriptor copy buffer coalescing up to 256
+/// Thread-local cross-draw descriptor copy buffer coalescing up to 1024
 /// contiguous fresh-table dynamic slots (matching `State::dynamic_slab`)
 /// into a single `ID3D12Device::CopyDescriptors` call across draws in the
 /// same thin command-list worker (`VICTORY_DEFER_TABLE_BATCH`, default on).
@@ -10206,11 +10254,11 @@ struct PendingTableCopies {
     chunk_start: u32,
     chunk_len: u32,
     stage_used: u32,
-    src: [D3D12_CPU_DESCRIPTOR_HANDLE; 256],
+    src: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
 }
 
 impl PendingTableCopies {
-    const CHUNK: u32 = 256;
+    const CHUNK: u32 = 1024;
 
     const fn empty() -> Self {
         Self {
@@ -10221,7 +10269,7 @@ impl PendingTableCopies {
             chunk_start: 0,
             chunk_len: 0,
             stage_used: 0,
-            src: [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; 256],
+            src: Vec::new(),
         }
     }
 
@@ -10305,6 +10353,9 @@ impl PendingTableCopies {
                 crate::host::coarse_ms() as u32,
                 std::sync::atomic::Ordering::Relaxed,
             );
+        }
+        if self.src.is_empty() {
+            self.src.resize(Self::CHUNK as usize, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 });
         }
         self.src[self.chunk_len as usize] = handle;
         self.chunk_len += 1;
@@ -10619,6 +10670,30 @@ fn prepare_list_views(
                     }
                 }
             }
+            // Periodic high-water mark sweep for non-placed entries idle > 64
+            // frames so removing the 32-frame global wipe never leaks views.
+            if (frame & 63) == 0 && views.made.len() > 16_384 {
+                let stale_keys: Vec<u64> = views
+                    .made
+                    .iter()
+                    .filter_map(|(&key, &idx)| {
+                        let keep = views
+                            .entries
+                            .get(idx as usize)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|v| u64::from(v.last_used_frame) + 64 >= frame);
+                        (!keep).then_some(key)
+                    })
+                    .collect();
+                if !stale_keys.is_empty() {
+                    if !flushed {
+                        on_evict();
+                    }
+                    for key in stale_keys {
+                        views.remove(key);
+                    }
+                }
+            }
             views.last_frame = frame;
         }
         // Keep `cbv_made` warm across recordings: CBV descriptors depend only
@@ -10735,15 +10810,17 @@ impl FreshTableSession<'_, '_> {
             && len > 0
         {
             let twin = twins;
-            let slots_needed = 1 + u32::from(twin);
-            if views.next + slots_needed > ListViews::SLOTS {
-                if crate::watch::prof_refresh() {
-                    LIST_COLD_KIND[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (at, from_free) = match views.peek_slots(twin) {
+                Some(s) => s,
+                None => {
+                    if crate::watch::prof_refresh() {
+                        LIST_COLD_KIND[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.pending.flush();
+                    views.clear_entries();
+                    (0, false)
                 }
-                self.pending.flush();
-                views.clear_entries();
-            }
-            let at = views.next;
+            };
             let twin_slot = twin.then(|| views.slot(at + 1));
             let copy = if unordered {
                 buffer_uav_copy(address, len, uav_desc(desc10), views.slot(at), twin_slot)
@@ -10755,7 +10832,7 @@ impl FreshTableSession<'_, '_> {
                 && start >= address
                 && start - address < len
             {
-                views.next = at + slots_needed;
+                views.commit_slots(twin, from_free);
                 let stride_word = buffer_words_stride_word(unordered, desc10);
                 if crate::watch::prof_refresh() {
                     LIST_COLD_KIND[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -10823,21 +10900,23 @@ impl FreshTableSession<'_, '_> {
                 return ListedOutcome::Direct(view.clone());
             }
             let twin = twins && twinned(view);
-            let slots_needed = 1 + u32::from(twin);
-            if views.next + slots_needed > ListViews::SLOTS {
-                if crate::watch::prof_refresh() {
-                    LIST_COLD_KIND[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (at, from_free) = match views.peek_slots(twin) {
+                Some(s) => s,
+                None => {
+                    if crate::watch::prof_refresh() {
+                        LIST_COLD_KIND[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    // Flush any staged handles pointing into `views.heap` before recycling slot 0.
+                    self.pending.flush();
+                    views.clear_entries();
+                    (0, false)
                 }
-                // Flush any staged handles pointing into `views.heap` before recycling slot 0.
-                self.pending.flush();
-                views.clear_entries();
-            }
-            let at = views.next;
+            };
             let twin_slot = twin.then(|| views.slot(at + 1));
             let Some((kept, buf_copy)) = make_twinned_listed(view, views.slot(at), twin_slot) else {
                 return ListedOutcome::Direct(view.clone());
             };
-            views.next = at + slots_needed;
+            views.commit_slots(twin, from_free);
             let stride_word = view_stride_word(view);
             let placed_buf_kind = match view {
                 View::Placed(unordered, r, _) if r[0] == 1 => Some(*unordered),

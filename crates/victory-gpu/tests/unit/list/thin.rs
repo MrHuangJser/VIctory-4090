@@ -166,7 +166,7 @@ fn every_recording_method_is_written_down() {
 #[test]
 fn a_stream_gives_back_what_was_written() {
     let mut f = Front::default();
-    f.recording = Some(Arc::new(Recording::new(0)));
+    f.recording = Some(Arc::new(Recording::new(0, 0)));
     f.put(Plain::DRAW_INDEXED as u64, &[3, 1, 0, Word::word(-7i32), 5]);
     let viewport = [1.0f32, 2.0, 3.0, 4.0, 0.0, 1.0];
     f.put_with(VIEWPORTS, &[1], &[bytes_of(viewport.as_ptr(), 6)]);
@@ -209,7 +209,7 @@ fn external_work_is_taken_out_once() {
         })
     };
     let mut f = Front::default();
-    f.recording = Some(Arc::new(Recording::new(0)));
+    f.recording = Some(Arc::new(Recording::new(0, 0)));
     f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
     f.put(Plain::TOPOLOGY as u64, &[4]);
     f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
@@ -235,4 +235,26 @@ fn a_target_is_the_one_at_the_call() {
     std::hint::black_box(&mut slot)[1] = 99;
     assert_eq!(kept[1], 2);
     assert_eq!(record(0), [0; RECORD]);
+}
+
+#[test]
+fn ready_pool_prefers_home_lane_and_steals_from_fullest() {
+    let mut pool = ReadyPool::new();
+    pool.ensure_lanes(4);
+    let r0a = Arc::new(Recording::new(0, 0));
+    let r0b = Arc::new(Recording::new(0, 0));
+    let r2a = Arc::new(Recording::new(0, 2));
+    pool.push(r0a.clone(), true);
+    pool.push(r0b.clone(), true);
+    pool.push(r2a.clone(), true);
+    // Worker 2 pops its own home recording first.
+    let got2 = pool.pop_for(2, true).unwrap();
+    assert!(Arc::ptr_eq(&got2, &r2a));
+    // Worker 1 (empty home lane) steals from the fullest sibling (lane 0 front).
+    let stolen = pool.pop_for(1, true).unwrap();
+    assert!(Arc::ptr_eq(&stolen, &r0a));
+    // Worker 0 pops its remaining home recording.
+    let got0 = pool.pop_for(0, true).unwrap();
+    assert!(Arc::ptr_eq(&got0, &r0b));
+    assert!(pool.is_empty());
 }

@@ -3321,6 +3321,7 @@ impl HwRtManager {
         let replaced = {
             let mut map = self.tlas_map.write().unwrap_or_else(|e| e.into_inner());
             let prev = map.insert(console_va, entry.clone());
+            TLAS_MAP_EPOCH.fetch_add(1, Ordering::Release);
             if let Some(ref old) = prev
                 && !Arc::ptr_eq(old, &entry)
             {
@@ -3347,6 +3348,7 @@ impl HwRtManager {
                 (None, is_new_tlas)
             } else {
                 let prev = map.insert(console_va, entry.clone());
+                TLAS_MAP_EPOCH.fetch_add(1, Ordering::Release);
                 if let Some(ref old) = prev
                     && !Arc::ptr_eq(old, &entry)
                 {
@@ -4017,6 +4019,7 @@ impl HwRtManager {
             }
             for va in evict_tlases {
                 if let Some(t) = map.remove(&va) {
+                    TLAS_MAP_EPOCH.fetch_add(1, Ordering::Release);
                     // Evict stale TLAS from `tlas_map` instead of draining its graveyard while keeping a dangling TLAS VA; keep the graveyard attached on `t` until `retire(stale)` finishes GPU retirement.
                     t.let_go.store(check::STALE, Ordering::Relaxed);
                     {
@@ -6472,6 +6475,7 @@ impl HwRtManager {
                 let prev = map
                     .insert(dest, existing.clone())
                     .filter(|old| !Arc::ptr_eq(old, &existing));
+                TLAS_MAP_EPOCH.fetch_add(1, Ordering::Release);
                 if let Some(ref old) = prev {
                     self.record_replaced_tlas_locked(old);
                 }
@@ -6773,6 +6777,15 @@ pub(crate) fn execute_op(list: &HostList, state: &mut crate::draw::State, op: Hw
     }
 }
 
+/// Monotonic epoch bumped on every `tlas_map` insert/remove/evict so `draw::State`
+/// can safely cache `(console_va -> host_tlas_gpu_va)` per command list without
+/// locking `tlas_map` on repeated HWRT draws.
+static TLAS_MAP_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn tlas_map_epoch() -> u64 {
+    TLAS_MAP_EPOCH.load(Ordering::Acquire)
+}
+
 /// Returns the host DXR TLAS GPU VA for `console_tlas_va` (keeping its buffer
 /// alive on `list`), or the valid empty dummy TLAS if not built yet.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
@@ -6782,12 +6795,12 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
         if let Some(entry) = map.get(&console_tlas_va) {
             STATS[6].fetch_add(1, Ordering::Relaxed);
             entry.traced_us.fetch_max(crate::host::now_us(), Ordering::Relaxed);
-            list.keep(&entry.buffer);
+            list.keep_resource(&entry.buffer);
             return entry.gpu_va;
         }
         STATS[7].fetch_add(1, Ordering::Relaxed);
     }
-    list.keep(&mgr.empty_tlas.buffer);
+    list.keep_resource(&mgr.empty_tlas.buffer);
     mgr.empty_tlas.gpu_va
 }
 
@@ -6928,6 +6941,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         let keys: Vec<u64> = map.range(lo..hi).map(|(&va, _)| va).collect();
         for va in keys {
             if let Some(entry) = map.remove(&va) {
+                TLAS_MAP_EPOCH.fetch_add(1, Ordering::Release);
                 entry.let_go.store(check::TITLE, Ordering::Relaxed);
                 mgr.record_replaced_tlas_locked(&entry);
                 gone_tlas.push(entry);

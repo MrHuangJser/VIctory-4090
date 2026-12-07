@@ -125,14 +125,40 @@ fn fresh_table_batch_coalesces_cbv_null_and_stride_shadow_across_chunks() {
 }
 
 #[test]
-fn list_views_generation_groups_thirty_two_frames_and_invalidates_on_bump() {
+fn list_views_generation_persists_across_frames_and_invalidates_on_bump() {
     let g0 = list_views_generation(32);
     let g1 = list_views_generation(63);
     let g2 = list_views_generation(64);
     assert_eq!(g0, g1);
-    assert_ne!(g1, g2);
+    assert_eq!(g1, g2);
     invalidate_list_views();
     assert_ne!(list_views_generation(32), g0);
+}
+
+#[test]
+fn list_views_recycles_evicted_cpu_descriptor_slots() {
+    let Some(mut views) = ListViews::new() else {
+        return;
+    };
+    let (s0, f0) = views.peek_slots(false).unwrap();
+    assert_eq!((s0, f0), (0, false));
+    views.commit_slots(false, f0);
+    let (s1, f1) = views.peek_slots(true).unwrap();
+    assert_eq!((s1, f1), (1, false));
+    views.commit_slots(true, f1);
+    assert_eq!(views.next, 3);
+    let k0 = view_key([1, 10, 20]);
+    let k1 = view_key([1, 30, 40]);
+    views.insert(k0, ListView::new_placed_buf(None, s0, false, false, 1, 0, 0, false));
+    views.insert(k1, ListView::new_placed_buf(None, s1, true, false, 1, 0, 0, false));
+    assert!(views.remove(k0).is_some());
+    assert!(views.remove(k1).is_some());
+    assert_eq!(views.peek_slots(false), Some((s0, true)));
+    views.commit_slots(false, true);
+    assert_eq!(views.peek_slots(true), Some((s1, true)));
+    views.commit_slots(true, true);
+    // Reusing freed slots must not bump `views.next`.
+    assert_eq!(views.next, 3);
 }
 
 #[test]
