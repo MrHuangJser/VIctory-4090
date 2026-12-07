@@ -190,6 +190,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_CARD_BUFFERS_MB` | size / budget |  | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_CARD_BUFFERS_MIN_KB` | size / budget | Yes | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_CARD_BUFFERS_MIN_MB` | size / budget |  | `crates/victory-gpu/src/shadow.rs` |
+| `VICTORY_CARD_COMPARE_MULTI` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_CARD_CPU_HEAP` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_CARD_REHASH_RUNS` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_CARD_ROOM_FOR_TARGETS_MB` | size / budget |  | `crates/victory-gpu/src/resource.rs` |
@@ -214,7 +215,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_D3D12_WARP` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_DECLARE_ONCE` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_DRIVER_CACHE` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/host.rs` |
-| `VICTORY_DUE_INDEX` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/descriptor/host.rs` |
+| `VICTORY_DUE_INDEX` | bool (default: on in prod, `0` disables) |  | `crates/victory-gpu/src/descriptor/host.rs` |
 | `VICTORY_DUMP_READS` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/draw.rs` |
 | `VICTORY_DUP_CENSUS` | numeric / tuning |  | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_DYNAMIC_SLOTS` | numeric / tuning |  | `crates/victory-gpu/src/descriptor/host.rs` |
@@ -229,6 +230,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_FRAME_INTERVAL_MS` | duration / interval |  | `crates/victory-gpu/src/frame.rs` |
 | `VICTORY_FRAME_INTERVAL_US` | duration / interval |  | `crates/victory-gpu/src/frame.rs` |
 | `VICTORY_FRAME_SAMPLES` | mode / string |  | `crates/victory-gpu/src/host.rs` |
+| `VICTORY_GIANT_STRIPE_KB` | size / budget |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_GPU_LOAD_MS` | duration / interval |  | `crates/victory-gpu/src/queue.rs` |
 | `VICTORY_GPU_TIMES` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_GPU_TIMING` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/host.rs` |
@@ -293,7 +295,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_PICKED_MB` | size / budget |  | `crates/victory-gpu/src/picked.rs` |
 | `VICTORY_PICKED_WRITES` | mode / string |  | `crates/victory-gpu/src/picked.rs` |
 | `VICTORY_PIPELINE_FAST_CORES` | mode / string |  | `crates/victory-gpu/src/cores.rs` |
-| `VICTORY_PLACED_FILLS` | bool (default: off, `1` enables) | Yes | `crates/victory-gpu/src/host/card_steps.rs` |
+| `VICTORY_PLACED_FILLS` | bool (default: on in prod, `0` disables) | Yes | `crates/victory-gpu/src/host/card_steps.rs` |
 | `VICTORY_PLACED_ORDER` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/host/card_steps.rs` |
 | `VICTORY_POOL_SMALL` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/pool.rs` |
 | `VICTORY_POOL_STATS` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/pool.rs` |
@@ -319,15 +321,15 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_ROOT_VIEW_MB` | size / budget |  | `crates/victory-gpu/src/draw.rs` |
 | `VICTORY_RT_FAULT_KEEP` | mode / string |  | `crates/victory-gpu/src/memory.rs` |
 | `VICTORY_RT_FAULT_MB` | size / budget |  | `crates/victory-gpu/src/memory.rs` |
-| `VICTORY_RYZEN_PREP` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/shadow.rs` |
+| `VICTORY_RYZEN_PREP` | bool (default: on in prod, `0` disables) |  | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_SAME_RECORDS` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/heap_hooks.rs` |
 | `VICTORY_SAMPLED_EVICT` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/sampled.rs` |
 | `VICTORY_SCRATCH_SHARED` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_SCRATCH_WB` | mode / string |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_SEND_BAR` | mode / string |  | `crates/victory-gpu/src/host/send.rs` |
-| `VICTORY_SHADOW_FILE` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/shadow.rs` |
+| `VICTORY_SHADOW_FILE` | bool (default: on in prod, `0` disables) |  | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_SHADOW_VIEW_CACHE_MB` | size / budget |  | `crates/victory-gpu/src/shadow/file_cpu.rs` |
-| `VICTORY_SHOW_AFTER` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/descriptor/host.rs` |
+| `VICTORY_SHOW_AFTER` | bool (default: on in prod, `0` disables) |  | `crates/victory-gpu/src/descriptor/host.rs` |
 | `VICTORY_SHOW_NEW_LATER` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/descriptor/host.rs` |
 | `VICTORY_SLOT_EVICT` | mode / string |  | `crates/victory-gpu/src/resource.rs` |
 | `VICTORY_SLOT_EVICT_LOW_PERCENT` | numeric / tuning |  | `crates/victory-gpu/src/resource.rs` |
@@ -351,7 +353,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_SWEEP_EVERY_MS` | duration / interval |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_SYNC_FINE` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/descriptor.rs` |
 | `VICTORY_SYNC_IN_PLACE` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/descriptor.rs` |
-| `VICTORY_TABLED_REREAD` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/descriptor/host.rs` |
+| `VICTORY_TABLED_REREAD` | bool (default: on in prod, `0` disables) |  | `crates/victory-gpu/src/descriptor/host.rs` |
 | `VICTORY_TABLED_TEXTURES` | mode / string |  | `crates/victory-gpu/src/descriptor/host.rs` |
 | `VICTORY_TABLE_SAME` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/draw.rs` |
 | `VICTORY_TEARING` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/host.rs` |
@@ -365,15 +367,16 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MS` | duration / interval |  | `crates/victory-gpu/src/draw.rs` |
 | `VICTORY_TEXTURE_HASH_EVERY` | duration / interval |  | `crates/victory-gpu/src/texture.rs` |
 | `VICTORY_TEXTURE_KEEP` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/host.rs` |
-| `VICTORY_TEXTURE_NO_WAIT` | bool (default: off, `1` enables) | Yes | `crates/victory-gpu/src/texture.rs` |
+| `VICTORY_TEXTURE_NO_WAIT` | bool (default: on in prod, `0` disables) | Yes | `crates/victory-gpu/src/texture.rs` |
 | `VICTORY_TEXTURE_POOL` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/pool.rs` |
 | `VICTORY_TEXTURE_ROOM_PERCENT` | numeric / tuning |  | `crates/victory-gpu/src/resource.rs` |
 | `VICTORY_TEXTURE_SOFT_MB` | size / budget |  | `crates/victory-gpu/src/resource.rs` |
 | `VICTORY_TEXTURE_STAGE_MB` | size / budget |  | `crates/victory-gpu/src/draw.rs` |
 | `VICTORY_TEXTURE_STAGE_MS` | duration / interval |  | `crates/victory-gpu/src/draw.rs` |
-| `VICTORY_THIN` | bool (default: off, `1` enables) | Yes | `crates/victory-gpu/src/list/thin.rs` |
+| `VICTORY_THIN` | bool (default: on in prod, `0` disables) | Yes | `crates/victory-gpu/src/list/thin.rs` |
+| `VICTORY_THIN_AFFINITY` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/list/thin.rs` |
 | `VICTORY_THIN_BAKE` | mode / string |  | `crates/victory-gpu/src/list/thin.rs` |
-| `VICTORY_THIN_COALESCE` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/list/thin.rs` |
+| `VICTORY_THIN_COALESCE` | bool (default: on in prod, `0` disables) |  | `crates/victory-gpu/src/list/thin.rs` |
 | `VICTORY_THIN_REPEAT` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/list/thin.rs` |
 | `VICTORY_THIN_THREADS` | numeric / tuning |  | `crates/victory-gpu/src/list/thin.rs` |
 | `VICTORY_TIMER_LOG` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/frame.rs` |
@@ -393,7 +396,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_WBI_SYNC` | mode / string |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_WBI_TRACE` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_WC_BAR` | mode / string |  | `crates/victory-gpu/src/shadow.rs` |
-| `VICTORY_WC_NO_BACK` | bool (default: off, `1` enables) | Yes | `crates/victory-gpu/src/shadow.rs` |
+| `VICTORY_WC_NO_BACK` | bool (default: on in prod, `0` disables) | Yes | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_WC_NO_BACK_MIN_KB` | size / budget |  | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_WIDE_BACK` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_WIDE_CHUNK` | numeric / tuning |  | `crates/victory-gpu/src/shadow.rs` |
@@ -442,7 +445,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_NAN_SCRUB` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/shader_cache.rs` |
 | `VICTORY_PC_DXC` | mode / string |  | `crates/victory-gpu/src/pipeline/host.rs` |
 | `VICTORY_PIPELINE_ASKED_WORKERS` | numeric / tuning |  | `crates/victory-gpu/src/pipeline/make.rs` |
-| `VICTORY_PIPELINE_BOOK` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/pipeline/known.rs` |
+| `VICTORY_PIPELINE_BOOK` | bool (default: on in prod, `0` disables) |  | `crates/victory-gpu/src/pipeline/known.rs` |
 | `VICTORY_PIPELINE_COMPUTE_WAIT_MS` | duration / interval |  | `crates/victory-gpu/src/pipeline/make.rs` |
 | `VICTORY_PIPELINE_KEEP_FREE` | numeric / tuning |  | `crates/victory-gpu/src/pipeline/make.rs` |
 | `VICTORY_PIPELINE_LOWEST` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/pipeline/make.rs` |
@@ -463,7 +466,6 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_SHADER_SWITCHES` | mode / string |  | `crates/victory-gpu/src/shader_cache.rs` |
 | `VICTORY_SKIP_PIPELINES` | mode / string |  | `crates/victory-gpu/src/pipeline.rs` |
 | `VICTORY_TRANSLATE_JOBS` | numeric / tuning |  | `crates/victory-gpu/src/shader_cache.rs` |
-| `VICTORY_WATER_LIGHT` | bool (default: on, `0` disables) | Yes | `crates/victory-gpu/src/pipeline/make.rs` |
 | `VICTORY_WAVE_FOLDED_ONLY` | mode / string |  | `crates/victory-gpu/src/shader_cache.rs` |
 | `VICTORY_WAVE_FOLDED_SKIP` | mode / string |  | `crates/victory-gpu/src/shader_cache.rs` |
 
@@ -634,6 +636,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_CAPTURE_WORLD_ALSO` | mode / string |  | `crates/victory-gpu/src/capture.rs` |
 | `VICTORY_CAPTURE_WORLD_SECONDS` | duration / interval |  | `crates/victory-gpu/src/capture.rs` |
 | `VICTORY_CARD_METER` | mode / string |  | `crates/victory-gpu/src/cardmeter.rs` |
+| `VICTORY_CARD_METER_NAMES` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/cardmeter.rs` |
 | `VICTORY_CARD_METER_PIPELINES` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/cardmeter.rs` |
 | `VICTORY_COPY_MODE` | mode / string |  | `crates/victory-gpu/src/copystat.rs` |
 | `VICTORY_DUMP_RAW` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/capture.rs` |

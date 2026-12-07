@@ -2079,3 +2079,44 @@ Auditing every `shadow.card` / `cards()` / `carded()` branch across `crates/vict
   - `cargo test --release -p victory-shader --lib --locked` (with `dxil.dll`): **489/489 passed** + **6/6 new Wave 2A/2B unit tests passed**.
   - `VICTORY_D3D12_DEBUG=1 cargo test -p victory-gpu --lib --locked -- pipeline::host::tests`: **12/12 passed, 0 D3D12 debug errors**.
   - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
+---
+
+## 2026-12-07 — Wave 3A & Wave 3B CPU Submission/Thin-List Optimizations (`31.04 FPS`, `cpu_submit 20.95 ms`) & Wave 3C Elimination
+
+### 1. Wave 3A Implemented Changes (`e07c9e27`)
+- **Async `send::take` & `placed_copy` overlap (`crates/victory-gpu/src/host.rs`)**:
+  - Overlapped `prepare_card_check` with `victory-take` / `victory-send` so CPU copy-back hashing and `send::take` run concurrently with submission preparation (`card_copies_ms` `1.03 -> 0.51 ms`).
+  - Cached `placed_write_ranges`, `span_bounds`, and `is_guarded` inside `DeferredSummary` and pooled per-thread `SummaryScratch` in TLS so `build_summary()` avoids repeat allocations and list scans.
+  - Added `HostList::left_open` fast-reset path avoiding redundant allocator resets when a command list is still open and empty.
+- **Narrowed Enhanced Barriers (`crates/victory-gpu/src/host/place.rs`, `host/cross.rs`, `host.rs`, `list.rs`)**:
+  - Replaced broad `D3D12_BARRIER_SYNC_ALL` buffer fences with `BUF_SYNC_ALL` / `BUF_SYNC_WRITERS` and pure read-only `NO_ACCESS -> NO_ACCESS` WAR fences (`COMPUTE_SHADING -> BUF_SYNC_WRITERS` in `card_sync`, `COPY -> BUF_SYNC_WRITERS` in `place`/`cross`), plus `legacy_buffer_barrier_sync_access` in `list.rs`.
+  - **Spec invariant verified under `VICTORY_D3D12_DEBUG=1`**: D3D12 Debug Layer forbids pairing `D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW` or `D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE` with `D3D12_BARRIER_ACCESS_COMMON` on a `D3D12_BUFFER_BARRIER` (`E_INVALIDARG 0x80070057` at `list.Close`). Excluded both bits whenever paired with `ACCESS_COMMON`; `NO_ACCESS -> NO_ACCESS` WAR fences passed with `0` Debug Layer errors.
+- **Lock-free `cardmeter` & zero-alloc `list.rs` barriers (`crates/victory-gpu/src/cardmeter.rs`, `list.rs`)**:
+  - Made per-list pipeline-name collection opt-in (`VICTORY_CARD_METER_NAMES=1` or `VICTORY_CARD_METER_PIPELINES=1`, off by default) to avoid per-bind lock/table work on the hot path.
+  - Added TLS `BARRIER_SCRATCH` + `seen_bloom` and streamlined `keep_resource` in `list.rs` for zero-allocation resource barrier emission.
+
+### 2. Wave 3B Implemented Changes (`0a5ece61`)
+- **Per-worker affinity deques with work stealing (`crates/victory-gpu/src/list/thin.rs`, `tests/unit/list/thin.rs`)**:
+  - Added `ReadyPool` (`VICTORY_THIN_AFFINITY`, default on via `toggled!`) replacing the single contended global deque with per-worker affinity queues (`8` lanes) + steal-from-fullest fallback, preserving `ListViews` / `FreshTable` / `PlacedBuf` L1/L2 locality across recurring command-list hashes.
+- **Persistent `ListViews` CPU descriptor slot recycling & `CHUNK = 1024` (`crates/victory-gpu/src/descriptor/host.rs`, `tests/unit/descriptor/host.rs`)**:
+  - Removed the 32-frame `frame >> 5` global `ListViews` wipe, replacing it with a 64-frame idle high-water sweep and `free_slots_1` / `free_slots_2` CPU descriptor slot recyclers.
+  - Raised `PendingTableCopies::CHUNK` from `256` to `1024` with matching `staged_batch` `NumDescriptors = 1024` to cut `CopyDescriptorsSimple` calls by 4x.
+- **Inline `Deferred::active_shared` CBV bump cursor, flat root cache & `TLAS_MAP_EPOCH` (`crates/victory-gpu/src/{host.rs, draw.rs, hwrt.rs}`)**:
+  - Added inline `Deferred::active_shared` CBV scratch bump cursor, flat inline `shared_root_fast_{gfx,cmp}` caches in `draw::State`, and `TLAS_MAP_EPOCH` + `last_tlas` per-list cache in `hwrt.rs`, removing the spurious `flush_state_barriers(list)` before `tlas_gpu_va`.
+  - Added unit tests `ready_pool_prefers_home_lane_and_steals_from_fullest`, `list_views_generation_persists_across_frames_and_invalidates_on_bump`, and `list_views_recycles_evicted_cpu_descriptor_slots`.
+
+### 3. Controlled Benchmarks & Rejected Wave 3C Experiments (Open-Road Roadside + 360° Orbit, 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, direct GPU NVENC compressed via `libx265 crf24` before offline QA)
+| Run | Change | `fps_avg` (`1st` / `2nd`) | `cpu_submit` | `refreshes` | `copies` | `gpu_busy` / `util` | `mem_peak` | Visual QA / Errors |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| `b170-wave2` | Wave 2 baseline (`199d2ed3`) | `30.75` (`32.24` / `29.25`) | `22.78 ms` | `10.32 ms` | `1.03 ms` | `23.20 / 68.74%` | `27,689 MB` | Spotless, `0` errors |
+| `b177-wave3a` | Wave 3A (`e07c9e27`) | `29.72` (`29.41` / `30.01`, traffic dip in 1st) | `22.70 ms` | `11.11 ms` | `0.51 ms` | `22.89 / 64.48%` | `28,170 MB` | Spotless, `0` errors (`THIN` `-15..-22 thread-ms`) |
+| **`b178-wave3b`** | **Wave 3B (`0a5ece61`, NEW ALL-TIME HIGH)** | **`31.04`** (**`32.74` / `29.44`**, orbit `32.6`) | **`20.95 ms`** (**`-1.83 ms`**) | **`9.81 ms`** | **`0.46 ms`** | **`22.91` / `67.52%`** | `28,093 MB` | **PASS**: `unique=1513`, `canopyMax=4.69 >=5:0 >=10:0 >=15:0`, spotless, `0` errors |
+| `b179-wave3c` | Wave 3C (carded hot-alias rest + 64 KiB `pages_diff_copy` + `prefetcht0` + 2000ms VP backoff) | `29.21` (`30.02` / `28.45`) | `21.86 ms` | `10.60 ms` | `0.47 ms` | `23.60 / 67.33%` | `28,400 MB` | **Rejected (reverted)**: resting hot aliases forced 28x/frame AVX2 re-scans (`+0.79 ms` refresh, `+0.69 ms` GPU) |
+| `b179b-wave3c-clean` | Wave 3C without hot-alias rest (`pages_diff_copy` + `prefetcht0` + word `landing_bits` + 2000ms VP backoff) | `30.16` (`31.40` / `28.99`) | `21.91 ms` | `10.57 ms` | `0.50 ms` | `23.38 / 66.79%` | `27,554 MB` | **Rejected (reverted)**: `2000ms` failed-VP backoff left newly committed aliases unguarded (`covered=false`) for 2 s and inner-loop `prefetcht0` added load-port/TLB pressure on Zen 5 (`+0.76 ms` refresh); fully reverted to `0a5ece61` |
+
+### 4. Verification (`e07c9e27` + `0a5ece61`)
+- `VICTORY_D3D12_DEBUG=1 cargo test -p victory-gpu --lib --locked`: **911 passed, 0 failed, 0 D3D12 Debug Layer errors**.
+- `VICTORY_D3D12_DEBUG=1 cargo test -p victory-gpu --features diagnostics --lib --locked -- shared_scratch_eliminates_flight_settle_end_to_end`: **PASS (0 D3D12 Debug Layer errors)**.
+- `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
