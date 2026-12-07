@@ -927,12 +927,14 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 }
 
 /// How the title's thread affinities are applied (`VICTORY_TITLE_AFFINITY`):
-/// `fast` (the default) maps the title's processor numbers onto the host's
-/// fastest processors first, `free` leaves the title's threads to the host's
-/// scheduler, `keep` applies them as asked, `1ccd` pins all title threads onto
-/// the largest last-level cache CCD (e.g. CCD0 3D V-Cache on Ryzen 7900X3D /
-/// 7950X3D / 9950X3D) in physical-core-first order, and `mask:<hex>` pins all
-/// title threads into that explicit logical-CPU bitmask (physical cores first).
+/// on dual-CCD CPUs (detected via L3 cache topology, e.g. Ryzen 7900X3D /
+/// 7950X3D / 9950X3D) the default (`1ccd`, also used when unset) pins all
+/// title threads onto the largest-L3 CCD in physical-core-first order while
+/// carving out the last physical core reserved for `victory-submit` (e.g.
+/// `0x3ff` on 7900X3D, `0x3fff` on 7950X3D/9950X3D). On single-CCD CPUs the
+/// default is `fast` (maps the title's processor numbers onto the host's
+/// fastest processors first). Explicit overrides: `fast`, `free`, `keep`,
+/// `1ccd`, and `mask:<hex>`.
 ///
 /// The title pins its threads by processor number, as on the console's eight
 /// cores that are all alike: its busiest workers (at "highest") to 0-7, one
@@ -942,8 +944,9 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 /// slow one (thread dump in the prison cell, 2026-11-27). On a dual-CCD
 /// Ryzen 7900X3D (12C/24T, 6 cores/12 threads per CCD), `fast` leaves 0-7 on
 /// 4 physical cores (SMT fighting) and puts the "time critical" thread on CPU
-/// 13 (CCD1, cross-CCD cache-line thrashing). `1ccd` maps 0-5 across all 6
-/// physical 3D V-Cache cores first and wraps 13 onto CCD0.
+/// 13 (CCD1, cross-CCD cache-line thrashing against `victory-list-*`). `b166`
+/// confirmed `mask:0x3ff` cut GPU idle time in half (`12.6 -> 4.6-5.9 ms`),
+/// lifted GPU utilization `66% -> 81-86%`, and gained `+2.5 to +4.5 FPS`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TitleAffinity {
     Fast,
@@ -1016,8 +1019,56 @@ fn largest_l3_ccd_mask() -> Option<usize> {
     Some(best.0)
 }
 
+/// Clears the highest physical core (all SMT siblings) from `ccd_mask` to
+/// leave `victory-submit`'s carved V-Cache core (`cores::carve_last_core`)
+/// strictly free of title threads. Returns `ccd_mask` unchanged if fewer than
+/// 2 physical cores exist in `ccd_mask`.
+fn carve_last_core_from_mask(procs: &[(u8, u8, u8)], ccd_mask: usize) -> usize {
+    let Some(last_core) = procs
+        .iter()
+        .filter(|&&(lp, _, _)| u32::from(lp) < usize::BITS && (ccd_mask & (1usize << lp)) != 0)
+        .map(|&(_, _, core)| core)
+        .max()
+    else {
+        return ccd_mask;
+    };
+    let mut carved = ccd_mask;
+    for &(lp, _, core) in procs {
+        if core == last_core && u32::from(lp) < usize::BITS {
+            carved &= !(1usize << lp);
+        }
+    }
+    if carved != 0 { carved } else { ccd_mask }
+}
+
+/// Whether `victory_gpu::cores` carves the last physical core of the V-Cache
+/// CCD for `victory-submit` (`VcacheAll` / `VcacheSubmit` + submit core alone).
+#[cfg(windows)]
+fn submit_carves_vcache_core() -> bool {
+    let alone = std::env::var_os("VICTORY_SUBMIT_CORE_ALONE").is_none_or(|v| v != "0");
+    if !alone {
+        return false;
+    }
+    !matches!(
+        std::env::var("VICTORY_OFF_TITLE_CCD").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "worker" | "ccd1")
+    )
+}
+
+#[cfg(windows)]
+fn default_title_ccd_mask() -> Option<usize> {
+    let ccd = largest_l3_ccd_mask()?;
+    if submit_carves_vcache_core()
+        && let Some(procs) = group0_processors()
+    {
+        return Some(carve_last_core_from_mask(&procs, ccd));
+    }
+    Some(ccd)
+}
+
 fn parse_title_affinity(spec: Option<&str>, auto_1ccd: Option<usize>) -> TitleAffinity {
     match spec.map(str::trim) {
+        Some("fast") => TitleAffinity::Fast,
         Some("free") => TitleAffinity::Free,
         Some("keep") => TitleAffinity::Keep,
         Some("1ccd") => match auto_1ccd {
@@ -1031,6 +1082,10 @@ fn parse_title_affinity(spec: Option<&str>, auto_1ccd: Option<usize>) -> TitleAf
                 _ => TitleAffinity::Fast,
             }
         }
+        None | Some("") => match auto_1ccd {
+            Some(mask) if mask != 0 => TitleAffinity::Mask(mask),
+            _ => TitleAffinity::Fast,
+        },
         _ => TitleAffinity::Fast,
     }
 }
@@ -1040,10 +1095,9 @@ fn title_affinity() -> TitleAffinity {
     *MODE.get_or_init(|| {
         let env = std::env::var("VICTORY_TITLE_AFFINITY").ok();
         #[cfg(windows)]
-        let auto_1ccd = if env.as_deref().map(str::trim) == Some("1ccd") {
-            largest_l3_ccd_mask()
-        } else {
-            None
+        let auto_1ccd = match env.as_deref().map(str::trim) {
+            None | Some("") | Some("1ccd") => default_title_ccd_mask(),
+            _ => None,
         };
         #[cfg(not(windows))]
         let auto_1ccd = None;

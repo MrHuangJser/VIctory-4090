@@ -45,6 +45,16 @@ fn single_ccd_mask_orders_physical_cores_first_and_wraps() {
     let mapped_13 = remap_mask_wrapped(1 << 13, &order);
     assert_eq!(mapped_13, 1 << 2);
     assert_eq!(mapped_13 & !ccd0, 0);
+
+    // Dual-CCD default carves the last physical core (`C10/C11` on 7900X3D)
+    // for `victory-submit`, yielding `0x3ff`; explicit `fast` stays `Fast`.
+    let carved = carve_last_core_from_mask(&procs, ccd0);
+    assert_eq!(carved, 0x03FF);
+    assert_eq!(parse_title_affinity(None, Some(carved)), TitleAffinity::Mask(0x03FF));
+    assert_eq!(parse_title_affinity(Some("fast"), Some(carved)), TitleAffinity::Fast);
+    let carved_order = order_mask_physical_first(&procs, carved);
+    assert_eq!(carved_order, [0, 2, 4, 6, 8, 1, 3, 5, 7, 9]);
+    assert_eq!(remap_mask_wrapped(1 << 13, &carved_order) & 0x0C00, 0);
 }
 
 /// A title image the host loader never saw is found by an address in it.

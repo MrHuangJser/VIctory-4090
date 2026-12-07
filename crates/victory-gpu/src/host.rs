@@ -9824,9 +9824,11 @@ impl Host {
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
+            let mut step = "allocator.Reset";
             let recorded = unsafe {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
+                    step = "list.Reset";
                     list.Reset(allocator, None)?;
                     #[cfg(feature = "diagnostics")]
                     wbi::probe(&self.device, "card_record_after_reset");
@@ -10081,6 +10083,7 @@ impl Host {
                     crate::cardmeter::end(list, timed);
                     #[cfg(feature = "diagnostics")]
                     wbi::end_standalone(list, wbi_tok, "card_sync");
+                    step = "list.Close";
                     list.Close()?;
                     #[cfg(feature = "diagnostics")]
                     wbi::probe_detail(&self.device, "card_record_after_close", || {
@@ -10092,6 +10095,7 @@ impl Host {
                         wbi::check_removed(&self.device, "before_card_sync");
                         wbi::note_exec(0, wbi_tok.0, "card_sync".to_owned())
                     };
+                    step = "list.cast";
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     #[cfg(feature = "diagnostics")]
                     wbi::check_sync_point(&self.device, &self.queue, "card_sync", Some(sync_exec));
@@ -10099,7 +10103,13 @@ impl Host {
                 })()
             };
             if let Err(e) = recorded {
-                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+                // SAFETY: querying device removal reason on error path only.
+                let removed = unsafe { self.device.GetDeviceRemovedReason() };
+                fail(format_args!(
+                    "host copies in the card's memory could not be brought up to date at {step} (dirty={} own={} removed={removed:?}: {e})",
+                    dirty.len(),
+                    own.is_some()
+                ));
             }
             used.push((false, sync));
         }
@@ -13847,6 +13857,13 @@ impl HostList {
         self.reset_gen.load(Ordering::Relaxed)
     }
 
+    /// Current monotonic token for [`HostList::defer_refresh`] and `filled_held`
+    /// validity (bumped on list reset and every title-memory write).
+    #[inline]
+    pub(crate) fn refresh_gen(&self) -> u64 {
+        self.refresh_gen.load(Ordering::Acquire)
+    }
+
     /// Invalidates the thread-local [`HostList::defer_refresh`] fast-hit cache
     /// whenever `refreshed_last` or `in_list_writes` changes.
     #[inline]
@@ -14797,45 +14814,51 @@ impl HostList {
     /// directly on `filled_held` hits and invokes `use_it` before caching on
     /// misses to eliminate redundant `deferred()` lock acquisitions and COM
     /// `AddRef`/`Release` pairs on repeated and cold table CBVs.
+    /// Returns `None` on allocation failure, `Some(Some((gpu, res_raw)))` when
+    /// the CBV is backed by `deferred.filled_held` (safe to cache for the
+    /// lifetime of the current `refresh_gen`), or `Some(None)` on transient
+    /// unshared scratch.
     pub(crate) fn with_constants_held(
         &self,
         src: *const u8,
         len: u64,
         slot: (usize, u32),
         use_it: impl FnOnce(&ID3D12Resource, u64),
-    ) -> bool {
+    ) -> Option<Option<(u64, usize)>> {
         let key = (src as usize, len as usize);
         let shared = card_steps::stage() > 0 && scratch_shared();
         let aligned = len.max(1).next_multiple_of(256);
         if shared && aligned <= SCRATCH_CHUNK {
             let mut deferred = self.deferred();
             if let Some((buffer, gpu)) = deferred.filled_held.get(&key) {
-                use_it(buffer, *gpu);
-                return true;
+                let res_raw = windows::core::Interface::as_raw(buffer) as usize;
+                let g = *gpu;
+                use_it(buffer, g);
+                return Some(Some((g, res_raw)));
             }
-            let Some((buffer, gpu, at, to)) = self.scratch_alloc_chunk(&self.shared_scratch, aligned) else {
-                return false;
-            };
+            let (buffer, gpu, at, to) = self.scratch_alloc_chunk(&self.shared_scratch, aligned)?;
+            let res_raw = windows::core::Interface::as_raw(&buffer) as usize;
             use_it(&buffer, gpu);
             let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
             deferred
                 .copies
                 .push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
             deferred.filled_held.insert(key, (buffer, gpu));
-            return true;
+            return Some(Some((gpu, res_raw)));
         }
         {
             let deferred = self.deferred();
             if let Some((buffer, gpu)) = deferred.filled_held.get(&key) {
-                use_it(buffer, *gpu);
-                return true;
+                let res_raw = windows::core::Interface::as_raw(buffer) as usize;
+                let g = *gpu;
+                use_it(buffer, g);
+                return Some(Some((g, res_raw)));
             }
         }
         if shared {
-            let Some((buffer, gpu, at, to)) = self.scratch_alloc_from(&self.shared_scratch, len, true) else {
-                return false;
-            };
+            let (buffer, gpu, at, to) = self.scratch_alloc_from(&self.shared_scratch, len, true)?;
             let buffer = buffer.expect("need_buffer");
+            let res_raw = windows::core::Interface::as_raw(&buffer) as usize;
             use_it(&buffer, gpu);
             let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
             let mut deferred = self.deferred();
@@ -14843,14 +14866,12 @@ impl HostList {
                 .copies
                 .push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
             deferred.filled_held.insert(key, (buffer, gpu));
-            return true;
+            return Some(Some((gpu, res_raw)));
         }
-        let Some((buffer, gpu, to)) = self.scratch_held(len) else {
-            return false;
-        };
+        let (buffer, gpu, to) = self.scratch_held(len)?;
         use_it(&buffer, gpu);
         self.defer_constants(to, src, len as usize, slot);
-        true
+        Some(None)
     }
 
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
@@ -14890,14 +14911,14 @@ impl HostList {
             hi: usize,
         }
         thread_local! {
-            static DEFER_REFRESH_TLS: [std::cell::Cell<RefreshCacheEntry>; 16] =
-                const { [const { std::cell::Cell::new(RefreshCacheEntry { list: 0, epoch: 0, shadow: 0, lo: 0, hi: 0 }) }; 16] };
+            static DEFER_REFRESH_TLS: [std::cell::Cell<RefreshCacheEntry>; 64] =
+                const { [const { std::cell::Cell::new(RefreshCacheEntry { list: 0, epoch: 0, shadow: 0, lo: 0, hi: 0 }) }; 64] };
         }
         let ptr = std::sync::Arc::as_ptr(shadow) as usize;
         let end = address.saturating_add(len);
         let list_ptr = std::ptr::from_ref(self) as usize;
         let rgen = self.refresh_gen.load(Ordering::Acquire);
-        let slot = (ptr >> 6) & 15;
+        let slot = ((ptr >> 6) ^ (ptr >> 12)) & 63;
         let tls_hit = DEFER_REFRESH_TLS.with(|arr| {
             let e = arr[slot].get();
             e.list == list_ptr && e.epoch == rgen && e.shadow == ptr && address >= e.lo && end <= e.hi

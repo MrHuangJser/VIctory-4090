@@ -4818,6 +4818,12 @@ impl Shadow {
         })
     }
 
+    /// Whether this shadow is a loose window (rather than a placed/committed buffer).
+    #[inline]
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     /// The bytes of the host buffer.
     pub(crate) fn width(&self) -> u64 {
         self.desc_info().0
@@ -8211,8 +8217,18 @@ fn snap_loose_find(
 }
 
 #[inline]
+pub(crate) fn buf_generation() -> u64 {
+    load_changed(&BUFFERS_CHANGED)
+}
+
+#[inline]
+pub(crate) fn loose_generation() -> u64 {
+    load_changed(&LOOSE_CHANGED)
+}
+
+#[inline]
 pub(crate) fn generations() -> (u64, u64) {
-    (load_changed(&BUFFERS_CHANGED), load_changed(&LOOSE_CHANGED))
+    (buf_generation(), loose_generation())
 }
 
 #[inline]

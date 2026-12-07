@@ -2004,10 +2004,47 @@ Auditing every `shadow.card` / `cards()` / `carded()` branch across `crates/vict
   - `VICTORY_OFF_TITLE_CCD=vcache` (`b152`): regressed `28.73 -> 27.41 FPS`; kept `vcache_all`.
   - Cross-thread 4×64 sharded `GlobalPlacedBufCache` (`b155`): regressed `list::thin` `150 -> 188.7 ms` (`+38 ms`) from cross-core cache-line bouncing; reverted cleanly.
   - `VICTORY_THIN_THREADS=6` (`b156`): regressed `29.31 -> 29.23 FPS` (`2nd=27.44` vs `28.87`, `submit=20.04` vs `19.64 ms`); kept default `8`.
+  - `VICTORY_FAST_FLOAT=508` (`188 | FMAD(64) | SAFE_DOMAIN(256)`, `b160-ff508`, 4,644 warmed PSOs): **permanently ruled out** — even with integer `scrub_nan` and `v_sqrt`-only `SAFE_DOMAIN`, `FMAD(64)` still produced visible dark NaN blotches live AND regressed performance (`28.01 -> 25.80 FPS`, `gpu_busy 22.14 -> 23.13 ms`, `cpu_submit 21.12 -> 22.81 ms`, `mem_peak 27,358 -> 28,280 MB`); NVIDIA NVVM already contracts safe `fmul+fadd` into `FFMA` under spotless `DEFAULT_PROD = 188`.
 
 ### 3. Verification
 - `VICTORY_D3D12_DEBUG=1 cargo test -p victory-gpu --lib --locked -- card_compare`: **3 passed, 0 failed, 0 D3D12 debug errors**.
 - `cargo test -p victory-gpu --lib --locked -- cores descriptor::slots descriptor::host`: **94 passed, 0 failed**.
 - `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
 - `cargo test -p victory-gpu --lib --locked -- cores descriptor::slots descriptor::host card_compare`: **97 passed, 0 failed**.
+- `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
+---
+
+## 2026-12-07 — Wave 1 CPU & Dual-CCD Scheduling Milestone (`30.57 FPS`, `27,581 MB` Commit Peak)
+
+### 1. Root-Cause Findings (`b161-prof`, `b163-gpu-pipeprof`, `b166-aff3ff-barstat`)
+- **Dual-CCD `TitleAffinity::Fast` core collision on 6+6 Ryzen 7900X3D**: With `VICTORY_TITLE_AFFINITY` unset, `TitleAffinity::Fast` maps `0..23` as identity when all logical CPUs report `EfficiencyClass == 0`, overriding `SetProcessDefaultCpuSets(0x3ff)`. That packed the title's `HIGHEST` workers (`0..7`) onto 4 physical CCD0 cores with SMT contention and pinned its `TIME_CRITICAL` CPU-13 thread straight onto 97%-saturated CCD1 (`LP 13`), starving `victory-list-*` and causing `lane_wait_empty = 4.5 ms` + `card idle = 12.6 ms`.
+- **Per-list overhead in `list::thin` (`b161-prof`)**: `bind_tables` (`102–122 ms` profiled across 8 threads) and `bind_roots` (`19–22 ms`) dominated CCD1 thread time; `SharedRootSlot` was invalidating placed-buffer root SRVs on `LOOSE_CHANGED` and updating `last_used_frame` on every frame boundary across all 8 cores, while `DEFER_REFRESH_TLS` (16 slots) and `TLS_SLAB` (1024 slots) suffered avoidable misses/refills.
+
+### 2. Implemented Changes
+- **Dual-CCD default title affinity excluding carved submit core (`crates/victory-hle/src/modules/kernel.rs`, `tests/unit/modules/kernel.rs`)**:
+  - Added `carve_last_core_from_mask()` and `default_title_ccd_mask()`: on multi-CCD CPUs (detected via L3 cache topology), both unset `VICTORY_TITLE_AFFINITY` and `"1ccd"` now default to the largest-L3 V-Cache CCD mask minus `victory-submit`'s carved last physical core (`0x3ff` on 6+6 Ryzen 7900X3D, `0x3fff` on 8+8 7950X3D/9950X3D) in physical-core-first order (`[0,2,4,6,8,1,3,5,7,9]`), while explicit `"fast"`, `"free"`, `"keep"`, and `"mask:<hex>"` overrides stay intact.
+- **CPU Opt #3 (`crates/victory-gpu/src/{draw,host,shadow,descriptor/host,host/recorder}.rs`)**:
+  - Added `Shadow::is_window()`, `buf_generation()`, `loose_generation()`, and `SharedRootSlot::is_window` so placed-buffer root SRVs skip `LOOSE_CHANGED` invalidations and `note_loose_root_use`, and quantized `SharedRootSlot::last_used_frame` stores to 4-frame intervals.
+  - Added 2-slot/side `RootConstCache` deduplicating `Set*Root32BitConstants`, raised `TLS_SLAB` `1024 -> 4096`, expanded `DEFER_REFRESH_TLS` `16 -> 64` slots, added `HostList::refresh_gen()` + per-list `list_cbv_cache` wired to lock-free `FreshTableSession::constant_cached_at`, lowered `gpu_record` `encoder_thread` priority to `THREAD_PRIORITY_BELOW_NORMAL` (without CCD1 pinning), and added error-step context to `Host::card_record`.
+
+### 3. Controlled Benchmarks & Rejected Experiments (Open-Road Roadside + 360° Orbit, 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, direct GPU NVENC compressed via `libx265 crf24` before offline QA)
+| Run | Change | `fps_avg` (`1st` / `2nd`) | `cpu_submit` | `gpu_busy` | `mem_peak` | Visual QA / Errors |
+|---|---|---|---:|---:|---:|---|
+| `b159-gpu-multi` | Baseline (`7e4a8293`) | `28.01` (`29.34` / `26.69`) | `21.12 ms` | `22.14 ms` | `27,358 MB` | `canopy_ge_10=0`, spotless, `0` errors |
+| `b162-cpu-opt3` | CPU Opt #3 (with bad recorder CCD1 pin) | `27.59` (thin `2.38 µs/call` vs `2.49`) | `21.91 ms` | `23.14 ms` | `~27.8 GB` | Spotless, `0` errors |
+| `b165-opt3-nocm` | Clean CPU Opt #3 + `VICTORY_CARD_METER=0` | `27.84` (thin `2.37 µs/call`, card clock ~67%) | `21.32 ms` | — | `28,123 MB` | `canopy_ge_10=0`, spotless, `0` errors |
+| `b166-aff3ff-barstat` | + `VICTORY_TITLE_AFFINITY=mask:0x3ff` + `BARRIER_STATS=1` | `28.49` (`31.89` / `25.30`, max `34.1`, card clock `81–86%`) | `24.74 ms` (`barstat`) | `25.55 ms` | `28,038 MB` | Spotless (`barstat` overhead only), `0` errors |
+| **`b169-wave1-solid`** | **CPU Opt #3 + built-in dual-CCD `0x3ff` default** | **`30.57`** (`32.49` / `28.65`, max **`34.9`**, `1,063` frames) | `22.74 ms` | `23.17 ms` (`title 19.3–21.5`) | **`27,581 MB`** (`vram 15,661`) | `unique=1515`, `canopy_ge_10=0`, spotless, `0` errors |
+
+- **Rejected experiments (reverted)**:
+  - `VICTORY_GUARD_HOT_DIFF=50` (`b164-hotdiff50`): resting diff-guarded blocks caused every-frame rescans that regressed `fps_avg` (`26.27`), `refreshes_ms` (`9.97 -> 11.09 ms`), `card_sync` (`1.19 -> 1.25 ms`), and `card_compare` (`0.57 -> 0.64 ms`).
+  - `encoder_thread` CCD1 pinning (`b162`): added contention on 6-core CCD1; kept `THREAD_PRIORITY_BELOW_NORMAL` only.
+  - `VICTORY_CARD_METER=0` (`b165-opt3-nocm`): list-level timestamps cost `<0.2 ms` (vs `+13.5 ms` for `CARD_METER_PIPELINES=1` in `b163`), so kept default telemetry intact.
+  - `b167`/`b168` speculative Wave 1B bundle (`GUARD_SHARDS=1024`, un-swept `SharedRootSlot.evicted`, `frame >> 7`, `placed_content`, `ReadyQueues`, lock-free `cardmeter` handles, `left_open` fast-path, `take_landed_into` word clear): inflated RAM/VRAM `+1.6/+1.4 GB` (`29,635 MB`), slowed `list::thin` (`2.37 -> 2.50 µs/call`), and introduced marina-entry instability (`2/3` crashes); fully reverted to spotless `b169-wave1-solid`.
+
+### 4. Verification
+- `cargo clippy -p victory-hle -p victory-gpu --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo test -p victory-hle --lib --locked -- kernel`: **18 passed, 0 failed**.
+- `cargo test -p victory-gpu --lib --locked -- cardmeter descriptor::host draw::tests host::tests list::thin watch::tests`: **164 passed, 0 failed**.
 - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.

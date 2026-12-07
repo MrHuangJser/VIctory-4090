@@ -582,6 +582,15 @@ fn encoder_thread(
     fps: u32,
     dropped: Arc<AtomicU64>,
 ) {
+    // Lower priority only (do not pin to CCD1, which is heavily saturated by
+    // `victory-list-*` and `victory-wide` on 6+6 dual-CCD CPUs).
+    // SAFETY: lowering only the current background recorder thread's scheduling priority.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+        );
+    }
     // SAFETY: creating a private auto-reset Win32 event owned by this thread.
     let event: HANDLE = unsafe { CreateEventW(None, false, false, None).unwrap_or_default() };
     let mut pipe: Option<FfmpegPipe> = None;

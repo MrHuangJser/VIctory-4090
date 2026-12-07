@@ -862,6 +862,31 @@ impl Default for RootCache {
     }
 }
 
+/// Per-side last-bound root-32bit-constant payloads (up to 2 distinct root
+/// parameters per side, covering VS+PS / MS+PS graphics pipelines and compute
+/// pipelines without clobbering across stages), avoiding redundant
+/// `Set*Root32BitConstants` COM calls when consecutive draws emit identical
+/// `user_data` words.
+#[derive(Clone, Copy)]
+struct RootConstSlot {
+    param: u32,
+    len: u32,
+    vals: [u32; 64],
+}
+
+impl Default for RootConstSlot {
+    fn default() -> Self {
+        Self {
+            param: 0,
+            len: 0,
+            vals: [0; 64],
+        }
+    }
+}
+
+#[derive(Default)]
+struct RootConstCache([[RootConstSlot; 2]; 2]);
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -949,6 +974,7 @@ pub(crate) struct State {
     host_root_va_mask: [u64; 2],
     host_root_table: RootCache,
     host_root_table_mask: [u64; 2],
+    host_root_consts: RootConstCache,
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     host_topology: Option<u32>,
@@ -991,6 +1017,15 @@ pub(crate) struct State {
         (u32, u64),
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
+    /// Per-list lock-free cache of shared CBV scratch `(src_addr, size) -> (gpu, res_raw)`
+    /// already entered into `HostList::deferred.filled_held`, keyed by
+    /// `list_cbv_gen == list.refresh_gen()`.
+    list_cbv_cache: std::collections::HashMap<
+        (u64, u32),
+        (u64, usize),
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    list_cbv_gen: u64,
     /// Host PSO raw pointers already bound and kept on this list since the last
     /// `reset()` / `list::cut`, keyed by `bound_psos_gen == list.reset_gen()`,
     /// eliding repeat `HostList::bind_pipeline` mutex acquisitions.
@@ -1119,7 +1154,7 @@ impl State {
         let id = host.id();
         #[cfg(not(test))]
         if crate::descriptor::host::defer_table_batch_active() {
-            const TLS_SLAB: u32 = 1024;
+            const TLS_SLAB: u32 = 4096;
             let got = TLS_DYNAMIC_SLAB.with(|cell| {
                 let mut slab = cell.borrow_mut();
                 if let Some((h, hid, next, rem)) = &mut slab.0
@@ -2219,6 +2254,8 @@ impl State {
         self.shared_root_ready.clear();
         self.bound_psos.clear();
         self.bound_psos_gen = 0;
+        self.list_cbv_cache.clear();
+        self.list_cbv_gen = 0;
         self.root_uav_slots.clear();
         self.root_view_cache.clear();
         self.bound_view_heap = None;
@@ -2272,6 +2309,8 @@ impl State {
         self.host_roots[i] = 0;
         self.host_root_va_mask[i] = 0;
         self.host_root_table_mask[i] = 0;
+        self.host_root_consts.0[i][0].len = 0;
+        self.host_root_consts.0[i][1].len = 0;
     }
 
     #[inline]
@@ -2279,6 +2318,10 @@ impl State {
         self.host_roots = [0; 2];
         self.host_root_va_mask = [0; 2];
         self.host_root_table_mask = [0; 2];
+        for side in &mut self.host_root_consts.0 {
+            side[0].len = 0;
+            side[1].len = 0;
+        }
     }
 
     #[inline]
@@ -3186,6 +3229,8 @@ impl State {
             self.host_roots[side] = root;
             self.host_root_va_mask[side] = 0;
             self.host_root_table_mask[side] = 0;
+            self.host_root_consts.0[side][0].len = 0;
+            self.host_root_consts.0[side][1].len = 0;
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -3309,12 +3354,39 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                let side = usize::from(compute);
+                let len = dwords as usize;
+                let slots = &mut self.host_root_consts.0[side];
+                let hit = len <= 64
+                    && slots.iter().any(|s| {
+                        s.len == dwords && s.param == param && s.vals[..len] == *values
+                    });
+                if !hit {
+                    if len <= 64 {
+                        let dst = if slots[0].len == 0 || slots[0].param == param {
+                            &mut slots[0]
+                        } else if slots[1].len == 0 || slots[1].param == param {
+                            &mut slots[1]
+                        } else {
+                            &mut slots[0]
+                        };
+                        dst.param = param;
+                        dst.len = dwords;
+                        dst.vals[..len].copy_from_slice(values);
                     } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        for s in slots.iter_mut() {
+                            if s.param == param {
+                                s.len = 0;
+                            }
+                        }
+                    }
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -7173,8 +7245,21 @@ impl State {
                                 }
                                 continue;
                             }
+                            let cur_rgen = list.refresh_gen();
+                            if self.list_cbv_gen != cur_rgen {
+                                self.list_cbv_cache.clear();
+                                self.list_cbv_gen = cur_rgen;
+                            }
+                            if let Some(&(gpu, res_raw)) = self.list_cbv_cache.get(&(address, size))
+                                && session.constant_cached_at(index, gpu, size, res_raw)
+                            {
+                                if let Some(t) = slot_t {
+                                    other_ns += t.elapsed().as_nanos() as u64;
+                                }
+                                continue;
+                            }
                             let slot_id = (std::ptr::from_ref(heap) as usize, index);
-                            if !list.with_constants_held(
+                            match list.with_constants_held(
                                 address as *const u8,
                                 u64::from(size),
                                 slot_id,
@@ -7182,7 +7267,11 @@ impl State {
                                     session.constant_at(index, buffer, gpu, size, &mut retired);
                                 },
                             ) {
-                                session.make_null(index, &mut retired);
+                                Some(Some(cached)) => {
+                                    self.list_cbv_cache.insert((address, size), cached);
+                                }
+                                Some(None) => {}
+                                None => session.make_null(index, &mut retired),
                             }
                         }
                         Some(view) => {

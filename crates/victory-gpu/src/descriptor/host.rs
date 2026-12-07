@@ -229,6 +229,7 @@ const SHARED_ROOT_IDLE_FRAMES: u64 = 16;
 
 struct SharedRootSlot {
     slot: u32,
+    is_window: bool,
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     bgen: std::sync::atomic::AtomicU64,
     lgen: std::sync::atomic::AtomicU64,
@@ -5936,9 +5937,12 @@ impl HostHeap {
         let shared = &self.shared_root_srvs;
         let cur_frame = crate::frame::current();
         let evict_gen = shared.evict_gen.load(Acquire);
-        let (cur_bgen, cur_lgen) = crate::shadow::generations();
+        let cur_bgen = crate::shadow::buf_generation();
 
         // 1. Lock-free thread-local fast path (zero mutex, zero Arc clone/drop).
+        // Placed-buffer shadows (`!is_window`) take precedence over `LOOSE`, so
+        // they never invalidate on `LOOSE_CHANGED` bumps and never need
+        // `note_loose_root_use`.
         enum TlsState<T> {
             Hit(T),
             Revalidate(std::sync::Arc<SharedRootSlot>),
@@ -5956,11 +5960,15 @@ impl HostHeap {
             let Some(entry) = tls.map.get(&key) else {
                 return TlsState::Miss;
             };
-            if entry.bgen.load(Relaxed) == cur_bgen && entry.lgen.load(Relaxed) == cur_lgen {
-                if entry.last_used_frame.load(Relaxed) != cur_frame {
+            let gen_ok = entry.bgen.load(Relaxed) == cur_bgen
+                && (!entry.is_window || entry.lgen.load(Relaxed) == crate::shadow::loose_generation());
+            if gen_ok {
+                if entry.last_used_frame.load(Relaxed).saturating_add(4) <= cur_frame {
                     entry.last_used_frame.store(cur_frame, Relaxed);
                 }
-                crate::shadow::note_loose_root_use(&entry.shadow, a);
+                if entry.is_window {
+                    crate::shadow::note_loose_root_use(&entry.shadow, a);
+                }
                 let res = f_opt.take().expect("consumed once")(entry.slot, Some(&entry.shadow));
                 TlsState::Hit(res)
             } else {
@@ -5974,11 +5982,13 @@ impl HostHeap {
                 if let Some(s) = crate::shadow::find(a, 1) {
                     if s.id() == entry.shadow.id() {
                         entry.bgen.store(chk_bgen, Relaxed);
-                        entry.lgen.store(chk_lgen, Relaxed);
-                        if entry.last_used_frame.load(Relaxed) != cur_frame {
+                        if entry.is_window {
+                            entry.lgen.store(chk_lgen, Relaxed);
+                            crate::shadow::note_loose_root_use(&entry.shadow, a);
+                        }
+                        if entry.last_used_frame.load(Relaxed).saturating_add(4) <= cur_frame {
                             entry.last_used_frame.store(cur_frame, Relaxed);
                         }
-                        crate::shadow::note_loose_root_use(&entry.shadow, a);
                         return Some(f_opt.take().expect("consumed once")(entry.slot, Some(&entry.shadow)));
                     }
                     Some((chk_bgen, chk_lgen, Some(s)))
@@ -5999,7 +6009,7 @@ impl HostHeap {
             };
             if let Some(entry) = shared_hit {
                 let valid = if entry.bgen.load(Relaxed) == cur_bgen
-                    && entry.lgen.load(Relaxed) == cur_lgen
+                    && (!entry.is_window || entry.lgen.load(Relaxed) == crate::shadow::loose_generation())
                 {
                     true
                 } else {
@@ -6008,17 +6018,21 @@ impl HostHeap {
                         && s.id() == entry.shadow.id()
                     {
                         entry.bgen.store(chk_bgen, Relaxed);
-                        entry.lgen.store(chk_lgen, Relaxed);
+                        if entry.is_window {
+                            entry.lgen.store(chk_lgen, Relaxed);
+                        }
                         true
                     } else {
                         false
                     }
                 };
                 if valid {
-                    if entry.last_used_frame.load(Relaxed) != cur_frame {
+                    if entry.last_used_frame.load(Relaxed).saturating_add(4) <= cur_frame {
                         entry.last_used_frame.store(cur_frame, Relaxed);
                     }
-                    crate::shadow::note_loose_root_use(&entry.shadow, a);
+                    if entry.is_window {
+                        crate::shadow::note_loose_root_use(&entry.shadow, a);
+                    }
                     let res = f(entry.slot, Some(&entry.shadow));
                     let cur_ev = shared.evict_gen.load(Acquire);
                     TLS_SHARED_ROOT_SRVS.with(|cell| {
@@ -6075,8 +6089,10 @@ impl HostHeap {
             let null_slot = self.shared_null_raw_slot()?;
             return Some(f(null_slot, Some(&shadow)));
         }
+        let is_window = shadow.is_window();
         let candidate = std::sync::Arc::new(SharedRootSlot {
             slot,
+            is_window,
             shadow,
             bgen: std::sync::atomic::AtomicU64::new(find_bgen),
             lgen: std::sync::atomic::AtomicU64::new(find_lgen),
@@ -10931,6 +10947,47 @@ impl FreshTableSession<'_, '_> {
             return ListedOutcome::Empty;
         };
         outcome
+    }
+
+    /// Lock-free repeat-CBV fast path: stages an already-built & already-pinned
+    /// CBV descriptor from `views.cbv_made` without touching `HostList::deferred()`
+    /// or `ID3D12Resource`. Returns `false` if not cached/pinned so the caller
+    /// falls back to `list.with_constants_held(...)` + `constant_at(...)`.
+    #[inline]
+    pub(crate) fn constant_cached_at(
+        &mut self,
+        index: u32,
+        gpu: u64,
+        size: u32,
+        res_raw: usize,
+    ) -> bool {
+        if self.batch.device.is_none() || self.batch.stage.is_none() || index < self.batch.host.count {
+            return false;
+        }
+        let Some(views) = self.views.as_ref() else {
+            return false;
+        };
+        let bytes = constant_bytes(size);
+        let cur_pin = (self.batch.host.id << 32) | (self.batch.frame & 0xFFFF_FFFF);
+        let Some(&(slot, prev_res, pinned)) = views.cbv_made.get(&(gpu, bytes)) else {
+            return false;
+        };
+        if prev_res != res_raw || pinned != cur_pin {
+            return false;
+        }
+        let h = views.cbv_slot(slot);
+        self.pending.push_src(self.batch.host, self.batch.device, index, h);
+        if self.batch.write_strides {
+            self.batch.host.write_stride(
+                index,
+                if bytes > 0 {
+                    victory_shader::emit::VIEW_CONSTANT
+                } else {
+                    0
+                },
+            );
+        }
+        true
     }
 
     #[inline]
