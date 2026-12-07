@@ -459,19 +459,22 @@ pub(super) fn cut_for_intra_raw(runs: &[&HostList]) -> Option<usize> {
             });
             let hit = coming_hit
                 || if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
-                summary.spans.iter().any(|(shadow, from, to, ..)| {
-                    if *to <= min_w || *from >= max_w {
-                        return false;
-                    }
-                    let (r_start, r_len) = shadow.span();
-                    let lo = (*from).max(r_start as usize);
-                    let hi = (*to).min((r_start + r_len) as usize);
-                    if lo >= hi {
-                        return false;
-                    }
-                    let r_ptr = Arc::as_ptr(shadow) as usize;
-                    written.iter().any(|&(w_ptr, a, b)| (w_ptr == 0 || w_ptr != r_ptr) && a < hi && b > lo)
-                })
+                let (sb_min, sb_max) = summary.span_bounds;
+                sb_max > min_w
+                    && sb_min < max_w
+                    && summary.spans.iter().any(|(shadow, from, to, ..)| {
+                        if *to <= min_w || *from >= max_w {
+                            return false;
+                        }
+                        let (r_start, r_len) = shadow.span();
+                        let lo = (*from).max(r_start as usize);
+                        let hi = (*to).min((r_start + r_len) as usize);
+                        if lo >= hi {
+                            return false;
+                        }
+                        let r_ptr = Arc::as_ptr(shadow) as usize;
+                        written.iter().any(|&(w_ptr, a, b)| (w_ptr == 0 || w_ptr != r_ptr) && a < hi && b > lo)
+                    })
             } else {
                 def.copies.iter().any(|step| match step {
                     Step::Refresh(shadow, at, len) if *len > 0 => {
@@ -492,13 +495,22 @@ pub(super) fn cut_for_intra_raw(runs: &[&HostList]) -> Option<usize> {
                 return Some(idx);
             }
         }
-        // Record this list's writes for subsequent lists.
+        // Record this list's writes for subsequent lists, coalescing
+        // overlapping ranges of the same writer to keep `written` compact.
         let mut push_w = |w_ptr: usize, lo: usize, hi: usize| {
-            if lo < hi {
-                min_w = min_w.min(lo);
-                max_w = max_w.max(hi);
-                written.push((w_ptr, lo, hi));
+            if lo >= hi {
+                return;
             }
+            min_w = min_w.min(lo);
+            max_w = max_w.max(hi);
+            for entry in &mut written {
+                if entry.0 == w_ptr && entry.1 <= hi && lo <= entry.2 {
+                    entry.1 = entry.1.min(lo);
+                    entry.2 = entry.2.max(hi);
+                    return;
+                }
+            }
+            written.push((w_ptr, lo, hi));
         };
         for &(at, _, bytes) in &def.writes {
             if bytes > 0 {
@@ -515,12 +527,14 @@ pub(super) fn cut_for_intra_raw(runs: &[&HostList]) -> Option<usize> {
             let (lo, hi) = tb.range();
             push_w(0, lo, hi);
         }
-        let skip_copies = def
-            .summary
-            .as_ref()
-            .filter(|s| s.copies_len == def.copies.len())
-            .is_some_and(|s| s.gpu_writes.is_empty() && !s.has_placed);
-        if !skip_copies {
+        if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
+            for &(w_ptr, lo, hi) in &summary.gpu_write_ranges {
+                push_w(w_ptr, lo, hi);
+            }
+            for &(lo, hi) in &summary.placed_write_ranges {
+                push_w(0, lo, hi);
+            }
+        } else {
             for step in &def.copies {
                 match step {
                     Step::GpuWrite(shadow, at, len) if *len > 0 => {
@@ -899,11 +913,14 @@ pub(super) fn record_same_list_sync(
                 unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
             }
         };
+        let exact_acc = super::place::narrow_access();
+        let sync_all = if exact_acc { super::place::BUF_SYNC_ALL } else { D3D12_BARRIER_SYNC_ALL };
+        let sync_writers = if exact_acc { super::place::BUF_SYNC_WRITERS } else { D3D12_BARRIER_SYNC_ALL };
         let mut pre: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(unique_writers.len() + 1);
         for &w_res in &unique_writers {
             pre.push(make_barrier(
                 w_res,
-                D3D12_BARRIER_SYNC_ALL,
+                sync_writers,
                 D3D12_BARRIER_SYNC_COPY,
                 D3D12_BARRIER_ACCESS_COMMON,
                 D3D12_BARRIER_ACCESS_COPY_SOURCE,
@@ -911,7 +928,7 @@ pub(super) fn record_same_list_sync(
         }
         pre.push(make_barrier(
             &reader.buffer,
-            D3D12_BARRIER_SYNC_ALL,
+            sync_all,
             D3D12_BARRIER_SYNC_COPY,
             D3D12_BARRIER_ACCESS_COMMON,
             D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -935,11 +952,16 @@ pub(super) fn record_same_list_sync(
         }
         drop_barriers(&mut pre);
 
+        let (war_ab, war_aa) = if exact_acc {
+            (D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS)
+        } else {
+            (D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON)
+        };
         let mut post: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(unique_writers.len() + 1);
         post.push(make_barrier(
             &reader.buffer,
             D3D12_BARRIER_SYNC_COPY,
-            D3D12_BARRIER_SYNC_ALL,
+            sync_all,
             D3D12_BARRIER_ACCESS_COPY_DEST,
             D3D12_BARRIER_ACCESS_COMMON,
         ));
@@ -947,9 +969,9 @@ pub(super) fn record_same_list_sync(
             post.push(make_barrier(
                 w_res,
                 D3D12_BARRIER_SYNC_COPY,
-                D3D12_BARRIER_SYNC_ALL,
-                D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                D3D12_BARRIER_ACCESS_COMMON,
+                sync_writers,
+                war_ab,
+                war_aa,
             ));
         }
         let post_group = [D3D12_BARRIER_GROUP {

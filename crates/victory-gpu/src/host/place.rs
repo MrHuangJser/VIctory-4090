@@ -188,6 +188,27 @@ pub(super) fn log_narrow(frames: f64) {
     }
 }
 
+/// Buffer-only Enhanced Barrier sync masks: shadow buffers are never render
+/// targets or depth stencils, so avoiding `D3D12_BARRIER_SYNC_ALL` keeps
+/// ROP/RTV/DSV pipelines running across buffer copies, uploads, and barriers.
+/// Excludes `CLEAR_UNORDERED_ACCESS_VIEW` and `COPY_RAYTRACING_ACCELERATION_STRUCTURE`
+/// which D3D12 forbids pairing with `D3D12_BARRIER_ACCESS_COMMON` on buffer barriers.
+pub(crate) const BUF_SYNC_ALL: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+    D3D12_BARRIER_SYNC_ALL_SHADING.0
+        | D3D12_BARRIER_SYNC_COPY.0
+        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+        | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0,
+);
+
+/// Buffer-only sync mask covering stages that can write a shadow buffer.
+pub(crate) const BUF_SYNC_WRITERS: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+    D3D12_BARRIER_SYNC_ALL_SHADING.0
+        | D3D12_BARRIER_SYNC_COPY.0
+        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
+);
+
 /// Whether the host D3D12 device supports Enhanced Barriers (`Options12`).
 pub(crate) fn enhanced_barriers(host: &Host) -> bool {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
@@ -466,18 +487,9 @@ impl HostList {
         // running across the ~110 placed buffer copies per frame. Use
         // `ACCESS_COMMON` for the multi-use buffer side (combining multiple
         // write bits on a single `D3D12_BUFFER_BARRIER` is invalid per D3D12).
-        let buf_sync_all = D3D12_BARRIER_SYNC_ALL_SHADING
-            | D3D12_BARRIER_SYNC_COPY
-            | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
-            | D3D12_BARRIER_SYNC_INDEX_INPUT
-            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-            | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO;
-        let buf_sync_writers = D3D12_BARRIER_SYNC_ALL_SHADING
-            | D3D12_BARRIER_SYNC_COPY
-            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
         let exact_acc = narrow_access();
-        let pre_sync = if exact_acc { buf_sync_all } else { D3D12_BARRIER_SYNC_ALL };
-        let pre_src_sync = if exact_acc { buf_sync_writers } else { D3D12_BARRIER_SYNC_ALL };
+        let pre_sync = if exact_acc { BUF_SYNC_ALL } else { D3D12_BARRIER_SYNC_ALL };
+        let pre_src_sync = if exact_acc { BUF_SYNC_WRITERS } else { D3D12_BARRIER_SYNC_ALL };
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
         if narrow {
@@ -590,12 +602,17 @@ impl HostList {
             if let Some(from) = &own
                 && from.buffer.as_raw() != to.buffer.as_raw()
             {
+                let (war_ab, war_aa) = if exact_acc {
+                    (D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS)
+                } else {
+                    (D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON)
+                };
                 post.push(buf_barrier(
                     &from.buffer,
                     D3D12_BARRIER_SYNC_COPY,
                     pre_src_sync,
-                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                    D3D12_BARRIER_ACCESS_COMMON,
+                    war_ab,
+                    war_aa,
                 ));
             }
             // SAFETY: an open list; live destination (and source) buffers.
@@ -784,12 +801,14 @@ impl HostList {
         from.refresh(self, src as u64, len as u64);
         STATS[3].fetch_add(1, Ordering::Relaxed);
         let narrow = narrow_place() && enhanced_barriers(host);
+        let exact_acc = narrow_access();
+        let src_sync = if exact_acc { BUF_SYNC_WRITERS } else { D3D12_BARRIER_SYNC_ALL };
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
             if narrow {
                 let mut pre = [buf_barrier(
                     &from.buffer,
-                    D3D12_BARRIER_SYNC_ALL,
+                    src_sync,
                     D3D12_BARRIER_SYNC_COPY,
                     D3D12_BARRIER_ACCESS_COMMON,
                     D3D12_BARRIER_ACCESS_COPY_SOURCE,
@@ -800,6 +819,11 @@ impl HostList {
                     wait_for_all(host, &self.list);
                 }
                 self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+                let (war_ab, war_aa) = if exact_acc {
+                    (D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS)
+                } else {
+                    (D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON)
+                };
                 let mut post = [
                     buf_barrier(
                         &between,
@@ -812,9 +836,9 @@ impl HostList {
                     buf_barrier(
                         &from.buffer,
                         D3D12_BARRIER_SYNC_COPY,
-                        D3D12_BARRIER_SYNC_ALL,
-                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                        D3D12_BARRIER_ACCESS_COMMON,
+                        src_sync,
+                        war_ab,
+                        war_aa,
                     ),
                 ];
                 let ok = buffer_barriers(&self.list, &post);

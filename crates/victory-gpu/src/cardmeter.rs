@@ -24,26 +24,38 @@
 //! queries and a resolve a list. The frame-rate line is followed by the
 //! per-kind totals ([`line`]).
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 /// What a timed list is.
+#[repr(u8)]
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     /// Ours: changed bytes go up to copies in the card's memory and their
     /// pieces are hashed again (`Host::card_before`).
-    Sync,
+    Sync = 0,
     /// Ours: the compare of the pieces a submission's shaders may have
     /// written, and the fetch of the flagged ones inside the flight.
-    Check,
+    Check = 1,
     /// Every other host list: the title's own, our present copies.
-    Lists,
+    Lists = 2,
     /// Inside one of those: from where a pipeline is bound to where the
     /// next one is, or the list ends ([`begin_named`]).
-    Pipeline,
+    Pipeline = 3,
+}
+
+impl Kind {
+    fn from_u8(v: u8) -> Kind {
+        match v {
+            0 => Kind::Sync,
+            1 => Kind::Check,
+            2 => Kind::Lists,
+            _ => Kind::Pipeline,
+        }
+    }
 }
 
 /// Since the last frame-rate line: microseconds and lists of ours that bring
@@ -53,8 +65,8 @@ static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Pairs of timestamps in the ring.
 const PAIRS: u32 = 32768;
-/// A pair is read this long after it was recorded.
-const AFTER: std::time::Duration = std::time::Duration::from_millis(1000);
+/// A pair is read this long after it was recorded (ms).
+const AFTER_MS: u64 = 1000;
 
 /// A pair being recorded: its place in the ring, or none.
 #[derive(Clone, Copy)]
@@ -71,16 +83,40 @@ impl Span {
     }
 }
 
-struct Meter {
+/// Immutable GPU timestamp query heap & read-back buffer shared lock-free across
+/// every `victory-list-*`, `victory-send`, and `victory-check` thread.
+struct QueryResources {
     heap: ID3D12QueryHeap,
     back: ID3D12Resource,
     /// The read-back buffer's bytes, mapped for good.
     mapped: usize,
     /// Ticks a second of the queue's clock.
     frequency: u64,
-    next: u32,
-    /// Pairs recorded and not read yet: place, kind, when recorded.
-    pending: std::collections::VecDeque<(u32, Kind, std::time::Instant)>,
+    /// Epoch for lock-free millisecond timestamps per slot.
+    epoch: std::time::Instant,
+    /// Per-slot lock-free metadata ring indexed by `seq % PAIRS`.
+    slots: Box<[Slot]>,
+}
+
+struct Slot {
+    /// `0 = free`, `1 = recorded` (published with `Release` after `kind`/`recorded_ms`).
+    state: AtomicU8,
+    kind: AtomicU8,
+    recorded_ms: AtomicU64,
+}
+
+// SAFETY: host D3D12 query heap and read-back buffer are free-threaded for
+// disjoint query slots; `mapped` is read only by `collect()` after `AFTER_MS`.
+unsafe impl Send for QueryResources {}
+unsafe impl Sync for QueryResources {}
+
+static RES: OnceLock<Option<QueryResources>> = OnceLock::new();
+static WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
+static READ_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Frame-end collector state (touched once per frame in [`collect`], or on
+/// [`begin_named`]/[`end_named`] only when `names_on()` is enabled).
+struct CollectState {
     /// What the list of a pair mostly is ([`end_named`]), by place, until
     /// the pair is read.
     names: std::collections::HashMap<u32, String>,
@@ -97,14 +133,11 @@ struct Meter {
     seen: Vec<(u64, u64)>,
 }
 
-// SAFETY: host objects (free-threaded) and a mapping only read, behind a lock.
-unsafe impl Send for Meter {}
-
-static METER: Mutex<Option<Option<Meter>>> = Mutex::new(None);
+static COLLECT: Mutex<Option<CollectState>> = Mutex::new(None);
 
 /// Whether lists are timed.
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var_os("VICTORY_CARD_METER") {
         Some(v) => v != "0",
         // On in every build: two timestamps and a resolve a list.
@@ -112,7 +145,23 @@ pub(crate) fn on() -> bool {
     })
 }
 
-fn make() -> Option<Meter> {
+/// Whether per-list pipeline-name tables are collected (`VICTORY_CARD_METER_NAMES=1`
+/// or `VICTORY_CARD_METER_PIPELINES=1`; off by default to avoid per-bind
+/// `String`/`BTreeSet` churn across ~460 lists/frame).
+pub(crate) fn names_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        on()
+            && (pipelines()
+                || std::env::var_os("VICTORY_CARD_METER_NAMES").is_some_and(|v| v == "1"))
+    })
+}
+
+fn resources() -> Option<&'static QueryResources> {
+    RES.get_or_init(make).as_ref()
+}
+
+fn make() -> Option<QueryResources> {
     let host = crate::host::host()?;
     let device = &host.device;
     let mut heap: Option<ID3D12QueryHeap> = None;
@@ -149,18 +198,20 @@ fn make() -> Option<Meter> {
         tracing::info!(
             "the card's time is measured by kind of list, a timestamp where each list begins and ends (VICTORY_CARD_METER=0: not)"
         );
-        Some(Meter {
+        let slots: Box<[Slot]> = (0..PAIRS)
+            .map(|_| Slot {
+                state: AtomicU8::new(0),
+                kind: AtomicU8::new(0),
+                recorded_ms: AtomicU64::new(0),
+            })
+            .collect();
+        Some(QueryResources {
             heap,
             back,
             mapped: mapped as usize,
             frequency,
-            next: 0,
-            pending: Default::default(),
-            names: Default::default(),
-            by_name: Default::default(),
-            by_pipeline: Default::default(),
-            frames: 0,
-            seen: vec![(0, 0); PAIRS as usize],
+            epoch: std::time::Instant::now(),
+            slots,
         })
     }
 }
@@ -191,42 +242,53 @@ pub(crate) fn line(frames: f64) -> Option<f64> {
     Some(lists_ms + sync_ms + check_ms)
 }
 
-/// A list of `kind` begins here: the first timestamp of a pair.
+/// A list of `kind` begins here: the first timestamp of a pair. Lock-free so
+/// parallel command-list workers never serialize on `EndQuery`.
 pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     if !on() {
         return Span::NONE;
     }
-    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(m) = meter.get_or_insert_with(make) else {
+    let Some(res) = resources() else {
         return Span::NONE;
     };
-    // The ring must not come round to pairs that were not read yet.
-    if m.pending.len() as u32 >= PAIRS - 64 {
-        return Span::NONE;
-    }
-    let pair = m.next;
-    m.next = (m.next + 1) % PAIRS;
-    m.pending.push_back((pair, kind, std::time::Instant::now()));
-    // SAFETY: an open list and our query heap.
-    unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
+    let read = READ_SEQ.load(Acquire);
+    let seq = loop {
+        let cur = WRITE_SEQ.load(Relaxed);
+        // The ring must not come round to pairs that were not read yet.
+        if cur.wrapping_sub(read) >= PAIRS - 64 {
+            return Span::NONE;
+        }
+        if WRITE_SEQ
+            .compare_exchange_weak(cur, cur.wrapping_add(1), Relaxed, Relaxed)
+            .is_ok()
+        {
+            break cur;
+        }
+    };
+    let pair = seq % PAIRS;
+    let slot = &res.slots[pair as usize];
+    slot.kind.store(kind as u8, Relaxed);
+    slot.recorded_ms.store(res.epoch.elapsed().as_millis() as u64, Relaxed);
+    slot.state.store(1, Release);
+    // SAFETY: an open list and our lock-free immutable query heap.
+    unsafe { list.EndQuery(&res.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
     Span(pair)
 }
 
 /// The list ends here: the pair's second timestamp, and both go to the
-/// read-back buffer when the card has run the list.
+/// read-back buffer when the card has run the list. Lock-free.
 pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
     if span.0 == u32::MAX {
         return;
     }
-    let meter = METER.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(m)) = meter.as_ref() else {
+    let Some(res) = RES.get().and_then(Option::as_ref) else {
         return;
     };
     // SAFETY: an open list, our heap and our read-back buffer, the pair's
     // own sixteen bytes of it.
     unsafe {
-        list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2 + 1);
-        list.ResolveQueryData(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2, 2, &m.back, u64::from(span.0) * 16);
+        list.EndQuery(&res.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2 + 1);
+        list.ResolveQueryData(&res.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2, 2, &res.back, u64::from(span.0) * 16);
     }
 }
 
@@ -234,8 +296,20 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
 /// title's lists (`VICTORY_CARD_METER_PIPELINES=1`; off by default: two
 /// more queries and a resolve at every change of pipeline).
 pub(crate) fn pipelines() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| on() && std::env::var_os("VICTORY_CARD_METER_PIPELINES").is_some_and(|v| v == "1"))
+}
+
+fn with_collect<R>(f: impl FnOnce(&mut CollectState) -> R) -> R {
+    let mut guard = COLLECT.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(|| CollectState {
+        names: Default::default(),
+        by_name: Default::default(),
+        by_pipeline: Default::default(),
+        frames: 0,
+        seen: vec![(0, 0); PAIRS as usize],
+    });
+    f(state)
 }
 
 /// The pipeline `name` is bound on `list` here: the first timestamp of a
@@ -246,29 +320,28 @@ pub(crate) fn pipelines() -> bool {
 pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span {
     let span = begin(list, Kind::Pipeline);
     if span.0 != u32::MAX {
-        let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(Some(m)) = meter.as_mut() {
-            m.names.insert(span.0, name.to_owned());
-        }
+        let owned = name.to_owned();
+        with_collect(|c| {
+            c.names.insert(span.0, owned);
+        });
     }
     span
 }
 
 /// [`end`] for one of the title's lists, with what it mostly is: the
 /// pipelines it binds (`names`, in order, as the list keeps them). Every
-/// 256 frames the card's time is logged by that name: which of the title's
-/// passes the card's time goes to, in a run like any other (the timing run
-/// that names every command sends each list alone and needs the
-/// device-removed notes).
+/// 256 frames (when `VICTORY_CARD_METER_NAMES=1` or `VICTORY_CARD_METER_PIPELINES=1`)
+/// the card's time is logged by that name.
 pub(crate) fn end_named(list: &ID3D12GraphicsCommandList, span: Span, names: &std::collections::BTreeSet<String>) {
     if span.0 == u32::MAX {
         return;
     }
     end(list, span);
-    let name = name_of(names);
-    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(Some(m)) = meter.as_mut() {
-        m.names.insert(span.0, name);
+    if names_on() {
+        let name = name_of(names);
+        with_collect(|c| {
+            c.names.insert(span.0, name);
+        });
     }
 }
 
@@ -301,91 +374,124 @@ pub(crate) fn collect() {
     if !on() {
         return;
     }
-    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(m)) = meter.as_mut() else {
+    let Some(res) = RES.get().and_then(Option::as_ref) else {
         return;
     };
-    let now = std::time::Instant::now();
-    while let Some(&(pair, kind, at)) = m.pending.front() {
-        if now.duration_since(at) < AFTER {
-            break;
-        }
-        m.pending.pop_front();
-        // SAFETY: the pair's sixteen bytes of the mapped read-back buffer;
-        // the card wrote them long ago or never.
-        let (begin, end) = unsafe {
-            let p = (m.mapped as *const u64).add(pair as usize * 2);
-            (p.read_volatile(), p.add(1).read_volatile())
-        };
-        if std::mem::replace(&mut m.seen[pair as usize], (begin, end)) == (begin, end) {
-            continue;
-        }
-        let us = micros(begin, end, m.frequency);
-        match kind {
-            Kind::Sync => {
-                TOTALS[0].fetch_add(us, Relaxed);
-                TOTALS[1].fetch_add(1, Relaxed);
+    let collect_names = names_on();
+    with_collect(|m| {
+        let now_ms = res.epoch.elapsed().as_millis() as u64;
+        let mut read_seq = READ_SEQ.load(Relaxed);
+        let write_seq = WRITE_SEQ.load(Acquire);
+        let mut sync_us = 0u64;
+        let mut syncs = 0u64;
+        let mut check_us = 0u64;
+        let mut checks = 0u64;
+        let mut lists_us = 0u64;
+        let mut lists = 0u64;
+        while read_seq != write_seq {
+            let pair = read_seq % PAIRS;
+            let slot = &res.slots[pair as usize];
+            if slot.state.load(Acquire) == 0 {
+                break;
             }
-            Kind::Check => {
-                TOTALS[2].fetch_add(us, Relaxed);
-                TOTALS[3].fetch_add(1, Relaxed);
+            let at_ms = slot.recorded_ms.load(Relaxed);
+            if now_ms.saturating_sub(at_ms) < AFTER_MS {
+                break;
             }
-            Kind::Lists => {
-                TOTALS[4].fetch_add(us, Relaxed);
-                TOTALS[5].fetch_add(1, Relaxed);
-                if let Some(name) = m.names.remove(&pair) {
-                    let e = m.by_name.entry(name).or_insert((0, 0));
-                    e.0 += 1;
-                    e.1 += us;
+            let kind = Kind::from_u8(slot.kind.load(Relaxed));
+            slot.state.store(0, Release);
+            read_seq = read_seq.wrapping_add(1);
+            // SAFETY: the pair's sixteen bytes of the mapped read-back buffer;
+            // the card wrote them long ago or never.
+            let (begin, end) = unsafe {
+                let p = (res.mapped as *const u64).add(pair as usize * 2);
+                (p.read_volatile(), p.add(1).read_volatile())
+            };
+            if std::mem::replace(&mut m.seen[pair as usize], (begin, end)) == (begin, end) {
+                continue;
+            }
+            let us = micros(begin, end, res.frequency);
+            match kind {
+                Kind::Sync => {
+                    sync_us += us;
+                    syncs += 1;
+                }
+                Kind::Check => {
+                    check_us += us;
+                    checks += 1;
+                }
+                Kind::Lists => {
+                    lists_us += us;
+                    lists += 1;
+                    if collect_names && let Some(name) = m.names.remove(&pair) {
+                        let e = m.by_name.entry(name).or_insert((0, 0));
+                        e.0 += 1;
+                        e.1 += us;
+                    }
+                }
+                Kind::Pipeline => {
+                    if let Some(name) = m.names.remove(&pair) {
+                        let e = m.by_pipeline.entry(name).or_insert((0, 0));
+                        e.0 += 1;
+                        e.1 += us;
+                    }
                 }
             }
-            Kind::Pipeline => {
-                if let Some(name) = m.names.remove(&pair) {
-                    let e = m.by_pipeline.entry(name).or_insert((0, 0));
-                    e.0 += 1;
-                    e.1 += us;
-                }
-            }
         }
-    }
-    m.frames += 1;
-    if m.frames >= 256 {
-        let frames = m.frames as f64;
-        let mut table: Vec<(String, (u64, u64))> = m.by_name.drain().collect();
-        table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
-        let all: u64 = table.iter().map(|&(_, (_, us))| us).sum();
-        tracing::info!(
-            "card time of the title's lists by what they bind, per frame over {} frames: {:.1} ms in {:.0} lists of {} kinds; the largest follow",
-            m.frames,
-            all as f64 / 1e3 / frames,
-            table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames,
-            table.len()
-        );
-        for (name, (n, us)) in table.into_iter().take(24) {
-            tracing::info!("  card {:6.2} ms a frame in {:5.1} lists: {name}", us as f64 / 1e3 / frames, n as f64 / frames);
+        READ_SEQ.store(read_seq, Release);
+        if syncs > 0 {
+            TOTALS[0].fetch_add(sync_us, Relaxed);
+            TOTALS[1].fetch_add(syncs, Relaxed);
         }
-        if !m.by_pipeline.is_empty() {
-            let mut table: Vec<(String, (u64, u64))> = m.by_pipeline.drain().collect();
-            table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
-            let all: u64 = table.iter().map(|&(_, (_, us))| us).sum();
-            tracing::info!(
-                "card time by pipeline (from where it is bound to where the next is), per frame over {} frames: {:.1} ms in {:.0} bindings of {} pipelines; the largest follow",
-                m.frames,
-                all as f64 / 1e3 / frames,
-                table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames,
-                table.len()
-            );
-            for (name, (n, us)) in table.into_iter().take(48) {
+        if checks > 0 {
+            TOTALS[2].fetch_add(check_us, Relaxed);
+            TOTALS[3].fetch_add(checks, Relaxed);
+        }
+        if lists > 0 {
+            TOTALS[4].fetch_add(lists_us, Relaxed);
+            TOTALS[5].fetch_add(lists, Relaxed);
+        }
+        if collect_names {
+            m.frames += 1;
+            if m.frames >= 256 {
+                let frames = m.frames as f64;
+                let mut table: Vec<(String, (u64, u64))> = m.by_name.drain().collect();
+                table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
+                let all: u64 = table.iter().map(|&(_, (_, us))| us).sum();
                 tracing::info!(
-                    "  pipeline {:6.2} ms a frame in {:6.1} bindings ({:7.1} us each): {name}",
-                    us as f64 / 1e3 / frames,
-                    n as f64 / frames,
-                    us as f64 / n.max(1) as f64
+                    "card time of the title's lists by what they bind, per frame over {} frames: {:.1} ms in {:.0} lists of {} kinds; the largest follow",
+                    m.frames,
+                    all as f64 / 1e3 / frames,
+                    table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames,
+                    table.len()
                 );
+                for (name, (n, us)) in table.into_iter().take(24) {
+                    tracing::info!("  card {:6.2} ms a frame in {:5.1} lists: {name}", us as f64 / 1e3 / frames, n as f64 / frames);
+                }
+                if !m.by_pipeline.is_empty() {
+                    let mut table: Vec<(String, (u64, u64))> = m.by_pipeline.drain().collect();
+                    table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
+                    let all: u64 = table.iter().map(|&(_, (_, us))| us).sum();
+                    tracing::info!(
+                        "card time by pipeline (from where it is bound to where the next is), per frame over {} frames: {:.1} ms in {:.0} bindings of {} pipelines; the largest follow",
+                        m.frames,
+                        all as f64 / 1e3 / frames,
+                        table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames,
+                        table.len()
+                    );
+                    for (name, (n, us)) in table.into_iter().take(48) {
+                        tracing::info!(
+                            "  pipeline {:6.2} ms a frame in {:6.1} bindings ({:7.1} us each): {name}",
+                            us as f64 / 1e3 / frames,
+                            n as f64 / frames,
+                            us as f64 / n.max(1) as f64
+                        );
+                    }
+                }
+                m.frames = 0;
             }
         }
-        m.frames = 0;
-    }
+    });
 }
 
 #[cfg(test)]

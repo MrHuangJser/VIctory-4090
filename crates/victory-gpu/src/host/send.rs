@@ -602,12 +602,18 @@ impl Own {
                         (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST)
                     };
                     // Flush copy/scatter writes for both `card_pass` (when
-                    // hashed) and any stage/access in subsequent title lists
-                    // (Enhanced Barriers do not implicitly flush across
-                    // `ExecuteCommandLists`).
+                    // hashed) and any buffer stage/access in subsequent title
+                    // lists (Enhanced Barriers do not implicitly flush across
+                    // `ExecuteCommandLists`; avoiding `SYNC_ALL` keeps ROP/RTV/DSV
+                    // pipelines running).
+                    let sync_after = if super::place::narrow_access() {
+                        super::place::BUF_SYNC_ALL
+                    } else {
+                        D3D12_BARRIER_SYNC_ALL
+                    };
                     last_eb.push(D3D12_BUFFER_BARRIER {
                         SyncBefore: sync_b,
-                        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                        SyncAfter: sync_after,
                         AccessBefore: access_b,
                         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
                         pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),

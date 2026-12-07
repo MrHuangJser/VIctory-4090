@@ -4728,6 +4728,13 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == 1
     }
 
+    /// Whether this copy is tracked via view-memory page guards (`GUARDED`),
+    /// which never becomes kernel write-watched (`asked_ahead()` is always false).
+    #[inline]
+    pub(crate) fn is_guarded(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED
+    }
+
     fn lock_merging_read(&self, mut mask: u64) -> MergeReadGuards<'_> {
         let mut guards = [const { None }; MERGE_SHARDS];
         while mask != 0 {
@@ -8672,6 +8679,85 @@ pub(crate) fn peek_overlapping_capped(address: u64, len: u64, limit: usize) -> O
         true
     });
     l_ok.then_some(out)
+}
+
+/// Visits up to `limit` live shadows whose title address span overlaps
+/// `[address, address + len)` without allocating a `Vec<Arc<Shadow>>`.
+/// Returns `None` if `address + len` overflows or more than `limit` shadows
+/// overlap (signalling the caller to fall back to a scoped global barrier).
+pub(crate) fn for_each_overlapping_capped(
+    address: u64,
+    len: u64,
+    limit: usize,
+    mut f: impl FnMut(&Shadow),
+) -> Option<usize> {
+    let end = address.checked_add(len.max(1))?;
+    let mut count = 0usize;
+    let bgen = load_changed(&BUFFERS_CHANGED);
+    let b_ok = TLS_BSNAP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let s = TlsBufSnap::refresh(&mut slot, bgen);
+        let pos = s.snap.partition_point(|e| e.start < address);
+        for e in &s.snap[pos..] {
+            if e.start >= end {
+                break;
+            }
+            if let Some(shadow) = e.shadow.as_ref().and_then(std::sync::Weak::upgrade) {
+                if count >= limit {
+                    return false;
+                }
+                count += 1;
+                f(&shadow);
+            }
+        }
+        for e in s.snap[..pos].iter().rev().take(64) {
+            if e.end > address
+                && let Some(shadow) = e.shadow.as_ref().and_then(std::sync::Weak::upgrade)
+            {
+                if count >= limit {
+                    return false;
+                }
+                count += 1;
+                f(&shadow);
+            }
+        }
+        true
+    });
+    if !b_ok {
+        return None;
+    }
+    let lgen = LOOSE_CHANGED.load(Ordering::SeqCst);
+    let l_ok = TLS_LSNAP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let s = TlsLooseSnap::refresh(&mut slot, lgen);
+        let snap = &s.snap;
+        let pos = snap.partition_point(|e| e.start < address);
+        for e in &snap[pos..] {
+            if e.start >= end {
+                break;
+            }
+            if let Some(shadow) = e.shadow.upgrade() {
+                if count >= limit {
+                    return false;
+                }
+                count += 1;
+                f(&shadow);
+            }
+        }
+        for e in snap[..pos].iter().rev().take(32) {
+            if e.start.saturating_add(e.len) > address
+                && let Some(shadow) = e.shadow.upgrade()
+            {
+                if count >= limit {
+                    return false;
+                }
+                count += 1;
+                f(&shadow);
+            }
+        }
+        true
+    });
+    l_ok.then_some(count)
 }
 
 /// Per-key single-flight gate so [`lookup`] and [`loose_cached`] never hold

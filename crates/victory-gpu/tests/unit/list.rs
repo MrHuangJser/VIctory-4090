@@ -448,6 +448,22 @@ fn narrow_barrier_classification() {
     assert_eq!(merge_access(0, 0x80), 0);
     assert_eq!(merge_access(0x8000_0000, 0x80), 0x80);
 
+    // Legacy buffer barrier state -> Enhanced Barrier `(sb, sa, ab, aa)` mapping.
+    let (sb, sa, ab, aa) = legacy_buffer_barrier_sync_access(2, 0, 0);
+    assert_eq!((sb, sa, ab, aa), (0x9000, 0x9000, 0x10, 0x10));
+    assert!(access_compatible_with_sync(ab, sb) && access_compatible_with_sync(aa, sa));
+    let (sb, sa, ab, aa) = legacy_buffer_barrier_sync_access(0, 0x8, 0x40); // UAV -> NON_PIXEL_SRV
+    assert_eq!((sb, sa, ab, aa), (0x9000, 0x80_2000, 0x10, 0x80));
+    assert!(access_compatible_with_sync(ab, sb) && access_compatible_with_sync(aa, sa));
+    let (sb, sa, ab, aa) = legacy_buffer_barrier_sync_access(0, 0x400, 0x1 | 0x2 | 0x200); // COPY_DEST -> VB|CB|IB|INDIRECT
+    assert_eq!((sb, ab), (0x200, 0x400));
+    assert_eq!(aa, 0x1 | 0x2 | 0x4 | 0x200);
+    assert!(access_compatible_with_sync(ab, sb) && access_compatible_with_sync(aa, sa));
+    let (sb, sa, ab, aa) = legacy_buffer_barrier_sync_access(0, 0, 0x80); // COMMON -> PIXEL_SRV
+    assert_eq!(sb & 1, 0); // never SYNC_ALL
+    assert_eq!((ab, sa, aa), (0, 0x10, 0x80));
+    assert!(access_compatible_with_sync(ab, sb) && access_compatible_with_sync(aa, sa));
+
     let tex_read_to_read = TitleTextureBarrier {
         sync_before: 0x10,   // PIXEL_SHADING
         sync_after: 0x200,   // COPY
