@@ -5588,6 +5588,15 @@ impl HwRtManager {
                             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                             D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
                         );
+                        // Synchronize prior TLAS reads/builds before overwriting
+                        // `dest_as.buffer` in place (mirrors the 0-instance branch).
+                        let sync_tlas = buf_barrier(
+                            &dest_as.buffer,
+                            SYNC_AS_READ,
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                            ACCESS_AS_RW,
+                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                        );
                         if let (Some((seen, _)), Some(rb)) = (&target, &sample_rb) {
                             let seen_to_src = buf_barrier(
                                 seen,
@@ -5596,7 +5605,7 @@ impl HwRtManager {
                                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                                 D3D12_BARRIER_ACCESS_COPY_SOURCE,
                             );
-                            emit_buffer_barriers(list7, &[inst_to_build, seen_to_src]);
+                            emit_buffer_barriers(list7, &[inst_to_build, sync_tlas, seen_to_src]);
                             list4.CopyBufferRegion(rb, 0, seen, 0, u64::from(n) * 16);
                             let seen_to_uav = buf_barrier(
                                 seen,
@@ -5607,7 +5616,7 @@ impl HwRtManager {
                             );
                             emit_buffer_barriers(list7, &[seen_to_uav]);
                         } else {
-                            emit_buffer_barriers(list7, &[inst_to_build]);
+                            emit_buffer_barriers(list7, &[inst_to_build, sync_tlas]);
                         }
                     } else {
                         let inst_to_read = D3D12_RESOURCE_BARRIER {

@@ -1818,3 +1818,74 @@ To eliminate cross-run autosave drift, the external benchmark harness now restor
   2. **Concurrent `VirtualProtect` VAD-lock contention under 4 MiB splits** (`prot` thread-sum rose `2.94 -> 8.84 ms`), motivating hot-alias/batched guard optimisation.
   3. **Isolated `GPU-6D` (`CARD_COMPARE_MULTI_SM6`)** to collapse `425` compare + `90` hash passes and trim `card_record` (`6.0–7.1 ms`).
 
+---
+
+## 2026-12-07 — Interior Floor 1–7 Frame Bright Flash Bisection (`b01`–`b124`) & Offline `VICTORY_CARD_BUFFERS` Code Audit
+
+### 1. Problem & Bisection Chain (All Perf Work Paused Until Root-Caused & Fixed)
+- **Symptom**: In the safehouse interior looking into the bedroom, the entire bedroom interior (floor, under-bed box, bedspread, walls, ceiling, fan) flashes bright simultaneously with a sharp doorway threshold cutoff, holds `1–7` frames, and snaps back to normal dark lighting while the adjacent kitchen/hallway stays unchanged.
+- **Controlled bisection milestones (RTX 4090 D, native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, direct GPU NVENC 60 fps CQ=20, HUD on, `VICTORY_FIXED_SEED=1`, full-res middle-lower zh-Hans OCR spawn gate + 3-crop luma + hold-frame verification)**:
+  - **`b01`–`b113`**: Narrowed the symptom exclusively to RT lighting compute shader `b58eb3ca6ee46427` (`Q0` near-TLAS query, `mask & 0x40`, backface transmittance accumulator), eliminating all other 12 RT shaders, `Q1..Q7`, `[tuning]`/`VICTORY_THIN`, `FORCE_NON_OPAQUE=0` (`b98`), `DIAG_HWRT_SYNC=1` (`b100`), meshlet winding flip (`b104`), `0x08`/`0x10` masks (`b96`), auxiliary UAV/depth side outputs (`b106`–`b109`), Case A vs Case B (`b110`/`b111`), and `flags0` bit 8/9 + `flags1` bit 2 (`b113`).
+  - **`b114`**: Zeroing the interior curtain/transmittance bits in `b58e` turned the bedroom permanently bright (`med=177.7`) with the identical doorway threshold cutoff (explaining the visual signature, not the cause).
+  - **`b115`**: Disabling `b58e`'s `prev_depth` `tMax` clamp (always tracing `20.0 m`) kept baseline lighting dark (`med=52.7`) while **tripling** flash frequency (`357/1019` frames bright vs `~112`), indicating sensitivity to longer `b58e` GPU execution / deeper in-flight overlap.
+  - **`b116` (`VICTORY_DIAG_FREEZE_TLAS_SECS=36`)**: Freezing all HWRT TLAS + BLAS builds/evictions at `t=34.0 s` still produced **`344` post-freeze flash frames** (`max=187.1`) -> **100% eliminated per-frame `hwrt.rs` TLAS/BLAS/remap updates**.
+  - **`b117` (`VICTORY_DIAG_FREEZE_SHADER_AFTER=b58eb3ca6ee46427:36`)**: Freezing `b58e` dispatches at `t=35.0 s` yielded `101` pre-freeze flash frames and **`0` post-freeze flash frames** (`c1600 med=52.9, max=56.6`, normal dark) -> **100% eliminated downstream passes; corrupt values originate during `b58e`**.
+  - **`b118` & `b121` (`VICTORY_CARD_BUFFERS=0` alone, low-FPS wide-turn macro, verified dead-center on dark bedroom)**: **`0` flashes on 2/2 consecutive runs** (`1,909` frames total; `c1600: 38.8..44.2`, normal dark lighting, `9.2–9.5 FPS`).
+  - **`b119` (`VICTORY_ASK_FIRST=0`), `b120` (`VICTORY_GUARD_DIFF_COPY=0`), `b123` (all 9 card-buffer opt flags OFF: `CARD_STEPS`, `LAND_ECHO`, `CARD_REHASH_RUNS`, `CARD_CPU_HEAP`, `PLACED_FILLS`, `PLACED_ORDER`, `LAND_SKIP`, `LAND_BESIDE`, `SEND_BAR` = `0`)**: **all still flashed** (`b123`: `404` frames bright at `c1600`, `21.2 FPS`, log `victory-nvidia-20261207-111219.log`).
+  - **`b122` (`VICTORY_CARD_BUFFERS_MIN_MB=4`, `13.2 FPS`) & `b124` (`VICTORY_RELAY=0`, `13.0 FPS`)**: Hold-frame inspection showed the standard-speed camera macro turned too little at `~13 FPS` (stopping at the kitchen/bathroom doorway); queued for re-test with the low-FPS wide-turn macro once desktop testing resumes.
+
+### 2. Offline Code Audit Findings in Core `VICTORY_CARD_BUFFERS` (Desktop Paused by User Stop)
+Auditing every `shadow.card` / `cards()` / `carded()` branch across `crates/victory-gpu/src/` and comparing `b121` (`0` flashes, log `victory-nvidia-20261207-110335.log`) against `b123` (`404` flashes, log `victory-nvidia-20261207-111219.log`) surfaced two concrete spec/coherence defects in `CARD_BUFFERS` (plus one already-noted `hwrt.rs` Enhanced Barrier gap):
+1. **Missing post-write barriers in `card_sync` (`crates/victory-gpu/src/host/send.rs:567-666`, `:668-735`; `crates/victory-gpu/src/host.rs:9580-9594`)**:
+   - In `Own::record` (Enhanced Barriers, active on RTX 4090), `card_sync` updates `shadow.buffer` via `CopyBufferRegion` (`SYNC_COPY` / `ACCESS_COPY_DEST`) and `SCATTER` compute shader UAV stores (`SYNC_COMPUTE_SHADING` / `ACCESS_UNORDERED_ACCESS`), then **only** pushes `last_eb` when `shadow.card_has_before() == true` — and even then only with `SyncAfter = COMPUTE_SHADING`, `AccessAfter = SHADER_RESOURCE`.
+   - Every read-only card buffer (`!shadow.card_has_before()`) receives **zero post-write barrier** after `CopyBufferRegion` and `SCATTER` UAV writes before `card_sync` closes and `title` command lists execute on the same queue (whereas `cross.rs:939-945` and `cross.rs:2369-2376` explicitly transition every modified buffer back to `SYNC_ALL / ACCESS_COMMON` or legacy `D3D12_RESOURCE_STATE_COMMON`). Even in legacy barriers, `SCATTER` leaves `!card_has_before()` buffers in `UNORDERED_ACCESS` (which does not decay at `ExecuteCommandLists` boundaries).
+   - DirectX-Specs Enhanced Barriers confirms `ExecuteCommandLists` provides no implicit buffer write flush/sync across command lists; `SyncAfter = D3D12_BARRIER_SYNC_ALL`, `AccessAfter = D3D12_BARRIER_ACCESS_COMMON` (and legacy `-> COMMON`) is required.
+2. **Concurrent async copy-queue torn reads merged into CPU mirrors & title memory (`crates/victory-gpu/src/host/torn.rs:1-36`, `crates/victory-gpu/src/host.rs:10140-10256`)**:
+   - `VICTORY_RELAY_COPY=1` (`prod_default!`) is active in production (`b123` fetches `488` pieces / `19.0 MB/frame` on the async `COPY` queue concurrently with live `DIRECT` queue execution), while `VICTORY_FETCH_CHECK` defaults to **OFF** (`torn::on() == false`).
+   - As documented in `host/torn.rs:4-13`, a copy-queue fetch overlapping a later flight's clear/write pulls torn/zeroed bytes and merges them into both `Card::staging` and title memory; if the later flight ends with the same piece hash (stationary indoor camera), `card_check` never re-fetches it until a refresh pushes the stale/torn bytes back to VRAM. Even with `VICTORY_FETCH_CHECK=1`, `host.rs:10204-10218` still merges hash-mismatched pieces into title memory and `Card::staging` instead of discarding torn fetches.
+3. **Pre-existing spec gap noted for cleanup (`crates/victory-gpu/src/hwrt.rs:5583`)**: Missing pre-build WAR barrier on `dest_as.buffer` before TLAS build (non-causal for bedroom flash per `b116`, to be fixed cleanly without `PIXEL_SHADING` on compute lists).
+- **Important verification guard**: Because `b118`/`b121` ran at `9.2–9.5 FPS` (`CARD_BUFFERS=0`), any candidate root-cause fix MUST be verified at **full `25–30 FPS`** on **two consecutive runs** (plus final dual-45 s clean-binary QA without `VICTORY_FIXED_SEED`) so low-FPS timing cannot mask a race.
+
+---
+
+## 2026-12-07 — Bedroom Floor Flash Root-Caused & Fixed (`b125`–`b138`: `resource.rs` `code_join`/`carried` + `card_sync`/`hwrt` Spec Barriers)
+
+### 1. Definitive Bisection (`b125`–`b136`) & Root Cause
+- **Eliminating every GPU-memory / card-buffer hypothesis (`b126`–`b135`)**:
+  - `b126` (`VICTORY_RELAY_COPY=0`, `24.7 FPS`), `b127` (`VICTORY_SUBMIT_SPLIT=0`, `~27 FPS`), `b128`/`b133` (`card_sync` Enhanced + Legacy barriers fixed, `23.6–24.8 FPS`), `b129` (`VICTORY_SHADOW_FILE=0 + VICTORY_ENHANCED_BARRIERS=0`, `~28 FPS`), `b131` (`VICTORY_CARD_BUFFERS_MIN_MB=4` with wide-turn low-FPS macro, `13.5 FPS`), `b132` (`VICTORY_RELAY=0`, `15.1 FPS`), `b134` (`VICTORY_CARD_WINDOWS_MB=0`, `23.9 FPS`), and `b135` (`VICTORY_CARD_BUFFERS_MIN_MB=256`, `~12 FPS`): **all still flashed**.
+  - **Low-FPS control (`b130`)**: `VICTORY_CARD_BUFFERS=1 + VICTORY_FRAME_INTERVAL_MS=105` (`9.5 FPS`, matching `b118`/`b121` frame rate) **still flashed** (`c1600: 81.1 -> 114.8 -> 85.1`), proving `9.5 FPS` did not mask the bug — `VICTORY_CARD_BUFFERS=0` itself was causal.
+  - **Smoking gun (`b136`, `VICTORY_DIAG_NO_BY_ADDRESS=1`, `22.1 FPS`)**: Inspecting why `CARD_BUFFERS=0` stopped the flashes revealed `Memory::new()` (`crates/victory-gpu/src/memory.rs:411`) calls `shadow::by_address()`, which returns `None` when `!cards()`, causing `draw.rs:3268` to drop every `SLOT_MEMORY` shader dispatch. Instrumenting `SLOT_MEMORY` dispatches under `VICTORY_HW_RT=1` logged **one single shader** in the entire session: **`0a5d4f9047b3dce4`** (`CS_IrradianceCache_IntegrateIrradianceSH_cb05754f`, the GI Spherical Harmonics probe integrator).
+- **Exact compiler bug in `crates/victory-shader/src/resource.rs`**:
+  - When stochastic ray-traced GI irradiance for a high-contrast indoor probe (dark bedroom beside a bright sunlit curtain) dips slightly negative (normal SH ringing), `0a5d4f9047b3dce4` enters its bounded 6-iteration Lanczos SH deringing loop.
+  - Inside that loop, the shader indexes a static PC-relative `const float[]` table of Lanczos cutoff frequencies embedded after its machine code via two `s_getpc_b64` + `s_add_u32`/`s_addc_u32` + `v_add_co_u32`/`v_add_co_ci_u32` + `v_readfirstlane_b32` paths, then selects the resulting `(lo, hi)` SGPR pair with **`s_cselect_b32`** before `s_load_dword`.
+  - `Tracer::code_join` and `Tracer::carried` in `crates/victory-shader/src/resource.rs` only handled CFG `phi` joins of `s_getpc_b64` paths and missed `s_cselect`/`s_cmov` (`picked`) and `v_cndmask_b32` (`lane_picked`).
+  - Consequently, `by_address` fell back to `Address { param: MEMORY }` (`SLOT_MEMORY`) on runtime address `0 + 38564` (unmapped **page 0**), faulted page 0, read **`0.0f`** from the null UAV slot, divided **`1.0 / 0.0 = +INF`**, fed `+INF` into `Sin(...)` -> **`NaN`**, and blew up the bedroom SH probe to bright white for `1–7` frames (until the next round-robin probe update) with a razor-sharp doorway portal boundary.
+  - This single mechanism explains every prior observation: `b115` (`tMax=20m` hit bright sky/curtains more often -> 3x more negative SH ringing -> 3x more flashes), `b116` (freezing TLAS/BLAS kept `b58e`+`0a5d` running -> still flashed), `b117` (freezing `b58e` stopped probe updates -> 0 flashes), and `b118`/`b121` (`CARD_BUFFERS=0` dropped `0a5d` via `draw.rs:3268` -> 0 flashes).
+
+### 2. Fixes Landed
+1. **`crates/victory-shader/src/resource.rs` & `crates/victory-shader/tests/unit/resource.rs`**:
+   - Added `Tracer::code_select` handling both scalar selects (`picked`: `s_cselect_b32`/`_b64`, `s_cmov_b32`/`_b64`) and per-lane selects (`lane_picked`: `v_cndmask_b32`), wired into `code_join`, `code_base`, and depth-bounded `carried` / `carried_in` (also removing now-dead `is_high` and guarding `code_high` acceptance strictly to `allow_code = self.code_high(Term::Value(high))`).
+   - Verified `0a5d4f9047b3dce4` now translates cleanly with **zero `SLOT_MEMORY`/`SLOT_FAULTS` bindings** (`user_data=2` instead of `3`), loading real Lanczos cutoff values directly from internal `@code`.
+   - Added 3 unit tests in `crates/victory-shader/tests/unit/resource.rs`: `two_code_table_paths_picked_by_s_cselect_stay_in_code`, `two_code_table_paths_picked_by_v_cndmask_stay_in_code`, and `a_code_select_with_a_non_code_arm_is_not_a_code_join`.
+2. **D3D12 spec barrier fixes from offline audit**:
+   - **`crates/victory-gpu/src/host/send.rs` & `crates/victory-gpu/src/host.rs`**: Emit post-write Enhanced Barriers (`SYNC_ALL / ACCESS_COMMON`) for **all** `card_sync`-written shadow buffers (both `card_has_before()` and `!card_has_before()`, both `Own::record` and fallback `CopyBufferRegion`), transition explicit legacy `UNORDERED_ACCESS` back to `COMMON` for `!card_has_before()`, and emit a batched post-`card_pass` Enhanced Barrier on `shadow.buffer` (`COMPUTE_SHADING/SHADER_RESOURCE -> ALL/COMMON`) and `before` (`COMPUTE_SHADING/UAV -> COMPUTE_SHADING/UAV`).
+   - **`crates/victory-gpu/src/hwrt.rs`**: Batched the missing pre-TLAS-build `dest_as.buffer` WAR barrier (`SYNC_AS_READ / ACCESS_AS_RW -> BUILD_AS / AS_WRITE`) alongside `inst_to_build` on the non-empty TLAS build path, matching the 0-instance path with zero extra `Barrier()` calls.
+
+### 3. Verification (Fast A/B + Clean-Binary Dual-45s Visual QA + CI Gates)
+- **Fast single-shader DXIL override proof (`b137b` unseeded @ `27.4 FPS`, `b137c` `VICTORY_FIXED_SEED=1` @ `28.96 FPS`, `0` errors)**:
+  - **2/2 consecutive full-speed runs with `0` bedroom floor flashes** (normal dark lighting verified via hold frames; `c1600` max deviation `+1.84` / `+0.72` luma across `1,320` frames each vs `+60..+100` before).
+- **Offline pipeline cache warm-up (`victory warm --used`)**: `4,627 / 4,627` used host pipelines built in `97 s` (`0` refused, `0` crashes).
+- **Final clean-binary dual-45.6s sign-off (`target\release\victory.exe`, NO `VICTORY_FIXED_SEED`, NO `VICTORY_OVERRIDE_DXIL`, native 1440p, `-Dlss off`, `VICTORY_HW_RT=1`, 60 fps CQ=20 GPU NVENC + HUD on)**:
+  - **`v138a-clean-45s`** (log `victory-nvidia-20261207-125655.log`): `fps=29.78` (`31.0 FPS` hold), `submit=18.50 ms`, `gpu_busy=24.59 ms`, `mem_peak=26,975 MB`, `unique=1,866`, `errors=0`, `0a5d` bound live with `user_data=2`; bedroom hold (`t=46..69 s`, `1,380` frames) `c1400/c1600/c1900 >med+5: 0` (`c1600 diff_max=+0.73`).
+  - **`v138b-clean-45s`** (log `victory-nvidia-20261207-125924.log`): `fps=29.91` (`29.3 FPS` hold), `submit=17.85 ms`, `gpu_busy=24.34 ms`, `mem_peak=27,779 MB`, `unique=1,826`, `errors=0`, `0a5d` bound live with `user_data=2`; smooth monotonic auto-exposure/GI convergence after pan (`t=46..55 s`), then steady within `0.3` luma (`t=56..68 s`), `0` flashes.
+  - **Dual visual QA (`3,692` unique rendered frames total, parent + `flash` subagent)**: **PASS** — `0` bedroom floor flashes, all 6 top MCF peak strips verified as benign camera-pan / wooden-stud occluders, `0` glass/mirror reflection strobes observed across all inspected frames, full marina/foliage/character parity.
+- **CI & policy gates**:
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+  - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`: **PASS (0 warnings)**.
+  - `cargo test -p victory-shader --lib --locked resource::tests`: **58 passed, 0 failed**.
+  - `cargo test -p victory-gpu --features diagnostics --lib --locked -- hwrt wbi descriptor::host`: **106 passed, 0 failed**.
+  - `cargo test --workspace --locked`: **2,165 passed, 0 regressions** (`victory-shader`: `489 passed, 0 failed`; `victory-gpu`: `904 passed, 0 failed`; all other crates `0` failures; only pre-existing untouched `victory-loader/src/heap_sites/frame_users.rs` triggers whole-tree `repository_passes_policy`).
+  - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
+
+

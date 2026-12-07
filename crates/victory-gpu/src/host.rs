@@ -9552,6 +9552,11 @@ impl Host {
                     // pass: a wait between each copy and its pass had the
                     // card do them one after the other.
                     let mut sent = Vec::new();
+                    let enhanced_list7 = self
+                        .enhanced_barriers()
+                        .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
+                        .flatten();
+                    let mut sent_eb: Vec<D3D12_BUFFER_BARRIER> = Vec::new();
                     let mut transitioned = Vec::new();
                     if let Some(own) = &own {
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
@@ -9577,9 +9582,22 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        if own.is_none() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
-                            if !transitioned.contains(&raw) {
+                            if enhanced_list7.is_some() {
+                                if !transitioned.contains(&raw) {
+                                    transitioned.push(raw);
+                                    sent_eb.push(D3D12_BUFFER_BARRIER {
+                                        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                                        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                                        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                                        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                                        pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),
+                                        Offset: 0,
+                                        Size: u64::MAX,
+                                    });
+                                }
+                            } else if before.is_some() && !transitioned.contains(&raw) {
                                 transitioned.push(raw);
                                 sent.push(transition(
                                     &shadow.buffer,
@@ -9589,9 +9607,23 @@ impl Host {
                             }
                         }
                     }
-                    if !sent.is_empty() {
+                    if let Some(list7) = &enhanced_list7 {
+                        if !sent_eb.is_empty() {
+                            let group = D3D12_BARRIER_GROUP {
+                                Type: D3D12_BARRIER_TYPE_BUFFER,
+                                NumBarriers: sent_eb.len() as u32,
+                                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: sent_eb.as_ptr() },
+                            };
+                            list7.Barrier(&[group]);
+                            crate::barstat::enhanced(0, sent_eb.len(), 0);
+                            for b in sent_eb.drain(..) {
+                                let _ = std::mem::ManuallyDrop::into_inner(b.pResource);
+                            }
+                        }
+                    } else if !sent.is_empty() {
                         crate::barstat::rb(list, &sent);
                     }
+                    let mut post_hash_eb: Vec<D3D12_BUFFER_BARRIER> = Vec::new();
                     let mut bound_batch: Option<bool> = None;
                     let differs_gpu = shared.differs_vram.GetGPUVirtualAddress();
                     let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
@@ -9661,6 +9693,45 @@ impl Host {
                             for run in runs {
                                 card_pass(list, &run, size as u32, 0, 0);
                             }
+                        }
+                        if enhanced_list7.is_some() {
+                            // Synchronize `card_pass` SRV reads on `shadow.buffer`
+                            // before subsequent title lists write it, and flush
+                            // `before` hash UAV writes for `card_compare`.
+                            post_hash_eb.push(D3D12_BUFFER_BARRIER {
+                                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                                AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                                pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),
+                                Offset: 0,
+                                Size: u64::MAX,
+                            });
+                            if let Some((_, Some(before), _)) = shadow.card_sides() {
+                                post_hash_eb.push(D3D12_BUFFER_BARRIER {
+                                    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                    pResource: std::mem::ManuallyDrop::new(Some(before.clone())),
+                                    Offset: 0,
+                                    Size: u64::MAX,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(list7) = &enhanced_list7
+                        && !post_hash_eb.is_empty()
+                    {
+                        let group = D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_BUFFER,
+                            NumBarriers: post_hash_eb.len() as u32,
+                            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: post_hash_eb.as_ptr() },
+                        };
+                        list7.Barrier(&[group]);
+                        crate::barstat::enhanced(0, post_hash_eb.len(), 0);
+                        for b in post_hash_eb.drain(..) {
+                            let _ = std::mem::ManuallyDrop::into_inner(b.pResource);
                         }
                     }
                     crate::cardmeter::end(list, timed);

@@ -594,17 +594,21 @@ impl Own {
                         });
                     }
                 }
-                if shadow.card_has_before() && (!copy.runs.is_empty() || wrote_scatter) {
+                if !copy.runs.is_empty() || wrote_scatter {
                     let (sync_b, access_b) = if wrote_scatter {
                         (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS)
                     } else {
                         (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST)
                     };
+                    // Flush copy/scatter writes for both `card_pass` (when
+                    // hashed) and any stage/access in subsequent title lists
+                    // (Enhanced Barriers do not implicitly flush across
+                    // `ExecuteCommandLists`).
                     last_eb.push(D3D12_BUFFER_BARRIER {
                         SyncBefore: sync_b,
-                        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        SyncAfter: D3D12_BARRIER_SYNC_ALL,
                         AccessBefore: access_b,
-                        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
                         pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),
                         Offset: 0,
                         Size: u64::MAX,
@@ -688,11 +692,14 @@ impl Own {
                 state = Some(write);
             }
             let hashed = shadow.card_has_before();
-            if let Some(was) = state
-                && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
-            {
-                last.push(transition(&shadow.buffer, was, read));
+            if let Some(was) = state {
+                if hashed && (!copy.runs.is_empty() || copy.pairs.1 > 0) {
+                    last.push(transition(&shadow.buffer, was, read));
+                } else if !hashed && was == write {
+                    // Explicit `UNORDERED_ACCESS` does not decay to `COMMON`
+                    // at `ExecuteCommandLists` end.
+                    last.push(transition(&shadow.buffer, was, D3D12_RESOURCE_STATE_COMMON));
+                }
             }
         }
         // `GPU_UPLOAD` BAR and `WRITE_BACK` `L0` custom-heap buffers start in

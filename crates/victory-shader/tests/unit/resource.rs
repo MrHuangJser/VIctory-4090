@@ -566,6 +566,106 @@ fn a_code_table_address_taken_from_the_first_lane() {
     assert!(a.dynamic.is_some(), "the lane's index is the computed term");
 }
 
+/// Two per-lane PC-relative addresses taken from the first lane and picked by
+/// `s_cselect_b32` (`CS_IrradianceCache_IntegrateIrradianceSH` Lanczos SH
+/// deringing lookup table): the select is the computed term in `CODE`, not an
+/// unmapped `SLOT_MEMORY` read.
+#[test]
+fn two_code_table_paths_picked_by_s_cselect_stay_in_code() {
+    let r = track_words(
+        &[
+            0xBE82_1F00, // 0x00: s_getpc_b64 s[2:3]
+            0x8002_FF02,
+            0x0000_0040, // s_add_u32 s2, s2, 0x40
+            0x8203_8003, // s_addc_u32 s3, s3, 0
+            0xD70F_0457,
+            0x0000_054A, // v_add_co_u32 v87, s4, v74, s2
+            0xD528_0458,
+            0x0010_0680, // v_add_co_ci_u32 v88, s4, 0, s3, s4
+            0xD70F_0459,
+            0x0000_054B, // v_add_co_u32 v89, s4, v75, s2
+            0xD528_045A,
+            0x0010_0680, // v_add_co_ci_u32 v90, s4, 0, s3, s4
+            0x7E0C_0557, // v_readfirstlane_b32 s6, v87
+            0x7E0E_0559, // v_readfirstlane_b32 s7, v89
+            0x7E10_0558, // v_readfirstlane_b32 s8, v88
+            0x7E12_055A, // v_readfirstlane_b32 s9, v90
+            0xBF06_8001, // s_cmp_eq_u32 s1, 0
+            0x850A_0706, // s_cselect_b32 s10, s6, s7
+            0x850B_0908, // s_cselect_b32 s11, s8, s9
+            0xF400_0305,
+            0xFA00_0000, // s_load_dword s12, s[10:11], 0x0
+            S_ENDPGM,
+        ],
+        &[],
+        HwStage::Cs,
+    );
+    assert_eq!(r.scalar.len(), 1);
+    let a = r.scalar[0].1;
+    assert_eq!((a.param, a.offset), (CODE, 0));
+    assert!(
+        a.dynamic.is_some(),
+        "the s_cselect_b32 result is the computed byte offset in CODE"
+    );
+}
+
+/// Two PC-relative addresses picked per lane by `v_cndmask_b32` before a
+/// `global_load_dword` also track to `CODE` (never `MEMORY`).
+#[test]
+fn two_code_table_paths_picked_by_v_cndmask_stay_in_code() {
+    let r = track_words(
+        &[
+            0xBE82_1F00, // s_getpc_b64 s[2:3]
+            0x8002_FF02,
+            0x0000_0040, // s_add_u32 s2, s2, 0x40
+            0x8203_8003, // s_addc_u32 s3, s3, 0
+            0xD70F_0457,
+            0x0000_054A, // v_add_co_u32 v87, s4, v74, s2
+            0xD528_0458,
+            0x0010_0680, // v_add_co_ci_u32 v88, s4, 0, s3, s4
+            0xD70F_0459,
+            0x0000_054B, // v_add_co_u32 v89, s4, v75, s2
+            0xD528_045A,
+            0x0010_0680, // v_add_co_ci_u32 v90, s4, 0, s3, s4
+            0x02AE_B357, // v_cndmask_b32 v87, v87, v89, vcc_lo
+            0x02B0_B558, // v_cndmask_b32 v88, v88, v90, vcc_lo
+            0xDC30_8000,
+            0x577D_0057, // global_load_dword v87, v[87:88], null
+            S_ENDPGM,
+        ],
+        &[],
+        HwStage::Cs,
+    );
+    assert_eq!(r.scalar.len(), 1);
+    let a = r.scalar[0].1;
+    assert_eq!((a.param, a.offset), (CODE, 0));
+    assert!(a.dynamic.is_some());
+}
+
+/// An `s_cselect_b32` whose other arm is NOT a PC-relative address must not be
+/// misclassified as `CODE`.
+#[test]
+fn a_code_select_with_a_non_code_arm_is_not_a_code_join() {
+    let r = track_words(
+        &[
+            0xBE82_1F00, // s_getpc_b64 s[2:3]
+            0x8002_FF02,
+            0x0000_0040, // s_add_u32 s2, s2, 0x40
+            0x8203_8003, // s_addc_u32 s3, s3, 0
+            0xBF06_8001, // s_cmp_eq_u32 s1, 0
+            0x850A_0602, // s_cselect_b32 s10, s2, s6 (s6 is not PC-relative)
+            0x850B_0703, // s_cselect_b32 s11, s3, s7
+            0xF400_0305,
+            0xFA00_0000, // s_load_dword s12, s[10:11], 0x0
+            S_ENDPGM,
+        ],
+        &[],
+        HwStage::Cs,
+    );
+    assert_eq!(r.scalar.len(), 1);
+    assert_ne!(r.scalar[0].1.param, CODE);
+}
+
 #[test]
 fn a_descriptor_kept_per_lane_is_its_load_and_needs_no_waterfall() {
     // The console compiler's way with a descriptor it joins per lane:

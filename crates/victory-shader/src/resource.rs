@@ -741,26 +741,53 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    /// For a join `v` whose every incoming value adds to an `s_getpc_b64` low
-    /// dword: the first of those (one level of joins only). The paths may add
-    /// to different ones: two tables in the code, one picked by control flow
-    /// (the title's fog reconstruction reads its sample offsets from
-    /// one of two tables, by the sample's number; refused, the lit frame was
-    /// multiplied by a fog transmittance nothing had written).
+    /// For a join or select `v` whose every incoming value adds to an
+    /// `s_getpc_b64` low dword: the first of those. The paths may add to
+    /// different ones: two tables in the code, one picked by control flow
+    /// (the title's fog reconstruction reads its sample offsets from one of
+    /// two tables, by the sample's number; refused, the lit frame was
+    /// multiplied by a fog transmittance nothing had written), or two indices
+    /// into code tables picked by `s_cselect`/`s_cmov`/`v_cndmask_b32` (the
+    /// title's GI SH deringing shader picks between two PC-relative lookup
+    /// addresses with `s_cselect_b32`; refused, it fell back to `SLOT_MEMORY`
+    /// on unmapped page 0, read `0.0`, divided `1.0 / 0.0`, and flashed indoor
+    /// SH probes bright white).
     fn code_join(&self, v: Value) -> Option<Value> {
-        let (b, i) = self.phis[v.0 as usize]?;
-        let mut base = None;
-        for &a in &self.p.blocks[b].phis[i].args {
-            let Term::Value(x) = self.vorigin(a) else {
-                return None;
-            };
-            if x == v {
-                continue;
+        if let Some((b, i)) = self.phis[v.0 as usize] {
+            let mut base = None;
+            for &a in &self.p.blocks[b].phis[i].args {
+                let Term::Value(x) = self.vorigin(a) else {
+                    return None;
+                };
+                if x == v {
+                    continue;
+                }
+                let pc = self.code_base(x, 4)?;
+                base = base.or(Some(pc));
             }
-            let pc = self.code_base(x, 4)?;
-            base = base.or(Some(pc));
+            return base;
         }
-        base
+        let [a, b] = self.code_select(v)?;
+        let (Term::Value(a), Term::Value(b)) = (a, b) else {
+            return None;
+        };
+        let pc = self.code_base(a, 4)?;
+        self.code_base(b, 4)?;
+        Some(pc)
+    }
+
+    /// Both arms of a scalar (`s_cselect`/`s_cmov`) or per-lane (`v_cndmask_b32`)
+    /// select writing `v`, resolved through moves.
+    fn code_select(&self, v: Value) -> Option<[Term; 2]> {
+        if let Some((_, set, clear)) = self.picked(v) {
+            return Some([set, clear]);
+        }
+        let (_, set, clear) = self.lane_picked(v)?;
+        let orig = |t| match t {
+            Term::Value(x) => self.vorigin(x),
+            c => c,
+        };
+        Some([orig(set), orig(clear)])
     }
 
     /// `t` is the high dword of an `s_getpc_b64`, or `s_addc_u32`s of one:
@@ -800,6 +827,14 @@ impl<'a> Tracer<'a> {
         if depth == 0 || self.phis[v.0 as usize].is_some() {
             return None;
         }
+        if let Some([a, b]) = self.code_select(v) {
+            let (Term::Value(a), Term::Value(b)) = (a, b) else {
+                return None;
+            };
+            let pc = self.code_base(a, depth - 1)?;
+            self.code_base(b, depth - 1)?;
+            return Some(pc);
+        }
         let terms = self
             .sop2(v, &["s_add_u32", "s_add_i32"])
             .map(|(_, t)| t)
@@ -808,19 +843,6 @@ impl<'a> Tracer<'a> {
             Term::Value(x) => self.code_base(x, depth - 1),
             Term::Const(_) => None,
         })
-    }
-
-    /// `t` is `high` or an `s_addc_u32` of it.
-    fn is_high(&self, t: Term, high: Value) -> bool {
-        match t {
-            Term::Value(x) => {
-                x == high
-                    || self
-                        .sop2(x, &["s_addc_u32"])
-                        .is_some_and(|(_, [p, q])| p == Term::Value(high) || q == Term::Value(high))
-            }
-            Term::Const(_) => false,
-        }
     }
 
     /// The VGPR value `v_readfirstlane_b32` reads to write the scalar `v`.
@@ -1036,47 +1058,39 @@ impl<'a> Tracer<'a> {
     }
 
     /// `hi` adds something (with carry) to `high`: `s_addc_u32` or
-    /// `v_add_co_ci_u32` with `high` as an operand.
+    /// `v_add_co_ci_u32` with `high` as an operand, possibly joined by a phi or
+    /// `s_cselect`/`s_cmov`/`v_cndmask_b32` ([`Self::code_join`]).
     fn carried(&self, hi: Term, high: Value) -> bool {
+        self.carried_in(hi, high, self.code_high(Term::Value(high)), 6)
+    }
+
+    /// [`Self::carried`], at most `depth` joins/carries deep.
+    fn carried_in(&self, hi: Term, high: Value, allow_code: bool, depth: u32) -> bool {
         let Term::Value(v) = hi else { return false };
-        if v == high {
+        if v == high || (allow_code && self.code_high(hi)) {
             return true;
         }
-        // A join ([`Self::code_join`]): every path carries into the table's high half.
+        if depth == 0 {
+            return false;
+        }
+        // A join or select ([`Self::code_join`]): every path carries into the
+        // high half (or another code table's high half when `allow_code`).
         if let Some((b, i)) = self.phis[v.0 as usize] {
-            // A path may carry into another table's high half ([`Self::code_join`]).
-            let high_of = |t: Term| self.is_high(t, high) || self.code_high(t);
             return self.p.blocks[b].phis[i].args.iter().all(|&a| {
                 let t = self.vorigin(a);
-                if t == Term::Value(v) || high_of(t) {
-                    return true;
-                }
-                let Term::Value(x) = t else {
-                    return false;
-                };
-                // Computed in VGPRs and taken from the first lane.
-                let x = match self.first_lane(x).map(|lane| self.vorigin(lane)) {
-                    Some(Term::Value(y)) => y,
-                    Some(Term::Const(_)) => return false,
-                    None => x,
-                };
-                let Some(inst) = self.def(x) else {
-                    return false;
-                };
-                let Fields::Valu(f) = &inst.fields else {
-                    return false;
-                };
-                inst.name() == "v_add_co_ci_u32"
-                    && f.src[..2.min(f.src.len())]
-                        .iter()
-                        .any(|o| self.vterm(inst, o).is_some_and(high_of))
+                t == Term::Value(v) || self.carried_in(t, high, allow_code, depth - 1)
             });
         }
+        if let Some([a, b]) = self.code_select(v) {
+            return self.carried_in(a, high, allow_code, depth - 1)
+                && self.carried_in(b, high, allow_code, depth - 1);
+        }
         if let Some(lane) = self.first_lane(v) {
-            return self.carried(self.vorigin(lane), high);
+            return self.carried_in(self.vorigin(lane), high, allow_code, depth);
         }
         if let Some((_, [a, b])) = self.sop2(v, &["s_addc_u32"]) {
-            return self.carried(a, high) || self.carried(b, high);
+            return self.carried_in(a, high, allow_code, depth - 1)
+                || self.carried_in(b, high, allow_code, depth - 1);
         }
         let Some(inst) = self.def(v) else {
             return false;
@@ -1085,9 +1099,10 @@ impl<'a> Tracer<'a> {
             return false;
         };
         inst.name() == "v_add_co_ci_u32"
-            && f.src[..2.min(f.src.len())]
-                .iter()
-                .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried(t, high)))
+            && f.src[..2.min(f.src.len())].iter().any(|o| {
+                self.vterm(inst, o)
+                    .is_some_and(|t| self.carried_in(t, high, allow_code, depth - 1))
+            })
     }
 
     fn why_no_base(&self, dynamic: Option<Value>) -> &'static str {
