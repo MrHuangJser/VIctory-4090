@@ -7088,6 +7088,30 @@ impl<'a> Lower<'a> {
 
         let trace_c = self.cur;
 
+        // Determine whether `header_block` strictly dominates every committed
+        // post-loop `AttrSource::Single(qidx)` load (and `qidx` is not merged),
+        // so we can (a) cache `CommittedStatus(rq) == 1` once per query to fuse
+        // all post-loop attribute diamonds and (b) skip `TraceRayInline` +
+        // `Proceed` entirely when `!ray_valid` without ever invoking
+        // `CommittedStatus` on an uninitialized `RayQuery`.
+        let is_merged_q = self
+            .rq
+            .merged_queries
+            .iter()
+            .any(|mq| mq.queries.contains(&qidx));
+        let mut has_dom_single_committed_attr = false;
+        let mut all_single_committed_dom = true;
+        for (&(ab, _), al) in &self.rq.attr_loads {
+            if !al.candidate && al.source == AttrSource::Single(qidx) {
+                if ir_strictly_dominates(self.x.p, header_block, ab) {
+                    has_dom_single_committed_attr = true;
+                } else {
+                    all_single_committed_dom = false;
+                }
+            }
+        }
+        let can_skip_invalid = !is_merged_q && all_single_committed_dom;
+
         // 4. Sanitize `RayDesc` and emit `dx.op.rayQuery_TraceRayInline`!
         let (ray_valid, safe_mask, safe_origin, safe_tmin, safe_dir, safe_tmax) = self
             .sanitize_ray_desc(
@@ -7102,8 +7126,19 @@ impl<'a> Lower<'a> {
             Some(df) => self.i32_of(df).map_err(fail)?,
             None => self.s.m.i32(0),
         };
+        let (pre_proceed_blk, ray_merge_blk) = if can_skip_invalid {
+            let do_trace_blk = self.s.m.new_block();
+            let rm_blk = self.s.m.new_block();
+            self.s
+                .m
+                .terminate(trace_c, Term::CondBr(ray_valid, do_trace_blk, rm_blk));
+            self.cur = do_trace_blk;
+            (do_trace_blk, Some(rm_blk))
+        } else {
+            (trace_c, None)
+        };
         self.s.ray_query_trace_inline(
-            trace_c,
+            pre_proceed_blk,
             rq,
             tlas_handle,
             dyn_flags,
@@ -7117,7 +7152,7 @@ impl<'a> Lower<'a> {
         // 5. Emit the `while (rayQuery_Proceed(rq))` loop!
         let proceed_hdr = self.s.m.new_block();
         let done_blk = self.s.m.new_block();
-        self.s.m.terminate(trace_c, Term::Br(proceed_hdr));
+        self.s.m.terminate(pre_proceed_blk, Term::Br(proceed_hdr));
 
         // Create `proceed_hdr` PHIs for user callback accumulators.
         let i32t = self.s.t.i32;
@@ -7129,20 +7164,30 @@ impl<'a> Lower<'a> {
         let has_more = self.s.ray_query_proceed(proceed_hdr, rq);
 
         if let Some(cb) = &q.callback {
-            let cb_check = self.s.m.new_block();
             let cb_body = self.s.m.new_block();
             let cb_latch = self.s.m.new_block();
-            self.s
-                .m
-                .terminate(proceed_hdr, Term::CondBr(has_more, cb_check, done_blk));
-
-            // Guard: only run triangle candidate callback if `CandidateType(rq) == 0` (non-opaque triangle).
-            let ctype = self.s.ray_query_state_i32(cb_check, rq, rq_op::CANDIDATE_TYPE);
-            let k0 = self.s.m.i32(0);
-            let is_tri = self.s.m.cmp(cb_check, pred::EQ, ctype, k0);
-            self.s
-                .m
-                .terminate(cb_check, Term::CondBr(is_tri, cb_body, cb_latch));
+            // When `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (0x200) is set on the
+            // allocated `RayQuery`, DXR 1.1 guarantees `Proceed()` only stops
+            // on non-opaque triangles (`CandidateType == 0`), so skip the
+            // redundant `CANDIDATE_TYPE` state query & branch.
+            let cb_check = if (q.const_ray_flags & 0x200) != 0 {
+                self.s
+                    .m
+                    .terminate(proceed_hdr, Term::CondBr(has_more, cb_body, done_blk));
+                None
+            } else {
+                let check = self.s.m.new_block();
+                self.s
+                    .m
+                    .terminate(proceed_hdr, Term::CondBr(has_more, check, done_blk));
+                let ctype = self.s.ray_query_state_i32(check, rq, rq_op::CANDIDATE_TYPE);
+                let k0 = self.s.m.i32(0);
+                let is_tri = self.s.m.cmp(check, pred::EQ, ctype, k0);
+                self.s
+                    .m
+                    .terminate(check, Term::CondBr(is_tri, cb_body, cb_latch));
+                Some(check)
+            };
 
             // Inside `cb_body`: bind candidate inputs, committed-so-far inputs,
             // accumulator PHIs, and prebound pre-callback lane bits!
@@ -7428,22 +7473,21 @@ impl<'a> Lower<'a> {
                     self.s.ray_query_abort(do_commit, rq);
                 }
                 self.s.m.terminate(do_commit, Term::Br(cb_latch));
-                // Merge accumulator values at `cb_latch` from `cb_check` (non-tri), `cb_end_dxil`, `do_commit`.
+                // Merge accumulator values at `cb_latch` from optional `cb_check`, `cb_end_dxil`, `do_commit`.
                 for ((acc_phi, &init), &next_v) in
                     acc_phis.iter().zip(&acc_inits).zip(&acc_nexts)
                 {
                     let latch_phi = self.s.m.phi(cb_latch, i32t);
-                    self.s.m.set_phi(
-                        latch_phi,
-                        vec![
-                            (*acc_phi, cb_check),
-                            (next_v, cb_end_dxil),
-                            (next_v, do_commit),
-                        ],
-                    );
+                    let mut latch_in = Vec::with_capacity(3);
+                    if let Some(check) = cb_check {
+                        latch_in.push((*acc_phi, check));
+                    }
+                    latch_in.push((next_v, cb_end_dxil));
+                    latch_in.push((next_v, do_commit));
+                    self.s.m.set_phi(latch_phi, latch_in);
                     self.s
                         .m
-                        .set_phi(*acc_phi, vec![(init, trace_c), (latch_phi, cb_latch)]);
+                        .set_phi(*acc_phi, vec![(init, pre_proceed_blk), (latch_phi, cb_latch)]);
                 }
             } else {
                 self.s.m.terminate(cb_end_dxil, Term::Br(cb_latch));
@@ -7451,12 +7495,15 @@ impl<'a> Lower<'a> {
                     acc_phis.iter().zip(&acc_inits).zip(&acc_nexts)
                 {
                     let latch_phi = self.s.m.phi(cb_latch, i32t);
+                    let mut latch_in = Vec::with_capacity(2);
+                    if let Some(check) = cb_check {
+                        latch_in.push((*acc_phi, check));
+                    }
+                    latch_in.push((next_v, cb_end_dxil));
+                    self.s.m.set_phi(latch_phi, latch_in);
                     self.s
                         .m
-                        .set_phi(latch_phi, vec![(*acc_phi, cb_check), (next_v, cb_end_dxil)]);
-                    self.s
-                        .m
-                        .set_phi(*acc_phi, vec![(init, trace_c), (latch_phi, cb_latch)]);
+                        .set_phi(*acc_phi, vec![(init, pre_proceed_blk), (latch_phi, cb_latch)]);
                 }
             }
             self.s.m.terminate(cb_latch, Term::Br(proceed_hdr));
@@ -7491,77 +7538,82 @@ impl<'a> Lower<'a> {
         let cached_t = needs_t.then(|| {
             let f = self.s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
             let t_i = self.as_int(f);
-            self.s.m.select(done_blk, ray_valid, t_i, tmax_i32)
+            if can_skip_invalid {
+                t_i
+            } else {
+                self.s.m.select(done_blk, ray_valid, t_i, tmax_i32)
+            }
         });
         let needs_hit_getters = needs_u || needs_v || needs_ff;
-        let (cached_sent, cached_u, cached_v, cached_ff) = if needs_sent || needs_hit_getters {
-            let st_i = self
-                .s
-                .ray_query_state_i32(done_blk, rq, rq_op::COMMITTED_STATUS);
-            let k1 = self.s.m.i32(1);
-            let hit = self.s.m.cmp(done_blk, pred::EQ, st_i, k1);
-            let sent = needs_sent.then(|| {
-                let k8 = self.s.m.i32(8);
-                self.s.m.select(done_blk, hit, k8, zero)
-            });
-            if needs_hit_getters {
-                let hit_blk = self.s.m.new_block();
-                let join_blk = self.s.m.new_block();
-                self.s
-                    .m
-                    .terminate(done_blk, Term::CondBr(hit, hit_blk, join_blk));
-                self.cur = hit_blk;
-                let u_hit = needs_u.then(|| {
-                    let f = self.s.ray_query_state_vec_f32(
-                        hit_blk,
-                        rq,
-                        rq_op::COMMITTED_TRIANGLE_BARYCENTRICS,
-                        0,
-                    );
-                    self.as_int(f)
+        let (done_hit, cached_sent, cached_u, cached_v, cached_ff) =
+            if needs_sent || needs_hit_getters || has_dom_single_committed_attr {
+                let st_i = self
+                    .s
+                    .ray_query_state_i32(done_blk, rq, rq_op::COMMITTED_STATUS);
+                let k1 = self.s.m.i32(1);
+                let hit = self.s.m.cmp(done_blk, pred::EQ, st_i, k1);
+                let sent = needs_sent.then(|| {
+                    let k8 = self.s.m.i32(8);
+                    self.s.m.select(done_blk, hit, k8, zero)
                 });
-                let v_hit = needs_v.then(|| {
-                    let f = self.s.ray_query_state_vec_f32(
-                        hit_blk,
-                        rq,
-                        rq_op::COMMITTED_TRIANGLE_BARYCENTRICS,
-                        1,
-                    );
-                    self.as_int(f)
-                });
-                let k_fe = self.s.m.i32(0xfe);
-                let k_ff = self.s.m.i32(0xff);
-                let ff_hit = needs_ff.then(|| {
-                    let ff = self.s.ray_query_state_i1(
-                        hit_blk,
-                        rq,
-                        rq_op::COMMITTED_TRIANGLE_FRONT_FACE,
-                    );
-                    self.s.m.select(hit_blk, ff, k_fe, k_ff)
-                });
-                self.s.m.terminate(hit_blk, Term::Br(join_blk));
+                if needs_hit_getters {
+                    let hit_blk = self.s.m.new_block();
+                    let join_blk = self.s.m.new_block();
+                    self.s
+                        .m
+                        .terminate(done_blk, Term::CondBr(hit, hit_blk, join_blk));
+                    self.cur = hit_blk;
+                    let u_hit = needs_u.then(|| {
+                        let f = self.s.ray_query_state_vec_f32(
+                            hit_blk,
+                            rq,
+                            rq_op::COMMITTED_TRIANGLE_BARYCENTRICS,
+                            0,
+                        );
+                        self.as_int(f)
+                    });
+                    let v_hit = needs_v.then(|| {
+                        let f = self.s.ray_query_state_vec_f32(
+                            hit_blk,
+                            rq,
+                            rq_op::COMMITTED_TRIANGLE_BARYCENTRICS,
+                            1,
+                        );
+                        self.as_int(f)
+                    });
+                    let k_fe = self.s.m.i32(0xfe);
+                    let k_ff = self.s.m.i32(0xff);
+                    let ff_hit = needs_ff.then(|| {
+                        let ff = self.s.ray_query_state_i1(
+                            hit_blk,
+                            rq,
+                            rq_op::COMMITTED_TRIANGLE_FRONT_FACE,
+                        );
+                        self.s.m.select(hit_blk, ff, k_fe, k_ff)
+                    });
+                    self.s.m.terminate(hit_blk, Term::Br(join_blk));
 
-                self.cur = join_blk;
-                let mut merge_hit = |slot: Option<V>, default_v: V| -> Option<V> {
-                    slot.map(|hv| {
-                        let phi = self.s.m.phi(join_blk, i32t);
-                        self.s
-                            .m
-                            .set_phi(phi, vec![(hv, hit_blk), (default_v, done_blk)]);
-                        phi
-                    })
-                };
-                let cu = merge_hit(u_hit, zero);
-                let cv = merge_hit(v_hit, zero);
-                let cff = merge_hit(ff_hit, k_ff);
-                out_blk = join_blk;
-                (sent, cu, cv, cff)
+                    self.cur = join_blk;
+                    let mut merge_hit = |slot: Option<V>, default_v: V| -> Option<V> {
+                        slot.map(|hv| {
+                            let phi = self.s.m.phi(join_blk, i32t);
+                            self.s
+                                .m
+                                .set_phi(phi, vec![(hv, hit_blk), (default_v, done_blk)]);
+                            phi
+                        })
+                    };
+                    let cu = merge_hit(u_hit, zero);
+                    let cv = merge_hit(v_hit, zero);
+                    let cff = merge_hit(ff_hit, k_ff);
+                    out_blk = join_blk;
+                    (Some(hit), sent, cu, cv, cff)
+                } else {
+                    (Some(hit), sent, None, None, None)
+                }
             } else {
-                (sent, None, None, None)
-            }
-        } else {
-            (None, None, None, None)
-        };
+                (None, None, None, None, None)
+            };
 
         let mut rq_live_vals = Vec::with_capacity(q.live_outs.len());
         for &(_, kind, _) in &q.live_outs {
@@ -7577,9 +7629,47 @@ impl<'a> Lower<'a> {
             rq_live_vals.push(v);
         }
 
-        // If `active_guard` wrapped the query, merge `out_blk` with `entry_blk` in `merge_blk`!
+        // If `!ray_valid` skipped `TraceRayInline`, merge miss defaults into `ray_merge_blk`.
+        let k_false = self.s.m.bool(false);
+        let i1t = self.s.t.i1;
+        let (mut post_blk, mut post_hit) = if let Some(rm_blk) = ray_merge_blk {
+            let k_ff = self.s.m.i32(0xff);
+            self.s.m.terminate(out_blk, Term::Br(rm_blk));
+            self.cur = rm_blk;
+            for ((_, kind, _), rq_v) in q.live_outs.iter().zip(&mut rq_live_vals) {
+                let miss_v = match *kind {
+                    LiveOutKind::CommittedRayT => tmax_i32,
+                    LiveOutKind::CommittedFrontFace => k_ff,
+                    LiveOutKind::Accumulator(idx) => acc_inits[idx],
+                    LiveOutKind::CommittedHitSentinel
+                    | LiveOutKind::CommittedBaryU
+                    | LiveOutKind::CommittedBaryV
+                    | LiveOutKind::IterOverflowZero
+                    | LiveOutKind::DeadZero => zero,
+                };
+                if *rq_v != miss_v {
+                    let phi = self.s.m.phi(rm_blk, i32t);
+                    self.s
+                        .m
+                        .set_phi(phi, vec![(*rq_v, out_blk), (miss_v, trace_c)]);
+                    *rq_v = phi;
+                }
+            }
+            let merged_hit = done_hit.map(|h| {
+                let phi = self.s.m.phi(rm_blk, i1t);
+                self.s
+                    .m
+                    .set_phi(phi, vec![(h, out_blk), (k_false, trace_c)]);
+                phi
+            });
+            (rm_blk, merged_hit)
+        } else {
+            (out_blk, done_hit)
+        };
+
+        // If `active_guard` wrapped the query, merge `post_blk` with `entry_blk` in `merge_blk`!
         let final_blk = if let Some((_, merge_blk, live_inits)) = active_guard {
-            self.s.m.terminate(out_blk, Term::Br(merge_blk));
+            self.s.m.terminate(post_blk, Term::Br(merge_blk));
             self.cur = merge_blk;
             for ((&(val, kind, init_phi), &rq_v), &init_v) in
                 q.live_outs.iter().zip(&rq_live_vals).zip(&live_inits)
@@ -7592,18 +7682,30 @@ impl<'a> Lower<'a> {
                     let phi = self.s.m.phi(merge_blk, i32t);
                     self.s
                         .m
-                        .set_phi(phi, vec![(rq_v, out_blk), (init_v, entry_blk)]);
+                        .set_phi(phi, vec![(rq_v, post_blk), (init_v, entry_blk)]);
                     phi
                 };
                 self.vals.insert(val, Val::I32(merged));
             }
+            post_hit = post_hit.map(|h| {
+                let phi = self.s.m.phi(merge_blk, i1t);
+                self.s
+                    .m
+                    .set_phi(phi, vec![(h, post_blk), (k_false, entry_blk)]);
+                phi
+            });
+            post_blk = merge_blk;
             merge_blk
         } else {
             for (&(val, _, _), &rq_v) in q.live_outs.iter().zip(&rq_live_vals) {
                 self.vals.insert(val, Val::I32(rq_v));
             }
-            out_blk
+            post_blk
         };
+        let _ = post_blk;
+        if has_dom_single_committed_attr && let Some(hit_v) = post_hit {
+            self.rq_committed_hit.insert(qidx, (header_block, hit_v));
+        }
 
         // 7. Connect `final_blk` directly to `q.exit`, masquerading as `q.latch` for `q.exit`'s PHIs!
         self.tail[q.latch] = Some(final_blk);
@@ -7740,24 +7842,31 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Emits `CommittedStatus(rq) == 1` before loading committed `RayQuery`
-    /// attributes so missed lanes never call undefined `Committed*()` getters.
+    /// Emits `CommittedStatus(rq) == 1` (or reuses a cached dominating
+    /// `is_hit` boolean) before loading committed `RayQuery` attributes so
+    /// missed lanes never call undefined `Committed*()` getters.
     /// Terminates `self.cur` (branching to `join_blk` on miss and to a fresh
     /// load block on hit) and appends both incoming edges to `incoming`.
     fn emit_committed_attr_checked(
         &mut self,
         rq: V,
+        cached_hit: Option<V>,
         kind: AttrKind,
         zero: V,
         join_blk: usize,
         incoming: &mut [Vec<(V, usize)>],
     ) {
         let cur_blk = self.cur;
-        let st = self
-            .s
-            .ray_query_state_i32(cur_blk, rq, rq_op::COMMITTED_STATUS);
-        let k1 = self.s.m.i32(1);
-        let is_hit = self.s.m.cmp(cur_blk, pred::EQ, st, k1);
+        let is_hit = match cached_hit {
+            Some(h) => h,
+            None => {
+                let st = self
+                    .s
+                    .ray_query_state_i32(cur_blk, rq, rq_op::COMMITTED_STATUS);
+                let k1 = self.s.m.i32(1);
+                self.s.m.cmp(cur_blk, pred::EQ, st, k1)
+            }
+        };
         let load_blk = self.s.m.new_block();
         self.s
             .m
@@ -7852,7 +7961,20 @@ impl<'a> Lower<'a> {
                         incoming[c].push((w, end_blk));
                     }
                 } else {
-                    self.emit_committed_attr_checked(rq, al.kind, zero, join_blk, &mut incoming);
+                    let cached_hit = self
+                        .rq_committed_hit
+                        .get(&qidx)
+                        .and_then(|&(hdr, hit_v)| {
+                            ir_strictly_dominates(self.x.p, hdr, b).then_some(hit_v)
+                        });
+                    self.emit_committed_attr_checked(
+                        rq,
+                        cached_hit,
+                        al.kind,
+                        zero,
+                        join_blk,
+                        &mut incoming,
+                    );
                 }
             }
             AttrSource::Merged(midx) => {
@@ -7875,6 +7997,7 @@ impl<'a> Lower<'a> {
                     if is_last {
                         self.emit_committed_attr_checked(
                             rq,
+                            None,
                             al.kind,
                             zero,
                             join_blk,
@@ -7892,6 +8015,7 @@ impl<'a> Lower<'a> {
                         self.cur = hit_blk;
                         self.emit_committed_attr_checked(
                             rq,
+                            None,
                             al.kind,
                             zero,
                             join_blk,
@@ -7923,6 +8047,32 @@ impl<'a> Lower<'a> {
         }
         Ok(())
     }
+}
+
+/// True when IR block `dom` strictly dominates IR block `target` (`dom != target`
+/// and `target` is unreachable from entry block `0` without visiting `dom`).
+fn ir_strictly_dominates(p: &Program, dom: usize, target: usize) -> bool {
+    if dom == target || p.blocks.is_empty() || target >= p.blocks.len() {
+        return false;
+    }
+    if dom == 0 {
+        return true;
+    }
+    let mut visited = vec![false; p.blocks.len()];
+    let mut stack = vec![0usize];
+    visited[0] = true;
+    while let Some(b) = stack.pop() {
+        if b == target {
+            return false;
+        }
+        for s in p.blocks[b].exit.successors() {
+            if s != dom && !visited[s] {
+                visited[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]

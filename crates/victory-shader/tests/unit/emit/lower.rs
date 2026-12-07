@@ -1141,3 +1141,34 @@ fn divergent_broadcast_quad_read_is_guarded() {
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
 }
+
+#[test]
+fn uav_barrier_sites_downgrades_pre_store_lds_barrier_and_keeps_post_store_fence() {
+    let words = [
+        0xD834_0000,
+        0x0000_0000, // ds_write_b32 v0, v0
+        0xBF8A_0000, // s_barrier #1 (pure LDS before any UAV store -> excluded)
+        0xDC70_8000,
+        0x007D_0002, // global_store_dword v[2:3], v0, off
+        0xBF8A_0000, // s_barrier #2 (after global_store_dword -> requires UAV fence)
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let p = ir::build(&code, false, 8).unwrap();
+    let sites = super::uav_barrier_sites(&p, &super::rayquery::Plan::default());
+    let barriers: Vec<(usize, usize)> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, blk)| {
+            blk.insts
+                .iter()
+                .enumerate()
+                .filter(|(_, inst)| inst.name() == "s_barrier")
+                .map(move |(i, _)| (b, i))
+        })
+        .collect();
+    assert_eq!(barriers.len(), 2);
+    assert!(!sites.contains(&barriers[0]), "pre-store LDS barrier must not need UAVFenceGlobal");
+    assert!(sites.contains(&barriers[1]), "post-store barrier must keep UAVFenceGlobal");
+}

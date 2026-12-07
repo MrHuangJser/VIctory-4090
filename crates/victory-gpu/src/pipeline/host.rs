@@ -615,13 +615,26 @@ impl HostPipeline {
                         });
                         continue;
                     }
+                    // Root CBVs and TLAS SRVs are read-only while bound at execute
+                    // (barriers advance `HostList::write_epoch`, which invalidates
+                    // `Draw::host_root_va_mask` so re-binds start a fresh window).
+                    // Internal stride/memory SRVs and all UAVs stay `DATA_VOLATILE`.
+                    let is_tlas = kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                        && (victory_shader::emit::SLOT_TLAS_BASE
+                            ..=victory_shader::emit::SLOT_TLAS_MAX)
+                            .contains(&slot);
+                    let desc_flags = if kind == D3D12_ROOT_PARAMETER_TYPE_CBV || is_tlas {
+                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                    } else {
+                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                    };
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: desc_flags,
                             },
                         },
                         ShaderVisibility: visibility,
@@ -649,7 +662,15 @@ impl HostPipeline {
             bound.push(stage);
         }
         let is_bake_shader = bound.iter().any(|s| crate::draw::bake_shader(&s.shader));
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let has_ps = stages.iter().any(|&(_, v)| v == D3D12_SHADER_VISIBILITY_PIXEL);
+        let rs_flags = root_signature_flags(
+            compute.is_some(),
+            mesh.is_some(),
+            has_ps,
+            host.mesh_shaders(),
+        );
+        let (root, root_blob) =
+            match root_signature_with_flags(&host.device, &params, &samplers, rs_flags) {
             Ok(root) => root,
             Err(e) => {
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
@@ -1282,6 +1303,52 @@ type RootSigMap = std::collections::HashMap<Box<[u32]>, CachedRootSig>;
 
 static ROOT_SIGNATURES: std::sync::RwLock<Option<RootSigMap>> = std::sync::RwLock::new(None);
 
+/// Computes exact D3D12 Root Signature 1.1 stage-access & input-layout flags
+/// so the driver omits root-parameter allocation/upload for absent graphics
+/// stages (`HS`/`DS`/`GS`/`AS`, `VS` on mesh pipelines, `MS` on VS pipelines,
+/// and `PS` on depth-only passes).
+fn root_signature_flags(
+    compute: bool,
+    mesh: bool,
+    has_ps: bool,
+    mesh_tier_supported: bool,
+) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    let base = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    if compute {
+        return base;
+    }
+    // `rect_gs` (synthetic rectangle expander) accesses zero root parameters.
+    let mut flags = base
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+    if mesh {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS
+            | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+    } else {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        if mesh_tier_supported {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS;
+        }
+    }
+    if !has_ps {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS;
+    }
+    flags
+}
+
+fn root_signature_with_flags(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    root_signature_with_flags_in(device, params, samplers, flags, true, &ROOT_SIGNATURES)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1291,6 +1358,7 @@ fn root_signature(
     root_signature_in(device, params, samplers, compute, true, &ROOT_SIGNATURES)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn root_signature_in(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1307,6 +1375,17 @@ fn root_signature_in(
     let flags = input
         | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
         | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    root_signature_with_flags_in(device, params, samplers, flags, cached, cache)
+}
+
+fn root_signature_with_flags_in(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+    cached: bool,
+    cache: &std::sync::RwLock<Option<RootSigMap>>,
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
     let key = cached.then(|| root_sig_key(device, flags, params, samplers)).flatten();
     if let Some(key) = &key
         && let Some(entry) = cache

@@ -3575,3 +3575,284 @@ fn max_u32_bound_handles_safe_sub_acyclic_phi_and_nonneg_imin() {
     assert_eq!(m.int_k(args[3]), Some((1, 1)), "acyclic phi(x & 15, x & 7) < 32 must fold true");
     let _ = m.write();
 }
+
+#[test]
+fn bypass_guarded_selects_eliminates_chains_and_protects_divisors() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i1t = m.int(1);
+    let void = m.void();
+    let rdi_ty = m.func_ty(i32t, vec![]);
+    let rdi = m.function("rdi", rdi_ty, None, false);
+    let rdb_ty = m.func_ty(i1t, vec![]);
+    let rdb = m.function("rdb", rdb_ty, None, false);
+    let sink_ty = m.func_ty(void, vec![i32t, i32t]);
+    let sink = m.function("sink", sink_ty, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+    let b0 = m.new_block();
+    let g = m.call(b0, rdb, vec![]);
+    let a = m.call(b0, rdi, vec![]);
+    let old1 = m.call(b0, rdi, vec![]);
+    let old2 = m.call(b0, rdi, vec![]);
+    let k1 = m.i32(1);
+    let k7 = m.i32(7);
+    // Pure chain: `s1 = select(g, a, old1); add = s1 + 7; s2 = select(g, add, old2)`.
+    // Under `g == true`, `add` only needs `a`, bypassing `s1` (and dropping `s1`).
+    let s1 = m.select(b0, g, a, old1);
+    let add = m.bin(b0, Bin::Add, s1, k7);
+    let s2 = m.select(b0, g, add, old2);
+    // Trapping divisor protection: `d = select(g, a, 1); q = old2 / d; s3 = select(g, q, old1)`.
+    // `UDiv` MUST NOT bypass `d` to `a`, because `a` may be 0 when `!g`.
+    let d = m.select(b0, g, a, k1);
+    let q = m.bin(b0, Bin::UDiv, old2, d);
+    let s3 = m.select(b0, g, q, old1);
+    m.call(b0, sink, vec![s2, s3]);
+    m.terminate(b0, Term::Ret);
+    m.optimise(ALL);
+
+    let selects: usize = m.blocks[b0]
+        .body
+        .iter()
+        .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+        .count();
+    // `s1` is eliminated; `s2`, `d`, `s3` remain (3 selects).
+    assert_eq!(selects, 3, "interior guarded select must bypass while divisor select stays");
+    let udiv_id = m.blocks[b0]
+        .body
+        .iter()
+        .copied()
+        .find(|&id| matches!(m.insts[id as usize].op, Op::Bin(Bin::UDiv, ..)))
+        .expect("udiv");
+    let Op::Bin(Bin::UDiv, _, denom) = m.insts[udiv_id as usize].op else { unreachable!() };
+    assert!(
+        matches!(denom, V::Inst(id) if matches!(m.insts[id as usize].op, Op::Select(..))),
+        "UDiv divisor select must not be bypassed"
+    );
+    let _ = m.write();
+}
+
+#[test]
+fn pure_lds_barrier_preserves_load_cse_and_merges_adjacent_barriers() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i8t = m.int(8);
+    let f32t = m.float();
+    let void = m.void();
+    let p_i8 = m.ptr(i8t);
+    let handle_t = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let resret_t = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let mk_h_ty = m.func_ty(handle_t, vec![]);
+    let mk_h = m.function("mk_h", mk_h_ty, Some(Attr::ReadNone), false);
+    let load_ty = m.func_ty(resret_t, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+    let raw_load = m.function("dx.op.rawBufferLoad.f32", load_ty, Some(Attr::ReadOnly), false);
+    let bar_ty = m.func_ty(void, vec![i32t, i32t]);
+    let bar = m.function("dx.op.barrier", bar_ty, Some(Attr::NoUnwind), false);
+    let sink_ty = m.func_ty(void, vec![f32t]);
+    let sink = m.function("sink", sink_ty, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+    let b0 = m.new_block();
+    let h = m.call(b0, mk_h, vec![]);
+    let (op_ld, op_bar) = (m.i32(139), m.i32(80));
+    let (k0, k4, k9, k8) = (m.i32(0), m.i32(4), m.i32(9), m.i32(8));
+    let m1 = m.int_const(i8t, 1);
+    let iu = m.undef(i32t);
+    let l1 = m.call(b0, raw_load, vec![op_ld, h, k0, iu, m1, k4]);
+    let v1 = m.extract(b0, l1, 0);
+    // Two adjacent pure-LDS barriers (`mode = 9` and `mode = 8`) separated only by pure ALU.
+    m.call(b0, bar, vec![op_bar, k9]);
+    let doubled = m.bin(b0, Bin::Add, v1, v1);
+    m.call(b0, bar, vec![op_bar, k8]);
+    // Same rawBufferLoad after pure-LDS barrier must CSE with `l1`!
+    let l2 = m.call(b0, raw_load, vec![op_ld, h, k0, iu, m1, k4]);
+    let v2 = m.extract(b0, l2, 0);
+    let sum = m.bin(b0, Bin::Add, doubled, v2);
+    m.call(b0, sink, vec![sum]);
+    m.terminate(b0, Term::Ret);
+    m.optimise(ALL);
+
+    let loads: usize = m.blocks[b0]
+        .body
+        .iter()
+        .filter(|&&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.f32"))
+        .count();
+    let bars: Vec<u64> = m.blocks[b0]
+        .body
+        .iter()
+        .filter_map(|&id| match &m.insts[id as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.barrier" => {
+                m.int_k(args[1]).map(|(_, v)| v)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(loads, 1, "pure-LDS barrier must not invalidate rawBufferLoad CSE");
+    assert_eq!(bars, vec![9], "adjacent pure-separated barriers must merge into 9 | 8 = 9");
+    let _ = m.write();
+}
+
+#[test]
+fn coalesce_raw_loads_and_stores_with_alignment_widening() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i8t = m.int(8);
+    let void = m.void();
+    let p_i8 = m.ptr(i8t);
+    let handle_t = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let resret_t = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+    let mk_h_ty = m.func_ty(handle_t, vec![]);
+    let mk_h = m.function("mk_h", mk_h_ty, Some(Attr::ReadNone), false);
+    let rdi_ty = m.func_ty(i32t, vec![]);
+    let rdi = m.function("rdi", rdi_ty, None, false);
+    let load_ty = m.func_ty(resret_t, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+    let raw_load = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+    let store_ty = m.func_ty(void, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+    let raw_store = m.function("dx.op.rawBufferStore.i32", store_ty, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+    let b0 = m.new_block();
+    let h = m.call(b0, mk_h, vec![]);
+    let idx = m.call(b0, rdi, vec![]);
+    let (k4, k8, k12) = (m.i32(4), m.i32(8), m.i32(12));
+    let base = m.bin(b0, Bin::Shl, idx, k4); // 16-byte aligned!
+    let off8 = m.bin(b0, Bin::Add, base, k8);
+    let off4 = m.bin(b0, Bin::Add, base, k4);
+    let off12 = m.bin(b0, Bin::Add, base, k12);
+    let (op_ld, op_st) = (m.i32(139), m.i32(140));
+    let (m1, m3) = (m.int_const(i8t, 1), m.int_const(i8t, 3));
+    let iu = m.undef(i32t);
+    // Two x2 loads at `base+0` and `base+8` -> must merge into 1 x4 load with align=16!
+    let l_lo = m.call(b0, raw_load, vec![op_ld, h, base, iu, m3, k4]);
+    let l_hi = m.call(b0, raw_load, vec![op_ld, h, off8, iu, m3, k4]);
+    let (x0, x1) = (m.extract(b0, l_lo, 0), m.extract(b0, l_lo, 1));
+    let (x2, x3) = (m.extract(b0, l_hi, 0), m.extract(b0, l_hi, 1));
+    // Four scalar stores (out of offset order) at `base+0, +4, +8, +12` -> must merge into 1 x4 store with align=16!
+    m.call(b0, raw_store, vec![op_st, h, off4, iu, x1, iu, iu, iu, m1, k4]);
+    m.call(b0, raw_store, vec![op_st, h, base, iu, x0, iu, iu, iu, m1, k4]);
+    m.call(b0, raw_store, vec![op_st, h, off12, iu, x3, iu, iu, iu, m1, k4]);
+    m.call(b0, raw_store, vec![op_st, h, off8, iu, x2, iu, iu, iu, m1, k4]);
+    m.terminate(b0, Term::Ret);
+    m.optimise(ALL);
+
+    let loads: Vec<(u64, u64)> = m.blocks[b0]
+        .body
+        .iter()
+        .filter_map(|&id| match &m.insts[id as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32" => {
+                Some((m.int_k(args[4])?.1, m.int_k(args[5])?.1))
+            }
+            _ => None,
+        })
+        .collect();
+    let stores: Vec<(u64, u64)> = m.blocks[b0]
+        .body
+        .iter()
+        .filter_map(|&id| match &m.insts[id as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferStore.i32" => {
+                Some((m.int_k(args[8])?.1, m.int_k(args[9])?.1))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(loads, vec![(15, 16)], "2+2 raw loads on 16B base must merge to mask=15, align=16");
+    assert_eq!(stores, vec![(15, 16)], "4 scalar raw stores on 16B base must merge to mask=15, align=16");
+    let _ = m.write();
+}
+
+#[test]
+fn clear_uniform_handle_flags_preserves_divergent_and_clears_uniform() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i1t = m.int(1);
+    let i8t = m.int(8);
+    let void = m.void();
+    let p_i8 = m.ptr(i8t);
+    let handle_t = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let gid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let gid = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+    let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+    let heap_ty = m.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+    let mk_heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+    let sink_ty = m.func_ty(void, vec![handle_t, handle_t]);
+    let sink = m.function("sink", sink_ty, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+    let b0 = m.new_block();
+    let (k0, k3, op_gid, op_tid) = (m.i32(0), m.i32(3), m.i32(94), m.i32(93));
+    let g = m.call(b0, gid, vec![op_gid, k0]);
+    let t = m.call(b0, tid, vec![op_tid, k0]);
+    let u_idx = m.bin(b0, Bin::Add, g, k3);
+    let d_idx = m.bin(b0, Bin::Add, g, t);
+    let (yes, no, op_heap) = (m.bool(true), m.bool(false), m.i32(218));
+    let hu = m.call(b0, mk_heap, vec![op_heap, u_idx, no, yes]);
+    let hd = m.call(b0, mk_heap, vec![op_heap, d_idx, no, yes]);
+    m.call(b0, sink, vec![hu, hd]);
+    m.terminate(b0, Term::Ret);
+    m.optimise(ALL);
+
+    let flags: Vec<u64> = m.blocks[b0]
+        .body
+        .iter()
+        .filter_map(|&id| match &m.insts[id as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap" => {
+                m.int_k(args[3]).map(|(_, v)| v)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(flags, vec![0, 1], "groupId-derived heap handle must clear nonUniform, threadId-derived must keep it");
+    let _ = m.write();
+}
+
+#[test]
+fn fuse_guarded_diamonds_merges_rayquery_state_and_cses_getters() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i1t = m.int(1);
+    let void = m.void();
+    let rdi_ty = m.func_ty(i32t, vec![]);
+    let rdi = m.function("rdi", rdi_ty, None, false);
+    let rdb_ty = m.func_ty(i1t, vec![]);
+    let rdb = m.function("rdb", rdb_ty, None, false);
+    let rq_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let rq_state = m.function("dx.op.rayQuery_StateScalar.i32", rq_ty, Some(Attr::ReadOnly), false);
+    let sink_ty = m.func_ty(void, vec![i32t, i32t]);
+    let sink = m.function("sink", sink_ty, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+    let b0 = m.new_block();
+    let t1 = m.new_block();
+    let j1 = m.new_block();
+    let t2 = m.new_block();
+    let j2 = m.new_block();
+    let rq = m.call(b0, rdi, vec![]);
+    let hit = m.call(b0, rdb, vec![]);
+    let k0 = m.i32(0);
+    let op_id = m.i32(190);
+    m.terminate(b0, Term::CondBr(hit, t1, j1));
+    let a1 = m.call(t1, rq_state, vec![op_id, rq]);
+    m.terminate(t1, Term::Br(j1));
+    let p1 = m.phi(j1, i32t);
+    m.set_phi(p1, vec![(k0, b0), (a1, t1)]);
+    m.terminate(j1, Term::CondBr(hit, t2, j2));
+    let a2 = m.call(t2, rq_state, vec![op_id, rq]);
+    m.terminate(t2, Term::Br(j2));
+    let p2 = m.phi(j2, i32t);
+    m.set_phi(p2, vec![(k0, j1), (a2, t2)]);
+    m.call(j2, sink, vec![p1, p2]);
+    m.terminate(j2, Term::Ret);
+    m.optimise(ALL);
+
+    let rq_calls: usize = m
+        .blocks
+        .iter()
+        .flat_map(|b| b.body.iter())
+        .filter(|&&id| {
+            matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rayQuery_StateScalar.i32")
+        })
+        .count();
+    assert_eq!(rq_calls, 1, "consecutive rayQuery_State diamonds must fuse and CSE duplicate getters");
+    let _ = m.write();
+}

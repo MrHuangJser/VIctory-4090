@@ -2048,3 +2048,34 @@ Auditing every `shadow.card` / `cards()` / `carded()` branch across `crates/vict
 - `cargo test -p victory-hle --lib --locked -- kernel`: **18 passed, 0 failed**.
 - `cargo test -p victory-gpu --lib --locked -- cardmeter descriptor::host draw::tests host::tests list::thin watch::tests`: **164 passed, 0 failed**.
 - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
+
+---
+
+## 2026-12-07 — Wave 2 Bit-Exact DXIL/RayQuery Passes & Root Signature 1.1 Flags (`30.75 FPS`, `29.25 FPS` Orbit, `15,404 MB` VRAM)
+
+### 1. Implemented Changes (100% Bit-Exact; `fast_float::DEFAULT_PROD = 188` Untouched)
+- **Bit-exact DXIL lowering & bitcode optimizer (`crates/victory-shader/src/emit/{lower.rs, bitcode/opt.rs}`)**:
+  - Replaced shader-wide `writes_uavs` barrier fencing with forward CFG UAV-write reachability (`uav_barrier_sites`), downgrading pure-LDS `s_barrier` calls preceding UAV writes from `AllMemoryBarrierWithGroupSync` (`11`, `MEMBAR.GL`) to `GroupMemoryBarrierWithGroupSync` (`9`, `BAR.SYNC + MEMBAR.CTA`) while preserving cross-threadgroup post-store/atomic fences.
+  - Vectorized scalarized `BufferKind::Cbv` / raw `buffer_load_dwordx2/x3/x4` loads into single `cbuffer_dwords`/`raw_dwords` calls.
+  - Added `barrier_fences_uav` so pure-LDS barriers (`(mode & 6) == 0`) do not poison buffer/texture CSE or load/store coalescing, and added `merge_adjacent_barriers` to fold pure-separated consecutive `dx.op.barrier` calls into `m1 | m2`.
+  - Added `bypass_guarded_selects` (reverse-RPO guard-demand propagation over non-trapping single-lane pure ALU, excluding `UDiv`/`SDiv`/`URem`, cross-lane `deriv*`, handles, and memory/CBV calls) to collapse interior `select(g, new, old)` chains.
+  - Generalized `coalesce_raw_buffer_loads` to merge `mask in {1, 3, 7}` (`2+2 -> 4`, `2+1 -> 3`, `3+1 -> 4`), added alias-safe `coalesce_raw_buffer_stores`, added `widen_raw_buffer_alignment` (`4 -> 8/16` via `known_low_bits(byteOffset)` on raw `ByteAddressBuffer` multi-dword accesses), and added sound greatest-fixed-point `clear_uniform_handle_flags` to clear `nonUniform = 1 -> 0` on wave-uniform `createHandleFromHeap`/`createHandleFromBinding` calls.
+  - Isolated `dx.op.rayQuery_State*` reads into `ReadKind::RayQuery` (`read_rq`, cleared only on mutating `dx.op.rayQuery_*`) and permitted `dx.op.rayQuery_State*` inside `fuse_guarded_diamonds` (`MAX_FUSED_ARM_LEN = 160`).
+- **DXR 1.1 `RayQuery` lowering (`crates/victory-shader/src/emit/rayquery.rs`)**:
+  - Cached `CommittedStatus(rq) == 1` once per dominating single-query hit to collapse post-loop attribute diamonds into one `if (is_hit)` block (and expose duplicate `SynthTriVertex(1/2)` Duff basis computation to CSE).
+  - Skipped redundant `CANDIDATE_TYPE == 0` checks in callbacks when `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`) is set, and skipped `TraceRayInline` + `Proceed` on `!ray_valid` for queries with no merged/non-dominated post-loop committed attribute loads.
+- **Root Signature 1.1 stage-deny & volatility flags (`crates/victory-gpu/src/{pipeline/host.rs, draw.rs}`)**:
+  - Added `root_signature_flags()` emitting exact `DENY_HULL/DOMAIN/GEOMETRY/AMPLIFICATION/VERTEX/MESH/PIXEL_SHADER_ROOT_ACCESS` flags (gated on `host.mesh_shaders()` for `AS`/`MS` flags, omitting `ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT` on mesh pipelines).
+  - Switched Root CBVs and TLAS root SRVs from `DATA_VOLATILE` to `D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE`, invalidating `Draw::host_root_va_mask` whenever `HostList::write_epoch()` advances (retaining `DESCRIPTORS_VOLATILE` on batched 1-view root tables and `DATA_VOLATILE` on internal SRVs/UAVs).
+
+### 2. Verification & Recorded Benchmark (`b170-wave2`, Open-Road + 360° Orbit, 1440p, `-Dlss off`, `VICTORY_HW_RT=1`)
+- **Preload**: `25,790` shaders translated (`0` regressions), `4,644` used PSOs compiled (`0` refused, `0` crashes), `8,124` PSOs saved into `host-pipelines.bin` (`1.33 GB`).
+- **Bench (`b170-wave2` vs `b169-wave1-solid`, HEVC `libx265 crf24` compressed before offline QA)**:
+  - **`fps_avg = 30.75 FPS`** (`1st = 32.24`, **`2nd = 29.25`** `+0.60 FPS`, **`max = 35.8`** `+0.9 FPS`, `1,065` frames), `mem_committed_peak = 27,689 MB`, **`mem_vram_peak = 15,404 MB`** (`-257 MB`), `error_count = 0`, `canopy_ge_10 = 0`, `canopy_max_score = 6.16`, storyboard spotless (`0` blotches/dropouts).
+  - **Key telemetry diagnostic**: `gpu_busy = 23.2 ms` (`gpu_util = 68.7%`, `card_clock` `nothing queued = 11.4–11.9 ms`: `6.2 ms` while `victory-submit` works + `5.7 ms` outside submit work), `cpu_submit = 22.78 ms` (`refreshes = 9.6–11.4 ms` with 87% copying nothing, `ask_watch = 4.0 ms` with `2.6 ms` finding what to ask, `under_flights = 2.8–3.9 ms` for `0.10–0.28 MB`, `victory-send` `card_record = 5.9–6.7 ms` + `ExecuteCommandLists = 2.1–2.5 ms`) — proving **`victory-submit` + `victory-send` CPU bubbles are now the primary wall preventing GPU-limited `~43 FPS`**.
+- **Tests & CI**:
+  - `cargo clippy -p victory-shader -p victory-gpu --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+  - `cargo test --release -p victory-shader --lib --locked` (with `dxil.dll`): **489/489 passed** + **6/6 new Wave 2A/2B unit tests passed**.
+  - `VICTORY_D3D12_DEBUG=1 cargo test -p victory-gpu --lib --locked -- pipeline::host::tests`: **12/12 passed, 0 D3D12 debug errors**.
+  - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.

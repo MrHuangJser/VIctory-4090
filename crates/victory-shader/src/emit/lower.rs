@@ -365,6 +365,9 @@ struct Lower<'a> {
     rq: rayquery::Plan,
     /// Allocated DXIL `RayQuery` handle per lifted query index.
     rq_handles: HashMap<usize, V>,
+    /// Cached post-loop `CommittedStatus(rq) == 1` (`i1`) per lifted query index
+    /// whose query header strictly dominates all post-loop single-query attribute loads.
+    rq_committed_hit: HashMap<usize, (usize, V)>,
     /// Selector DXIL `i32` PHI per cross-query merge index (`Plan::merged_queries`).
     rq_merge_phis: HashMap<usize, V>,
     samplers: Vec<[u32; 4]>,
@@ -395,8 +398,13 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
-    writes_uavs: bool,
+    /// `(ir_block, ir_inst)` sites of `s_barrier` that actually need a global
+    /// UAV fence (`UAVFenceGlobal`, bit `2`): both a UAV/global write reaches
+    /// the barrier along some CFG path AND a buffer/image/global access is
+    /// reachable after it. Pure-LDS barriers outside that set emit `1 | 8`
+    /// (`GroupMemoryBarrierWithGroupSync` -> `BAR.SYNC + MEMBAR.CTA`), avoiding
+    /// ~200-400 cycle `MEMBAR.GL` L1->L2 drains on NVIDIA Ada.
+    uav_barriers: HashSet<(usize, usize)>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -1189,6 +1197,90 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     partners
 }
 
+/// Computes the exact `(block, inst)` sites of `s_barrier` that require a
+/// global UAV fence (`UAVFenceGlobal`, bit `2`): any `s_barrier` reachable along
+/// a CFG path after a live UAV/global store or atomic (including loop back-edges).
+///
+/// Pure-LDS barriers before any UAV/global write (e.g. LDS reduction / tile
+/// staging barriers preceding an epilogue buffer/image write) are excluded,
+/// downgrading `AllMemoryBarrierWithGroupSync` (`MEMBAR.GL`) to
+/// `GroupMemoryBarrierWithGroupSync` (`BAR.SYNC + MEMBAR.CTA`) bit-exactly while
+/// preserving cross-threadgroup visibility fences after stores/atomics.
+fn uav_barrier_sites(p: &Program, rq: &rayquery::Plan) -> HashSet<(usize, usize)> {
+    let is_uav_write = |i: &Inst| -> bool {
+        match i.fields {
+            Fields::Image { .. } | Fields::Buffer { .. } | Fields::Smem { .. } => {
+                i.name().contains("store") || i.name().contains("atomic")
+            }
+            Fields::Flat { .. } => {
+                (i.name().starts_with("global_") || i.name().starts_with("flat_"))
+                    && !i.name().contains("_load_")
+            }
+            _ => false,
+        }
+    };
+    let n = p.blocks.len();
+    if n == 0 {
+        return HashSet::new();
+    }
+    let mut blk_writes = vec![false; n];
+    let mut any_barrier = false;
+    let mut any_write = false;
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if rq.is_eliminated(b, i) {
+                continue;
+            }
+            if matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier" {
+                any_barrier = true;
+            }
+            if is_uav_write(inst) {
+                blk_writes[b] = true;
+                any_write = true;
+            }
+        }
+    }
+    if !any_barrier || !any_write {
+        return HashSet::new();
+    }
+    let succs: Vec<Vec<usize>> = p.blocks.iter().map(|blk| blk.exit.successors()).collect();
+    // Forward dataflow: can a UAV write reach entry of block `b`?
+    let mut write_in = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            if write_in[b] || blk_writes[b] {
+                for &s in &succs[b] {
+                    if !write_in[s] {
+                        write_in[s] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut sites = HashSet::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        let mut written_so_far = write_in[b];
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if rq.is_eliminated(b, i) {
+                continue;
+            }
+            if matches!(inst.fields, Fields::Sopp { .. })
+                && inst.name() == "s_barrier"
+                && written_so_far
+            {
+                sites.insert((b, i));
+            }
+            if is_uav_write(inst) {
+                written_so_far = true;
+            }
+        }
+    }
+    sites
+}
+
 /// Where a program's constant table starts in its code: where its
 /// instructions end, unless a load at a fixed offset reads below that (then
 /// at `lowest`, the lowest offset any load or descriptor names). The
@@ -1282,15 +1374,7 @@ impl<'a> Lower<'a> {
             })
         };
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = live_insts().any(|i| match i.fields {
-            Fields::Image { .. } | Fields::Buffer { .. } => {
-                i.name().contains("store") || i.name().contains("atomic")
-            }
-            Fields::Flat { .. } => {
-                i.name().starts_with("global_") && !i.name().starts_with("global_load_")
-            }
-            _ => false,
-        });
+        let uav_barriers = uav_barrier_sites(p, &rq);
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -1610,6 +1694,7 @@ impl<'a> Lower<'a> {
             tlas_srvs: rq.tlas_bindings.clone(),
             rq,
             rq_handles: HashMap::new(),
+            rq_committed_hit: HashMap::new(),
             rq_merge_phis: HashMap::new(),
             samplers: Vec::new(),
             descriptors: x
@@ -1649,7 +1734,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs,
+            uav_barriers,
             src0: None,
             console_lanes,
             split_lds,
@@ -6865,10 +6950,11 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 self.lds_run = None;
-                // Thread-group sync with a shared-memory fence, and a UAV
-                // fence when the program writes UAVs (the waits before an
-                // s_barrier make those writes visible on the console).
-                let mut mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                // Thread-group sync with a shared-memory fence, adding a global
+                // UAV fence (bit 2) only when a UAV write can reach this
+                // barrier AND a global/buffer/image access can follow it.
+                let needs_uav_fence = self.uav_barriers.contains(&(b, i));
+                let mut mode = if needs_uav_fence { 1 | 2 | 8 } else { 1 | 8 };
                 // Without the wait for the group (bit 0) where not every
                 // lane arrives, or where the switch says so.
                 let waits = match super::group_sync() {
@@ -6880,7 +6966,7 @@ impl<'a> Lower<'a> {
                     mode &= !1;
                 }
                 if waits && self.half_meet && !self.reached_by_group() {
-                    if self.writes_uavs {
+                    if needs_uav_fence {
                         self.memory_fence();
                     }
                     self.cur = self.order_waves(self.cur, false);
@@ -13766,13 +13852,11 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
-            for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = match raw {
-                    Some(_) => self.raw_dwords(h, a, 1)[0],
-                    None => self.cbuffer_dword(h, a),
-                };
+            let vals = match raw {
+                Some(_) => self.raw_dwords(h, byte, count),
+                None => self.cbuffer_dwords(h, byte, count),
+            };
+            for (k, x) in vals.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());

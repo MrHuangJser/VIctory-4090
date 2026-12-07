@@ -972,6 +972,7 @@ pub(crate) struct State {
     /// invalidation on root-signature or heap changes costs one integer write.
     host_root_va: RootCache,
     host_root_va_mask: [u64; 2],
+    host_root_va_epoch: [u64; 2],
     host_root_table: RootCache,
     host_root_table_mask: [u64; 2],
     host_root_consts: RootConstCache,
@@ -3228,9 +3229,20 @@ impl State {
             let side = usize::from(compute);
             self.host_roots[side] = root;
             self.host_root_va_mask[side] = 0;
+            self.host_root_va_epoch[side] = list.write_epoch();
             self.host_root_table_mask[side] = 0;
             self.host_root_consts.0[side][0].len = 0;
             self.host_root_consts.0[side][1].len = 0;
+        } else {
+            let side = usize::from(compute);
+            let wepoch = list.write_epoch();
+            if self.host_root_va_epoch[side] != wepoch {
+                // A barrier or copy advanced `write_epoch`: clear cached root
+                // descriptor VAs so `DATA_STATIC_WHILE_SET_AT_EXECUTE` root
+                // CBVs and TLAS SRVs re-bind for a fresh execution window.
+                self.host_root_va_mask[side] = 0;
+                self.host_root_va_epoch[side] = wepoch;
+            }
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).

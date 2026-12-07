@@ -1687,3 +1687,49 @@ fn benchmark_500_host_pipeline_root_signatures() {
         "warm cache must hold exactly {LAYOUTS} unique layouts across {PSOS} PSOs"
     );
 }
+
+#[test]
+fn root_signature_flags_deny_absent_stages_and_respect_mesh_tier() {
+    let cs = root_signature_flags(true, false, false, true);
+    assert_eq!(
+        cs,
+        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+    );
+
+    let vs_ps_mesh = root_signature_flags(false, false, true, true);
+    assert!(vs_ps_mesh.0 & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.0 != 0);
+    assert!(vs_ps_mesh.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS.0 != 0);
+    assert!(vs_ps_mesh.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS.0 != 0);
+    assert!(vs_ps_mesh.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS.0 != 0);
+    assert!(vs_ps_mesh.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS.0 != 0);
+    assert!(vs_ps_mesh.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS.0 != 0);
+    assert!(vs_ps_mesh.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS.0 == 0);
+
+    let vs_depth_no_mesh_tier = root_signature_flags(false, false, false, false);
+    assert!(vs_depth_no_mesh_tier.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS.0 != 0);
+    assert!(vs_depth_no_mesh_tier.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS.0 == 0);
+
+    let ms_ps = root_signature_flags(false, true, true, true);
+    assert!(ms_ps.0 & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.0 == 0);
+    assert!(ms_ps.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS.0 != 0);
+    assert!(ms_ps.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS.0 != 0);
+    assert!(ms_ps.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS.0 == 0);
+
+    // If a live host adapter is available, verify D3D12 accepts every combination.
+    if let Some(host) = crate::host::host() {
+        let cache: std::sync::RwLock<Option<RootSigMap>> = std::sync::RwLock::new(None);
+        for flags in [
+            cs,
+            root_signature_flags(false, false, true, host.mesh_shaders()),
+            root_signature_flags(false, false, false, host.mesh_shaders()),
+        ] {
+            root_signature_with_flags_in(&host.device, &[], &[], flags, true, &cache)
+                .expect("D3D12 must accept stage-denied root signature flags");
+        }
+        if host.mesh_shaders() {
+            root_signature_with_flags_in(&host.device, &[], &[], ms_ps, true, &cache)
+                .expect("D3D12 must accept mesh root signature flags");
+        }
+    }
+}

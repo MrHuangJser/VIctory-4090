@@ -415,6 +415,7 @@ impl Module {
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
+                    changed |= self.bypass_guarded_selects();
                     changed |= self.prune();
                 }
                 if !changed {
@@ -434,13 +435,27 @@ impl Module {
                 post_changed = true;
                 let _ = self.merge(passes);
             }
-            if passes & LOADS != 0 && self.coalesce_raw_buffer_loads() {
+            if passes & LOADS != 0 {
+                let mut mem_changed = self.coalesce_raw_buffer_loads();
+                mem_changed |= self.coalesce_raw_buffer_stores();
+                if mem_changed {
+                    post_changed = true;
+                    let _ = self.merge(passes);
+                }
+                if self.widen_raw_buffer_alignment() {
+                    post_changed = true;
+                }
+            }
+            if passes & (FOLD | REUSE) != 0 && self.clear_uniform_handle_flags() {
                 post_changed = true;
-                let _ = self.merge(passes);
+            }
+            if passes & FOLD != 0 && self.merge_adjacent_barriers() {
+                post_changed = true;
             }
             let _ = post_changed;
             if passes & (FOLD | FACTS) == (FOLD | FACTS) && self.rebranch_guarded_clusters() {
                 let _ = self.merge(passes);
+                let _ = self.bypass_guarded_selects();
                 let _ = self.prune();
             }
         }
@@ -4040,7 +4055,7 @@ impl Module {
                     }
                     match &self.insts[id as usize].op {
                         Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {}
-                        Op::Call(f, _) => {
+                        Op::Call(f, args) => {
                             let name = self.funcs[*f as usize].name.as_str();
                             if name.starts_with("dx.op.storeOutput")
                                 || name.starts_with("dx.op.storeVertexOutput")
@@ -4057,8 +4072,16 @@ impl Module {
                                 blk_writes_buf[b] = true;
                             } else if name.starts_with("dx.op.textureStore") {
                                 blk_writes_tex[b] = true;
+                            } else if name == "dx.op.barrier" {
+                                // Pure LDS / threadgroup sync barriers (`mode` without
+                                // UAVFenceGlobal=2 or UAVFenceThreadGroup=4) never
+                                // invalidate global buffers or textures.
+                                if self.barrier_fences_uav(args) {
+                                    blk_writes_buf[b] = true;
+                                    blk_writes_tex[b] = true;
+                                }
                             } else {
-                                // `barrier`, `atomic*`, or unknown call may mutate both.
+                                // `atomic*` or unknown call may mutate both.
                                 blk_writes_buf[b] = true;
                                 blk_writes_tex[b] = true;
                             }
@@ -4104,6 +4127,7 @@ impl Module {
         // split by memory domain (buffers, textures, other ReadOnly, LDS, lanes).
         let mut read_buf: FxMap<Key, V> = FxMap::default();
         let mut read_tex: FxMap<Key, V> = FxMap::default();
+        let mut read_rq: FxMap<Key, V> = FxMap::default();
         let mut read_other: FxMap<Key, V> = FxMap::default();
         let mut read_lds: FxMap<Key, V> = FxMap::default();
         let mut read_lanes: FxMap<Key, V> = FxMap::default();
@@ -4153,6 +4177,7 @@ impl Module {
             };
             read_buf.clear();
             read_tex.clear();
+            read_rq.clear();
             read_other.clear();
             read_lds.clear();
             read_lanes.clear();
@@ -4238,6 +4263,7 @@ impl Module {
                         Buf,
                         TexExplicit,
                         TexImplicit,
+                        RayQuery,
                         Other,
                         Lds,
                         Lanes,
@@ -4250,6 +4276,8 @@ impl Module {
                         let name = self.funcs[*f as usize].name.as_str();
                         if name.starts_with("dx.op.rawBufferLoad") || name.starts_with("dx.op.bufferLoad") {
                             ReadKind::Buf
+                        } else if name.starts_with("dx.op.rayQuery_State") {
+                            ReadKind::RayQuery
                         } else if name.starts_with("dx.op.textureLoad")
                             || name.starts_with("dx.op.sampleLevel")
                             || name.starts_with("dx.op.sampleGrad")
@@ -4284,6 +4312,7 @@ impl Module {
                             ReadKind::Lds => &mut read_lds,
                             ReadKind::Buf => &mut read_buf,
                             ReadKind::TexExplicit | ReadKind::TexImplicit => &mut read_tex,
+                            ReadKind::RayQuery => &mut read_rq,
                             ReadKind::Other => &mut read_other,
                         };
                         if let Some(&first) = table.get(&key)
@@ -4305,28 +4334,33 @@ impl Module {
                             }
                         }
                         Op::AtomicRmw(..) | Op::CmpXchg(..) => read_lds.clear(),
-                        Op::Call(f, _) => {
+                        Op::Call(f, args) => {
                             let name = self.funcs[*f as usize].name.as_str();
                             if name.starts_with("dx.op.storeOutput")
                                 || name.starts_with("dx.op.storeVertexOutput")
                                 || name.starts_with("dx.op.storePrimitiveOutput")
                                 || name == "dx.op.emitIndices"
-                                || name.starts_with("dx.op.rayQuery_")
                             {
-                                // Stage output writes and local RayQuery state mutations never
-                                // alias global buffers, textures, LDS, or wave lanes.
+                                // Stage output writes never alias global buffers,
+                                // textures, RayQuery state, LDS, or wave lanes.
+                            } else if name.starts_with("dx.op.rayQuery_") {
+                                // Mutating RayQuery calls invalidate cached RayQuery state
+                                // reads, but never alias global memory, LDS, or wave lanes.
+                                read_rq.clear();
                             } else if name == "dx.op.discard" {
                                 read_lanes.clear();
                                 // Implicit-derivative samples depend on active quad lanes.
                                 read_tex.clear();
                             } else if name == "dx.op.barrier" {
-                                read_buf.clear();
-                                read_tex.clear();
-                                read_other.clear();
                                 read_lds.clear();
                                 read_lanes.clear();
-                                buf_dirty = true;
-                                tex_dirty = true;
+                                if self.barrier_fences_uav(args) {
+                                    read_buf.clear();
+                                    read_tex.clear();
+                                    read_other.clear();
+                                    buf_dirty = true;
+                                    tex_dirty = true;
+                                }
                             } else if name.starts_with("dx.op.bufferStore")
                                 || name.starts_with("dx.op.rawBufferStore")
                             {
@@ -4655,7 +4689,8 @@ impl Module {
             if !on_cycle[b] {
                 continue;
             }
-            for &i in &self.blocks[b].body {
+            for idx in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[idx];
                 if let Op::Call(f, args) = &self.insts[i as usize].op
                     && self.funcs[*f as usize].name == "dx.op.annotateHandle"
                     && let Some(&V::Inst(u)) = args.get(1)
@@ -4887,7 +4922,8 @@ impl Module {
                         let name = m.funcs[*f as usize].name.as_str();
                         name != "dx.op.barrier"
                             && name != "dx.op.discard"
-                            && !name.starts_with("dx.op.rayQuery_")
+                            && (!name.starts_with("dx.op.rayQuery_")
+                                || name.starts_with("dx.op.rayQuery_State"))
                             && name != "dx.op.allocateRayQuery"
                     }
                     _ => true,
@@ -4908,7 +4944,7 @@ impl Module {
         let has_exact_preds_3 = |ps: &[usize], x: usize, y: usize, z: usize| -> bool {
             ps.len() == 3 && ps.contains(&x) && ps.contains(&y) && ps.contains(&z)
         };
-        const MAX_FUSED_ARM_LEN: usize = 96;
+        const MAX_FUSED_ARM_LEN: usize = 160;
 
         let mut any_changed = false;
         let mut dead = vec![false; n_blocks];
@@ -6151,10 +6187,11 @@ impl Module {
         k0 <= u32::MAX - span && self.max_u32_bound(b, 6) <= u32::MAX - k0 - span
     }
 
-    /// Coalesces same-block consecutive scalar `dx.op.rawBufferLoad.{f32,i32}`
-    /// (`mask = 1`, `elementOffset = undef`, `align >= 4`) sharing the same
-    /// handle and provably wrap-free contiguous `+4`-byte offsets into a single
-    /// vector load (`mask = 3 / 7 / 15`) with no intervening aliasing global write.
+    /// Coalesces same-block consecutive `dx.op.rawBufferLoad.{f32,i32}`
+    /// (`mask in {1, 3, 7}`, `elementOffset = undef`, `align >= 4`) sharing the
+    /// same handle and provably wrap-free contiguous `+4`-byte offsets into a
+    /// single wider vector load (`mask = 3 / 7 / 15`, e.g. `1+1`, `2+2 -> 4`,
+    /// `2+1 -> 3`, `3+1 -> 4`) with no intervening aliasing global write.
     fn coalesce_raw_buffer_loads(&mut self) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -6171,9 +6208,11 @@ impl Module {
         let n_insts = self.insts.len();
 
         // Collect all users of every rawBufferLoad across reachable blocks so we
-        // only coalesce loads whose ONLY users are `Extract(_, 0)`.
-        let mut only_extract0 = vec![true; n_insts];
-        let mut extract_users: Vec<Vec<u32>> = vec![Vec::new(); n_insts];
+        // only coalesce loads whose ONLY users are value extracts (`lane < 4`,
+        // never status extract `lane == 4`).
+        let mut only_val_extract = vec![true; n_insts];
+        let mut extract_users: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_insts];
+        let mut max_extract_lane = vec![0u32; n_insts];
         let mut def_pos = vec![(usize::MAX, usize::MAX); n_insts];
         let mut earliest_use_in_def_block = vec![usize::MAX; n_insts];
         for (b, blk) in self.blocks.iter().enumerate() {
@@ -6194,30 +6233,31 @@ impl Module {
             for &p in &blk.phis {
                 for_each_operand(&self.insts[p as usize].op, |v| {
                     if let V::Inst(u) = v {
-                        only_extract0[u as usize] = false;
+                        only_val_extract[u as usize] = false;
                     }
                 });
             }
             for (pos, &i) in blk.body.iter().enumerate() {
                 match &self.insts[i as usize].op {
-                    Op::Extract(V::Inst(u), 0) => {
-                        extract_users[*u as usize].push(i);
-                        if def_pos[*u as usize].0 == b {
-                            earliest_use_in_def_block[*u as usize] =
-                                earliest_use_in_def_block[*u as usize].min(pos);
+                    &Op::Extract(V::Inst(u), lane) if lane < 4 => {
+                        extract_users[u as usize].push((i, lane));
+                        max_extract_lane[u as usize] = max_extract_lane[u as usize].max(lane);
+                        if def_pos[u as usize].0 == b {
+                            earliest_use_in_def_block[u as usize] =
+                                earliest_use_in_def_block[u as usize].min(pos);
                         }
                     }
                     op => {
                         for_each_operand(op, |v| {
                             if let V::Inst(u) = v {
-                                only_extract0[u as usize] = false;
+                                only_val_extract[u as usize] = false;
                             }
                         });
                     }
                 }
             }
             if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
-                only_extract0[c as usize] = false;
+                only_val_extract[c as usize] = false;
             }
         }
 
@@ -6227,12 +6267,16 @@ impl Module {
             }
             match &m.insts[i as usize].op {
                 Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
-                Op::Call(f, _) => {
+                Op::Call(f, args) => {
                     let name = m.funcs[*f as usize].name.as_str();
+                    if name == "dx.op.barrier" && !m.barrier_fences_uav(args) {
+                        return false;
+                    }
                     !(name.starts_with("dx.op.storeOutput")
                         || name.starts_with("dx.op.storeVertexOutput")
                         || name.starts_with("dx.op.storePrimitiveOutput")
-                        || name == "dx.op.emitIndices")
+                        || name == "dx.op.emitIndices"
+                        || name.starts_with("dx.op.rayQuery_"))
                 }
                 _ => true,
             }
@@ -6265,12 +6309,12 @@ impl Module {
                     seg_end += 1;
                 }
                 if seg_end > seg_start + 1 {
-                    // Group scalar rawBufferLoads in `seg_start..seg_end` by `(fn, handle, align, base)`.
-                    let mut groups: HashMap<(u32, V, u32, Option<V>), Vec<(u32, u32, usize)>> =
+                    // Group coalescable rawBufferLoads in `seg_start..seg_end` by `(fn, handle, base)`.
+                    let mut groups: HashMap<(u32, V, Option<V>), Vec<(u32, u32, u32, usize)>> =
                         HashMap::new();
                     for pos in seg_start..seg_end {
                         let i = self.blocks[b].body[pos];
-                        if !only_extract0[i as usize] || extract_users[i as usize].is_empty() {
+                        if !only_val_extract[i as usize] || extract_users[i as usize].is_empty() {
                             continue;
                         }
                         let Op::Call(f, args) = &self.insts[i as usize].op else {
@@ -6279,9 +6323,16 @@ impl Module {
                         if !raw_fns.contains(f) || args.len() != 6 {
                             continue;
                         }
-                        if self.int_k(args[0]) != Some((32, 139))
-                            || self.int_k(args[4]) != Some((8, 1))
-                        {
+                        if self.int_k(args[0]) != Some((32, 139)) {
+                            continue;
+                        }
+                        let count: u32 = match self.int_k(args[4]) {
+                            Some((8, 1)) => 1,
+                            Some((8, 3)) => 2,
+                            Some((8, 7)) => 3,
+                            _ => continue,
+                        };
+                        if max_extract_lane[i as usize] >= count {
                             continue;
                         }
                         let is_undef = matches!(
@@ -6296,49 +6347,65 @@ impl Module {
                         }
                         let (base, off) = self.decompose_byte_addr(args[2]);
                         groups
-                            .entry((*f, args[1], align as u32, base))
+                            .entry((*f, args[1], base))
                             .or_default()
-                            .push((off, i, pos));
+                            .push((off, count, i, pos));
                     }
-                    let mut group_list: Vec<((u32, V, u32, Option<V>), Vec<(u32, u32, usize)>)> =
+                    let mut group_list: Vec<((u32, V, Option<V>), Vec<(u32, u32, u32, usize)>)> =
                         groups.into_iter().filter(|(_, v)| v.len() >= 2).collect();
-                    group_list.sort_by_key(|(_, v)| v[0].2);
+                    group_list.sort_by_key(|(_, v)| v[0].3);
 
-                    for ((_, _, _, base), mut entries) in group_list {
-                        entries.sort_by_key(|&(off, _, pos)| (off, pos));
+                    for ((_, _, base), mut entries) in group_list {
+                        entries.sort_by_key(|&(off, count, _, pos)| (off, std::cmp::Reverse(count), pos));
                         entries.dedup_by_key(|e| e.0);
-                        let mut idx = 0usize;
-                        while idx + 1 < entries.len() {
-                            let (off0, load0, pos0) = entries[idx];
+                        let mut used = vec![false; entries.len()];
+                        for idx in 0..entries.len() {
+                            if used[idx] {
+                                continue;
+                            }
+                            let (off0, count0, load0, pos0) = entries[idx];
                             const MAX_COALESCE_SPAN: usize = 24;
-                            // Find maximal locally-clustered consecutive run of 2..=4 dwords (`+4` stride).
-                            let mut run_len = 1usize;
+                            let mut run: Vec<(usize, u32, u32, u32, usize)> =
+                                vec![(idx, 0, count0, load0, pos0)];
+                            let mut total_dwords = count0;
                             let mut run_min_pos = pos0;
                             let mut run_max_pos = pos0;
-                            while run_len < 4
-                                && idx + run_len < entries.len()
-                                && entries[idx + run_len].0 == off0.wrapping_add(4 * run_len as u32)
-                                && self.is_raw_load_wrap_free(base, off0, (run_len + 1) as u32)
-                            {
-                                let next_pos = entries[idx + run_len].2;
-                                let next_min = run_min_pos.min(next_pos);
-                                let next_max = run_max_pos.max(next_pos);
+                            let mut scan = idx + 1;
+                            while total_dwords < 4 && scan < entries.len() {
+                                if used[scan] {
+                                    scan += 1;
+                                    continue;
+                                }
+                                let (off_n, count_n, load_n, pos_n) = entries[scan];
+                                let expected = off0.wrapping_add(4 * total_dwords);
+                                if off_n < expected {
+                                    scan += 1;
+                                    continue;
+                                }
+                                if off_n > expected || total_dwords + count_n > 4 {
+                                    break;
+                                }
+                                if !self.is_raw_load_wrap_free(base, off0, total_dwords + count_n) {
+                                    break;
+                                }
+                                let next_min = run_min_pos.min(pos_n);
+                                let next_max = run_max_pos.max(pos_n);
                                 if next_max - next_min > MAX_COALESCE_SPAN {
                                     break;
                                 }
+                                run.push((scan, total_dwords, count_n, load_n, pos_n));
+                                total_dwords += count_n;
                                 run_min_pos = next_min;
                                 run_max_pos = next_max;
-                                run_len += 1;
+                                scan += 1;
                             }
-                            if run_len < 2 {
-                                idx += 1;
+                            if run.len() < 2 {
                                 continue;
                             }
-                            let run = &entries[idx..idx + run_len];
-                            let min_pos = run.iter().map(|e| e.2).min().unwrap();
+                            let min_pos = run.iter().map(|e| e.4).min().unwrap();
                             let earliest_use = run[1..]
                                 .iter()
-                                .map(|e| earliest_use_in_def_block[e.1 as usize])
+                                .map(|e| earliest_use_in_def_block[e.3 as usize])
                                 .min()
                                 .unwrap();
                             let mut can_place = pos0 < earliest_use;
@@ -6360,26 +6427,26 @@ impl Module {
                                 }
                             }
                             if !can_place {
-                                idx += 1;
                                 continue;
                             }
-                            // Widen `load0`'s mask to `(1 << run_len) - 1`, rewrite extracts, drop `run[1..]`.
+                            // Widen `load0`'s mask to `(1 << total_dwords) - 1`, rewrite extracts, drop `run[1..]`.
                             if let Op::Call(_, args) = &mut self.insts[load0 as usize].op {
-                                args[4] = mask_vals[run_len - 1];
+                                args[4] = mask_vals[total_dwords as usize - 1];
                             }
                             if need_move {
                                 moved_ids.insert(load0);
                                 move_before.entry(min_pos).or_default().push(load0);
                             }
-                            for (lane, &(_, load_k, _)) in run.iter().enumerate().skip(1) {
+                            used[idx] = true;
+                            for &(eidx, lane_base, _, load_k, _) in run.iter().skip(1) {
+                                used[eidx] = true;
                                 remove_set.insert(load_k);
-                                for &ex_id in &extract_users[load_k as usize] {
+                                for &(ex_id, orig_lane) in &extract_users[load_k as usize] {
                                     self.insts[ex_id as usize].op =
-                                        Op::Extract(V::Inst(load0), lane as u32);
+                                        Op::Extract(V::Inst(load0), lane_base + orig_lane);
                                 }
                             }
                             any_changed = true;
-                            idx += run_len;
                         }
                     }
                 }
@@ -6397,6 +6464,818 @@ impl Module {
                     }
                 }
                 self.blocks[b].body = new_body;
+            }
+        }
+        any_changed
+    }
+
+    /// Coalesces adjacent-in-store-order `dx.op.rawBufferStore.{f32,i32}`
+    /// (`mask in {1, 3, 7}`, `elementOffset = undef`, `align >= 4`) sharing the
+    /// same handle and provably wrap-free contiguous `+4`-byte offsets into a
+    /// single wider vector store (`mask = 3 / 7 / 15`) placed at the latest
+    /// store in the run, with zero intervening aliasing global reads or writes.
+    fn coalesce_raw_buffer_stores(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let store_fns: Vec<u32> = ["dx.op.rawBufferStore.f32", "dx.op.rawBufferStore.i32"]
+            .iter()
+            .filter_map(|n| self.func_ids.get(*n).copied())
+            .collect();
+        if store_fns.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let reached = self.reached();
+        let i8_t = self.int(8);
+        let mask_vals = [
+            self.int_const(i8_t, 1),
+            self.int_const(i8_t, 3),
+            self.int_const(i8_t, 7),
+            self.int_const(i8_t, 15),
+        ];
+
+        struct StoreEntry {
+            off: u32,
+            count: u32,
+            id: u32,
+            pos: usize,
+        }
+
+        let mut any_changed = false;
+        const MAX_COALESCE_SPAN: usize = 24;
+
+        for (b, &is_reached) in reached.iter().enumerate() {
+            if !is_reached || self.blocks[b].body.len() < 2 {
+                continue;
+            }
+            let body_len = self.blocks[b].body.len();
+            let mut remove_set: std::collections::HashSet<u32> = Default::default();
+            let mut batch_key: Option<(u32, V, Option<V>)> = None;
+            let mut batch: Vec<StoreEntry> = Vec::new();
+
+            let flush_batch = |m: &mut Self,
+                               key: &mut Option<(u32, V, Option<V>)>,
+                               batch: &mut Vec<StoreEntry>,
+                               remove_set: &mut std::collections::HashSet<u32>,
+                               any_changed: &mut bool| {
+                let Some((_, _, base)) = key.take() else {
+                    batch.clear();
+                    return;
+                };
+                if batch.len() < 2 {
+                    batch.clear();
+                    return;
+                }
+                batch.sort_by_key(|e| e.off);
+                let mut i = 0usize;
+                while i + 1 < batch.len() {
+                    let off0 = batch[i].off;
+                    let mut total = batch[i].count;
+                    let mut j = i + 1;
+                    while j < batch.len()
+                        && total < 4
+                        && batch[j].off == off0.wrapping_add(4 * total)
+                        && total + batch[j].count <= 4
+                        && m.is_raw_load_wrap_free(base, off0, total + batch[j].count)
+                    {
+                        total += batch[j].count;
+                        j += 1;
+                    }
+                    if j - i >= 2 {
+                        let run = &batch[i..j];
+                        let last = run.iter().max_by_key(|e| e.pos).unwrap();
+                        let first = &run[0];
+                        let (byte_off_v, elem_undef, align_v, val0_v) = {
+                            let Op::Call(_, first_args) = &m.insts[first.id as usize].op else {
+                                i = j;
+                                continue;
+                            };
+                            (first_args[2], first_args[3], first_args[9], first_args[4])
+                        };
+                        let val_ty = m.type_of(val0_v);
+                        let undef_v = m.undef(val_ty);
+                        let mut vals = [undef_v; 4];
+                        let mut lane = 0usize;
+                        for e in run {
+                            if let Op::Call(_, args) = &m.insts[e.id as usize].op {
+                                let n = e.count as usize;
+                                vals[lane..lane + n].copy_from_slice(&args[4..4 + n]);
+                            }
+                            lane += e.count as usize;
+                            if e.id != last.id {
+                                remove_set.insert(e.id);
+                            }
+                        }
+                        if let Op::Call(_, last_args) = &mut m.insts[last.id as usize].op {
+                            last_args[2] = byte_off_v;
+                            last_args[3] = elem_undef;
+                            last_args[4] = vals[0];
+                            last_args[5] = vals[1];
+                            last_args[6] = vals[2];
+                            last_args[7] = vals[3];
+                            last_args[8] = mask_vals[total as usize - 1];
+                            last_args[9] = align_v;
+                        }
+                        *any_changed = true;
+                        i = j;
+                    } else {
+                        i += 1;
+                    }
+                }
+                batch.clear();
+            };
+
+            for pos in 0..body_len {
+                let id = self.blocks[b].body[pos];
+                let parsed_store = if let Op::Call(f, args) = &self.insts[id as usize].op
+                    && store_fns.contains(f)
+                    && args.len() == 10
+                    && self.int_k(args[0]) == Some((32, 140))
+                {
+                    let count = match self.int_k(args[8]) {
+                        Some((8, 1)) => Some(1u32),
+                        Some((8, 3)) => Some(2u32),
+                        Some((8, 7)) => Some(3u32),
+                        _ => None,
+                    };
+                    let is_undef = matches!(
+                        args[3],
+                        V::Const(ci) if matches!(self.consts[ci as usize].1, Const::Undef)
+                    );
+                    let align_ok = self.int_k(args[9]).is_some_and(|(bits, a)| bits == 32 && a >= 4);
+                    if let Some(count) = count
+                        && is_undef
+                        && align_ok
+                    {
+                        let (base, off) = self.decompose_byte_addr(args[2]);
+                        Some(((*f, args[1], base), StoreEntry { off, count, id, pos }))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((k, entry)) = parsed_store {
+                    let can_append = batch_key == Some(k) && !batch.is_empty() && {
+                        let min_pos = batch.iter().map(|e| e.pos).min().unwrap();
+                        if entry.pos - min_pos > MAX_COALESCE_SPAN {
+                            false
+                        } else {
+                            // Verify pairwise disjoint byte ranges within a 16B wrap-free window.
+                            let mut min_off = entry.off;
+                            let mut max_end = entry.off.wrapping_add(4 * entry.count);
+                            let mut disjoint = true;
+                            for e in &batch {
+                                let e_start = e.off;
+                                let e_end = e.off.wrapping_add(4 * e.count);
+                                let n_start = entry.off;
+                                let n_end = entry.off.wrapping_add(4 * entry.count);
+                                if !(n_end <= e_start || e_end <= n_start) {
+                                    disjoint = false;
+                                    break;
+                                }
+                                min_off = min_off.min(e_start);
+                                max_end = max_end.max(e_end);
+                            }
+                            let span_bytes = max_end.wrapping_sub(min_off);
+                            disjoint
+                                && max_end > min_off
+                                && span_bytes <= 16
+                                && span_bytes.is_multiple_of(4)
+                                && self.is_raw_load_wrap_free(k.2, min_off, span_bytes / 4)
+                        }
+                    };
+                    if !can_append {
+                        flush_batch(self, &mut batch_key, &mut batch, &mut remove_set, &mut any_changed);
+                        batch_key = Some(k);
+                    }
+                    batch.push(entry);
+                    continue;
+                }
+
+                // Check whether instruction `id` can alias global buffer memory.
+                let aliases_buf = match self.class(&effects, id) {
+                    Effect::Pure | Effect::Lanes => false,
+                    Effect::Reads => match &self.insts[id as usize].op {
+                        Op::Load(_) => false,
+                        Op::Call(f, _) => {
+                            let name = self.funcs[*f as usize].name.as_str();
+                            !(name.starts_with("dx.op.textureLoad")
+                                || name.starts_with("dx.op.sample")
+                                || name.starts_with("dx.op.textureGather")
+                                || name.starts_with("dx.op.calculateLOD")
+                                || name.starts_with("dx.op.rayQuery_State"))
+                        }
+                        _ => true,
+                    },
+                    Effect::Writes => match &self.insts[id as usize].op {
+                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
+                        Op::Call(f, args) => {
+                            let name = self.funcs[*f as usize].name.as_str();
+                            if name == "dx.op.barrier" && !self.barrier_fences_uav(args) {
+                                false
+                            } else {
+                                !(name.starts_with("dx.op.storeOutput")
+                                    || name.starts_with("dx.op.storeVertexOutput")
+                                    || name.starts_with("dx.op.storePrimitiveOutput")
+                                    || name == "dx.op.emitIndices"
+                                    || name.starts_with("dx.op.rayQuery_")
+                                    || name.starts_with("dx.op.textureStore"))
+                            }
+                        }
+                        _ => true,
+                    },
+                };
+                if aliases_buf {
+                    flush_batch(self, &mut batch_key, &mut batch, &mut remove_set, &mut any_changed);
+                }
+            }
+            flush_batch(self, &mut batch_key, &mut batch, &mut remove_set, &mut any_changed);
+
+            if !remove_set.is_empty() {
+                self.blocks[b].body.retain(|i| !remove_set.contains(i));
+            }
+        }
+        any_changed
+    }
+
+    /// Upgrades the DXIL `alignment` argument of `dx.op.rawBufferLoad.{f32,i32}`
+    /// and `dx.op.rawBufferStore.{f32,i32}` on raw `ByteAddressBuffer`s
+    /// (`elementOffset = undef`, D3D12 guarantees 16-byte base alignment) from
+    /// `4` to `8` or `16` whenever `known_low_bits(byteOffset)` proves 8- or
+    /// 16-byte alignment for multi-dword (`mask in {3, 7, 15}`) accesses,
+    /// unlocking NVIDIA `LDG.E.64` / `LDG.E.128` / `STG.E.64` / `STG.E.128`.
+    fn widen_raw_buffer_alignment(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let load_fns: Vec<u32> = ["dx.op.rawBufferLoad.f32", "dx.op.rawBufferLoad.i32"]
+            .iter()
+            .filter_map(|n| self.func_ids.get(*n).copied())
+            .collect();
+        let store_fns: Vec<u32> = ["dx.op.rawBufferStore.f32", "dx.op.rawBufferStore.i32"]
+            .iter()
+            .filter_map(|n| self.func_ids.get(*n).copied())
+            .collect();
+        if load_fns.is_empty() && store_fns.is_empty() {
+            return false;
+        }
+        let reached = self.reached();
+        let i32_t = self.int(32);
+        let align8 = self.int_const(i32_t, 8);
+        let align16 = self.int_const(i32_t, 16);
+        let mut changed = false;
+
+        for (b, &is_reached) in reached.iter().enumerate() {
+            if !is_reached {
+                continue;
+            }
+            for idx in 0..self.blocks[b].body.len() {
+                let id = self.blocks[b].body[idx];
+                let update = match &self.insts[id as usize].op {
+                    Op::Call(f, args) if load_fns.contains(f) && args.len() == 6 => {
+                        if self.int_k(args[0]) == Some((32, 139))
+                            && matches!(
+                                args[3],
+                                V::Const(ci) if matches!(self.consts[ci as usize].1, Const::Undef)
+                            )
+                        {
+                            Some((args[2], args[4], args[5], 5usize))
+                        } else {
+                            None
+                        }
+                    }
+                    Op::Call(f, args) if store_fns.contains(f) && args.len() == 10 => {
+                        if self.int_k(args[0]) == Some((32, 140))
+                            && matches!(
+                                args[3],
+                                V::Const(ci) if matches!(self.consts[ci as usize].1, Const::Undef)
+                            )
+                        {
+                            Some((args[2], args[8], args[9], 9usize))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let Some((byte_off, mask_v, align_v, align_idx)) = update else {
+                    continue;
+                };
+                let Some((32, cur_align)) = self.int_k(align_v) else {
+                    continue;
+                };
+                if cur_align >= 16 {
+                    continue;
+                }
+                let max_useful: u64 = match self.int_k(mask_v) {
+                    Some((8, 3)) => 8,
+                    Some((8, 7 | 15)) => 16,
+                    _ => continue,
+                };
+                if cur_align >= max_useful {
+                    continue;
+                }
+                let (k_mask, k_val) = self.known_low_bits(byte_off, 12);
+                let new_align = if max_useful >= 16 && (k_mask & 0xF) == 0xF && (k_val & 0xF) == 0 {
+                    Some(align16)
+                } else if cur_align < 8 && (k_mask & 0x7) == 0x7 && (k_val & 0x7) == 0 {
+                    Some(align8)
+                } else {
+                    None
+                };
+                if let Some(av) = new_align
+                    && let Op::Call(_, args) = &mut self.insts[id as usize].op
+                {
+                    args[align_idx] = av;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Wave-uniformity analysis for descriptor handles: clears `nonUniform = 1`
+    /// to `0` on `dx.op.createHandleFromHeap` (218) and
+    /// `dx.op.createHandleFromBinding` (217) whenever the index is provably
+    /// wave-uniform across all active lanes, eliminating NVIDIA software
+    /// waterfall loops (`SHFL.IDX` + `VOTE` + loop over unique indices).
+    fn clear_uniform_handle_flags(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let heap_fn = self.func_ids.get("dx.op.createHandleFromHeap").copied();
+        let bind_fn = self.func_ids.get("dx.op.createHandleFromBinding").copied();
+        if heap_fn.is_none() && bind_fn.is_none() {
+            return false;
+        }
+        let reached = self.reached();
+        // Fast bail-out if no reachable handle creation has `nonUniform == true`.
+        let mut any_nonuniform = false;
+        for (b, &is_reached) in reached.iter().enumerate() {
+            if !is_reached {
+                continue;
+            }
+            for &i in &self.blocks[b].body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && (Some(*f) == heap_fn || Some(*f) == bind_fn)
+                    && args.len() == 4
+                    && self.int_k(args[3]) == Some((1, 1))
+                {
+                    any_nonuniform = true;
+                    break;
+                }
+            }
+            if any_nonuniform {
+                break;
+            }
+        }
+        if !any_nonuniform {
+            return false;
+        }
+
+        // Pre-index proven read-only (non-UAV) annotated handles so uniform
+        // SRV/CBV rawBufferLoads can propagate wave-uniformity soundly.
+        let n_insts = self.insts.len();
+        let mut readonly_handle = vec![false; n_insts];
+        for (i, inst) in self.insts.iter().enumerate() {
+            if let Op::Call(f, args) = &inst.op
+                && self.funcs[*f as usize].name == "dx.op.annotateHandle"
+                && args.len() == 3
+                && let V::Const(ci) = args[2]
+                && let Const::Aggregate(elems) = &self.consts[ci as usize].1
+                && let Some(&p0_ci) = elems.first()
+                && let Some((_, props0)) = self.int_k(V::Const(p0_ci))
+                && (props0 & 0x1000) == 0
+            {
+                readonly_handle[i] = true;
+            }
+        }
+
+        let tree = self.dominator_tree();
+        let n_blocks = self.blocks.len();
+        let mut uniform_inst = vec![false; n_insts];
+        let mut uniform_cf = vec![false; n_blocks];
+
+        let is_unif = |u: &[bool], v: V| -> bool {
+            match v {
+                V::Const(_) | V::Global(_) | V::Func(_) => true,
+                V::Inst(id) => u[id as usize],
+            }
+        };
+
+        // Fixed-point over uniform control flow and uniform SSA values.
+        // Greatest fixed point for `uniform_cf`: a reachable block has
+        // `uniform_cf == true` iff every reachable predecessor has
+        // `uniform_cf == true` and either branches unconditionally or branches
+        // on a wave-uniform condition (sound for uniform loops & branches,
+        // never marks PHIs at divergent merges or divergent loops uniform).
+        for _ in 0..8 {
+            let mut progress = false;
+            let mut next_cf = reached.clone();
+            loop {
+                let mut cf_changed = false;
+                for &b in &tree.order {
+                    if b == 0 || !next_cf[b] {
+                        continue;
+                    }
+                    let ok = !tree.preds[b].is_empty()
+                        && tree.preds[b].iter().all(|&p| {
+                            if !next_cf[p] {
+                                return false;
+                            }
+                            match self.blocks[p].term {
+                                Some(Term::Br(_)) => true,
+                                Some(Term::CondBr(c, t, f)) => t == f || is_unif(&uniform_inst, c),
+                                _ => false,
+                            }
+                        });
+                    if !ok {
+                        next_cf[b] = false;
+                        cf_changed = true;
+                    }
+                }
+                if !cf_changed {
+                    break;
+                }
+            }
+            if next_cf != uniform_cf {
+                uniform_cf = next_cf;
+                progress = true;
+            }
+
+            for &b in &tree.order {
+                if uniform_cf[b] {
+                    for &p in &self.blocks[b].phis {
+                        if uniform_inst[p as usize] {
+                            continue;
+                        }
+                        if let Op::Phi(inc) = &self.insts[p as usize].op
+                            && inc.iter().all(|&(v, _)| is_unif(&uniform_inst, v))
+                        {
+                            uniform_inst[p as usize] = true;
+                            progress = true;
+                        }
+                    }
+                }
+                for &i in &self.blocks[b].body {
+                    if uniform_inst[i as usize] {
+                        continue;
+                    }
+                    let u = match &self.insts[i as usize].op {
+                        Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                            is_unif(&uniform_inst, *a) && is_unif(&uniform_inst, *b)
+                        }
+                        Op::Cast(_, a) | Op::Extract(a, _) => is_unif(&uniform_inst, *a),
+                        Op::Select(c, t, f) => {
+                            is_unif(&uniform_inst, *c)
+                                && is_unif(&uniform_inst, *t)
+                                && is_unif(&uniform_inst, *f)
+                        }
+                        Op::Call(f, args) => {
+                            let name = self.funcs[*f as usize].name.as_str();
+                            if name == "dx.op.groupId.i32"
+                                || name.starts_with("dx.op.waveReadLaneFirst.")
+                                || name.starts_with("dx.op.waveActive")
+                                || name == "dx.op.waveAllBitCount"
+                            {
+                                true
+                            } else if name.starts_with("dx.op.waveReadLaneAt.") {
+                                args.get(2).is_some_and(|&lane| is_unif(&uniform_inst, lane))
+                            } else if name.starts_with("dx.op.cbufferLoadLegacy.")
+                                || name == "dx.op.getDimensions"
+                                || name == "dx.op.createHandleFromBinding"
+                                || name == "dx.op.createHandle"
+                                || name == "dx.op.annotateHandle"
+                                || name == "dx.op.createHandleFromHeap"
+                                || name.starts_with("dx.op.binary.")
+                                || name.starts_with("dx.op.tertiary.")
+                                || name.starts_with("dx.op.quaternary.")
+                                || name.starts_with("dx.op.dot")
+                                || name.starts_with("dx.op.unaryBits.")
+                                || name.starts_with("dx.op.isSpecialFloat.")
+                                || name.starts_with("dx.op.legacyF")
+                                || name.starts_with("dx.op.makeDouble")
+                                || name.starts_with("dx.op.splitDouble")
+                            {
+                                args.iter().all(|&a| is_unif(&uniform_inst, a))
+                            } else if name.starts_with("dx.op.unary.") {
+                                // Exclude cross-lane quad derivatives (83..=86).
+                                !args
+                                    .first()
+                                    .and_then(|&a| self.int_k(a))
+                                    .is_some_and(|(_, op)| (83..=86).contains(&op))
+                                    && args.iter().all(|&a| is_unif(&uniform_inst, a))
+                            } else if (name.starts_with("dx.op.rawBufferLoad.")
+                                || name.starts_with("dx.op.bufferLoad."))
+                                && args.len() >= 2
+                                && matches!(args[1], V::Inst(h) if readonly_handle[h as usize])
+                            {
+                                args.iter().all(|&a| is_unif(&uniform_inst, a))
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if u {
+                        uniform_inst[i as usize] = true;
+                        progress = true;
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+
+        let no = self.bool(false);
+        let mut changed = false;
+        for (b, &is_reached) in reached.iter().enumerate() {
+            if !is_reached {
+                continue;
+            }
+            for idx in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[idx];
+                let should_clear = if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && (Some(*f) == heap_fn || Some(*f) == bind_fn)
+                    && args.len() == 4
+                    && self.int_k(args[3]) == Some((1, 1))
+                {
+                    let idx_arg = if Some(*f) == heap_fn { args[1] } else { args[2] };
+                    is_unif(&uniform_inst, idx_arg)
+                } else {
+                    false
+                };
+                if should_clear && let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                    args[3] = no;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Whether a `dx.op.barrier(80, mode)` call includes a UAV/global memory
+    /// fence (`UAVFenceGlobal = 2` or `UAVFenceThreadGroup = 4`). Pure group /
+    /// LDS barriers (`mode` with bits 2 and 4 clear) never alias global buffers
+    /// or textures.
+    fn barrier_fences_uav(&self, args: &[V]) -> bool {
+        args.get(1)
+            .and_then(|&m| self.int_k(m))
+            .is_none_or(|(_, mode)| (mode & (2 | 4)) != 0)
+    }
+
+    /// Guard-Demand `select` Bypass pass (100% bit-exact):
+    ///
+    /// Propagates the weakest conjunctive guard predicate under which each SSA
+    /// value is observed by any live transitive consumer in reverse RPO. For
+    /// any non-trapping pure instruction `u` demanded only when predicate(s)
+    /// `d` hold, rewrites any operand `select(c2, t2, f2)` directly to `t2`
+    /// when `d => c2` or `f2` when `d => !c2`.
+    ///
+    /// Eliminates interior `select(g, new, old)` chains in folded/wave-wide
+    /// compute shaders without creating CFG blocks, freeing dead `old` VGPR
+    /// live ranges and unlocking downstream constant folding and load coalescing.
+    fn bypass_guarded_selects(&mut self) -> bool {
+        if self.blocks.is_empty() || self.insts.is_empty() {
+            return false;
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Demand {
+            Dead,
+            Preds([(V, bool); 2], u8),
+            Top,
+        }
+        impl Demand {
+            fn join(self, other: Self) -> Self {
+                match (self, other) {
+                    (Self::Dead, x) | (x, Self::Dead) => x,
+                    (Self::Top, _) | (_, Self::Top) => Self::Top,
+                    (Self::Preds(pa, na), Self::Preds(pb, nb)) => {
+                        let mut out = [(V::Const(0), false); 2];
+                        let mut n = 0u8;
+                        for &a in &pa[..na as usize] {
+                            if pb[..nb as usize].contains(&a) && !out[..n as usize].contains(&a) {
+                                out[n as usize] = a;
+                                n += 1;
+                            }
+                        }
+                        if n == 0 { Self::Top } else { Self::Preds(out, n) }
+                    }
+                }
+            }
+            fn with_pred(self, v: V, want: bool) -> Self {
+                match self {
+                    Self::Dead => Self::Dead,
+                    Self::Top => Self::Preds([(v, want), (v, want)], 1),
+                    Self::Preds(p, n) => {
+                        if p[..n as usize].contains(&(v, want)) {
+                            self
+                        } else if n == 1 {
+                            Self::Preds([p[0], (v, want)], 2)
+                        } else {
+                            Self::Preds([p[1], (v, want)], 2)
+                        }
+                    }
+                }
+            }
+        }
+        let implies_cond = |m: &Self, d: Demand, c2: V| -> Option<bool> {
+            let Demand::Preds(preds, n) = d else {
+                return None;
+            };
+            for &(v, want) in &preds[..n as usize] {
+                if want {
+                    if m.bool_implies(v, c2, 4) {
+                        return Some(true);
+                    }
+                    if m.bool_disjoint(v, c2, 4) {
+                        return Some(false);
+                    }
+                } else {
+                    if m.bool_implies(c2, v, 4) {
+                        return Some(false);
+                    }
+                    if m.bool_not_of(v) == Some(c2) || m.bool_not_of(c2) == Some(v) {
+                        return Some(true);
+                    }
+                }
+            }
+            None
+        };
+        let resolve_under = |m: &Self, mut v: V, d: Demand| -> (V, bool) {
+            let mut hit = false;
+            for _ in 0..8 {
+                let V::Inst(s) = v else { break };
+                let Op::Select(c2, t2, f2) = m.insts[s as usize].op else { break };
+                match implies_cond(m, d, c2) {
+                    Some(true) => {
+                        v = t2;
+                        hit = true;
+                    }
+                    Some(false) => {
+                        v = f2;
+                        hit = true;
+                    }
+                    None => break,
+                }
+            }
+            (v, hit)
+        };
+
+        let tree = self.dominator_tree();
+        let effects = self.effects();
+        let mut demand = vec![Demand::Dead; self.insts.len()];
+        let mark = |demand: &mut [Demand], v: V, d: Demand| {
+            if let V::Inst(idx) = v {
+                let cur = demand[idx as usize];
+                demand[idx as usize] = cur.join(d);
+            }
+        };
+
+        // Pre-seed loop/CFG boundaries conservatively: every terminator
+        // condition and every PHI incoming value demands `Top`, making a single
+        // reverse-RPO sweep 100% sound in the presence of arbitrary loops.
+        for &b in &tree.order {
+            if let Some(Term::CondBr(c, _, _)) = self.blocks[b].term {
+                mark(&mut demand, c, Demand::Top);
+            }
+            for &pi in &self.blocks[b].phis {
+                if let Op::Phi(inc) = &self.insts[pi as usize].op {
+                    for &(v, _) in inc {
+                        mark(&mut demand, v, Demand::Top);
+                    }
+                }
+            }
+        }
+
+        let mut changed = false;
+        for &b in tree.order.iter().rev() {
+            for &i in self.blocks[b].body.iter().rev() {
+                if self.class(&effects, i) == Effect::Writes {
+                    demand[i as usize] = Demand::Top;
+                }
+                let d = demand[i as usize];
+                if d == Demand::Dead {
+                    continue;
+                }
+                let non_trapping_pure = match &self.insts[i as usize].op {
+                    Op::Select(..) | Op::Cmp(..) | Op::Cast(..) | Op::Extract(..) => true,
+                    Op::Bin(op, ..) => !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem),
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name.starts_with("dx.op.unary.") {
+                            // Exclude cross-lane quad derivatives (DXIL opcodes 83..=86).
+                            !args
+                                .first()
+                                .and_then(|&a| self.int_k(a))
+                                .is_some_and(|(_, op)| (83..=86).contains(&op))
+                        } else {
+                            name.starts_with("dx.op.binary.")
+                                || name.starts_with("dx.op.tertiary.")
+                                || name.starts_with("dx.op.quaternary.")
+                                || name.starts_with("dx.op.dot")
+                                || name.starts_with("dx.op.unaryBits.")
+                                || name.starts_with("dx.op.isSpecialFloat.")
+                                || name.starts_with("dx.op.legacyF")
+                                || name.starts_with("dx.op.makeDouble")
+                                || name.starts_with("dx.op.splitDouble")
+                        }
+                    }
+                    _ => false,
+                };
+                if let Op::Select(c, t, f) = self.insts[i as usize].op {
+                    let (nc, hc) = if matches!(d, Demand::Preds(..)) {
+                        resolve_under(self, c, d)
+                    } else {
+                        (c, false)
+                    };
+                    let dt = d.with_pred(nc, true);
+                    let df = d.with_pred(nc, false);
+                    let (nt, ht) = resolve_under(self, t, dt);
+                    let (nf, hf) = resolve_under(self, f, df);
+                    if hc || ht || hf {
+                        self.insts[i as usize].op = Op::Select(nc, nt, nf);
+                        changed = true;
+                    }
+                    mark(&mut demand, nc, d);
+                    mark(&mut demand, nt, dt);
+                    mark(&mut demand, nf, df);
+                    continue;
+                }
+                if non_trapping_pure {
+                    if matches!(d, Demand::Preds(..)) {
+                        let mut op_copy = self.insts[i as usize].op.clone();
+                        let mut local_hit = false;
+                        map_operands(&mut op_copy, |v| {
+                            let (nv, h) = resolve_under(self, v, d);
+                            local_hit |= h;
+                            nv
+                        });
+                        if local_hit {
+                            self.insts[i as usize].op = op_copy;
+                            changed = true;
+                        }
+                    }
+                    for_each_operand(&self.insts[i as usize].op, |v| mark(&mut demand, v, d));
+                } else {
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        mark(&mut demand, v, Demand::Top);
+                    });
+                }
+            }
+        }
+        changed
+    }
+
+    /// Merges adjacent `dx.op.barrier(80, m1)` and `dx.op.barrier(80, m2)` in
+    /// the same basic block when every intervening instruction is `Effect::Pure`
+    /// (zero memory, LDS, wave, or side-effect instructions) into a single
+    /// `dx.op.barrier(80, m1 | m2)`.
+    fn merge_adjacent_barriers(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let reached = self.reached();
+        let i32_t = self.int(32);
+        let mut any_changed = false;
+        for (b, &is_reached) in reached.iter().enumerate() {
+            if !is_reached || self.blocks[b].body.len() < 2 {
+                continue;
+            }
+            let mut last_bar: Option<(u32, u64)> = None;
+            let mut drop_ids: std::collections::HashSet<u32> = Default::default();
+            for idx in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[idx];
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name == "dx.op.barrier"
+                    && args.len() == 2
+                    && let Some((_, mode)) = self.int_k(args[1])
+                {
+                    if let Some((prev_id, prev_mode)) = last_bar {
+                        let merged = prev_mode | mode;
+                        let merged_v = self.int_const(i32_t, merged as i64);
+                        if let Op::Call(_, prev_args) = &mut self.insts[prev_id as usize].op {
+                            prev_args[1] = merged_v;
+                        }
+                        drop_ids.insert(i);
+                        last_bar = Some((prev_id, merged));
+                        any_changed = true;
+                    } else {
+                        last_bar = Some((i, mode));
+                    }
+                    continue;
+                }
+                if self.class(&effects, i) != Effect::Pure {
+                    last_bar = None;
+                }
+            }
+            if !drop_ids.is_empty() {
+                self.blocks[b].body.retain(|i| !drop_ids.contains(i));
             }
         }
         any_changed
