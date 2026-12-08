@@ -774,3 +774,117 @@ fn split_giant_spans_aligns_to_4mib_stripes_without_gaps_or_overlap() {
         }
     }
 }
+
+/// Tier 1 (A2): `HostList::defer_refresh` caches non-overlapping reads in TLS
+/// even after `commit_in_list_writes` populates `in_list_writes`, maintains an
+/// exact union bounding box (`in_list_writes_bounds`), and invalidates TLS on
+/// any subsequent `commit_in_list_writes` so same-list RAW forwarding stays exact.
+#[test]
+fn defer_refresh_caches_across_in_list_writes_and_invalidates_on_new_write() {
+    let Some(h) = super::host() else {
+        return;
+    };
+    let Ok(list) = h.new_list() else {
+        return;
+    };
+    let Some(writer_buf) = h.uav_buffer(4096) else {
+        return;
+    };
+    let Some(reader_buf) = h.uav_buffer(4096) else {
+        return;
+    };
+    let Some(alias_buf) = h.uav_buffer(4096) else {
+        return;
+    };
+    // Distinct synthetic title addresses: writer & alias overlap at [0x1000_0000, +4096),
+    // reader sits far outside at [0x2000_0000, +4096).
+    let writer = crate::shadow::Shadow::test_backed(writer_buf, 0x1000_0000, 4096);
+    let alias = crate::shadow::Shadow::test_backed(alias_buf, 0x1000_0000, 4096);
+    let reader = crate::shadow::Shadow::test_backed(reader_buf, 0x2000_0000, 4096);
+
+    // 1. Commit an in-list GPU write to `writer` -> sets `in_list_writes_bounds`.
+    list.note_pending_write(&writer, 0x1000_0000, 1024);
+    list.commit_in_list_writes();
+    assert_eq!(
+        list.deferred().in_list_writes_bounds,
+        Some((0x1000_0000, 0x1000_0400))
+    );
+
+    // 2. Non-overlapping `reader` refreshes twice at the same `refresh_gen`:
+    //    first call populates `copies` + TLS; second call hits TLS without adding duplicates.
+    let gen0 = list.refresh_gen();
+    list.defer_refresh(&reader, 0x2000_0000, 512);
+    let copies_after_first = list.deferred().copies.len();
+    list.defer_refresh(&reader, 0x2000_0000, 512);
+    assert_eq!(list.deferred().copies.len(), copies_after_first);
+    assert_eq!(list.refresh_gen(), gen0);
+
+    // 3. Overlapping `alias` at [0x1000_0000, +1024) triggers same-list RAW forwarding
+    //    and records `in_list_synced` for write seq 1.
+    list.defer_refresh(&alias, 0x1000_0000, 1024);
+    let alias_ptr = std::sync::Arc::as_ptr(&alias) as usize;
+    assert_eq!(
+        list.deferred().in_list_synced.get(&(alias_ptr, 0x1000_0000, 0x1000_0400)).copied(),
+        Some(1)
+    );
+
+    // 4. A second committed write bumps `refresh_gen` (invalidating TLS) and advances
+    //    `in_list_synced` to seq 2 when `alias` refreshes again.
+    list.note_pending_write(&writer, 0x1000_0000, 1024);
+    list.commit_in_list_writes();
+    assert_ne!(list.refresh_gen(), gen0);
+    list.defer_refresh(&alias, 0x1000_0000, 1024);
+    assert_eq!(
+        list.deferred().in_list_synced.get(&(alias_ptr, 0x1000_0000, 0x1000_0400)).copied(),
+        Some(2)
+    );
+
+    list.close();
+}
+
+/// Tier 2 (A2): synthetic throughput bench modelling `c=337` (73 dispatches × 40
+/// `defer_refresh` calls after 24 committed in-list UAV writes).
+/// Run with:
+/// `cargo test --release --locked -p victory-gpu bench_defer_refresh_with_in_list_writes -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark"]
+fn bench_defer_refresh_with_in_list_writes() {
+    let Some(h) = super::host() else {
+        return;
+    };
+    let Ok(list) = h.new_list() else {
+        return;
+    };
+    let mut writers = Vec::new();
+    for i in 0..24usize {
+        let buf = h.uav_buffer(4096).unwrap();
+        let s = crate::shadow::Shadow::test_backed(buf, 0x1000_0000 + (i as u64) * 0x10_0000, 4096);
+        list.note_pending_write(&s, 0x1000_0000 + i * 0x10_0000, 1024);
+        writers.push(s);
+    }
+    list.commit_in_list_writes();
+
+    let mut readers = Vec::new();
+    for i in 0..40usize {
+        let buf = h.uav_buffer(4096).unwrap();
+        let addr = 0x4000_0000 + (i as u64) * 0x10_0000;
+        readers.push((crate::shadow::Shadow::test_backed(buf, addr, 4096), addr as usize));
+    }
+
+    const ROUNDS: usize = 2_000; // ~2,000 × 40 = 80,000 defer_refresh calls
+    let t0 = std::time::Instant::now();
+    for _ in 0..ROUNDS {
+        for (s, addr) in &readers {
+            list.defer_refresh(s, *addr, 512);
+        }
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let ns_per_call = (elapsed_ms * 1e6) / (ROUNDS * readers.len()) as f64;
+    println!(
+        "bench_defer_refresh_with_in_list_writes: {} calls in {:.3} ms ({:.1} ns/call)",
+        ROUNDS * readers.len(),
+        elapsed_ms,
+        ns_per_call
+    );
+    list.close();
+}

@@ -2136,7 +2136,13 @@ fn valu_div_f32_sequence_executes_on_gpu() {
             got[3],
             out[0][3]
         );
-        assert_eq!(out[0][4], 0xFFC0_0000);
+        // Folded strict IEEE `fdiv f32 0.0, 0.0` yields a hardware quiet NaN
+        // (`0x7FFF_FFFF` on NVIDIA, `0xFFC0_0000` on AMD/WARP).
+        assert!(
+            got[4].is_nan(),
+            "lane 4 (0.0 / 0.0) must be NaN, got {:#x}",
+            out[0][4]
+        );
         assert_eq!(out[0][5], (-1.0f32 / 0.0).to_bits());
         assert!(
             (got[6] - (-1.0)).abs() < 1e-6,

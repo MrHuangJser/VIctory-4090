@@ -823,6 +823,19 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
 /// [`window_room_for`], which this comes before.
+/// Default `VICTORY_WINDOWS_BAR_MB` (in MiB) when `VICTORY_WC_BAR` is active on
+/// a non-small host: `9,216 MiB` on `>= 20 GiB` VRAM GPUs (e.g. RTX 4090 / 4090 D)
+/// so peak 360-deg streaming bursts (`~6.5–7.2 GiB`) stay inside `BarHeapPool`
+/// instead of spilling into two-sided `window_card_for` (`file_cpu` NTFS churn +
+/// `card_sync`/`relay`), and `6,144 MiB` on smaller cards (`alloc_bar_window_placed`
+/// still hard-caps VRAM usage at 80% of budget).
+fn default_wc_bar_window_mb(local_vram_budget: Option<u64>) -> u64 {
+    match local_vram_budget.map(|b| b >> 20) {
+        Some(mb) if mb >= 20 * 1024 => 9216,
+        _ => 6144,
+    }
+}
+
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
@@ -839,7 +852,8 @@ fn window_mapped_most() -> u64 {
         } else if crate::residency::small_host_ram() {
             3072
         } else if !cfg!(test) && wc_bar_env().is_some_and(|v| v != "0") {
-            6144
+            let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
+            default_wc_bar_window_mb(budget)
         } else {
             0
         };
@@ -4590,7 +4604,7 @@ fn select_red_zone_lru<K: Copy>(candidates: &mut [(u64, u64, K)], budget_bytes: 
 /// again. Called on `victory-sweep` (or before submission if fallback).
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    const RED_ZONE_MIN_AGE_MS: u64 = 500;
+    const RED_ZONE_MIN_AGE_MS: u64 = 1_500;
     const RED_ZONE_EVICT_CAP: u64 = 256 << 20;
     if CardCpu::file_enabled() { file_cpu::report(); }
     report_bar_heaps();
@@ -7917,9 +7931,16 @@ impl Shadow {
     }
 }
 
-/// For tests: copies with no host buffer behind them.
+/// For tests: copies with no host buffer behind them, or backed by a caller-supplied D3D12 buffer.
 #[cfg(test)]
 impl Shadow {
+    /// A test shadow backed by a real host D3D12 buffer (satisfies `is_backed()`).
+    pub(crate) fn test_backed(buffer: ID3D12Resource, start: u64, len: u64) -> Arc<Shadow> {
+        // SAFETY: live D3D12 buffer owned by the returned `Shadow`.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Arc::new(Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len))
+    }
+
     /// A copy at `data` of title memory `[start, start + len)`, with a card
     /// side if `card`. It is never let go: there is no buffer to release.
     pub(crate) fn unbacked(start: u64, data: *mut u8, len: u64, card: bool) -> Arc<Shadow> {

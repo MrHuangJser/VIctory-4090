@@ -3151,5 +3151,52 @@ fn resource_heap_cbv_and_null_slots_never_mismatch_raw_buffer_loads() {
     }
 }
 
+#[test]
+fn alignbit_and_alignbyte_constant_shifts_match_rdna2_and_shrink_dxil() {
+    // VOP3 v_alignbit_b32 (0x14e): v0 = low32(({v1, v2} >> (src2 & 31)))
+    // VOP3 v_alignbyte_b32 (0x14f): v0 = low32(({v1, v2} >> ((src2 & 3) * 8)))
+    let alignbit_const0 = build_valu_cs(&vop3(0x14e, 0, vgpr(1), vgpr(2), 128)); // inline const 0
+    let alignbit_const13 = build_valu_cs(&vop3(0x14e, 0, vgpr(1), vgpr(2), 128 + 13)); // inline const 13
+    let alignbit_dyn = build_valu_cs(&vop3(0x14e, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let alignbyte_const2 = build_valu_cs(&vop3(0x14f, 0, vgpr(1), vgpr(2), 128 + 2)); // 16-bit shift
+
+    // Constant shifts must emit strictly smaller DXIL than the dynamic shift path.
+    assert!(
+        alignbit_const0.dxil.len() < alignbit_dyn.dxil.len()
+            && alignbit_const13.dxil.len() < alignbit_dyn.dxil.len(),
+        "constant alignbit should be smaller than dynamic ({} / {} vs {})",
+        alignbit_const0.dxil.len(),
+        alignbit_const13.dxil.len(),
+        alignbit_dyn.dxil.len(),
+    );
+
+    let pairs: &[(u32, u32, u32)] = &[
+        (0x1234_5678, 0x9ABC_DEF0, 0),
+        (0xDEAD_BEEF, 0xCAFE_BABE, 13),
+        (0x8000_0001, 0x7FFF_FFFE, 31),
+        (0x0102_0304, 0x0506_0708, 16),
+    ];
+    let inputs: Vec<[u32; 4]> = pairs.iter().map(|&(a, b, sh)| [a, b, sh, 0]).collect();
+
+    run_cases(&alignbit_const0, &inputs, |backend, _, inp, got| {
+        assert_eq!(got, inp[1], "{backend}: v_alignbit_b32 shift=0");
+    });
+    run_cases(&alignbit_const13, &inputs, |backend, _, inp, got| {
+        let wide = (u64::from(inp[0]) << 32) | u64::from(inp[1]);
+        let want = (wide >> 13) as u32;
+        assert_eq!(got, want, "{backend}: v_alignbit_b32 shift=13");
+    });
+    run_cases(&alignbit_dyn, &inputs, |backend, _, inp, got| {
+        let wide = (u64::from(inp[0]) << 32) | u64::from(inp[1]);
+        let want = (wide >> (inp[2] & 31)) as u32;
+        assert_eq!(got, want, "{backend}: v_alignbit_b32 dynamic");
+    });
+    run_cases(&alignbyte_const2, &inputs, |backend, _, inp, got| {
+        let wide = (u64::from(inp[0]) << 32) | u64::from(inp[1]);
+        let want = (wide >> 16) as u32;
+        assert_eq!(got, want, "{backend}: v_alignbyte_b32 shift=2");
+    });
+}
+
 #[path = "valu_tests/cost_checks.rs"]
 mod cost_checks;

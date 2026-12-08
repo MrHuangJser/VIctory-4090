@@ -1116,26 +1116,57 @@ fn record(
     // its call) and are promoted by their first use.
     unsafe {
         if first {
-            // What earlier lists' shaders wrote, first.
+            // What earlier lists' shaders wrote, first. Narrow to per-buffer
+            // Enhanced Barriers over `&sources` (the exact buffers `reads`
+            // copies from) instead of flushing the entire GPU with a global
+            // barrier ~16 times/frame; skip completely when `sources` is empty.
             if host().is_some_and(place::enhanced_barriers)
                 && place::narrow_access()
                 && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
             {
-                let g = [D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
-                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                }];
-                crate::barstat::enhanced(1, 0, 0);
-                list7.Barrier(&[D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_GLOBAL,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 {
-                        pGlobalBarriers: g.as_ptr(),
-                    },
-                }]);
-            } else {
+                if !sources.is_empty() {
+                    const MAX_BUF_BARRIERS: usize = 64;
+                    if sources.len() <= MAX_BUF_BARRIERS {
+                        let mut bars: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(sources.len());
+                        for &b in &sources {
+                            bars.push(D3D12_BUFFER_BARRIER {
+                                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                                // SAFETY: non-owning borrow inside `ManuallyDrop`; `b` is live
+                                // for the duration of this `Barrier` call and kept on the list.
+                                pResource: std::mem::transmute_copy(b),
+                                Offset: 0,
+                                Size: u64::MAX,
+                            });
+                        }
+                        crate::barstat::enhanced(0, bars.len(), 0);
+                        list7.Barrier(&[D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_BUFFER,
+                            NumBarriers: bars.len() as u32,
+                            Anonymous: D3D12_BARRIER_GROUP_0 {
+                                pBufferBarriers: bars.as_ptr(),
+                            },
+                        }]);
+                    } else {
+                        let g = [D3D12_GLOBAL_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        }];
+                        crate::barstat::enhanced(1, 0, 0);
+                        list7.Barrier(&[D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_GLOBAL,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 {
+                                pGlobalBarriers: g.as_ptr(),
+                            },
+                        }]);
+                    }
+                }
+            } else if !sources.is_empty() {
                 crate::barstat::rb(list, &[D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,

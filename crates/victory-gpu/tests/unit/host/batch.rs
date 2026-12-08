@@ -141,12 +141,12 @@ fn ram_watermark_transitions_smoothly_across_green_yellow_and_red() {
     assert_eq!(ram_watermark_for(Some(16 * GIB), Some(28 * GIB), false), (MemoryZone::Green, 300_000));
 
     // 32 GiB host (`limited_ram = true`):
-    // Green: committed < 26.5 GiB and avail_phys >= 4.0 GiB -> 8,000 ms.
-    assert_eq!(ram_watermark_for(Some(4 * GIB), Some(26 * GIB), true), (MemoryZone::Green, 8_000));
-    assert_eq!(ram_watermark_for(Some(4 * GIB), Some(26 * GIB + 511 * MIB), true), (MemoryZone::Green, 8_000));
+    // Green: committed < 28.5 GiB and avail_phys >= 4.0 GiB -> 8,000 ms.
+    assert_eq!(ram_watermark_for(Some(4 * GIB), Some(28 * GIB), true), (MemoryZone::Green, 8_000));
+    assert_eq!(ram_watermark_for(Some(4 * GIB), Some(28 * GIB + 511 * MIB), true), (MemoryZone::Green, 8_000));
 
-    // Yellow (by commit): 26.5 GiB -> 5,000 ms, midpoint 27.0 GiB -> 3,500 ms, approaching 27.5 GiB -> 2,000 ms.
-    let (z_mid, ms_mid) = ram_watermark_for(Some(5 * GIB), Some(27 * GIB), true);
+    // Yellow (by commit): 28.5 GiB -> 5,000 ms, midpoint 29.25 GiB -> 3,500 ms, approaching 30.0 GiB -> 2,000 ms.
+    let (z_mid, ms_mid) = ram_watermark_for(Some(5 * GIB), Some(29 * GIB + 256 * MIB), true);
     assert_eq!(z_mid, MemoryZone::Yellow);
     assert!((3_450..=3_550).contains(&ms_mid), "expected ~3,500 ms at commit midpoint, got {ms_mid}");
 
@@ -155,10 +155,10 @@ fn ram_watermark_transitions_smoothly_across_green_yellow_and_red() {
     assert_eq!(z_av, MemoryZone::Yellow);
     assert!((3_450..=3_550).contains(&ms_av), "expected ~3,500 ms at avail_phys midpoint, got {ms_av}");
 
-    // Red: committed >= 27.5 GiB OR avail_phys < 2.5 GiB -> 1,500 ms + Red zone.
-    assert_eq!(ram_watermark_for(Some(5 * GIB), Some(27 * GIB + 512 * MIB), true), (MemoryZone::Red, 1_500));
+    // Red: committed >= 30.0 GiB OR avail_phys < 2.5 GiB -> 1,500 ms + Red zone.
+    assert_eq!(ram_watermark_for(Some(5 * GIB), Some(30 * GIB), true), (MemoryZone::Red, 1_500));
     assert_eq!(ram_watermark_for(Some(2 * GIB + 400 * MIB), Some(20 * GIB), true), (MemoryZone::Red, 1_500));
-    assert_eq!(ram_watermark_for(Some(2 * GIB), Some(29 * GIB), true), (MemoryZone::Red, 1_500));
+    assert_eq!(ram_watermark_for(Some(2 * GIB), Some(31 * GIB), true), (MemoryZone::Red, 1_500));
 }
 
 /// Part `N` writing a texture readback (`deferred.texture_backs`) over

@@ -78,6 +78,16 @@ fn window_room_follows_the_budget() {
 }
 
 #[test]
+fn wc_bar_window_cap_scales_for_24gb_cards() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(super::default_wc_bar_window_mb(None), 6144);
+    assert_eq!(super::default_wc_bar_window_mb(Some(12 * GIB)), 6144);
+    assert_eq!(super::default_wc_bar_window_mb(Some(16 * GIB)), 6144);
+    assert_eq!(super::default_wc_bar_window_mb(Some(20 * GIB)), 9216);
+    assert_eq!(super::default_wc_bar_window_mb(Some(24 * GIB)), 9216);
+}
+
+#[test]
 fn window_line_keeps_the_room_held_for_targets() {
     use super::{default_window_card_percent, window_line};
     const GIB: u64 = 1 << 30;

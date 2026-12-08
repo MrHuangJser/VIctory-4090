@@ -613,16 +613,18 @@ pub(crate) fn process_committed_bytes() -> Option<u64> {
 /// - On > 32 GiB hosts (`!limited_ram`) with `>= 12 GiB` free physical RAM:
 ///   `(Green, 300_000 ms)` (preserves long cache retention on high-RAM hosts).
 /// - On `<= 32 GiB` hosts (`limited_ram`) or under `< 12 GiB` free RAM:
-///   - **Green** (`committed < 26.5 GiB` and `avail_phys >= 4.0 GiB`): `8,000 ms`.
-///   - **Yellow** (`committed in [26.5, 27.5) GiB` or `avail_phys in [2.5, 4.0) GiB`):
+///   - **Green** (`committed < 28.5 GiB` and `avail_phys >= 4.0 GiB`): `8,000 ms`.
+///   - **Yellow** (`committed in [28.5, 30.0) GiB` or `avail_phys in [2.5, 4.0) GiB`):
 ///     linear interpolation from `5,000 ms` down to `2,000 ms`.
-///   - **Red** (`limited_ram && committed >= 27.5 GiB` or `avail_phys < 2.5 GiB`):
+///   - **Red** (`limited_ram && committed >= 30.0 GiB` or `avail_phys < 2.5 GiB`):
 ///     `1,500 ms` + incremental LRU eviction of cold `LOOSE` windows (`<= 256 MiB`/sweep).
 ///
-/// Calibrated on 32 GiB live runs (`opt47`/`opt48`/`opt49`): `26.5 / 27.5 GiB` +
-/// `4.0 / 2.5 GiB` with a `500 ms` Red-zone minimum age floor keeps steady-state
-/// free of eviction thrashing while hard-capping commit safely below the `29.5+ GiB`
-/// paging cliff (`0` `host memory pressure` warnings).
+/// Calibrated on 32 GiB live runs with `M1-v2` sparse dedicated files (`opt50`–`opt52`):
+/// normal 360-deg rotation working sets reach `27.6–28.3 GiB` `PagefileUsage` while
+/// `avail_phys` remains `~14.7 GiB` (`16.9 / 31.6 GiB` physical RAM used). Placing
+/// `GREEN_COMMIT` at `28.5 GiB` and `RED_COMMIT` at `30.0 GiB` keeps steady-state and
+/// camera-orbit bursts out of `500 ms` Red-zone `LOOSE_CHANGED` eviction thrash while
+/// preserving full physical-RAM (`4.0 / 2.5 GiB`) and commit-cliff protection.
 pub(crate) fn ram_watermark_for(
     avail_phys: Option<u64>,
     committed: Option<u64>,
@@ -635,8 +637,8 @@ pub(crate) fn ram_watermark_for(
     const YELLOW_START_MS: u64 = 5_000;
     const YELLOW_END_MS: u64 = 2_000;
     const RED_MS: u64 = 1_500;
-    const GREEN_COMMIT: u64 = 26 * GIB + 512 * MIB; // 26.5 GiB
-    const RED_COMMIT: u64 = 27 * GIB + 512 * MIB; // 27.5 GiB
+    const GREEN_COMMIT: u64 = 28 * GIB + 512 * MIB; // 28.5 GiB
+    const RED_COMMIT: u64 = 30 * GIB; // 30.0 GiB
     const GREEN_AVAIL: u64 = 4 * GIB; // 4.0 GiB
     const RED_AVAIL: u64 = 2 * GIB + 512 * MIB; // 2.5 GiB
 
@@ -5274,6 +5276,9 @@ struct Deferred {
     /// `(writer_shadow, lo, hi, write_seq)`, used by inline same-list
     /// cross-shadow RAW forwarding (`VICTORY_SAME_LIST_SYNC`).
     in_list_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)>,
+    /// Union bounding span `(min_lo, max_hi)` across `in_list_writes` for O(1)
+    /// non-overlap rejection before scanning `in_list_writes`.
+    in_list_writes_bounds: Option<(usize, usize)>,
     /// Monotonic counter incremented on each committed in-list GPU write batch.
     in_list_write_seq: u64,
     /// Latest `in_list_write_seq` already GPU-copied into `(reader_ptr, lo, hi)`
@@ -5753,6 +5758,7 @@ impl Deferred {
         self.refreshed_bounds.clear();
         self.pending_list_writes.clear();
         self.in_list_writes.clear();
+        self.in_list_writes_bounds = None;
         self.in_list_write_seq = 0;
         self.in_list_synced.clear();
         self.gpu_written.clear();
@@ -15314,11 +15320,12 @@ impl HostList {
         if tls_hit {
             return;
         }
-        let cache_store = |lo: usize, hi: usize| {
+        let cache_store_at = |epoch: u64, lo: usize, hi: usize| {
             DEFER_REFRESH_TLS.with(|arr| {
-                arr[slot].set(RefreshCacheEntry { list: list_ptr, epoch: rgen, shadow: ptr, lo, hi });
+                arr[slot].set(RefreshCacheEntry { list: list_ptr, epoch, shadow: ptr, lo, hi });
             });
         };
+        let cache_store = |lo: usize, hi: usize| cache_store_at(rgen, lo, hi);
         let track_sync = len > 0 && cross::same_list_sync_on() && !shadow.in_place() && shadow.is_backed();
         let to_sync = {
             let mut deferred = self.deferred();
@@ -15333,9 +15340,7 @@ impl HostList {
             {
                 let prev_end = prev_addr.saturating_add(*prev_len);
                 if address >= *prev_addr && end <= prev_end {
-                    if no_in_list_writes {
-                        cache_store(*prev_addr, prev_end);
-                    }
+                    cache_store(if no_in_list_writes { *prev_addr } else { address }, if no_in_list_writes { prev_end } else { end });
                     return;
                 }
                 if address <= prev_end && end >= *prev_addr {
@@ -15358,9 +15363,7 @@ impl HostList {
                                 .or_insert((r_lo, r_hi));
                         }
                     }
-                    if no_in_list_writes {
-                        cache_store(new_addr, new_end);
-                    }
+                    cache_store(if no_in_list_writes { new_addr } else { address }, if no_in_list_writes { new_end } else { end });
                     return;
                 }
             }
@@ -15378,7 +15381,12 @@ impl HostList {
                         })
                         .or_insert((r_lo, r_hi));
                 }
-                if has_in_list_writes && r_lo < r_hi {
+                let overlaps_bbox = has_in_list_writes
+                    && r_lo < r_hi
+                    && deferred
+                        .in_list_writes_bounds
+                        .is_some_and(|(w_lo, w_hi)| r_lo < w_hi && r_hi > w_lo);
+                if overlaps_bbox {
                     let resolved = cross::resolve_same_list_writes(ptr, r_lo, r_hi, &deferred.in_list_writes);
                     let mut needed = Vec::new();
                     for (writer, lo, hi, seq) in resolved {
@@ -15395,20 +15403,26 @@ impl HostList {
                         needed
                     } else {
                         Self::record_refresh_step(&mut deferred, shadow, ptr, address, len, end);
+                        // Safe under `rgen`: `commit_in_list_writes` bumps `refresh_gen` on
+                        // every new write, and `[address, end)` is now verified & recorded
+                        // in `refreshed_bounds` + `copies`.
+                        cache_store(address, end);
                         return;
                     }
                 } else {
                     let (c_lo, c_hi) = Self::record_refresh_step(&mut deferred, shadow, ptr, address, len, end);
-                    if no_in_list_writes {
-                        cache_store(c_lo, c_hi);
-                    }
+                    cache_store(
+                        if no_in_list_writes { c_lo } else { address },
+                        if no_in_list_writes { c_hi } else { end },
+                    );
                     return;
                 }
             } else {
                 let (c_lo, c_hi) = Self::record_refresh_step(&mut deferred, shadow, ptr, address, len, end);
-                if no_in_list_writes {
-                    cache_store(c_lo, c_hi);
-                }
+                cache_store(
+                    if no_in_list_writes { c_lo } else { address },
+                    if no_in_list_writes { c_hi } else { end },
+                );
                 return;
             }
         };
@@ -15421,6 +15435,8 @@ impl HostList {
         }
         let mut deferred = self.deferred();
         Self::record_refresh_step(&mut deferred, shadow, ptr, address, len, end);
+        let post_rgen = self.refresh_gen.load(Ordering::Acquire);
+        cache_store_at(post_rgen, address, end);
     }
 
     #[inline]
@@ -15542,6 +15558,10 @@ impl HostList {
                         hit_readers.push(r_ptr);
                     }
                 }
+                deferred.in_list_writes_bounds = Some(match deferred.in_list_writes_bounds {
+                    Some((b_lo, b_hi)) => (b_lo.min(lo), b_hi.max(hi)),
+                    None => (lo, hi),
+                });
                 if let Some((prev, p_lo, p_hi, p_seq)) = deferred.in_list_writes.last_mut()
                     && std::sync::Arc::ptr_eq(prev, &writer)
                     && *p_seq == seq

@@ -844,6 +844,19 @@ impl Module {
                 {
                     (!0x3Fu32, 0)
                 }
+                "dx.op.tertiary.i32"
+                    if args.len() == 4
+                        && self.int_k(args[0]).is_some_and(|(_, k)| k == 52) =>
+                {
+                    // `Ubfe(width, offset, src)`: result is zero-extended to `width & 31` bits.
+                    if let Some((_, w)) = self.int_k(args[1]) {
+                        let w = (w as u32) & 31;
+                        let hi_zeros = if w == 0 { !0u32 } else { !((1u32 << w) - 1) };
+                        (hi_zeros, 0)
+                    } else {
+                        (0, 0)
+                    }
+                }
                 "dx.op.binary.i32" if args.len() == 3 => {
                     match self.int_k(args[0]).map(|(_, k)| k) {
                         Some(40) => {
@@ -5455,7 +5468,7 @@ impl Module {
     }
 
     /// Conservative upper bound on the unsigned 32-bit runtime value of `v`.
-    fn max_u32_bound(&self, v: V, depth: u32) -> u32 {
+    pub(crate) fn max_u32_bound(&self, v: V, depth: u32) -> u32 {
         let mut seen = [0u32; 8];
         let mut seen_len = 0usize;
         let mut budget = 64u32;
@@ -5600,6 +5613,17 @@ impl Module {
                     if args.len() == 2 && self.int_k(args[0]).is_some_and(|(_, k)| k == 31) =>
                 {
                     32
+                }
+                "dx.op.tertiary.i32"
+                    if args.len() == 4
+                        && self.int_k(args[0]).is_some_and(|(_, k)| k == 52) =>
+                {
+                    if let Some((_, w)) = self.int_k(args[1]) {
+                        let w = (w as u32) & 31;
+                        if w == 0 { 0 } else { (1u32 << w) - 1 }
+                    } else {
+                        u32::MAX
+                    }
                 }
                 "dx.op.binary.i32" if args.len() == 3 => {
                     match self.int_k(args[0]).map(|(_, k)| k) {
@@ -7083,6 +7107,7 @@ impl Module {
                                 || name == "dx.op.annotateHandle"
                                 || name == "dx.op.createHandleFromHeap"
                                 || name.starts_with("dx.op.binary.")
+                                || name.starts_with("dx.op.binaryWithTwoOuts.")
                                 || name.starts_with("dx.op.tertiary.")
                                 || name.starts_with("dx.op.quaternary.")
                                 || name.starts_with("dx.op.dot")
@@ -7305,6 +7330,11 @@ impl Module {
                                 .first()
                                 .and_then(|&a| self.int_k(a))
                                 .is_some_and(|(_, op)| (83..=86).contains(&op))
+                        } else if name.starts_with("dx.op.binaryWithTwoOuts.") {
+                            // `IMul` (41) and `UMul` (42) never trap; exclude `UDiv` (43).
+                            args.first()
+                                .and_then(|&a| self.int_k(a))
+                                .is_some_and(|(_, op)| op == 41 || op == 42)
                         } else {
                             name.starts_with("dx.op.binary.")
                                 || name.starts_with("dx.op.tertiary.")

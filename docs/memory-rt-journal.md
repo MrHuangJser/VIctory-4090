@@ -2654,6 +2654,42 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
   - **Memory & `file_cpu`**: `committed` peak **`27,573 MB`** vs `30,028 MB` (**`-2,455 MB` / `-2.40 GiB`**), `vram` **`14,101 MB`** vs `15,331 MB` (`-1,230 MB`), `file_cpu evictions = 0` (vs `2,561`), `map_ms = 0.1–2.5 ms` (vs `159–491 ms`), `unmap_ms = 0.0–0.2 ms` (vs `88–390 ms`), `file_capacity_mb = 481 MB` (vs `2,560 MB`), `assigned_mb == live_mb` (`1.000x`, `0 MB` zombie cache), `0` D3D12 errors.
   - **Dual Visual QA (`opt50-prewarm-m5` vs `baseline` / `opt46`)**: `1,848` unique frames (`40.14 fps`), `canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 1` (`peak1_t16.0s_sc10.2` verified as character arm-swing motion parallax); parent `read_file` inspection + persistent `flash` Visual QA Reviewer (`0606d204`) both **PASS** (`0` dropouts, `0` corruption/NaN blotches, exact 1440p DLAA + HWRT ON + FG OFF HUD parity; `opt50-prewarm-m5.mp4` retained off-repo; intermediate `opt47`/`opt48`/`opt49` videos deleted).
 
+---
+
+## 2026-12-09 — Wave 4C-2 (`victory-shader`), `A1`/`A2`, `M5` Watermark Calibration & 9 GiB `BarHeapPool` Cap (`opt54`: `34.24 FPS`, `min=29.8`, `ft_p95=47.10 ms`)
+
+### 1. Post-M5 Diagnostics & Eliminated Regressions
+- **Post-M5 live profiling (`prof-post-m5`, `prof-tables-bars` on `c55e62c8`)**:
+  - `VICTORY_BARRIER_STATS=1`: `ResourceBarrier` `660`/f (`global UAV 4`, `per-resource UAV 484`, `transition 1,624`, `aliasing 28`); Enhanced `Barrier` `503`/f (`global 24`, `buffer 2,898`, `texture 0`).
+  - `draw_prof/f` & `tables_prof/f`: `bind_tables = 91–125 thread-ms/f` (`listed = 47–67 ms` with `cold = 15.5–21.3 ms` from ~`16,000` placed-buffer cold misses/f and `rd = 6.1–19.3 ms`), `bind_roots = 15–37 ms` (`rsrv = 5.2–24.9 ms` in `with_shared_root_srv`), `lane_wait: rec = 6.3–11.7 ms`, `FRONT wide = 8.8–11.2 ms`.
+  - Offline `victory replay` capture of a rotation peak frame (`67` submits, `278` lists, `65,006` resources, `49` `BuildRaytracingAccelerationStructure`) is unsupported (`replay` omits HWRT builds and Enhanced Barriers and fails with `DXGI_ERROR_DEVICE_REMOVED` `0x887A0005` in replay descriptor heap creation); cleaned up capture cleanly and continued with live telemetry + real-hardware `victory-shader` tests.
+- **`A3` (ELIMINATED & REVERTED in `opt51-sprint-a`, `26.85 FPS`, `min=7.9`, `map_ms=393.8`)**:
+  - Expanding `file_cpu` prewarm pools to `128 × 4 MiB` + `24 × 16 MiB` (`152` sparse files) triggered a `victory-unmap` `CreateFileW`/`CreateFileMappingW` storm under the host filesystem HIPS minifilter (`HipsDaemon`), inflating `MapViewOfFile` 10× (`21 -> 393.8 ms`) and starving `UnmapViewOfFile` (`reap_unmap_ms = 197.6 ms`). Reverted `file_cpu.rs` cleanly back to `32 × 4 MiB` (`c55e62c8`).
+- **Root cause of `234–279` `dedicated_files` spillover (`opt51`–`opt53` vs `opt50`)**:
+  - `BAR window heap pool` logs in `prof-post-m5` showed `heap_mb` hitting the hardcoded `6,144 MiB` (`96 × 64 MiB`) `window_mapped_most()` ceiling at spawn/orbit (`live_window_mb = 5,328–5,866 MiB`), spilling `~234–279` `4 MiB` loose windows (`~1,000 MiB`) out of `BarHeapPool` (`GPU_UPLOAD` BAR) into two-sided `window_card_for` (`file_cpu` NTFS churn: `map_ms = 183–313 ms`, `reap_unmap_ms = 192–261 ms`, `cpu_back = 15.9–16.3 ms`, `ref = 11.5–15.9 ms`).
+  - Simultaneously, `M5`'s `GREEN_COMMIT = 26.5 GiB` / `RED_COMMIT = 27.5 GiB` fired 500 ms `MemoryZone::Red` `LOOSE_CHANGED` eviction storms whenever `PagefileUsage` crossed `27.5 GiB` even while `14.7 GiB` physical RAM (`16.9 / 31.6 GiB` used) remained free.
+
+### 2. Landed Changes
+- **`A1` (`crates/victory-gpu/src/host/card_steps.rs`)**: Replaced `D3D12_GLOBAL_BARRIER` in `card_steps::record` with per-buffer `D3D12_BUFFER_BARRIER` over `&sources` (skipping completely when `sources.is_empty()`, falling back to global if `> 64`).
+- **`A2` (`crates/victory-gpu/src/host.rs`, `shadow.rs`, `tests/unit/host/refresh_tests.rs`)**: Added `Deferred::in_list_writes_bounds` O(1) union bounding box and enabled `DEFER_REFRESH_TLS` caching across committed `in_list_writes` (`bench_defer_refresh_with_in_list_writes`: `80,000` calls in `0.375 ms` = `4.7 ns/call`, >25× faster; `54/54` refresh unit tests passing).
+- **Wave 4C-2 (`crates/victory-shader/src/emit/{lower.rs, shader.rs, bitcode/opt.rs}`, `tests/unit/emit/{mod.rs, valu_tests.rs}`)**:
+  - Native 32-bit `mul_hi` via DXIL `dx.op.binaryWithTwoOuts.i32` (`IMul = 41`, `UMul = 42`, lazy `%dx.types.twoi32 = type { i32, i32 }`, extract field `0`) without setting `flags::INT64` (verified against `microsoft/DirectXShaderCompiler` `hctdb.py`/`DxilOperations.cpp`, `dxil.dll` validator 1.6, RTX 4090 D, and WARP).
+  - Native `dx.op.binary.i32` (`IMax = 37`, `IMin = 38`, `UMax = 39`, `UMin = 40`) for `v_max_*32`, `v_min_*32`, `v_min3_*32`, `v_max3_*32`, `v_med3_*32`, and `v_pk_{min,max}_{i,u}16`, hooking directly into `opt.rs` bounds/known-bits analysis.
+  - Native `dx.op.tertiary.i32` (`Ibfe = 51`, `Ubfe = 52`) + constant-parameter 0–2 op fast path in `Lower::bfe` and `s_bfe_*` (`opt.rs` `known_bits`/`max_u32_bound` wired for `Ubfe`).
+  - Constant-shift folding for `v_alignbit_b32` / `v_alignbyte_b32` (`shift == 0` -> `b`, `1..=31` -> `LShr + Shl + Or`) and bit-exact `And(x, 0x00FF_FFFF)` masking for `v_mul_u32_u24`, `v_mul_hi_u32_u24`, and `v_mad_u32_u24`.
+  - Pattern-matched 9-instruction RDNA2 IEEE `f32` division macro (`v_div_scale_f32` ×2 -> `v_rcp_f32` -> `v_fma_f32`/`v_fmac_f32`/`v_fmaak_f32` -> `v_mul_f32` -> `v_div_fmas_f32` -> `v_div_fixup_f32`, chasing plain `v_mov_b32`/`s_mov_b32`/`s_mov_b64` copies) collapsed to strict IEEE `Bin::SDiv` (`fdiv f32 %num, %den`) while preserving standalone `v_div_fixup_f32` (`div_fixup_corner_program_executes_on_gpu ... ok`).
+  - Preloaded `25,790` shaders (`0` new failures) and `9,163 / 9,172` pipelines (`0` bad) into the host pipeline library.
+- **`M5` Calibration & 9 GiB `BarHeapPool` Cap (`crates/victory-gpu/src/host.rs`, `shadow.rs`, `tests/unit/host/batch.rs`, `tests/unit/shadow/window_tests.rs`)**:
+  - Raised `GREEN_COMMIT` `26.5 -> 28.5 GiB`, `RED_COMMIT` `27.5 -> 30.0 GiB` (keeping `GREEN_AVAIL = 4.0 GiB` / `RED_AVAIL = 2.5 GiB` unchanged), and `RED_ZONE_MIN_AGE_MS` `500 -> 1,500 ms`.
+  - Scaled `default_wc_bar_window_mb` to `9,216 MiB` on `>= 20 GiB` VRAM cards (`6,144 MiB` on `< 20 GiB`, still hard-capped at 80% VRAM budget inside `alloc_bar_window_placed`).
+
+### 3. Verification (`opt54-bar9216` vs `opt50-prewarm-m5`, 1440p DLAA, HWRT ON, FG OFF)
+- **Overall FPS: `34.24`** vs `33.39` (**`+0.85 FPS`**, new all-time record; **`+2.86 FPS`** over `opt53` `31.38` before 9 GiB BAR cap).
+- **`1st half = 36.34`** (`+0.77 FPS`), **`2nd half (360° orbit) = 32.26`** (`+0.92 FPS`), **`min = 29.8`** (`+2.4 FPS` over `opt50`, `+11.7 FPS` over `opt53` `18.1`), **`ft_p95 = 47.10 ms`** (new all-time low, `-1.95 ms` vs `opt50`), **`cpu_submit = 20.11 ms`** (`-0.65 ms`), **`ref = 9.26 ms`** (`-0.57 ms`), **`gpu_util = 71.7%`** (HUD `86%` in steady road view).
+- **`file_cpu` spillover eliminated**: `dedicated_files = 5 -> 3` across the entire 45s run (`0` `card room for windows` spillover), `map_ms = 0.0–0.9 ms`, `reap_unmap_ms = 0.0–2.2 ms`, `RAM REAL SYS = 16.7 / 31.6 GiB` (`14.9 GiB` free), `VRAM = 16.0 / 22.8 GiB`, `0` `host memory pressure` warnings.
+- **Dual Visual QA (`opt54-bar9216`)**: `1,814` unique frames (`38.76 fps`), `canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 1` (`peak1_t16.7s_sc9.9` confirmed benign character hand swing over asphalt); both parent `read_file` inspection and persistent `flash` Visual QA Reviewer (`0606d204`) **PASS** (`0` dropouts, `0` Wave 4C-2 NaNs/blotches, `0` `A1`/`A2` artifacts, exact 1440p DLAA + HWRT ON + FG OFF HUD parity; `opt54-bar9216.mp4` retained off-repo).
+
+
 
 
 

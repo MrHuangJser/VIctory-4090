@@ -378,6 +378,10 @@ pub(crate) struct Shader {
     /// Of those, the program's own (the first ones; ours follow).
     pub title_lds_dwords: u32,
     lds: Option<V>,
+    /// Lazily declared `%dx.types.twoi32 = type { i32, i32 }` for
+    /// `dx.op.binaryWithTwoOuts.i32` (`IMul`/`UMul`), created on first use so
+    /// shaders without 32x32->64 widening multiply keep unchanged type tables.
+    two_i32: Option<Ty>,
     /// Cache `name` (without `"dx.op."`) -> declared [`V::Func`], skipping
     /// `params` vec + `format!` + type interning on repeated intrinsic calls.
     op_funcs: std::collections::HashMap<Box<str>, V>,
@@ -436,6 +440,7 @@ impl Shader {
             lds_dwords: 0,
             title_lds_dwords: 0,
             lds: None,
+            two_i32: None,
             op_funcs: std::collections::HashMap::new(),
             main,
             entry,
@@ -452,6 +457,17 @@ impl Shader {
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
         g
+    }
+
+    /// `%dx.types.twoi32 = type { i32, i32 }` return type for
+    /// `dx.op.binaryWithTwoOuts.i32` (`IMul` = 41, `UMul` = 42).
+    pub fn two_i32(&mut self) -> Ty {
+        if let Some(ty) = self.two_i32 {
+            return ty;
+        }
+        let ty = self.m.named_struct("dx.types.twoi32", vec![self.t.i32, self.t.i32]);
+        self.two_i32 = Some(ty);
+        ty
     }
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
