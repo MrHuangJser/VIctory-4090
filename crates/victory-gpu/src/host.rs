@@ -13579,7 +13579,7 @@ impl HostList {
         self.left_open[0].store(0, Ordering::Release);
         self.leave_mesh();
         if self.has_twins.load(Ordering::Relaxed) {
-            self.twins_to_depth(false);
+            let _ = self.twins_to_depth(false);
         }
         self.textures_back();
         if close_lean() >= 2 {
@@ -14342,8 +14342,23 @@ impl HostList {
     }
 
     /// Publishes dirty twins to their depth textures for same-list or later reads.
+    /// Lightweight boundary reset between consecutive small Direct guest command
+    /// lists coalesced into one host command list (`VICTORY_THIN_COALESCE_LISTS`).
+    /// Leaves the underlying `ID3D12GraphicsCommandList` and allocator open,
+    /// flushes any active mesh-rest / pending writes / dirty depth twins, and
+    /// returns `true` if a depth-twin pass clobbered host pipeline/root/heap bindings.
+    pub(crate) fn soft_reset_between_lists(&self) -> bool {
+        self.leave_mesh();
+        self.commit_in_list_writes();
+        if self.has_twins.load(Ordering::Relaxed) {
+            self.twins_to_depth(false)
+        } else {
+            false
+        }
+    }
+
     /// Closing a list also covers readers that index descriptors dynamically.
-    fn twins_to_depth(&self, depth_planes_only: bool) {
+    fn twins_to_depth(&self, depth_planes_only: bool) -> bool {
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let written: Vec<_> = twins
@@ -14366,6 +14381,7 @@ impl HostList {
             self.pass_plane(depth, twin);
             self.settle(depth, SHADER_RESOURCE);
         }
+        !written.is_empty()
     }
 
     /// A draw or dispatch being prepared writes title texture `resource`
@@ -14440,7 +14456,7 @@ impl HostList {
             }
         }
         if depth_planes {
-            self.twins_to_depth(true);
+            let _ = self.twins_to_depth(true);
         }
         depth_planes
     }

@@ -8,21 +8,62 @@ pub(super) const BAKE: This = 0x1000 as This;
 /// and whether the title's thread translated it.
 static LOG: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
 static TEST_SERIAL: Mutex<()> = Mutex::new(());
+/// Optional synthetic translation cost mode (0 = off, >0 = busy-spin scale ns/unit).
+static SIM_COST_SCALE_NS: AtomicU64 = AtomicU64::new(0);
 thread_local! { static TITLE: Cell<bool> = const { Cell::new(false) }; }
+
+#[inline]
+fn spin_ns(ns: u64) {
+    if ns == 0 {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let target = std::time::Duration::from_nanos(ns);
+    while start.elapsed() < target {
+        std::hint::spin_loop();
+    }
+}
 
 /// [`super::translate`] in the tests: no list is made, the calls are
 /// written into [`LOG`].
 pub(super) fn translate(_list: This, stream: &[u64]) -> (u64, bool) {
+    let scale = SIM_COST_SCALE_NS.load(Relaxed);
     let (mut i, mut calls, mut closed) = (0, 0, false);
+    let mut dirty_compute_table = false;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
-        if op == CLOSE {
+        if op == RESET {
+            dirty_compute_table = false;
+            if scale > 0 {
+                spin_ns(scale * 3);
+            }
+        } else if op == SOFT_RESET {
+            dirty_compute_table = false;
+            if scale > 0 {
+                spin_ns(scale / 5);
+            }
+        } else if op == CLOSE {
             closed = true;
+            if scale > 0 {
+                spin_ns(scale * 2);
+            }
         } else if op == Plain::TOPOLOGY as u64 {
-            held(&LOG).push((w[0], TITLE.get()));
+            if scale == 0 {
+                held(&LOG).push((w[0], TITLE.get()));
+            }
+        } else if op == Plain::COMPUTE_TABLE as u64 {
+            dirty_compute_table = true;
+        } else if scale > 0 {
+            let weight = work_op_weight(op, w, dirty_compute_table);
+            if weight > 0 {
+                if op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64 {
+                    dirty_compute_table = false;
+                }
+                spin_ns(scale * weight as u64);
+            }
         }
     }
     (calls, closed)
@@ -257,4 +298,342 @@ fn ready_pool_prefers_home_lane_and_steals_from_fullest() {
     let got0 = pool.pop_for(0, true).unwrap();
     assert!(Arc::ptr_eq(&got0, &r0b));
     assert!(pool.is_empty());
+}
+
+#[test]
+fn coalesce_recordings_merges_small_direct_lists_with_soft_reset_and_respects_barriers() {
+    let make_rec = |kind: u32, pipeline: u64, ops: usize, barrier_op: Option<u64>, tag: u64| -> Arc<Recording> {
+        let mut f = Front::default();
+        f.begin_with_defer(kind, pipeline as This, true);
+        f.put(Plain::TOPOLOGY as u64, &[tag]);
+        if let Some(op) = barrier_op {
+            f.put(op, &[0, 0, 0]);
+        }
+        for _ in 0..ops {
+            f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        }
+        f.close();
+        f.submitted = true;
+        f.recording.take().unwrap()
+    };
+
+    // Case 1: 4 tiny lists (<= 12 ops) separated by a WAIT_VALUE barrier list and a copy-queue list.
+    // Lists 0 & 1 merge with SOFT_RESET; list 2 (WAIT_VALUE) is a barrier; lists 3 & 4 merge; list 5 (copy) stays separate.
+    let r0 = make_rec(0, 0x10, 4, None, 100);
+    let r1 = make_rec(0, 0x20, 5, None, 101);
+    let r2 = make_rec(0, 0x30, 2, Some(Plain::WAIT_VALUE as u64), 102);
+    let r3 = make_rec(0, 0x40, 3, None, 103);
+    let r4 = make_rec(0, 0x50, 4, None, 104);
+    let r5 = make_rec(3, 0x60, 2, None, 105);
+
+    let merged = coalesce_recordings(vec![
+        (r0, true),
+        (r1, true),
+        (r2, true),
+        (r3, true),
+        (r4, true),
+        (r5, true),
+    ]);
+    assert_eq!(merged.len(), 4, "expected [0+1, 2, 3+4, 5]");
+
+    // Inspect exact opcodes & pipeline args of merged[0] (r0 + SOFT_RESET(0x20) + r1 + CLOSE).
+    let words0: Vec<u64> = held(&merged[0].inner)
+        .chunks
+        .iter()
+        .flat_map(|c| c.iter().copied())
+        .collect();
+    let mut seq = Vec::new();
+    let mut i = 0;
+    while i < words0.len() {
+        let (op, len) = (words0[i] & 0xffff, (words0[i] >> 16) as usize);
+        let arg0 = if len > 0 { words0[i + 1] } else { 0 };
+        seq.push((op, arg0));
+        i += 1 + len;
+    }
+    assert_eq!(seq.first(), Some(&(RESET, 0x10)));
+    assert_eq!(seq.last(), Some(&(CLOSE, 0)));
+    assert_eq!(seq.iter().filter(|&&(op, _)| op == RESET).count(), 1);
+    assert_eq!(seq.iter().filter(|&&(op, _)| op == CLOSE).count(), 1);
+    assert!(seq.contains(&(SOFT_RESET, 0x20)), "second list must begin with SOFT_RESET(0x20): {seq:?}");
+    let topos: Vec<u64> = seq.iter().filter(|&&(op, _)| op == Plain::TOPOLOGY as u64).map(|&(_, a)| a).collect();
+    assert_eq!(topos, vec![100, 101]);
+
+    // Case 2: Parallelism floor — 4 medium lists (25 draws each, > TINY_COST) stay separate
+    // when total recordings <= PARALLEL_FLOOR (8) so all cores run them in parallel.
+    let med: Vec<(Arc<Recording>, bool)> = (0..4).map(|k| (make_rec(0, k, 25, None, k), true)).collect();
+    let kept = coalesce_recordings(med);
+    assert_eq!(kept.len(), 4, "4 medium lists should stay parallel when <= PARALLEL_FLOOR");
+
+    // Case 3: 16 small-medium draw lists (20 draws each, total_cost=320 -> adaptive cap=40)
+    // exceed PARALLEL_FLOOR (8) and coalesce cleanly into balanced pairs (8 groups).
+    let many: Vec<(Arc<Recording>, bool)> = (0..16).map(|k| (make_rec(0, k, 20, None, k), true)).collect();
+    let packed = coalesce_recordings(many);
+    assert!(packed.len() <= 10 && packed.len() >= 8, "16 draw lists should coalesce to 8..=10 balanced groups, got {}", packed.len());
+}
+
+#[test]
+fn weighted_coalesce_never_merges_heavy_dispatch_or_indirect_lists() {
+    let make_dispatch_list = |dispatches: usize, tag: u64| -> Arc<Recording> {
+        let mut f = Front::default();
+        f.begin_with_defer(0, tag as This, true);
+        for k in 0..dispatches {
+            f.put(Plain::COMPUTE_TABLE as u64, &[0, k as u64]);
+            f.put(Plain::DISPATCH as u64, &[8, 8, 1]);
+        }
+        f.close();
+        f.submitted = true;
+        f.recording.take().unwrap()
+    };
+    let make_ei_list = |count: usize, tag: u64| -> Arc<Recording> {
+        let mut f = Front::default();
+        f.begin_with_defer(0, tag as This, true);
+        for _ in 0..count {
+            f.put(Plain::EXECUTE_INDIRECT as u64, &[0, 1, 0, 0, 0, 0]);
+        }
+        f.close();
+        f.submitted = true;
+        f.recording.take().unwrap()
+    };
+
+    // 10 lists each with 10 table-switching Dispatches (cost=50 > MAX_SINGLE_COST=30):
+    // weighted coalescing MUST keep all 10 separate, whereas opt44 unweighted merged them.
+    let disp_lists: Vec<(Arc<Recording>, bool)> = (0..10).map(|k| (make_dispatch_list(10, k), true)).collect();
+    let kept_disp = coalesce_recordings_with(disp_lists, CoalescePolicy::WEIGHTED);
+    assert_eq!(kept_disp.len(), 10, "heavy Dispatch lists must never be serialized together");
+
+    // 10 lists each with 12 ExecuteIndirect ops (cost=36 > MAX_SINGLE_COST=30): stay separate.
+    let ei_lists: Vec<(Arc<Recording>, bool)> = (0..10).map(|k| (make_ei_list(12, k), true)).collect();
+    let kept_ei = coalesce_recordings_with(ei_lists, CoalescePolicy::WEIGHTED);
+    assert_eq!(kept_ei.len(), 10, "heavy ExecuteIndirect lists must never be serialized together");
+}
+
+#[test]
+fn ready_pool_steals_heaviest_head_before_longer_tiny_lane() {
+    let mut pool = ReadyPool::new();
+    pool.ensure_lanes(4);
+    let tiny1 = Arc::new(Recording::new(0, 0));
+    tiny1.weight.store(4, Relaxed);
+    let tiny2 = Arc::new(Recording::new(0, 0));
+    tiny2.weight.store(4, Relaxed);
+    let tiny3 = Arc::new(Recording::new(0, 0));
+    tiny3.weight.store(4, Relaxed);
+    let heavy = Arc::new(Recording::new(0, 2));
+    heavy.weight.store(400, Relaxed);
+    pool.push(tiny1, true);
+    pool.push(tiny2, true);
+    pool.push(tiny3, true);
+    pool.push(heavy.clone(), true);
+
+    // Worker 1 has an empty home lane; lane 0 has 3 tiny items (len=3, weight=4)
+    // while lane 2 has 1 heavy monster (len=1, weight=400). Weight-aware stealing
+    // must steal the heavy monster first.
+    let stolen = pool.pop_for_mode(1, true, true).unwrap();
+    assert!(Arc::ptr_eq(&stolen, &heavy), "must steal heaviest head before longer tiny lane");
+}
+
+/// Synthetic `--release` pre-screen benchmark comparing `baseline_legacy`,
+/// `opt44_unweighted_coal`, `weighted_static_coal`, and `adaptive_weighted_coal`
+/// (with head-weight stealing + cost LPT) on an 8-worker `data-road` workload.
+#[test]
+#[ignore = "benchmark"]
+fn bench_thin_scheduler_makespan() {
+    let _guard = held(&TEST_SERIAL);
+    const THREADS: usize = 8;
+    const FRAMES: usize = 50;
+    const SCALE_NS: u64 = 2_600;
+    SIM_COST_SCALE_NS.store(SCALE_NS, Relaxed);
+
+    #[derive(Clone, Copy)]
+    struct Mode {
+        name: &'static str,
+        coalesce: Option<CoalescePolicy>,
+        steal_by_weight: bool,
+        sort_by_cost: bool,
+    }
+
+    let modes = [
+        Mode {
+            name: "baseline_legacy",
+            coalesce: None,
+            steal_by_weight: false,
+            sort_by_cost: false,
+        },
+        Mode {
+            name: "opt44_unweighted_coal",
+            coalesce: Some(CoalescePolicy::UNWEIGHTED_OPT44),
+            steal_by_weight: false,
+            sort_by_cost: false,
+        },
+        Mode {
+            name: "adaptive_weighted_coal",
+            coalesce: Some(CoalescePolicy::WEIGHTED),
+            steal_by_weight: true,
+            sort_by_cost: true,
+        },
+    ];
+
+    let build_list = |kind_idx: usize, seed: usize| -> Arc<Recording> {
+        let mut f = Front::default();
+        f.begin_with_defer(0, ((seed * 31 + kind_idx) as u64) as This, true);
+        match kind_idx {
+            // Medium Dispatch/EI list (28 ops, cost ~124: opt44 unweighted accidentally merged these!)
+            0 => {
+                for k in 0..20 {
+                    f.put(Plain::COMPUTE_TABLE as u64, &[0, k as u64]);
+                    f.put(Plain::DISPATCH as u64, &[4, 4, 1]);
+                }
+                for _ in 0..8 {
+                    f.put(Plain::EXECUTE_INDIRECT as u64, &[0, 1, 0, 0, 0, 0]);
+                }
+            }
+            // Small draw list (10 Draws, cost=10, ideal for coalescing)
+            1 => {
+                for _ in 0..10 {
+                    f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+                }
+            }
+            // Tiny setup/clear/barrier list (2 Draws, cost=2)
+            _ => {
+                for _ in 0..2 {
+                    f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+                }
+            }
+        }
+        f.close();
+        f.submitted = true;
+        f.recording.take().unwrap()
+    };
+
+    let build_frame_submissions = |frame: usize| -> Vec<Vec<Arc<Recording>>> {
+        let mut subs = Vec::with_capacity(10);
+        for sub_i in 0..4 {
+            let mut s = Vec::new();
+            for i in 0..6 { s.push(build_list(0, frame * 1000 + sub_i * 100 + i)); }
+            for i in 0..8 { s.push(build_list(2, frame * 1000 + sub_i * 100 + 20 + i)); }
+            subs.push(s);
+        }
+        for sub_i in 4..10 {
+            let mut s = Vec::new();
+            for i in 0..10 { s.push(build_list(1, frame * 1000 + sub_i * 100 + i)); }
+            for i in 0..12 { s.push(build_list(2, frame * 1000 + sub_i * 100 + 20 + i)); }
+            subs.push(s);
+        }
+        subs
+    };
+
+    for mode in modes {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_ns = Arc::new(AtomicU64::new(0));
+        let max_rec_ns = Arc::new(AtomicU64::new(0));
+        held(&READY).ensure_lanes(THREADS);
+        let mut workers = Vec::with_capacity(THREADS);
+        for wi in 0..THREADS {
+            let stop = stop.clone();
+            let worker_ns = worker_ns.clone();
+            let max_rec_ns = max_rec_ns.clone();
+            workers.push(std::thread::spawn(move || {
+                loop {
+                    let next = {
+                        let ready = held(&READY);
+                        let (mut ready, _) = WORK
+                            .wait_timeout_while(ready, std::time::Duration::from_millis(2), |r| r.is_empty())
+                            .unwrap_or_else(|e| e.into_inner());
+                        ready.pop_for_mode(wi, true, mode.steal_by_weight)
+                    };
+                    match next {
+                        Some(r) => {
+                            let t = std::time::Instant::now();
+                            r.run();
+                            let dt = t.elapsed().as_nanos() as u64;
+                            worker_ns.fetch_add(dt, Relaxed);
+                            max_rec_ns.fetch_max(dt, Relaxed);
+                        }
+                        None if stop.load(Acquire) => break,
+                        None => {}
+                    }
+                }
+            }));
+        }
+
+        let mut frame_us = Vec::with_capacity(FRAMES);
+        let mut total_lists = 0usize;
+        for f in 0..(FRAMES + 5) {
+            let subs = build_frame_submissions(f);
+            if f == 5 {
+                worker_ns.store(0, Relaxed);
+                max_rec_ns.store(0, Relaxed);
+                total_lists = 0;
+            }
+            let frame_t = std::time::Instant::now();
+            for sub in subs {
+                let mut staged: Vec<(Arc<Recording>, bool)> = Vec::with_capacity(sub.len());
+                for rec in sub {
+                    let parts = split_recording(rec);
+                    let can_c = mode.coalesce.is_some() && parts.len() == 1;
+                    for p in parts {
+                        staged.push((p, can_c));
+                    }
+                }
+                let final_recs = if let Some(pol) = mode.coalesce {
+                    coalesce_recordings_with(staged, pol)
+                } else {
+                    staged.into_iter().map(|(r, _)| r).collect()
+                };
+                if f >= 5 {
+                    total_lists += final_recs.len();
+                }
+                let mut to_sched: Vec<(usize, Arc<Recording>)> = Vec::with_capacity(final_recs.len());
+                for r in &final_recs {
+                    if let Some(cost_w) = r.mark_ready() {
+                        let sort_w = if mode.sort_by_cost { cost_w } else { held(&r.inner).words };
+                        to_sched.push((sort_w, r.clone()));
+                    }
+                }
+                if to_sched.len() > 1 {
+                    to_sched.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                }
+                {
+                    let mut ready = held(&READY);
+                    for (_, r) in to_sched {
+                        ready.push(r, true);
+                    }
+                }
+                WORK.notify_all();
+                for r in &final_recs {
+                    r.wait();
+                }
+            }
+            if f >= 5 {
+                frame_us.push(frame_t.elapsed().as_micros() as u64);
+            }
+        }
+
+        stop.store(true, Release);
+        WORK.notify_all();
+        for w in workers {
+            w.join().unwrap();
+        }
+
+        frame_us.sort_unstable();
+        let avg_us = frame_us.iter().sum::<u64>() as f64 / frame_us.len() as f64;
+        let p50_us = frame_us[frame_us.len() / 2];
+        let p95_us = frame_us[(frame_us.len() * 95) / 100];
+        let p99_us = frame_us[(frame_us.len() * 99) / 100];
+        let avg_lists = total_lists as f64 / FRAMES as f64;
+        let avg_worker_ms = worker_ns.load(Relaxed) as f64 / 1_000_000.0 / FRAMES as f64;
+        let peak_rec_ms = max_rec_ns.load(Relaxed) as f64 / 1_000_000.0;
+        eprintln!(
+            "[bench_thin_scheduler] {:24} | makespan avg={:5.2}ms p50={:5.2}ms p95={:5.2}ms p99={:5.2}ms | rec_max={:5.2}ms | lists/f={:5.1} | worker_cpu={:5.2}ms/f",
+            mode.name,
+            avg_us / 1000.0,
+            p50_us as f64 / 1000.0,
+            p95_us as f64 / 1000.0,
+            p99_us as f64 / 1000.0,
+            peak_rec_ms,
+            avg_lists,
+            avg_worker_ms,
+        );
+    }
+
+    SIM_COST_SCALE_NS.store(0, Relaxed);
 }

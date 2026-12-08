@@ -29,7 +29,7 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::descriptor::RtvRecord;
@@ -135,6 +135,11 @@ pub(super) struct Front {
     defer_until_submit: bool,
     /// Where in `words` the call [`Self::put`] wrote last begins.
     last: Option<usize>,
+    /// Whether `COMPUTE_TABLE` was bound since the last `DISPATCH`/`RESET`
+    /// (adds descriptor-table scan weight to the next compute dispatch).
+    dirty_compute_table: bool,
+    /// O(1) accumulated weighted translation cost for words in `self.words`.
+    pending_cost: usize,
 }
 
 impl Drop for Front {
@@ -155,6 +160,8 @@ impl Front {
         drop_untranslated_hwrt(&self.words);
         self.words.clear();
         self.last = None;
+        self.dirty_compute_table = false;
+        self.pending_cost = 0;
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -234,6 +241,19 @@ impl Front {
         self.last = Some(self.words.len());
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
+        if op == Plain::COMPUTE_TABLE as u64 {
+            self.dirty_compute_table = true;
+        } else if op == RESET || op == SOFT_RESET {
+            self.dirty_compute_table = false;
+        } else {
+            let cost = work_op_weight(op, args, self.dirty_compute_table);
+            if cost > 0 {
+                self.pending_cost += cost;
+                if op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64 {
+                    self.dirty_compute_table = false;
+                }
+            }
+        }
         let limit = if self.defer_until_submit { DEFER_CHUNK } else { CHUNK };
         if self.here {
             self.run_here();
@@ -279,11 +299,16 @@ impl Front {
         });
         let words = std::mem::replace(&mut self.words, fresh);
         let word_count = words.len();
+        let cost = std::mem::take(&mut self.pending_cost);
         self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
+        if cost > 0 {
+            recording.weight.fetch_add(cost, Relaxed);
+        }
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.words += word_count;
+            inner.cost += cost;
             inner.chunks.push_back(words);
             inner.handed += 1;
             if self.defer_until_submit {
@@ -357,6 +382,10 @@ impl ReadyPool {
     }
 
     fn pop_for(&mut self, worker: usize, use_affinity: bool) -> Option<Arc<Recording>> {
+        self.pop_for_mode(worker, use_affinity, true)
+    }
+
+    fn pop_for_mode(&mut self, worker: usize, use_affinity: bool, steal_by_weight: bool) -> Option<Arc<Recording>> {
         if self.total == 0 {
             return None;
         }
@@ -367,15 +396,25 @@ impl ReadyPool {
             self.total -= 1;
             return Some(rec);
         }
-        // Steal from the front of the fullest sibling lane so the heaviest
-        // LPT-sorted recording starts immediately whenever any worker is idle.
-        let best = self
-            .lanes
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, q)| q.len())
-            .filter(|(_, q)| !q.is_empty())
-            .map(|(idx, _)| idx)?;
+        // Steal from the sibling lane whose head recording carries the highest
+        // estimated translation weight (breaking ties by queue length), so an
+        // idle worker rescues heavy Dispatch/ExecuteIndirect work immediately
+        // instead of grabbing a tiny setup list from a longer lane.
+        let best = if steal_by_weight {
+            self.lanes
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, q)| q.front().map(|r| (idx, r.sched_weight(), q.len())))
+                .max_by_key(|&(_, w, len)| (w, len))
+                .map(|(idx, _, _)| idx)?
+        } else {
+            self.lanes
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, q)| q.len())
+                .filter(|(_, q)| !q.is_empty())
+                .map(|(idx, _)| idx)?
+        };
         let rec = self.lanes[best].pop_front()?;
         self.total -= 1;
         Some(rec)
@@ -423,6 +462,9 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) struct Recording {
     kind: u32,
     affinity: usize,
+    /// Lock-free scheduling weight (weighted op cost, or word fallback) read
+    /// by [`ReadyPool::pop_for_mode`] when stealing heavy work across lanes.
+    weight: AtomicUsize,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
@@ -433,8 +475,11 @@ pub(crate) struct Recording {
 #[derive(Default)]
 struct Inner {
     chunks: VecDeque<Vec<u64>>,
-    /// Total words handed over (weight for Longest-Processing-Time-first scheduling).
+    /// Total words handed over.
     words: usize,
+    /// O(1) estimated weighted op cost (used for LPT scheduling and
+    /// bounded small-list coalescing).
+    cost: usize,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
@@ -458,6 +503,7 @@ impl Recording {
         Recording {
             kind,
             affinity,
+            weight: AtomicUsize::new(1),
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
@@ -465,8 +511,13 @@ impl Recording {
         }
     }
 
+    #[inline]
+    fn sched_weight(&self) -> usize {
+        self.weight.load(Relaxed)
+    }
+
     /// Marks this recording ready for worker translation if it has buffered
-    /// chunks waiting (`VICTORY_THIN_AT_SUBMIT`). Returns `Some(words)` when
+    /// chunks waiting (`VICTORY_THIN_AT_SUBMIT`). Returns `Some(weight)` when
     /// it should be enqueued onto [`READY`] (used for LPT ordering).
     fn mark_ready(&self) -> Option<usize> {
         if self.done() {
@@ -476,7 +527,9 @@ impl Recording {
         if inner.chunks.is_empty() || std::mem::replace(&mut inner.scheduled, true) {
             None
         } else {
-            Some(inner.words)
+            let w = inner.cost.max((inner.words / 64).max(1));
+            self.weight.store(w, Relaxed);
+            Some(w)
         }
     }
 
@@ -1062,6 +1115,25 @@ fn is_split_work_op(op: u64) -> bool {
         || op == Plain::DISPATCH_X as u64
 }
 
+/// Estimated CPU translation weight of a work op calibrated from `p01-cpu-prof`
+/// (`Draw` ~13 us = 1, `DispatchMesh` = 2, `ExecuteIndirect` = 3 — `execute_indirect`
+/// passes `max_command_count` directly to D3D12 in O(1) CPU time so it must NOT
+/// scale with `max`, `Dispatch` = 3 or 5 after a `COMPUTE_TABLE` switch).
+#[inline]
+fn work_op_weight(op: u64, _w: &[u64], dirty_compute_table: bool) -> usize {
+    if op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 {
+        1
+    } else if op == Plain::DISPATCH_MESH as u64 || op == Plain::DISPATCH_MESH_X as u64 {
+        2
+    } else if op == Plain::EXECUTE_INDIRECT as u64 {
+        3
+    } else if op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64 {
+        if dirty_compute_table { 5 } else { 3 }
+    } else {
+        0
+    }
+}
+
 #[inline]
 fn is_unsplittable_op(op: u64) -> bool {
     // Note: `UPLOAD` only pushes its `Box<Upload>` onto the sub-recording's
@@ -1073,13 +1145,12 @@ fn is_unsplittable_op(op: u64) -> bool {
         || op == Plain::WAIT_VALUE64 as u64
 }
 
-/// Splits a giant deferred Direct recording (`>= 240` draw/dispatch ops) into
-/// `2..=6` independent `Recording`s with exact state-restore preludes so
-/// multiple `victory-list-*` threads translate it in parallel. Post `CPU-13A`
-/// (cross-list `shared_root_srvs`, persistent `cbv_made`, 64 B `ListView`),
-/// raising `MAX_SLICES` to `6` and lowering the entry threshold to `240/180`
-/// splits both `248`-indirect single lists and `1,400+`-indirect mega-lists
-/// to cut `rec_max` and `lane_wait: rec` without `a146a`'s `160/120` fragmentation.
+/// Splits a giant deferred Direct recording (`>= 240` draw/dispatch ops,
+/// `>= 2400` words) into `2..=6` independent `Recording`s with exact
+/// state-restore preludes so multiple `victory-list-*` threads translate it
+/// in parallel. (Live A/B runs `opt45` and `opt45b` proved lowering split
+/// thresholds for medium `Dispatch`/`ExecuteIndirect` lists fragments GPU
+/// lists and inflates `cross-shadow` GPU syncs + `title_gpu` by +1.7..+5.2 ms.)
 fn split_recording(rec: Arc<Recording>) -> Vec<Arc<Recording>> {
     const MIN_WORDS: usize = 2_400;
     const MIN_WORK_OPS: usize = 240;
@@ -1095,7 +1166,6 @@ fn split_recording(rec: Arc<Recording>) -> Vec<Arc<Recording>> {
             drop(inner);
             return vec![rec];
         }
-        // Pass 1: validate structure & count work ops before taking chunks out.
         let mut work_ops = 0usize;
         let mut resets = 0usize;
         let mut closes = 0usize;
@@ -1131,7 +1201,6 @@ fn split_recording(rec: Arc<Recording>) -> Vec<Arc<Recording>> {
         (work_ops, inner.chunks.drain(..).collect())
     };
 
-    // Pass 2: build `slices` sub-recordings with exact D3D12 state preludes.
     let slices = (work_ops / TARGET_OPS_PER_SLICE).clamp(2, MAX_SLICES);
     let target = work_ops.div_ceil(slices);
 
@@ -1168,7 +1237,6 @@ fn split_recording(rec: Arc<Recording>) -> Vec<Arc<Recording>> {
         }
     }
     if !ok {
-        // Put original chunks back intact and fall back without splitting.
         held(&rec.inner).chunks.extend(chunks);
         return vec![rec];
     }
@@ -1181,6 +1249,7 @@ fn split_recording(rec: Arc<Recording>) -> Vec<Arc<Recording>> {
     for (slice_idx, words) in parts.into_iter().enumerate() {
         let wlen = words.len();
         let sub = Arc::new(Recording::new(rec.kind, rec.affinity.wrapping_add(slice_idx)));
+        sub.weight.store((wlen / 64).max(1), Relaxed);
         {
             let mut inner = held(&sub.inner);
             inner.words = wlen;
@@ -1194,6 +1263,280 @@ fn split_recording(rec: Arc<Recording>) -> Vec<Arc<Recording>> {
     out
 }
 
+/// Whether consecutive small closed Direct recordings within the same
+/// `ExecuteCommandLists` submission are coalesced into one `HostList` separated
+/// by [`SOFT_RESET`] (`VICTORY_THIN_COALESCE_LISTS`, default on via `toggled!`).
+///
+/// Uses weighted translation cost (`MAX_SINGLE_COST = 40`, `MAX_MERGED_COST = 80`,
+/// `PARALLEL_FLOOR = 8`) so cheap setup/draw lists share a `HostList` (saving
+/// `CommandAllocator` commit RAM, `Reset`/`Close`, and descriptor table churn)
+/// without ever serializing heavy `Dispatch` or `ExecuteIndirect` lists onto
+/// one worker thread.
+fn coalesce_lists() -> bool {
+    crate::toggled!("VICTORY_THIN_COALESCE_LISTS")
+}
+
+#[derive(Clone, Copy)]
+struct CoalescePolicy {
+    weighted: bool,
+    adaptive_cap: bool,
+    max_single: usize,
+    max_single_words: usize,
+    tiny_limit: usize,
+    tiny_words: usize,
+    max_merged: usize,
+    max_merged_words: usize,
+    max_merged_lists: usize,
+    parallel_floor: usize,
+}
+
+impl CoalescePolicy {
+    const WEIGHTED: Self = Self {
+        weighted: true,
+        adaptive_cap: true,
+        max_single: 30,
+        max_single_words: 1_200,
+        tiny_limit: 10,
+        tiny_words: 320,
+        max_merged: 48,
+        max_merged_words: 2_400,
+        max_merged_lists: 8,
+        parallel_floor: 8,
+    };
+
+    #[cfg(test)]
+    const UNWEIGHTED_OPT44: Self = Self {
+        weighted: false,
+        adaptive_cap: false,
+        max_single: 48,
+        max_single_words: 1_200,
+        tiny_limit: 12,
+        tiny_words: 320,
+        max_merged: 112,
+        max_merged_words: 2_400,
+        max_merged_lists: 8,
+        parallel_floor: 6,
+    };
+}
+
+struct SmallMeta {
+    cost: usize,
+    words: usize,
+    tiny: bool,
+}
+
+/// Scans a closed deferred Direct recording to determine if it is eligible for
+/// same-submission coalescing with adjacent small lists.
+fn inspect_small_recording(rec: &Arc<Recording>, policy: CoalescePolicy) -> Option<SmallMeta> {
+    if rec.kind != 0 || rec.done() {
+        return None;
+    }
+    let inner = held(&rec.inner);
+    if inner.scheduled
+        || inner.back != 0
+        || inner.chunks.is_empty()
+        || inner.words > policy.max_single_words
+        || (policy.weighted && inner.cost > policy.max_single)
+    {
+        return None;
+    }
+    let first_word = *inner.chunks.front()?.first()?;
+    if (first_word & 0xffff) != RESET {
+        return None;
+    }
+    let last_word = *inner.chunks.back()?.last()?;
+    if last_word != CLOSE {
+        return None;
+    }
+    let mut cost = 0usize;
+    let mut resets = 0usize;
+    let mut closes = 0usize;
+    let mut dirty_compute_table = false;
+    for chunk in &inner.chunks {
+        let mut i = 0;
+        while i < chunk.len() {
+            let head = chunk[i];
+            let (op, len) = (head & 0xffff, (head >> 16) as usize);
+            if i + 1 + len > chunk.len() || is_unsplittable_op(op) || op == SOFT_RESET {
+                return None;
+            }
+            let w = &chunk[i + 1..i + 1 + len];
+            if op == RESET {
+                resets += 1;
+                dirty_compute_table = false;
+            } else if op == CLOSE {
+                closes += 1;
+            } else if op == Plain::COMPUTE_TABLE as u64 {
+                dirty_compute_table = true;
+            } else if policy.weighted {
+                let c = work_op_weight(op, w, dirty_compute_table);
+                if c > 0 {
+                    cost += c;
+                    if cost > policy.max_single {
+                        return None;
+                    }
+                    if op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64 {
+                        dirty_compute_table = false;
+                    }
+                }
+            } else if is_split_work_op(op) {
+                cost += 1;
+                if cost > policy.max_single {
+                    return None;
+                }
+            }
+            i += 1 + len;
+        }
+    }
+    if resets != 1 || closes != 1 {
+        return None;
+    }
+    Some(SmallMeta {
+        cost,
+        words: inner.words,
+        tiny: cost <= policy.tiny_limit && inner.words <= policy.tiny_words,
+    })
+}
+
+fn coalesce_recordings(items: Vec<(Arc<Recording>, bool)>) -> Vec<Arc<Recording>> {
+    coalesce_recordings_with(items, CoalescePolicy::WEIGHTED)
+}
+
+/// Coalesces consecutive eligible small Direct recordings inside one submission
+/// into shared [`Recording`] streams separated by [`SOFT_RESET`], preserving
+/// exact submission order and keeping at least `policy.parallel_floor`
+/// recordings whenever medium lists can run in parallel across worker cores.
+fn coalesce_recordings_with(items: Vec<(Arc<Recording>, bool)>, policy: CoalescePolicy) -> Vec<Arc<Recording>> {
+    if items.len() < 2 {
+        return items.into_iter().map(|(r, _)| r).collect();
+    }
+
+    let metas: Vec<Option<SmallMeta>> = items
+        .iter()
+        .map(|(r, ok)| if *ok { inspect_small_recording(r, policy) } else { None })
+        .collect();
+
+    // Adaptive makespan-preserving bucket cap (Graham's list-scheduling bound):
+    // never let a coalesced small-list bucket exceed `max(total_cost / W, max_rec / 2)`
+    // (clamped to `[tiny_limit, policy.max_merged]`), so small-list coalescing can
+    // never become the critical-path straggler in a submission while still folding
+    // setup/draw lists whenever heavier work or surplus lists exist.
+    let workers = WORKER_COUNT.load(Relaxed).max(1);
+    let effective_max_merged = if policy.adaptive_cap {
+        let mut total_cost = 0usize;
+        let mut max_cost = 0usize;
+        for ((rec, _), meta) in items.iter().zip(&metas) {
+            let c = meta.as_ref().map_or_else(|| rec.sched_weight(), |m| m.cost);
+            total_cost += c;
+            if c > max_cost {
+                max_cost = c;
+            }
+        }
+        let lb_share = (total_cost / workers).max(max_cost / 2);
+        lb_share.clamp(policy.tiny_limit, policy.max_merged)
+    } else {
+        policy.max_merged
+    };
+
+    struct Acc {
+        rec: Arc<Recording>,
+        cost: usize,
+        words: usize,
+        lists: usize,
+        tiny: bool,
+    }
+
+    let mut remaining = items.len();
+    let mut out: Vec<Arc<Recording>> = Vec::with_capacity(items.len());
+    let mut acc: Option<Acc> = None;
+
+    let flush_acc = |acc: &mut Option<Acc>, out: &mut Vec<Arc<Recording>>| {
+        if let Some(a) = acc.take() {
+            if a.lists > 1 {
+                THIN_COALESCED[0].fetch_add(a.lists as u64, Relaxed);
+                THIN_COALESCED[1].fetch_add(1, Relaxed);
+            }
+            out.push(a.rec);
+        }
+    };
+
+    for ((rec, _), meta) in items.into_iter().zip(metas) {
+        let Some(m) = meta else {
+            flush_acc(&mut acc, &mut out);
+            out.push(rec);
+            continue;
+        };
+        if let Some(a) = acc.as_mut() {
+            let below_floor_ok = if policy.adaptive_cap {
+                a.cost + m.cost <= policy.tiny_limit && a.words + m.words <= policy.tiny_words
+            } else {
+                a.tiny && m.tiny
+            };
+            let can_merge = a.lists < policy.max_merged_lists
+                && a.cost + m.cost <= effective_max_merged
+                && a.words + m.words <= policy.max_merged_words
+                && (remaining > policy.parallel_floor || below_floor_ok);
+            if can_merge {
+                // Stitch `rec` onto `a.rec`: strip trailing `CLOSE` from `a.rec`,
+                // flip leading `RESET` of `rec` to `SOFT_RESET`, append chunks O(1).
+                let (mut next_chunks, next_cost) = {
+                    let mut next_inner = held(&rec.inner);
+                    let chunks = std::mem::take(&mut next_inner.chunks);
+                    let next_cost = next_inner.cost;
+                    next_inner.words = 0;
+                    next_inner.cost = 0;
+                    next_inner.handed = 0;
+                    (chunks, next_cost)
+                };
+                let mut merged = false;
+                if let Some(first_chunk) = next_chunks.front_mut()
+                    && let Some(first_head) = first_chunk.first_mut()
+                    && (*first_head & 0xffff) == RESET
+                {
+                    let mut acc_inner = held(&a.rec.inner);
+                    if let Some(last_chunk) = acc_inner.chunks.back_mut()
+                        && last_chunk.last() == Some(&CLOSE)
+                    {
+                        last_chunk.pop();
+                        if last_chunk.is_empty() {
+                            acc_inner.chunks.pop_back();
+                        }
+                        *first_head = SOFT_RESET | (*first_head & !0xffff);
+                        acc_inner.chunks.append(&mut next_chunks);
+                        acc_inner.words = acc_inner.words.saturating_sub(1) + m.words;
+                        acc_inner.cost += next_cost;
+                        acc_inner.handed = acc_inner.chunks.len() as u64;
+                        a.rec
+                            .weight
+                            .store(acc_inner.cost.max((acc_inner.words / 64).max(1)), Relaxed);
+                        merged = true;
+                    }
+                }
+                if merged {
+                    a.cost += m.cost;
+                    a.words += m.words;
+                    a.lists += 1;
+                    a.tiny = a.cost <= policy.tiny_limit && a.words <= policy.tiny_words;
+                    remaining -= 1;
+                    continue;
+                }
+                // Fallback if chunks changed unexpectedly: put back and flush.
+                {
+                    let mut next_inner = held(&rec.inner);
+                    next_inner.chunks = next_chunks;
+                    next_inner.words = m.words;
+                    next_inner.cost = next_cost;
+                    next_inner.handed = next_inner.chunks.len() as u64;
+                }
+            }
+            flush_acc(&mut acc, &mut out);
+        }
+        acc = Some(Acc { rec, cost: m.cost, words: m.words, lists: 1, tiny: m.tiny });
+    }
+    flush_acc(&mut acc, &mut out);
+    out
+}
+
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out). When [`translate_at_submit`] is active, all recordings in the
 /// submission are scheduled onto [`READY`] together right here so workers
@@ -1201,9 +1544,28 @@ fn split_recording(rec: Arc<Recording>) -> Vec<Arc<Recording>> {
 /// descriptors and upload data.
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
     let mut to_schedule: Vec<(usize, Arc<Recording>)> = Vec::new();
-    let mut recs: Vec<Arc<Recording>> = Vec::with_capacity(lists.len());
+    let mut staged: Vec<(Arc<Recording>, bool, bool)> = Vec::with_capacity(lists.len());
     let do_split = split_large();
-    for &l in lists {
+    let do_coalesce = coalesce_lists();
+    let mut dup_mask: Vec<bool> = if do_coalesce && lists.len() > 1 {
+        let mut d = vec![false; lists.len()];
+        for i in 0..lists.len() {
+            if lists[i].is_null() {
+                continue;
+            }
+            for j in (i + 1)..lists.len() {
+                if lists[i] == lists[j] {
+                    d[i] = true;
+                    d[j] = true;
+                }
+            }
+        }
+        d
+    } else {
+        Vec::new()
+    };
+    let _ = &mut dup_mask;
+    for (idx, &l) in lists.iter().enumerate() {
         if l.is_null() {
             continue;
         }
@@ -1216,16 +1578,57 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         };
         if front.defer_until_submit {
             let parts = if do_split { split_recording(rec) } else { vec![rec] };
+            let can_coalesce = do_coalesce && parts.len() == 1 && !dup_mask.get(idx).copied().unwrap_or(false);
             for part in parts {
-                if let Some(weight) = part.mark_ready() {
-                    to_schedule.push((weight, part.clone()));
-                }
-                recs.push(part);
+                staged.push((part, true, can_coalesce));
             }
         } else {
-            recs.push(rec);
+            staged.push((rec, false, false));
         }
     }
+    let recs: Vec<Arc<Recording>> = if do_coalesce && staged.len() >= 2 {
+        let mut defer_flags: Vec<(Arc<Recording>, bool)> = Vec::with_capacity(staged.len());
+        let mut out = Vec::with_capacity(staged.len());
+        // Flush deferred contiguous runs through `coalesce_recordings` while keeping
+        // non-deferred recordings untouched at their exact positions.
+        let mut run: Vec<(Arc<Recording>, bool)> = Vec::new();
+        for (rec, deferred, can_c) in staged {
+            if deferred {
+                run.push((rec, can_c));
+            } else {
+                if !run.is_empty() {
+                    for merged in coalesce_recordings(std::mem::take(&mut run)) {
+                        defer_flags.push((merged.clone(), true));
+                        out.push(merged);
+                    }
+                }
+                out.push(rec);
+            }
+        }
+        if !run.is_empty() {
+            for merged in coalesce_recordings(run) {
+                defer_flags.push((merged.clone(), true));
+                out.push(merged);
+            }
+        }
+        for (part, _) in defer_flags {
+            if let Some(weight) = part.mark_ready() {
+                to_schedule.push((weight, part));
+            }
+        }
+        out
+    } else {
+        let mut out = Vec::with_capacity(staged.len());
+        for (part, deferred, _) in staged {
+            if deferred
+                && let Some(weight) = part.mark_ready()
+            {
+                to_schedule.push((weight, part.clone()));
+            }
+            out.push(part);
+        }
+        out
+    };
     let recs: Arc<[Arc<Recording>]> = recs.into();
     let n = to_schedule.len();
     if n > 0 {
@@ -1280,17 +1683,19 @@ pub(crate) fn line(frames: f64) {
         let slow5 = REC_SLOW[1].swap(0, Relaxed) as f64 / frames;
         let sp0 = THIN_SPLITS[0].swap(0, Relaxed) as f64 / frames;
         let sp1 = THIN_SPLITS[1].swap(0, Relaxed) as f64 / frames;
+        let co0 = THIN_COALESCED[0].swap(0, Relaxed) as f64 / frames;
+        let co1 = THIN_COALESCED[1].swap(0, Relaxed) as f64 / frames;
         let sr = std::mem::take(&mut *held(&REC_MAX_INFO));
         let ck: Vec<f64> = crate::descriptor::host::LIST_COLD_KIND
             .iter()
             .map(|a| a.swap(0, Relaxed) as f64 / frames)
             .collect();
         tracing::info!(
-            "thin_prof/f (thread-ms / calls): draw={:.1}ms/{:.0} dispatch={:.1}ms/{:.0} indirect={:.1}ms/{:.0} bind={:.1}ms/{:.0} [pipe={:.1} tbl={:.1} vc={:.1} rtv={:.1} bar={:.1} st={:.1}] reset_close={:.1}ms/{:.0} hwrt={:.1}ms/{:.0} other={:.1}ms/{:.0} | rec_max={:.2}ms[c={} ind={:.1}/{}, drw={:.1}/{}, dsp={:.1}/{}, rc={:.1}, hwrt={:.1}, maxop={:.2}ms/op={}] (>2ms={:.1}/f >5ms={:.1}/f split={:.1}->{:.1}/f) | cold/f(ot={:.0} ob={:.0} pt={:.0} pb={:.0} exact={:.0} ep={:.2} ov={:.2})",
+            "thin_prof/f (thread-ms / calls): draw={:.1}ms/{:.0} dispatch={:.1}ms/{:.0} indirect={:.1}ms/{:.0} bind={:.1}ms/{:.0} [pipe={:.1} tbl={:.1} vc={:.1} rtv={:.1} bar={:.1} st={:.1}] reset_close={:.1}ms/{:.0} hwrt={:.1}ms/{:.0} other={:.1}ms/{:.0} | rec_max={:.2}ms[c={} ind={:.1}/{}, drw={:.1}/{}, dsp={:.1}/{}, rc={:.1}, hwrt={:.1}, maxop={:.2}ms/op={}] (>2ms={:.1}/f >5ms={:.1}/f split={:.1}->{:.1}/f coal={:.1}->{:.1}/f) | cold/f(ot={:.0} ob={:.0} pt={:.0} pb={:.0} exact={:.0} ep={:.2} ov={:.2})",
             p[0], c[0], p[1], c[1], p[2], c[2], bind_ms, bind_c, p[3], p[4], p[5], p[6], p[7], p[8], p[9], c[9], p[10], c[10], p[11], c[11],
             max_rec_ms, sr.calls, sr.ind_us as f64 / 1000.0, sr.ind_n, sr.drw_us as f64 / 1000.0, sr.drw_n,
             sr.dsp_us as f64 / 1000.0, sr.dsp_n, sr.rc_us as f64 / 1000.0, sr.hwrt_us as f64 / 1000.0,
-            sr.max_op_us as f64 / 1000.0, sr.max_op, slow2, slow5, sp0, sp1,
+            sr.max_op_us as f64 / 1000.0, sr.max_op, slow2, slow5, sp0, sp1, co0, co1,
             ck[0], ck[1], ck[2], ck[3], ck[6], ck[4], ck[5]
         );
         crate::draw::prof_line(frames);
@@ -1311,6 +1716,7 @@ static THIN_PROF_N: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static REC_MAX_US: AtomicU64 = AtomicU64::new(0);
 static REC_SLOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static THIN_SPLITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static THIN_COALESCED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static REC_MAX_INFO: Mutex<SlowRec> = Mutex::new(SlowRec::ZERO);
 
 #[derive(Default, Clone, Copy)]
@@ -1396,7 +1802,7 @@ fn prof_bucket(op: u64) -> usize {
         || op == VERTEX_BUFFERS
     {
         8
-    } else if op == RESET || op == CLOSE {
+    } else if op == RESET || op == SOFT_RESET || op == CLOSE {
         9
     } else if op == HWRT {
         10
@@ -1558,6 +1964,9 @@ pub(super) fn put_external(this: This, work: super::External) -> Result<(), supe
 }
 
 const HWRT: u64 = after(18);
+/// Lightweight boundary between consecutive small Direct guest recordings
+/// coalesced onto one open `HostList` (`VICTORY_THIN_COALESCE_LISTS`).
+const SOFT_RESET: u64 = after(19);
 
 /// Appends a hardware RT acceleration-structure operation to the thin stream.
 pub(super) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
@@ -1868,6 +2277,9 @@ fn translate_prof(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, 
                     // (Only whether there is an allocator is looked at.)
                     let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                     super::reset(list, allocator, w[0] as This);
+                }
+                SOFT_RESET => {
+                    super::soft_reset(list, w[0] as This);
                 }
                 CLOSE => {
                     super::close(list);

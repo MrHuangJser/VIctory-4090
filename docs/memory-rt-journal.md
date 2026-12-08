@@ -2563,6 +2563,50 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
   - `cargo test -p victory-gpu --lib --locked -- watch::tests`: **40/40 PASS** (+ 20/20 stress loop).
   - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
 
+---
+
+## 2026-12-09 — CPU Cut 2 / Plan S3-B: Adaptive Weighted Small Direct `HostList` Coalescing (`SOFT_RESET`) & Head-Weight `ReadyPool` Stealing
+
+### 1. Synthetic Bench Pre-Screening & Eliminated Candidates
+- **CCD1 cluster affinity (`0xfff000` + `IdealProcessor` / `+2` priority burst, `docs/cpu-serial-gap-plan.md` S3-A) — FALSIFIED & ELIMINATED**:
+  - 8-round × 200-submission real-hardware 7900X3D synthetic bench (`4` CCD0 title threads, `4` CCD1 helpers, `8` CCD1 list workers on 512 KiB L2 working sets):
+    - `hard_pin` (existing): **`813.7 us`** avg (`p99 = 979 us`, all 12 CCD1 LPs active `0xfff000`)
+    - `cluster_ideal` (`0xfff000` + `IdealProcessor`): `827.4 us` (**`+1.7%` slower**, intra-CCD1 L2 thrashing)
+    - `cluster_prio2` (+2 burst): `832.2 us` (**`+2.3%` slower**, `p99 = 1,001 us`, `max = 1,216 us`)
+  - Eliminated immediately before touching live runs; `cores.rs` kept untouched.
+- **S1 aggressive/calibrated `split_recording_weighted` (`MIN_WEIGHT=240` / `360`, `opt45` / `opt45b`) — FALSIFIED & ELIMINATED**:
+  - Real-hardware synthetic scheduler bench (`bench_thin_scheduler_makespan`) showed lower CPU makespan, and live `opt45` lowered `card_idle` (`6.04 -> 4.18 ms`, 1st half `5.46 -> 2.90 ms`), **but** live RTX 4090 D A/B exposed a severe GPU & cross-shadow penalty from splitting additional compute/indirect lists beyond the legacy `2400/240` floor:
+    - `opt45` (`MIN_WEIGHT=240` with bogus `max_command_count` scaling on O(1) `execute_indirect`): `lists/f = 261.0`, `cross-shadow +100 ops / +7.7 MB`, `title_gpu = 20.68 -> 25.85 ms` (`+5.17 ms`), `27.86 FPS`.
+    - `opt45b` (calibrated O(1) `execute_indirect = 3`, `MIN_WEIGHT=360`): `lists/f = 167.3`, `title_gpu = 20.68 -> 22.42 ms` (`+1.74 ms`), `THIN thread_ms = 133.1 -> 140.5 ms`, `29.77 FPS`.
+  - Cleanly reverted `split_recording_weighted` and `StageGate` back to the proven `2400/240` splitter (deleted `opt45`/`opt45b` recordings).
+- **Real-GPU `HostList` coalescing pre-screen (`tests/unit/list.rs::bench_hostlist_coalescing`, RTX 4090 D)**:
+  - `unmerged_220` (`220` lists/f): `rec_wall = 1.14 ms/f`, `rec_thread = 1.71 ms/f`, `ExecuteCL = 0.50 ms/f`, `gpu_wait = 1.99 ms/f`
+  - `coalesced_100` (`100` lists/f): `rec_wall = 0.71 ms/f` (`-37.7%`), `rec_thread = 0.81 ms/f` (`-52.6%`), `ExecuteCL = 0.41 ms/f` (`-18.0%`), `gpu_wait = 1.55 ms/f` (`-22.1%`)
+  - `coalesced_60` (`60` lists/f): `rec_wall = 0.41 ms/f` (`-64.0%`), `rec_thread = 0.31 ms/f` (`-81.9%`), `ExecuteCL = 0.21 ms/f` (`-58.0%`), `gpu_wait = 0.97 ms/f` (`-51.3%`)
+- **Unweighted vs Adaptive Graham-Bound Coalescing (`opt44` vs `bench_thin_scheduler_makespan`)**:
+  - Initial unweighted `opt44` (`MAX_SINGLE_WORK_OPS=48`, `MAX_MERGED_WORK_OPS=112`, `PARALLEL_FLOOR=6`) cut `lists/f` (`218.8 -> 123.5`), `cpu_submit` (`23.65 -> 22.12 ms`), `commit` RAM (`-1,036 MB`), and boosted 2nd-half 360° orbit (`29.60 -> 30.14 FPS`) with `0` visual regressions (`SOFT_RESET` verified PASS by dual visual QA), but serialized medium `Dispatch`/`ExecuteIndirect` lists onto 1 worker (causing `over50` spikes in `s06..s10` and `+51%` makespan in `bench_thin_scheduler_makespan`).
+  - Switching to calibrated O(1) weighted cost (`Draw=1`, `Mesh=2`, `ExecuteIndirect=3`, `Dispatch=3/5`) + adaptive Graham-bound bucket cap (`max(total_cost / W, max_rec / 2)` clamped to `[10, 48]`, `MAX_SINGLE_COST=30`, `PARALLEL_FLOOR=8`) + head-weight `ReadyPool` stealing eliminated the Dispatch serialization regression in `bench_thin_scheduler_makespan` while preserving `-40%+` `HostList` reduction.
+
+### 2. Implemented Changes (`host.rs`, `draw.rs`, `list.rs`, `list/thin.rs`, `tests/unit/list.rs`, `tests/unit/list/thin.rs`)
+- `crates/victory-gpu/src/host.rs`: added `HostList::soft_reset_between_lists(&self) -> bool` (`leave_mesh`, `commit_in_list_writes`, `twins_to_depth(false)` returning whether depth-twin restoration clobbered host bindings).
+- `crates/victory-gpu/src/draw.rs`: added `State::stale_host_targets: bool` and `State::soft_reset_between_lists(list, pipeline, clobbered)` resetting all guest D3D12 bindings (restoring non-default blend/stencil/depth-bounds and unbinding stale RTVs/DSV before any graphics draw without `OMSetRenderTargets`) while preserving `dynamic`, `fresh_tables`, `list_cbv_cache`, `bound_psos`, `shared_root_ready`, `root_view_cache`, `bound_view_heap`, `heap_buffers_ready`, `heap_strides_ready`, `ambient_tables`, and valid `host_*` shadow caches.
+- `crates/victory-gpu/src/list.rs`: added `pub(super) fn soft_reset(this: This, pipeline: This)`.
+- `crates/victory-gpu/src/list/thin.rs`: added `SOFT_RESET` opcode, `VICTORY_THIN_COALESCE_LISTS` (`toggled!`), O(1) `Front::pending_cost` + `work_op_weight`, lock-free `Recording::weight: AtomicUsize` for cost LPT & head-weight `ReadyPool::pop_for` stealing, and `coalesce_recordings` (`CoalescePolicy::WEIGHTED` with Graham-bound adaptive cap, O(1) `VecDeque::append`, barrier/duplicate-list guards, and `THIN_COALESCED` telemetry).
+- `crates/victory-gpu/tests/unit/{list.rs, list/thin.rs}`: added real-GPU test `soft_reset_between_lists_resets_guest_state_cleanly_on_gpu`, `bench_hostlist_coalescing`, `coalesce_recordings_merges_small_direct_lists_with_soft_reset_and_respects_barriers`, `weighted_coalesce_never_merges_heavy_dispatch_or_indirect_lists`, `ready_pool_steals_heaviest_head_before_longer_tiny_lane`, and `bench_thin_scheduler_makespan`.
+
+### 3. Verification (`opt46-adaptive-coal-only`, 1440p Native DLAA, HWRT ON, FG OFF)
+- **Live `data-road` benchmark (`opt46-adaptive-coal-only` vs `opt43b-uvp-only`)**:
+  - **Overall FPS: `31.40`** vs `31.29` (`+0.11 FPS`; **`1st half = 34.77` vs `33.01` / `+1.76 FPS`**; **`max = 37.7` vs `37.2`**; `2nd half = 28.08` with heavier passing semi-truck GPU load `gpu_busy = 23.94` vs `23.12 ms`).
+  - **All-time CPU efficiency records**: `cpu_submit_ms = 22.41 ms` (`-1.24 ms` vs `23.65`), `refreshes_ms = 10.97 ms` (`-0.64 ms`), `THIN lists/f = 136.8` (`-37.5%` vs `218.8`), `THIN thread_ms = 125.0 ms` (`-8.1 ms` vs `133.1`, max `177.5` vs `191.7`), `take_under_lock = 0.73 ms` (`-30.5%` vs `1.05`), `send_put_on_queue = 1.76 ms` (`-8.3%`), `card_idle 1st = 3.32 ms` (`-2.14 ms` vs `5.46`), `gpu_util = 70.35%` (`+2.17%`), `commit = 30,028 MB` (`-372 MB`), `cross-shadow = 378.8 ops` (lower than `opt43b`'s `381.9`), `0` D3D12 errors.
+- **Dual Visual QA (`opt46-adaptive-coal-only` vs `baseline`)**:
+  - Full-clip motion-compensated scan: `1,759` unique frames (`37.84 fps`), `canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 0` (`0` peak strips).
+  - Parent HUD/storyboard inspection + persistent `flash` Visual QA Reviewer: **PASS** (100% parity; `opt46-adaptive-coal-only.mp4` retained off-repo; intermediate `opt44`/`opt45`/`opt45b` recordings deleted).
+- **Static & Unit Gates**:
+  - `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings` + `--all-features`: **PASS (0 warnings)**.
+  - `cargo test -p victory-gpu --lib --locked -- list::`: **PASS** (`list::thin` 10/10 + `soft_reset_between_lists_resets_guest_state_cleanly_on_gpu` real-GPU PASS).
+  - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
+
 
 
 

@@ -933,6 +933,10 @@ pub(crate) struct State {
     /// Whether the title has supplied a topology to restore after internal work.
     topology_set: bool,
     host_targets: Option<BoundTargets>,
+    /// True after [`Self::soft_reset_between_lists`] dropped a previous merged
+    /// list's `host_targets` without unbinding them on `list.list` yet; cleared
+    /// on the next `set_targets` or before a graphics draw with no targets bound.
+    stale_host_targets: bool,
     /// Smallest effective `(width, height)` across the bound render target and
     /// depth views (`None` when none is bound), for clamping host scissors.
     target_bounds: Option<(i32, i32)>,
@@ -2249,6 +2253,7 @@ impl State {
         self.topology = 0;
         self.topology_set = false;
         self.host_targets = None;
+        self.stale_host_targets = false;
         self.target_bounds = None;
         self.viewports.clear();
         self.scissors.clear();
@@ -2293,6 +2298,76 @@ impl State {
         self.bound_view_heap = None;
         self.tables_gone = false;
         self.recording = 0;
+    }
+
+    /// Lightweight D3D12 guest-binding reset between consecutive small Direct
+    /// guest command lists coalesced onto one open [`HostList`]
+    /// (`VICTORY_THIN_COALESCE_LISTS`).
+    ///
+    /// Resets every logical D3D12 guest binding (pipeline, heaps, roots, VB/IB,
+    /// render targets, viewports, scissors, blend/stencil/depth-bounds, topology,
+    /// sample mask, indirect batch/window) while preserving per-HostList
+    /// translation caches (`dynamic`, `fresh_tables`, `list_cbv_cache`,
+    /// `bound_psos`, `shared_root_ready`, `root_view_cache`, `bound_view_heap`,
+    /// `heap_buffers_ready`, `heap_strides_ready`) and still-valid host command-list
+    /// state caches (`host_pipeline`, `host_roots`, `host_heaps`, `host_topology`,
+    /// `host_vertex_mask`, `host_index`) when `clobbered` is `false`.
+    pub(crate) fn soft_reset_between_lists(
+        &mut self,
+        list: &HostList,
+        pipeline: This,
+        clobbered: bool,
+    ) {
+        self.pipeline = pipeline as usize;
+        self.sample_mask = None;
+        self.heaps = [0; 2];
+        self.graphics.clear();
+        self.compute.clear();
+        self.vertex = Default::default();
+        self.index = IndexView::default();
+        self.targets.clear();
+        self.depth = 0;
+        self.depth_state = 0;
+        self.targets_synced = false;
+        self.last_depth_state = 0;
+        self.targets_square_mrt4 = false;
+        self.topology = 0;
+        self.topology_set = false;
+        if self.host_targets.take().is_some() && !clobbered {
+            self.stale_host_targets = true;
+        } else if clobbered {
+            self.stale_host_targets = false;
+        }
+        self.target_bounds = None;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.host_scissors.clear();
+        self.host_viewports_set = false;
+        self.host_scissors_set = false;
+        if self.blend.take().is_some_and(|b| b != [0.0; 4]) {
+            crate::draw::blend_factor(list, Some(&[0.0; 4]));
+        }
+        self.host_blend_set = false;
+        if self.stencil.take().is_some_and(|s| s != 0) {
+            crate::draw::stencil_ref(list, 0);
+        }
+        self.host_stencil_set = false;
+        if self.depth_bounds.take().is_some_and(|b| b != [0.0, 1.0]) {
+            crate::draw::depth_bounds(list, 0.0, 1.0);
+        }
+        self.host_depth_bounds_set = false;
+        self.window = None;
+        self.batch = None;
+        if clobbered {
+            self.host_pipeline = 0;
+            self.clear_all_host_roots();
+            self.host_heaps = [0; 2];
+            self.host_heaps_set = false;
+            self.host_topology = None;
+            self.host_vertex_mask = 0;
+            self.host_index = None;
+            self.root_view_cache.clear();
+        }
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -2545,6 +2620,7 @@ impl State {
             return;
         };
         self.targets_synced = false;
+        self.stale_host_targets = false;
         self.last_depth_state = 0;
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
@@ -2739,6 +2815,7 @@ impl State {
     /// The next draw or dispatch sets its pipeline, heaps and root arguments.
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.targets_synced = false;
+        self.stale_host_targets = false;
         self.last_depth_state = 0;
         self.host_pipeline = 0;
         self.clear_all_host_roots();
@@ -3118,6 +3195,12 @@ impl State {
         }
         const RENDER_TARGET: u32 = 0x4;
         if !self.targets_synced {
+            if self.stale_host_targets {
+                self.stale_host_targets = false;
+                // SAFETY: an open list; the next coalesced guest list drew without
+                // calling `OMSetRenderTargets` after an earlier list bound targets.
+                unsafe { l.OMSetRenderTargets(0, None, false, None) };
+            }
             for &t in &self.targets {
                 crate::list::queue_state(list, t as This, RENDER_TARGET);
                 list.linear_texture_written(t as This);

@@ -1019,6 +1019,20 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     S_OK
 }
 
+/// Lightweight list boundary between consecutive small Direct guest recordings
+/// coalesced onto one open `HostList` (`VICTORY_THIN_COALESCE_LISTS`).
+pub(super) fn soft_reset(this: This, pipeline: This) {
+    if this.is_null() {
+        return;
+    }
+    #[cfg(windows)]
+    with_state(this, |host, state| {
+        let clobbered = host.soft_reset_between_lists();
+        state.soft_reset_between_lists(host, pipeline, clobbered);
+    });
+    crate::pipeline::bound(pipeline);
+}
+
 /// A resource barrier as titles pass it: type, flags, then a resource and
 /// either a subresource and two states (transition) or a second resource
 /// (aliasing). The same layout as the host's.

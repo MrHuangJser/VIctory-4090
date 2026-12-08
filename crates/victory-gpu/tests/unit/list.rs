@@ -657,3 +657,204 @@ fn enhanced_barrier_sanitization_closes_cleanly_on_host_d3d12() {
     }
     assert!(failures.is_empty(), "Sanitized barriers failed D3D12 validation:\n{}", failures.join("\n"));
 }
+
+/// Synthetic release benchmark on the real host GPU (RTX 4090 D) pre-screening
+/// same-submission small `HostList` coalescing (`220` vs `80` `HostList`s/frame
+/// across 20 submissions/frame on 6 worker threads, doing identical logical D3D12
+/// viewport/scissor/topology/state work and real `ExecuteCommandLists` + recycle).
+#[test]
+#[ignore = "benchmark"]
+fn bench_hostlist_coalescing() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+
+    let Some(host) = crate::host::host() else {
+        println!("No host GPU; skipping HostList coalescing bench");
+        return;
+    };
+
+    const SUBMISSIONS_PER_FRAME: usize = 20;
+    const LOGICAL_LISTS_PER_SUB: usize = 11; // 220 logical lists/frame matching opt43b
+    const FRAMES: usize = 40;
+    const WORKERS: usize = 6;
+
+    // Pre-create a pool of real HostLists (2x double-buffered per frame submission).
+    let run_mode = |label: &str, host_lists_per_sub: usize| {
+        let logical_per_host_lo = LOGICAL_LISTS_PER_SUB / host_lists_per_sub;
+        let logical_per_host_rem = LOGICAL_LISTS_PER_SUB % host_lists_per_sub;
+
+        let pool: Vec<crate::host::HostList> = (0..host_lists_per_sub)
+            .map(|_| host.new_list().expect("host list"))
+            .collect();
+        // Close freshly created lists so every iteration runs full `reset -> record -> close`.
+        for hl in &pool {
+            hl.close();
+        }
+        // SAFETY: valid host device and event handle.
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap();
+        let mut fence_val = 0u64;
+
+        let mut worker_wall_us = 0u64;
+        let worker_thread_us = AtomicU64::new(0);
+        let mut exec_us = 0u64;
+        let mut fence_us = 0u64;
+
+        let vp = [D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 2560.0,
+            Height: 1440.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }];
+        let sc = [RECT { left: 0, top: 0, right: 2560, bottom: 1440 }];
+
+        let active_workers = WORKERS.min(host_lists_per_sub);
+        let b_start = std::sync::Barrier::new(active_workers + 1);
+        let b_end = std::sync::Barrier::new(active_workers + 1);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let timed_flag = std::sync::atomic::AtomicBool::new(false);
+        let pool_ptr = pool.as_ptr() as usize;
+        let chunk_sz = host_lists_per_sub.div_ceil(active_workers);
+
+        std::thread::scope(|s| {
+            for wi in 0..active_workers {
+                let b_start = &b_start;
+                let b_end = &b_end;
+                let stop = &stop;
+                let timed_flag = &timed_flag;
+                let worker_thread_us = &worker_thread_us;
+                s.spawn(move || {
+                    let lo = wi * chunk_sz;
+                    let hi = (lo + chunk_sz).min(host_lists_per_sub);
+                    // SAFETY: disjoint slice of `pool` valid for scope duration.
+                    let slice = unsafe { std::slice::from_raw_parts((pool_ptr as *const crate::host::HostList).add(lo), hi - lo) };
+                    loop {
+                        b_start.wait();
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let wt = Instant::now();
+                        for (offset, hl) in slice.iter().enumerate() {
+                            let idx = lo + offset;
+                            let logical_n = logical_per_host_lo + usize::from(idx < logical_per_host_rem);
+                            hl.reset();
+                            for _l in 0..logical_n {
+                                // SAFETY: open HostList with valid descriptors.
+                                unsafe {
+                                    hl.list.RSSetViewports(&vp);
+                                    hl.list.RSSetScissorRects(&sc);
+                                    hl.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                                    hl.list.OMSetBlendFactor(Some(&[1.0f32, 1.0, 1.0, 1.0]));
+                                    hl.list.OMSetStencilRef(0);
+                                }
+                            }
+                            hl.close();
+                        }
+                        if timed_flag.load(Ordering::Relaxed) {
+                            worker_thread_us.fetch_add(wt.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        }
+                        b_end.wait();
+                    }
+                });
+            }
+
+            // Warmup 5 frames + timed FRAMES
+            for frame in 0..(FRAMES + 5) {
+                let timed = frame >= 5;
+                timed_flag.store(timed, Ordering::Relaxed);
+                for _sub in 0..SUBMISSIONS_PER_FRAME {
+                    let t_rec = Instant::now();
+                    b_start.wait();
+                    b_end.wait();
+                    if timed {
+                        worker_wall_us += t_rec.elapsed().as_micros() as u64;
+                    }
+
+                    let t_ex = Instant::now();
+                    let raw: Vec<Option<ID3D12CommandList>> = pool
+                        .iter()
+                        .map(|hl| Some(hl.list.cast::<ID3D12CommandList>().unwrap()))
+                        .collect();
+                    // SAFETY: closed Direct command lists submitted to host queue.
+                    unsafe { host.queue().ExecuteCommandLists(&raw) };
+                    if timed {
+                        exec_us += t_ex.elapsed().as_micros() as u64;
+                    }
+                    let t_f = Instant::now();
+                    fence_val += 1;
+                    // SAFETY: valid fence, queue, and Win32 event.
+                    unsafe {
+                        host.queue().Signal(&fence, fence_val).unwrap();
+                        if fence.GetCompletedValue() < fence_val {
+                            fence.SetEventOnCompletion(fence_val, event).unwrap();
+                            windows::Win32::System::Threading::WaitForSingleObject(event, 10_000);
+                        }
+                    }
+                    if timed {
+                        fence_us += t_f.elapsed().as_micros() as u64;
+                    }
+                }
+            }
+            stop.store(true, Ordering::Release);
+            b_start.wait();
+        });
+        // SAFETY: valid event handle created above.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+        let f = FRAMES as f64;
+        println!(
+            "[{label:<18}] lists/f={:3} | rec_wall={:6.2}ms/f rec_thread={:6.2}ms/f | ExecuteCL={:5.2}ms/f | gpu_wait={:5.2}ms/f",
+            host_lists_per_sub * SUBMISSIONS_PER_FRAME,
+            worker_wall_us as f64 / 1000.0 / f,
+            worker_thread_us.load(Ordering::Relaxed) as f64 / 1000.0 / f,
+            exec_us as f64 / 1000.0 / f,
+            fence_us as f64 / 1000.0 / f,
+        );
+    };
+
+    for round in 1..=2 {
+        println!("--- Round {round} ---");
+        run_mode("unmerged_220", 11);
+        run_mode("coalesced_100", 5);
+        run_mode("coalesced_60", 3);
+    }
+}
+
+/// Real-GPU verification that `HostList::soft_reset_between_lists` +
+/// `draw::State::soft_reset_between_lists` resets guest D3D12 bindings (including
+/// non-default blend/stencil/depth-bounds) on an open `HostList` and closes/runs
+/// cleanly with zero D3D12 validation errors.
+#[test]
+fn soft_reset_between_lists_resets_guest_state_cleanly_on_gpu() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let hl = host.new_list().expect("host list");
+    let mut st = crate::draw::State::default();
+    st.reset(0x1111 as This);
+    st.set_blend_factor(&hl, Some(&[0.5, 0.25, 0.75, 1.0]));
+    st.set_stencil_ref(&hl, 7);
+    st.set_depth_bounds(&hl, 0.1, 0.9);
+    st.set_topology(&hl, 4);
+    st.set_viewports(&hl, &[windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 1280.0,
+        Height: 720.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    }]);
+
+    let clobbered = hl.soft_reset_between_lists();
+    assert!(!clobbered, "list with no depth twins must not clobber host state");
+    st.soft_reset_between_lists(&hl, 0x2222 as This, clobbered);
+    // Second guest list re-binds topology cleanly on the same open HostList.
+    st.set_topology(&hl, 4);
+    hl.close();
+    assert_eq!(host.log_messages(), None, "D3D12 validation errors after soft_reset_between_lists");
+}
