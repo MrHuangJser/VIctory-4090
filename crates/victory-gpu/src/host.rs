@@ -21901,6 +21901,22 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
+/// Optional callback invoked when the player presses `F6` to hot-reload
+/// hidden engine graphics settings (`settings.ini`).
+static GFX_RELOAD_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Registers the `F6` graphics settings reload callback (called once at startup).
+pub fn on_gfx_reload(f: fn()) {
+    let _ = GFX_RELOAD_HOOK.set(f);
+}
+
+/// Invokes the registered `F6` graphics settings reload callback, if any.
+pub fn trigger_gfx_reload() {
+    if let Some(f) = GFX_RELOAD_HOOK.get() {
+        f();
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -21909,10 +21925,17 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     const WM_KEYDOWN: u32 = 0x0100;
     const VK_F3: usize = 0x72;
-    if message == WM_KEYDOWN && wparam.0 == VK_F3 && (lparam.0 & (1 << 30)) == 0 {
-        let visible = hud::toggle_visible();
-        tracing::info!(visible, "HUD visibility toggled via F3");
-        return LRESULT(0);
+    const VK_F6: usize = 0x75;
+    if message == WM_KEYDOWN && (lparam.0 & (1 << 30)) == 0 {
+        if wparam.0 == VK_F3 {
+            let visible = hud::toggle_visible();
+            tracing::info!(visible, "HUD visibility toggled via F3");
+            return LRESULT(0);
+        }
+        if wparam.0 == VK_F6 {
+            trigger_gfx_reload();
+            return LRESULT(0);
+        }
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }

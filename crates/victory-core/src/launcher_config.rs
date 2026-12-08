@@ -240,6 +240,9 @@ pub struct LauncherConfig {
     pub movie_gate: bool,
     pub mfg_unlocker: bool,
     pub rt_mode: RtMode,
+    // Hidden engine graphics settings (`settings.ini` + `VICTORY_GFX_PRESET`)
+    pub gfx_preset: String,
+    pub gfx_live_reset: bool,
 
     // Performance HUD, runtime mode & custom ENV overrides
     pub hud: HudSettings,
@@ -273,6 +276,8 @@ impl Default for LauncherConfig {
             movie_gate: false,
             mfg_unlocker: false,
             rt_mode: RtMode::HwRt,
+            gfx_preset: String::new(),
+            gfx_live_reset: false,
             hud: HudSettings::default(),
             run_mode: RunMode::Optimal,
             custom_env: Vec::new(),
@@ -556,12 +561,13 @@ impl LauncherConfig {
             set("VICTORY_DLSS", "1");
             set("VICTORY_DLSS_MODE", &dlss_mode);
             // Native 4K DLAA (3840x2160 render) requires expanding the title's
-            // built-in 1440p render-target heap (2,199 MB -> 8,000 MB, demand-
-            // committed via `wcdemand`) and scene pool (710 MB -> 1,600 MB),
+            // built-in 1440p render-target heap (2,199 MB -> 3,840 MB, the
+            // maximum safe size under `xmem_extheap_ctor`'s 32-bit offset limit,
+            // demand-committed via `wcdemand`) and scene pool (710 MB -> 2,048 MB),
             // otherwise `run.rs` downgrades 4K DLAA to Quality (2560x1440, 67%).
             if is_4k && !self.is_series_s() && dlss_mode == "dlaa" {
-                set("VICTORY_RT_HEAP_MB", "8000");
-                set("VICTORY_SCENE_POOL_MB", "1600");
+                set("VICTORY_RT_HEAP_MB", "3840");
+                set("VICTORY_SCENE_POOL_MB", "2048");
             }
             if !self.dlss_preset.trim().is_empty() {
                 set("VICTORY_DLSS_PRESET", self.dlss_preset.trim());
@@ -649,6 +655,19 @@ impl LauncherConfig {
                 set("VICTORY_AMBIENT", "0.8");
                 set("VICTORY_AMBIENT_AIR", "1.5");
             }
+        }
+
+        // 4b. Hidden engine graphics settings (`settings.ini` + preset)
+        let gfx_preset = self.gfx_preset.trim().to_ascii_lowercase();
+        if matches!(gfx_preset.as_str(), "performance" | "high" | "ultra") {
+            set("VICTORY_GFX_PRESET", &gfx_preset);
+            if matches!(gfx_preset.as_str(), "high" | "ultra") {
+                set("VICTORY_RT_HEAP_MB", "3840");
+                set("VICTORY_SCENE_POOL_MB", "2048");
+            }
+        }
+        if self.gfx_live_reset {
+            set("VICTORY_GFX_LIVE_RESET", "1");
         }
 
         // 5. In-game performance HUD (initial state from launcher; live `F3` hotkey toggle).

@@ -60,6 +60,9 @@ pub use victory_gpu::streamline;
 /// Launcher-controlled performance HUD and its preview renderer.
 #[cfg(windows)]
 pub use victory_gpu::hud;
+/// In-game `F6` callback seam for hot-reloading hidden graphics settings.
+#[cfg(windows)]
+pub use victory_gpu::on_gfx_reload;
 pub use victory_gpu::save_share;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]

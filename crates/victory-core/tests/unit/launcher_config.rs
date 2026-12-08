@@ -160,8 +160,8 @@ fn framegen_with_dlss_off_auto_enables_dlss_on_series_x() {
     assert_eq!(cfg.effective_dlss_mode(), ("dlaa".to_owned(), false));
     let env4k_dlaa = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
     assert_eq!(env4k_dlaa.get("VICTORY_DLSS_MODE").map(String::as_str), Some("dlaa"));
-    assert_eq!(env4k_dlaa.get("VICTORY_RT_HEAP_MB").map(String::as_str), Some("8000"));
-    assert_eq!(env4k_dlaa.get("VICTORY_SCENE_POOL_MB").map(String::as_str), Some("1600"));
+    assert_eq!(env4k_dlaa.get("VICTORY_RT_HEAP_MB").map(String::as_str), Some("3840"));
+    assert_eq!(env4k_dlaa.get("VICTORY_SCENE_POOL_MB").map(String::as_str), Some("2048"));
 
     // 4K + DLSS off + DLSS FG 2x -> promotes to Quality (4K full-size exceeds RT heap)
     cfg.dlss_mode = "off".to_owned();
@@ -215,4 +215,28 @@ fn ui_language_round_trip_and_aliases() {
     cfg.language = UiLanguage::En;
     let env = cfg.build_launch_env(None, None, None);
     assert!(env.len() <= 38);
+}
+
+#[test]
+fn gfx_preset_emits_env_and_auto_expands_budgets_for_high_and_ultra() {
+    let mut cfg = LauncherConfig::default();
+    let base_env = cfg.build_launch_env(None, None, None);
+    assert_eq!(base_env.get("VICTORY_GFX_PRESET"), None);
+    assert_eq!(base_env.get("VICTORY_GFX_LIVE_RESET"), None);
+    assert_eq!(base_env.get("VICTORY_RT_HEAP_MB"), None);
+
+    cfg.gfx_preset = "ultra".to_owned();
+    cfg.gfx_live_reset = true;
+    let ultra_env = cfg.build_launch_env(None, None, None);
+    assert_eq!(ultra_env.get("VICTORY_GFX_PRESET").map(String::as_str), Some("ultra"));
+    assert_eq!(ultra_env.get("VICTORY_GFX_LIVE_RESET").map(String::as_str), Some("1"));
+    assert_eq!(ultra_env.get("VICTORY_RT_HEAP_MB").map(String::as_str), Some("3840"));
+    assert_eq!(ultra_env.get("VICTORY_SCENE_POOL_MB").map(String::as_str), Some("2048"));
+
+    cfg.gfx_preset = "performance".to_owned();
+    cfg.gfx_live_reset = false;
+    let perf_env = cfg.build_launch_env(None, None, None);
+    assert_eq!(perf_env.get("VICTORY_GFX_PRESET").map(String::as_str), Some("performance"));
+    assert_eq!(perf_env.get("VICTORY_GFX_LIVE_RESET"), None);
+    assert_eq!(perf_env.get("VICTORY_RT_HEAP_MB"), None);
 }

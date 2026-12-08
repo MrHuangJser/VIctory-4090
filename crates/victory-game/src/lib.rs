@@ -4,6 +4,7 @@
 //! is defined in docs/asset-policy.md.
 
 pub mod prompts;
+pub mod settings;
 pub mod sgd5;
 
 /// A specific build of the title executable we know how to run.
@@ -26,6 +27,8 @@ pub struct KnownBuild {
     pub key_prompts: prompts::HookOffsets,
     /// Checked offsets for demand-committing the title's write-combined heap.
     pub wc_heap: Option<WcHeapHooks>,
+    /// Checked offsets for the title's settings manager (`victory_game::settings`).
+    pub settings: Option<SettingsManagerHooks>,
 }
 
 /// A title function entry verified before detouring.
@@ -47,6 +50,33 @@ pub struct WcHeapHooks {
     pub alloc: HookFunction,
     /// `xmem_extheap_free_vfn(allocator, address)`.
     pub free: HookFunction,
+}
+
+/// Exact retail-build hooks for the title's settings manager
+/// (`frame_settings_mgr_apply`, `frame_settings_mgr_needs_update`, and
+/// `frame_settings_mgr_update`), allowing hidden console graphics settings in
+/// the `0x6F8`-byte settings block to be overridden at boot and hot-reloaded
+/// at runtime (`victory_game::settings`).
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsManagerHooks {
+    /// `frame_settings_mgr_apply(manager, settings, flag)`: copies a `0x6F8`-byte
+    /// settings block over the manager's current block and applies it. Every
+    /// settings commit (boot preset, pending, restart-pending) passes here.
+    pub apply: HookFunction,
+    /// `frame_settings_mgr_update(manager)` (vtable +0x18): commits a pending
+    /// block when its flag is set. Used for diagnostics telemetry.
+    pub update: HookFunction,
+    /// `frame_settings_mgr_needs_update(manager) -> bool` (vtable +0x20):
+    /// polled every frame by the title's job graph before scheduling an update.
+    pub needs_update: HookFunction,
+    /// Offset of the active `0x6F8`-byte settings block inside the manager.
+    pub current_at: usize,
+    /// Offset of the 1-byte pending-update flag inside the manager.
+    pub pending_flag_at: usize,
+    /// Offset of the 1-byte restart-pending flag inside the manager.
+    pub restart_flag_at: usize,
+    /// Vtable byte offset of `frame_settings_mgr_set(manager, block) -> bool`.
+    pub set_slot: usize,
 }
 
 /// A file of the package that the build needs, relative to its folder
@@ -147,6 +177,30 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
             rip_relative: &[],
         },
+    }),
+    settings: Some(SettingsManagerHooks {
+        // `frame_settings_mgr_apply`: push r15, r14, r13, r12, rsi, rdi, rbp, rbx.
+        apply: HookFunction {
+            rva: 0x1D7_0C40,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        // `frame_settings_mgr_update`: push rsi; sub rsp, 20h.
+        update: HookFunction {
+            rva: 0xCA_B420,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        // `frame_settings_mgr_needs_update`: mov edx, [rcx+840h]; mov al, 1.
+        needs_update: HookFunction {
+            rva: 0x4F_6C90,
+            entry: &[0x8B, 0x91, 0x40, 0x08, 0x00, 0x00, 0xB0, 0x01],
+            rip_relative: &[],
+        },
+        current_at: 0x848,
+        pending_flag_at: 0x2488,
+        restart_flag_at: 0x248B,
+        set_slot: 0x40,
     }),
 }];
 

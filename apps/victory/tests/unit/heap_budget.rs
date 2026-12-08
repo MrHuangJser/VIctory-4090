@@ -63,3 +63,24 @@ fn adds_sections_after_the_last() {
     // The next one goes after it.
     assert_eq!(add_section(&mut image, b".victwo\0", 1).unwrap(), before + 0x3000);
 }
+
+#[test]
+fn rt_heap_clamps_values_past_32bit_allocator_limit() {
+    // Stock Series X floor is 2199 MiB; values below or equal are ignored.
+    assert_eq!(parse_rt_heap_mb("2199", false), None);
+    // Valid value below 4 GiB passes through unchanged.
+    assert_eq!(parse_rt_heap_mb("3840", false), Some((3840 << 20, None)));
+    // Values >= 4096 MiB (e.g. legacy 6000 / 8000 MiB) clamp cleanly to 3840 MiB
+    // so `xmem_extheap_ctor` never truncates modulo 4 GiB.
+    assert_eq!(
+        parse_rt_heap_mb("6000", false),
+        Some((SAFE_MAX_RT_HEAP_BYTES, Some(6000)))
+    );
+    assert_eq!(
+        parse_rt_heap_mb("8000", false),
+        Some((SAFE_MAX_RT_HEAP_BYTES, Some(8000)))
+    );
+    // Series S has a lower stock floor (1277 MiB).
+    assert_eq!(parse_rt_heap_mb("1277", true), None);
+    assert_eq!(parse_rt_heap_mb("2048", true), Some((2048 << 20, None)));
+}
