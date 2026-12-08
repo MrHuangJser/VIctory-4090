@@ -1717,3 +1717,176 @@ fn faults_at_once_on_one_block_all_go_on() {
     assert_eq!(missed, None);
     drop_views(section, &[one, two], 2 * BLOCK);
 }
+
+/// Concurrent out-of-lock `VirtualProtect` (`VICTORY_GUARD_UNLOCKED_VP`),
+/// `open_range`, `kernel_writing`, and write faults across aliased multi-block
+/// views must never deadlock, leave `PENDING_PROTECT` leaked, or re-protect a
+/// block while `kernel_writing` holds it open.
+#[test]
+fn unlocked_vp_concurrent_guard_open_and_kernel_writing_never_leaks_readonly() {
+    let _one = crate::watch::one_view_test();
+    const BLOCKS: usize = 8;
+    const SIZE: usize = BLOCKS * BLOCK;
+    let (section, one, two) = two_views(SIZE);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let kernel_saw_ro = std::sync::atomic::AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        for tid in 0..3 {
+            let stop = &stop;
+            s.spawn(move || {
+                let mut i = 0usize;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let view = if (i + tid).is_multiple_of(2) { one } else { two };
+                    let lo = (i % BLOCKS) * BLOCK;
+                    let len = ((i % 4) + 1).min(BLOCKS - (i % BLOCKS)) * BLOCK;
+                    let _ = ensure_asked(view + lo, view + lo + len, true);
+                    i += 1;
+                }
+            });
+        }
+        // Writer thread faulting on both views concurrently with out-of-lock VP.
+        {
+            let stop = &stop;
+            s.spawn(move || {
+                let mut i = 0usize;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let view = if i.is_multiple_of(2) { one } else { two };
+                    let off = (i % BLOCKS) * BLOCK + 64;
+                    // SAFETY: committed mapped view memory; VEH opens our guards.
+                    unsafe { ((view + off) as *mut u64).write_volatile(i as u64) };
+                    i += 1;
+                }
+            });
+        }
+        // Main thread hammers `kernel_writing` + `open_range` and verifies
+        // that blocks stay writable throughout every `kernel_writing` scope.
+        for round in 0usize..120 {
+            let view = if round.is_multiple_of(2) { one } else { two };
+            let b = round % BLOCKS;
+            let addr = view + b * BLOCK;
+            let _kw = kernel_writing(addr, BLOCK);
+            if !writable(addr) {
+                kernel_saw_ro.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+            // SAFETY: guaranteed writable while `_kw` is alive.
+            unsafe { ((addr + 128) as *mut u64).write_volatile(round as u64) };
+            if !writable(addr) {
+                kernel_saw_ro.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+            drop(_kw);
+            open_range(one, one + SIZE, false);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+
+    assert!(!kernel_saw_ro.load(std::sync::atomic::Ordering::Relaxed), "kernel_writing observed PAGE_READONLY");
+    open_range(one, one + SIZE, false);
+    open_range(two, two + SIZE, false);
+    for view in [one, two] {
+        let first = view / BLOCK;
+        assert!(!PENDING_PROTECT.any(first, first + BLOCKS), "no leaked PENDING_PROTECT bits");
+        assert!(!PROTECTED.any(first, first + BLOCKS), "no leaked PROTECTED bits");
+        for b in 0..BLOCKS {
+            assert!(writable(view + b * BLOCK), "block {b} still read-only after open_range");
+        }
+    }
+    drop_views(section, &[one, two], SIZE);
+}
+
+/// Synthetic release benchmark measuring same-shard contention throughput and
+/// mutex wait time (`glock`) for out-of-lock batched `VirtualProtect`
+/// (`VICTORY_GUARD_UNLOCKED_VP=0` vs `1`).
+///
+/// Run matched A/B in release mode:
+/// `$env:VICTORY_PROF_REFRESH="1"; $env:VICTORY_GUARD_UNLOCKED_VP="0"; cargo test --release -p victory-gpu watch::tests::bench_watch_guard_throughput -- --ignored --nocapture`
+/// `$env:VICTORY_PROF_REFRESH="1"; $env:VICTORY_GUARD_UNLOCKED_VP="1"; cargo test --release -p victory-gpu watch::tests::bench_watch_guard_throughput -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark"]
+fn bench_watch_guard_throughput() {
+    let _one = crate::watch::one_view_test();
+    let unlocked = unlocked_vp();
+
+    const BLOCKS_PER_PAIR: usize = 32;
+    const PAIR_BYTES: usize = BLOCKS_PER_PAIR * BLOCK;
+    let (section, one, two) = two_views(PAIR_BYTES);
+    let _ = wprof_take();
+    let _ = pcov_prof_take();
+
+    const ROUNDS: usize = 200;
+    const GUARD_THREADS: usize = 4;
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let done_guards = std::sync::atomic::AtomicUsize::new(0);
+    let writer_ns = std::sync::atomic::AtomicU64::new(0);
+    let writer_rounds = std::sync::atomic::AtomicU64::new(0);
+    let mut round_us = vec![0u64; ROUNDS];
+    let round_us_ptr = round_us.as_mut_ptr() as usize;
+
+    let barrier = std::sync::Barrier::new(GUARD_THREADS);
+    std::thread::scope(|s| {
+        for w in 0..2usize {
+            let stop = &stop;
+            let writer_ns = &writer_ns;
+            let writer_rounds = &writer_rounds;
+            s.spawn(move || {
+                let mut iter = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let wt = std::time::Instant::now();
+                    let view = if (iter as usize + w).is_multiple_of(2) { one } else { two };
+                    for b in (w..BLOCKS_PER_PAIR).step_by(2) {
+                        // SAFETY: committed mapped view; VEH opens our read-only guards.
+                        unsafe { ((view + b * BLOCK + 64) as *mut u64).write_volatile(iter) };
+                    }
+                    writer_ns.fetch_add(wt.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    writer_rounds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    iter += 1;
+                    std::thread::yield_now();
+                }
+            });
+        }
+        for t in 0..GUARD_THREADS {
+            let barrier = &barrier;
+            let done_guards = &done_guards;
+            let stop = &stop;
+            s.spawn(move || {
+                REST_IN_TEST.set(std::time::Duration::ZERO);
+                let slice_lo = one + t * 8 * BLOCK;
+                let slice_hi = slice_lo + 8 * BLOCK;
+                for r in 0..ROUNDS {
+                    barrier.wait();
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..4 {
+                        let _ = ensure_asked(slice_lo, slice_hi, true);
+                    }
+                    barrier.wait();
+                    if t == 0 {
+                        // SAFETY: `r < ROUNDS` written exclusively by thread 0.
+                        unsafe { *(round_us_ptr as *mut u64).add(r) = t0.elapsed().as_micros() as u64 };
+                    }
+                }
+                if done_guards.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1 == GUARD_THREADS {
+                    stop.store(true, std::sync::atomic::Ordering::Release);
+                }
+            });
+        }
+    });
+    let wp = wprof_take();
+    let pc = pcov_prof_take();
+    round_us.sort_unstable();
+    let avg_us = round_us.iter().sum::<u64>() as f64 / ROUNDS as f64;
+    let wr = writer_rounds.load(std::sync::atomic::Ordering::Relaxed).max(1);
+    let w_us = writer_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / wr as f64;
+    println!(
+        "[A1_same_shard_plain] unlocked_vp={unlocked} | guard_round: avg={avg_us:.1}us p50={}us p95={}us p99={}us | glock={:.1}us/r prot={:.1}us/r pcov_vp={:.1}calls/{:.1}us/r | writer={w_us:.1}us/round ({wr} rounds)",
+        round_us[ROUNDS / 2],
+        round_us[(ROUNDS * 95) / 100],
+        round_us[(ROUNDS * 99) / 100],
+        wp[1] as f64 / 1000.0 / ROUNDS as f64,
+        wp[2] as f64 / 1000.0 / ROUNDS as f64,
+        pc[1] as f64 / ROUNDS as f64,
+        pc[2] as f64 / 1000.0 / ROUNDS as f64,
+    );
+    drop_views(section, &[one, two], PAIR_BYTES);
+}

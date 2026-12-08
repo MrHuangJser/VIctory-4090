@@ -2531,5 +2531,38 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
   - Full-clip motion-compensated scan: `opt41` `1,569` unique frames (`canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 0`); `opt42` `1,503` unique frames (`canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 0`).
   - Parent storyboard + HUD inspection and independent `flash` Visual QA Reviewer (`opt41-wave4c1-bools.mp4`, storyboard, HUD crop) both confirmed **PASS** (100% parity on HUD, foliage, sky, RT reflections, shadows, lighting, and character; `opt41` recording retained off-repo).
 
+---
+
+## 2026-12-09 — CPU Cut 1: Out-of-Lock Batched `VirtualProtect` (`VICTORY_GUARD_UNLOCKED_VP`) & Elimination of `HOT_DIFF` Sleep
+
+### 1. Synthetic Bench Pre-Screening & Live Elimination of `VICTORY_GUARD_HOT_DIFF`
+- **Synthetic `--release` throughput bench (`crates/victory-gpu/tests/unit/watch.rs::bench_watch_guard_throughput`, `VICTORY_PROF_REFRESH=1`, 4 concurrent guard threads + 2 writer threads over aliased 2 MiB views)**:
+  - **Same-shard contention (`A1_same_shard_plain`)**: `VICTORY_GUARD_UNLOCKED_VP=1` vs `0` cut `guard_round` avg **`152.1 -> 103.8 us` (`-31.8%`)**, `p50` `150 -> 96 us`, `p95` `259 -> 196 us`, and slashed `GUARDS[shard]` mutex wait (`glock`) by **`-89.0%` (`266.6 -> 29.5 us/round`)**.
+  - **Mixed L3-resident workload (`B/C_mixed`, 80% `diff_guarded` + 20% `plain_guarded` with AVX2 `page_diff_copy`)**: `UNLOCKED_VP=1` cut `glock` `-49%` (`72.6 -> 37.2 us/f`); `HOT_DIFF=150ms` looked favorable in the 8 MiB L3-resident bench (`frame_work` `-11.1%`, writer stall `-72.1%`).
+- **Live RTX 4090 D A/B falsified `HOT_DIFF=150ms` (`opt43-watch-diffhot-uvp`)**:
+  - On live `data-road` (`10–14` intra-frame submissions across hundreds of MiB of cold DRAM `file_cpu` buffers), keeping `diff_guarded` blocks writable for `150 ms` (~5 frames / ~60 submissions) doubled `copies` from **`85–100 MB/f` -> `174–193 MB/f`** and regressed `refreshes_ms` from `~10–11 ms` to `14–18 ms` (walk `29–32 FPS`, orbit `22–27 FPS`).
+  - Per the zero-overhead elimination rule, `VICTORY_GUARD_HOT_DIFF`, `DIFF_GUARDED`, and `PLAIN_GUARDED` were cleanly stripped out of `watch.rs`, `shadow.rs`, and `host.rs` (regressed `opt43` recording deleted).
+
+### 2. Implemented Changes (`crates/victory-gpu/src/watch.rs`, `tests/unit/watch.rs`)
+- Added `VICTORY_GUARD_UNLOCKED_VP` (default on via `toggled!`), lock-free `PENDING_PROTECT: Bits`, and `GUARD_VP_GATE: RwLock<()>` (strict lock hierarchy `GUARD_VP_GATE -> GUARDS[0..N] -> SHARD_PENDING -> LEFT_ALONE.read()`).
+- Added per-shard `Guards::pending_protect: Blocks` + monotonic `pending_tokens: Vec<(usize, u64)>` (`begin_pending`, `take_pending`, `cancel_pending`) so Pass 1 marks blocks pending under `GUARDS[shard]`, drops the shard lock, executes coalesced `VirtualProtect(..., PAGE_READONLY)` outside all `GUARDS` locks (`protect_runs_unlocked` and cross-shard coalesced `protect_alias_runs_unlocked`), and commits results in Pass 2 only if the token was not cancelled by a concurrent VEH fault (`settle_shard`) or `open_range` / `views_mapped` / `title_memory_unmapping`.
+- Held `GUARD_VP_GATE.read()` across Pass 1 -> `VirtualProtect` -> Pass 2 in `guard_stripe` and across Phase 1A -> 1B -> 1C in `finish_deferred_aliases` (compile-time enforced by passing `&RwLockReadGuard<()>` to `protect_*_unlocked`), eliminating an ABA token-recycling race caught by our new multi-threaded stress test (`unlocked_vp_concurrent_guard_open_and_kernel_writing_never_leaks_readonly`) where `open_range` could cancel a pending token and another thread could re-allocate `PENDING_PROTECT` before the first thread executed `VirtualProtect`.
+- Checked `!PENDING_PROTECT.any(ob, ob + 1)` on cross-shard lock-free alias fast paths in `cover_in_shard_plan`, `cover_in_shard_mask`, and `finish_deferred_aliases`, and added a lock-free parent-shard skip in `finish_deferred_aliases` Pass 2 when no parent has all aliases protected.
+- Fixed `title_memory_changed` to remove unmapped/remapped blocks from `g.opened` unconditionally (avoiding stale hot-fault timestamps on Windows-recycled virtual addresses).
+- Added Tier-1 unit test `unlocked_vp_concurrent_guard_open_and_kernel_writing_never_leaks_readonly` (passed 50/50 consecutive runs + 20/20 post-strip) and `#[ignore = "benchmark"]` `bench_watch_guard_throughput` in `crates/victory-gpu/tests/unit/watch.rs`.
+
+### 3. Verification (`opt43b-uvp-only`, 1440p Native DLAA, HWRT ON, FG OFF)
+- **Live `data-road` benchmark (`opt43b-uvp-only`, `VICTORY_GUARD_UNLOCKED_VP=1`)**:
+  - **Overall FPS: `31.29`** (`1st half = 33.01`, steady walk **`35.8–37.0 FPS`**, **`2nd half (dual 360° orbit) = 29.60`** vs `opt39b`'s `28.44` / **`+1.16 FPS`**, **`max = 37.2`** vs `35.6` / **`+1.6 FPS`**).
+  - `copies` restored to **`82.9–111.5 MB/f`**, `refreshes_ms = 8.4–9.4 ms` steady walk / `9.5–12.9 ms` orbit (`11.61 ms` run avg including spawn transition), `cpu_submit_ms = 18.6–20.7 ms` steady (`23.65 ms` run avg), `gpu_busy_ms = 23.12 ms`, `gpu_util = 68.2%` (`75–85%` steady), `commit = 30,400 MB`, `vram = 14,549 MB`, `0` D3D12 errors (only the normal frame-0 Streamline `presentCommon` notice).
+- **Dual Visual QA (`opt43b-uvp-only` vs `baseline`)**:
+  - Full-clip motion-compensated scan: `1,748` unique frames (`38.07 fps`), `canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 0` (`0` peak strips).
+  - Both parent inspection (`opt43b-uvp-only_hud.jpg`, `opt43b-uvp-only_storyboard.jpg`) and persistent `flash` Visual QA Reviewer (`opt43b-uvp-only.mp4`, storyboard, HUD) signed off **PASS** (`100%` visual/HUD/RT/foliage parity; `opt43b-uvp-only.mp4` retained off-repo).
+- **Static & Unit Gates**:
+  - `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings` + `--all-features`: **PASS (0 warnings)**.
+  - `cargo test -p victory-gpu --lib --locked -- watch::tests`: **40/40 PASS** (+ 20/20 stress loop).
+  - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
+
 
 
