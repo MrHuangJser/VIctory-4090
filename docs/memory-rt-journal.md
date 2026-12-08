@@ -2432,3 +2432,19 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
   - **Stage timings**: `refreshes_ms` `9.87 -> 9.69 ms` (`-0.18 ms`), `cpu_back_ms` `11.79 -> 11.28 ms` (`-0.51 ms`), `SEND` `6.15 -> 5.67 ms` (`-0.48 ms`), `ASK` `3.87 -> 3.83 ms`.
 - **Dual Visual QA**:
   - Offline unique-frame motion-compensated scan: `canopy_max = 4.91`, `peaks >= 10 = 0`, single peak `score = 9.8` verified via parent ROI inspection + independent `flash` Visual QA Reviewer as benign foreground arm swing during stride. HUD (`2560x1440 100%`, `DLAA`, `HWRT ON`, `FG OFF`), reflections, foliage, shadows, and geometry confirmed 100% parity (**PASS**; recording retained off-repo).
+
+---
+
+## 2026-12-08 — Wave 3C: `VICTORY_GIANT_STRIPE_KB` Default `4096 -> 1024` KiB (`FRONT(wide)` Straggler Elimination)
+
+### 1. Root-Cause Finding
+- Profiling Wave 3B (`p03-gpu-pipes`, `VICTORY_PROF_REFRESH=1`) showed `front_detail` losing `4.02 ms` wall clock to a single giant-buffer straggler (`peak=4.03ms/3712KB/ww=0/card=1`) while 4 of the 6 CCD1 `victory-wide` workers sat under-utilized (`53–56%` on `C20..C22`).
+- Controlled A/B sweep on `1440p` native DLAA + HWRT (`FG OFF`, stationary + jump-walk + dual 360° road orbit):
+  - `4096 KiB` (`opt23-clean-3b`): `AVG 32.43`, `MIN 25.9`, `1st 33.76`, `SUB 21.48`, `REF 9.69`, `BACK 11.28`, `GPU 23.89`, `SEND 5.67`.
+  - **`1024 KiB` (`opt24-stripe1024`)**: **`AVG 33.80` (`+1.37` vs Wave 3B, `+0.96` vs baseline), `MIN 27.7` (`+4.3` vs baseline), `1st 35.22` (`+2.05` vs baseline), `2nd 31.74`, `SUB 21.03`, `REF 9.52`, `BACK 11.00`, `GPU 22.99`, `SEND 5.48`, `ASK 3.70`**. All 12 CCD1 logical threads balanced evenly at `71–85%`.
+  - `512 KiB` (`opt25-stripe512`, rejected): `AVG 30.78`, `MIN 23.2`, `REF 10.66` — over-splitting caused 8-way contention on the 4 MiB `GUARDS` shard mutex plus extra per-sub-span overhead.
+
+### 2. Implemented Change & Verification
+- Changed `giant_stripe()` default in `crates/victory-gpu/src/host.rs` from `4096` to `1024` KiB (`1 MiB`).
+- **Dual Visual QA (`opt24-stripe1024`)**: `1,870` unique frames (`40.49 fps`), `canopy_max = 5.99`, `peaks >= 10 = 0`, single peak `score = 7.9` verified by parent ROI inspection and independent `flash` Visual QA Reviewer as benign foreground arm swing; 100% HUD/foliage/RT/lighting/shadow/geometry parity (**PASS**; recording retained off-repo).
+- Static gates: `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings`, `cargo test -p victory-gpu --lib --locked`, `cargo xtask policy --staged` all **PASS**.

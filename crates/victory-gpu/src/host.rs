@@ -17056,14 +17056,14 @@ fn split_giant_spans_enabled() -> bool {
 }
 
 /// Power-of-two byte stripe for [`split_giant_spans`] (`VICTORY_GIANT_STRIPE_KB`,
-/// default `4096` = 4 MiB, clamped to `256 KiB ..= 16 MiB`).
+/// default `1024` = 1 MiB, clamped to `256 KiB ..= 16 MiB`).
 fn giant_stripe() -> usize {
     static BYTES: OnceLock<usize> = OnceLock::new();
     *BYTES.get_or_init(|| {
         let kb = std::env::var("VICTORY_GIANT_STRIPE_KB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(4096)
+            .unwrap_or(1024)
             .clamp(256, 16 * 1024)
             .next_power_of_two();
         kb << 10
@@ -17071,8 +17071,8 @@ fn giant_stripe() -> usize {
 }
 
 /// Splits any `(span_idx, from, to)` entry wider than `stripe` (power of two,
-/// 4 MiB in production) at `stripe`-aligned boundaries so each resulting sub-span
-/// lies within a single `GUARDS[shard]` stripe and fans out across `victory-wide`.
+/// 1 MiB in production) at `stripe`-aligned boundaries so giant buffer refreshes
+/// fan out evenly across `victory-wide` without single-thread straggler tails.
 /// Returns the number of extra sub-spans appended.
 fn split_giant_spans(spans: &mut Vec<(usize, usize, usize)>, stripe: usize) -> usize {
     debug_assert!(stripe.is_power_of_two());
