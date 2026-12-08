@@ -452,7 +452,11 @@ enum Command {
     /// Open the native Windows launcher GUI (the default when `victory.exe`
     /// is run with no arguments).
     #[cfg(windows)]
-    Gui,
+    Gui {
+        /// Path to a launcher TOML file (defaults to `victory-launcher.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Launch the title headless directly from the launcher GUI's TOML config
     /// (`victory-launcher.toml` by default, or `--config <path>`), without
     /// opening the GUI window. Ideal for scripts and automated benchmarks.
@@ -586,8 +590,8 @@ fn main() -> Result<()> {
     let bare = std::env::args_os().len() == 1;
     let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "gui"]) } else { Cli::parse() };
     #[cfg(windows)]
-    if matches!(cli.command, Command::Gui) {
-        return launcher::run();
+    if let Command::Gui { config } = cli.command {
+        return launcher::run(config);
     }
     // Before anything else can take the address space it needs.
     #[cfg(windows)]
@@ -718,7 +722,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),
         #[cfg(windows)]
-        Command::Gui => unreachable!("handled above"),
+        Command::Gui { .. } => unreachable!("handled above"),
         #[cfg(windows)]
         Command::Launch { .. } => unreachable!("handled above"),
         #[cfg(windows)]

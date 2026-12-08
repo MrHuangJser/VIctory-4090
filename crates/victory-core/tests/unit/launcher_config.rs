@@ -154,12 +154,24 @@ fn framegen_with_dlss_off_auto_enables_dlss_on_series_x() {
     assert_eq!(env.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("2"));
     assert_eq!(env.get("VICTORY_STREAMLINE_DIR").map(String::as_str), Some(r"C:\sl"));
 
+    // 4K + explicit DLAA -> keeps DLAA and expands RT heap + scene pool for true 3840x2160 render
+    cfg.res_preset = "3840x2160".to_owned();
+    cfg.dlss_mode = "dlaa".to_owned();
+    assert_eq!(cfg.effective_dlss_mode(), ("dlaa".to_owned(), false));
+    let env4k_dlaa = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
+    assert_eq!(env4k_dlaa.get("VICTORY_DLSS_MODE").map(String::as_str), Some("dlaa"));
+    assert_eq!(env4k_dlaa.get("VICTORY_RT_HEAP_MB").map(String::as_str), Some("8000"));
+    assert_eq!(env4k_dlaa.get("VICTORY_SCENE_POOL_MB").map(String::as_str), Some("1600"));
+
     // 4K + DLSS off + DLSS FG 2x -> promotes to Quality (4K full-size exceeds RT heap)
+    cfg.dlss_mode = "off".to_owned();
     cfg.res_preset = "3840x2160".to_owned();
     assert_eq!(cfg.effective_dlss_mode(), ("quality".to_owned(), true));
     let env4k = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
     assert_eq!(env4k.get("VICTORY_DLSS").map(String::as_str), Some("1"));
     assert_eq!(env4k.get("VICTORY_DLSS_MODE").map(String::as_str), Some("quality"));
+    assert_eq!(env4k.get("VICTORY_RT_HEAP_MB"), None);
+    assert_eq!(env4k.get("VICTORY_SCENE_POOL_MB"), None);
 
     // 1440p + DLSS off + FSR 3 FG 2x -> promotes to Quality (FSR 3 FG requires upscaling)
     cfg.res_preset = "2560x1440".to_owned();
@@ -174,4 +186,33 @@ fn framegen_with_dlss_off_auto_enables_dlss_on_series_x() {
     cfg.console = "series-s".to_owned();
     cfg.framegen_type = "dlss".to_owned();
     assert_eq!(cfg.effective_dlss_mode(), ("off".to_owned(), false));
+}
+
+#[test]
+fn ui_language_round_trip_and_aliases() {
+    assert_eq!(LauncherConfig::default().language, UiLanguage::Zh);
+    assert_eq!(UiLanguage::Zh.toggle(), UiLanguage::En);
+    assert_eq!(UiLanguage::En.toggle(), UiLanguage::Zh);
+
+    // Missing `language` in older TOML files defaults cleanly to Chinese.
+    let legacy: LauncherConfig = toml::from_str("console = \"series-x\"\n").unwrap();
+    assert_eq!(legacy.language, UiLanguage::Zh);
+
+    // English serialization & alias parsing.
+    let mut cfg = LauncherConfig {
+        language: UiLanguage::En,
+        ..Default::default()
+    };
+    let text = toml::to_string_pretty(&cfg).unwrap();
+    assert!(text.contains("language = \"en\""));
+    let parsed: LauncherConfig = toml::from_str(&text).unwrap();
+    assert_eq!(parsed.language, UiLanguage::En);
+
+    let alias: LauncherConfig = toml::from_str("language = \"en-US\"\n").unwrap();
+    assert_eq!(alias.language, UiLanguage::En);
+
+    // Language is UI-only and never leaks into VICTORY_* launch env.
+    cfg.language = UiLanguage::En;
+    let env = cfg.build_launch_env(None, None, None);
+    assert!(env.len() <= 38);
 }

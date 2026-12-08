@@ -12,6 +12,37 @@ use serde::{Deserialize, Serialize};
 
 use crate::policy::{ensure_outside_repo, is_within};
 
+/// Display language of the native Windows GUI launcher (`victory-launcher.toml`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiLanguage {
+    #[default]
+    #[serde(alias = "zh-cn", alias = "zh-CN", alias = "cn")]
+    Zh,
+    #[serde(alias = "en-us", alias = "en-US")]
+    En,
+}
+
+impl UiLanguage {
+    pub const fn is_en(self) -> bool {
+        matches!(self, Self::En)
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Zh => Self::En,
+            Self::En => Self::Zh,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Zh => "zh",
+            Self::En => "en",
+        }
+    }
+}
+
 /// Built-in engine runtime mode selectable in the launcher GUI.
 ///
 /// All proven performance and memory optimizations (`THIN`, `SUBMIT_SPLIT`,
@@ -172,6 +203,10 @@ impl HudSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
+    // Launcher UI language (`zh` / `en`)
+    #[serde(default)]
+    pub language: UiLanguage,
+
     // Paths
     pub game_exe: String,
     pub cache_dir: String,
@@ -215,6 +250,7 @@ pub struct LauncherConfig {
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
+            language: UiLanguage::default(),
             game_exe: String::new(),
             cache_dir: String::new(),
             data_dir: String::new(),
@@ -519,6 +555,14 @@ impl LauncherConfig {
         if dlss_on {
             set("VICTORY_DLSS", "1");
             set("VICTORY_DLSS_MODE", &dlss_mode);
+            // Native 4K DLAA (3840x2160 render) requires expanding the title's
+            // built-in 1440p render-target heap (2,199 MB -> 8,000 MB, demand-
+            // committed via `wcdemand`) and scene pool (710 MB -> 1,600 MB),
+            // otherwise `run.rs` downgrades 4K DLAA to Quality (2560x1440, 67%).
+            if is_4k && !self.is_series_s() && dlss_mode == "dlaa" {
+                set("VICTORY_RT_HEAP_MB", "8000");
+                set("VICTORY_SCENE_POOL_MB", "1600");
+            }
             if !self.dlss_preset.trim().is_empty() {
                 set("VICTORY_DLSS_PRESET", self.dlss_preset.trim());
             }

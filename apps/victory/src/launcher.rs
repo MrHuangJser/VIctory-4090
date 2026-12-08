@@ -23,7 +23,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use victory_core::launcher_config::{EnvOverride, LauncherConfig, RtMode, RunMode};
+use victory_core::launcher_config::{EnvOverride, LauncherConfig, RtMode, RunMode, UiLanguage};
 use victory_hle::hud::{self, HudConfig, HudCpuMode, HudItems, HudPosition};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -246,6 +246,7 @@ unsafe extern "system" {
 const ICC_TAB_CLASSES: u32 = 0x0000_0008;
 const ICC_STANDARD_CLASSES: u32 = 0x0000_4000;
 const TCIF_TEXT: u32 = 0x0001;
+const TCM_SETITEMW: u32 = 0x133D;
 const TCM_INSERTITEMW: u32 = 0x133E;
 const TCM_GETCURSEL: u32 = 0x130B;
 const TCN_SELCHANGE: u32 = (-551i32) as u32;
@@ -257,6 +258,7 @@ const BST_CHECKED: usize = 1;
 
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_GETCURSEL: u32 = 0x0147;
+const CB_RESETCONTENT: u32 = 0x014B;
 const CB_SETCURSEL: u32 = 0x014E;
 const CBN_SELCHANGE: u16 = 1;
 
@@ -365,87 +367,101 @@ const ID_ENV_DEL: u16 = 605;
 const ID_ENV_LIST: u16 = 606;
 const ID_ENV_PREVIEW: u16 = 607;
 
-// Footer bar
+// Footer bar & header language switch
 const ID_BTN_PRELOAD: u16 = 701;
 const ID_BTN_GET_D3D12: u16 = 702;
 const ID_BTN_OPEN_DIR: u16 = 703;
 const ID_BTN_RESET: u16 = 704;
 const ID_BTN_SAVE: u16 = 705;
 const ID_BTN_LAUNCH: u16 = 706;
+const ID_BTN_LANG: u16 = 707;
 
-// Option tables
-const CONSOLE_OPTS: &[(&str, &str)] = &[
-    ("series-x", "Xbox Series X（高画质 / 1440p - 4K）"),
-    ("series-s", "Xbox Series S（轻量 / 720p - 1080p）"),
+#[inline]
+const fn tr<'a>(lang: UiLanguage, zh: &'a str, en: &'a str) -> &'a str {
+    if lang.is_en() { en } else { zh }
+}
+
+// Bilingual option tables: (config value, zh-CN label, en-US label)
+const CONSOLE_OPTS: &[(&str, &str, &str)] = &[
+    ("series-x", "Xbox Series X（高画质 / 1440p - 4K）", "Xbox Series X (High Quality / 1440p - 4K)"),
+    ("series-s", "Xbox Series S（轻量 / 720p - 1080p）", "Xbox Series S (Lightweight / 720p - 1080p)"),
 ];
-const CONTROLS_OPTS: &[(&str, &str)] = &[
-    ("", "自动检测（手柄 / 键鼠）"),
-    ("keyboard", "强制键鼠"),
-    ("gamepad", "仅手柄 (XInput)"),
-    ("dualsense", "DualSense 原生"),
+const CONTROLS_OPTS: &[(&str, &str, &str)] = &[
+    ("", "自动检测（手柄 / 键鼠）", "Auto-Detect (Gamepad / KBM)"),
+    ("keyboard", "强制键鼠", "Keyboard & Mouse Only"),
+    ("gamepad", "仅手柄 (XInput)", "Gamepad Only (XInput)"),
+    ("dualsense", "DualSense 原生", "DualSense Native"),
 ];
-const RES_OPTS: &[(&str, &str)] = &[
-    ("2560x1440", "2560 × 1440 (2K QHD)"),
-    ("3840x2160", "3840 × 2160 (4K UHD)"),
-    ("1920x1080", "1920 × 1080 (1080p FHD)"),
-    ("1080to1440", "1920×1080 → 2560×1440 (游戏内超分)"),
-    ("custom", "自定义分辨率..."),
+const RES_OPTS: &[(&str, &str, &str)] = &[
+    ("2560x1440", "2560 × 1440 (2K QHD)", "2560 × 1440 (2K QHD)"),
+    ("3840x2160", "3840 × 2160 (4K UHD)", "3840 × 2160 (4K UHD)"),
+    ("1920x1080", "1920 × 1080 (1080p FHD)", "1920 × 1080 (1080p FHD)"),
+    ("1080to1440", "1920×1080 → 2560×1440 (游戏内超分)", "1920×1080 → 2560×1440 (In-Title Upscale)"),
+    ("custom", "自定义分辨率...", "Custom Resolution..."),
 ];
-const FPS_OPTS: &[(u32, &str)] = &[
-    (0, "不限制（解锁帧率）"),
-    (144, "144 FPS"),
-    (120, "120 FPS"),
-    (60, "60 FPS"),
-    (30, "30 FPS（主机默认）"),
+const FPS_OPTS: &[(u32, &str, &str)] = &[
+    (0, "不限制（解锁帧率）", "Uncapped (Unlocked FPS)"),
+    (144, "144 FPS", "144 FPS"),
+    (120, "120 FPS", "120 FPS"),
+    (60, "60 FPS", "60 FPS"),
+    (30, "30 FPS（主机默认）", "30 FPS (Console Default)"),
 ];
-const DLSS_OPTS: &[(&str, &str)] = &[
-    ("off", "关闭（原生渲染）"),
-    ("dlaa", "DLAA（100% 原生抗锯齿）"),
-    ("quality", "质量 Quality (66.7%)"),
-    ("balanced", "平衡 Balanced (58.0%)"),
-    ("performance", "性能 Performance (50.0%)"),
-    ("ultraperformance", "超高性能 Ultra Perf (33.3%)"),
+const DLSS_OPTS: &[(&str, &str, &str)] = &[
+    ("off", "关闭（原生渲染）", "Off (Native Rendering)"),
+    ("dlaa", "DLAA（100% 原生抗锯齿）", "DLAA (100% Native Anti-Aliasing)"),
+    ("quality", "质量 Quality (66.7%)", "Quality (66.7%)"),
+    ("balanced", "平衡 Balanced (58.0%)", "Balanced (58.0%)"),
+    ("performance", "性能 Performance (50.0%)", "Performance (50.0%)"),
+    ("ultraperformance", "超高性能 Ultra Perf (33.3%)", "Ultra Performance (33.3%)"),
 ];
-const DLSS_PRESET_OPTS: &[(&str, &str)] = &[
-    ("", "默认（驱动默认）"),
-    ("auto", "自动（按模式匹配 K/M/L）"),
-    ("k", "Preset K (Transformer)"),
-    ("j", "Preset J"),
-    ("m", "Preset M"),
-    ("l", "Preset L"),
+const DLSS_PRESET_OPTS: &[(&str, &str, &str)] = &[
+    ("", "默认（驱动默认）", "Default (Driver Default)"),
+    ("auto", "自动（按模式匹配 K/M/L）", "Auto (Match K/M/L by Mode)"),
+    ("k", "Preset K (Transformer)", "Preset K (Transformer)"),
+    ("j", "Preset J", "Preset J"),
+    ("m", "Preset M", "Preset M"),
+    ("l", "Preset L", "Preset L"),
 ];
-const FG_MULT_OPTS: &[(u32, &str)] = &[
-    (0, "关闭"),
-    (2, "开启 2×（插入 1 帧）"),
-    (3, "开启 3×（RTX 50 / MFG）"),
-    (4, "开启 4×（RTX 50）"),
-    (5, "开启 5×（RTX 50）"),
-    (6, "开启 6×（RTX 50）"),
+const FG_MULT_OPTS: &[(u32, &str, &str)] = &[
+    (0, "关闭", "Off"),
+    (2, "开启 2×（插入 1 帧）", "On 2× (1 Generated Frame)"),
+    (3, "开启 3×（RTX 50 / MFG）", "On 3× (RTX 50 / MFG)"),
+    (4, "开启 4×（RTX 50）", "On 4× (RTX 50)"),
+    (5, "开启 5×（RTX 50）", "On 5× (RTX 50)"),
+    (6, "开启 6×（RTX 50）", "On 6× (RTX 50)"),
 ];
-const FG_TYPE_OPTS: &[(&str, &str)] = &[
-    ("auto", "自动 (RTX 40+ DLSS / 其余 FSR 3)"),
-    ("dlss", "NVIDIA DLSS Frame Generation"),
-    ("fsr", "AMD FSR 3 Frame Generation (2×)"),
-    ("fsr4", "AMD FSR 4（实验性）"),
+const FG_TYPE_OPTS: &[(&str, &str, &str)] = &[
+    ("auto", "自动 (RTX 40+ DLSS / 其余 FSR 3)", "Auto (RTX 40+ DLSS / Others FSR 3)"),
+    ("dlss", "NVIDIA DLSS Frame Generation", "NVIDIA DLSS Frame Generation"),
+    ("fsr", "AMD FSR 3 Frame Generation (2×)", "AMD FSR 3 Frame Generation (2×)"),
+    ("fsr4", "AMD FSR 4（实验性）", "AMD FSR 4 (Experimental)"),
 ];
-const RT_OPTS: &[(RtMode, &str)] = &[
-    (RtMode::HwRt, "硬件光追 DXR 1.1 (VICTORY_HW_RT=1)"),
-    (RtMode::SwRt, "软件 BVH 光追 (VICTORY_BVH_BUILDER=1)"),
-    (RtMode::Off, "关闭光追（自动环境光估算，速度最快）"),
+const RT_OPTS: &[(RtMode, &str, &str)] = &[
+    (RtMode::HwRt, "硬件光追 DXR 1.1 (VICTORY_HW_RT=1)", "Hardware RT DXR 1.1 (HW_RT=1)"),
+    (RtMode::SwRt, "软件 BVH 光追 (VICTORY_BVH_BUILDER=1)", "Software BVH RT (BVH_BUILDER=1)"),
+    (RtMode::Off, "关闭光追（自动环境光估算，速度最快）", "Off (Auto Ambient Lighting, Fastest)"),
 ];
-const HUD_POS_OPTS: &[(&str, &str)] = &[
-    ("top-left", "左上角"),
-    ("top-right", "右上角"),
-    ("bottom-left", "左下角"),
-    ("bottom-right", "右下角"),
+const HUD_POS_OPTS: &[(&str, &str, &str)] = &[
+    ("top-left", "左上角", "Top-Left"),
+    ("top-right", "右上角", "Top-Right"),
+    ("bottom-left", "左下角", "Bottom-Left"),
+    ("bottom-right", "右下角", "Bottom-Right"),
 ];
-const HUD_CPU_OPTS: &[(&str, &str)] = &[
-    ("logical", "逻辑核热力柱 + 数值"),
-    ("physical", "物理核双列进度条"),
+const HUD_CPU_OPTS: &[(&str, &str, &str)] = &[
+    ("logical", "逻辑核热力柱 + 数值", "Logical Core Bars + %"),
+    ("physical", "物理核双列进度条", "Physical Core Grid"),
 ];
-const RUN_MODE_OPTS: &[(RunMode, &str)] = &[
-    (RunMode::Optimal, "默认最优（推荐：全内置加速与内存优化直接生效）"),
-    (RunMode::Safe, "安全兼容模式（排障用：关闭多线程录制 / ReBAR / 激进浮点）"),
+const RUN_MODE_OPTS: &[(RunMode, &str, &str)] = &[
+    (
+        RunMode::Optimal,
+        "默认最优（推荐：全内置加速与内存优化直接生效）",
+        "Optimal (Recommended: Built-In Speed & Memory Opts)",
+    ),
+    (
+        RunMode::Safe,
+        "安全兼容模式（排障用：关闭多线程录制 / ReBAR / 激进浮点）",
+        "Safe Mode (Debug: Disables Thin Lists / ReBAR / Fast Float)",
+    ),
 ];
 
 struct PreviewState {
@@ -455,6 +471,8 @@ struct PreviewState {
     height: u32,
     bgra: Vec<u8>,
     caption: String,
+    disabled_msg: &'static str,
+    tag_msg: &'static str,
 }
 
 impl PreviewState {
@@ -466,6 +484,8 @@ impl PreviewState {
             height: 0,
             bgra: Vec::new(),
             caption: String::new(),
+            disabled_msg: "性能统计 HUD 已关闭（纯净游戏画面）",
+            tag_msg: "方案 A · 游戏内像素 1:1 渲染",
         }
     }
 }
@@ -481,13 +501,14 @@ struct LauncherState {
     config_path: PathBuf,
     program_dir: PathBuf,
     cfg: LauncherConfig,
-    adapters: Vec<(String, String)>, // (env value, display label)
+    adapters: Vec<(String, String)>, // (env value, display label; index 0 is auto)
     logical_cores: usize,
     tab: HWND,
     status_label: HWND,
     summary_label: HWND,
     preview_hwnd: HWND,
     pages: [Vec<HWND>; 4],
+    i18n_ctrls: Vec<(HWND, &'static str, &'static str)>,
     current_page: usize,
 }
 
@@ -525,6 +546,16 @@ impl Drop for SuppressGuard {
 
 fn wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain([0]).collect()
+}
+
+/// Escapes `&` to `&&` so Win32 `STATIC`, `BUTTON`, and `SysTabControl32`
+/// render ampersands literally instead of swallowing them as mnemonic prefixes.
+fn escape_amp(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('&') {
+        std::borrow::Cow::Owned(s.replace('&', "&&"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
 }
 
 fn from_wide(buf: &[u16]) -> String {
@@ -612,12 +643,19 @@ fn set_combo_idx(ctrl: HWND, idx: usize) {
     }
 }
 
-fn fill_combo(ctrl: HWND, labels: &[&str]) {
-    for &lbl in labels {
-        let w = wide(lbl);
-        // SAFETY: NUL-terminated UTF-16 string passed to CB_ADDSTRING.
-        unsafe {
+fn refill_combo(ctrl: HWND, labels: &[&str], selected: usize) {
+    if ctrl.is_null() {
+        return;
+    }
+    // SAFETY: standard combobox reset, population, and selection restore.
+    unsafe {
+        wm::SendMessageW(ctrl, CB_RESETCONTENT, 0, 0);
+        for &lbl in labels {
+            let w = wide(lbl);
             wm::SendMessageW(ctrl, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+        }
+        if !labels.is_empty() {
+            wm::SendMessageW(ctrl, CB_SETCURSEL, selected.min(labels.len() - 1), 0);
         }
     }
 }
@@ -629,17 +667,24 @@ fn msg_box(hwnd: HWND, title: &str, text: &str, flags: u32) -> i32 {
     unsafe { wm::MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), flags) }
 }
 
-fn browse_exe(hwnd: HWND, current: &str) -> Option<String> {
+fn browse_exe(hwnd: HWND, current: &str, lang: UiLanguage) -> Option<String> {
     let mut file_buf = vec![0u16; 1024];
     if !current.is_empty() {
         let w = wide(current);
         let n = w.len().min(file_buf.len() - 1);
         file_buf[..n].copy_from_slice(&w[..n]);
     }
-    let filter: Vec<u16> = "可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let title = wide("选择游戏可执行文件 (game_scarlett_master.exe)");
+    let filter_str = tr(
+        lang,
+        "可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0",
+        "Executables (*.exe)\0*.exe\0All Files (*.*)\0*.*\0\0",
+    );
+    let filter: Vec<u16> = filter_str.encode_utf16().collect();
+    let title = wide(tr(
+        lang,
+        "选择游戏可执行文件 (game_scarlett_master.exe)",
+        "Select Title Executable (game_scarlett_master.exe)",
+    ));
     let init_dir = Path::new(current)
         .parent()
         .filter(|p| p.is_dir())
@@ -756,6 +801,166 @@ fn hud_config_from_launcher(cfg: &LauncherConfig) -> HudConfig {
 }
 
 impl LauncherState {
+    fn apply_language(&mut self) {
+        let _guard = SuppressGuard::enter();
+        let h = self.hwnd;
+        let lang = self.cfg.language;
+        let en = lang.is_en();
+
+        set_text(
+            h,
+            tr(
+                lang,
+                "VIctory Launcher — 原生启动器与性能 HUD 配置",
+                "VIctory Launcher — Native Launcher & Performance HUD",
+            ),
+        );
+
+        let tab_titles = if en {
+            [
+                "1. Paths & System",
+                "2. Graphics / DLSS / FG / RT",
+                "3. Performance HUD (Live)",
+                "4. Advanced & Custom ENV",
+            ]
+        } else {
+            [
+                "1. 游戏路径与目录",
+                "2. 画质 / DLSS / 帧生成 / 光追",
+                "3. 性能统计 HUD（实时预览）",
+                "4. 高级配置与自定义 ENV",
+            ]
+        };
+        for (idx, title) in tab_titles.iter().enumerate() {
+            let escaped = escape_amp(title);
+            let mut w = wide(&escaped);
+            let item = TcItemW {
+                mask: TCIF_TEXT,
+                state: 0,
+                state_mask: 0,
+                text: w.as_mut_ptr(),
+                text_max: w.len() as i32,
+                image: -1,
+                lparam: 0,
+            };
+            // SAFETY: valid TCITEMW with live UTF-16 buffer for synchronous SendMessageW.
+            unsafe {
+                wm::SendMessageW(self.tab, TCM_SETITEMW, idx, (&raw const item) as LPARAM);
+            }
+        }
+
+        for &(ctrl, zh_txt, en_txt) in &self.i18n_ctrls {
+            let txt = escape_amp(if en { en_txt } else { zh_txt });
+            set_text(ctrl, &txt);
+        }
+
+        if let Some((_, auto_lbl)) = self.adapters.first_mut() {
+            *auto_lbl = tr(
+                lang,
+                "自动选择（主显示器 / 最大显存独显）",
+                "Auto (Primary / Max-VRAM GPU)",
+            )
+            .to_owned();
+        }
+
+        fn pick_labels<T>(opts: &[(T, &'static str, &'static str)], en: bool) -> Vec<&'static str> {
+            opts.iter().map(|(_, z, e)| if en { *e } else { *z }).collect()
+        }
+
+        let console_idx = CONSOLE_OPTS
+            .iter()
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.console))
+            .unwrap_or(0);
+        refill_combo(get_ctrl(h, ID_CONSOLE), &pick_labels(CONSOLE_OPTS, en), console_idx);
+
+        let adapter_idx = self
+            .adapters
+            .iter()
+            .position(|(v, _)| v == &self.cfg.adapter)
+            .unwrap_or(0);
+        let gpu_labels: Vec<&str> = self.adapters.iter().map(|(_, l)| l.as_str()).collect();
+        refill_combo(get_ctrl(h, ID_ADAPTER), &gpu_labels, adapter_idx);
+
+        let ctrl_idx = CONTROLS_OPTS
+            .iter()
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.controls))
+            .unwrap_or(0);
+        refill_combo(get_ctrl(h, ID_CONTROLS), &pick_labels(CONTROLS_OPTS, en), ctrl_idx);
+
+        let res_idx = RES_OPTS
+            .iter()
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.res_preset))
+            .unwrap_or(0);
+        refill_combo(get_ctrl(h, ID_RES_PRESET), &pick_labels(RES_OPTS, en), res_idx);
+
+        let fps_idx = FPS_OPTS
+            .iter()
+            .position(|(v, _, _)| *v == self.cfg.fps_cap)
+            .unwrap_or(0);
+        refill_combo(get_ctrl(h, ID_FPS_CAP), &pick_labels(FPS_OPTS, en), fps_idx);
+
+        let dlss_idx = DLSS_OPTS
+            .iter()
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.dlss_mode))
+            .unwrap_or(2);
+        refill_combo(get_ctrl(h, ID_DLSS_MODE), &pick_labels(DLSS_OPTS, en), dlss_idx);
+
+        let preset_idx = DLSS_PRESET_OPTS
+            .iter()
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.dlss_preset))
+            .unwrap_or(0);
+        refill_combo(get_ctrl(h, ID_DLSS_PRESET), &pick_labels(DLSS_PRESET_OPTS, en), preset_idx);
+
+        let fg_idx = FG_MULT_OPTS
+            .iter()
+            .position(|(v, _, _)| *v == self.cfg.framegen_mult)
+            .unwrap_or(0);
+        refill_combo(get_ctrl(h, ID_FG_MULT), &pick_labels(FG_MULT_OPTS, en), fg_idx);
+
+        let fg_type_idx = FG_TYPE_OPTS
+            .iter()
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.framegen_type))
+            .unwrap_or(0);
+        refill_combo(get_ctrl(h, ID_FG_TYPE), &pick_labels(FG_TYPE_OPTS, en), fg_type_idx);
+
+        let rt_idx = RT_OPTS
+            .iter()
+            .position(|(v, _, _)| *v == self.cfg.rt_mode)
+            .unwrap_or(0);
+        refill_combo(get_ctrl(h, ID_RT_MODE), &pick_labels(RT_OPTS, en), rt_idx);
+
+        let pos_idx = HUD_POS_OPTS
+            .iter()
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.hud.position))
+            .unwrap_or(0);
+        refill_combo(get_ctrl(h, ID_HUD_POS), &pick_labels(HUD_POS_OPTS, en), pos_idx);
+
+        let cpu_idx = HUD_CPU_OPTS
+            .iter()
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.hud.cpu_mode))
+            .unwrap_or(0);
+        refill_combo(get_ctrl(h, ID_HUD_CPU_MODE), &pick_labels(HUD_CPU_OPTS, en), cpu_idx);
+
+        let m_idx = RUN_MODE_OPTS
+            .iter()
+            .position(|(v, _, _)| *v == self.cfg.run_mode)
+            .unwrap_or(0);
+        refill_combo(get_ctrl(h, ID_RUN_MODE), &pick_labels(RUN_MODE_OPTS, en), m_idx);
+
+        let lb = get_ctrl(h, ID_ENV_LIST);
+        // SAFETY: querying current ListBox selection before refreshing localized tags.
+        let sel = if lb.is_null() {
+            -1
+        } else {
+            unsafe { wm::SendMessageW(lb, LB_GETCURSEL, 0, 0) }
+        };
+        self.refresh_env_listbox((sel >= 0).then_some(sel as usize));
+        // SAFETY: repaint parent window to clear any text-length remnants on static labels.
+        unsafe {
+            InvalidateRect(h, std::ptr::null(), 1);
+        }
+    }
+
     fn sync_ui_from_cfg(&mut self) {
         let _guard = SuppressGuard::enter();
         let h = self.hwnd;
@@ -768,7 +973,7 @@ impl LauncherState {
 
         let console_idx = CONSOLE_OPTS
             .iter()
-            .position(|(v, _)| v.eq_ignore_ascii_case(&self.cfg.console))
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.console))
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_CONSOLE), console_idx);
 
@@ -782,7 +987,7 @@ impl LauncherState {
         set_checked(get_ctrl(h, ID_FULLSCREEN), self.cfg.fullscreen);
         let ctrl_idx = CONTROLS_OPTS
             .iter()
-            .position(|(v, _)| v.eq_ignore_ascii_case(&self.cfg.controls))
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.controls))
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_CONTROLS), ctrl_idx);
         set_checked(get_ctrl(h, ID_MNK), self.cfg.mnk);
@@ -792,36 +997,36 @@ impl LauncherState {
         // Page 1
         let res_idx = RES_OPTS
             .iter()
-            .position(|(v, _)| v.eq_ignore_ascii_case(&self.cfg.res_preset))
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.res_preset))
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_RES_PRESET), res_idx);
         set_text(get_ctrl(h, ID_CUSTOM_W), &self.cfg.custom_width.to_string());
         set_text(get_ctrl(h, ID_CUSTOM_H), &self.cfg.custom_height.to_string());
         let fps_idx = FPS_OPTS
             .iter()
-            .position(|(v, _)| *v == self.cfg.fps_cap)
+            .position(|(v, _, _)| *v == self.cfg.fps_cap)
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_FPS_CAP), fps_idx);
 
         let dlss_idx = DLSS_OPTS
             .iter()
-            .position(|(v, _)| v.eq_ignore_ascii_case(&self.cfg.dlss_mode))
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.dlss_mode))
             .unwrap_or(2);
         set_combo_idx(get_ctrl(h, ID_DLSS_MODE), dlss_idx);
         let preset_idx = DLSS_PRESET_OPTS
             .iter()
-            .position(|(v, _)| v.eq_ignore_ascii_case(&self.cfg.dlss_preset))
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.dlss_preset))
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_DLSS_PRESET), preset_idx);
 
         let fg_idx = FG_MULT_OPTS
             .iter()
-            .position(|(v, _)| *v == self.cfg.framegen_mult)
+            .position(|(v, _, _)| *v == self.cfg.framegen_mult)
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_FG_MULT), fg_idx);
         let fg_type_idx = FG_TYPE_OPTS
             .iter()
-            .position(|(v, _)| v.eq_ignore_ascii_case(&self.cfg.framegen_type))
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.framegen_type))
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_FG_TYPE), fg_type_idx);
         set_checked(get_ctrl(h, ID_MOVIE_GATE), self.cfg.movie_gate);
@@ -829,7 +1034,7 @@ impl LauncherState {
 
         let rt_idx = RT_OPTS
             .iter()
-            .position(|(v, _)| *v == self.cfg.rt_mode)
+            .position(|(v, _, _)| *v == self.cfg.rt_mode)
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_RT_MODE), rt_idx);
 
@@ -837,12 +1042,12 @@ impl LauncherState {
         set_checked(get_ctrl(h, ID_HUD_ENABLE), self.cfg.hud.enabled);
         let pos_idx = HUD_POS_OPTS
             .iter()
-            .position(|(v, _)| v.eq_ignore_ascii_case(&self.cfg.hud.position))
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.hud.position))
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_HUD_POS), pos_idx);
         let cpu_idx = HUD_CPU_OPTS
             .iter()
-            .position(|(v, _)| v.eq_ignore_ascii_case(&self.cfg.hud.cpu_mode))
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.hud.cpu_mode))
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_HUD_CPU_MODE), cpu_idx);
         set_checked(get_ctrl(h, ID_HUD_FPS), self.cfg.hud.show_fps);
@@ -855,11 +1060,11 @@ impl LauncherState {
         // Page 3: Advanced Run Mode & Custom ENV
         let m_idx = RUN_MODE_OPTS
             .iter()
-            .position(|(v, _)| *v == self.cfg.run_mode)
+            .position(|(v, _, _)| *v == self.cfg.run_mode)
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_RUN_MODE), m_idx);
 
-        self.refresh_env_listbox(None);
+        self.apply_language();
         drop(_guard);
         self.refresh_dynamic_views();
     }
@@ -914,11 +1119,16 @@ impl LauncherState {
         if lb.is_null() {
             return;
         }
+        let lang = self.cfg.language;
         // SAFETY: standard ListBox reset and population.
         unsafe {
             wm::SendMessageW(lb, LB_RESETCONTENT, 0, 0);
             for item in &self.cfg.custom_env {
-                let tag = if item.enabled { "[启用]" } else { "[停用]" };
+                let tag = if item.enabled {
+                    tr(lang, "[启用]", "[ON]")
+                } else {
+                    tr(lang, "[停用]", "[OFF]")
+                };
                 let line = format!("{tag}  {} = {}", item.key, item.value);
                 let w = wide(&line);
                 wm::SendMessageW(lb, LB_ADDSTRING, 0, w.as_ptr() as LPARAM);
@@ -934,6 +1144,8 @@ impl LauncherState {
     fn refresh_dynamic_views(&mut self) {
         let _guard = SuppressGuard::enter();
         let h = self.hwnd;
+        let lang = self.cfg.language;
+        let en = lang.is_en();
         let is_custom = self.cfg.res_preset.eq_ignore_ascii_case("custom");
         // SAFETY: toggling enabled state on valid child edit controls.
         unsafe {
@@ -959,16 +1171,32 @@ impl LauncherState {
         let (eff_dlss, auto_dlss_for_fg) = self.cfg.effective_dlss_mode();
         let res_msg = if rw == ow && rh == oh {
             if auto_dlss_for_fg {
-                format!("预计内部渲染分辨率：{ow} × {oh}（原生 100%，帧生成自动启用 DLAA）")
+                if en {
+                    format!("Internal render resolution: {ow} × {oh} (Native 100%, FG auto-enables DLAA)")
+                } else {
+                    format!("预计内部渲染分辨率：{ow} × {oh}（原生 100%，帧生成自动启用 DLAA）")
+                }
+            } else if en {
+                format!("Internal render resolution: {ow} × {oh} (Native 100%)")
             } else {
                 format!("预计内部渲染分辨率：{ow} × {oh}（原生 100%）")
             }
         } else if auto_dlss_for_fg {
-            format!(
-                "预计内部渲染分辨率：{rw} × {rh}（{:.1}% → 输出 {ow} × {oh}，帧生成自动启用 DLSS {}）",
-                ratio * 100.0,
-                eff_dlss.to_ascii_uppercase()
-            )
+            if en {
+                format!(
+                    "Internal render: {rw} × {rh} ({:.1}% → {ow} × {oh}, FG auto-enables DLSS {})",
+                    ratio * 100.0,
+                    eff_dlss.to_ascii_uppercase()
+                )
+            } else {
+                format!(
+                    "预计内部渲染分辨率：{rw} × {rh}（{:.1}% → 输出 {ow} × {oh}，帧生成自动启用 DLSS {}）",
+                    ratio * 100.0,
+                    eff_dlss.to_ascii_uppercase()
+                )
+            }
+        } else if en {
+            format!("Internal render: {rw} × {rh} ({:.1}% → Output {ow} × {oh})", ratio * 100.0)
         } else {
             format!("预计内部渲染分辨率：{rw} × {rh}（{:.1}% → 输出 {ow} × {oh}）", ratio * 100.0)
         };
@@ -990,33 +1218,50 @@ impl LauncherState {
             .adapters
             .get(1)
             .map(|(_, disp)| disp.as_str())
-            .unwrap_or("未检测到独显");
-        let status_txt = format!(
-            "显卡：{gpu_short}  |  DLSS: {}  |  FSR3: {}  |  D3D12: {}  |  着色器缓存：{cache_mb:.0} MB",
-            if sl.is_some() { "已就绪" } else { "未下载" },
-            if ffx.is_some() { "已就绪" } else { "未下载" },
-            if d3d { "Agility" } else { "系统默认" },
-        );
+            .unwrap_or(tr(lang, "未检测到独显", "No dGPU detected"));
+        let status_txt = if en {
+            format!(
+                "GPU: {gpu_short}  |  DLSS: {}  |  FSR3: {}  |  D3D12: {}  |  Cache: {cache_mb:.0} MB",
+                if sl.is_some() { "Ready" } else { "Missing" },
+                if ffx.is_some() { "Ready" } else { "Missing" },
+                if d3d { "Agility" } else { "System" },
+            )
+        } else {
+            format!(
+                "显卡：{gpu_short}  |  DLSS: {}  |  FSR3: {}  |  D3D12: {}  |  着色器缓存：{cache_mb:.0} MB",
+                if sl.is_some() { "已就绪" } else { "未下载" },
+                if ffx.is_some() { "已就绪" } else { "未下载" },
+                if d3d { "Agility" } else { "系统默认" },
+            )
+        };
         set_text(self.status_label, &status_txt);
 
         let rt_s = match self.cfg.rt_mode {
             RtMode::HwRt => "HWRT",
             RtMode::SwRt => "SW RT",
-            RtMode::Off => "RT 关",
+            RtMode::Off => tr(lang, "RT 关", "RT Off"),
         };
         let dlss_s = if eff_dlss == "off" {
-            "原生".to_owned()
+            tr(lang, "原生", "Native").to_owned()
         } else if auto_dlss_for_fg {
-            format!("DLSS {}(自动)", eff_dlss.to_ascii_uppercase())
+            if en {
+                format!("DLSS {}(Auto)", eff_dlss.to_ascii_uppercase())
+            } else {
+                format!("DLSS {}(自动)", eff_dlss.to_ascii_uppercase())
+            }
         } else {
             format!("DLSS {}", eff_dlss.to_ascii_uppercase())
         };
         let fg_s = if self.cfg.framegen_mult >= 2 {
             format!("FG {}×", self.cfg.framegen_mult)
         } else {
-            "FG 关".to_owned()
+            tr(lang, "FG 关", "FG Off").to_owned()
         };
-        let hud_s = if self.cfg.hud.enabled { "HUD 开" } else { "HUD 关" };
+        let hud_s = if self.cfg.hud.enabled {
+            tr(lang, "HUD 开", "HUD On")
+        } else {
+            tr(lang, "HUD 关", "HUD Off")
+        };
         let summary = format!(
             "{} · {ow}×{oh} · {dlss_s} · {fg_s} · {rt_s} · {hud_s}",
             if self.cfg.is_series_s() { "Series S" } else { "Series X" }
@@ -1026,12 +1271,23 @@ impl LauncherState {
         // Update live effective ENV preview box
         let env = self.cfg.build_launch_env(sl.as_deref(), ffx.as_deref(), None);
         let mut lines = Vec::with_capacity(env.len() + 2);
-        lines.push(format!(
-            "# 生效环境变量预览（共 {} 项）  目标：{}  [--console {}]",
-            env.len(),
-            if self.cfg.game_exe.is_empty() { "<未选择游戏 exe>" } else { &self.cfg.game_exe },
-            if self.cfg.is_series_s() { "series-s" } else { "series-x" },
-        ));
+        let target_disp = if self.cfg.game_exe.is_empty() {
+            tr(lang, "<未选择游戏 exe>", "<No title executable selected>")
+        } else {
+            &self.cfg.game_exe
+        };
+        let console_flag = if self.cfg.is_series_s() { "series-s" } else { "series-x" };
+        if en {
+            lines.push(format!(
+                "# Effective Launch ENV ({} vars)  Target: {target_disp}  [--console {console_flag}]",
+                env.len()
+            ));
+        } else {
+            lines.push(format!(
+                "# 生效环境变量预览（共 {} 项）  目标：{target_disp}  [--console {console_flag}]",
+                env.len()
+            ));
+        }
         for (k, v) in &env {
             lines.push(format!("{k}={v}"));
         }
@@ -1049,20 +1305,39 @@ impl LauncherState {
             self.logical_cores,
         );
         let (pw, ph, bgra) = hud::render_preview_bgra(&hud_cfg, &snap);
+        let pos_lbl = HUD_POS_OPTS
+            .iter()
+            .find(|(k, _, _)| k.eq_ignore_ascii_case(&self.cfg.hud.position))
+            .map_or(tr(lang, "左上角", "Top-Left"), |(_, z, e)| if en { *e } else { *z });
+        let caption = if en {
+            format!(
+                "Preview · {pos_lbl} · {}c ({})",
+                self.logical_cores,
+                if hud_cfg.cpu_mode == HudCpuMode::PhysicalGrid { "Physical" } else { "Logical" }
+            )
+        } else {
+            format!(
+                "1:1 实时预览 · 位置：{pos_lbl} · {}核{}",
+                self.logical_cores,
+                if hud_cfg.cpu_mode == HudCpuMode::PhysicalGrid { "（物理核）" } else { "（逻辑核）" }
+            )
+        };
         let next_preview = PreviewState {
             enabled: hud_cfg.enabled,
             position: hud_cfg.position,
             width: pw,
             height: ph,
             bgra,
-            caption: format!(
-                "1:1 实时预览 · 位置：{} · {}核{}",
-                HUD_POS_OPTS
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(&self.cfg.hud.position))
-                    .map_or("左上角", |(_, v)| *v),
-                self.logical_cores,
-                if hud_cfg.cpu_mode == HudCpuMode::PhysicalGrid { "（物理核）" } else { "（逻辑核）" }
+            caption,
+            disabled_msg: tr(
+                lang,
+                "性能统计 HUD 已关闭（纯净游戏画面）",
+                "Performance HUD Disabled (Clean Viewport)",
+            ),
+            tag_msg: tr(
+                lang,
+                "方案 A · 游戏内像素 1:1 渲染",
+                "Scheme A · 1:1 Pixels",
             ),
         };
         PREVIEW.with(|cell| {
@@ -1099,9 +1374,14 @@ impl LauncherState {
     }
 }
 
-fn spawn_victory_tool(hwnd: HWND, args: &[&str], extra_env: &[(&str, String)], label: &str) {
+fn spawn_victory_tool(hwnd: HWND, args: &[&str], extra_env: &[(&str, String)], label: &str, lang: UiLanguage) {
     let Ok(program) = std::env::current_exe() else {
-        msg_box(hwnd, "错误", "无法定位当前 victory.exe 路径", wm::MB_OK | wm::MB_ICONERROR);
+        msg_box(
+            hwnd,
+            tr(lang, "错误", "Error"),
+            tr(lang, "无法定位当前 victory.exe 路径", "Could not locate current victory.exe path"),
+            wm::MB_OK | wm::MB_ICONERROR,
+        );
         return;
     };
     let mut cmd = std::process::Command::new(program);
@@ -1111,35 +1391,46 @@ fn spawn_victory_tool(hwnd: HWND, args: &[&str], extra_env: &[(&str, String)], l
     }
     cmd.creation_flags(CREATE_NEW_CONSOLE);
     if let Err(e) = cmd.spawn() {
+        let body = if lang.is_en() {
+            format!("Failed to run {label}: {e}")
+        } else {
+            format!("无法运行 {label}：{e}")
+        };
         msg_box(
             hwnd,
-            "启动工具失败",
-            &format!("无法运行 {label}：{e}"),
+            tr(lang, "启动工具失败", "Tool Launch Failed"),
+            &body,
             wm::MB_OK | wm::MB_ICONERROR,
         );
     }
 }
 
 fn launch_game_detached(hwnd: HWND, config_path: &Path, program_dir: &Path, cfg: &LauncherConfig) {
+    let lang = cfg.language;
     let exe = match cfg.validate_for_launch() {
         Ok(p) => p,
         Err(e) => {
-            msg_box(hwnd, "无法启动游戏", &format!("{e:#}"), wm::MB_OK | wm::MB_ICONWARNING);
+            msg_box(hwnd, tr(lang, "无法启动游戏", "Cannot Launch Title"), &format!("{e:#}"), wm::MB_OK | wm::MB_ICONWARNING);
             return;
         }
     };
     if let Err(e) = cfg.save(config_path) {
-        msg_box(hwnd, "保存配置失败", &format!("{e:#}"), wm::MB_OK | wm::MB_ICONERROR);
+        msg_box(hwnd, tr(lang, "保存配置失败", "Save Config Failed"), &format!("{e:#}"), wm::MB_OK | wm::MB_ICONERROR);
         return;
     }
     let Ok(program) = std::env::current_exe() else {
-        msg_box(hwnd, "启动失败", "无法获取 victory.exe 路径", wm::MB_OK | wm::MB_ICONERROR);
+        msg_box(
+            hwnd,
+            tr(lang, "启动失败", "Launch Failed"),
+            tr(lang, "无法获取 victory.exe 路径", "Could not resolve victory.exe path"),
+            wm::MB_OK | wm::MB_ICONERROR,
+        );
         return;
     };
     let home_dir = match cfg.effective_home_dir() {
         Ok(h) => h,
         Err(e) => {
-            msg_box(hwnd, "目录错误", &format!("{e:#}"), wm::MB_OK | wm::MB_ICONERROR);
+            msg_box(hwnd, tr(lang, "目录错误", "Directory Error"), &format!("{e:#}"), wm::MB_OK | wm::MB_ICONERROR);
             return;
         }
     };
@@ -1193,10 +1484,15 @@ fn launch_game_detached(hwnd: HWND, config_path: &Path, program_dir: &Path, cfg:
             }
         }
         Err(e) => {
+            let body = if lang.is_en() {
+                format!("Failed to spawn victory.exe run: {e}")
+            } else {
+                format!("拉起 victory.exe run 失败：{e}")
+            };
             msg_box(
                 hwnd,
-                "启动游戏进程失败",
-                &format!("拉起 victory.exe run 失败：{e}"),
+                tr(lang, "启动游戏进程失败", "Process Launch Failed"),
+                &body,
                 wm::MB_OK | wm::MB_ICONERROR,
             );
         }
@@ -1257,7 +1553,7 @@ unsafe extern "system" fn preview_wnd_proc(
 
                 if !preview.enabled {
                     SetTextColor(mem_dc, rgb(148, 163, 184));
-                    let msg_w = wide("性能统计 HUD 已关闭（纯净游戏画面）");
+                    let msg_w = wide(preview.disabled_msg);
                     let mut tr = RECT { left: 0, top: 0, right: cw, bottom: ch };
                     DrawTextW(mem_dc, msg_w.as_ptr(), -1, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 } else if !preview.bgra.is_empty() && preview.width > 0 && preview.height > 0 {
@@ -1326,7 +1622,7 @@ unsafe extern "system" fn preview_wnd_proc(
                 cap_rc.right -= scale(8, dpi);
                 let cap_w = wide(&preview.caption);
                 DrawTextW(mem_dc, cap_w.as_ptr(), -1, &mut cap_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                let tag_w = wide("方案 A · 游戏内像素 1:1 渲染");
+                let tag_w = wide(preview.tag_msg);
                 DrawTextW(mem_dc, tag_w.as_ptr(), -1, &mut cap_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                 DeleteObject(br_cap as HGDIOBJ);
                 if !old_font.is_null() {
@@ -1448,11 +1744,23 @@ fn handle_command(id: u16, code: u16) {
     // Modal dialogs and external spawns MUST run outside any `STATE` borrow so
     // Windows' nested modal message loop can repaint and process messages safely.
     match id {
+        ID_BTN_LANG if code == BN_CLICKED => {
+            let _ = with_state(|st| {
+                st.read_cfg_from_ui();
+                st.cfg.language = st.cfg.language.toggle();
+                st.apply_language();
+                st.refresh_dynamic_views();
+                let _ = st.cfg.save(&st.config_path);
+            });
+            return;
+        }
         ID_BROWSE_EXE if code == BN_CLICKED => {
-            let Some((hwnd, current)) = with_state(|st| (st.hwnd, st.cfg.game_exe.clone())) else {
+            let Some((hwnd, current, lang)) =
+                with_state(|st| (st.hwnd, st.cfg.game_exe.clone(), st.cfg.language))
+            else {
                 return;
             };
-            if let Some(p) = browse_exe(hwnd, &current) {
+            if let Some(p) = browse_exe(hwnd, &current, lang) {
                 let _ = with_state(|st| {
                     st.cfg.game_exe = p;
                     {
@@ -1465,8 +1773,11 @@ fn handle_command(id: u16, code: u16) {
             return;
         }
         ID_BROWSE_CACHE if code == BN_CLICKED => {
-            let Some(hwnd) = with_state(|st| st.hwnd) else { return };
-            if let Some(p) = browse_folder(hwnd, "选择着色器与管线缓存目录 (Cache)") {
+            let Some((hwnd, lang)) = with_state(|st| (st.hwnd, st.cfg.language)) else { return };
+            if let Some(p) = browse_folder(
+                hwnd,
+                tr(lang, "选择着色器与管线缓存目录 (Cache)", "Select Shader & Pipeline Cache Directory"),
+            ) {
                 let _ = with_state(|st| {
                     st.cfg.cache_dir = p;
                     {
@@ -1479,8 +1790,11 @@ fn handle_command(id: u16, code: u16) {
             return;
         }
         ID_BROWSE_DATA if code == BN_CLICKED => {
-            let Some(hwnd) = with_state(|st| st.hwnd) else { return };
-            if let Some(p) = browse_folder(hwnd, "选择游戏数据与存档目录 (Data)") {
+            let Some((hwnd, lang)) = with_state(|st| (st.hwnd, st.cfg.language)) else { return };
+            if let Some(p) = browse_folder(
+                hwnd,
+                tr(lang, "选择游戏数据与存档目录 (Data)", "Select Title Save & Data Directory"),
+            ) {
                 let _ = with_state(|st| {
                     st.cfg.data_dir = p;
                     {
@@ -1493,8 +1807,11 @@ fn handle_command(id: u16, code: u16) {
             return;
         }
         ID_BROWSE_HOME if code == BN_CLICKED => {
-            let Some(hwnd) = with_state(|st| st.hwnd) else { return };
-            if let Some(p) = browse_folder(hwnd, "选择 VICTORY_HOME 根目录（可选）") {
+            let Some((hwnd, lang)) = with_state(|st| (st.hwnd, st.cfg.language)) else { return };
+            if let Some(p) = browse_folder(
+                hwnd,
+                tr(lang, "选择 VICTORY_HOME 根目录（可选）", "Select VICTORY_HOME Root Directory (Optional)"),
+            ) {
                 let _ = with_state(|st| {
                     st.cfg.home_dir = p;
                     {
@@ -1507,40 +1824,59 @@ fn handle_command(id: u16, code: u16) {
             return;
         }
         ID_CLEAR_CACHE if code == BN_CLICKED => {
-            let Some((hwnd, dir_res)) = with_state(|st| {
+            let Some((hwnd, lang, dir_res)) = with_state(|st| {
                 st.read_cfg_from_ui();
-                (st.hwnd, st.cfg.effective_cache_dir())
+                (st.hwnd, st.cfg.language, st.cfg.effective_cache_dir())
             }) else {
                 return;
             };
             match dir_res {
                 Ok(dir) => {
                     let mb = crate::play::shader_cache_bytes(&dir) as f64 / (1024.0 * 1024.0);
-                    let ans = msg_box(
-                        hwnd,
-                        "确认清理着色器缓存",
-                        &format!(
+                    let prompt = if lang.is_en() {
+                        format!(
+                            "Delete shader & pipeline caches (~{mb:.0} MB) in:\n{}\n\nSaves and settings are kept. Continue?",
+                            dir.display()
+                        )
+                    } else {
+                        format!(
                             "将删除目录中的着色器与管线缓存（约 {mb:.0} MB）：\n{}\n\n存档与配置不会受影响，是否继续？",
                             dir.display()
-                        ),
+                        )
+                    };
+                    let ans = msg_box(
+                        hwnd,
+                        tr(lang, "确认清理着色器缓存", "Confirm Clear Shader Cache"),
+                        &prompt,
                         wm::MB_YESNO | wm::MB_ICONQUESTION,
                     );
                     if ans == wm::IDYES {
                         match crate::play::clear_shaders_in(&dir) {
                             Ok(freed) => {
+                                let freed_mb = freed as f64 / (1024.0 * 1024.0);
+                                let done_txt = if lang.is_en() {
+                                    format!("Freed {freed_mb:.1} MB of shader cache.")
+                                } else {
+                                    format!("已释放 {freed_mb:.1} MB 缓存空间。")
+                                };
                                 msg_box(
                                     hwnd,
-                                    "清理完成",
-                                    &format!("已释放 {:.1} MB 缓存空间。", freed as f64 / (1024.0 * 1024.0)),
+                                    tr(lang, "清理完成", "Cache Cleared"),
+                                    &done_txt,
                                     wm::MB_OK | wm::MB_ICONINFORMATION,
                                 );
                                 let _ = with_state(|st| st.refresh_dynamic_views());
                             }
                             Err(e) => {
+                                let err_txt = if lang.is_en() {
+                                    format!("Failed to clear cache (ensure the title is closed): {e}")
+                                } else {
+                                    format!("清理缓存失败（请确认游戏已关闭）：{e}")
+                                };
                                 msg_box(
                                     hwnd,
-                                    "清理失败",
-                                    &format!("清理缓存失败（请确认游戏已关闭）：{e}"),
+                                    tr(lang, "清理失败", "Clear Failed"),
+                                    &err_txt,
                                     wm::MB_OK | wm::MB_ICONERROR,
                                 );
                             }
@@ -1548,15 +1884,15 @@ fn handle_command(id: u16, code: u16) {
                     }
                 }
                 Err(e) => {
-                    msg_box(hwnd, "目录无效", &format!("{e:#}"), wm::MB_OK | wm::MB_ICONERROR);
+                    msg_box(hwnd, tr(lang, "目录无效", "Invalid Directory"), &format!("{e:#}"), wm::MB_OK | wm::MB_ICONERROR);
                 }
             }
             return;
         }
         ID_GET_DLSS if code == BN_CLICKED => {
-            let Some((hwnd, home)) = with_state(|st| {
+            let Some((hwnd, home, lang)) = with_state(|st| {
                 st.read_cfg_from_ui();
-                (st.hwnd, st.cfg.home_dir.clone())
+                (st.hwnd, st.cfg.home_dir.clone(), st.cfg.language)
             }) else {
                 return;
             };
@@ -1564,13 +1900,19 @@ fn handle_command(id: u16, code: u16) {
             if !home.is_empty() {
                 extra.push(("VICTORY_HOME", home));
             }
-            spawn_victory_tool(hwnd, &["get-dlss"], &extra, "下载 NVIDIA DLSS SDK");
+            spawn_victory_tool(
+                hwnd,
+                &["get-dlss"],
+                &extra,
+                tr(lang, "下载 NVIDIA DLSS SDK", "Download NVIDIA DLSS SDK"),
+                lang,
+            );
             return;
         }
         ID_GET_FSR if code == BN_CLICKED => {
-            let Some((hwnd, home)) = with_state(|st| {
+            let Some((hwnd, home, lang)) = with_state(|st| {
                 st.read_cfg_from_ui();
-                (st.hwnd, st.cfg.home_dir.clone())
+                (st.hwnd, st.cfg.home_dir.clone(), st.cfg.language)
             }) else {
                 return;
             };
@@ -1578,12 +1920,24 @@ fn handle_command(id: u16, code: u16) {
             if !home.is_empty() {
                 extra.push(("VICTORY_HOME", home));
             }
-            spawn_victory_tool(hwnd, &["get-fsr"], &extra, "下载 AMD FSR 3 SDK");
+            spawn_victory_tool(
+                hwnd,
+                &["get-fsr"],
+                &extra,
+                tr(lang, "下载 AMD FSR 3 SDK", "Download AMD FSR 3 SDK"),
+                lang,
+            );
             return;
         }
         ID_BTN_GET_D3D12 if code == BN_CLICKED => {
-            let Some(hwnd) = with_state(|st| st.hwnd) else { return };
-            spawn_victory_tool(hwnd, &["get-d3d12"], &[], "下载 D3D12 Agility SDK");
+            let Some((hwnd, lang)) = with_state(|st| (st.hwnd, st.cfg.language)) else { return };
+            spawn_victory_tool(
+                hwnd,
+                &["get-d3d12"],
+                &[],
+                tr(lang, "下载 D3D12 Agility SDK", "Download D3D12 Agility SDK"),
+                lang,
+            );
             return;
         }
         ID_BTN_PRELOAD if code == BN_CLICKED => {
@@ -1593,10 +1947,11 @@ fn handle_command(id: u16, code: u16) {
             }) else {
                 return;
             };
+            let lang = cfg.language;
             let exe = match cfg.validate_for_launch() {
                 Ok(p) => p,
                 Err(e) => {
-                    msg_box(hwnd, "无法预热", &format!("{e:#}"), wm::MB_OK | wm::MB_ICONWARNING);
+                    msg_box(hwnd, tr(lang, "无法预热", "Cannot Preload"), &format!("{e:#}"), wm::MB_OK | wm::MB_ICONWARNING);
                     return;
                 }
             };
@@ -1625,7 +1980,7 @@ fn handle_command(id: u16, code: u16) {
             }
             cmd.creation_flags(CREATE_NEW_CONSOLE);
             if let Err(e) = cmd.spawn() {
-                msg_box(hwnd, "启动预热失败", &format!("{e}"), wm::MB_OK | wm::MB_ICONERROR);
+                msg_box(hwnd, tr(lang, "启动预热失败", "Preload Launch Failed"), &format!("{e}"), wm::MB_OK | wm::MB_ICONERROR);
             }
             return;
         }
@@ -1652,25 +2007,30 @@ fn handle_command(id: u16, code: u16) {
             return;
         }
         ID_BTN_SAVE if code == BN_CLICKED => {
-            let Some((hwnd, path, res)) = with_state(|st| {
+            let Some((hwnd, lang, path, res)) = with_state(|st| {
                 st.read_cfg_from_ui();
                 st.refresh_dynamic_views();
                 let res = st.cfg.save(&st.config_path);
-                (st.hwnd, st.config_path.clone(), res)
+                (st.hwnd, st.cfg.language, st.config_path.clone(), res)
             }) else {
                 return;
             };
             match res {
                 Ok(()) => {
+                    let body = if lang.is_en() {
+                        format!("Configuration saved to:\n{}", path.display())
+                    } else {
+                        format!("配置已保存至：\n{}", path.display())
+                    };
                     msg_box(
                         hwnd,
-                        "保存成功",
-                        &format!("配置已保存至：\n{}", path.display()),
+                        tr(lang, "保存成功", "Config Saved"),
+                        &body,
                         wm::MB_OK | wm::MB_ICONINFORMATION,
                     );
                 }
                 Err(e) => {
-                    msg_box(hwnd, "保存配置失败", &format!("{e:#}"), wm::MB_OK | wm::MB_ICONERROR);
+                    msg_box(hwnd, tr(lang, "保存配置失败", "Save Config Failed"), &format!("{e:#}"), wm::MB_OK | wm::MB_ICONERROR);
                 }
             }
             return;
@@ -1687,9 +2047,10 @@ fn handle_command(id: u16, code: u16) {
             return;
         }
         ID_ENV_ADD if code == BN_CLICKED => {
-            let Some((hwnd, k, v)) = with_state(|st| {
+            let Some((hwnd, lang, k, v)) = with_state(|st| {
                 (
                     st.hwnd,
+                    st.cfg.language,
                     get_text(get_ctrl(st.hwnd, ID_ENV_KEY)).trim().to_owned(),
                     get_text(get_ctrl(st.hwnd, ID_ENV_VAL)).trim().to_owned(),
                 )
@@ -1697,7 +2058,16 @@ fn handle_command(id: u16, code: u16) {
                 return;
             };
             if k.is_empty() {
-                msg_box(hwnd, "提示", "请输入环境变量名（例如 VICTORY_LOG）", wm::MB_OK | wm::MB_ICONINFORMATION);
+                msg_box(
+                    hwnd,
+                    tr(lang, "提示", "Notice"),
+                    tr(
+                        lang,
+                        "请输入环境变量名（例如 VICTORY_LOG）",
+                        "Please enter an environment variable name (e.g. VICTORY_LOG).",
+                    ),
+                    wm::MB_OK | wm::MB_ICONINFORMATION,
+                );
                 return;
             }
             let _ = with_state(|st| {
@@ -1735,11 +2105,13 @@ fn handle_command(id: u16, code: u16) {
 
     let _ = with_state(|st| match id {
         ID_BTN_RESET if code == BN_CLICKED => {
+            let keep_lang = st.cfg.language;
             let keep_exe = st.cfg.game_exe.clone();
             let keep_cache = st.cfg.cache_dir.clone();
             let keep_data = st.cfg.data_dir.clone();
             let keep_home = st.cfg.home_dir.clone();
             st.cfg = LauncherConfig::default();
+            st.cfg.language = keep_lang;
             st.cfg.game_exe = keep_exe;
             st.cfg.cache_dir = keep_cache;
             st.cfg.data_dir = keep_data;
@@ -1808,21 +2180,49 @@ fn build_controls(st: &mut LauncherState) {
     let f = st.font_ui;
     let fb = st.font_bold;
     let fm = st.font_mono;
+    let i18n = &mut st.i18n_ctrls;
 
-    // Top status & live summary bar
-    st.status_label = create_child(h, "STATIC", "", SS_LEFT, 0, 16, 10, 908, 18, 0, f, d);
-    st.summary_label = create_child(h, "STATIC", "", SS_LEFT, 0, 16, 28, 908, 18, 0, fb, d);
+    let mut mk = |class: &str,
+                  zh: &'static str,
+                  en: &'static str,
+                  style: u32,
+                  ex_style: u32,
+                  x: i32,
+                  y: i32,
+                  w: i32,
+                  ht: i32,
+                  id: u16,
+                  font: HFONT|
+     -> HWND {
+        let initial = escape_amp(zh);
+        let ctrl = create_child(h, class, &initial, style, ex_style, x, y, w, ht, id, font, d);
+        if !zh.is_empty() || !en.is_empty() {
+            i18n.push((ctrl, zh, en));
+        }
+        ctrl
+    };
 
-    // TabControl
+    // Top status & live summary bar + right-aligned bilingual toggle button
+    st.status_label = create_child(h, "STATIC", "", SS_LEFT, 0, 16, 10, 780, 18, 0, f, d);
+    st.summary_label = create_child(h, "STATIC", "", SS_LEFT, 0, 16, 28, 780, 18, 0, fb, d);
+    mk(
+        "BUTTON",
+        "中文 / EN",
+        "EN / 中文",
+        BS_PUSHBUTTON | wm::WS_TABSTOP,
+        0,
+        804,
+        10,
+        124,
+        30,
+        ID_BTN_LANG,
+        fb,
+    );
+
+    // TabControl (titles populated by `apply_language`)
     st.tab = create_child(h, "SysTabControl32", "", wm::WS_CLIPSIBLINGS, 0, 12, 50, 916, 562, ID_TAB, f, d);
-    let tab_titles = [
-        "1. 游戏路径与目录",
-        "2. 画质 / DLSS / 帧生成 / 光追",
-        "3. 性能统计 HUD（实时预览）",
-        "4. 高级配置与自定义 ENV",
-    ];
-    for (idx, title) in tab_titles.iter().enumerate() {
-        let mut w = wide(title);
+    for idx in 0..4 {
+        let mut w = wide("");
         let item = TcItemW {
             mask: TCIF_TEXT,
             state: 0,
@@ -1840,178 +2240,418 @@ fn build_controls(st: &mut LauncherState) {
 
     // ---- Page 0: Game Paths & System ----
     let p0 = &mut st.pages[0];
-    p0.push(create_child(h, "BUTTON", "路径设置（所有缓存与存档均自动隔离在仓库外）", BS_GROUPBOX, 0, 26, 90, 888, 206, 0, fb, d));
+    p0.push(mk(
+        "BUTTON",
+        "路径设置（所有缓存与存档均自动隔离在仓库外）",
+        "Path Settings (Caches & Saves Stay Isolated Outside Repo)",
+        BS_GROUPBOX,
+        0,
+        26,
+        90,
+        888,
+        206,
+        0,
+        fb,
+    ));
 
-    p0.push(create_child(h, "STATIC", "游戏可执行文件：", SS_LEFT, 0, 42, 122, 130, 20, 0, f, d));
+    p0.push(mk("STATIC", "游戏可执行文件：", "Title Executable:", SS_LEFT, 0, 42, 122, 130, 20, 0, f));
     p0.push(create_child(h, "EDIT", "", wm::WS_TABSTOP | ES_AUTOHSCROLL, wm::WS_EX_CLIENTEDGE, 174, 118, 616, 24, ID_GAME_EXE, fm, d));
-    p0.push(create_child(h, "BUTTON", "浏览文件...", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 798, 117, 100, 26, ID_BROWSE_EXE, f, d));
+    p0.push(mk("BUTTON", "浏览文件...", "Browse...", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 798, 117, 100, 26, ID_BROWSE_EXE, f));
 
-    p0.push(create_child(h, "STATIC", "缓存目录 (Cache)：", SS_LEFT, 0, 42, 158, 130, 20, 0, f, d));
+    p0.push(mk("STATIC", "缓存目录 (Cache)：", "Cache Directory:", SS_LEFT, 0, 42, 158, 130, 20, 0, f));
     p0.push(create_child(h, "EDIT", "", wm::WS_TABSTOP | ES_AUTOHSCROLL, wm::WS_EX_CLIENTEDGE, 174, 154, 520, 24, ID_CACHE_DIR, fm, d));
-    p0.push(create_child(h, "BUTTON", "浏览...", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 702, 153, 88, 26, ID_BROWSE_CACHE, f, d));
-    p0.push(create_child(h, "BUTTON", "清理缓存", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 798, 153, 100, 26, ID_CLEAR_CACHE, f, d));
+    p0.push(mk("BUTTON", "浏览...", "Browse...", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 702, 153, 88, 26, ID_BROWSE_CACHE, f));
+    p0.push(mk("BUTTON", "清理缓存", "Clear Cache", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 798, 153, 100, 26, ID_CLEAR_CACHE, f));
 
-    p0.push(create_child(h, "STATIC", "数据与存档目录：", SS_LEFT, 0, 42, 194, 130, 20, 0, f, d));
+    p0.push(mk("STATIC", "数据与存档目录：", "Save / Data Dir:", SS_LEFT, 0, 42, 194, 130, 20, 0, f));
     p0.push(create_child(h, "EDIT", "", wm::WS_TABSTOP | ES_AUTOHSCROLL, wm::WS_EX_CLIENTEDGE, 174, 190, 616, 24, ID_DATA_DIR, fm, d));
-    p0.push(create_child(h, "BUTTON", "浏览目录...", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 798, 189, 100, 26, ID_BROWSE_DATA, f, d));
+    p0.push(mk("BUTTON", "浏览目录...", "Browse...", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 798, 189, 100, 26, ID_BROWSE_DATA, f));
 
-    p0.push(create_child(h, "STATIC", "VICTORY_HOME：", SS_LEFT, 0, 42, 230, 130, 20, 0, f, d));
+    p0.push(mk("STATIC", "VICTORY_HOME：", "VICTORY_HOME:", SS_LEFT, 0, 42, 230, 130, 20, 0, f));
     p0.push(create_child(h, "EDIT", "", wm::WS_TABSTOP | ES_AUTOHSCROLL, wm::WS_EX_CLIENTEDGE, 174, 226, 616, 24, ID_HOME_DIR, fm, d));
-    p0.push(create_child(h, "BUTTON", "浏览目录...", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 798, 225, 100, 26, ID_BROWSE_HOME, f, d));
+    p0.push(mk("BUTTON", "浏览目录...", "Browse...", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 798, 225, 100, 26, ID_BROWSE_HOME, f));
 
-    p0.push(create_child(h, "STATIC", "提示：数据/存档目录独立于缓存目录，清理着色器缓存不会丢失存档。", SS_LEFT, 0, 42, 262, 840, 20, 0, f, d));
+    p0.push(mk(
+        "STATIC",
+        "提示：数据/存档目录独立于缓存目录，清理着色器缓存不会丢失存档。",
+        "Tip: Save/data directory is separate from cache; clearing shader caches never deletes saves.",
+        SS_LEFT,
+        0,
+        42,
+        262,
+        840,
+        20,
+        0,
+        f,
+    ));
 
     // Left bottom group: Console & GPU
-    p0.push(create_child(h, "BUTTON", "主机型号与显示", BS_GROUPBOX, 0, 26, 312, 434, 276, 0, fb, d));
-    p0.push(create_child(h, "STATIC", "主机模式：", SS_LEFT, 0, 44, 348, 90, 20, 0, f, d));
-    let cb_console = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 140, 344, 300, 160, ID_CONSOLE, f, d);
-    fill_combo(cb_console, &CONSOLE_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p0.push(cb_console);
+    p0.push(mk("BUTTON", "主机型号与显示", "Console & Display", BS_GROUPBOX, 0, 26, 312, 434, 276, 0, fb));
+    p0.push(mk("STATIC", "主机模式：", "Console:", SS_LEFT, 0, 44, 348, 90, 20, 0, f));
+    p0.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 140, 344, 300, 160, ID_CONSOLE, f, d));
 
-    p0.push(create_child(h, "STATIC", "运行显卡：", SS_LEFT, 0, 44, 390, 90, 20, 0, f, d));
-    let cb_gpu = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 140, 386, 300, 180, ID_ADAPTER, f, d);
-    let gpu_labels: Vec<&str> = st.adapters.iter().map(|(_, l)| l.as_str()).collect();
-    fill_combo(cb_gpu, &gpu_labels);
-    p0.push(cb_gpu);
+    p0.push(mk("STATIC", "运行显卡：", "GPU Adapter:", SS_LEFT, 0, 44, 390, 90, 20, 0, f));
+    p0.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 140, 386, 300, 180, ID_ADAPTER, f, d));
 
-    p0.push(create_child(h, "BUTTON", "无边框全屏运行 (VICTORY_FULLSCREEN=1)", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 434, 390, 24, ID_FULLSCREEN, f, d));
+    p0.push(mk(
+        "BUTTON",
+        "无边框全屏运行 (VICTORY_FULLSCREEN=1)",
+        "Borderless Fullscreen (VICTORY_FULLSCREEN=1)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        434,
+        390,
+        24,
+        ID_FULLSCREEN,
+        f,
+    ));
 
     // Right bottom group: Controls
-    p0.push(create_child(h, "BUTTON", "输入与控制", BS_GROUPBOX, 0, 476, 312, 438, 276, 0, fb, d));
-    p0.push(create_child(h, "STATIC", "控制器模式：", SS_LEFT, 0, 494, 348, 96, 20, 0, f, d));
-    let cb_ctrl = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 594, 344, 300, 160, ID_CONTROLS, f, d);
-    fill_combo(cb_ctrl, &CONTROLS_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p0.push(cb_ctrl);
+    p0.push(mk("BUTTON", "输入与控制", "Input & Controls", BS_GROUPBOX, 0, 476, 312, 438, 276, 0, fb));
+    p0.push(mk("STATIC", "控制器模式：", "Controller:", SS_LEFT, 0, 494, 348, 96, 20, 0, f));
+    p0.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 594, 344, 300, 160, ID_CONTROLS, f, d));
 
-    p0.push(create_child(h, "BUTTON", "启用键盘与鼠标游玩 (VICTORY_MNK=1)", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 494, 392, 390, 24, ID_MNK, f, d));
-    p0.push(create_child(h, "BUTTON", "游戏窗口强制英文输入法 (防止中文输入法拦截按键)", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 494, 428, 400, 24, ID_IME_EN, f, d));
-    p0.push(create_child(h, "BUTTON", "窗口内自动捕获隐藏鼠标 (VICTORY_MOUSE_CAPTURE)", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 494, 464, 410, 24, ID_MOUSE_CAP, f, d));
+    p0.push(mk(
+        "BUTTON",
+        "启用键盘与鼠标游玩 (VICTORY_MNK=1)",
+        "Enable Mouse & Keyboard (VICTORY_MNK=1)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        494,
+        392,
+        390,
+        24,
+        ID_MNK,
+        f,
+    ));
+    p0.push(mk(
+        "BUTTON",
+        "游戏窗口强制英文输入法 (防止中文输入法拦截按键)",
+        "Force English IME (Prevent IME Key Intercept)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        494,
+        428,
+        406,
+        24,
+        ID_IME_EN,
+        f,
+    ));
+    p0.push(mk(
+        "BUTTON",
+        "窗口内自动捕获隐藏鼠标 (VICTORY_MOUSE_CAPTURE)",
+        "Auto-Capture & Hide Cursor (VICTORY_MOUSE_CAPTURE)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        494,
+        464,
+        410,
+        24,
+        ID_MOUSE_CAP,
+        f,
+    ));
 
     // ---- Page 1: Resolution / DLSS / Frame Generation / Ray Tracing ----
     let p1 = &mut st.pages[1];
 
     // Top-left: Resolution & FPS cap
-    p1.push(create_child(h, "BUTTON", "分辨率与帧率", BS_GROUPBOX, 0, 26, 90, 434, 232, 0, fb, d));
-    p1.push(create_child(h, "STATIC", "输出分辨率：", SS_LEFT, 0, 44, 124, 96, 20, 0, f, d));
-    let cb_res = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 144, 120, 296, 180, ID_RES_PRESET, f, d);
-    fill_combo(cb_res, &RES_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p1.push(cb_res);
+    p1.push(mk("BUTTON", "分辨率与帧率", "Resolution & Frame Rate", BS_GROUPBOX, 0, 26, 90, 434, 232, 0, fb));
+    p1.push(mk("STATIC", "输出分辨率：", "Output Res:", SS_LEFT, 0, 44, 124, 96, 20, 0, f));
+    p1.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 144, 120, 296, 180, ID_RES_PRESET, f, d));
 
-    p1.push(create_child(h, "STATIC", "自定义宽×高：", SS_LEFT, 0, 44, 164, 96, 20, 0, f, d));
+    p1.push(mk("STATIC", "自定义宽×高：", "Custom Size:", SS_LEFT, 0, 44, 164, 96, 20, 0, f));
     p1.push(create_child(h, "EDIT", "2560", wm::WS_TABSTOP | ES_AUTOHSCROLL, wm::WS_EX_CLIENTEDGE, 144, 160, 126, 24, ID_CUSTOM_W, fm, d));
     p1.push(create_child(h, "STATIC", "×", SS_RIGHT, 0, 274, 164, 16, 20, 0, f, d));
     p1.push(create_child(h, "EDIT", "1440", wm::WS_TABSTOP | ES_AUTOHSCROLL, wm::WS_EX_CLIENTEDGE, 298, 160, 142, 24, ID_CUSTOM_H, fm, d));
 
-    p1.push(create_child(h, "STATIC", "帧率上限：", SS_LEFT, 0, 44, 204, 96, 20, 0, f, d));
-    let cb_fps = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 144, 200, 296, 180, ID_FPS_CAP, f, d);
-    fill_combo(cb_fps, &FPS_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p1.push(cb_fps);
+    p1.push(mk("STATIC", "帧率上限：", "FPS Cap:", SS_LEFT, 0, 44, 204, 96, 20, 0, f));
+    p1.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 144, 200, 296, 180, ID_FPS_CAP, f, d));
 
     p1.push(create_child(h, "STATIC", "", SS_LEFT, 0, 44, 248, 396, 48, ID_RENDER_RES_LABEL, fb, d));
 
     // Top-right: DLSS
-    p1.push(create_child(h, "BUTTON", "NVIDIA DLSS 超分辨率", BS_GROUPBOX, 0, 476, 90, 438, 232, 0, fb, d));
-    p1.push(create_child(h, "STATIC", "DLSS 模式：", SS_LEFT, 0, 494, 124, 96, 20, 0, f, d));
-    let cb_dlss = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 594, 120, 300, 200, ID_DLSS_MODE, f, d);
-    fill_combo(cb_dlss, &DLSS_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p1.push(cb_dlss);
+    p1.push(mk("BUTTON", "NVIDIA DLSS 超分辨率", "NVIDIA DLSS Super Resolution", BS_GROUPBOX, 0, 476, 90, 438, 232, 0, fb));
+    p1.push(mk("STATIC", "DLSS 模式：", "DLSS Mode:", SS_LEFT, 0, 494, 124, 96, 20, 0, f));
+    p1.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 594, 120, 300, 200, ID_DLSS_MODE, f, d));
 
-    p1.push(create_child(h, "STATIC", "DLSS 模型：", SS_LEFT, 0, 494, 166, 96, 20, 0, f, d));
-    let cb_dlss_p = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 594, 162, 300, 200, ID_DLSS_PRESET, f, d);
-    fill_combo(cb_dlss_p, &DLSS_PRESET_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p1.push(cb_dlss_p);
+    p1.push(mk("STATIC", "DLSS 模型：", "DLSS Model:", SS_LEFT, 0, 494, 166, 96, 20, 0, f));
+    p1.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 594, 162, 300, 200, ID_DLSS_PRESET, f, d));
 
-    p1.push(create_child(h, "BUTTON", "下载 / 更新 NVIDIA DLSS SDK", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 494, 212, 240, 28, ID_GET_DLSS, f, d));
-    p1.push(create_child(h, "STATIC", "提示：关闭 DLSS 即纯原生分辨率渲染；开启后 HUD 自动显示内部渲染分辨率。", SS_LEFT, 0, 494, 254, 400, 40, 0, f, d));
+    p1.push(mk("BUTTON", "下载 / 更新 NVIDIA DLSS SDK", "Get / Update NVIDIA DLSS SDK", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 494, 212, 268, 28, ID_GET_DLSS, f));
+    p1.push(mk(
+        "STATIC",
+        "提示：关闭 DLSS 即纯原生分辨率渲染；4K + DLAA 自动扩容 RT 堆并按需提交内存。",
+        "Tip: DLSS Off renders natively; 4K + DLAA auto-expands the RT heap with on-demand commit.",
+        SS_LEFT,
+        0,
+        494,
+        254,
+        400,
+        40,
+        0,
+        f,
+    ));
 
     // Bottom-left: Frame Generation
-    p1.push(create_child(h, "BUTTON", "帧生成 (Frame Generation)", BS_GROUPBOX, 0, 26, 336, 434, 254, 0, fb, d));
-    p1.push(create_child(h, "STATIC", "帧生成倍率：", SS_LEFT, 0, 44, 370, 96, 20, 0, f, d));
-    let cb_fg = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 144, 366, 296, 200, ID_FG_MULT, f, d);
-    fill_combo(cb_fg, &FG_MULT_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p1.push(cb_fg);
+    p1.push(mk("BUTTON", "帧生成 (Frame Generation)", "Frame Generation", BS_GROUPBOX, 0, 26, 336, 434, 254, 0, fb));
+    p1.push(mk("STATIC", "帧生成倍率：", "Multiplier:", SS_LEFT, 0, 44, 370, 96, 20, 0, f));
+    p1.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 144, 366, 296, 200, ID_FG_MULT, f, d));
 
-    p1.push(create_child(h, "STATIC", "帧生成后端：", SS_LEFT, 0, 44, 412, 96, 20, 0, f, d));
-    let cb_fgt = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 144, 408, 296, 180, ID_FG_TYPE, f, d);
-    fill_combo(cb_fgt, &FG_TYPE_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p1.push(cb_fgt);
+    p1.push(mk("STATIC", "帧生成后端：", "Backend:", SS_LEFT, 0, 44, 412, 96, 20, 0, f));
+    p1.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 144, 408, 296, 180, ID_FG_TYPE, f, d));
 
-    p1.push(create_child(h, "BUTTON", "过场动画期间暂停帧生成 (VICTORY_MOVIE_GATE)", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 454, 390, 24, ID_MOVIE_GATE, f, d));
-    p1.push(create_child(h, "BUTTON", "启用 MFG Unlocker（RTX 20/30 第三方 Mod）", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 488, 390, 24, ID_MFG_UNLOCK, f, d));
-    p1.push(create_child(h, "BUTTON", "下载 / 更新 AMD FSR 3 SDK", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 44, 530, 220, 28, ID_GET_FSR, f, d));
+    p1.push(mk(
+        "BUTTON",
+        "过场动画期间暂停帧生成 (VICTORY_MOVIE_GATE)",
+        "Pause FG During Movies (VICTORY_MOVIE_GATE)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        454,
+        396,
+        24,
+        ID_MOVIE_GATE,
+        f,
+    ));
+    p1.push(mk(
+        "BUTTON",
+        "启用 MFG Unlocker（RTX 20/30 第三方 Mod）",
+        "Enable MFG Unlocker (RTX 20/30 Third-Party Mod)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        488,
+        396,
+        24,
+        ID_MFG_UNLOCK,
+        f,
+    ));
+    p1.push(mk("BUTTON", "下载 / 更新 AMD FSR 3 SDK", "Get / Update AMD FSR 3 SDK", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 44, 530, 258, 28, ID_GET_FSR, f));
 
     // Bottom-right: Ray Tracing & Lighting
-    p1.push(create_child(h, "BUTTON", "光线追踪与光照", BS_GROUPBOX, 0, 476, 336, 438, 254, 0, fb, d));
-    p1.push(create_child(h, "STATIC", "光追模式：", SS_LEFT, 0, 494, 370, 96, 20, 0, f, d));
-    let cb_rt = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 594, 366, 300, 160, ID_RT_MODE, f, d);
-    fill_combo(cb_rt, &RT_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p1.push(cb_rt);
+    p1.push(mk("BUTTON", "光线追踪与光照", "Ray Tracing & Lighting", BS_GROUPBOX, 0, 476, 336, 438, 254, 0, fb));
+    p1.push(mk("STATIC", "光追模式：", "RT Mode:", SS_LEFT, 0, 494, 370, 96, 20, 0, f));
+    p1.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 594, 366, 300, 160, ID_RT_MODE, f, d));
 
-    p1.push(create_child(
-        h,
+    p1.push(mk(
         "STATIC",
         "内置默认项（无需手动勾选）：\n\
          • 水体深度光照与 NaN / Inf 防黑块清理已默认直接应用；\n\
          • 硬件 / 软件光追开启时自动使用游戏原生光追光照；\n\
          • 关闭光追时自动启用推荐环境光估算（0.8 / 空气雾上限 1.5）；\n\
-         • 多线程录制、提交拆分、ReBAR 直传、窄屏障与页池等引擎加速均已内置默认开启，如需微调请前往「4. 高级配置与自定义 ENV」。",
+         • 多线程录制、提交拆分、ReBAR 直传、稀疏物理页与按需 WC 堆均已内置默认开启，如需微调请前往「4. 高级配置与自定义 ENV」。",
+        "Built-in defaults (auto-enabled):\n\
+         • Water depth lighting & NaN/Inf blotch scrub enabled;\n\
+         • Native title RT lighting used when HW/SW RT is on;\n\
+         • Ambient lighting (0.8 / fog 1.5) engages when RT is off;\n\
+         • Thin lists, submit split, ReBAR, sparse pages & on-demand WC heap are on; override in Tab 4.",
         SS_LEFT,
         0,
         494,
-        414,
+        410,
         400,
-        158,
+        166,
         0,
         f,
-        d,
     ));
 
     // ---- Page 2: Performance HUD + Live 1:1 WYSIWYG Preview ----
     let p2 = &mut st.pages[2];
-    p2.push(create_child(h, "BUTTON", "性能统计 HUD 配置（游戏内按 F3 一键显隐）", BS_GROUPBOX, 0, 26, 90, 344, 502, 0, fb, d));
-    p2.push(create_child(h, "BUTTON", "启动时默认显示性能 HUD（游戏内 F3 切换）", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 124, 310, 24, ID_HUD_ENABLE, fb, d));
+    p2.push(mk(
+        "BUTTON",
+        "性能统计 HUD 配置（游戏内按 F3 一键显隐）",
+        "Performance HUD (Press F3 In-Game to Toggle)",
+        BS_GROUPBOX,
+        0,
+        26,
+        90,
+        344,
+        502,
+        0,
+        fb,
+    ));
+    p2.push(mk(
+        "BUTTON",
+        "启动时默认显示性能 HUD（游戏内 F3 切换）",
+        "Show HUD on Startup (F3 Toggle)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        124,
+        314,
+        24,
+        ID_HUD_ENABLE,
+        fb,
+    ));
 
-    p2.push(create_child(h, "STATIC", "屏幕停靠位置：", SS_LEFT, 0, 44, 164, 108, 20, 0, f, d));
-    let cb_pos = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 156, 160, 198, 160, ID_HUD_POS, f, d);
-    fill_combo(cb_pos, &HUD_POS_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p2.push(cb_pos);
+    p2.push(mk("STATIC", "屏幕停靠位置：", "Anchor Corner:", SS_LEFT, 0, 44, 164, 108, 20, 0, f));
+    p2.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 156, 160, 198, 160, ID_HUD_POS, f, d));
 
-    p2.push(create_child(h, "STATIC", "CPU 核心视图：", SS_LEFT, 0, 44, 204, 108, 20, 0, f, d));
-    let cb_cpu = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 156, 200, 198, 160, ID_HUD_CPU_MODE, f, d);
-    fill_combo(cb_cpu, &HUD_CPU_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p2.push(cb_cpu);
+    p2.push(mk("STATIC", "CPU 核心视图：", "CPU Core View:", SS_LEFT, 0, 44, 204, 108, 20, 0, f));
+    p2.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 156, 200, 198, 160, ID_HUD_CPU_MODE, f, d));
 
-    p2.push(create_child(h, "STATIC", "显示的监测模块：", SS_LEFT, 0, 44, 250, 200, 20, 0, fb, d));
-    p2.push(create_child(h, "BUTTON", "当前帧率 (Base FPS) 与帧生成帧率 (FG FPS)", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 280, 310, 24, ID_HUD_FPS, f, d));
-    p2.push(create_child(h, "BUTTON", "光追 / DLSS / 帧生成特性状态徽章", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 314, 310, 24, ID_HUD_FEATURES, f, d));
-    p2.push(create_child(h, "BUTTON", "当前输出分辨率 与 DLSS 内部渲染分辨率", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 348, 310, 24, ID_HUD_RES, f, d));
-    p2.push(create_child(h, "BUTTON", "GPU 占用百分比与帧耗时 (ms)", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 382, 310, 24, ID_HUD_GPU, f, d));
-    p2.push(create_child(h, "BUTTON", "显存 (VRAM) 与系统内存 (RAM) 占用", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 416, 310, 24, ID_HUD_MEM, f, d));
-    p2.push(create_child(h, "BUTTON", "CPU 总占用与按核心实时负载分布", BS_AUTOCHECKBOX | wm::WS_TABSTOP, 0, 44, 450, 310, 24, ID_HUD_CPU, f, d));
-    p2.push(create_child(h, "STATIC", "说明：游戏内按 F3 可实时显隐性能 HUD（已移除旧版 F1/F2 调试菜单），右侧预览图与游戏内像素渲染完全一致。", SS_LEFT, 0, 44, 502, 310, 52, 0, f, d));
+    p2.push(mk("STATIC", "显示的监测模块：", "Visible Telemetry Modules:", SS_LEFT, 0, 44, 250, 240, 20, 0, fb));
+    p2.push(mk(
+        "BUTTON",
+        "当前帧率 (Base FPS) 与帧生成帧率 (FG FPS)",
+        "Base FPS & Frame-Gen Shown FPS",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        280,
+        314,
+        24,
+        ID_HUD_FPS,
+        f,
+    ));
+    p2.push(mk(
+        "BUTTON",
+        "光追 / DLSS / 帧生成特性状态徽章",
+        "RT / DLSS / Frame Gen Feature Badges",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        314,
+        314,
+        24,
+        ID_HUD_FEATURES,
+        f,
+    ));
+    p2.push(mk(
+        "BUTTON",
+        "当前输出分辨率 与 DLSS 内部渲染分辨率",
+        "Output & DLSS Internal Render Resolution",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        348,
+        314,
+        24,
+        ID_HUD_RES,
+        f,
+    ));
+    p2.push(mk(
+        "BUTTON",
+        "GPU 占用百分比与帧耗时 (ms)",
+        "GPU Utilisation % & Frame Time (ms)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        382,
+        314,
+        24,
+        ID_HUD_GPU,
+        f,
+    ));
+    p2.push(mk(
+        "BUTTON",
+        "显存 (VRAM)、真实内存与提交内存占用",
+        "VRAM, Real RAM & Commit Memory Usage",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        416,
+        314,
+        24,
+        ID_HUD_MEM,
+        f,
+    ));
+    p2.push(mk(
+        "BUTTON",
+        "CPU 耗时 (ms) 与按核心实时负载分布",
+        "CPU Frame Time (ms) & Per-Core Load Bars",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        450,
+        314,
+        24,
+        ID_HUD_CPU,
+        f,
+    ));
+    p2.push(mk(
+        "STATIC",
+        "说明：游戏内按 F3 可实时显隐性能 HUD（已移除旧版 F1/F2 调试菜单），右侧预览图与游戏内像素渲染完全一致。",
+        "Note: Press F3 in-game to toggle HUD live (legacy F1/F2 menus removed). Right preview matches in-game pixels 1:1.",
+        SS_LEFT,
+        0,
+        44,
+        494,
+        314,
+        76,
+        0,
+        f,
+    ));
 
     // Right side: Live 1:1 WYSIWYG HUD Preview Viewport
-    p2.push(create_child(h, "BUTTON", "性能统计 HUD 实时预览（随画面与勾选动态刷新）", BS_GROUPBOX, 0, 384, 90, 530, 502, 0, fb, d));
+    p2.push(mk(
+        "BUTTON",
+        "性能统计 HUD 实时预览（随画面与勾选动态刷新）",
+        "Performance HUD Live Preview (Updates Dynamically)",
+        BS_GROUPBOX,
+        0,
+        384,
+        90,
+        530,
+        502,
+        0,
+        fb,
+    ));
     st.preview_hwnd = create_child(h, "VictoryHudPreview", "", 0, 0, 398, 118, 502, 460, ID_HUD_PREVIEW, f, d);
     p2.push(st.preview_hwnd);
 
     // ---- Page 3: Advanced Run Mode & Custom ENV Editor + Live Preview ----
     let p3 = &mut st.pages[3];
-    p3.push(create_child(h, "BUTTON", "引擎运行模式（全部实测稳定加速与内存优化已内置默认启用）", BS_GROUPBOX, 0, 26, 90, 888, 72, 0, fb, d));
-    p3.push(create_child(h, "STATIC", "运行模式：", SS_LEFT, 0, 42, 122, 84, 20, 0, f, d));
-    let cb_mode = create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 128, 118, 488, 160, ID_RUN_MODE, f, d);
-    fill_combo(cb_mode, &RUN_MODE_OPTS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
-    p3.push(cb_mode);
-    p3.push(create_child(h, "STATIC", "日常保持默认即可；\n单项微调请在下方 ENV 添加。", SS_LEFT, 0, 632, 112, 266, 38, 0, f, d));
+    p3.push(mk(
+        "BUTTON",
+        "引擎运行模式（全部实测稳定加速与内存优化已内置默认启用）",
+        "Engine Run Mode (Proven Speed & Memory Optimisations Enabled by Default)",
+        BS_GROUPBOX,
+        0,
+        26,
+        90,
+        888,
+        72,
+        0,
+        fb,
+    ));
+    p3.push(mk("STATIC", "运行模式：", "Run Mode:", SS_LEFT, 0, 42, 122, 84, 20, 0, f));
+    p3.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 128, 118, 488, 160, ID_RUN_MODE, f, d));
+    p3.push(mk(
+        "STATIC",
+        "日常保持默认即可；\n单项微调请在下方 ENV 添加。",
+        "Keep Optimal for daily play;\nadd single overrides in ENV below.",
+        SS_LEFT,
+        0,
+        632,
+        112,
+        266,
+        38,
+        0,
+        f,
+    ));
 
-    p3.push(create_child(h, "BUTTON", "自定义环境变量覆写（最高优先级，可逐条启停）", BS_GROUPBOX, 0, 26, 170, 888, 218, 0, fb, d));
-    p3.push(create_child(h, "STATIC", "变量名：", SS_LEFT, 0, 42, 202, 60, 20, 0, f, d));
+    p3.push(mk(
+        "BUTTON",
+        "自定义环境变量覆写（最高优先级，可逐条启停）",
+        "Custom Environment Overrides (Highest Priority, Toggleable Per Entry)",
+        BS_GROUPBOX,
+        0,
+        26,
+        170,
+        888,
+        218,
+        0,
+        fb,
+    ));
+    p3.push(mk("STATIC", "变量名：", "Key:", SS_LEFT, 0, 42, 202, 60, 20, 0, f));
     p3.push(create_child(h, "EDIT", "", wm::WS_TABSTOP | ES_AUTOHSCROLL, wm::WS_EX_CLIENTEDGE, 104, 198, 280, 24, ID_ENV_KEY, fm, d));
-    p3.push(create_child(h, "STATIC", "值：", SS_LEFT, 0, 394, 202, 30, 20, 0, f, d));
+    p3.push(mk("STATIC", "值：", "Val:", SS_LEFT, 0, 394, 202, 30, 20, 0, f));
     p3.push(create_child(h, "EDIT", "", wm::WS_TABSTOP | ES_AUTOHSCROLL, wm::WS_EX_CLIENTEDGE, 426, 198, 166, 24, ID_ENV_VAL, fm, d));
-    p3.push(create_child(h, "BUTTON", "添加 / 更新", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 602, 197, 100, 26, ID_ENV_ADD, f, d));
-    p3.push(create_child(h, "BUTTON", "启停切换", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 710, 197, 94, 26, ID_ENV_TOGGLE, f, d));
-    p3.push(create_child(h, "BUTTON", "删除选中", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 812, 197, 86, 26, ID_ENV_DEL, f, d));
+    p3.push(mk("BUTTON", "添加 / 更新", "Add / Update", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 602, 197, 100, 26, ID_ENV_ADD, f));
+    p3.push(mk("BUTTON", "启停切换", "Toggle", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 710, 197, 94, 26, ID_ENV_TOGGLE, f));
+    p3.push(mk("BUTTON", "删除选中", "Remove", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 812, 197, 86, 26, ID_ENV_DEL, f));
 
     p3.push(create_child(
         h,
@@ -2028,7 +2668,19 @@ fn build_controls(st: &mut LauncherState) {
         d,
     ));
 
-    p3.push(create_child(h, "BUTTON", "最终生效环境变量实时预览（只读）", BS_GROUPBOX, 0, 26, 396, 888, 196, 0, fb, d));
+    p3.push(mk(
+        "BUTTON",
+        "最终生效环境变量实时预览（只读）",
+        "Effective Launch Environment Preview (Read-Only)",
+        BS_GROUPBOX,
+        0,
+        26,
+        396,
+        888,
+        196,
+        0,
+        fb,
+    ));
     p3.push(create_child(
         h,
         "EDIT",
@@ -2045,17 +2697,17 @@ fn build_controls(st: &mut LauncherState) {
     ));
 
     // ---- Persistent Footer Bar ----
-    create_child(h, "BUTTON", "预热着色器 (Preload)", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 16, 624, 152, 34, ID_BTN_PRELOAD, f, d);
-    create_child(h, "BUTTON", "下载 D3D12", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 176, 624, 108, 34, ID_BTN_GET_D3D12, f, d);
-    create_child(h, "BUTTON", "打开配置目录", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 292, 624, 114, 34, ID_BTN_OPEN_DIR, f, d);
-    create_child(h, "BUTTON", "恢复默认", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 414, 624, 92, 34, ID_BTN_RESET, f, d);
+    mk("BUTTON", "预热着色器 (Preload)", "Preload Shaders", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 16, 624, 152, 34, ID_BTN_PRELOAD, f);
+    mk("BUTTON", "下载 D3D12", "Get D3D12", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 176, 624, 108, 34, ID_BTN_GET_D3D12, f);
+    mk("BUTTON", "打开配置目录", "Open Data Dir", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 292, 624, 114, 34, ID_BTN_OPEN_DIR, f);
+    mk("BUTTON", "恢复默认", "Reset", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 414, 624, 92, 34, ID_BTN_RESET, f);
 
-    create_child(h, "BUTTON", "保存配置", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 648, 624, 116, 34, ID_BTN_SAVE, f, d);
-    create_child(h, "BUTTON", "▶ 启动游戏", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 774, 624, 154, 34, ID_BTN_LAUNCH, fb, d);
+    mk("BUTTON", "保存配置", "Save Config", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 648, 624, 116, 34, ID_BTN_SAVE, f);
+    mk("BUTTON", "▶ 启动游戏", "▶ Launch Game", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 774, 624, 154, 34, ID_BTN_LAUNCH, fb);
 }
 
 /// Opens the native Windows GUI launcher and runs its Win32 message loop.
-pub(crate) fn run() -> Result<()> {
+pub(crate) fn run(config_override: Option<PathBuf>) -> Result<()> {
     // SAFETY: enabling Per-Monitor V2 DPI awareness and STA COM once at GUI start.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2067,7 +2719,10 @@ pub(crate) fn run() -> Result<()> {
         InitCommonControlsEx(&icc);
     }
 
-    let config_path = LauncherConfig::default_path()?;
+    let config_path = match config_override {
+        Some(p) => p,
+        None => LauncherConfig::default_path()?,
+    };
     let mut cfg = LauncherConfig::load_or_default(&config_path);
     let program_dir = std::env::current_exe()
         .ok()
@@ -2080,7 +2735,15 @@ pub(crate) fn run() -> Result<()> {
         }
     }
 
-    let mut adapters = vec![(String::new(), "自动选择（主显示器 / 最大显存独显）".to_owned())];
+    let mut adapters = vec![(
+        String::new(),
+        tr(
+            cfg.language,
+            "自动选择（主显示器 / 最大显存独显）",
+            "Auto (Primary / Max-VRAM GPU)",
+        )
+        .to_owned(),
+    )];
     for (name, vram) in victory_hle::streamline::enumerate_adapters() {
         let gb = (vram + (512 << 20)) >> 30;
         adapters.push((name.clone(), format!("{name} ({gb} GB)")));
@@ -2124,7 +2787,11 @@ pub(crate) fn run() -> Result<()> {
         (hinstance, brush_bg, brush_card)
     };
 
-    let title = wide("VIctory Launcher — 原生启动器与性能 HUD 配置");
+    let title = wide(tr(
+        cfg.language,
+        "VIctory Launcher — 原生启动器与性能 HUD 配置",
+        "VIctory Launcher — Native Launcher & Performance HUD",
+    ));
     let style = wm::WS_OVERLAPPED | wm::WS_CAPTION | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX;
     // Create at initial size, then query true monitor DPI and centre cleanly.
     // SAFETY: creating our top-level launcher window with registered class.
@@ -2196,6 +2863,7 @@ pub(crate) fn run() -> Result<()> {
         summary_label: std::ptr::null_mut(),
         preview_hwnd: std::ptr::null_mut(),
         pages: Default::default(),
+        i18n_ctrls: Vec::new(),
         current_page: 0,
     };
     {
