@@ -270,3 +270,110 @@ fn snapshot_pool_cap_is_strict_including_oversized_buffers() {
         8
     );
 }
+
+/// Tier 1 (M3): a 64 MiB shadow with two 4 KiB declared GPU write ranges must
+/// allocate only 2 × 64 KiB = 128 KiB (saving 99.8% commit vs a full 64 MiB
+/// `Vec<u8>`) while merging GPU writes and concurrent CPU neighbor dword
+/// writes bit-identically to a dense snapshot.
+#[test]
+fn sparse_before_snapshot_allocates_only_touched_chunks_and_merges_exact_dwords() {
+    use super::{PIECE, SparseSnapshot, back_piece, merge_piece};
+
+    const WINDOW_LEN: usize = 64 << 20;
+    const BASE_ADDR: usize = 0x1_0000_2000; // intentionally non-64K-aligned start
+    let ranges: [(usize, usize); 2] = [(4096, 8192), (33_554_432, 33_558_528)];
+
+    let mut snap = SparseSnapshot::new(BASE_ADDR);
+    // Seed initial pre-submission bytes for each declared range (without
+    // allocating a 64 MiB dense buffer for the whole window).
+    let mut dense_before: Vec<(usize, Vec<u8>)> = Vec::new();
+    for &(from, to) in &ranges {
+        let len = to - from;
+        let orig: Vec<u8> = (0..len).map(|i| ((from + i).wrapping_mul(13) ^ 0xA5) as u8).collect();
+        let mut at = from;
+        while at < to {
+            let n = (PIECE - (BASE_ADDR + at) % PIECE).min(to - at);
+            let dst = snap.ensure_ptr_at(at);
+            // SAFETY: `dst` points into a 64 KiB `Chunk64K` with at least `n` bytes remaining.
+            unsafe {
+                std::ptr::copy_nonoverlapping(orig[at - from..at - from + n].as_ptr(), dst, n);
+            }
+            at += n;
+        }
+        dense_before.push((from, orig));
+    }
+
+    // Only the two 64 KiB chunks touched by `[4096, 8192)` and `[32 MiB, 32 MiB + 4 KiB)`
+    // are committed (`128 KiB` vs `64 MiB` = 99.8% memory saved).
+    assert_eq!(snap.allocated_bytes(), 2 * PIECE);
+    assert!(snap.allocated_bytes() * 500 < WINDOW_LEN);
+    // Untouched offset in the middle has no backing chunk allocated.
+    assert!(snap.slice_at(16 << 20, 64).is_none());
+
+    // Simulate concurrent GPU writes to target dwords and CPU title writes to
+    // adjacent dwords in both ranges; verify `back_piece` and `merge_piece`
+    // produce bit-identical results against the dense reference.
+    for (from, orig) in dense_before {
+        let len = orig.len();
+        let mut gpu_sparse = orig.clone();
+        let mut gpu_dense = orig.clone();
+        let mut title_sparse = orig.clone();
+        let mut title_dense = orig.clone();
+
+        // GPU writes dwords at offsets 16..20 and 2048..2052.
+        for off in [16usize, 2048] {
+            for b in 0..4 {
+                gpu_sparse[off + b] ^= 0x55;
+                gpu_dense[off + b] ^= 0x55;
+            }
+        }
+        // Title CPU concurrently writes adjacent dwords at offsets 20..24 and 2052..2056.
+        for off in [20usize, 2052] {
+            for b in 0..4 {
+                title_sparse[off + b] ^= 0xCC;
+                title_dense[off + b] ^= 0xCC;
+            }
+        }
+
+        // Compare `back_piece` (used by `copy_back_with`):
+        let old_sparse = snap.slice_at(from, len).expect("declared range must be backed");
+        let (mut s_title, mut s_mask, mut s_runs) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut d_title, mut d_mask, mut d_runs) = (Vec::new(), Vec::new(), Vec::new());
+        let res_s = back_piece(&mut gpu_sparse, old_sparse, &mut s_title, &mut s_mask, &mut s_runs, |first, dst| {
+            dst.copy_from_slice(&title_sparse[first..first + dst.len()]);
+            true
+        });
+        let res_d = back_piece(&mut gpu_dense, &orig, &mut d_title, &mut d_mask, &mut d_runs, |first, dst| {
+            dst.copy_from_slice(&title_dense[first..first + dst.len()]);
+            true
+        });
+        assert_eq!(res_s, res_d);
+        assert_eq!(s_title, d_title);
+        assert_eq!(s_mask, d_mask);
+        assert_eq!(s_runs, d_runs);
+        assert_eq!(gpu_sparse, gpu_dense);
+
+        // Compare `merge_piece` (used by `relay_merge`):
+        let mut dense_held = orig.clone();
+        let sparse_held = snap.slice_mut_at(from, len).expect("declared range must be backed");
+        assert_eq!(
+            merge_piece(&gpu_sparse, sparse_held, &mut title_sparse),
+            merge_piece(&gpu_dense, &mut dense_held, &mut title_dense)
+        );
+        assert_eq!(title_sparse, title_dense);
+        assert_eq!(sparse_held, dense_held.as_slice());
+        // Verify CPU neighbor dwords were preserved while GPU target dwords landed.
+        assert_eq!(&title_sparse[16..20], &gpu_sparse[16..20]);
+        assert_eq!(&title_sparse[20..24], &[orig[20] ^ 0xCC, orig[21] ^ 0xCC, orig[22] ^ 0xCC, orig[23] ^ 0xCC]);
+    }
+
+    // `write_existing` updates only allocated chunks without allocating new ones.
+    let patch = vec![0x77u8; 4096];
+    snap.write_existing(4096, &patch);
+    assert_eq!(snap.slice_at(4096, 4096).unwrap(), patch.as_slice());
+    snap.write_existing(16 << 20, &patch);
+    assert_eq!(snap.allocated_bytes(), 2 * PIECE);
+
+    drop(snap);
+    super::trim_snapshot_pool(0);
+}

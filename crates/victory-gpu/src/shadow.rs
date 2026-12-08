@@ -175,10 +175,10 @@ pub(crate) struct Shadow {
     /// lock.
     flights: Mutex<Flights>,
     /// The copy's bytes before the submission ran, for the ranges its
-    /// shaders write (`pending`), each at its offset in the copy: what the
-    /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
-    /// are set (and read).
-    before: Mutex<Option<Vec<u8>>>,
+    /// shaders write (`pending`), stored sparsely in title-aligned 64 KiB
+    /// chunks so small GPU writes inside large loose windows never commit a
+    /// full-window snapshot buffer.
+    before: Mutex<Option<SparseSnapshot>>,
     /// Held shared per 1 MiB stripe while pieces of the copy are landed
     /// (`crate::land`), and exclusively per touched stripe while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]) or
@@ -2027,47 +2027,83 @@ fn push_dirty_runs(dirty: &mut Vec<(usize, usize)>, runs: impl IntoIterator<Item
 #[path = "../tests/unit/shadow/relay_tests.rs"]
 mod relay_tests;
 
-/// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// One 64 KiB chunk of a [`SparseSnapshot`], aligned to a 64 KiB `PIECE` of
+/// title memory so every piece in `find_all` / `differing` / `copy_back_with` /
+/// `relay_merge` / `land_back` / `merge_page_under_writes` lives contiguously
+/// inside a single heap allocation with zero boundary straddling.
+type Chunk64K = Box<[u8; PIECE]>;
 
-/// An empty buffer with room for `n` bytes, from the pool if it has one
-/// of about that size: a small copy's snapshot took the 174 MB buffer kept
-/// for the big heap's, which then got another, until eight of them were
-/// reserved (1.4 GB in run 24).
-fn pooled(n: usize) -> Vec<u8> {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
+/// Bounded pool of reusable 64 KiB snapshot chunks (already faulted pages,
+/// capped at 64 MiB normally or 16 MiB under host memory pressure).
+static CHUNK_POOL: Mutex<Vec<Chunk64K>> = Mutex::new(Vec::new());
+
+fn alloc_chunk64k() -> Chunk64K {
+    if let Some(chunk) = CHUNK_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        return chunk;
+    }
+    vec![0u8; PIECE]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!())
+}
+
+fn snapshot_pool_cap_bytes() -> usize {
+    const DEFAULT_CAP: usize = 64 << 20;
+    const PRESSURED_CAP: usize = 16 << 20;
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let explicit_cap = *CAP.get_or_init(|| {
+        std::env::var("VICTORY_LOWSPEC_SNAPSHOT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|mb| mb.min(512) << 20)
+    });
+    let pressured = crate::residency::pressured();
+    match (explicit_cap, pressured) {
+        (Some(c), true) => c.min(PRESSURED_CAP),
+        (Some(c), false) => c,
+        (None, true) => PRESSURED_CAP,
+        (None, false) => DEFAULT_CAP,
+    }
+}
+
+/// Returns 64 KiB snapshot chunks to the bounded pool, dropping any excess
+/// outside `CHUNK_POOL`'s lock so kernel frees never stall other threads.
+fn give_back_chunks(chunks: impl IntoIterator<Item = Chunk64K>) {
+    let max_chunks = snapshot_pool_cap_bytes() / PIECE;
+    let mut gone = Vec::new();
+    {
+        let mut pool = CHUNK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        for chunk in chunks {
+            if pool.len() < max_chunks {
+                pool.push(chunk);
+            } else {
+                gone.push(chunk);
+            }
+        }
+        if pool.len() > max_chunks {
+            gone.extend(pool.drain(max_chunks..));
+        }
+    }
+    drop(gone);
+}
+
+/// Shrinks [`CHUNK_POOL`] to at most `cap_bytes`, dropping evicted 64 KiB
+/// chunks outside the lock. Called by host memory-watermark sweeps.
+pub(crate) fn trim_snapshot_pool(cap_bytes: usize) {
+    let max_chunks = cap_bytes / PIECE;
+    let gone = {
+        let mut pool = CHUNK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() > max_chunks {
+            pool.split_off(max_chunks)
+        } else {
+            Vec::new()
+        }
     };
-    v.clear();
-    v
+    drop(gone);
 }
 
-/// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
-/// before).
-///
-/// A frame gives some 330 ranges of copies in the PC's memory to shaders, and
-/// most are of copies of their own; with two or three frames in the air eight
-/// buffers were the eight largest, and every other snapshot was memory fresh
-/// from the kernel and given back to it: 11 % of the submitting thread in the
-/// opening (profile cpu-1: `NtAllocateVirtualMemory` under
-/// [`Shadow::writing`]), and the page faults of filling it.
-fn snapshots_kept() -> usize {
-    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64))
-}
-
-/// Pure retention count for [`give_back`]: keeps buffers (in descending
-/// capacity order) up to `max_count` and strictly within `cap_bytes` total —
-/// never retaining an oversized single buffer that exceeds `cap_bytes`.
+/// Pure retention count helper retained for unit-test coverage of strict pool caps.
+#[cfg(test)]
 fn snapshot_pool_keep_count(capacities_desc: impl IntoIterator<Item = usize>, max_count: usize, cap_bytes: usize) -> usize {
     let (mut kept, mut total) = (0usize, 0usize);
     for cap in capacities_desc.into_iter().take(max_count) {
@@ -2080,44 +2116,79 @@ fn snapshot_pool_keep_count(capacities_desc: impl IntoIterator<Item = usize>, ma
     kept
 }
 
-/// Returns a snapshot buffer to the pool: bounded strictly at 64 MiB total and
-/// `snapshots_kept()` buffers (default 64; drops to 16 MiB / 8 buffers under
-/// host memory pressure). Evicted buffers are dropped outside `POOL`'s lock.
-fn give_back(v: Vec<u8>) {
-    const DEFAULT_CAP: usize = 64 << 20;
-    const PRESSURED_CAP: usize = 16 << 20;
-    const PRESSURED_MAX_COUNT: usize = 8;
-    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let explicit_cap = *CAP.get_or_init(|| {
-        std::env::var("VICTORY_LOWSPEC_SNAPSHOT_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(|mb| mb.min(512) << 20)
-    });
-    let pressured = crate::residency::pressured();
-    let cap_bytes = match (explicit_cap, pressured) {
-        (Some(c), true) => c.min(PRESSURED_CAP),
-        (Some(c), false) => c,
-        (None, true) => PRESSURED_CAP,
-        (None, false) => DEFAULT_CAP,
-    };
-    let max_count = if pressured {
-        snapshots_kept().min(PRESSURED_MAX_COUNT)
-    } else {
-        snapshots_kept()
-    };
-    if v.capacity() > cap_bytes || max_count == 0 {
-        drop(v);
-        return;
+/// Sparse 64 KiB chunked pre-write snapshot for non-carded shadows (`M3`).
+/// Chunks are indexed by title-aligned 64 KiB `PIECE`s starting from `start`,
+/// so every piece scan/merge/land touches one contiguous `Box<[u8; PIECE]>`
+/// whose heap address remains stable across concurrent chunk insertions until
+/// `copy_back_done` drops the snapshot.
+struct SparseSnapshot {
+    start: usize,
+    chunks: BTreeMap<usize, Chunk64K>,
+}
+
+impl SparseSnapshot {
+    fn new(start: usize) -> Self {
+        Self { start, chunks: BTreeMap::new() }
     }
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let kept = snapshot_pool_keep_count(pool.iter().map(Vec::capacity), max_count, cap_bytes);
-    // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
-    drop(pool);
-    drop(gone);
+
+    #[inline]
+    fn key_and_off(&self, at: usize) -> (usize, usize) {
+        let addr = self.start + at;
+        ((addr / PIECE) - (self.start / PIECE), addr % PIECE)
+    }
+
+    fn ensure_ptr_at(&mut self, at: usize) -> *mut u8 {
+        let (key, off) = self.key_and_off(at);
+        let chunk = self.chunks.entry(key).or_insert_with(alloc_chunk64k);
+        // SAFETY: `off = (self.start + at) % PIECE < PIECE`.
+        unsafe { chunk.as_mut_ptr().add(off) }
+    }
+
+    fn slice_at(&self, at: usize, n: usize) -> Option<&[u8]> {
+        let (key, off) = self.key_and_off(at);
+        debug_assert!(off + n <= PIECE);
+        self.chunks.get(&key)?.get(off..off + n)
+    }
+
+    fn slice_mut_at(&mut self, at: usize, n: usize) -> Option<&mut [u8]> {
+        let (key, off) = self.key_and_off(at);
+        debug_assert!(off + n <= PIECE);
+        self.chunks.get_mut(&key)?.get_mut(off..off + n)
+    }
+
+    fn ptr_at(&self, at: usize, n: usize) -> Option<*const u8> {
+        self.slice_at(at, n).map(<[u8]>::as_ptr)
+    }
+
+    fn ptr_mut_at(&mut self, at: usize, n: usize) -> Option<*mut u8> {
+        self.slice_mut_at(at, n).map(<[u8]>::as_mut_ptr)
+    }
+
+    fn write_existing(&mut self, from: usize, bytes: &[u8]) {
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let at = from + off;
+            let n = (PIECE - (self.start + at) % PIECE).min(bytes.len() - off);
+            if let Some(dst) = self.slice_mut_at(at, n) {
+                dst.copy_from_slice(&bytes[off..off + n]);
+            }
+            off += n;
+        }
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.chunks.len() * PIECE
+    }
+}
+
+impl Drop for SparseSnapshot {
+    fn drop(&mut self) {
+        if !self.chunks.is_empty() {
+            let chunks = std::mem::take(&mut self.chunks);
+            give_back_chunks(chunks.into_values());
+        }
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -3300,19 +3371,77 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>, stream: bool) -> Vec<Job> {
 /// not yet done), the 64 KiB pieces that differ from the snapshot, as
 /// [`Shadow::copy_back_with`] takes them; found on several threads.
 pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
-    let scans = work
-        .iter()
-        .map(|(shadow, address, end)| {
-            let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
-            // The snapshot's memory stays until the range is done with
-            // (`copy_back_done`), which comes after this.
-            match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
-                None => (0, 0, 0, 0, 0),
+    type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
+    type PieceScan = (usize, usize, usize, usize, usize, usize);
+    let found: Arc<Mutex<Found>> = Arc::default();
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut group: Vec<PieceScan> = Vec::new();
+    let mut bytes = 0usize;
+    let flush = |group: &mut Vec<PieceScan>, jobs: &mut Vec<Job>| {
+        let group = std::mem::take(group);
+        if group.is_empty() {
+            return;
+        }
+        let found = found.clone();
+        jobs.push(Box::new(move || {
+            let mut mine: Found = Vec::with_capacity(group.len());
+            for (data_at, before_at, at, n, which, place) in group {
+                // SAFETY: inside the copy's mapping and its stable `Chunk64K`
+                // snapshot (kept alive until `copy_back_done`); nothing writes
+                // either while a submission's results are compared.
+                let (now, old) = unsafe {
+                    (
+                        std::slice::from_raw_parts(data_at as *const u8, n),
+                        std::slice::from_raw_parts(before_at as *const u8, n),
+                    )
+                };
+                if now != old {
+                    mine.push((which, place, vec![(at, n)]));
+                }
             }
-        })
-        .collect();
-    find_pieces(scans)
+            if !mine.is_empty() {
+                found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
+            }
+        }));
+    };
+    for (which, (shadow, address, end)) in work.iter().enumerate() {
+        let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
+        if from >= to {
+            continue;
+        }
+        let start = shadow.start as usize;
+        let data = shadow.data as usize;
+        // The snapshot's `Box<[u8; PIECE]>` chunks stay at fixed addresses until
+        // `copy_back_done`, which runs after this scan completes.
+        let guard = shadow.before.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(before) = guard.as_ref() else {
+            continue;
+        };
+        let mut at = from;
+        let mut place = 0usize;
+        while at < to {
+            let n = (PIECE - (start + at) % PIECE).min(to - at);
+            if let Some(before_ptr) = before.ptr_at(at, n) {
+                group.push((data + at, before_ptr as usize, at, n, which, place));
+                bytes += n;
+                place += 1;
+                if bytes >= WIDE_JOB {
+                    flush(&mut group, &mut jobs);
+                    bytes = 0;
+                }
+            }
+            at += n;
+        }
+    }
+    flush(&mut group, &mut jobs);
+    wide(jobs);
+    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
+    found.sort_unstable_by_key(|f| (f.0, f.1));
+    let mut out = vec![Vec::new(); work.len()];
+    for (which, _, pieces) in found {
+        out[which].extend(pieces);
+    }
+    out
 }
 
 /// For each of `scans` (where a copy's bytes are, where its snapshot's
@@ -3321,6 +3450,7 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
+#[cfg(test)]
 fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
     // What a job finds: (which scan, its place among that scan's jobs, the
     // pieces).
@@ -4439,6 +4569,7 @@ pub(crate) fn let_go_idle() {
     if CardCpu::file_enabled() { file_cpu::report(); }
     report_bar_heaps();
     trim_exact_pool(crate::residency::pressured());
+    trim_snapshot_pool(snapshot_pool_cap_bytes());
     let gone: Vec<Arc<Shadow>> = {
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let card_ms = card_windows_idle_ms();
@@ -4566,8 +4697,8 @@ pub(crate) fn memory() -> [u64; 6] {
         (seen.len() as u64, bytes)
     };
     let (kept, kept_bytes) = {
-        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
+        let pool = CHUNK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        (pool.len() as u64, (pool.len() * PIECE) as u64)
     };
     [
         LIVE[0].load(Ordering::Relaxed),
@@ -5102,27 +5233,40 @@ impl Shadow {
         self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
-        let total = self.len as usize;
+        let start = self.start as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = before.get_or_insert_with(|| pooled(total));
+        let snapshot = before.get_or_insert_with(|| SparseSnapshot::new(start));
         if wide_back() {
             // Noted, and taken with the submission's other snapshots when
             // its refreshes are done (`take_snapshots`): the range is
             // declared from here on, so nothing changes its bytes before
-            // then. The snapshot's memory stays where it is until the
-            // range is done with (`copy_back_done`).
+            // then. Each `Chunk64K` stays at its heap address until
+            // `copy_back_done`.
             let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
-            let (data, snapshot) = (self.data as usize, snapshot.as_mut_ptr() as usize);
-            snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, snapshot + from, to - from)));
+            let data = self.data as usize;
+            for (from, to) in parts {
+                let mut at = from;
+                while at < to {
+                    let n = (PIECE - (start + at) % PIECE).min(to - at);
+                    let dst = snapshot.ensure_ptr_at(at) as usize;
+                    snaps.push((data + at, dst, n));
+                    at += n;
+                }
+            }
             return;
         }
         for (from, to) in parts {
-            if from < to {
-                // SAFETY: the copy's mapping and the snapshot's allocation
-                // (`pooled`) both hold `total` bytes, and `to <= total`.
+            let mut at = from;
+            while at < to {
+                let n = (PIECE - (start + at) % PIECE).min(to - at);
+                let dst = snapshot.ensure_ptr_at(at);
+                // SAFETY: `self.data + at` holds at least `n` bytes (`to <= self.len`),
+                // and `dst` points into the title-aligned 64 KiB chunk with at least `n`
+                // bytes remaining before the next `PIECE` boundary.
                 unsafe {
-                    copy_wide(self.data.add(from), snapshot.as_mut_ptr().add(from), to - from);
+                    copy_wide(self.data.add(at), dst, n);
                 }
+                at += n;
             }
         }
     }
@@ -5155,9 +5299,6 @@ impl Shadow {
         if let Some(before) = &*snapshot
             && from < to
         {
-            // SAFETY: `writing` set the snapshot's bytes of every declared
-            // range, at the copy's offsets.
-            let before = unsafe { std::slice::from_raw_parts(before.as_ptr().add(from), to - from) };
             // By 64 KiB piece: the copy compared with its bytes before the
             // submission (on several threads: gigabytes a frame, bound by
             // memory speed), title memory read only where the GPU wrote.
@@ -5179,10 +5320,12 @@ impl Shadow {
             // work for small ranges.
             let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
             for (at, n) in differing {
+                let Some(old) = before.slice_at(at, n) else {
+                    continue;
+                };
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
                 let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
                     continue;
@@ -5248,58 +5391,64 @@ impl Shadow {
         let Some(before) = snapshot.as_mut() else {
             return 0;
         };
-        now.clear();
-        now.reserve(n);
-        // SAFETY: inside the copy's mapping (checked above), read into
-        // room just reserved; the card may write the mapping meanwhile, and
-        // each byte read is one it held at some moment.
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.data.add(at), now.as_mut_ptr(), n);
-            now.set_len(n);
+        let mut written = 0usize;
+        let mut cur = at;
+        let end = at + n;
+        while cur < end {
+            let step = (PIECE - (start + cur) % PIECE).min(end - cur);
+            let Some(held) = before.slice_mut_at(cur, step) else {
+                cur += step;
+                continue;
+            };
+            now.clear();
+            now.reserve(step);
+            // SAFETY: inside the copy's mapping (checked above), read into
+            // room just reserved; the card may write the mapping meanwhile, and
+            // each byte read is one it held at some moment.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.data.add(cur), now.as_mut_ptr(), step);
+                now.set_len(step);
+            }
+            if let Some(first) = first_difference(now, held) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::BackDiffer, 1);
+                let last = last_difference(now, held).unwrap_or(first);
+                let (piece_at, piece_n) = (cur + first, last + 1 - first);
+                let (now_slice, held_slice) = (&now[first..=last], &mut held[first..=last]);
+                title.clear();
+                title.resize(piece_n, 0);
+                // Title memory not there: looked at again when the next flight
+                // that declared the range lands (the snapshot stays as it is).
+                if crate::host::read_into((start + piece_at) as *const u8, title) {
+                    let was = title.clone();
+                    if merge_piece(now_slice, held_slice, title) {
+                        written += put_changed(start + piece_at, &was, title);
+                    }
+                }
+            }
+            cur += step;
         }
-        // SAFETY: the snapshot's allocation holds the copy's length
-        // (`writing`), and these offsets are in a range declared and not
-        // done with, whose bytes it holds; nothing else touches them
-        // without the lock held here.
-        let held = unsafe { std::slice::from_raw_parts_mut(before.as_mut_ptr().add(at), n) };
-        let Some(first) = first_difference(now, held) else {
-            return 0;
-        };
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::BackDiffer, 1);
-        let last = last_difference(now, held).unwrap_or(first);
-        let (at, n) = (at + first, last + 1 - first);
-        let (now, held) = (&now[first..=last], &mut held[first..=last]);
-        title.clear();
-        title.resize(n, 0);
-        // Title memory not there: looked at again when the next flight
-        // that declared the range lands (the snapshot stays as it is).
-        if !crate::host::read_into((start + at) as *const u8, title) {
-            return 0;
-        }
-        let was = title.clone();
-        if !merge_piece(now, held, title) {
-            return 0;
-        }
-        put_changed(start + at, &was, title)
+        written
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
-    /// `[from, to)` of the copy that differ from `before` (the bytes from
-    /// `from` on), as (offset, bytes) in order; compared on several threads
+    /// `[from, to)` of the copy that differ from `before` (sparse 64 KiB
+    /// snapshot), as (offset, bytes) in order; compared on several threads
     /// when the range is big.
-    fn differing(&self, from: usize, to: usize, before: &[u8]) -> Vec<(usize, usize)> {
+    fn differing(&self, from: usize, to: usize, before: &SparseSnapshot) -> Vec<(usize, usize)> {
         let (start, data) = (self.start as usize, self.data as usize);
         let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
             let mut found = Vec::new();
             let mut at = a;
             while at < b {
                 let n = (PIECE - (start + at) % PIECE).min(b - at);
-                // SAFETY: inside the mapping, which nothing writes while a
-                // submission's results are compared.
-                let host = unsafe { std::slice::from_raw_parts((data + at) as *const u8, n) };
-                if host != &before[at - from..at - from + n] {
-                    found.push((at, n));
+                if let Some(old) = before.slice_at(at, n) {
+                    // SAFETY: inside the mapping, which nothing writes while a
+                    // submission's results are compared.
+                    let host = unsafe { std::slice::from_raw_parts((data + at) as *const u8, n) };
+                    if host != old {
+                        found.push((at, n));
+                    }
                 }
                 at += n;
             }
@@ -5359,9 +5508,8 @@ impl Shadow {
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
-        if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            give_back(bytes);
-        }
+        let gone = self.before.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(gone);
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
@@ -5622,15 +5770,37 @@ impl Shadow {
             } else {
                 None
             };
-            let held = before
-                .as_mut()
-                .and_then(|b| b.as_mut().map(|snapshot| snapshot.as_mut_ptr() as usize))
-                .unwrap_or(0);
-            if self.card.is_none() && held == 0 {
-                note_stale(3);
-                need_settle = true;
-                break;
-            }
+            let page_of = |i: usize| -> (usize, usize) { ((stale[i].0 * PAGE).max(a), ((stale[i].0 + 1) * PAGE).min(e)) };
+            let held_ptrs: Vec<usize> = if let Some(guard) = before.as_mut() {
+                let Some(snapshot) = guard.as_mut() else {
+                    note_stale(3);
+                    need_settle = true;
+                    break;
+                };
+                let mut ptrs = Vec::with_capacity(stale.len());
+                let mut missing = false;
+                for i in 0..stale.len() {
+                    let (lo, hi) = page_of(i);
+                    if lo < hi {
+                        if let Some(p) = snapshot.ptr_mut_at(lo - start, hi - lo) {
+                            ptrs.push(p as usize);
+                        } else {
+                            missing = true;
+                            break;
+                        }
+                    } else {
+                        ptrs.push(0);
+                    }
+                }
+                if missing {
+                    note_stale(3);
+                    need_settle = true;
+                    break;
+                }
+                ptrs
+            } else {
+                Vec::new()
+            };
             // A page's part in the range, compared and put in: the runs it
             // changed; unread if the page is not there (left as it is, and
             // looked at again next time), or over if it had too many.
@@ -5650,15 +5820,15 @@ impl Shadow {
             }
             let over = std::sync::atomic::AtomicBool::new(false);
             let done = UnderSlots((0..stale.len()).map(|_| std::cell::UnsafeCell::new(PageMerge::Unread)).collect());
-            let page_of = |i: usize| -> (usize, usize) { ((stale[i].0 * PAGE).max(a), ((stale[i].0 + 1) * PAGE).min(e)) };
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
                 if lo < hi && !over.load(Ordering::Relaxed) {
                     let mask = page_parts.get(i).copied().unwrap_or(u16::MAX);
-                    // SAFETY: the reference holds the copy's bytes at the
-                    // copy's offsets, and these are in a declared range; the
-                    // locks held above keep out what else writes them, and
-                    // no two pages are the same.
+                    let held = held_ptrs.get(i).copied().unwrap_or(0);
+                    // SAFETY: for non-carded shadows, `held` points directly to
+                    // offset `lo - start` inside a distinct 64 KiB `Chunk64K`
+                    // with at least `hi - lo` bytes; `before` and `merging` locks
+                    // keep out all other writers and no two pages overlap.
                     let outcome = match unsafe { self.merge_page_under_writes(lo, hi - lo, mask, held as *mut u8, runs_left) } {
                         Ok(Some((runs, bytes))) => PageMerge::Merged(runs, bytes),
                         Ok(None) => PageMerge::Unread,
@@ -5868,8 +6038,9 @@ impl Shadow {
                 }
                 return Ok(Some((all_runs, total_bytes)));
             }
-            // SAFETY: the caller's (`held` is the `before` snapshot for non-card copies).
-            let held_full = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
+            // SAFETY: the caller's (`held` points directly to offset `at` inside
+            // this page's `Chunk64K` snapshot for non-card copies).
+            let held_full = unsafe { std::slice::from_raw_parts_mut(held, n) };
             for &(s_lo, s_hi) in &sub_spans[..sub_n] {
                 let s_len = s_hi - s_lo;
                 let off = s_lo - lo;
@@ -7350,8 +7521,7 @@ impl Shadow {
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.ptr_at(from), bytes.len()) };
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // SAFETY: the snapshot's allocation holds the copy's length.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
+            snapshot.write_existing(from, bytes);
         }
     }
 
@@ -7807,19 +7977,17 @@ impl Shadow {
         let waiting = std::time::Instant::now();
         let _merging = self.lock_merging_read(merge_stripe_mask(at, at + n));
         crate::land::spent(crate::land::stat::LOCK, waiting);
-        // The snapshot's memory stays where it is until the range is done
-        // with (`copy_back_done`), which comes after this.
-        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
+        // The snapshot's `Chunk64K` stays at its heap address until
+        // `copy_back_done`, which comes after this.
+        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|s| s.ptr_mut_at(at, n)) else {
             return 0;
         };
         // SAFETY: inside the copy's mapping (checked above), which only the
-        // card writes there, and inside the snapshot's allocation, which
-        // holds the copy's length (`writing`): these offsets are in a range
-        // declared and not done with, whose bytes it holds, and the lock
-        // keeps out what else writes them. Title memory that is not there
-        // is looked at again when the next flight that declared the range
-        // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        // card writes there, and `held` points directly to offset `at` inside
+        // this piece's title-aligned `Chunk64K` with at least `n` bytes; the
+        // lock keeps out what else writes them. Title memory that is not there
+        // is looked at again when the next flight that declared the range lands.
+        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held, &[(0, n)], false, notes, self) }
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this
