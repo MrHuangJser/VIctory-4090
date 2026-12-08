@@ -131,6 +131,17 @@ pub(crate) fn readback_test_descriptions() -> (HeapProperties, ResourceDesc) {
     )
 }
 
+#[cfg(test)]
+pub(crate) fn linear_rt_test_descriptions(layout: u32) -> (HeapProperties, ResourceDesc) {
+    (
+        HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 },
+        ResourceDesc {
+            dimension: 3, alignment: 0, width: 960, height: 536, depth_or_array_size: 1,
+            mip_levels: 1, format: 28, sample_count: 1, sample_quality: 0, layout, flags: 0x300001,
+        },
+    )
+}
+
 const _: () = assert!(size_of::<HeapProperties>() == 20);
 const _: () = assert!(size_of::<HeapDesc>() == 48);
 // normal_placed (descriptor.rs) clears the padding words on either side of these spans.
@@ -4831,6 +4842,38 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     const TEXTURE_2D: u32 = 3;
     (r.desc.dimension == TEXTURE_2D && r.desc.sample_count <= 1)
         .then_some((r.desc.width, r.desc.height, r.desc.format))
+}
+
+/// Whether `this` is a single-sample 2D render target (`ALLOW_RENDER_TARGET`)
+/// explicitly laid out linearly (`D3D12_TEXTURE_LAYOUT_ROW_MAJOR = 1` or Xbox
+/// `0x100 | Swizzle::LINEAR = 0x100`), at least `64x64`, and not a display
+/// back buffer.
+///
+/// Console titles only allocate a linear render target when CPU code intends
+/// to read the GPU's rendered pixels directly out of unified memory without
+/// detiling (for example, in-game phone photo capture renders into a `960x536`
+/// `R8G8B8A8_UNORM` render target with `layout = 0x100` before JPEG-encoding
+/// the title memory on the CPU). Requiring `ALLOW_RENDER_TARGET` and `>= 64x64`
+/// avoids triggering on tiny per-frame metering targets (`1x1`/`5x1`, already
+/// read back via `CopyTextureRegion` to buffer) and non-RT streaming textures.
+#[cfg(windows)]
+pub(crate) fn is_linear_render_target(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    const TEXTURE_2D: u32 = 3;
+    const ROW_MAJOR: u32 = 1;
+    const LINEAR_SWIZZLE: u32 = 0x100;
+    const ALLOW_RENDER_TARGET: u32 = 0x1;
+    const ALLOW_DISPLAY: u32 = 0x20;
+    r.desc.dimension == TEXTURE_2D
+        && r.desc.sample_count <= 1
+        && r.desc.width >= 64
+        && r.desc.height >= 64
+        && r.desc.flags & ALLOW_RENDER_TARGET != 0
+        && r.heap_flags & ALLOW_DISPLAY == 0
+        && matches!(r.desc.layout, ROW_MAJOR | LINEAR_SWIZZLE)
 }
 
 /// Texture `this`'s console layout (one plane), where it lies in title

@@ -2448,3 +2448,31 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
 - Changed `giant_stripe()` default in `crates/victory-gpu/src/host.rs` from `4096` to `1024` KiB (`1 MiB`).
 - **Dual Visual QA (`opt24-stripe1024`)**: `1,870` unique frames (`40.49 fps`), `canopy_max = 5.99`, `peaks >= 10 = 0`, single peak `score = 7.9` verified by parent ROI inspection and independent `flash` Visual QA Reviewer as benign foreground arm swing; 100% HUD/foliage/RT/lighting/shadow/geometry parity (**PASS**; recording retained off-repo).
 - Static gates: `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings`, `cargo test -p victory-gpu --lib --locked`, `cargo xtask policy --staged` all **PASS**.
+
+---
+
+## 2026-12-08 — Fix: Black In-Game Phone Photos (Linear 2D Render-Target GPU→CPU Read-Back)
+
+### 1. Root Cause
+- **Symptom**: In-game phone photos saved to title storage and previewed in the phone gallery rendered as solid black (`0,0,0`) valid JPEGs (`960x536` full photo and `536x536` square thumbnail) even while live 3D rendering worked normally.
+- **Investigation**:
+  - Eliminated hypotheses: `CopyTextureRegion` texture→buffer read-backs had `0` errors (`list::read_back`), `CopyResource` / `CopyTextureRegion` texture→texture copies and `XGTextureAddressComputer::CopyFromSubresource` were not invoked for the photo target, and Wave 3B/3C changes did not touch `texback` / `resource` / `list` copy paths.
+  - Runtime resource tracing on shutter press revealed the exact capture resource: a `960x536`, `DXGI_FORMAT_R8G8B8A8_UNORM` (`format=28`), `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET` (`flags=0x300001`), **linear** (`layout=0x100` = `0x100 | Swizzle::LINEAR`) 2D render target.
+  - On console unified memory, the GPU renders the photo directly into this linear render target via `OMSetRenderTargets`, and after the submission fence completes the CPU reads the linear RGBA8 pixels straight out of title memory to JPEG-encode the photo and thumbnail.
+  - Previously, `victory-gpu::texback` only hooked UAV writes (`draw.rs`) and only matched the 4 hardcoded ocean sizes in `VICTORY_TEXTURE_BACK` (`256x256f41,256x256f16,64x64f16,128x128f36`), never reading back linear render targets written via `OMSetRenderTargets` / `ClearRenderTargetView`. Consequently, the linear RT's title memory remained all zeros.
+- **Zero-overhead constraint**:
+  - An initial broad linear-texture hook across UAV + Copy + `<64x64` triggered unnecessary read-backs on per-frame `1x1` (`256 B`) metering targets and load-time `1 MiB`/`2 MiB` non-RT streaming textures.
+  - Tightening the predicate strictly to `ALLOW_RENDER_TARGET`, `>= 64x64`, `!ALLOW_DISPLAY`, `layout ∈ {1, 0x100}` on RTV draw/clear paths reduced steady-state and load-time extra read-backs to **0**.
+
+### 2. Implemented Changes
+- `crates/victory-gpu/src/resource.rs`: added `is_linear_render_target(this)` matching single-sample 2D textures with `width >= 64`, `height >= 64`, `ALLOW_RENDER_TARGET`, `!ALLOW_DISPLAY`, and `layout ∈ {1 (ROW_MAJOR), 0x100 (Swizzle::LINEAR)}`.
+- `crates/victory-gpu/src/texback.rs`: added `wanted_linear(resource)` (honouring `VICTORY_TEXTURE_BACK=0` as a complete disable switch) while keeping `wanted(resource)` strictly isolated to `VICTORY_TEXTURE_BACK` UAV kinds.
+- `crates/victory-gpu/src/host.rs`: added `HostList::linear_texture_written(resource)` sharing `register_texture_back(resource)` with `texture_written` so linear render targets copy back into a pooled `ReadBack` buffer at `HostList::close()` and land via `texback::land_batch` before the submission fence is signalled to the title.
+- `crates/victory-gpu/src/draw.rs` & `crates/victory-gpu/src/list.rs`: invoked `list.linear_texture_written(...)` when binding colour render targets for draws (`targets_synced`) and after `ClearRenderTargetView`.
+- `crates/victory-gpu/tests/unit/texback.rs`: added `linear_2d_render_target_is_wanted_and_lands_bit_exact_on_gpu` covering predicate filtering (`0x100` linear RT, `ALLOW_DISPLAY` exclusion, `0x102` swizzled exclusion, `VICTORY_TEXTURE_BACK=0` disable) plus an end-to-end GPU `ClearRenderTargetView` → `HostList::close()` → `execute()` → title-RAM pixel verification on `960x536` `R8G8B8A8_UNORM`.
+
+### 3. Verification
+- **Unit test (RTX 4090 D)**: `cargo test -p victory-gpu --lib --locked texback` — **6/6 PASS** (including `linear_2d_render_target_is_wanted_and_lands_bit_exact_on_gpu` with `0` D3D12 debug/log messages).
+- **Live manual verification**: confirmed in-game phone photo capture and gallery preview now render the actual scene cleanly instead of solid black, with `0` extra `texback` read-backs during world load or normal gameplay.
+- **Full CI gates**: `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --locked`, `cargo test -p victory-gpu --features diagnostics --locked`, and `cargo xtask policy` verified before commit & push.
+

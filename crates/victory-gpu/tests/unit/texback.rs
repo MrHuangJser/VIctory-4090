@@ -442,3 +442,110 @@ fn page_range_covers_aligned_and_unaligned_readback_spans() {
     assert_eq!(page_range(0x1_0000_0000, 512 << 10), (0x10_0000, 0x10_0080));
     assert_eq!(page_range(0x1_0000_0000, 1 << 20), (0x10_0000, 0x10_0100));
 }
+
+#[test]
+fn linear_2d_render_target_is_wanted_and_lands_bit_exact_on_gpu() {
+    use crate::object::guid;
+    use crate::resource::{create_committed, linear_rt_test_descriptions};
+
+    struct ResetTestKinds(Option<&'static [(u64, u32, u32)]>);
+    impl Drop for ResetTestKinds {
+        fn drop(&mut self) {
+            TEST_KINDS.set(self.0);
+        }
+    }
+    let _kinds = ResetTestKinds(TEST_KINDS.replace(Some(&[(256, 256, 41)])));
+
+    let resource_iid = guid(
+        0x696442be,
+        0xa72e,
+        0x4059,
+        [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+    );
+    let release = |o: This| {
+        // SAFETY: `o` is a live `victory-gpu` COM-shaped object whose slot 2 is `Release`.
+        let vtbl = unsafe { *o.cast::<*const *const ()>() };
+        let f: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*vtbl.add(2)) };
+        f(o)
+    };
+
+    // Exact phone-photo capture target geometry: 960x536 R8G8B8A8_UNORM RT, layout 0x100 (Swizzle::LINEAR).
+    let (heap, desc) = linear_rt_test_descriptions(0x100);
+
+    let mut linear_rt = std::ptr::null();
+    assert_eq!(
+        create_committed(std::ptr::null(), &heap, 0, &desc, 0, std::ptr::null(), &resource_iid, &mut linear_rt),
+        0
+    );
+    assert!(wanted_linear(linear_rt), "linear 2D RT (layout 0x100) must be wanted for read-back");
+    assert!(!wanted(linear_rt), "UAV-only kinds list must stay isolated from linear RT read-back");
+
+    // Display back buffers (`ALLOW_DISPLAY = 0x20`) must never trigger linear read-back.
+    let mut display_rt = std::ptr::null();
+    assert_eq!(
+        create_committed(std::ptr::null(), &heap, 0x20, &desc, 0, std::ptr::null(), &resource_iid, &mut display_rt),
+        0
+    );
+    assert!(!wanted_linear(display_rt), "display back buffer must not trigger linear read-back");
+    release(display_rt);
+
+    // Swizzled 960x536 RT (layout 0x102) must NOT match wanted_linear.
+    let (_, swizzled_desc) = linear_rt_test_descriptions(0x102);
+    let mut swizzled_rt = std::ptr::null();
+    assert_eq!(
+        create_committed(std::ptr::null(), &heap, 0, &swizzled_desc, 0, std::ptr::null(), &resource_iid, &mut swizzled_rt),
+        0
+    );
+    assert!(!wanted_linear(swizzled_rt), "swizzled RT must not trigger linear read-back");
+    release(swizzled_rt);
+
+    // Explicit `VICTORY_TEXTURE_BACK=0` (empty kinds) disables linear read-back too.
+    TEST_KINDS.set(Some(&[]));
+    assert!(!wanted_linear(linear_rt), "empty VICTORY_TEXTURE_BACK must disable linear read-back");
+    TEST_KINDS.set(Some(&[(256, 256, 41)]));
+
+    // End-to-end GPU check: ClearRenderTargetView on the 960x536 linear RT must land
+    // non-zero RGBA8 pixels in title CPU memory after HostList::close() + execute().
+    if let Some(host) = crate::host::host() {
+        let _serial = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host_tex = crate::resource::host_resource(linear_rt).expect("host copy of linear RT");
+        let (_, title_at, title_size) = crate::resource::title_texture(linear_rt).expect("title layout");
+        // SAFETY: title_at points to committed backing memory of `title_size` bytes.
+        unsafe { (title_at as *mut u8).write_bytes(0, title_size) };
+
+        let list = host.new_list().expect("host list");
+        let rtv = host.rtv(Some(host_tex), None);
+        if let Some((_, before)) = list.transition(linear_rt, 0x4) {
+            let b = crate::host::transition(
+                host_tex,
+                D3D12_RESOURCE_STATES(before as i32),
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            );
+            // SAFETY: open list and live texture.
+            unsafe { list.list.ResourceBarrier(&[b]) };
+        }
+        let color = [0.25f32, 0.50, 0.75, 1.0];
+        // SAFETY: open list and valid RTV handle.
+        unsafe { list.list.ClearRenderTargetView(rtv, &color, None) };
+        list.linear_texture_written(linear_rt);
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+
+        // SAFETY: `title_at` holds the landed linear RGBA8 image of `title_size` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(title_at as *const u8, 960 * 536 * 4) };
+        let expected = [64u8, 128, 191, 255];
+        for px in [0usize, 959, 960 * 268 + 480, 960 * 535 + 959] {
+            let got = &bytes[px * 4..px * 4 + 4];
+            for c in 0..4 {
+                assert!(
+                    got[c].abs_diff(expected[c]) <= 1,
+                    "pixel {px} channel {c}: got {got:?}, expected ~{expected:?}"
+                );
+            }
+        }
+        assert_eq!(host.log_messages(), None);
+    }
+
+    release(linear_rt);
+}

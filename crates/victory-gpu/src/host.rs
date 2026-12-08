@@ -14375,6 +14375,22 @@ impl HostList {
         if !crate::texback::wanted(resource) {
             return;
         }
+        self.register_texture_back(resource);
+    }
+
+    /// A render-target draw or clear writes title texture `resource`: if it is
+    /// a linear 2D render target ([`crate::texback::wanted_linear`]), the list
+    /// copies it back into title memory when it closes so CPU readbacks (such
+    /// as in-game phone photo capture) see the GPU's pixels instead of
+    /// uninitialised zeros.
+    pub(crate) fn linear_texture_written(&self, resource: crate::object::This) {
+        if !crate::texback::wanted_linear(resource) {
+            return;
+        }
+        self.register_texture_back(resource);
+    }
+
+    fn register_texture_back(&self, resource: crate::object::This) {
         let mut deferred = self.deferred();
         // A target whose ticket went stale (the title reused or remapped the
         // memory it tiles into) must be re-registered, or the read-back

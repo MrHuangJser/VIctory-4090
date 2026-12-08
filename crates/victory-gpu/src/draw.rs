@@ -3120,6 +3120,7 @@ impl State {
         if !self.targets_synced {
             for &t in &self.targets {
                 crate::list::queue_state(list, t as This, RENDER_TARGET);
+                list.linear_texture_written(t as This);
             }
             self.targets_synced = true;
         }

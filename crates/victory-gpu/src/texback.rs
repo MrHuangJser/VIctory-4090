@@ -288,11 +288,18 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     })
 }
 
-/// Whether title texture `resource` is of a kind copied back.
+/// Whether title texture `resource` is of a kind copied back on UAV writes.
 pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
     !kinds.is_empty()
         && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+}
+
+/// Whether title texture `resource` is a linear 2D render target copied back
+/// into title memory after render-target draws or clears (disabled when
+/// `VICTORY_TEXTURE_BACK=0`).
+pub(crate) fn wanted_linear(resource: This) -> bool {
+    !kinds().is_empty() && crate::resource::is_linear_render_target(resource)
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource
