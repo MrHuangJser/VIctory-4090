@@ -368,14 +368,16 @@ pub fn run(
     if asked.fit_console() {
         println!("upscaling      no DLAA on Series S: its 1920x1080 scene stops the game at the start; the game's 1280x720 (quality) instead");
     }
-    // A full-size scene fits only where it is no larger than the title's own:
-    // Series X with the 1440p output (below), not its 2160p one nor Series S.
+    // A full-size scene fits on Series X with the 1440p output, or at 2160p
+    // when both `VICTORY_RT_HEAP_MB` and `VICTORY_SCENE_POOL_MB` expand the
+    // title's built-in 1440p render-target heap and scene pool (`heap_budget`).
     let output_1440p = ["VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P"].iter().any(|v| std::env::var(v).as_deref() == Ok("1"));
-    let full_size_fits = matches!(console, Console::SeriesX) && output_1440p;
+    let expanded_4k = heap_budget::rt_heap_asked().is_some() && heap_budget::scene_pool_asked().is_some();
+    let full_size_fits = matches!(console, Console::SeriesX) && (output_1440p || expanded_4k);
     let mode = asked.mode.for_scene(full_size_fits);
     if mode != asked.mode {
         println!(
-            "upscaling      {} needs a scene the size of the output, which the title has no room for here (only Series X with the 1440p output): {} instead",
+            "upscaling      {} needs a scene the size of the output, which the title has no room for here (Series X 1440p, or 4K with VICTORY_RT_HEAP_MB=8000 and VICTORY_SCENE_POOL_MB=1600): {} instead",
             asked.mode.name(),
             mode.name()
         );
@@ -703,6 +705,7 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        install_wc_heap_demand_hooks(&image, build);
     }
     // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
@@ -962,6 +965,85 @@ fn timers(base: usize, size: usize) {
             );
         }
     });
+}
+
+#[cfg(windows)]
+static WC_HEAP_ALLOC_ORIG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static WC_HEAP_FREE_ORIG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+extern "system" fn wc_heap_alloc_hook(allocator: u64, size: u64, align: u64) -> u64 {
+    // SAFETY: `WC_HEAP_ALLOC_ORIG` holds the callable trampoline installed before title start.
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(WC_HEAP_ALLOC_ORIG.load(std::sync::atomic::Ordering::Acquire)) };
+    let at = original(allocator, size, align);
+    victory_hle::wcdemand::allocated(allocator as usize, at as usize, size as usize);
+    at
+}
+
+#[cfg(windows)]
+extern "system" fn wc_heap_free_hook(allocator: u64, at: u64) -> u64 {
+    victory_hle::wcdemand::freeing(allocator as usize, at as usize);
+    // SAFETY: `WC_HEAP_FREE_ORIG` holds the callable trampoline installed before title start.
+    let original: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(WC_HEAP_FREE_ORIG.load(std::sync::atomic::Ordering::Acquire)) };
+    original(allocator, at)
+}
+
+/// Detours `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` on known builds
+/// so the write-combined heap commits on allocation and calls `MEM_DECOMMIT` on
+/// free (`victory_gpu::wcdemand`). Verifies both entry prologues byte-for-byte
+/// first and leaves the heap untouched if either differs.
+#[cfg(windows)]
+fn install_wc_heap_demand_hooks(
+    image: &victory_loader::LoadedImage,
+    build: Option<&'static victory_game::KnownBuild>,
+) {
+    if !victory_hle::wcdemand::enabled() {
+        println!("memory         write-combined heap demand commit disabled (VICTORY_WC_DEMAND=0)");
+        return;
+    }
+    let Some(wc) = build.and_then(|b| b.wc_heap) else {
+        return;
+    };
+    let base = image.base();
+    let size = image.info().size_of_image as usize;
+    let entries = [
+        ("xmem_extheap_alloc_vfn", wc.alloc, wc_heap_alloc_hook as *const () as usize, &WC_HEAP_ALLOC_ORIG),
+        ("xmem_extheap_free_vfn", wc.free, wc_heap_free_hook as *const () as usize, &WC_HEAP_FREE_ORIG),
+    ];
+    if wc.allocator >= size || entries.iter().any(|(_, f, ..)| f.rva.saturating_add(f.entry.len()) > size) {
+        eprintln!("VIctory: wcdemand: hook offsets exceed mapped image size; leaving WC heap upfront-committed");
+        return;
+    }
+    // SAFETY: image is mapped at `base` and bounds were checked above; read-only verification.
+    let differs = entries
+        .iter()
+        .find(|(_, f, ..)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
+    if let Some((name, f, ..)) = differs {
+        eprintln!(
+            "VIctory: wcdemand: {name} at title+{:#x} does not match expected prologue; leaving WC heap upfront-committed",
+            f.rva
+        );
+        return;
+    }
+    // SAFETY: known retail build verified above, mapped at `base`, and no title
+    // code is executing yet. `alloc` is detoured first; if `free` fails we do
+    // not arm `wcdemand` so the heap remains upfront-committed safely.
+    let placed = entries.iter().all(|&(name, f, hook, original)| {
+        match unsafe { victory_loader::detour::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("VIctory: wcdemand: {name} at title+{:#x} not detoured: {e}", f.rva);
+                false
+            }
+        }
+    });
+    if placed {
+        victory_hle::wcdemand::arm(base + wc.allocator);
+        println!("memory         write-combined heap demand commit armed (MEM_DECOMMIT on free)");
+    }
 }
 
 /// The title's watchdog thread ends the process when the title's heartbeat has not changed for 30

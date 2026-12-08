@@ -1066,6 +1066,17 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// Never-reset cumulative microseconds of CPU submission preparation (mirrors
+/// `SUBMISSION_US[0]`) for the 2 Hz in-game HUD, so 5-second log resets never
+/// glitch HUD deltas.
+pub(super) static HUD_CPU_SUBMIT_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Never-reset cumulative microseconds the GPU queue had nothing queued
+/// (mirrors `CARD_CLOCK_US[0]`) for the 2 Hz in-game HUD.
+pub(super) static HUD_CARD_IDLE_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -8989,7 +9000,9 @@ impl Host {
         let _ = unsafe { self.queue.Signal(&clock.fence, target) };
         if let Some((since, worked_then)) = state.1.take() {
             crate::timeline::point("queue empty interval ends", target);
-            CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let idle_us = since.elapsed().as_micros() as u64;
+            CARD_CLOCK_US[0].fetch_add(idle_us, Ordering::Relaxed);
+            HUD_CARD_IDLE_US.fetch_add(idle_us, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
         }
         drop(state);
@@ -10027,23 +10040,19 @@ impl Host {
                         sync_total_pieces += total_pieces_u64;
                         sync_items.push((shadow.buffer_gpu(), before_gpu, size as u32, runs, total_pieces_u64));
                         if enhanced_list7.is_some() {
-                            // Pure WAR execution fence for `card_pass` SRV reads on
-                            // `shadow.buffer` (read-only: zero dirty cache lines to
-                            // flush) before subsequent buffer writers, and flush
-                            // `before` hash UAV writes for `card_compare`.
-                            let (war_sync, war_ab, war_aa) = if place::narrow_access() {
-                                (
-                                    place::BUF_SYNC_WRITERS,
-                                    D3D12_BARRIER_ACCESS_NO_ACCESS,
-                                    D3D12_BARRIER_ACCESS_NO_ACCESS,
-                                )
+                            // Read-only `SHADER_RESOURCE -> COMMON` WAR barrier:
+                            // zero dirty cache lines to flush, keeps `shadow.buffer`
+                            // accessible for subsequent draws/copies (unlike
+                            // `NO_ACCESS`, which triggers D3D12 id=1332).
+                            let war_sync = if place::narrow_access() {
+                                place::BUF_SYNC_WRITERS
                             } else {
-                                (
-                                    D3D12_BARRIER_SYNC_ALL,
-                                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                                    D3D12_BARRIER_ACCESS_COMMON,
-                                )
+                                D3D12_BARRIER_SYNC_ALL
                             };
+                            let (war_ab, war_aa) = (
+                                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                D3D12_BARRIER_ACCESS_COMMON,
+                            );
                             post_hash_eb.push(D3D12_BUFFER_BARRIER {
                                 SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                                 SyncAfter: war_sync,
@@ -12645,7 +12654,9 @@ impl Host {
                 texture_back_ranges.extend(def.texture_backs.iter().map(crate::texback::Back::range));
                 writes.extend(def.writes.iter().cloned());
             }
-            SUBMISSION_US[0].fetch_add(started.elapsed().saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let cpu_us = started.elapsed().saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(cpu_us, Ordering::Relaxed);
+            HUD_CPU_SUBMIT_US.fetch_add(cpu_us, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
@@ -12822,7 +12833,9 @@ impl Host {
                 texture_back_ranges.extend(def.texture_backs.iter().map(crate::texback::Back::range));
                 writes.extend(def.writes.iter().cloned());
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let cpu_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(cpu_us, Ordering::Relaxed);
+            HUD_CPU_SUBMIT_US.fetch_add(cpu_us, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
@@ -12969,7 +12982,9 @@ impl Host {
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
+        let cpu_us = (prepared - started).as_micros() as u64;
+        SUBMISSION_US[0].fetch_add(cpu_us, Ordering::Relaxed);
+        HUD_CPU_SUBMIT_US.fetch_add(cpu_us, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
@@ -18953,7 +18968,13 @@ impl Host {
             made = create(&mut buffer);
         }
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(b) = &buffer {
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
+                    crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &heap, b);
+                }
+                buffer
+            }
             Err(e) => {
                 #[cfg(feature = "diagnostics")]
                 wbi::probe_detail(&self.device, "create_readback_err", || format!("size={size} err={e}"));
@@ -19052,7 +19073,10 @@ impl Host {
             crate::book::made(b, || "an upload buffer".into());
         }
         made?;
-        Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
+        let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+        crate::residency::set_resource(&self.device, &buffer, crate::residency::Priority::Low);
+        crate::hostmem::committed(crate::hostmem::Pool::Upload, &heap, &buffer);
+        Ok((buffer, data.cast()))
     }
 
     /// Whether this device is a discrete NVIDIA adapter (`0x10DE`, non-UMA).
@@ -19135,7 +19159,10 @@ impl Host {
             Ok(()) => {
                 MADE[0].fetch_add(1, Ordering::Relaxed);
                 MADE[1].fetch_add(size, Ordering::Relaxed);
-                Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
+                let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+                crate::residency::set_resource(&self.device, &buffer, crate::residency::Priority::Low);
+                crate::hostmem::committed(crate::hostmem::Pool::Upload, &heap, &buffer);
+                Ok((buffer, data.cast()))
             }
             Err(e) => {
                 tracing::debug!(error = %e, size, "write-back upload buffer failed; falling back to upload heap");
@@ -19680,6 +19707,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             self.each.line();
             crate::procmem::line();
+            crate::hostmem::second();
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
@@ -21053,7 +21081,11 @@ impl Host {
             crate::book::made(b, || "a shared buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let b = buffer?;
+                crate::hostmem::committed(crate::hostmem::Pool::Copies, &heap, &b);
+                Some((b, data.cast()))
+            }
             Err(e) => {
                 #[cfg(feature = "diagnostics")]
                 wbi::probe_detail(&self.device, "create_shared_err", || format!("size={size} err={e}"));
@@ -21144,7 +21176,12 @@ impl Host {
             crate::book::made(b, || "a mapped card buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let b = buffer?;
+                crate::residency::set_resource(&self.device, &b, crate::residency::Priority::Elevated);
+                crate::hostmem::committed(crate::hostmem::Pool::Copies, &heap, &b);
+                Some((b, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
@@ -21245,7 +21282,13 @@ impl Host {
             })
         };
         match made {
-            Ok(()) => heap,
+            Ok(()) => {
+                if let Some(h) = &heap {
+                    crate::residency::set_heap(&self.device, h, crate::residency::Priority::Critical);
+                    crate::hostmem::heap(crate::hostmem::Pool::Copies, h);
+                }
+                heap
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no GPU_UPLOAD heap in card memory");
                 None
@@ -21383,7 +21426,13 @@ impl Host {
             _ => buffer_mapped(&self.device),
         });
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(b) = &buffer {
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                    crate::hostmem::committed(crate::hostmem::Pool::Copies, &heap, b);
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
@@ -21440,7 +21489,13 @@ impl Host {
             _ => Ok(()),
         });
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(b) = &buffer {
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                    crate::hostmem::committed(crate::hostmem::Pool::Copies, &heap, b);
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no local unordered-access buffer");
                 None

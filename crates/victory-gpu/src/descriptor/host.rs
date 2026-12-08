@@ -7037,7 +7037,8 @@ impl HostHeap {
                 // paired with an incompatible or null stand-in view.
                 self.write_stride(index, 0);
             }
-            let (kept, slab_pin) = if later {
+            let is_sampler_view = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
+            let (kept, slab_pin) = if later || is_sampler_view != self.sampler {
                 (None, None)
             } else {
                 match make_twinned_pinned(&view, self.at(index), self.twin(index)) {
@@ -10895,9 +10896,24 @@ impl FreshTableSession<'_, '_> {
                 return ListedOutcome::Hit;
             }
         }
-        let Some(outcome) = super::with_view_at(words[1], words[2], |view| {
+        enum ColdStage {
+            Direct(View),
+            Built {
+                entry: ListView,
+                exact: bool,
+                is_placed_buf: bool,
+            },
+        }
+        // Build `ListView` under `with_view_at` so object-backed `*resource`
+        // pointers stay live against concurrent `descriptor::forget`, then
+        // release the `VIEW_SHARDS` read guard BEFORE calling `on_hit`.
+        // `on_hit` calls `HostHeap::mirror_after` -> `mirror_inner` ->
+        // `self.made.lock` -> `with_view_at`, which deadlocks under a
+        // writer-preferring `RwLock` if a concurrent `descriptor::forget`
+        // queues `shard_write` on the same shard.
+        let Some(staged) = super::with_view_at(words[1], words[2], |view| {
             if matches!(view, View::Constant(..)) || tlas_view_va(view).is_some() {
-                return ListedOutcome::Direct(view.clone());
+                return ColdStage::Direct(view.clone());
             }
             let twin = twins && twinned(view);
             let (at, from_free) = match views.peek_slots(twin) {
@@ -10914,7 +10930,7 @@ impl FreshTableSession<'_, '_> {
             };
             let twin_slot = twin.then(|| views.slot(at + 1));
             let Some((kept, buf_copy)) = make_twinned_listed(view, views.slot(at), twin_slot) else {
-                return ListedOutcome::Direct(view.clone());
+                return ColdStage::Direct(view.clone());
             };
             views.commit_slots(twin, from_free);
             let stride_word = view_stride_word(view);
@@ -10992,7 +11008,7 @@ impl FreshTableSession<'_, '_> {
                 0
             };
             let stored_view = buf_copy.is_none().then(|| view.clone());
-            let mut entry = ListView::new_full(
+            let entry = ListView::new_full(
                 stored_view,
                 buf_copy,
                 at,
@@ -11010,22 +11026,35 @@ impl FreshTableSession<'_, '_> {
                 texture,
                 is_buffer_srv,
             );
-            on_hit(&mut entry, false);
-            let (idx, prev) = views.insert(key, entry);
-            let prev_exact = prev.as_ref().is_some_and(ListView::is_exact);
-            let prev_placed_buf = prev.as_ref().is_some_and(ListView::is_placed_buf);
-            if exact {
-                if !prev_exact {
-                    views.exact_keys.push((key, idx));
-                }
-            } else if is_placed_buf && !prev_placed_buf {
-                views.placed_buf_keys.push((key, idx));
+            ColdStage::Built {
+                entry,
+                exact,
+                is_placed_buf,
             }
-            ListedOutcome::Hit
         }) else {
             return ListedOutcome::Empty;
         };
-        outcome
+        match staged {
+            ColdStage::Direct(v) => ListedOutcome::Direct(v),
+            ColdStage::Built {
+                mut entry,
+                exact,
+                is_placed_buf,
+            } => {
+                on_hit(&mut entry, false);
+                let (idx, prev) = views.insert(key, entry);
+                let prev_exact = prev.as_ref().is_some_and(ListView::is_exact);
+                let prev_placed_buf = prev.as_ref().is_some_and(ListView::is_placed_buf);
+                if exact {
+                    if !prev_exact {
+                        views.exact_keys.push((key, idx));
+                    }
+                } else if is_placed_buf && !prev_placed_buf {
+                    views.placed_buf_keys.push((key, idx));
+                }
+                ListedOutcome::Hit
+            }
+        }
     }
 
     /// Lock-free repeat-CBV fast path: stages an already-built & already-pinned

@@ -285,6 +285,7 @@ pub extern "system" fn XMemVirtualAlloc(
             0
         },
     };
+    let asked_kind = kind;
     let asked = protect;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -310,6 +311,14 @@ pub extern "system" fn XMemVirtualAlloc(
         protect = PAGE_NOACCESS;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    // Demand-committed write-combined heap (`victory_gpu::wcdemand`): when the
+    // allocator's alloc/free entries are hooked, reserve without upfront
+    // `MEM_COMMIT` so live pages are committed on alloc and `MEM_DECOMMIT`ed on
+    // free.
+    let on_demand = base.is_null() && victory_gpu::wcdemand::on_demand(asked_kind, flags, asked);
+    if on_demand {
+        kind &= !MEM_COMMIT;
+    }
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
@@ -428,6 +437,9 @@ pub extern "system" fn XMemVirtualAlloc(
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
+    }
+    if on_demand && !at.is_null() {
+        victory_gpu::wcdemand::reserved(at as usize, size, protect);
     }
     if !at.is_null() {
         // Fresh reservation (null-base or fixed-address): clear any stale
@@ -765,12 +777,19 @@ const PAGE: usize = 64 << 10;
 /// The directory for sparse physical-page sections when selected at startup.
 static PAGE_FILES: OnceLock<PathBuf> = OnceLock::new();
 
-/// On native Windows `VICTORY_FILE_BACKED_PAGES=native` opts in. A configured
-/// directory alone, or `=1`, retains its Wine-only meaning. The caller has
-/// already checked and created the directory. All CPU views alias one sparse
-/// file per section; the storage and GPU copy paths add no per-frame copies.
+/// Enables sparse file-backed physical-page sections (`FSCTL_SET_SPARSE`,
+/// `FILE_FLAG_DELETE_ON_CLOSE`), shifting multi-GB `XMemAllocatePhysicalPages`
+/// pools off Windows system pagefile commit charge (`-5` to `-8 GiB` commit).
+/// Enabled by default on native Windows and Wine (`VICTORY_FILE_BACKED_PAGES=0`
+/// disables and reverts to pagefile-backed `SEC_RESERVE` sections).
 pub fn use_page_files(dir: PathBuf) {
-    if on_wine() || std::env::var_os("VICTORY_FILE_BACKED_PAGES").is_some_and(|v| v == "native") {
+    let disabled = std::env::var_os("VICTORY_FILE_BACKED_PAGES")
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
+    if on_wine() || !disabled {
+        tracing::info!(
+            dir = %dir.display(),
+            "xmem: sparse file-backed physical-page sections enabled (VICTORY_FILE_BACKED_PAGES=0 disables)"
+        );
         let _ = PAGE_FILES.set(dir);
     }
 }
@@ -841,10 +860,11 @@ fn parse_section_cache_bytes(raw: Option<&str>, total_ram: Option<u64>) -> usize
 
 /// `VICTORY_SECTION_CACHE_MB`: for file-backed pages, retain this many MiB of
 /// CPU mappings across all sections (`auto` scales 1024/2560/4096 MiB by
-/// physical RAM — sparse-file virtual views consume 64-bit VA space rather than
-/// private commit, so covering the active working set avoids Map/Unmap TLB
-/// shootdowns). Zero/unset keeps the whole-section view. Active readers hold
-/// their own references and can outlive cache eviction.
+/// physical RAM). Defaults to `0` (whole-section kept views): with
+/// `VICTORY_SOFT_VIEWS=1` active, a 2.5 GiB view cache churned 7,000-13,500
+/// `MapViewOfFile`/`UnmapViewOfFile` calls per 5 s (`23.6 s` thread-time) during
+/// scene transitions, whereas one kept view per sparse file consumes zero
+/// private commit and zero physical RAM for untouched pages.
 fn section_cache_bytes() -> usize {
     static BYTES: LazyLock<usize> = LazyLock::new(|| {
         let raw = std::env::var("VICTORY_SECTION_CACHE_MB").ok();

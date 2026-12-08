@@ -113,9 +113,12 @@ impl Config {
             .map_or_else(|| default_dir("data"), Ok)?;
         let directory = file.physical_pages_dir.filter(|p| !p.as_os_str().is_empty());
         let physical_pages_dir = match env("VICTORY_FILE_BACKED_PAGES").filter(|v| !v.is_empty()) {
-            Some(v) if v == "1" || v == "native" => Some(directory.unwrap_or_else(|| cache_dir.join("physical-pages"))),
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => None,
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("native") => {
+                Some(directory.unwrap_or_else(|| cache_dir.join("physical-pages")))
+            }
             Some(_) => None,
-            None => directory,
+            None => Some(directory.unwrap_or_else(|| cache_dir.join("physical-pages"))),
         };
         if is_within(&data_dir, &cache_dir)? {
             anyhow::bail!(

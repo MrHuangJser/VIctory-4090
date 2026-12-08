@@ -5868,6 +5868,19 @@ pub(crate) fn install() {
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // Demand-committed write-combined heap: commit any read or write fault
+        // inside the WC reservation BEFORE `safecopy`'s failing-exit redirect so
+        // VEH registration order can never abort a copy of a just-freed buffer.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && crate::wcdemand::fault(
+                r.ExceptionInformation[0],
+                r.ExceptionInformation[1],
+                r.ExceptionAddress as usize,
+            )
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE

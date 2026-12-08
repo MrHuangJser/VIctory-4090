@@ -29,6 +29,8 @@ mod capture;
 #[cfg(windows)]
 mod cardmeter;
 #[cfg(windows)]
+mod hostmem;
+#[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]
 mod compose;
@@ -116,6 +118,8 @@ mod memory;
 mod pairmiss;
 #[cfg(windows)]
 mod shadow;
+#[cfg(windows)]
+pub mod wcdemand;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;

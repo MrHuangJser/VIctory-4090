@@ -185,8 +185,10 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                 tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
                 return None;
             }
+            let made = made?;
+            crate::hostmem::heap(crate::hostmem::Pool::Streamed, &made);
             let fresh = Heap {
-                heap: made?,
+                heap: made,
                 free: vec![(0, HEAP_TILES)],
             };
             STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);

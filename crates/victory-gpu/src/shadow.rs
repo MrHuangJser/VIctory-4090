@@ -579,6 +579,12 @@ pub(crate) fn live_span_bytes() -> u64 {
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
+/// Live shadow bytes residing in PC / shared memory (non-carded buffers,
+/// loose windows, and spilled arenas).
+pub(crate) fn pc_span_bytes() -> u64 {
+    LIVE[1].load(Ordering::Relaxed).saturating_sub(live_span_bytes())
+}
+
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
 /// bytes and their "before" twins' bytes.
 pub(crate) fn card_stats() -> [u64; 10] {
@@ -2056,34 +2062,58 @@ fn pooled(n: usize) -> Vec<u8> {
 /// [`Shadow::writing`]), and the page faults of filling it.
 fn snapshots_kept() -> usize {
     static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
+    *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64))
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
+/// Pure retention count for [`give_back`]: keeps buffers (in descending
+/// capacity order) up to `max_count` and strictly within `cap_bytes` total —
+/// never retaining an oversized single buffer that exceeds `cap_bytes`.
+fn snapshot_pool_keep_count(capacities_desc: impl IntoIterator<Item = usize>, max_count: usize, cap_bytes: usize) -> usize {
+    let (mut kept, mut total) = (0usize, 0usize);
+    for cap in capacities_desc.into_iter().take(max_count) {
+        total = total.saturating_add(cap);
+        if total > cap_bytes {
+            break;
+        }
+        kept += 1;
+    }
+    kept
+}
+
+/// Returns a snapshot buffer to the pool: bounded strictly at 64 MiB total and
+/// `snapshots_kept()` buffers (default 64; drops to 16 MiB / 8 buffers under
+/// host memory pressure). Evicted buffers are dropped outside `POOL`'s lock.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    // An explicit LowSpec cap is strict, including the largest idle snapshot.
-    // Without it the original retention rule (including one oversized buffer) remains.
+    const DEFAULT_CAP: usize = 64 << 20;
+    const PRESSURED_CAP: usize = 16 << 20;
+    const PRESSURED_MAX_COUNT: usize = 8;
     static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let cap = *CAP.get_or_init(|| {
+    let explicit_cap = *CAP.get_or_init(|| {
         std::env::var("VICTORY_LOWSPEC_SNAPSHOT_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|mb| mb.min(512) << 20)
     });
+    let pressured = crate::residency::pressured();
+    let cap_bytes = match (explicit_cap, pressured) {
+        (Some(c), true) => c.min(PRESSURED_CAP),
+        (Some(c), false) => c,
+        (None, true) => PRESSURED_CAP,
+        (None, false) => DEFAULT_CAP,
+    };
+    let max_count = if pressured {
+        snapshots_kept().min(PRESSURED_MAX_COUNT)
+    } else {
+        snapshots_kept()
+    };
+    if v.capacity() > cap_bytes || max_count == 0 {
+        drop(v);
+        return;
+    }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if cap.map_or(kept > 0 && total > KEPT, |cap| total > cap) {
-            break;
-        }
-        kept += 1;
-    }
+    let kept = snapshot_pool_keep_count(pool.iter().map(Vec::capacity), max_count, cap_bytes);
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
     drop(pool);

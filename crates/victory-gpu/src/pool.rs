@@ -621,6 +621,10 @@ pub(crate) fn local_uav_buffer(device: &ID3D12Device, size: u64) -> Option<ID3D1
             tracing::warn!(error = %e, bytes = BUF_BLOCK, "no block of local buffer memory");
             return None;
         }
+        if let Some(ref h) = heap {
+            crate::residency::set_heap(device, h, crate::residency::Priority::Elevated);
+            crate::hostmem::heap(crate::hostmem::Pool::Copies, h);
+        }
         heap
     })?;
     let desc = D3D12_RESOURCE_DESC {
@@ -1339,11 +1343,12 @@ pub(crate) unsafe fn texture(
             crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, "no block of texture memory");
         }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident_soon(device, h, true)
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
+        if let Some(h) = &heap {
+            if let Err(e) = crate::host::resident_soon(device, h, true) {
+                tracing::warn!(error = %e, "a block of texture memory is not resident");
+                return None;
+            }
+            crate::hostmem::heap(crate::hostmem::Pool::Streamed, h);
         }
         heap
     })?;
@@ -1491,6 +1496,14 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             tracing::warn!(error = %e, ?kind, "a block of buffers is not resident");
             return None;
         }
+        let mem_pool = match kind {
+            CpuBuffer::Upload => {
+                crate::residency::set_heap(device, &heap, crate::residency::Priority::Low);
+                crate::hostmem::Pool::Upload
+            }
+            CpuBuffer::Shared => crate::hostmem::Pool::Copies,
+        };
+        crate::hostmem::heap(mem_pool, &heap);
         Some(heap)
     })?;
     let (flags, state) = match kind {

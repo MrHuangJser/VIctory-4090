@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn a_queued_worker_keeps_the_evicted_mapping_across_reset() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = Mutex::new(Pool::default());
+    let pool = ArenaPool::default();
     let cache = Arc::new(Cache::new());
     let map = || View::map_in(&pool, dir.path(), ALIGN, ALIGN, cache.clone()).unwrap();
     let original = map();
@@ -38,7 +38,7 @@ fn a_queued_worker_keeps_the_evicted_mapping_across_reset() {
 #[test]
 fn large_view_uses_chunked_subwindows_without_oversize_bypass() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = Mutex::new(Pool::default());
+    let pool = ArenaPool::default();
     let cache = Arc::new(Cache::new());
     // 12 MiB shadow under an 8 MiB view-cache budget: whole-view mapping
     // would bypass the cache every time, whereas 4 MiB chunks stay cached.
@@ -91,6 +91,32 @@ fn parse_view_limit_handles_auto_numeric_and_unset() {
     assert_eq!(parse_view_limit(Some("auto"), Some(64 * GIB)), 3072 * MIB);
 }
 
+#[test]
+fn concurrent_allocations_share_arena_without_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Arc::new(ArenaPool::default());
+    let cache = Arc::new(Cache::new());
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let dir = dir.path().to_path_buf();
+            let pool = pool.clone();
+            let cache = cache.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                View::map_in(&pool, &dir, ALIGN, 4 * CHUNK, cache).expect("must wait for arena, not fall back")
+            })
+        })
+        .collect();
+    let views: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let held = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(held.blocks.len(), 1, "all 8 threads should share one newly created sparse arena");
+    assert_eq!(held.blocks[0].next, 8 * ALIGN);
+    drop(held);
+    drop(views);
+}
+
 /// Run alone on a disk-backed volume. Both mirrors have identical capacity
 /// and the same touched bytes. The result is a process private-commit probe;
 /// system RAM and disk traffic during gameplay are measured separately.
@@ -133,7 +159,7 @@ fn file_shadow_commit_against_private_pages() {
 #[test]
 fn file_shadow_extents_stay_disjoint_and_fresh_until_the_last_owner_drops() {
     let folder = tempfile::tempdir().unwrap();
-    let pool = Mutex::new(Pool::default());
+    let pool = ArenaPool::default();
     let a = View::map(&pool, folder.path(), ALIGN + 13).unwrap();
     let b = View::map(&pool, folder.path(), ALIGN).unwrap();
     // SAFETY: disjoint owned mapped views of at least the tested sizes.

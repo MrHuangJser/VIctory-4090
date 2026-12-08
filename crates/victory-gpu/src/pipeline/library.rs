@@ -454,11 +454,20 @@ pub(crate) fn removal_note() -> String {
 /// (hundreds of thousands of pages), once after each burst of loads.
 /// `VICTORY_LIBRARY_TRIM=0`: the pages stay until Windows takes them.
 pub(crate) fn trim() {
+    if !crate::toggled!("VICTORY_LIBRARY_TRIM") {
+        return;
+    }
     let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
     if at == 0 || TRIMMED.load(Ordering::Relaxed) {
         return;
     }
-    let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    // Cap the quiet window at 15 s (even when free physical RAM >= 12 GiB would
+    // otherwise push `ram_idle_ms` to 5 minutes) so the ~1.5 GB mapped pipeline
+    // library leaves the process working set shortly after startup loads finish;
+    // pages remain warm in the Windows standby file cache until another process
+    // needs physical RAM.
+    const LIBRARY_MAX_QUIET_MS: u64 = 15_000;
+    let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram()).min(LIBRARY_MAX_QUIET_MS);
     if crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet_ms
         || TRIMMED.swap(true, Ordering::Relaxed)
     {

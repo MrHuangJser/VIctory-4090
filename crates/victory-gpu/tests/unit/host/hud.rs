@@ -60,3 +60,48 @@ fn toggle_visible_flips_state_atomically() {
     assert_eq!(toggle_visible(), initial);
     assert_eq!(visible(), initial);
 }
+
+#[test]
+fn hud_scale_is_compact_at_4k_and_honors_override() {
+    assert_eq!(hud_scale_for(2160, None), 2);
+    assert_eq!(hud_scale_for(1440, None), 2);
+    assert_eq!(hud_scale_for(1080, None), 1);
+    assert_eq!(hud_scale_for(2160, Some(1)), 1);
+    assert_eq!(hud_scale_for(1080, Some(3)), 3);
+    assert_eq!(hud_scale_for(2160, Some(9)), 4);
+}
+
+#[test]
+fn mini_hud_renders_32_cores_real_ram_and_cpu_time_within_compact_bounds() {
+    let snap = preview_snapshot([3840, 2160], "dlaa", "k", 2, "dlss", "hwrt", 32);
+    assert!(snap.ram_resident_gb > 0.0 && snap.ram_resident_gb <= snap.ram_total_gb);
+    assert!(snap.ram_sys_used_gb >= snap.ram_resident_gb);
+    assert!(snap.ram_commit_limit_gb >= snap.ram_total_gb);
+    assert!(snap.cpu_ms > 0.0);
+
+    // 32 logical cores (16 columns x 2 rows) must keep cell_w >= 13 so all 2-digit
+    // percentages stay legible while staying compact (220 px wide, < 210 px tall).
+    const { assert!(CARD_W == 220) };
+    const { assert!(INNER_W / 16 >= 13) };
+
+    for mode in [HudCpuMode::LogicalBars, HudCpuMode::PhysicalGrid] {
+        let cfg = HudConfig {
+            enabled: true,
+            position: HudPosition::TopLeft,
+            cpu_mode: mode,
+            items: HudItems::default(),
+        };
+        let (lw, lh) = card_logical_size(&cfg, snap.cpu_cores.len());
+        assert_eq!(lw, 220);
+        if mode == HudCpuMode::LogicalBars {
+            assert!(lh <= 210, "expected compact logical height <= 210, got {lh}");
+        }
+        let (sw, sh, rgb) = render_hud_rgb(&cfg, &snap, hud_scale_for(2160, None));
+        assert_eq!(sw, 440);
+        assert_eq!(sh, lh * 2);
+        assert_eq!(rgb.len(), (sw as usize) * (sh as usize));
+        // Non-uniform render: text/bars must paint beyond plain background + border.
+        assert!(rgb.contains(&COL_CYAN));
+        assert!(rgb.contains(&COL_GREEN));
+    }
+}

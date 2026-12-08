@@ -2006,31 +2006,78 @@ fn blas_arena_packer_suballocates_packs_tails_and_rolls_over() {
     let mut packer = ArenaPacker::<u64>::new(BLAS_ARENA_BYTES);
     let make = |idx: u64| Some((idx + 1, 0x1_0000_0000 + idx * BLAS_ARENA_BYTES));
 
-    // Fill chunk 0 almost completely: 4 x 3 MiB + 1 x 3 MiB = 15 MiB used, 1 MiB tail left.
+    // Fill chunk 0 almost completely: 5 x 3 MiB = 15 MiB used, 1 MiB tail left.
     for i in 0..5 {
-        let (chunk, va) = packer.alloc_with(3 << 20, make).unwrap();
+        let (cidx, off, chunk, va, dropped, _) = packer.alloc_with(3 << 20, 0, 1, make).unwrap();
+        assert_eq!(cidx, 0);
+        assert_eq!(off, i * (3 << 20));
         assert_eq!(chunk, 1);
         assert_eq!(va, 0x1_0000_0000 + i * (3 << 20));
+        assert!(dropped.is_empty());
     }
     assert_eq!(packer.chunks_created, 1);
+    assert_eq!(packer.live_chunks, 1);
 
-    // 2 MiB does not fit in chunk 0's 1 MiB tail -> opens chunk 1 while keeping chunk 0 open.
-    let (chunk, va) = packer.alloc_with(2 << 20, make).unwrap();
+    // 2 MiB does not fit in chunk 0's 1 MiB tail -> opens chunk 1 while keeping chunk 0 live.
+    let (cidx, off, chunk, va, _, _) = packer.alloc_with(2 << 20, 0, 1, make).unwrap();
+    assert_eq!(cidx, 1);
+    assert_eq!(off, 0);
     assert_eq!(chunk, 2);
     assert_eq!(va, 0x1_0000_0000 + BLAS_ARENA_BYTES);
     assert_eq!(packer.chunks_created, 2);
+    assert_eq!(packer.live_chunks, 2);
 
-    // Subsequent 512 KiB slices pack into chunk 0's remaining 1 MiB tail without opening chunk 2.
-    let (c_a, va_a) = packer.alloc_with(512 << 10, make).unwrap();
-    let (c_b, va_b) = packer.alloc_with(512 << 10, make).unwrap();
-    assert_eq!(c_a, 1);
-    assert_eq!(c_b, 1);
-    assert_eq!(va_a, 0x1_0000_0000 + (15 << 20));
-    assert_eq!(va_b, 0x1_0000_0000 + (15 << 20) + (512 << 10));
+    // Fullest-chunk-first packs subsequent 512 KiB slices into chunk 0's 1 MiB tail.
+    let (c_idx_a, _, c_a, va_a, _, _) = packer.alloc_with(512 << 10, 0, 1, make).unwrap();
+    let (c_idx_b, _, c_b, va_b, _, _) = packer.alloc_with(512 << 10, 0, 1, make).unwrap();
+    assert_eq!((c_idx_a, c_a, va_a), (0, 1, 0x1_0000_0000 + (15 << 20)));
+    assert_eq!((c_idx_b, c_b, va_b), (0, 1, 0x1_0000_0000 + (15 << 20) + (512 << 10)));
     assert_eq!(packer.chunks_created, 2);
-    // Chunk 0 is now completely full and retired from the open list; only chunk 1 remains.
-    assert_eq!(packer.open.len(), 1);
-    assert_eq!(packer.open[0].0, 2);
+    assert_eq!(packer.chunks[0].as_ref().unwrap().free_bytes, 0);
+}
+
+#[test]
+fn blas_arena_coalesces_holes_and_reclaims_empty_chunks() {
+    let mut packer = ArenaPacker::<u64>::new(BLAS_ARENA_BYTES);
+    let make = |idx: u64| Some((idx + 1, 0x2_0000_0000 + idx * BLAS_ARENA_BYTES));
+
+    // Allocate 4 x 4 MiB filling chunk 0 completely, plus 1 x 4 MiB in chunk 1.
+    let mut a = Vec::new();
+    for _ in 0..4 {
+        let (idx, off, _, _, _, _) = packer.alloc_with(4 << 20, 0, 1, make).unwrap();
+        a.push((idx, off));
+    }
+    let (c1, o1, _, _, _, _) = packer.alloc_with(4 << 20, 0, 1, make).unwrap();
+    assert_eq!(c1, 1);
+    assert_eq!(packer.live_chunks, 2);
+
+    // Free two adjacent 4 MiB slices in chunk 0 (ready at sub 10).
+    packer.free(a[1].0, a[1].1, 4 << 20, 10);
+    packer.free(a[2].0, a[2].1, 4 << 20, 10);
+    // Before sub 10, the resting slices cannot be reused yet.
+    assert_eq!(packer.reclaim_ready(9, 1).1, 0);
+    // At sub 10 they coalesce into one 8 MiB free interval in chunk 0 (fuller than chunk 1!).
+    let (idx, off, _, _, _, reclaimed) = packer.alloc_with(8 << 20, 10, 1, make).unwrap();
+    assert_eq!(reclaimed, 8 << 20);
+    assert_eq!((idx, off), (0, 4 << 20), "adjacent 4 MiB holes must coalesce into an 8 MiB slice");
+    assert_eq!(packer.live_chunks, 2, "must reuse coalesced hole instead of allocating chunk 2");
+
+    // Free the single slice in chunk 1 and trim with max_spares=0 -> chunk 1 releases.
+    packer.free(c1, o1, 4 << 20, 20);
+    let (dropped, _) = packer.reclaim_ready(20, 0);
+    assert_eq!(dropped, vec![2], "drained chunk 1 must be released back to the host");
+    assert_eq!(packer.live_chunks, 1);
+
+    // Churn 200 mixed-size waves without leaking chunks.
+    for wave in 0..200u64 {
+        let sub = 30 + wave * 2;
+        let sz = if wave % 2 == 0 { 128 << 10 } else { 768 << 10 };
+        let (ci, co, _, _, _, _) = packer.alloc_with(sz, sub, 0, make).unwrap();
+        packer.free(ci, co, sz, sub + 1);
+    }
+    let (dropped_end, _) = packer.reclaim_ready(1000, 0);
+    let _ = dropped_end;
+    assert!(packer.live_chunks <= 2, "churn must stay bounded, got {}", packer.live_chunks);
 }
 
 #[test]

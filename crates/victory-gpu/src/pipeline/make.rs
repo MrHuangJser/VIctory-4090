@@ -416,7 +416,7 @@ impl Pending {
     /// Whether a compile the memory guard put off waits for its time to be
     /// tried again.
     fn retry_waits(&self) -> bool {
-        let at = self.retry_at.load(Ordering::Relaxed);
+        let at = self.retry_at.load(Ordering::Acquire);
         at != 0 && crate::host::now_ms() < at
     }
 
@@ -432,8 +432,12 @@ impl Pending {
                 "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
             );
         }
-        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
-        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Release);
+        self.queue_state.store(NOT_QUEUED, Ordering::Release);
+        // Wake any draw thread currently blocked in `wait()` so a deferred
+        // screen pass exits immediately instead of stalling for `VICTORY_SCREEN_WAIT_MS`.
+        let _held = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+        DONE.1.notify_all();
     }
 }
 
@@ -899,6 +903,9 @@ fn held_room() -> Option<Duration> {
 /// Whether a draw waits only for a pipeline a worker can make now: one
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
+    if p.retry_waits() {
+        return;
+    }
     let screen = p.waits_as_screen();
     let budget = if screen { screen_budget() } else { wait_budget() };
     let room = held_room();
@@ -931,7 +938,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.retry_waits() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;

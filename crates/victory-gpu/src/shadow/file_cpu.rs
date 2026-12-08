@@ -8,7 +8,7 @@ use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
@@ -87,45 +87,71 @@ struct Pool {
     retry: Option<Instant>,
 }
 
-// Allocation threads reserve disjoint extents under this lock. File creation,
-// section mapping, unmapping and final handle release take place outside it.
-static POOL: Mutex<Pool> = Mutex::new(Pool { blocks: Vec::new(), making: false, retry: None });
+#[derive(Default)]
+struct ArenaPool {
+    state: Mutex<Pool>,
+    ready: Condvar,
+}
 
-fn extent(pool: &Mutex<Pool>, dir: &Path, size: u64) -> Option<(Arc<Arena>, u64)> {
+impl ArenaPool {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(Pool { blocks: Vec::new(), making: false, retry: None }),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+// Allocation threads reserve disjoint extents under this lock. File creation,
+// section mapping, unmapping and final handle release take place outside it,
+// while concurrent callers wait on `ready` instead of falling back to private
+// `VirtualAlloc(MEM_COMMIT)` mirrors.
+static POOL: ArenaPool = ArenaPool::new();
+
+fn extent(pool: &ArenaPool, dir: &Path, size: u64) -> Option<(Arc<Arena>, u64)> {
     let rounded = size.checked_next_multiple_of(ALIGN)?;
     if rounded == 0 || rounded > LIMIT { return None; }
     let capacity = BLOCK.max(rounded);
-    let mut held = pool.lock().unwrap_or_else(|e| e.into_inner());
-    held.blocks.retain(|b| b.arena.strong_count() != 0);
-    for block in &mut held.blocks {
-        if rounded <= block.capacity - block.next && let Some(arena) = block.arena.upgrade() {
-            let offset = block.next;
-            block.next += rounded;
-            return Some((arena, offset));
+    let mut held = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        held.blocks.retain(|b| b.arena.strong_count() != 0);
+        for block in &mut held.blocks {
+            if rounded <= block.capacity - block.next && let Some(arena) = block.arena.upgrade() {
+                let offset = block.next;
+                block.next += rounded;
+                return Some((arena, offset));
+            }
         }
-    }
-    // A whole block disappears when its last shadow drops. Within a live
-    // block an old extent is never reused: a fresh twin starts entirely zero.
-    if held.making || held.retry.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
-        || held.blocks.iter().map(|b| b.capacity).sum::<u64>() > LIMIT - capacity {
-        return None;
-    }
-    held.making = true;
-    drop(held);
-    let made = Arena::create(dir, capacity);
-    let mut held = pool.lock().unwrap_or_else(|e| e.into_inner());
-    held.making = false;
-    let arena = match made {
-        Ok(a) => Arc::new(a),
-        Err(e) => {
-            if held.retry.is_none() { tracing::warn!(error = %e, "could not create file-backed CPU shadow arena"); }
-            held.retry = Some(Instant::now());
+        // A whole block disappears when its last shadow drops. Within a live
+        // block an old extent is never reused: a fresh twin starts entirely zero.
+        if held.making {
+            held = pool.ready.wait(held).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if held.retry.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            || held.blocks.iter().map(|b| b.capacity).sum::<u64>() > LIMIT - capacity
+        {
             return None;
         }
-    };
-    held.retry = None;
-    held.blocks.push(Block { arena: Arc::downgrade(&arena), capacity, next: rounded });
-    Some((arena, 0))
+        held.making = true;
+        drop(held);
+        let made = Arena::create(dir, capacity);
+        let mut held = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        held.making = false;
+        let arena = match made {
+            Ok(a) => Arc::new(a),
+            Err(e) => {
+                if held.retry.is_none() { tracing::warn!(error = %e, "could not create file-backed CPU shadow arena"); }
+                held.retry = Some(Instant::now());
+                pool.ready.notify_all();
+                return None;
+            }
+        };
+        held.retry = None;
+        held.blocks.push(Block { arena: Arc::downgrade(&arena), capacity, next: rounded });
+        pool.ready.notify_all();
+        return Some((arena, 0));
+    }
 }
 
 /// A CPU mapping owned until its last borrower finishes, including work queued
@@ -206,10 +232,12 @@ fn parse_view_limit(raw: Option<&str>, total_ram: Option<u64>) -> u64 {
 
 // `VICTORY_SHADOW_VIEW_CACHE_MB`: retain at most this much mapped capacity
 // between accesses (`auto` scales 512/1536/3072 MiB of virtual views by
-// physical RAM). Unset or zero pins each view for the lifetime of its shadow.
+// physical RAM). Defaults to `auto` in production (`0` pins each view for the
+// lifetime of its shadow).
 static VIEW_LIMIT: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
     let raw = std::env::var("VICTORY_SHADOW_VIEW_CACHE_MB").ok();
-    parse_view_limit(raw.as_deref(), total_physical_ram())
+    let effective = raw.as_deref().or(if cfg!(test) { None } else { Some("auto") });
+    parse_view_limit(effective, total_physical_ram())
 });
 static MAPPED: AtomicU64 = AtomicU64::new(0);
 static NEXT_VIEW: AtomicU64 = AtomicU64::new(0);
@@ -327,11 +355,11 @@ pub(super) struct View {
 }
 
 impl View {
-    fn map(pool: &Mutex<Pool>, dir: &Path, size: u64) -> Option<Self> {
+    fn map(pool: &ArenaPool, dir: &Path, size: u64) -> Option<Self> {
         Self::map_in(pool, dir, size, *VIEW_LIMIT, CACHE.clone())
     }
 
-    fn map_in(pool: &Mutex<Pool>, dir: &Path, size: u64, limit: u64, cache: Arc<Cache>) -> Option<Self> {
+    fn map_in(pool: &ArenaPool, dir: &Path, size: u64, limit: u64, cache: Arc<Cache>) -> Option<Self> {
         let (arena, offset) = extent(pool, dir, size)?;
         let pinned = if limit == 0 { Some(MappingLease::open(&arena, offset, 0, size)?) } else { None };
         LIVE.fetch_add(size, Relaxed);
@@ -451,7 +479,7 @@ impl View {
 
     #[cfg(test)]
     pub(super) fn for_test(dir: &Path, size: u64) -> Option<Self> {
-        Self::map(&Mutex::new(Pool::default()), dir, size)
+        Self::map(&ArenaPool::default(), dir, size)
     }
 }
 
@@ -477,7 +505,7 @@ pub(super) fn report() {
     let now = crate::host::now_ms();
     let last = LAST.load(Relaxed);
     if now.saturating_sub(last) < 5000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() { return; }
-    let held = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let held = POOL.state.lock().unwrap_or_else(|e| e.into_inner());
     let (mut arenas, mut capacity, mut used) = (0, 0, 0);
     for b in held.blocks.iter().filter(|b| b.arena.strong_count() > 0) {
         arenas += 1;

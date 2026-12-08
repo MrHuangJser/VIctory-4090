@@ -24,6 +24,29 @@ pub struct KnownBuild {
     pub required_files: &'static [RequiredFile],
     /// Checked offsets for the keyboard prompt hook.
     pub key_prompts: prompts::HookOffsets,
+    /// Checked offsets for demand-committing the title's write-combined heap.
+    pub wc_heap: Option<WcHeapHooks>,
+}
+
+/// A title function entry verified before detouring.
+#[derive(Debug, Clone, Copy)]
+pub struct HookFunction {
+    pub rva: usize,
+    pub entry: &'static [u8],
+    pub rip_relative: &'static [usize],
+}
+
+/// Exact retail-build hooks for the title's write-combined heap allocator
+/// (`xmem_extheap_alloc_vfn` / `xmem_extheap_free_vfn`), enabling safe demand
+/// `MEM_COMMIT` on allocation and `MEM_DECOMMIT` on free (`victory_gpu::wcdemand`).
+#[derive(Debug, Clone, Copy)]
+pub struct WcHeapHooks {
+    /// RVA of `g_mem_wc_heap_allocator`.
+    pub allocator: usize,
+    /// `xmem_extheap_alloc_vfn(allocator, size, align) -> address`.
+    pub alloc: HookFunction,
+    /// `xmem_extheap_free_vfn(allocator, address)`.
+    pub free: HookFunction,
 }
 
 /// A file of the package that the build needs, relative to its folder
@@ -110,6 +133,21 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),
     },
+    wc_heap: Some(WcHeapHooks {
+        allocator: 0x71C_2808,
+        // `xmem_extheap_alloc_vfn`: push r14, rsi, rdi, rbx; sub rsp, 28h.
+        alloc: HookFunction {
+            rva: 0x221_A620,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // `xmem_extheap_free_vfn`: push rsi, rdi, rbx; sub rsp, 20h.
+        free: HookFunction {
+            rva: 0x53E_A000,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+    }),
 }];
 
 /// What is wrong with a package's required files: those not there, and

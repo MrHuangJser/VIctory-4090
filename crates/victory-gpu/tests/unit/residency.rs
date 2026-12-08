@@ -77,3 +77,79 @@ fn a_scaled_default_takes_the_switch_and_falls_back_by_host_size() {
     assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
     assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
 }
+
+#[test]
+fn residency_priority_ordering_stays_within_d3d12_guaranteed_range() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
+        D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESIDENCY_PRIORITY_MINIMUM,
+        D3D12_RESIDENCY_PRIORITY_NORMAL,
+    };
+    let min = D3D12_RESIDENCY_PRIORITY_MINIMUM.0 as u32;
+    let low = Priority::Low.raw().0 as u32;
+    let normal = D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32;
+    let elevated = Priority::Elevated.raw().0 as u32;
+    let critical = Priority::Critical.raw().0 as u32;
+    let max = D3D12_RESIDENCY_PRIORITY_MAXIMUM.0 as u32;
+    assert_eq!(low, D3D12_RESIDENCY_PRIORITY_LOW.0 as u32);
+    assert_eq!(critical, D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32);
+    assert!(min < low && low < normal && normal < elevated && elevated < critical && critical < max);
+}
+
+#[test]
+fn residency_texture_flags_classify_targets_uavs_and_read_only() {
+    assert_eq!(for_texture_flags(0), None);
+    assert_eq!(for_texture_flags(0x8), None);
+    assert_eq!(for_texture_flags(0x1), Some(Priority::Critical));
+    assert_eq!(for_texture_flags(0x2), Some(Priority::Critical));
+    assert_eq!(for_texture_flags(0x1 | 0x4), Some(Priority::Critical));
+    assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
+}
+
+#[test]
+fn residency_set_resource_and_heap_succeed_on_host_device() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    let Some(host) = crate::host::host() else { return };
+    let before = priority_counts();
+    let heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: 64 << 10,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain heap creation on live device.
+    unsafe { host.device.CreateHeap(&heap_desc, &mut heap) }.expect("CreateHeap");
+    set_heap(&host.device, heap.as_ref().unwrap(), Priority::Critical);
+
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 4096,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+    let mut up: Option<ID3D12Resource> = None;
+    // SAFETY: plain upload buffer creation on live device.
+    unsafe {
+        host.device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &buf_desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+            &mut up,
+        )
+    }
+    .expect("CreateCommittedResource");
+    set_resource(&host.device, up.as_ref().unwrap(), Priority::Low);
+    let after = priority_counts();
+    assert!(after[0] > before[0], "Critical heap priority should succeed");
+    assert!(after[2] > before[2], "Low upload resource priority should succeed");
+    assert_eq!(after[3], before[3], "no SetResidencyPriority errors expected");
+}

@@ -1521,10 +1521,11 @@ struct HostAs {
     /// build arenas and permanent compacted arenas lifetime-separated and
     /// guarantees `src.buffer != dst.buffer` during hardware compaction).
     compact_pool: bool,
-    /// True when this slice was suballocated from a shared 16 MiB [`BlasArena`]
-    /// rather than a dedicated committed buffer, so [`BlasPool::trim_ready`]
-    /// only drops it when the entire backing arena can be released.
-    from_arena: bool,
+    /// When `Some((chunk_idx, offset))`, this BLAS slice was suballocated from
+    /// [`BLAS_ARENA`] (or [`COMPACT_ARENA`] when `compact_pool` is true) and
+    /// returns directly to that chunk's coalescing free-list on drop so freed
+    /// holes are reused and completely drained 16 MiB arenas are released.
+    arena_slot: Option<(usize, u64)>,
 }
 
 impl HostAs {
@@ -1775,9 +1776,6 @@ const BLAS_ARENA_MIN_ITEM: u64 = 4 << 10;
 /// Largest BLAS suballocated from a shared arena (4 MiB); larger BLASes use
 /// dedicated committed buffers via [`blas_alloc_size`].
 const BLAS_ARENA_MAX_ITEM: u64 = 4 << 20;
-/// Maximum partially-filled arena chunks retained for first-fit tail packing so
-/// an oversized request never strands usable tail space in an open chunk.
-const BLAS_ARENA_MAX_OPEN: usize = 4;
 
 fn blas_alloc_size(need: u64) -> u64 {
     if need <= BLAS_POOL_MIN_ITEM {
@@ -1815,63 +1813,192 @@ fn blas_arena_size(need: u64) -> u64 {
 
 /// Whether `size` is a valid pooled BLAS bucket (either an arena slice bucket
 /// in `4 KiB..=4 MiB` or a dedicated committed bucket in `64 KiB..=16 MiB`).
+#[cfg(test)]
 fn blas_slice_poolable(size: u64) -> bool {
     ((BLAS_ARENA_MIN_ITEM..=BLAS_ARENA_MAX_ITEM).contains(&size) && size == blas_arena_size(size))
         || blas_poolable(size)
 }
 
-/// Generic first-fit bump-arena packer over fixed-size chunks (`BLAS_ARENA_BYTES`).
-/// Keeps up to [`BLAS_ARENA_MAX_OPEN`] partially-filled chunks so a large rollover
-/// does not discard remaining tail space; chunks with `< BLAS_ARENA_MIN_ITEM`
-/// bytes left leave `open` and free automatically once every referencing slice drops.
+/// One 16 MiB backing arena chunk with coalescing free-interval tracking.
+struct ArenaChunk<T> {
+    buffer: T,
+    base_va: u64,
+    free_bytes: u64,
+    /// Coalesced free byte intervals (`offset -> len`), all 256-byte aligned.
+    free: BTreeMap<u64, u64>,
+}
+
+/// Fullest-chunk-first coalescing free-list allocator over fixed-size chunks
+/// (`BLAS_ARENA_BYTES`). Freed slices rest in `resting` until `finished >=
+/// ready_sub`, then coalesce back into their owning chunk's `BTreeMap`. Empty
+/// chunks beyond `max_spares` are released immediately outside the lock, so
+/// open-world BLAS churn never strands Swiss-cheese holes across 16 MiB arenas.
 struct ArenaPacker<T> {
-    open: Vec<(T, u64, u64)>,
+    chunks: Vec<Option<ArenaChunk<T>>>,
+    /// `(ready_sub, chunk_idx, offset, len)` awaiting GPU completion.
+    resting: VecDeque<(u64, usize, u64, u64)>,
+    last_ready_sub: u64,
+    resting_bytes: u64,
     chunk_bytes: u64,
     chunks_created: u64,
+    live_chunks: u64,
 }
 
 impl<T: Clone> ArenaPacker<T> {
-    fn new(chunk_bytes: u64) -> Self {
+    const fn new(chunk_bytes: u64) -> Self {
         Self {
-            open: Vec::new(),
+            chunks: Vec::new(),
+            resting: VecDeque::new(),
+            last_ready_sub: 0,
+            resting_bytes: 0,
             chunk_bytes,
             chunks_created: 0,
+            live_chunks: 0,
         }
     }
 
-    fn alloc_with<F>(&mut self, size: u64, create: F) -> Option<(T, u64)>
+    /// Reclaims all resting slices with `ready_sub <= finished`, coalesces
+    /// adjacent free intervals, and releases empty chunks above `max_spares`.
+    /// Returns `(dropped_chunk_buffers, reclaimed_resting_bytes)`.
+    fn reclaim_ready(&mut self, finished: u64, max_spares: usize) -> (Vec<T>, u64) {
+        let mut reclaimed = 0u64;
+        while let Some(&(ready_sub, chunk_idx, offset, len)) = self.resting.front() {
+            if ready_sub > finished {
+                break;
+            }
+            self.resting.pop_front();
+            self.resting_bytes = self.resting_bytes.saturating_sub(len);
+            reclaimed = reclaimed.saturating_add(len);
+            let Some(Some(chunk)) = self.chunks.get_mut(chunk_idx) else {
+                continue;
+            };
+            let mut start = offset;
+            let mut size = len;
+            if let Some((&before, &before_len)) = chunk.free.range(..start).next_back()
+                && before + before_len == start
+            {
+                chunk.free.remove(&before);
+                start = before;
+                size += before_len;
+            }
+            if let Some(after_len) = chunk.free.remove(&(start + size)) {
+                size += after_len;
+            }
+            chunk.free.insert(start, size);
+            chunk.free_bytes = chunk.free_bytes.saturating_add(len);
+        }
+        let mut empty_seen = 0usize;
+        let mut dropped = Vec::new();
+        for slot in &mut self.chunks {
+            if slot.as_ref().is_some_and(|c| c.free_bytes == self.chunk_bytes) {
+                empty_seen += 1;
+                if empty_seen > max_spares
+                    && let Some(chunk) = slot.take()
+                {
+                    self.live_chunks = self.live_chunks.saturating_sub(1);
+                    dropped.push(chunk.buffer);
+                }
+            }
+        }
+        (dropped, reclaimed)
+    }
+
+    /// Attempts to suballocate `size` bytes from the fullest existing live
+    /// chunk that has a contiguous free interval `>= size`.
+    #[allow(clippy::type_complexity)]
+    fn alloc_existing(
+        &mut self,
+        size: u64,
+        finished: u64,
+        max_spares: usize,
+    ) -> (Option<(usize, u64, T, u64)>, Vec<T>, u64) {
+        debug_assert!(size > 0 && size <= self.chunk_bytes && size.is_multiple_of(256));
+        let (dropped, reclaimed) = self.reclaim_ready(finished, max_spares);
+        // Fullest chunk first (fewest free_bytes >= size) so partially-used
+        // chunks pack tightly and nearly-empty chunks drain and free.
+        let best = self
+            .chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                let c = slot.as_ref()?;
+                if c.free_bytes < size {
+                    return None;
+                }
+                let (&off, &len) = c.free.iter().find(|&(_, &l)| l >= size)?;
+                Some((c.free_bytes, idx, off, len))
+            })
+            .min_by_key(|&(free_bytes, idx, _, _)| (free_bytes, idx));
+        let Some((_, idx, off, len)) = best else {
+            return (None, dropped, reclaimed);
+        };
+        let chunk = self.chunks[idx].as_mut().expect("selected live arena chunk");
+        chunk.free.remove(&off);
+        if len > size {
+            chunk.free.insert(off + size, len - size);
+        }
+        chunk.free_bytes -= size;
+        let va = chunk.base_va + off;
+        let buf = chunk.buffer.clone();
+        (Some((idx, off, buf, va)), dropped, reclaimed)
+    }
+
+    /// Inserts a newly created chunk and carves `[0, size)` from it.
+    fn insert_chunk_and_alloc(&mut self, buffer: T, base_va: u64, size: u64) -> (usize, u64, T, u64) {
+        debug_assert!(size > 0 && size <= self.chunk_bytes && size.is_multiple_of(256));
+        let mut free = BTreeMap::new();
+        let rem = self.chunk_bytes.saturating_sub(size);
+        if rem > 0 {
+            free.insert(size, rem);
+        }
+        let chunk = ArenaChunk {
+            buffer: buffer.clone(),
+            base_va,
+            free_bytes: rem,
+            free,
+        };
+        let idx = if let Some(pos) = self.chunks.iter().position(Option::is_none) {
+            self.chunks[pos] = Some(chunk);
+            pos
+        } else {
+            let pos = self.chunks.len();
+            self.chunks.push(Some(chunk));
+            pos
+        };
+        self.chunks_created += 1;
+        self.live_chunks += 1;
+        (idx, 0, buffer, base_va)
+    }
+
+    /// Allocates `size` bytes from an existing chunk or creates a new one via `create`.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    fn alloc_with<F>(
+        &mut self,
+        size: u64,
+        finished: u64,
+        max_spares: usize,
+        create: F,
+    ) -> Option<(usize, u64, T, u64, Vec<T>, u64)>
     where
         F: FnOnce(u64) -> Option<(T, u64)>,
     {
-        debug_assert!(size > 0 && size <= self.chunk_bytes && size.is_multiple_of(256));
-        if let Some(pos) = self
-            .open
-            .iter()
-            .position(|(_, _, cursor)| cursor.saturating_add(size) <= self.chunk_bytes)
-        {
-            let (buf, base_va, cursor) = &mut self.open[pos];
-            let va = *base_va + *cursor;
-            *cursor += size;
-            let out = (buf.clone(), va);
-            if self.chunk_bytes.saturating_sub(*cursor) < BLAS_ARENA_MIN_ITEM {
-                self.open.swap_remove(pos);
-            }
-            return Some(out);
+        let (hit, dropped, reclaimed) = self.alloc_existing(size, finished, max_spares);
+        if let Some((idx, off, buf, va)) = hit {
+            return Some((idx, off, buf, va, dropped, reclaimed));
         }
-        let idx = self.chunks_created;
-        let (buf, base_va) = create(idx)?;
-        self.chunks_created += 1;
-        let out = (buf.clone(), base_va);
-        if self.chunk_bytes.saturating_sub(size) >= BLAS_ARENA_MIN_ITEM {
-            if self.open.len() >= BLAS_ARENA_MAX_OPEN
-                && let Some((fullest, _)) =
-                    self.open.iter().enumerate().max_by_key(|(_, (_, _, c))| *c)
-            {
-                self.open.swap_remove(fullest);
-            }
-            self.open.push((buf, base_va, size));
-        }
-        Some(out)
+        let (buf, base_va) = create(self.chunks_created)?;
+        let (idx, off, buf, va) = self.insert_chunk_and_alloc(buf, base_va, size);
+        Some((idx, off, buf, va, dropped, reclaimed))
+    }
+
+    /// Schedules a freed slice `[offset, offset + size)` to return once GPU
+    /// submissions reach `ready_sub`.
+    fn free(&mut self, chunk_idx: usize, offset: u64, size: u64, mut ready_sub: u64) {
+        ready_sub = ready_sub.max(self.last_ready_sub);
+        self.last_ready_sub = ready_sub;
+        self.resting.push_back((ready_sub, chunk_idx, offset, size));
+        self.resting_bytes = self.resting_bytes.saturating_add(size);
     }
 }
 
@@ -1884,32 +2011,106 @@ struct BlasArena {
 unsafe impl Send for BlasArena {}
 
 impl BlasArena {
-    fn new(label: &'static str) -> Self {
+    const fn new(label: &'static str) -> Self {
         Self {
             label,
             packer: ArenaPacker::new(BLAS_ARENA_BYTES),
         }
     }
 
-    fn alloc(&mut self, device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, u64)> {
-        let label = self.label;
-        let chunk_bytes = self.packer.chunk_bytes;
-        self.packer.alloc_with(size, |idx| {
-            let buf = create_default_buffer(
-                device,
-                chunk_bytes,
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                || format!("hwrt {label} arena #{idx} ({} MiB)", chunk_bytes >> 20),
+    /// Allocates `size` bytes from `arena`, dropping the mutex across
+    /// `CreateCommittedResource` if a fresh 16 MiB chunk must be created.
+    /// Returns `(chunk_idx, offset, buffer, gpu_va, reused_existing)`.
+    fn alloc(
+        arena: &Mutex<Self>,
+        device: &ID3D12Device,
+        size: u64,
+        finished: u64,
+        max_spares: usize,
+    ) -> Option<(usize, u64, ID3D12Resource, u64, bool)> {
+        let (hit, dropped, reclaimed, label, chunk_bytes, next_idx) = {
+            let mut guard = arena.lock().unwrap_or_else(|e| e.into_inner());
+            let (hit, dropped, reclaimed) = guard.packer.alloc_existing(size, finished, max_spares);
+            (
+                hit,
+                dropped,
+                reclaimed,
+                guard.label,
+                guard.packer.chunk_bytes,
+                guard.packer.chunks_created,
             )
-            .ok()?;
-            // SAFETY: live resource.
-            let base_va = unsafe { buf.GetGPUVirtualAddress() };
+        };
+        if reclaimed > 0 {
+            BVH_POOL_BYTES.fetch_sub(reclaimed, Ordering::Relaxed);
+        }
+        if !dropped.is_empty() {
+            STATS[26].fetch_sub(dropped.len() as u64, Ordering::Relaxed);
+            retire_resources(dropped);
+        }
+        if let Some((idx, off, buf, va)) = hit {
+            return Some((idx, off, buf, va, true));
+        }
+        let fresh = create_default_buffer(
+            device,
+            chunk_bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            || format!("hwrt {label} arena #{next_idx} ({} MiB)", chunk_bytes >> 20),
+        )
+        .ok()?;
+        // SAFETY: live resource.
+        let base_va = unsafe { fresh.GetGPUVirtualAddress() };
+        let (res, extra, dropped2, reclaimed2, grew) = {
+            let mut guard = arena.lock().unwrap_or_else(|e| e.into_inner());
+            let (hit2, dropped2, reclaimed2) = guard.packer.alloc_existing(size, finished, max_spares);
+            if let Some(h) = hit2 {
+                (h, Some(fresh), dropped2, reclaimed2, false)
+            } else {
+                let h = guard.packer.insert_chunk_and_alloc(fresh, base_va, size);
+                (h, None, dropped2, reclaimed2, true)
+            }
+        };
+        if reclaimed2 > 0 {
+            BVH_POOL_BYTES.fetch_sub(reclaimed2, Ordering::Relaxed);
+        }
+        if grew {
             STATS[26].fetch_add(1, Ordering::Relaxed);
-            Some((buf, base_va))
-        })
+        }
+        if !dropped2.is_empty() {
+            STATS[26].fetch_sub(dropped2.len() as u64, Ordering::Relaxed);
+            retire_resources(dropped2);
+        }
+        drop(extra);
+        Some((res.0, res.1, res.2, res.3, !grew))
+    }
+
+    fn free(arena: &Mutex<Self>, chunk_idx: usize, offset: u64, size: u64, ready_sub: u64) {
+        arena
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .packer
+            .free(chunk_idx, offset, size, ready_sub);
+        BVH_POOL_BYTES.fetch_add(size, Ordering::Relaxed);
+    }
+
+    fn trim(arena: &Mutex<Self>, finished: u64, max_spares: usize) -> Vec<ID3D12Resource> {
+        let (dropped, reclaimed) = arena
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .packer
+            .reclaim_ready(finished, max_spares);
+        if reclaimed > 0 {
+            BVH_POOL_BYTES.fetch_sub(reclaimed, Ordering::Relaxed);
+        }
+        if !dropped.is_empty() {
+            STATS[26].fetch_sub(dropped.len() as u64, Ordering::Relaxed);
+        }
+        dropped
     }
 }
+
+static BLAS_ARENA: Mutex<BlasArena> = Mutex::new(BlasArena::new("blas"));
+static COMPACT_ARENA: Mutex<BlasArena> = Mutex::new(BlasArena::new("compact"));
 
 struct PooledBlas {
     ready_sub: u64,
@@ -2066,7 +2267,19 @@ impl Drop for HostAs {
         if self.kind == AsKind::Blas && check_on() && self.submitted.load(Ordering::Acquire) {
             check::buried(self.gpu_va, self.console_va, self.size, self.let_go.load(Ordering::Relaxed));
         }
-        if self.kind == AsKind::Blas && blas_slice_poolable(self.size) {
+        if self.kind == AsKind::Blas
+            && let Some((chunk_idx, offset)) = self.arena_slot
+        {
+            let (started, _) = crate::host::submissions();
+            let lag = crate::host::bury_lag().max(BLAS_POOL_REUSE_LAG);
+            let ready_sub = started
+                .saturating_add(crate::queue::queued())
+                .saturating_add(lag);
+            let arena = if self.compact_pool { &COMPACT_ARENA } else { &BLAS_ARENA };
+            BlasArena::free(arena, chunk_idx, offset, self.size, ready_sub);
+            return;
+        }
+        if self.kind == AsKind::Blas && blas_poolable(self.size) {
             let (started, _) = crate::host::submissions();
             let lag = crate::host::bury_lag().max(BLAS_POOL_REUSE_LAG);
             let ready_sub = started
@@ -2077,7 +2290,7 @@ impl Drop for HostAs {
                 size: self.size,
                 buffer: self.buffer.clone(),
                 gpu_va: self.gpu_va,
-                from_arena: self.from_arena,
+                from_arena: false,
             };
             let evicted = if self.compact_pool {
                 COMPACT_POOL
@@ -2488,12 +2701,6 @@ struct HwRtManager {
     recipes: Mutex<BTreeMap<u64, OwnedBuild>>,
     /// Monotonic slot allocator for `ScratchPool::compact_rb`.
     compact_next: AtomicU64,
-    /// Shared 16 MiB bump arena for build/dynamic BLAS slices (`<= 4 MiB`).
-    blas_arena: Mutex<BlasArena>,
-    /// Dedicated 16 MiB bump arena for compacted static BLASes (`<= 4 MiB`),
-    /// kept separate from `blas_arena` so temporary build memory and long-lived
-    /// compacted memory never fragment each other or alias during `COMPACT` copies.
-    compact_arena: Mutex<BlasArena>,
 }
 
 // SAFETY: D3D12 devices, roots, PSOs and synchronized maps are free-threaded.
@@ -2580,6 +2787,17 @@ fn create_default_buffer(
         });
     })?;
     let res = res.ok_or_else(windows::core::Error::empty)?;
+    let heap_props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    crate::residency::set_resource(device, &res, crate::residency::Priority::Critical);
+    crate::hostmem::committed_sized(
+        crate::hostmem::Pool::RayTracing,
+        &heap_props,
+        &res,
+        width.max(1).next_multiple_of(64 << 10),
+    );
     crate::host::name(&res, label);
     Ok(res)
 }
@@ -2613,6 +2831,17 @@ fn create_readback(device: &ID3D12Device, bytes: u64) -> Option<(ID3D12Resource,
             .ok()?;
     }
     let rb = res?;
+    let rb_props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    crate::residency::set_resource(device, &rb, crate::residency::Priority::Low);
+    crate::hostmem::committed_sized(
+        crate::hostmem::Pool::ReadBack,
+        &rb_props,
+        &rb,
+        bytes.max(1).next_multiple_of(64 << 10),
+    );
     crate::host::name(&rb, || format!("hwrt sample readback {bytes}"));
     let mut ptr = std::ptr::null_mut();
     // SAFETY: valid readback buffer mapping.
@@ -2782,8 +3011,6 @@ impl HwRtManager {
             live: Mutex::new(Liveness::default()),
             recipes: Mutex::new(BTreeMap::new()),
             compact_next: AtomicU64::new(0),
-            blas_arena: Mutex::new(BlasArena::new("blas")),
-            compact_arena: Mutex::new(BlasArena::new("compact")),
         })
     }
 
@@ -2857,7 +3084,7 @@ impl HwRtManager {
             compact_seq: AtomicU64::new(0),
             compact_sub: AtomicU64::new(0),
             compact_pool: false,
-            from_arena: false,
+            arena_slot: None,
         }))
     }
 
@@ -3170,35 +3397,34 @@ impl HwRtManager {
         } else {
             blas_alloc_size(need)
         };
-        let pooled = if blas_slice_poolable(alloc_size) {
-            let finished = crate::host::submissions().1;
-            let pool = if compact_dest { &COMPACT_POOL } else { &BLAS_POOL };
-            pool.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(alloc_size, finished)
-        } else {
-            None
-        };
-        let (buffer, gpu_va, actual_size, from_arena) = match pooled {
-            Some(reused) => {
+        let finished = crate::host::submissions().1;
+        let (buffer, gpu_va, actual_size, arena_slot) = if use_arena {
+            let arena = if compact_dest { &COMPACT_ARENA } else { &BLAS_ARENA };
+            let (chunk_idx, offset, buffer, gpu_va, reused) =
+                BlasArena::alloc(arena, &self.device, alloc_size, finished, 1)?;
+            STATS[27].fetch_add(1, Ordering::Relaxed);
+            if reused {
                 STATS[22].fetch_add(1, Ordering::Relaxed);
-                reused
-            }
-            None => {
+            } else {
                 STATS[23].fetch_add(1, Ordering::Relaxed);
-                if use_arena {
-                    let arena = if compact_dest {
-                        &self.compact_arena
-                    } else {
-                        &self.blas_arena
-                    };
-                    let (buffer, gpu_va) = arena
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .alloc(&self.device, alloc_size)?;
-                    STATS[27].fetch_add(1, Ordering::Relaxed);
-                    (buffer, gpu_va, alloc_size, true)
-                } else {
+            }
+            (buffer, gpu_va, alloc_size, Some((chunk_idx, offset)))
+        } else {
+            let pooled = if blas_poolable(alloc_size) {
+                let pool = if compact_dest { &COMPACT_POOL } else { &BLAS_POOL };
+                pool.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(alloc_size, finished)
+            } else {
+                None
+            };
+            match pooled {
+                Some((buffer, gpu_va, actual_size, _)) => {
+                    STATS[22].fetch_add(1, Ordering::Relaxed);
+                    (buffer, gpu_va, actual_size, None)
+                }
+                None => {
+                    STATS[23].fetch_add(1, Ordering::Relaxed);
                     let buffer = create_default_buffer(
                         &self.device,
                         alloc_size,
@@ -3209,7 +3435,7 @@ impl HwRtManager {
                     .ok()?;
                     // SAFETY: live resource.
                     let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-                    (buffer, gpu_va, alloc_size, false)
+                    (buffer, gpu_va, alloc_size, None)
                 }
             }
         };
@@ -3235,7 +3461,7 @@ impl HwRtManager {
             compact_seq: AtomicU64::new(0),
             compact_sub: AtomicU64::new(0),
             compact_pool: compact_dest,
-            from_arena,
+            arena_slot,
         });
         if check_on() {
             check::reborn(gpu_va);
@@ -3316,7 +3542,7 @@ impl HwRtManager {
             compact_seq: AtomicU64::new(0),
             compact_sub: AtomicU64::new(0),
             compact_pool: false,
-            from_arena: false,
+            arena_slot: None,
         });
         let replaced = {
             let mut map = self.tlas_map.write().unwrap_or_else(|e| e.into_inner());
@@ -3957,26 +4183,31 @@ impl HwRtManager {
             });
         let host_pressured = crate::residency::pressured();
         let pressured = vram_pressured || host_pressured;
+        let finished = crate::host::submissions().1;
+        let max_spares = usize::from(!pressured);
+        let mut trimmed = BlasArena::trim(&BLAS_ARENA, finished, max_spares);
+        trimmed.extend(BlasArena::trim(&COMPACT_ARENA, finished, max_spares));
         if pressured {
-            let finished = crate::host::submissions().1;
             let (keep_build, keep_compact) = if host_pressured {
                 (12 << 20, 4 << 20)
             } else {
                 (24 << 20, 8 << 20)
             };
-            let mut trimmed = BLAS_POOL
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .trim_ready(finished, keep_build);
+            trimmed.extend(
+                BLAS_POOL
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .trim_ready(finished, keep_build),
+            );
             trimmed.extend(
                 COMPACT_POOL
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .trim_ready(finished, keep_compact),
             );
-            if !trimmed.is_empty() {
-                retire_resources(trimmed);
-            }
+        }
+        if !trimmed.is_empty() {
+            retire_resources(trimmed);
         }
         // Under default settings (`VICTORY_HW_RT_IDLE_S` unset), LRU-evict
         // idle BLASes once BVH bytes pass headroom (1 GiB pressured / 1.5 GiB
@@ -5660,12 +5891,13 @@ impl HwRtManager {
                         // Sync prior shading/copy writes ONLY on `src_shadow.buffer` into remap CS
                         // (ring/meta are CPU-written upload/scratch buffers; `dst_inst_buf` already
                         // transitioned back to `COMPUTE_SHADING/UAV` after the prior TLAS build).
+                        // Use `ACCESS_COMMON` (not `UAV | COPY_DEST`, which combines two write bits
+                        // illegally on a `D3D12_BUFFER_BARRIER`).
                         let src_ready = buf_barrier(
                             &src_shadow.buffer,
                             D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
                             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                                | D3D12_BARRIER_ACCESS_COPY_DEST,
+                            D3D12_BARRIER_ACCESS_COMMON,
                             D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
                         );
                         emit_buffer_barriers(list7, &[src_ready]);

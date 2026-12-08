@@ -541,6 +541,8 @@ fn twin_texture(
         return None;
     };
     let _ = crate::host::resident_soon(&host.device, &texture, false);
+    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
+    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -599,6 +601,8 @@ fn twin_texture(
         }
         texture.map(|texture| {
             let _ = crate::host::resident_soon(&host.device, &texture, false);
+            crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
+            crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -4268,6 +4272,15 @@ fn host_texture_as(
                         tracing::warn!(error = %e, desc = ?d, "castable host texture is not resident");
                         return None;
                     }
+                    if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
+                        crate::residency::set_resource(&host.device, &t, priority);
+                    }
+                    let mem_pool = if fills(desc) {
+                        crate::hostmem::Pool::Streamed
+                    } else {
+                        crate::hostmem::Pool::Textures
+                    };
+                    crate::hostmem::committed(mem_pool, &heap, &t);
                     crate::host::name(&t, || {
                         format!("texture {}x{} f{} flags {:#x} (castable)", d.width, d.height, d.format, d.flags)
                     });
@@ -4336,6 +4349,17 @@ fn host_texture_as(
         texture = None;
     }
     if let Some(t) = &texture {
+        if !reserved {
+            if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
+                crate::residency::set_resource(&host.device, t, priority);
+            }
+            let mem_pool = if fills(desc) {
+                crate::hostmem::Pool::Streamed
+            } else {
+                crate::hostmem::Pool::Textures
+            };
+            crate::hostmem::committed(mem_pool, &heap, t);
+        }
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });

@@ -612,3 +612,28 @@ fn dead_rt_policy_gates_pending_pipelines_by_stage_and_opt_in() {
     );
     assert_eq!(rt_skin_default.left_out, None);
 }
+
+#[test]
+fn deferred_screen_pass_wakes_waiter_immediately() {
+    let mut p = Pending::new(Vec::new(), None);
+    p.screen = true;
+    let p = Arc::new(p);
+    let waiter = Arc::clone(&p);
+    let started = Instant::now();
+    let deferrer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        waiter.defer();
+    });
+    wait(&p, 999_001);
+    let elapsed = started.elapsed();
+    deferrer.join().unwrap();
+    assert!(p.retry_waits());
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "wait() stalled for {elapsed:?} instead of waking on Pending::defer()"
+    );
+    // A subsequent call while deferred must return immediately without waiting.
+    let instant_start = Instant::now();
+    wait(&p, 999_002);
+    assert!(instant_start.elapsed() < Duration::from_millis(50));
+}

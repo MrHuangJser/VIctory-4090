@@ -602,11 +602,13 @@ impl HostList {
             if let Some(from) = &own
                 && from.buffer.as_raw() != to.buffer.as_raw()
             {
-                let (war_ab, war_aa) = if exact_acc {
-                    (D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS)
-                } else {
-                    (D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON)
-                };
+                // Read-only `COPY_SOURCE -> COMMON` WAR barrier: zero dirty
+                // cache flush while keeping `from.buffer` accessible (unlike
+                // `NO_ACCESS`, which triggers D3D12 id=1332).
+                let (war_ab, war_aa) = (
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                );
                 post.push(buf_barrier(
                     &from.buffer,
                     D3D12_BARRIER_SYNC_COPY,
@@ -819,11 +821,13 @@ impl HostList {
                     wait_for_all(host, &self.list);
                 }
                 self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
-                let (war_ab, war_aa) = if exact_acc {
-                    (D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS)
-                } else {
-                    (D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON)
-                };
+                // Read-only `COPY_SOURCE -> COMMON` WAR barrier: zero dirty
+                // cache flush while keeping `from.buffer` accessible (unlike
+                // `NO_ACCESS`, which triggers D3D12 id=1332).
+                let (war_ab, war_aa) = (
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                );
                 let mut post = [
                     buf_barrier(
                         &between,

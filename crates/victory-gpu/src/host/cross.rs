@@ -952,11 +952,13 @@ pub(super) fn record_same_list_sync(
         }
         drop_barriers(&mut pre);
 
-        let (war_ab, war_aa) = if exact_acc {
-            (D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS)
-        } else {
-            (D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON)
-        };
+        // Read-only `COPY_SOURCE -> COMMON` WAR barrier: zero dirty cache
+        // flush while keeping writer buffers accessible (unlike `NO_ACCESS`,
+        // which triggers D3D12 id=1332).
+        let (war_ab, war_aa) = (
+            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            D3D12_BARRIER_ACCESS_COMMON,
+        );
         let mut post: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(unique_writers.len() + 1);
         post.push(make_barrier(
             &reader.buffer,

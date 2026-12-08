@@ -21,9 +21,9 @@ This document catalogs every active runtime `VICTORY_*` environment variable rea
 
 Settled default-on mechanisms are now unconditional behaviour; falsified or superseded default-off experiments were deleted along with their dead code paths. `crates/victory-shader/` was intentionally left untouched so `VICTORY_TRANSLATOR` and warm shader caches remain valid.
 
-## Active Switches (660 total)
+## Active Switches (666 total)
 
-### 1. Launcher, Paths, Logging & F1/F3 UI (75)
+### 1. Launcher, Paths, Logging & F1/F3 UI (80)
 
 | Switch | Kind / Default | F1 | Primary Source |
 |---|---|:-:|---|
@@ -46,6 +46,11 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_HOME` | path | Yes | `crates/victory-core/src/config.rs` |
 | `VICTORY_HOST_MAX_WAVE` | numeric / tuning |  | `apps/victory/src/translate.rs` |
 | `VICTORY_HOST_WAVE` | numeric / tuning |  | `apps/victory/src/main.rs` |
+| `VICTORY_HUD` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/host/hud.rs` |
+| `VICTORY_HUD_CPU_MODE` | mode / string (`logical` / `physical`) |  | `crates/victory-gpu/src/host/hud.rs` |
+| `VICTORY_HUD_ITEMS` | csv (`fps,features,res,gpu,mem,cpu`) |  | `crates/victory-gpu/src/host/hud.rs` |
+| `VICTORY_HUD_POS` | mode / string (`top-left` / `top-right` / `bottom-left` / `bottom-right`) |  | `crates/victory-gpu/src/host/hud.rs` |
+| `VICTORY_HUD_SCALE` | numeric / integer scale (`1..=4`, default `2` at `>=1350p`, `1` below) |  | `crates/victory-gpu/src/host/hud.rs` |
 | `VICTORY_IME_ENGLISH` | mode / string | Yes | `crates/victory-gpu/src/host/menu.rs` |
 | `VICTORY_KEEP_RAM_GB` | size / budget |  | `apps/victory/src/play.rs` |
 | `VICTORY_LOG` | path |  | `crates/victory-core/src/logging.rs` |
@@ -162,7 +167,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_MIRROR_AMBIENT` | numeric / tuning |  | `crates/victory-gpu/src/mirror.rs` |
 | `VICTORY_PROBE_NEUTRAL` | numeric / tuning | Yes | `crates/victory-gpu/src/ambient.rs` |
 
-### 4. GPU Runtime: Submission, Shadows, Descriptors, Textures & Memory (241)
+### 4. GPU Runtime: Submission, Shadows, Descriptors, Textures & Memory (242)
 
 | Switch | Kind / Default | F1 | Primary Source |
 |---|---|:-:|---|
@@ -315,6 +320,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_RELAY_COPY` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_RELAY_TIMING` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_REMAP_TIMING` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/queue.rs` |
+| `VICTORY_RESIDENCY_PRIORITY` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/residency.rs` |
 | `VICTORY_RIPE_BLOCKS` | numeric / tuning |  | `crates/victory-gpu/src/pool.rs` |
 | `VICTORY_ROOM_REAL` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/resource.rs` |
 | `VICTORY_ROOT_UAV_MB` | size / budget |  | `crates/victory-gpu/src/draw.rs` |
@@ -328,7 +334,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_SCRATCH_WB` | mode / string |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_SEND_BAR` | mode / string |  | `crates/victory-gpu/src/host/send.rs` |
 | `VICTORY_SHADOW_FILE` | bool (default: on in prod, `0` disables) |  | `crates/victory-gpu/src/shadow.rs` |
-| `VICTORY_SHADOW_VIEW_CACHE_MB` | size / budget |  | `crates/victory-gpu/src/shadow/file_cpu.rs` |
+| `VICTORY_SHADOW_VIEW_CACHE_MB` | size / budget (default: `auto`, `0` pins whole views) |  | `crates/victory-gpu/src/shadow/file_cpu.rs` |
 | `VICTORY_SHOW_AFTER` | bool (default: on in prod, `0` disables) |  | `crates/victory-gpu/src/descriptor/host.rs` |
 | `VICTORY_SHOW_NEW_LATER` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/descriptor/host.rs` |
 | `VICTORY_SLOT_EVICT` | mode / string |  | `crates/victory-gpu/src/resource.rs` |
@@ -396,6 +402,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_WBI_SYNC` | mode / string |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_WBI_TRACE` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/host.rs` |
 | `VICTORY_WC_BAR` | mode / string |  | `crates/victory-gpu/src/shadow.rs` |
+| `VICTORY_WC_DEMAND` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/wcdemand.rs` |
 | `VICTORY_WC_NO_BACK` | bool (default: on in prod, `0` disables) | Yes | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_WC_NO_BACK_MIN_KB` | size / budget |  | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_WIDE_BACK` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/shadow.rs` |
@@ -436,6 +443,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_LIBRARY_SAVE_TIMER_S` | duration / interval |  | `crates/victory-gpu/src/pipeline/make.rs` |
 | `VICTORY_LIBRARY_SHARDS` | numeric / tuning |  | `crates/victory-gpu/src/pipeline/library.rs` |
 | `VICTORY_LIBRARY_STATIC_SAMPLERS` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/pipeline/library.rs` |
+| `VICTORY_LIBRARY_TRIM` | bool (default: on, `0` disables) |  | `crates/victory-gpu/src/pipeline/library.rs` |
 | `VICTORY_LOOSE_COMPUTE` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/pipeline.rs` |
 | `VICTORY_LOOSE_PIPELINES` | bool (default: off, `1` enables) |  | `crates/victory-gpu/src/device.rs` |
 | `VICTORY_LOOSE_PSO_TRACE` | mode / string |  | `crates/victory-gpu/src/pipeline/loose_trace.rs` |
@@ -555,7 +563,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_DSTORAGE_WORKERS` | numeric / tuning |  | `crates/victory-hle/src/modules/dstorage.rs` |
 | `VICTORY_DUALSENSE` | mode / string |  | `crates/victory-hle/src/modules/gameinput/playstation.rs` |
 | `VICTORY_EFFICIENCY_MODE` | bool (default: off, `1` enables) |  | `crates/victory-hle/src/runtime.rs` |
-| `VICTORY_FILE_BACKED_PAGES` | mode / string |  | `crates/victory-hle/src/modules/xmem.rs` |
+| `VICTORY_FILE_BACKED_PAGES` | mode / string (default: native sparse on Windows, `0`/`off` disables) |  | `crates/victory-hle/src/modules/xmem.rs` |
 | `VICTORY_FILE_BUFFERED` | bool (default: on, `0` disables) |  | `crates/victory-hle/src/modules/files.rs` |
 | `VICTORY_FULLSCREEN` | mode / string | Yes | `crates/victory-hle/src/modules/lifecycle.rs` |
 | `VICTORY_FULLSCREEN_BARS` | bool (default: on, `0` disables) |  | `crates/victory-hle/src/modules/lifecycle.rs` |
@@ -599,7 +607,7 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_READ_BOUNCE` | bool (default: off, `1` enables) |  | `crates/victory-hle/src/modules/files.rs` |
 | `VICTORY_RELAUNCHED_FROM` | mode / string |  | `crates/victory-hle/src/modules/lifecycle.rs` |
 | `VICTORY_REMAP_SAME` | bool (default: on, `0` disables) |  | `crates/victory-hle/src/modules/xmem.rs` |
-| `VICTORY_SECTION_CACHE_MB` | size / budget |  | `crates/victory-hle/src/modules/xmem.rs` |
+| `VICTORY_SECTION_CACHE_MB` | size / budget (default: `0` whole sparse view; `auto` or MiB caps views) |  | `crates/victory-hle/src/modules/xmem.rs` |
 | `VICTORY_SECTION_WINDOW` | bool (default: on, `0` disables) |  | `crates/victory-hle/src/modules/xmem.rs` |
 | `VICTORY_SKIP_BINK` | numeric / tuning |  | `crates/victory-hle/src/modules/bink.rs` |
 | `VICTORY_SOFT_VIEWS` | mode / string | Yes | `crates/victory-hle/src/modules/xmem.rs` |

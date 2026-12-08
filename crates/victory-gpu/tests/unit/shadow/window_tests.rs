@@ -254,3 +254,19 @@ fn windows_hold_their_ask_on_the_grid() {
         assert!(start % g == 0 && len % g == 0);
     }
 }
+
+#[test]
+fn snapshot_pool_cap_is_strict_including_oversized_buffers() {
+    const MIB: usize = 1 << 20;
+    // An oversized single buffer exceeding cap is never retained.
+    assert_eq!(super::snapshot_pool_keep_count([80 * MIB, 16 * MIB], 64, 64 * MIB), 0);
+    // Keeps descending buffers strictly within cap_bytes and max_count.
+    assert_eq!(
+        super::snapshot_pool_keep_count([32 * MIB, 24 * MIB, 16 * MIB, 8 * MIB], 64, 64 * MIB),
+        2
+    );
+    assert_eq!(
+        super::snapshot_pool_keep_count([4 * MIB; 12], 8, 64 * MIB),
+        8
+    );
+}

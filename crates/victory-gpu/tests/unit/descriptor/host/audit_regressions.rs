@@ -87,3 +87,84 @@ fn audit_shared_copy(stale: bool) {
         "shared bulk mirror left slot 0 queued: {order:?}"
     );
 }
+
+#[test]
+fn mirror_skips_sampler_view_on_srv_heap() {
+    use crate::descriptor::{VIEW_TAG, words_for};
+
+    let Some(host_heap) = HostHeap::new(false, 8) else {
+        return; // no host GPU
+    };
+    let words = words_for(View::Sampler([0; 13]));
+    let mut record = [0u32; 8];
+    record[..3].copy_from_slice(&[VIEW_TAG, words[0], words[1]]);
+    let handle = record.as_ptr() as u64;
+    // Mirroring a sampler record into a CBV_SRV_UAV heap must not call
+    // `ID3D12Device::CreateSampler` on the non-sampler heap (D3D12 id=646).
+    let view = host_heap.mirror(0, handle, true);
+    assert!(matches!(view, Some(View::Sampler(_))));
+}
+
+#[test]
+fn stage_listed_on_hit_releases_view_shard_lock() {
+    use crate::descriptor::{VIEW_TAG, words_for};
+
+    let Some(host_heap) = HostHeap::new(false, 8) else {
+        return; // no host GPU
+    };
+    // Create a real committed texture resource so `View::Shader` is stored in
+    // `VIEW_SHARDS` (`gen >> KIND_SHIFT == 0`) and takes the `with_view_at`
+    // cold-miss path inside `stage_listed_with`.
+    let (heap_props, desc) = crate::resource::readback_test_descriptions();
+    let iid_resource = crate::object::guid(
+        0x696442be,
+        0xa72e,
+        0x4059,
+        [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+    );
+    let mut res: crate::object::This = std::ptr::null_mut();
+    let hr = crate::resource::create_committed(
+        std::ptr::null_mut(),
+        &heap_props,
+        0,
+        &desc,
+        0,
+        std::ptr::null(),
+        &iid_resource,
+        (&raw mut res).cast(),
+    );
+    assert_eq!(hr, 0);
+    assert!(!res.is_null());
+
+    // `R32_FLOAT` Texture2D SRV over the committed texture.
+    let srv_desc = [41, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+    let pair = words_for(View::Shader(res as usize, Some(srv_desc)));
+    assert_eq!(pair[1] >> 29, 0, "object-backed view must live in VIEW_SHARDS");
+    let (shard, _) = super::super::decode_view_id(pair[0]);
+    let words = [VIEW_TAG, pair[0], pair[1]];
+
+    let mut batch = host_heap.begin_table_batch();
+    let mut retired = Vec::new();
+    let mut on_hit_called = false;
+    let outcome = batch.stage_listed_with(0x1234, words, 0, &mut retired, |_, hit| {
+        assert!(!hit, "first lookup must be a cold miss");
+        on_hit_called = true;
+        // Must NOT hold `VIEW_SHARDS[shard].read()` here; otherwise a
+        // concurrent `descriptor::forget` (`shard_write`) deadlocks when
+        // `on_hit` invokes `HostHeap::mirror_after` -> `mirror_inner` ->
+        // `with_view_at` on the same shard.
+        assert!(
+            super::super::view_shards()[shard].try_write().is_ok(),
+            "stage_listed_with held VIEW_SHARDS[{shard}] read lock across on_hit"
+        );
+    });
+    assert!(matches!(outcome, ListedOutcome::Hit));
+    assert!(on_hit_called);
+    drop(batch);
+    // Release the console Resource via its COM vtable slot 2 (`IUnknown::Release`).
+    // SAFETY: `res` was created by `create_committed` with refcount 1.
+    unsafe {
+        let vtable = *(res as *const *const extern "system" fn(crate::object::This) -> u32);
+        (*vtable.add(2))(res);
+    }
+}

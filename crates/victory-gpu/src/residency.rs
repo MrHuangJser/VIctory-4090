@@ -28,7 +28,7 @@ pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
 /// What is left to commit, as the layer's decisions count it: what is left
 /// under the system's commit limit now, plus what its pagefiles may still
 /// grow by ([`commit_growth`]).
-fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
+pub(crate) fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
     status.ullAvailPageFile.saturating_add(commit_growth(status))
 }
 
@@ -320,6 +320,7 @@ pub(crate) fn refresh() {
                 physical_free_mib = physical >> 20,
                 available_commit_mib = commit >> 20,
                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
+                buffer_pc_span_mib = crate::shadow::pc_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
                 game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
@@ -403,6 +404,169 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     } else {
         bytes
     }
+}
+
+/// Midpoint between `D3D12_RESIDENCY_PRIORITY_NORMAL` (`0x7800_0000`) and
+/// `D3D12_RESIDENCY_PRIORITY_HIGH` (`0xA001_0000`).
+const PRIORITY_ELEVATED: windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY =
+    windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY(0x9000_0000_u32 as i32);
+
+/// Four-tier WDDM video-memory residency priority (`ID3D12Device1::SetResidencyPriority`,
+/// ported from community `larp` `6308c71`):
+/// - [`Priority::Critical`] (`HIGH`, `0xA001_0000`): render targets, depth-stencil
+///   textures & depth twins, DLSS/FG surfaces, HWRT acceleration structures, and
+///   card-local work heaps.
+/// - [`Priority::Elevated`] (`0x9000_0000`): committed UAV textures, card-local
+///   UAV buffers, and CPU-visible VRAM (`GPU_UPLOAD`) buffers.
+/// - *(Untouched WDDM default `NORMAL`, `0x7800_0000`)*: read-only streamed
+///   textures, so WDDM trims cold streamed textures before hot frame targets.
+/// - [`Priority::Low`] (`LOW`, `0x5000_0000`): system-memory upload, read-back,
+///   and shared (`CUSTOM` L0) staging buffers/heaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Priority {
+    Critical,
+    Elevated,
+    Low,
+}
+
+impl Priority {
+    #[inline]
+    pub(crate) const fn raw(self) -> windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
+        };
+        match self {
+            Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
+            Self::Elevated => PRIORITY_ELEVATED,
+            Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
+        }
+    }
+
+    #[inline]
+    const fn bucket(self) -> usize {
+        match self {
+            Self::Critical => 0,
+            Self::Elevated => 1,
+            Self::Low => 2,
+        }
+    }
+}
+
+/// Applied residency priority calls by tier (`[Critical, Elevated, Low, errors]`).
+static PRIORITY_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
+static PRIORITY_SUPPORTED: AtomicBool = AtomicBool::new(true);
+
+/// Whether WDDM tiered residency priority tagging is active
+/// (`VICTORY_RESIDENCY_PRIORITY=0` disables for A/B testing; on by default).
+#[inline]
+pub(crate) fn priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_none_or(|v| v != "0");
+        tracing::info!(on, "residency: WDDM tiered residency priorities (VICTORY_RESIDENCY_PRIORITY)");
+        on
+    })
+}
+
+/// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
+/// residency tier, or `None` to leave read-only/streamed textures at WDDM's
+/// default `NORMAL` priority.
+#[inline]
+pub(crate) const fn for_texture_flags(flags: u32) -> Option<Priority> {
+    const ALLOW_RENDER_TARGET: u32 = 1;
+    const ALLOW_DEPTH_STENCIL: u32 = 2;
+    const ALLOW_UNORDERED_ACCESS: u32 = 4;
+    if flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
+        Some(Priority::Critical)
+    } else if flags & ALLOW_UNORDERED_ACCESS != 0 {
+        Some(Priority::Elevated)
+    } else {
+        None
+    }
+}
+
+/// Sets the WDDM residency priority of a **committed** `ID3D12Resource`.
+/// Never call on placed or reserved resources (call [`set_heap`] on their owning
+/// `ID3D12Heap` instead).
+pub(crate) fn set_resource(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    priority: Priority,
+) {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+    use windows::core::Interface;
+    if !priority_enabled() || !PRIORITY_SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
+        set_pageable(device, &pageable, priority);
+    }
+}
+
+/// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
+/// placed inside it).
+pub(crate) fn set_heap(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    heap: &windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+    priority: Priority,
+) {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+    use windows::core::Interface;
+    if !priority_enabled() || !PRIORITY_SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        set_pageable(device, &pageable, priority);
+    }
+}
+
+fn set_pageable(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    pageable: &windows::Win32::Graphics::Direct3D12::ID3D12Pageable,
+    priority: Priority,
+) {
+    use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Device1;
+    use windows::core::Interface;
+    let Ok(device1) = device.cast::<ID3D12Device1>() else {
+        if PRIORITY_SUPPORTED.swap(false, Ordering::Relaxed) {
+            tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
+        }
+        return;
+    };
+    let objects = [Some(pageable.clone())];
+    let priorities = [priority.raw()];
+    // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
+    let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    match result {
+        Ok(()) => {
+            PRIORITY_COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
+            if PRIORITY_SUPPORTED.swap(false, Ordering::Relaxed) {
+                tracing::info!(error = %e, "residency: SetResidencyPriority unsupported; leaving default priorities");
+            }
+        }
+        Err(e) => {
+            PRIORITY_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn priority_counts() -> [u64; 4] {
+    [
+        PRIORITY_COUNTS[0].load(Ordering::Relaxed),
+        PRIORITY_COUNTS[1].load(Ordering::Relaxed),
+        PRIORITY_COUNTS[2].load(Ordering::Relaxed),
+        PRIORITY_COUNTS[3].load(Ordering::Relaxed),
+    ]
 }
 
 #[cfg(test)]

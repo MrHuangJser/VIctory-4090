@@ -3570,19 +3570,104 @@ fn sync_flags_need_uav(flags: u32) -> bool {
     flags == 0 || (flags & SYNC_MASK) != 0
 }
 
+/// Sync flags that D3D12 Enhanced Barriers forbid pairing with
+/// `D3D12_BARRIER_ACCESS_COMMON (0)`:
+/// - `D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW (0x8000)` causes
+///   `ID3D12GraphicsCommandList::Close()` to return `E_INVALIDARG (0x80070057)`
+///   even in retail `D3D12Core.dll` without the Debug Layer (both solo and
+///   combined with other sync bits, on both buffer and global barriers).
+/// - `D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE (0x100_0000)`
+///   is similarly rejected when paired with `ACCESS_COMMON`.
+///
+/// Upgrading to `D3D12_BARRIER_SYNC_ALL (0x1)` preserves full synchronization
+/// for those stages while remaining legal with `ACCESS_COMMON`.
+const SYNC_FORBID_COMMON: u32 = 0x8000 | 0x100_0000;
+
 /// Masks a title `D3D12_BARRIER_SYNC` bitfield to valid non-split PC sync bits,
-/// falling back to `SYNC_ALL (1)` if unknown bits remain or the result is empty.
+/// falling back to `SYNC_ALL (1)` if unknown bits remain, `SYNC_ALL` is set, or
+/// the result is empty.
 fn safe_sync(bits: u32) -> u32 {
     const KNOWN: u32 = 0x0180_FFFF;
     let masked = bits & KNOWN;
-    if masked == 0 || (bits & !KNOWN & !0x8000_0000) != 0 {
+    if masked == 0 || (masked & 1) != 0 || (bits & !KNOWN & !0x8000_0000) != 0 {
         1
     } else {
         masked
     }
 }
 
-/// Checks whether every set bit in `access` is valid with `sync` per the
+/// Ensures `sync` is legal when paired with `access`:
+/// - `SYNC_ALL (1)` must not be combined with other bits.
+/// - `CLEAR_UNORDERED_ACCESS_VIEW (0x8000)` is rejected by retail `D3D12Core.dll`
+///   (`Close() -> E_INVALIDARG 0x80070057`) when paired with either
+///   `ACCESS_COMMON (0)` or `ACCESS_NO_ACCESS (0x8000_0000)`.
+/// - `COPY_RAYTRACING_ACCELERATION_STRUCTURE (0x100_0000)` is similarly promoted
+///   when paired with `ACCESS_COMMON (0)`.
+///
+/// Promoting to `D3D12_BARRIER_SYNC_ALL (1)` preserves full synchronization
+/// while remaining unconditionally valid with both `COMMON` and `NO_ACCESS`.
+fn sanitize_sync_for_access(sync: u32, access: u32) -> u32 {
+    const NO_ACCESS: u32 = 0x8000_0000;
+    const SYNC_CLEAR_UAV: u32 = 0x8000;
+    if (sync & 1) != 0 {
+        return 1;
+    }
+    if access == 0 && (sync & SYNC_FORBID_COMMON) != 0 {
+        return 1;
+    }
+    if access == NO_ACCESS && (sync & SYNC_CLEAR_UAV) != 0 {
+        return 1;
+    }
+    sync
+}
+
+/// Sanitizes a full Enhanced Barrier `(sync_before, sync_after, access_before, access_after)`
+/// tuple so every emitted `D3D12_BUFFER_BARRIER` and `D3D12_GLOBAL_BARRIER` is
+/// unconditionally accepted by both retail `D3D12Core.dll` and the Debug Layer.
+fn sanitize_barrier_sync_access(
+    raw_sb: u32,
+    raw_sa: u32,
+    raw_ab: u32,
+    raw_aa: u32,
+    is_buffer: bool,
+) -> (u32, u32, u32, u32) {
+    let sb0 = safe_sync(raw_sb);
+    let sa0 = safe_sync(raw_sa);
+    let (ab, aa) = safe_access_pair(raw_ab, raw_aa, sb0, sa0, is_buffer);
+    let sb = sanitize_sync_for_access(sb0, ab);
+    let sa = sanitize_sync_for_access(sa0, aa);
+    (sb, sa, ab, aa)
+}
+
+/// Returns the `D3D12_BARRIER_ACCESS` bits valid with a single `D3D12_BARRIER_SYNC`
+/// bit per the Direct3D 12 Enhanced Barriers specification (used for the reverse
+/// compatibility check: every set bit in `sync` must have at least one matching
+/// bit in `access` or `D3D12Core.dll` rejects the command list with `E_INVALIDARG`).
+fn sync_bit_allowed_access(sync_bit: u32) -> u32 {
+    match sync_bit {
+        0x2 => 0x1_01FF,        // DRAW: VB|CB|IB|RTV|UAV|DSV_W|DSV_R|SRV|SO|SHADING_RATE
+        0x4 => 0x4,             // INDEX_INPUT: IB
+        0x8 => 0x193,           // VERTEX_SHADING: VB|CB|UAV|SRV|SO
+        0x10 => 0x1_0092,       // PIXEL_SHADING: CB|UAV|SRV|SHADING_RATE
+        0x20 => 0x60,           // DEPTH_STENCIL: DSV_W|DSV_R
+        0x40 => 0x8,            // RENDER_TARGET: RTV
+        0x80 => 0x4092,         // COMPUTE_SHADING: CB|UAV|SRV|RT_AS_READ
+        0x100 => 0x4092,        // RAYTRACING: CB|UAV|SRV|RT_AS_READ
+        0x200 => 0xC00,         // COPY: COPY_DEST|COPY_SOURCE
+        0x400 => 0x3000,        // RESOLVE: RESOLVE_DEST|RESOLVE_SOURCE
+        0x800 => 0x200,         // EXECUTE_INDIRECT: INDIRECT_ARGUMENT
+        0x1000 => 0x1_4193,     // ALL_SHADING: VB|CB|UAV|SRV|SO|RT_AS_READ|SHADING_RATE
+        0x2000 => 0x4193,       // NON_PIXEL_SHADING: VB|CB|UAV|SRV|SO|RT_AS_READ
+        0x4000 => 0x4010,       // EMIT_AS_POSTBUILD: UAV|RT_AS_READ
+        0x8000 => 0x10,         // CLEAR_UNORDERED_ACCESS_VIEW: UAV only
+        0x80_0000 => 0xC090,    // BUILD_AS: SRV|UAV|RT_AS_READ|RT_AS_WRITE
+        0x100_0000 => 0xC000,   // COPY_AS: RT_AS_READ|RT_AS_WRITE
+        _ => 0,
+    }
+}
+
+/// Checks bidirectionally whether every set bit in `access` is compatible with
+/// `sync` AND every set bit in `sync` is compatible with `access` per the
 /// Direct3D 12 Enhanced Barriers specification.
 fn access_compatible_with_sync(access: u32, sync: u32) -> bool {
     const NO_ACCESS: u32 = 0x8000_0000;
@@ -3609,9 +3694,16 @@ fn access_compatible_with_sync(access: u32, sync: u32) -> bool {
     if sync == 0 {
         return access == NO_ACCESS;
     }
-    if access == 0 || access == NO_ACCESS || (sync & SYNC_ALL) != 0 {
+    if (sync & SYNC_ALL) != 0 {
         return true;
     }
+    if access == 0 {
+        return (sync & SYNC_FORBID_COMMON) == 0;
+    }
+    if access == NO_ACCESS {
+        return (sync & SYNC_CLEAR_UAV) == 0;
+    }
+    // Forward direction: every access bit must have a compatible sync bit.
     if (access & 0x1) != 0 && (sync & (SYNC_DRAW | SYNC_VS | SYNC_ALL_SHADING | SYNC_NON_PIXEL)) == 0 {
         return false; // VERTEX_BUFFER
     }
@@ -3624,7 +3716,7 @@ fn access_compatible_with_sync(access: u32, sync: u32) -> bool {
     if (access & 0x8) != 0 && (sync & (SYNC_DRAW | SYNC_RT)) == 0 {
         return false; // RENDER_TARGET
     }
-    if (access & 0x10) != 0 && (sync & (ANY_SHADER | SYNC_CLEAR_UAV)) == 0 {
+    if (access & 0x10) != 0 && (sync & (ANY_SHADER | SYNC_CLEAR_UAV | SYNC_BUILD_AS | SYNC_EMIT_AS)) == 0 {
         return false; // UNORDERED_ACCESS
     }
     if (access & (0x20 | 0x40)) != 0 && (sync & (SYNC_DRAW | SYNC_DS)) == 0 {
@@ -3633,7 +3725,7 @@ fn access_compatible_with_sync(access: u32, sync: u32) -> bool {
     if (access & 0x80) != 0 && (sync & (ANY_SHADER | SYNC_BUILD_AS)) == 0 {
         return false; // SHADER_RESOURCE
     }
-    if (access & 0x100) != 0 && (sync & (SYNC_DRAW | SYNC_VS)) == 0 {
+    if (access & 0x100) != 0 && (sync & (SYNC_DRAW | SYNC_VS | SYNC_ALL_SHADING | SYNC_NON_PIXEL)) == 0 {
         return false; // STREAM_OUTPUT
     }
     if (access & 0x200) != 0 && (sync & SYNC_INDIRECT) == 0 {
@@ -3646,7 +3738,7 @@ fn access_compatible_with_sync(access: u32, sync: u32) -> bool {
         return false; // RESOLVE_DEST / RESOLVE_SOURCE
     }
     if (access & 0x4000) != 0
-        && (sync & (ANY_SHADER | SYNC_BUILD_AS | SYNC_COPY_AS | SYNC_EMIT_AS)) == 0
+        && (sync & (SYNC_CS | SYNC_RT_TRACE | SYNC_ALL_SHADING | SYNC_NON_PIXEL | SYNC_BUILD_AS | SYNC_COPY_AS | SYNC_EMIT_AS)) == 0
     {
         return false; // RT_AS_READ
     }
@@ -3655,6 +3747,16 @@ fn access_compatible_with_sync(access: u32, sync: u32) -> bool {
     }
     if (access & 0x10000) != 0 && (sync & (SYNC_DRAW | SYNC_PS | SYNC_ALL_SHADING)) == 0 {
         return false; // SHADING_RATE_SOURCE
+    }
+    // Reverse direction: every sync bit must be compatible with at least one set
+    // bit in `access`, or retail `D3D12Core.dll` fails `Close()` with `E_INVALIDARG`.
+    let mut rem = sync;
+    while rem != 0 {
+        let bit = rem & rem.wrapping_neg();
+        rem ^= bit;
+        if (sync_bit_allowed_access(bit) & access) == 0 {
+            return false;
+        }
     }
     true
 }
@@ -3864,13 +3966,13 @@ fn push_scoped_global(
     access_before: u32,
     access_after: u32,
 ) {
-    let sb = safe_sync(sync_before);
-    let sa = safe_sync(sync_after);
-    let (ab, aa) = safe_access_pair(access_before, access_after, sb, sa, false);
+    let (sb, sa, ab, aa) = sanitize_barrier_sync_access(sync_before, sync_after, access_before, access_after, false);
     if let Some(existing) = out.iter_mut().find(|c| c.kind == 0 && c.sync_before == sb && c.sync_after == sa) {
         let mb = merge_access(existing.access_before, ab);
         let ma = merge_access(existing.access_after, aa);
         if mb == 0 || ma == 0 {
+            existing.sync_before = sanitize_sync_for_access(existing.sync_before, 0);
+            existing.sync_after = sanitize_sync_for_access(existing.sync_after, 0);
             existing.access_before = 0;
             existing.access_after = 0;
         } else {
@@ -3991,9 +4093,13 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
                                     b.access_after,
                                 );
                             } else {
-                                let sb = safe_sync(b.sync_before);
-                                let sa = safe_sync(b.sync_after);
-                                let (ab, aa) = safe_access_pair(b.access_before, b.access_after, sb, sa, false);
+                                let (sb, sa, ab, aa) = sanitize_barrier_sync_access(
+                                    b.sync_before,
+                                    b.sync_after,
+                                    b.access_before,
+                                    b.access_after,
+                                    false,
+                                );
                                 out.push(CompactBarrier {
                                     kind: 1,
                                     sync_before: sb,
@@ -4020,9 +4126,13 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
                         if b.resource.is_null() {
                             return PackedGroups::Global;
                         }
-                        let sb = safe_sync(b.sync_before);
-                        let sa = safe_sync(b.sync_after);
-                        let (ab, aa) = safe_access_pair(b.access_before, b.access_after, sb, sa, true);
+                        let (sb, sa, ab, aa) = sanitize_barrier_sync_access(
+                            b.sync_before,
+                            b.sync_after,
+                            b.access_before,
+                            b.access_after,
+                            true,
+                        );
                         out.push(CompactBarrier {
                             kind: 2,
                             sync_before: sb,
@@ -4077,17 +4187,24 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         let seen_tr = &mut sc.seen_tr;
         let mut need_global_uav = false;
         let push_global = |globals: &mut Vec<D3D12_GLOBAL_BARRIER>, sb_u: u32, sa_u: u32, ab_u: u32, aa_u: u32| {
+            let (sb_u, sa_u, ab, aa) = if exact_acc {
+                sanitize_barrier_sync_access(sb_u, sa_u, ab_u, aa_u, false)
+            } else {
+                (
+                    sanitize_sync_for_access(safe_sync(sb_u), 0),
+                    sanitize_sync_for_access(safe_sync(sa_u), 0),
+                    0,
+                    0,
+                )
+            };
             let sb = D3D12_BARRIER_SYNC(sb_u as i32);
             let sa = D3D12_BARRIER_SYNC(sa_u as i32);
-            let (ab, aa) = if exact_acc {
-                safe_access_pair(ab_u, aa_u, sb_u, sa_u, false)
-            } else {
-                (0, 0)
-            };
             if let Some(g) = globals.iter_mut().find(|g| g.SyncBefore == sb && g.SyncAfter == sa) {
                 let mb = merge_access(g.AccessBefore.0 as u32, ab);
                 let ma = merge_access(g.AccessAfter.0 as u32, aa);
                 if mb == 0 || ma == 0 {
+                    g.SyncBefore = D3D12_BARRIER_SYNC(sanitize_sync_for_access(g.SyncBefore.0 as u32, 0) as i32);
+                    g.SyncAfter = D3D12_BARRIER_SYNC(sanitize_sync_for_access(g.SyncAfter.0 as u32, 0) as i32);
                     g.AccessBefore = D3D12_BARRIER_ACCESS(0);
                     g.AccessAfter = D3D12_BARRIER_ACCESS(0);
                 } else {
@@ -4218,8 +4335,21 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                     // stage-and-access-narrowed `D3D12_GLOBAL_BARRIER` is a
                     // conservative superset that avoids O(N^2) dedup, hundreds of
                     // COM clones, and driver barrier bloat.
-                    let ab = if exact_acc { b.access_before } else { 0 };
-                    let aa = if exact_acc { b.access_after } else { 0 };
+                    let (sb_u, sa_u, ab, aa) = if exact_acc {
+                        (
+                            sanitize_sync_for_access(b.sync_before, b.access_before),
+                            sanitize_sync_for_access(b.sync_after, b.access_after),
+                            b.access_before,
+                            b.access_after,
+                        )
+                    } else {
+                        (
+                            sanitize_sync_for_access(b.sync_before, 0),
+                            sanitize_sync_for_access(b.sync_after, 0),
+                            0,
+                            0,
+                        )
+                    };
                     let buf_start = buffers.len();
                     let seen_start = seen_bufs.len();
                     let uav_start = legacy_uavs.len();
@@ -4227,13 +4357,13 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                         crate::shadow::for_each_overlapping_capped(data as u64, size, 32, |shadow| {
                             let raw = shadow.buffer.as_raw().cast_const().cast();
                             if enhanced {
-                                let key = (raw, b.sync_before, b.sync_after, ab, aa);
+                                let key = (raw, sb_u, sa_u, ab, aa);
                                 if !seen_bufs.contains(&key) {
                                     seen_bufs.push(key);
                                     list.keep_resource(&shadow.buffer);
                                     buffers.push(D3D12_BUFFER_BARRIER {
-                                        SyncBefore: D3D12_BARRIER_SYNC(b.sync_before as i32),
-                                        SyncAfter: D3D12_BARRIER_SYNC(b.sync_after as i32),
+                                        SyncBefore: D3D12_BARRIER_SYNC(sb_u as i32),
+                                        SyncAfter: D3D12_BARRIER_SYNC(sa_u as i32),
                                         AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
                                         AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
                                         // SAFETY: non-owning borrow inside `ManuallyDrop`;

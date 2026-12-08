@@ -351,12 +351,13 @@ fn line(g: &Gate) {
     tracing::info!(
         n,
         pressured = crate::residency::pressured(),
-        "compile memory: process {} MB private, {} MB in memory; the PC has {} MB free and {} MB left to commit; buffer mirror span {} MB, texture staging {} MB; compiles: {text}",
+        "compile memory: process {} MB private, {} MB in memory; the PC has {} MB free and {} MB left to commit; buffer mirror card {} MB / pc {} MB, texture staging {} MB; compiles: {text}",
         mb(p.private),
         mb(p.working),
         sys.map_or(0, |f| mb(f.free_physical)),
         sys.map_or(0, |f| mb(f.free_commit)),
         mb(crate::shadow::live_span_bytes()),
+        mb(crate::shadow::pc_span_bytes()),
         mb(crate::texture::live_staging_bytes()),
     );
 }

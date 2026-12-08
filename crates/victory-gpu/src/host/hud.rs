@@ -3,17 +3,20 @@
 //! launcher GUI.
 //!
 //! Replaces the legacy F1 settings menu, F2 advisor, and F3 stats panel.
-//! Initial visibility, corner docking, per-core CPU display mode, and visible
-//! sections are configured from the launcher (`VICTORY_HUD`, `VICTORY_HUD_POS`,
-//! `VICTORY_HUD_CPU_MODE`, `VICTORY_HUD_ITEMS`), and visibility can be toggled
+//! Initial visibility, corner docking, per-core CPU display mode, visible
+//! sections, and integer pixel scale are configured from the launcher/env
+//! (`VICTORY_HUD`, `VICTORY_HUD_POS`, `VICTORY_HUD_CPU_MODE`,
+//! `VICTORY_HUD_ITEMS`, `VICTORY_HUD_SCALE`), and visibility can be toggled
 //! instantaneously in-game at any time with `F3`.
 //!
 //! Sampling runs at most once every 500 ms on the presenter thread (using
 //! `ntdll!NtQuerySystemInformation(SystemProcessorPerformanceInformation)` for
-//! per-core CPU utilisation, DXGI for VRAM, and `K32GetProcessMemoryInfo` for
-//! RAM). The resulting RGB image is encoded into the swap-chain pixel format
-//! and blitted with a single `CopyTextureRegion`, adding negligible GPU cost
-//! and zero extra shaders.
+//! per-core CPU utilisation, monotonic `HUD_CARD_IDLE_US` / `HUD_CPU_SUBMIT_US`
+//! counters for per-frame GPU/CPU milliseconds, DXGI for VRAM, and
+//! `K32GetProcessMemoryInfo` + `GlobalMemoryStatusEx` for real physical RAM
+//! working set, system RAM usage, and commit headroom). The resulting RGB image
+//! is encoded into the swap-chain pixel format and blitted with a single
+//! `CopyTextureRegion`, adding negligible GPU cost and zero extra shaders.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,8 +68,10 @@ const COL_RED: [u8; 3] = [248, 113, 113];
 const COL_OFF: [u8; 3] = [100, 116, 139];
 
 /// Logical base card width (at 1x logical pixel scale before `scale` multiplier).
-const CARD_W: u32 = 276;
-const PAD: u32 = 9;
+/// Sized at `220` (`INNER_W = 210`) so the card stays narrow and unobtrusive
+/// while still fitting 16-column 2-digit labels (`cell_w = 13 px`) on 32-thread CPUs.
+const CARD_W: u32 = 220;
+const PAD: u32 = 5;
 const INNER_W: u32 = CARD_W - 2 * PAD;
 
 /// Screen corner where the compact performance card docks.
@@ -268,8 +273,20 @@ pub struct HudSnapshot {
     pub vram_used_gb: f64,
     pub vram_budget_gb: f64,
     pub vram_shared_gb: f64,
+    /// Process real physical RAM usage (`WorkingSetSize`) in GiB.
+    pub ram_resident_gb: f64,
+    /// System-wide physical RAM currently occupied (`ullTotalPhys - ullAvailPhys`) in GiB.
+    pub ram_sys_used_gb: f64,
+    /// Process private virtual commit (`PagefileUsage`) in GiB.
     pub ram_used_gb: f64,
+    /// Machine total physical RAM (`ullTotalPhys`) in GiB.
     pub ram_total_gb: f64,
+    /// Windows OS commit limit (`ullTotalPageFile`) in GiB.
+    pub ram_commit_limit_gb: f64,
+    /// Windows remaining OS commit headroom (`ullAvailPageFile`) in GiB.
+    pub ram_commit_avail_gb: f64,
+    /// Per-frame CPU submission/preparation time in milliseconds.
+    pub cpu_ms: f64,
     pub cpu_avg_pct: f64,
     /// Per-logical-core utilisation in `0..=100`.
     pub cpu_cores: Vec<u8>,
@@ -379,8 +396,13 @@ pub fn preview_snapshot(
         vram_used_gb: if rt_active { 14.8 } else { 11.9 },
         vram_budget_gb: 23.6,
         vram_shared_gb: 1.1,
+        ram_resident_gb: 18.4,
+        ram_sys_used_gb: 24.1,
         ram_used_gb: 26.2,
         ram_total_gb: 32.0,
+        ram_commit_limit_gb: 48.0,
+        ram_commit_avail_gb: 15.8,
+        cpu_ms: if rt_active { 14.2 } else { 10.6 },
         cpu_avg_pct,
         cpu_cores,
     }
@@ -500,60 +522,60 @@ impl Canvas {
     }
 }
 
-/// Computes the logical `(width, height)` of the Scheme A card for the given config and core count.
+/// Computes the logical `(width, height)` of the Scheme A mini card for the given config and core count.
 fn card_logical_size(cfg: &HudConfig, logical_core_count: usize) -> (u32, u32) {
     let mut y = PAD;
     let mut sections = 0u32;
     let add_sep = |y: &mut u32, sections: &mut u32| {
         if *sections > 0 {
-            *y += 7;
+            *y += 5;
         }
         *sections += 1;
     };
 
     if cfg.items.fps {
         add_sep(&mut y, &mut sections);
-        y += 28; // label row (7) + gap (4) + 2x digits (14) + bottom pad (3)
+        y += 24; // label row (7) + gap (2) + 2x digits (14) + bottom pad (1)
     }
     if cfg.items.features {
         add_sep(&mut y, &mut sections);
-        y += 24; // 3 badge tiles
+        y += 20; // 3 badge tiles (19) + pad (1)
     }
     if cfg.items.resolution {
         add_sep(&mut y, &mut sections);
-        y += 17; // output + dlss res bar
+        y += 13; // output + dlss res bar (12) + pad (1)
     }
     if cfg.items.gpu {
         add_sep(&mut y, &mut sections);
-        y += 14; // label + bar
+        y += 12; // label (7) + gap (1) + bar (3) + pad (1)
     }
     if cfg.items.memory {
         if !cfg.items.gpu {
             add_sep(&mut y, &mut sections);
         } else {
-            y += 6;
+            y += 4;
         }
-        y += 14 + 6 + 14; // VRAM + gap + RAM
+        y += 12 + 3 + 12 + 3 + 12; // VRAM + RAM REAL + COMMIT
     }
     if cfg.items.cpu_cores {
         add_sep(&mut y, &mut sections);
-        y += 11; // CPU header row
+        y += 9; // CPU time + AVG/MAX header row
         let n = logical_core_count.max(1);
         match cfg.cpu_mode {
             HudCpuMode::LogicalBars => {
                 let cols = if n > 24 { 16 } else if n > 16 { 12 } else { 8 };
                 let rows = n.div_ceil(cols) as u32;
-                y += rows * 28 + (rows.saturating_sub(1)) * 4;
+                y += rows * 22 + (rows.saturating_sub(1)) * 3;
             }
             HudCpuMode::PhysicalGrid => {
                 let phys_n = if n <= 8 || !n.is_multiple_of(2) { n } else { n / 2 };
                 let rows = phys_n.div_ceil(2) as u32;
-                y += rows * 10 + (rows.saturating_sub(1)) * 2;
+                y += rows * 9 + (rows.saturating_sub(1)) * 2;
             }
         }
     }
     if sections == 0 {
-        y += 14;
+        y += 12;
     }
     y += PAD;
     (CARD_W, y)
@@ -570,9 +592,9 @@ fn render_hud_rgb(cfg: &HudConfig, snap: &HudSnapshot, scale: u32) -> (u32, u32,
     let mut sections = 0u32;
     let next_section = |c: &mut Canvas, y: &mut u32, sections: &mut u32| {
         if *sections > 0 {
-            *y += 3;
+            *y += 2;
             c.fill_rect(PAD, *y, INNER_W, 1, COL_DIVIDER);
-            *y += 4;
+            *y += 3;
         }
         *sections += 1;
     };
@@ -581,8 +603,8 @@ fn render_hud_rgb(cfg: &HudConfig, snap: &HudSnapshot, scale: u32) -> (u32, u32,
     if cfg.items.fps {
         next_section(&mut c, &mut y, &mut sections);
         c.draw_text(PAD, y, "BASE FPS", 1, COL_MUTED);
-        c.draw_text_right(CARD_W - PAD, y, "FG SHOWN FPS", 1, COL_MUTED);
-        y += 10;
+        c.draw_text_right(CARD_W - PAD, y, "FG SHOWN", 1, COL_MUTED);
+        y += 9;
 
         let base_str = format!("{:.1}", snap.base_fps);
         let base_col = if snap.base_fps >= 38.0 {
@@ -593,49 +615,51 @@ fn render_hud_rgb(cfg: &HudConfig, snap: &HudSnapshot, scale: u32) -> (u32, u32,
             COL_RED
         };
         c.draw_text(PAD, y, &base_str, 2, base_col);
-        let ms_x = PAD + Canvas::text_width(&base_str, 2) + 5;
+        let ms_x = PAD + Canvas::text_width(&base_str, 2) + 3;
         let ms_str = format!("{:.1}MS", snap.frame_ms);
         c.draw_text(ms_x, y + 7, &ms_str, 1, COL_SUB);
 
         if let Some(fg_fps) = snap.fg_fps {
-            let badge_w = Canvas::text_width(&snap.fg_mult_badge, 1) + 6;
+            let badge_w = Canvas::text_width(&snap.fg_mult_badge, 1) + 4;
             let badge_x = CARD_W - PAD - badge_w;
-            c.fill_rect(badge_x, y + 4, badge_w, 10, [18, 45, 64]);
-            c.draw_text(badge_x + 3, y + 6, &snap.fg_mult_badge, 1, COL_CYAN);
+            c.fill_rect(badge_x, y + 4, badge_w, 9, [18, 45, 64]);
+            c.draw_text(badge_x + 2, y + 5, &snap.fg_mult_badge, 1, COL_CYAN);
             let fg_str = format!("{fg_fps:.1}");
-            c.draw_text_right(badge_x - 4, y, &fg_str, 2, COL_CYAN);
+            c.draw_text_right(badge_x - 3, y, &fg_str, 2, COL_CYAN);
+        } else if snap.fg_active {
+            c.draw_text_right(CARD_W - PAD, y, "WAIT", 2, COL_AMBER);
         } else {
             c.draw_text_right(CARD_W - PAD, y, "OFF", 2, COL_OFF);
         }
-        y += 18;
+        y += 15;
     }
 
     // 2. Ray Tracing / DLSS / Frame Gen badges
     if cfg.items.features {
         next_section(&mut c, &mut y, &mut sections);
-        let gap = 4u32;
+        let gap = 3u32;
         let tile_w = (INNER_W - 2 * gap) / 3;
         let tiles = [
-            ("RAY TRACING", snap.rt_label.as_str(), if snap.rt_active { COL_AMBER } else { COL_OFF }),
+            ("RAY TRACE", snap.rt_label.as_str(), if snap.rt_active { COL_AMBER } else { COL_OFF }),
             ("DLSS", snap.dlss_label.as_str(), if snap.dlss_active { COL_GREEN } else { COL_OFF }),
             ("FRAME GEN", snap.fg_label.as_str(), if snap.fg_active { COL_CYAN } else { COL_OFF }),
         ];
         for (idx, (title, val, col)) in tiles.iter().enumerate() {
             let tx = PAD + (idx as u32) * (tile_w + gap);
-            c.fill_rect(tx, y, tile_w, 22, COL_TILE);
-            c.draw_text_center(tx, tile_w, y + 3, title, 1, COL_MUTED);
-            let shown = if val.len() > 12 { &val[..12] } else { val };
-            c.draw_text_center(tx, tile_w, y + 12, shown, 1, *col);
+            c.fill_rect(tx, y, tile_w, 19, COL_TILE);
+            c.draw_text_center(tx, tile_w, y + 2, title, 1, COL_MUTED);
+            let shown = if val.len() > 11 { &val[..11] } else { val };
+            c.draw_text_center(tx, tile_w, y + 10, shown, 1, *col);
         }
-        y += 24;
+        y += 20;
     }
 
     // 3. Output & DLSS render resolution
     if cfg.items.resolution {
         next_section(&mut c, &mut y, &mut sections);
-        c.fill_rect(PAD, y, INNER_W, 15, COL_TILE);
+        c.fill_rect(PAD, y, INNER_W, 12, COL_TILE);
         let out_str = format!("OUT {}X{}", snap.output_res[0], snap.output_res[1]);
-        c.draw_text(PAD + 4, y + 4, &out_str, 1, COL_TEXT);
+        c.draw_text(PAD + 3, y + 3, &out_str, 1, COL_TEXT);
         let dlss_str = match snap.dlss_res {
             Some([rw, rh]) if snap.output_res[0] > 0 => {
                 let pct = ((f64::from(rw) / f64::from(snap.output_res[0])) * 100.0).round() as u32;
@@ -644,8 +668,8 @@ fn render_hud_rgb(cfg: &HudConfig, snap: &HudSnapshot, scale: u32) -> (u32, u32,
             _ => "NATIVE 100%".to_owned(),
         };
         let dlss_col = if snap.dlss_res.is_some() { COL_MINT } else { COL_MUTED };
-        c.draw_text_right(CARD_W - PAD - 4, y + 4, &dlss_str, 1, dlss_col);
-        y += 17;
+        c.draw_text_right(CARD_W - PAD - 3, y + 3, &dlss_str, 1, dlss_col);
+        y += 13;
     }
 
     // 4. GPU utilisation & busy ms
@@ -654,25 +678,25 @@ fn render_hud_rgb(cfg: &HudConfig, snap: &HudSnapshot, scale: u32) -> (u32, u32,
         let label = format!("GPU {:.1}MS", snap.gpu_busy_ms);
         let pct_str = format!("{:.0}%", snap.gpu_util_pct.clamp(0.0, 100.0));
         let col = if snap.gpu_util_pct >= 96.0 { COL_AMBER } else { COL_GREEN };
-        c.draw_text(PAD, y, &label, 1, COL_MUTED);
+        c.draw_text(PAD, y, &label, 1, COL_SUB);
         c.draw_text_right(CARD_W - PAD, y, &pct_str, 1, col);
-        c.draw_progress(PAD, y + 9, INNER_W, 4, snap.gpu_util_pct / 100.0, col);
-        y += 14;
+        c.draw_progress(PAD, y + 8, INNER_W, 3, snap.gpu_util_pct / 100.0, col);
+        y += 12;
     }
 
-    // 5. VRAM & RAM
+    // 5. VRAM, Real Physical RAM & Process Commit
     if cfg.items.memory {
         if !cfg.items.gpu {
             next_section(&mut c, &mut y, &mut sections);
         } else {
-            y += 6;
+            y += 4;
         }
         let vram_label = if snap.vram_shared_gb >= 0.05 {
             format!("VRAM SH {:.1}G", snap.vram_shared_gb)
         } else {
             "VRAM".to_owned()
         };
-        let vram_val = format!("{:.1}/{:.1} GB", snap.vram_used_gb, snap.vram_budget_gb);
+        let vram_val = format!("{:.1}/{:.1}G", snap.vram_used_gb, snap.vram_budget_gb);
         let vram_ratio = if snap.vram_budget_gb > 0.0 {
             snap.vram_used_gb / snap.vram_budget_gb
         } else {
@@ -681,23 +705,60 @@ fn render_hud_rgb(cfg: &HudConfig, snap: &HudSnapshot, scale: u32) -> (u32, u32,
         let vram_col = if vram_ratio >= 0.92 { COL_RED } else { COL_CYAN };
         c.draw_text(PAD, y, &vram_label, 1, COL_MUTED);
         c.draw_text_right(CARD_W - PAD, y, &vram_val, 1, COL_TEXT);
-        c.draw_progress(PAD, y + 9, INNER_W, 4, vram_ratio, vram_col);
-        y += 20;
+        c.draw_progress(PAD, y + 8, INNER_W, 3, vram_ratio, vram_col);
+        y += 15;
 
-        let ram_val = format!("{:.1}/{:.1} GB", snap.ram_used_gb, snap.ram_total_gb);
-        let ram_ratio = if snap.ram_total_gb > 0.0 {
-            snap.ram_used_gb / snap.ram_total_gb
+        let ram_real_label = if snap.ram_sys_used_gb >= 0.05 {
+            format!("RAM REAL SYS {:.1}G", snap.ram_sys_used_gb)
+        } else {
+            "RAM REAL".to_owned()
+        };
+        let ram_real_val = format!("{:.1}/{:.1}G", snap.ram_resident_gb, snap.ram_total_gb);
+        let ram_real_ratio = if snap.ram_total_gb > 0.0 {
+            snap.ram_resident_gb / snap.ram_total_gb
         } else {
             0.0
         };
-        let ram_col = load_colour(ram_ratio * 100.0);
-        c.draw_text(PAD, y, "RAM COMMIT", 1, COL_MUTED);
-        c.draw_text_right(CARD_W - PAD, y, &ram_val, 1, COL_TEXT);
-        c.draw_progress(PAD, y + 9, INNER_W, 4, ram_ratio, ram_col);
-        y += 14;
+        let ram_sys_ratio = if snap.ram_total_gb > 0.0 {
+            snap.ram_sys_used_gb / snap.ram_total_gb
+        } else {
+            0.0
+        };
+        let ram_real_col = load_colour(ram_real_ratio.max(ram_sys_ratio) * 100.0);
+        c.draw_text(PAD, y, &ram_real_label, 1, COL_MUTED);
+        c.draw_text_right(CARD_W - PAD, y, &ram_real_val, 1, COL_TEXT);
+        c.draw_progress(PAD, y + 8, INNER_W, 3, ram_real_ratio, ram_real_col);
+        y += 15;
+
+        let commit_limit = if snap.ram_commit_limit_gb > 0.0 {
+            snap.ram_commit_limit_gb
+        } else {
+            snap.ram_total_gb
+        };
+        let commit_label = if snap.ram_commit_limit_gb > 0.0 {
+            format!("COMMIT FREE {:.1}G", snap.ram_commit_avail_gb)
+        } else {
+            "COMMIT".to_owned()
+        };
+        let commit_val = format!("{:.1}/{:.1}G", snap.ram_used_gb, commit_limit);
+        let commit_ratio = if commit_limit > 0.0 {
+            snap.ram_used_gb / commit_limit
+        } else {
+            0.0
+        };
+        let sys_commit_ratio = if snap.ram_commit_limit_gb > 0.0 {
+            (snap.ram_commit_limit_gb - snap.ram_commit_avail_gb).max(0.0) / snap.ram_commit_limit_gb
+        } else {
+            commit_ratio
+        };
+        let commit_col = load_colour(commit_ratio.max(sys_commit_ratio) * 100.0);
+        c.draw_text(PAD, y, &commit_label, 1, COL_MUTED);
+        c.draw_text_right(CARD_W - PAD, y, &commit_val, 1, COL_TEXT);
+        c.draw_progress(PAD, y + 8, INNER_W, 3, commit_ratio, commit_col);
+        y += 12;
     }
 
-    // 6. Per-core CPU utilisation
+    // 6. CPU time & per-core utilisation
     if cfg.items.cpu_cores {
         next_section(&mut c, &mut y, &mut sections);
         let (max_idx, max_val) = snap
@@ -706,23 +767,30 @@ fn render_hud_rgb(cfg: &HudConfig, snap: &HudSnapshot, scale: u32) -> (u32, u32,
             .enumerate()
             .max_by_key(|&(_, &v)| v)
             .map_or((0, 0), |(i, &v)| (i, v));
-        c.draw_text(PAD, y, "CPU PER-CORE", 1, COL_MUTED);
-        let right = format!("AVG {:.0}% MAX C{} {}%", snap.cpu_avg_pct, max_idx, max_val);
+        let cpu_label = format!("CPU {:.1}MS", snap.cpu_ms);
+        let cpu_col = if snap.cpu_ms >= 1.0 && snap.cpu_ms >= snap.gpu_busy_ms * 1.15 {
+            COL_AMBER
+        } else {
+            COL_SUB
+        };
+        c.draw_text(PAD, y, &cpu_label, 1, cpu_col);
+        let right = format!("AVG {:.0}% C{} {}%", snap.cpu_avg_pct, max_idx, max_val);
         c.draw_text_right(CARD_W - PAD, y, &right, 1, load_colour(f64::from(max_val)));
-        y += 11;
+        y += 9;
 
         match cfg.cpu_mode {
             HudCpuMode::LogicalBars => {
                 let n = snap.cpu_cores.len().max(1);
                 let cols = if n > 24 { 16usize } else if n > 16 { 12 } else { 8 };
                 let cell_w = INNER_W / (cols as u32);
-                let bar_w = cell_w.saturating_sub(3).max(4);
-                let bar_h = 18u32;
+                let grid_x = PAD + (INNER_W - cell_w * (cols as u32)) / 2;
+                let bar_w = cell_w.saturating_sub(3).clamp(4, 18);
+                let bar_h = 13u32;
                 for (idx, &pct) in snap.cpu_cores.iter().enumerate() {
                     let row = (idx / cols) as u32;
                     let col_i = (idx % cols) as u32;
-                    let cx = PAD + col_i * cell_w;
-                    let cy = y + row * 32;
+                    let cx = grid_x + col_i * cell_w;
+                    let cy = y + row * 25;
                     let bx = cx + cell_w.saturating_sub(bar_w) / 2;
                     c.fill_rect(bx, cy, bar_w, bar_h, COL_TRACK);
                     let fill_h = ((f64::from(bar_h) * f64::from(pct.min(100)) / 100.0).round() as u32)
@@ -740,20 +808,20 @@ fn render_hud_rgb(cfg: &HudConfig, snap: &HudSnapshot, scale: u32) -> (u32, u32,
             }
             HudCpuMode::PhysicalGrid => {
                 let phys = physical_core_loads(&snap.cpu_cores);
-                let col_gap = 10u32;
+                let col_gap = 8u32;
                 let half_w = (INNER_W - col_gap) / 2;
-                let label_w = 20u32;
+                let label_w = 19u32;
                 let pct_w = 24u32;
-                let bar_w = half_w.saturating_sub(label_w + pct_w + 4).max(12);
+                let bar_w = half_w.saturating_sub(label_w + pct_w + 2).max(12);
                 for (idx, &pct) in phys.iter().enumerate() {
                     let row = (idx / 2) as u32;
                     let col_i = (idx % 2) as u32;
                     let x = PAD + col_i * (half_w + col_gap);
-                    let ry = y + row * 12;
+                    let ry = y + row * 11;
                     let lbl = format!("C{idx:02}");
                     let col = load_colour(f64::from(pct));
                     c.draw_text(x, ry, &lbl, 1, COL_MUTED);
-                    c.draw_progress(x + label_w, ry + 1, bar_w, 5, f64::from(pct) / 100.0, col);
+                    c.draw_progress(x + label_w, ry + 1, bar_w, 4, f64::from(pct) / 100.0, col);
                     let pct_s = format!("{pct:2}%");
                     c.draw_text_right(x + half_w, ry, &pct_s, 1, col);
                 }
@@ -762,7 +830,7 @@ fn render_hud_rgb(cfg: &HudConfig, snap: &HudSnapshot, scale: u32) -> (u32, u32,
     }
 
     if sections == 0 {
-        c.draw_text(PAD, y, "HUD: NO ITEMS SELECTED", 1, COL_MUTED);
+        c.draw_text(PAD, y, "HUD: NO ITEMS", 1, COL_MUTED);
     }
 
     if scale == 1 {
@@ -816,15 +884,16 @@ pub(super) fn process_memory() -> (u64, u64) {
     (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
-/// Total physical RAM on the machine in bytes.
-fn total_ram_bytes() -> u64 {
+/// Machine physical RAM and Windows commit limits in bytes:
+/// `(total_phys, avail_phys, total_commit_limit, avail_commit)`.
+fn system_memory_bytes() -> (u64, u64, u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain POD struct zeroed before setting `dwLength`.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: valid sized pointer.
     unsafe { GlobalMemoryStatusEx(&mut m) };
-    m.ullTotalPhys
+    (m.ullTotalPhys, m.ullAvailPhys, m.ullTotalPageFile, m.ullAvailPageFile)
 }
 
 /// `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION` from Winternl.h (48 bytes per logical CPU).
@@ -900,14 +969,27 @@ fn core_loads_delta(before: &[(u64, u64)], now: &[(u64, u64)]) -> Vec<u8> {
         .collect()
 }
 
-fn hud_scale(height: u32) -> u32 {
-    if height >= 2100 {
-        3
-    } else if height >= 1350 {
+fn hud_scale_for(height: u32, env_override: Option<u32>) -> u32 {
+    if let Some(s) = env_override {
+        return s.clamp(1, 4);
+    }
+    // Keep the mini card compact even at 4K (2x -> 440 px wide instead of 828 px).
+    if height >= 1350 {
         2
     } else {
         1
     }
+}
+
+fn hud_scale(height: u32) -> u32 {
+    static OVERRIDE: OnceLock<Option<u32>> = OnceLock::new();
+    let forced = *OVERRIDE.get_or_init(|| {
+        std::env::var("VICTORY_HUD_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| (1..=4).contains(&n))
+    });
+    hud_scale_for(height, forced)
 }
 
 struct GpuBuffers {
@@ -1058,6 +1140,7 @@ pub(super) struct Hud {
     since: Instant,
     frames: u32,
     prev_idle_us: u64,
+    prev_cpu_us: u64,
     prev_cores: Vec<(u64, u64)>,
     snapshot: Option<HudSnapshot>,
     dirty: bool,
@@ -1080,7 +1163,8 @@ impl Hud {
             was_visible: initial_visible,
             since: Instant::now(),
             frames: 0,
-            prev_idle_us: super::CARD_CLOCK_US[0].load(Ordering::Relaxed),
+            prev_idle_us: super::HUD_CARD_IDLE_US.load(Ordering::Relaxed),
+            prev_cpu_us: super::HUD_CPU_SUBMIT_US.load(Ordering::Relaxed),
             prev_cores,
             snapshot: None,
             dirty: false,
@@ -1090,8 +1174,8 @@ impl Hud {
         }
     }
 
-    /// Samples frame rate, GPU busy, VRAM/RAM, DLSS/FG/RT state, and per-core CPU
-    /// at 2 Hz while the HUD is visible (`VICTORY_HUD` / `F3` toggle).
+    /// Samples frame rate, GPU busy, CPU submission ms, VRAM/RAM, DLSS/FG/RT state,
+    /// and per-core CPU at 2 Hz while the HUD is visible (`VICTORY_HUD` / `F3` toggle).
     pub(super) fn frame(&mut self, line_due: bool) {
         let now_visible = visible();
         if !now_visible || !self.cfg.items.any() || self.failed {
@@ -1105,7 +1189,8 @@ impl Hud {
             self.was_visible = true;
             self.since = Instant::now();
             self.frames = 0;
-            self.prev_idle_us = super::CARD_CLOCK_US[0].load(Ordering::Relaxed);
+            self.prev_idle_us = super::HUD_CARD_IDLE_US.load(Ordering::Relaxed);
+            self.prev_cpu_us = super::HUD_CPU_SUBMIT_US.load(Ordering::Relaxed);
             if self.cfg.items.cpu_cores {
                 self.prev_cores = query_per_core_times();
             }
@@ -1128,20 +1213,25 @@ impl Hud {
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
         let fps = 1e3 / ms.max(0.001);
 
-        let now_idle_us = super::CARD_CLOCK_US[0].load(Ordering::Relaxed);
-        let delta_idle_us = if now_idle_us >= self.prev_idle_us {
-            now_idle_us - self.prev_idle_us
-        } else {
-            now_idle_us
-        };
+        let now_idle_us = super::HUD_CARD_IDLE_US.load(Ordering::Relaxed);
+        let delta_idle_us = now_idle_us.saturating_sub(self.prev_idle_us);
         self.prev_idle_us = now_idle_us;
         let idle_ms = (delta_idle_us as f64 / 1e3 / frames).min(ms);
         let gpu_busy_ms = (ms - idle_ms).max(0.0);
         let gpu_util_pct = (gpu_busy_ms / ms.max(0.001) * 100.0).clamp(0.0, 100.0);
 
+        let now_cpu_us = super::HUD_CPU_SUBMIT_US.load(Ordering::Relaxed);
+        let delta_cpu_us = now_cpu_us.saturating_sub(self.prev_cpu_us);
+        self.prev_cpu_us = now_cpu_us;
+        let cpu_ms = (delta_cpu_us as f64 / 1e3 / frames).max(0.0);
+
         let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-        let (_, private) = process_memory();
-        let ram_total_gb = gb(total_ram_bytes());
+        let (resident, private) = process_memory();
+        let (total_phys, avail_phys, total_commit, avail_commit) = system_memory_bytes();
+        let ram_total_gb = gb(total_phys);
+        let ram_sys_used_gb = gb(total_phys.saturating_sub(avail_phys));
+        let ram_commit_limit_gb = gb(total_commit);
+        let ram_commit_avail_gb = gb(avail_commit);
         let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
 
         let dlss = crate::streamline::upscaled_lately();
@@ -1230,8 +1320,13 @@ impl Hud {
             vram_used_gb: gb(used),
             vram_budget_gb: gb(budget),
             vram_shared_gb: gb(shared),
+            ram_resident_gb: gb(resident),
+            ram_sys_used_gb,
             ram_used_gb: gb(private),
             ram_total_gb,
+            ram_commit_limit_gb,
+            ram_commit_avail_gb,
+            cpu_ms,
             cpu_avg_pct,
             cpu_cores,
         });
@@ -1285,7 +1380,7 @@ impl Hud {
             };
             buffers.upload_rgb(&rgb);
         }
-        let margin = 12 * scale;
+        let margin = 8 * scale;
         let at = match self.cfg.position {
             HudPosition::TopLeft => (margin, margin),
             HudPosition::TopRight => (width.saturating_sub(rw + margin), margin),

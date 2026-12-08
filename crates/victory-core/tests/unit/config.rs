@@ -90,7 +90,7 @@ fn dangling_default_config_link_is_not_treated_as_missing() {
 }
 
 #[test]
-fn page_files_are_opt_in_and_respect_the_override() {
+fn page_files_default_on_and_respect_the_override() {
     let resolve = |text: &str, switch: Option<&str>| {
         let file: FileConfig = toml::from_str(text).unwrap();
         Config::resolve(file.paths, None, |key| {
@@ -103,8 +103,9 @@ fn page_files_are_opt_in_and_respect_the_override() {
     };
     let cache = "[paths]\ncache_dir = 'cache'";
     let disk = "[paths]\nphysical_pages_dir = 'pool'";
-    assert_eq!(resolve(cache, None), None);
-    assert_eq!(resolve("[paths]\nphysical_pages_dir = ''", None), None);
+    assert_eq!(resolve(cache, None), Some(Path::new("cache").join("physical-pages")));
+    assert_eq!(resolve(cache, Some("0")), None);
+    assert_eq!(resolve(cache, Some("off")), None);
     assert_eq!(
         resolve(cache, Some("1")),
         Some(Path::new("cache").join("physical-pages"))

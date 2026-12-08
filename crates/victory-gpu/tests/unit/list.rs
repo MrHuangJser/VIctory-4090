@@ -538,3 +538,122 @@ fn narrow_barrier_classification() {
     assert_eq!(safe_sync(0x80 | 0x8000_0000), 0x80);
     assert_eq!(safe_sync(0x0001_0000), 1);
 }
+
+#[cfg(windows)]
+#[test]
+fn enhanced_barrier_sanitization_closes_cleanly_on_host_d3d12() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::host::place::enhanced_barriers(host) {
+        return;
+    }
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 4096,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut buf: Option<ID3D12Resource> = None;
+    // SAFETY: valid buffer desc on live host device.
+    unsafe {
+        host.device
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buf,
+            )
+            .expect("create test buffer");
+    }
+    let buf = buf.expect("buffer");
+
+    // Exhaustively probe every bit of `KNOWN = 0x0180_FFFF` through
+    // `sanitize_barrier_sync_access` with `ACCESS_COMMON (0)`, multi-write, and
+    // one-sided `NO_ACCESS` on both Buffer and Global barriers. Every emitted
+    // barrier must pass both retail `D3D12Core.dll` `Close()` and Debug Layer.
+    let known_bits: &[u32] = &[
+        0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000,
+        0x4000, 0x8000, 0x80_0000, 0x100_0000,
+    ];
+    let access_cases: &[(u32, u32)] = &[
+        (0, 0),
+        (0, 0x80),
+        (0x10, 0x8000_0000),
+        (0x10 | 0x400, 0x80),
+        (0x10, 0x8),
+        (0x8000_0000, 0x8000_0000),
+    ];
+    let mut failures = Vec::new();
+    for &bit in known_bits {
+        for &(raw_ab, raw_aa) in access_cases {
+            for &(combo, is_buf) in &[(false, true), (true, true), (false, false), (true, false)] {
+                let raw_sync = if combo { bit | 0x80 } else { bit };
+                let (sb, sa, ab, aa) = sanitize_barrier_sync_access(raw_sync, 0x80, raw_ab, raw_aa, is_buf);
+                let (sb2, sa2, ab2, aa2) = sanitize_barrier_sync_access(0x80, raw_sync, raw_ab, raw_aa, is_buf);
+                for (sb, sa, ab, aa) in [(sb, sa, ab, aa), (sb2, sa2, ab2, aa2)] {
+                    // SAFETY: valid allocator and list7 on live host device.
+                    let alloc: ID3D12CommandAllocator =
+                        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+                    let list: ID3D12GraphicsCommandList7 =
+                        unsafe { host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+                    if is_buf {
+                        let mut b = [D3D12_BUFFER_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                            SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+                            AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+                            AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+                            pResource: std::mem::ManuallyDrop::new(Some(buf.clone())),
+                            Offset: 0,
+                            Size: u64::MAX,
+                        }];
+                        let g = [D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_BUFFER,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: b.as_ptr() },
+                        }];
+                        // SAFETY: open list7, live buffer.
+                        unsafe { list.Barrier(&g) };
+                        // SAFETY: drop once.
+                        unsafe { std::mem::ManuallyDrop::drop(&mut b[0].pResource) };
+                    } else {
+                        let gb = [D3D12_GLOBAL_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                            SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+                            AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+                            AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+                        }];
+                        let g = [D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_GLOBAL,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: gb.as_ptr() },
+                        }];
+                        // SAFETY: open list7.
+                        unsafe { list.Barrier(&g) };
+                    }
+                    // SAFETY: open list7.
+                    let closed = unsafe { list.Close() };
+                    let dbg_err = host.log_messages();
+                    if closed.is_err() || dbg_err.is_some() {
+                        failures.push(format!(
+                            "bit={bit:#x} combo={combo} buf={is_buf} -> sb={sb:#x} sa={sa:#x} ab={ab:#x} aa={aa:#x} close={closed:?} dbg={dbg_err:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "Sanitized barriers failed D3D12 validation:\n{}", failures.join("\n"));
+}
