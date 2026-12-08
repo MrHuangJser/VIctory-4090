@@ -377,3 +377,28 @@ fn sparse_before_snapshot_allocates_only_touched_chunks_and_merges_exact_dwords(
     drop(snap);
     super::trim_snapshot_pool(0);
 }
+
+#[test]
+fn red_zone_lru_evicts_oldest_cold_windows_up_to_256mb_cap() {
+    use super::select_red_zone_lru;
+    const MIB: u64 = 1 << 20;
+
+    // Unsorted `(used_timestamp, len_bytes, key)` candidates:
+    let mut cands = vec![
+        (300u64, 128 * MIB, 3u32),
+        (100u64, 100 * MIB, 1u32),
+        (400u64, 100 * MIB, 4u32),
+        (200u64, 120 * MIB, 2u32),
+        (50u64, 64 * MIB, 0u32),
+    ];
+    // Budget 256 MiB: oldest 0 (64 MiB) + 1 (100 MiB) = 164 MiB; adding 2 (120 MiB)
+    // would reach 284 MiB > 256 MiB, so incremental cap stops at [0, 1].
+    let picked = select_red_zone_lru(&mut cands, 256 * MIB);
+    assert_eq!(picked, vec![0, 1]);
+
+    // A single window larger than the budget still gets picked when nothing else
+    // was selected so Red-zone reclamation cannot stall permanently.
+    let mut huge = vec![(10u64, 300 * MIB, 9u32), (20u64, 64 * MIB, 10u32)];
+    assert_eq!(select_red_zone_lru(&mut huge, 256 * MIB), vec![9]);
+    assert!(select_red_zone_lru(&mut huge, 0).is_empty());
+}

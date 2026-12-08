@@ -131,6 +131,36 @@ fn ram_idle_ms_scales_with_pressure() {
     assert_eq!(ram_idle_ms(None), 10_000);
 }
 
+#[test]
+fn ram_watermark_transitions_smoothly_across_green_yellow_and_red() {
+    use super::{MemoryZone, ram_watermark_for};
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    // > 32 GiB host with ample free RAM keeps 5-minute cache retention.
+    assert_eq!(ram_watermark_for(Some(16 * GIB), Some(28 * GIB), false), (MemoryZone::Green, 300_000));
+
+    // 32 GiB host (`limited_ram = true`):
+    // Green: committed < 25.5 GiB and avail_phys >= 5.0 GiB -> 8,000 ms.
+    assert_eq!(ram_watermark_for(Some(6 * GIB), Some(24 * GIB), true), (MemoryZone::Green, 8_000));
+    assert_eq!(ram_watermark_for(Some(5 * GIB), Some(25 * GIB + 511 * MIB), true), (MemoryZone::Green, 8_000));
+
+    // Yellow (by commit): 25.5 GiB -> 5,000 ms, midpoint 26.25 GiB -> 3,100 ms, approaching 27.0 GiB -> ~1,200 ms.
+    let (z_mid, ms_mid) = ram_watermark_for(Some(6 * GIB), Some(26 * GIB + 256 * MIB), true);
+    assert_eq!(z_mid, MemoryZone::Yellow);
+    assert!((3_050..=3_150).contains(&ms_mid), "expected ~3,100 ms at commit midpoint, got {ms_mid}");
+
+    // Yellow (by avail_phys): 3.75 GiB (halfway between 5.0 and 2.5 GiB) -> ~3,100 ms.
+    let (z_av, ms_av) = ram_watermark_for(Some(3 * GIB + 768 * MIB), Some(20 * GIB), true);
+    assert_eq!(z_av, MemoryZone::Yellow);
+    assert!((3_050..=3_150).contains(&ms_av), "expected ~3,100 ms at avail_phys midpoint, got {ms_av}");
+
+    // Red: committed >= 27.0 GiB OR avail_phys < 2.5 GiB -> 1,200 ms + Red zone.
+    assert_eq!(ram_watermark_for(Some(6 * GIB), Some(27 * GIB), true), (MemoryZone::Red, 1_200));
+    assert_eq!(ram_watermark_for(Some(2 * GIB + 256 * MIB), Some(20 * GIB), true), (MemoryZone::Red, 1_200));
+    assert_eq!(ram_watermark_for(Some(2 * GIB), Some(29 * GIB), true), (MemoryZone::Red, 1_200));
+}
+
 /// Part `N` writing a texture readback (`deferred.texture_backs`) over
 /// `[a, b)` cannot be joined with part `N+1` reading `[a, b)` on the CPU
 /// (`Step::Fill`), while non-overlapping ranges still join.

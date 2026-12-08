@@ -4562,16 +4562,51 @@ pub(crate) fn window_use() -> [u64; 8] {
 ///   it through a slot made earlier;
 /// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
 ///
+/// Selects oldest-first (`used` ascending) cold-window candidates until their
+/// cumulative bytes reach `budget_bytes` (always taking at least one candidate
+/// if non-empty and `budget_bytes > 0` so a single large window cannot starve
+/// Red-zone reclamation).
+fn select_red_zone_lru<K: Copy>(candidates: &mut [(u64, u64, K)], budget_bytes: u64) -> Vec<K> {
+    if budget_bytes == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    candidates.sort_unstable_by_key(|&(used, _, _)| used);
+    let mut picked = Vec::new();
+    let mut bytes = 0u64;
+    for &(_, len, key) in candidates.iter() {
+        if !picked.is_empty() && bytes.saturating_add(len) > budget_bytes {
+            break;
+        }
+        picked.push(key);
+        bytes = bytes.saturating_add(len);
+        if bytes >= budget_bytes {
+            break;
+        }
+    }
+    picked
+}
+
 /// The next read of that memory makes a new copy and copies the window
-/// again. Called before a submission starts, by the thread that submits.
+/// again. Called on `victory-sweep` (or before submission if fallback).
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    const RED_ZONE_EVICT_CAP: u64 = 256 << 20;
     if CardCpu::file_enabled() { file_cpu::report(); }
     report_bar_heaps();
-    trim_exact_pool(crate::residency::pressured());
-    trim_snapshot_pool(snapshot_pool_cap_bytes());
+    let (zone, idle_ms) = crate::host::ram_watermark();
+    let active_pressure = crate::residency::pressured() || zone != crate::host::MemoryZone::Green;
+    trim_bar_heaps(active_pressure);
+    trim_exact_pool(active_pressure);
+    let snap_cap = match zone {
+        crate::host::MemoryZone::Red => 8 << 20,
+        crate::host::MemoryZone::Yellow => 16 << 20,
+        crate::host::MemoryZone::Green => snapshot_pool_cap_bytes(),
+    };
+    trim_snapshot_pool(snap_cap);
+    if active_pressure {
+        trim_loose_spares();
+    }
     let gone: Vec<Arc<Shadow>> = {
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let card_ms = card_windows_idle_ms();
         // Classify the first condition that prevents eviction. Use the existing checks in
         // order so the census adds no COM reference queries or reads of GPU memory.
@@ -4582,20 +4617,24 @@ pub(crate) fn let_go_idle() {
                 && !s.card.as_ref().is_some_and(|c| c.staging.shared().is_some_and(|b| crate::host::references(b) != 1))
         };
         // Fast path under shared read lock: if no window is currently both old
-        // and unreferenced, avoid taking `LOOSE.write()` and avoid bumping
-        // `LOOSE_CHANGED` (which would invalidate every worker thread's RCU snapshot).
-        let maybe_evict: Vec<(u64, u64)> = {
+        // and unreferenced (and we are not in Red-zone incremental LRU trim),
+        // avoid taking `LOOSE.write()` and avoid bumping `LOOSE_CHANGED`.
+        let (maybe_evict, red_candidates): (Vec<(u64, u64)>, Vec<(u64, u64, (u64, u64))>) = {
             let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
             if map.is_empty() {
                 return;
             }
             let mut bytes = [0u64; 4];
             let mut maybe = Vec::new();
+            let mut red = Vec::new();
+            let mut age_bytes = 0u64;
             for (&key, s) in map.iter() {
+                let used = s.used.load(Ordering::Relaxed);
                 let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
-                if crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES) {
+                if crate::host::long_ago(used, ms, IDLE_FRAMES) {
                     if evictable(s) {
                         maybe.push(key);
+                        age_bytes = age_bytes.saturating_add(s.len);
                         if report { bytes[3] += s.len; }
                     } else if report {
                         if Arc::strong_count(s) != 1 {
@@ -4604,21 +4643,34 @@ pub(crate) fn let_go_idle() {
                             bytes[2] += s.len;
                         }
                     }
-                } else if report {
-                    if Arc::strong_count(s) != 1 {
-                        bytes[0] += s.len;
-                    } else {
-                        bytes[1] += s.len;
+                } else {
+                    if zone == crate::host::MemoryZone::Red
+                        && crate::host::long_ago(used, 0, IDLE_FRAMES)
+                        && evictable(s)
+                    {
+                        red.push((used, s.len, key));
+                    }
+                    if report {
+                        if Arc::strong_count(s) != 1 {
+                            bytes[0] += s.len;
+                        } else {
+                            bytes[1] += s.len;
+                        }
                     }
                 }
             }
-            if report && maybe.is_empty() {
+            if report && maybe.is_empty() && red.is_empty() {
                 tracing::info!(windows = map.len(), idle_ms, shadow_ref_bytes = bytes[0], recent_bytes = bytes[1],
                     resource_ref_bytes = bytes[2], evictable_bytes = bytes[3], "loose window eviction census");
             }
-            maybe
+            // Only collect Red-zone LRU top-up up to `RED_ZONE_EVICT_CAP` total per sweep.
+            let red_budget = RED_ZONE_EVICT_CAP.saturating_sub(age_bytes);
+            if red_budget == 0 {
+                red.clear();
+            }
+            (maybe, red)
         };
-        if maybe_evict.is_empty() {
+        if maybe_evict.is_empty() && red_candidates.is_empty() {
             Vec::new()
         } else {
             // Held from the re-check to the removal: `loose` hands a copy out
@@ -4628,11 +4680,28 @@ pub(crate) fn let_go_idle() {
             // readers cannot upgrade an evicted window concurrently.
             LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
             let mut idle = Vec::new();
+            let mut evicted_bytes = 0u64;
             for key in maybe_evict {
                 let Some(s) = map.get(&key) else { continue };
                 let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
                 if crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES) && evictable(s) {
+                    evicted_bytes = evicted_bytes.saturating_add(s.len);
                     idle.push(key);
+                }
+            }
+            if zone == crate::host::MemoryZone::Red && !red_candidates.is_empty() {
+                let remaining = RED_ZONE_EVICT_CAP.saturating_sub(evicted_bytes);
+                if remaining > 0 {
+                    let mut verified: Vec<(u64, u64, (u64, u64))> = red_candidates
+                        .into_iter()
+                        .filter_map(|(_, _, key)| {
+                            let s = map.get(&key)?;
+                            let used = s.used.load(Ordering::Relaxed);
+                            (crate::host::long_ago(used, 0, IDLE_FRAMES) && evictable(s))
+                                .then_some((used, s.len, key))
+                        })
+                        .collect();
+                    idle.extend(select_red_zone_lru(&mut verified, remaining));
                 }
             }
             if report {
@@ -4666,7 +4735,7 @@ pub(crate) fn let_go_idle() {
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
-        recycle_loose_windows(gone);
+        recycle_loose_windows(gone, active_pressure);
     }
 }
 
@@ -10563,14 +10632,27 @@ fn take_loose_spare_at(len: u64, finished: u64) -> Option<(ID3D12Resource, *mut 
     Some((entry.buffer, ptr))
 }
 
-fn recycle_loose_windows(evicted: Vec<Arc<Shadow>>) {
+fn trim_loose_spares() {
+    let drained = {
+        let mut guard = LOOSE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0.is_empty() {
+            return;
+        }
+        guard.1 = 0;
+        std::mem::take(&mut guard.0)
+    };
+    crate::host::retire(drained);
+}
+
+fn recycle_loose_windows(evicted: Vec<Arc<Shadow>>, active_pressure: bool) {
     if evicted.is_empty() {
         return;
     }
-    if crate::residency::pressured() {
-        for shadow in evicted {
-            crate::host::retire(shadow);
-        }
+    // Under host-RAM pressure or Yellow/Red watermark, hand the whole batch
+    // directly to async retirement (`victory-bury` + `victory-unmap`) in one
+    // lock so D3D12 COM release and file unmapping never stall frame threads.
+    if active_pressure {
+        crate::host::retire(evicted);
         return;
     }
     let ready_after = crate::host::submissions()

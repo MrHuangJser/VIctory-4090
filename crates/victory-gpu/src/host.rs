@@ -590,18 +590,101 @@ pub(crate) fn resident_soon(device: &ID3D12Device, object: &impl Interface, map:
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Host-RAM pressure zone driven by both process `committed` bytes and system
+/// available physical RAM (`M5`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MemoryZone {
+    Green,
+    Yellow,
+    Red,
+}
+
+/// Process private committed bytes (`PagefileUsage`, matching `memory_now`).
+pub(crate) fn process_committed_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process handle and correctly sized `PROCESS_MEMORY_COUNTERS`.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0;
+    ok.then_some(c.PagefileUsage as u64)
+}
+
+/// Pure dual-metric watermark classifier (`M5`):
+/// - On > 32 GiB hosts (`!limited_ram`) with `>= 12 GiB` free physical RAM:
+///   `(Green, 300_000 ms)` (preserves long cache retention on high-RAM hosts).
+/// - On `<= 32 GiB` hosts (`limited_ram`) or under `< 12 GiB` free RAM:
+///   - **Green** (`committed < 25.5 GiB` and `avail_phys >= 5.0 GiB`): `8,000 ms`.
+///   - **Yellow** (`committed in [25.5, 27.0) GiB` or `avail_phys in [2.5, 5.0) GiB`):
+///     linear interpolation from `5,000 ms` down to `1,200 ms`.
+///   - **Red** (`limited_ram && committed >= 27.0 GiB` or `avail_phys < 2.5 GiB`):
+///     `1,200 ms` + incremental LRU eviction of cold `LOOSE` windows (`<= 256 MiB`/sweep).
+pub(crate) fn ram_watermark_for(
+    avail_phys: Option<u64>,
+    committed: Option<u64>,
+    limited_ram: bool,
+) -> (MemoryZone, u64) {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const KEPT_MS: u64 = 300_000;
+    const GREEN_MS: u64 = 8_000;
+    const YELLOW_START_MS: u64 = 5_000;
+    const RED_MS: u64 = 1_200;
+    const GREEN_COMMIT: u64 = 25 * GIB + 512 * MIB; // 25.5 GiB
+    const RED_COMMIT: u64 = 27 * GIB; // 27.0 GiB
+    const GREEN_AVAIL: u64 = 5 * GIB; // 5.0 GiB
+    const RED_AVAIL: u64 = 2 * GIB + 512 * MIB; // 2.5 GiB
+
+    if !limited_ram && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
+        return (MemoryZone::Green, KEPT_MS);
+    }
+    let t_commit = if limited_ram {
+        match committed {
+            Some(c) if c >= RED_COMMIT => 1.0,
+            Some(c) if c >= GREEN_COMMIT => (c - GREEN_COMMIT) as f64 / (RED_COMMIT - GREEN_COMMIT) as f64,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    let t_avail = match avail_phys {
+        Some(a) if a < RED_AVAIL => 1.0,
+        Some(a) if a < GREEN_AVAIL => (GREEN_AVAIL - a) as f64 / (GREEN_AVAIL - RED_AVAIL) as f64,
+        _ => 0.0,
+    };
+    let t = t_commit.max(t_avail);
+    if t <= 0.0 {
+        (MemoryZone::Green, GREEN_MS)
+    } else if t >= 1.0 {
+        (MemoryZone::Red, RED_MS)
+    } else {
+        let span = (YELLOW_START_MS - RED_MS) as f64;
+        let ms = YELLOW_START_MS.saturating_sub((span * t).round() as u64).max(RED_MS);
+        (MemoryZone::Yellow, ms)
+    }
+}
+
+/// Current host-RAM watermark zone and effective idle timeout (milliseconds).
+pub(crate) fn ram_watermark() -> (MemoryZone, u64) {
+    let avail = available_physical_ram();
+    let effective = match (avail, crate::residency::headroom()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    ram_watermark_for(effective, process_committed_bytes(), crate::residency::limited_host_ram())
+}
+
 /// Effective idle timeout (in milliseconds) for system-RAM caches (staging
-/// buffers, loose shadows, and the mapped pipeline library), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms.
-/// With plenty of it five minutes.
+/// buffers, loose shadows, and the mapped pipeline library), scaled smoothly
+/// by both free physical RAM and process committed bytes (`M5`).
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     let effective = match (avail_phys, crate::residency::headroom()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, !crate::residency::limited_host_ram())
+    ram_watermark_for(effective, process_committed_bytes(), crate::residency::limited_host_ram()).1
 }
 
+#[cfg(test)]
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const KEPT_MS: u64 = 300_000;
@@ -695,7 +778,9 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    let (zone, _) = ram_watermark();
+    let cadence_ms = if zone == MemoryZone::Red { 500 } else { 1000 };
+    if now < last + cadence_ms
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -705,7 +790,8 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    let (zone, _) = ram_watermark();
+    if crate::residency::pressured() || zone != MemoryZone::Green {
         if idle_reclaim() {
             crate::list::trim_idle(now);
         }

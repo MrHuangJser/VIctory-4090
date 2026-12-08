@@ -501,3 +501,173 @@ fn bench_file_cpu_rotation_churn() {
     assert_eq!(pool.stats().arenas, 0);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+/// Tier 2 (M1 + M2 + M5): synthetic 32 GiB RAM cliff simulator.
+/// Dynamically pins a `VirtualAlloc(MEM_COMMIT)` RAM balloon to squeeze
+/// system `ullAvailPhys` down to ~2.2 GiB (matching live 29.5 GB commit on
+/// a 32 GiB host), verifies `ram_watermark()` enters `MemoryZone::Red`, runs
+/// multi-threaded `file_cpu` rotation churn under that physical ceiling, and
+/// releases the balloon via RAII on exit.
+/// Run with:
+/// `cargo test --release --locked -p victory-gpu --lib bench_under_synthetic_32gb_ram_balloon -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark"]
+fn bench_under_synthetic_32gb_ram_balloon() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    const MIB: u64 = 1 << 20;
+    const TARGET_AVAIL_BYTES: u64 = 2250 * MIB; // ~2.2 GiB safety floor
+    const CHUNK_BYTES_BALLOON: usize = 64 << 20;
+
+    let avail_phys = || -> u64 {
+        let mut s = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        // SAFETY: `dwLength` initialized to struct size.
+        assert_ne!(unsafe { GlobalMemoryStatusEx(&mut s) }, 0);
+        s.ullAvailPhys
+    };
+
+    struct RamBalloon(Vec<*mut u8>);
+    impl Drop for RamBalloon {
+        fn drop(&mut self) {
+            for p in self.0.drain(..) {
+                // SAFETY: every pointer came from `VirtualAlloc(..., MEM_RESERVE | MEM_COMMIT)`.
+                unsafe {
+                    let _ = VirtualFree(p.cast(), 0, MEM_RELEASE);
+                }
+            }
+        }
+    }
+
+    let avail_before = avail_phys();
+    let mut balloon = RamBalloon(Vec::new());
+    while avail_phys() > TARGET_AVAIL_BYTES + (CHUNK_BYTES_BALLOON as u64) {
+        // SAFETY: committing a 64 MiB anonymous private region and faulting each 4 KiB page.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), CHUNK_BYTES_BALLOON, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        if p.is_null() {
+            break;
+        }
+        // SAFETY: `p` is freshly committed and writable for `CHUNK_BYTES_BALLOON` bytes.
+        unsafe {
+            for off in (0..CHUNK_BYTES_BALLOON).step_by(4096) {
+                p.add(off).write_volatile(0x3C);
+            }
+        }
+        balloon.0.push(p);
+    }
+    let avail_squeezed = avail_phys();
+    let (zone, idle_ms) = crate::host::ram_watermark();
+    eprintln!(
+        "RAM balloon inflated: {} MiB pinned ({} chunks) | avail_phys: {} MiB -> {} MiB | watermark={:?} ({idle_ms} ms)",
+        (balloon.0.len() * CHUNK_BYTES_BALLOON) >> 20,
+        balloon.0.len(),
+        avail_before >> 20,
+        avail_squeezed >> 20,
+        zone,
+    );
+    assert_eq!(zone, crate::host::MemoryZone::Red, "balloon must drive watermark into Red zone");
+    assert_eq!(idle_ms, 1_200);
+
+    // Run 10 waves of 8-thread file_cpu rotation churn (400 MiB pinned + 384 MiB churn)
+    // right against the 2.2 GiB physical RAM ceiling.
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Arc::new(ArenaPool::default());
+    let cache = Arc::new(Cache::new());
+    const LIMIT: u64 = 8192 << 20;
+    const PINNED_SIZE: u64 = 256 << 10;
+    const PINNED_COUNT: usize = 1600; // 400 MiB
+    const THREADS: usize = 8;
+    const WAVES: usize = 10;
+    const CHURN_SIZE: u64 = 2 << 20;
+    const PER_THREAD: usize = 24; // 8 * 24 * 2 MiB = 384 MiB/wave
+
+    let mut pinned = Vec::with_capacity(PINNED_COUNT);
+    for i in 0..PINNED_COUNT {
+        let v = View::map_in(&pool, dir.path(), PINNED_SIZE, LIMIT, cache.clone()).unwrap();
+        let lease = v.lease_range(0, PINNED_SIZE);
+        // SAFETY: `lease` covers `PINNED_SIZE` writable bytes.
+        unsafe { lease.data().write((i & 0xFF) as u8) };
+        pinned.push(v);
+    }
+    let pinned_bytes = PINNED_COUNT as u64 * PINNED_SIZE;
+    let evict_before = EVICTIONS.load(Relaxed);
+    let mut alloc_us_all = Vec::new();
+    let mut drop_us_all = Vec::new();
+
+    let t_start = Instant::now();
+    for wave in 0..WAVES {
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let pool = pool.clone();
+            let cache = cache.clone();
+            let path = dir.path().to_path_buf();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut a_us = Vec::with_capacity(PER_THREAD);
+                let mut d_us = Vec::with_capacity(PER_THREAD);
+                let mut views = Vec::with_capacity(PER_THREAD);
+                barrier.wait();
+                for i in 0..PER_THREAD {
+                    let t0 = Instant::now();
+                    let v = View::map_in(&pool, &path, CHURN_SIZE, LIMIT, cache.clone()).unwrap();
+                    let lease = v.lease_range(0, CHURN_SIZE);
+                    a_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                    // SAFETY: `lease` covers `CHURN_SIZE` writable bytes.
+                    unsafe { std::ptr::write_bytes(lease.data(), ((wave + tid + i) & 0xFF) as u8, CHURN_SIZE as usize) };
+                    drop(lease);
+                    views.push(v);
+                }
+                barrier.wait();
+                for v in views {
+                    let t0 = Instant::now();
+                    drop(v);
+                    d_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                (a_us, d_us)
+            }));
+        }
+        for h in handles {
+            let (a, d) = h.join().unwrap();
+            alloc_us_all.extend(a);
+            drop_us_all.extend(d);
+        }
+        flush_reaper_for_test();
+    }
+    let elapsed_s = t_start.elapsed().as_secs_f64();
+    let st = pool.stats();
+    let evictions = EVICTIONS.load(Relaxed).saturating_sub(evict_before);
+    let avail_under_load = avail_phys();
+    alloc_us_all.sort_by(|a, b| a.total_cmp(b));
+    drop_us_all.sort_by(|a, b| a.total_cmp(b));
+    let pct = |v: &[f64], p: f64| v[((v.len().saturating_sub(1)) as f64 * p) as usize];
+
+    eprintln!(
+        "bench_under_synthetic_32gb_ram_balloon ({WAVES} waves x 384 MiB under ~2.2 GiB free RAM in {elapsed_s:.2}s):\n  \
+         arenas={} assigned={} MiB live={} MiB ratio={:.3}x evictions={} avail_after_waves={} MiB\n  \
+         caller alloc: p50={:.1} us p99={:.1} us max={:.1} us | caller drop: p50={:.1} us p99={:.1} us max={:.1} us",
+        st.arenas,
+        st.assigned_bytes >> 20,
+        pinned_bytes >> 20,
+        st.assigned_bytes as f64 / pinned_bytes as f64,
+        evictions,
+        avail_under_load >> 20,
+        pct(&alloc_us_all, 0.50),
+        pct(&alloc_us_all, 0.99),
+        pct(&alloc_us_all, 1.00),
+        pct(&drop_us_all, 0.50),
+        pct(&drop_us_all, 0.99),
+        pct(&drop_us_all, 1.00),
+    );
+
+    assert_eq!(evictions, 0);
+    assert!((st.assigned_bytes as f64 / pinned_bytes as f64) <= 1.15);
+    assert!(pct(&drop_us_all, 0.99) < 200.0, "drop p99 under 2.2 GiB ceiling must be < 200 us");
+    assert!(pct(&alloc_us_all, 0.99) < 20_000.0, "alloc p99 under 2.2 GiB ceiling must avoid 100ms cliff");
+
+    drop(pinned);
+    flush_reaper_for_test();
+    drop(balloon);
+    let avail_restored = avail_phys();
+    eprintln!("RAM balloon released: avail_phys restored to {} MiB", avail_restored >> 20);
+}
