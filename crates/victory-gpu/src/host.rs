@@ -613,11 +613,16 @@ pub(crate) fn process_committed_bytes() -> Option<u64> {
 /// - On > 32 GiB hosts (`!limited_ram`) with `>= 12 GiB` free physical RAM:
 ///   `(Green, 300_000 ms)` (preserves long cache retention on high-RAM hosts).
 /// - On `<= 32 GiB` hosts (`limited_ram`) or under `< 12 GiB` free RAM:
-///   - **Green** (`committed < 25.5 GiB` and `avail_phys >= 5.0 GiB`): `8,000 ms`.
-///   - **Yellow** (`committed in [25.5, 27.0) GiB` or `avail_phys in [2.5, 5.0) GiB`):
-///     linear interpolation from `5,000 ms` down to `1,200 ms`.
-///   - **Red** (`limited_ram && committed >= 27.0 GiB` or `avail_phys < 2.5 GiB`):
-///     `1,200 ms` + incremental LRU eviction of cold `LOOSE` windows (`<= 256 MiB`/sweep).
+///   - **Green** (`committed < 26.5 GiB` and `avail_phys >= 4.0 GiB`): `8,000 ms`.
+///   - **Yellow** (`committed in [26.5, 27.5) GiB` or `avail_phys in [2.5, 4.0) GiB`):
+///     linear interpolation from `5,000 ms` down to `2,000 ms`.
+///   - **Red** (`limited_ram && committed >= 27.5 GiB` or `avail_phys < 2.5 GiB`):
+///     `1,500 ms` + incremental LRU eviction of cold `LOOSE` windows (`<= 256 MiB`/sweep).
+///
+/// Calibrated on 32 GiB live runs (`opt47`/`opt48`/`opt49`): `26.5 / 27.5 GiB` +
+/// `4.0 / 2.5 GiB` with a `500 ms` Red-zone minimum age floor keeps steady-state
+/// free of eviction thrashing while hard-capping commit safely below the `29.5+ GiB`
+/// paging cliff (`0` `host memory pressure` warnings).
 pub(crate) fn ram_watermark_for(
     avail_phys: Option<u64>,
     committed: Option<u64>,
@@ -628,10 +633,11 @@ pub(crate) fn ram_watermark_for(
     const KEPT_MS: u64 = 300_000;
     const GREEN_MS: u64 = 8_000;
     const YELLOW_START_MS: u64 = 5_000;
-    const RED_MS: u64 = 1_200;
-    const GREEN_COMMIT: u64 = 25 * GIB + 512 * MIB; // 25.5 GiB
-    const RED_COMMIT: u64 = 27 * GIB; // 27.0 GiB
-    const GREEN_AVAIL: u64 = 5 * GIB; // 5.0 GiB
+    const YELLOW_END_MS: u64 = 2_000;
+    const RED_MS: u64 = 1_500;
+    const GREEN_COMMIT: u64 = 26 * GIB + 512 * MIB; // 26.5 GiB
+    const RED_COMMIT: u64 = 27 * GIB + 512 * MIB; // 27.5 GiB
+    const GREEN_AVAIL: u64 = 4 * GIB; // 4.0 GiB
     const RED_AVAIL: u64 = 2 * GIB + 512 * MIB; // 2.5 GiB
 
     if !limited_ram && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
@@ -657,8 +663,8 @@ pub(crate) fn ram_watermark_for(
     } else if t >= 1.0 {
         (MemoryZone::Red, RED_MS)
     } else {
-        let span = (YELLOW_START_MS - RED_MS) as f64;
-        let ms = YELLOW_START_MS.saturating_sub((span * t).round() as u64).max(RED_MS);
+        let span = (YELLOW_START_MS - YELLOW_END_MS) as f64;
+        let ms = YELLOW_START_MS.saturating_sub((span * t).round() as u64).max(YELLOW_END_MS);
         (MemoryZone::Yellow, ms)
     }
 }

@@ -4590,6 +4590,7 @@ fn select_red_zone_lru<K: Copy>(candidates: &mut [(u64, u64, K)], budget_bytes: 
 /// again. Called on `victory-sweep` (or before submission if fallback).
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    const RED_ZONE_MIN_AGE_MS: u64 = 500;
     const RED_ZONE_EVICT_CAP: u64 = 256 << 20;
     if CardCpu::file_enabled() { file_cpu::report(); }
     report_bar_heaps();
@@ -4645,7 +4646,7 @@ pub(crate) fn let_go_idle() {
                     }
                 } else {
                     if zone == crate::host::MemoryZone::Red
-                        && crate::host::long_ago(used, 0, IDLE_FRAMES)
+                        && crate::host::long_ago(used, RED_ZONE_MIN_AGE_MS, IDLE_FRAMES)
                         && evictable(s)
                     {
                         red.push((used, s.len, key));
@@ -4697,7 +4698,7 @@ pub(crate) fn let_go_idle() {
                         .filter_map(|(_, _, key)| {
                             let s = map.get(&key)?;
                             let used = s.used.load(Ordering::Relaxed);
-                            (crate::host::long_ago(used, 0, IDLE_FRAMES) && evictable(s))
+                            (crate::host::long_ago(used, RED_ZONE_MIN_AGE_MS, IDLE_FRAMES) && evictable(s))
                                 .then_some((used, s.len, key))
                         })
                         .collect();

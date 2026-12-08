@@ -26,7 +26,20 @@ const CHUNK: u64 = 4 << 20; // 4 MiB sub-window chunk for large shadows
 pub(super) const CHUNK_BYTES: usize = CHUNK as usize;
 const SPAN_TAG: u64 = 1u64 << 63;
 const SHARDS: usize = 16;
-const BLOCK: u64 = 256 << 20;
+// Small shadows (`64 KiB .. < 1 MiB`) share compact 16 MiB arenas with
+// `FSCTL_SET_ZERO_DATA` hole-punching + coalesced freelist reuse. Large shadows
+// (`>= 1 MiB`) each own a dedicated `FILE_ATTRIBUTE_TEMPORARY |
+// FILE_FLAG_DELETE_ON_CLOSE` sparse file so teardown reclaims 100% of physical
+// cache pages via `CloseHandle` with zero `FSCTL_SET_ZERO_DATA` NTFS FCB lock
+// stalls against unrelated live shadows (eliminates the 386-1,398 ms FCB stalls
+// measured in `opt47`/`opt48`).
+const BLOCK: u64 = 16 << 20;
+const DEDICATED_MIN: u64 = 1 << 20;
+// Keep a small background standby pool of untouched 4 MiB sparse files
+// (0 RAM, 0 disk clusters, 0 commit) on `victory-unmap` so bursting 1-4 MiB
+// streaming shadows pop in < 1 us instead of running `CreateFileW` on frame
+// threads (`opt49` `ft_p99` spike root cause).
+const PREWARM_4M_TARGET: usize = 32;
 const LIMIT: u64 = 16 << 30;
 const MIN: u64 = 64 << 10;
 const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
@@ -79,13 +92,18 @@ struct Arena {
     // (`FILE_FLAG_DELETE_ON_CLOSE`).
     section: OwnedHandle,
     file: File,
-    pool: Weak<PoolInner>,
+    /// `None` for dedicated per-shadow `>= 1 MiB` sparse files (reclaimed via
+    /// `CloseHandle` + `FILE_FLAG_DELETE_ON_CLOSE` with zero hole-punch IOCTLs);
+    /// `Some` for shared `16 MiB` small-shadow arenas.
+    pool: Option<Weak<PoolInner>>,
+    /// Dedicated capacity bytes (only non-zero when `pool.is_none()`).
+    dedicated_bytes: u64,
     #[cfg(test)]
     path: PathBuf,
 }
 
 impl Arena {
-    fn create(dir: &Path, capacity: u64, pool: Weak<PoolInner>) -> io::Result<Self> {
+    fn create(dir: &Path, capacity: u64, pool: Option<Weak<PoolInner>>) -> io::Result<Self> {
         let id = FILE_ID.fetch_add(1, Relaxed);
         let path = dir.join(format!("shadow-{}-{id}.tmp", std::process::id()));
         let file = OpenOptions::new().create_new(true).read(true).write(true).share_mode(0)
@@ -104,12 +122,14 @@ impl Arena {
         if raw.is_null() {
             return Err(io::Error::last_os_error());
         }
+        let dedicated_bytes = if pool.is_none() { capacity } else { 0 };
         // SAFETY: CreateFileMappingW transferred ownership of the new handle.
         Ok(Self {
             id,
             section: unsafe { OwnedHandle::from_raw_handle(raw) },
             file,
             pool,
+            dedicated_bytes,
             #[cfg(test)]
             path,
         })
@@ -205,6 +225,15 @@ struct Pool {
     blocks: Vec<Block>,
     making: bool,
     retry: Option<Instant>,
+    dedicated_files: usize,
+    dedicated_bytes: u64,
+    prewarm_enabled: bool,
+    prewarm_dir: Option<PathBuf>,
+    spares_4m: Vec<Arena>,
+    #[cfg(test)]
+    punched_bytes: u64,
+    #[cfg(test)]
+    dedicated_paths: HashMap<u64, PathBuf>,
 }
 
 #[derive(Default)]
@@ -218,14 +247,34 @@ struct ArenaPool {
     inner: Arc<PoolInner>,
 }
 
+impl ArenaPool {
+    fn with_prewarm() -> Self {
+        let pool = Self::default();
+        pool.inner.state.lock().unwrap_or_else(|e| e.into_inner()).prewarm_enabled = true;
+        pool
+    }
+
+    #[cfg(test)]
+    fn clear_spares(&self) {
+        let mut held = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        held.prewarm_enabled = false;
+        let drained = std::mem::take(&mut held.spares_4m);
+        drop(held);
+        drop(drained);
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Default)]
 struct PoolStats {
     arenas: usize,
+    dedicated_files: usize,
     capacity_bytes: u64,
     high_water_bytes: u64,
     assigned_bytes: u64,
     free_bytes: u64,
+    #[cfg(test)]
+    punched_bytes: u64,
     #[cfg(test)]
     paths: Vec<PathBuf>,
 }
@@ -233,7 +282,15 @@ struct PoolStats {
 impl ArenaPool {
     fn stats(&self) -> PoolStats {
         let held = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = PoolStats::default();
+        let mut out = PoolStats {
+            dedicated_files: held.dedicated_files,
+            capacity_bytes: held.dedicated_bytes,
+            high_water_bytes: held.dedicated_bytes,
+            assigned_bytes: held.dedicated_bytes,
+            #[cfg(test)]
+            punched_bytes: held.punched_bytes,
+            ..Default::default()
+        };
         for b in held.blocks.iter().filter(|b| b.arena.strong_count() > 0) {
             out.arenas += 1;
             out.capacity_bytes += b.capacity;
@@ -243,6 +300,8 @@ impl ArenaPool {
             #[cfg(test)]
             out.paths.push(b.path.clone());
         }
+        #[cfg(test)]
+        out.paths.extend(held.dedicated_paths.values().cloned());
         out
     }
 }
@@ -251,7 +310,7 @@ impl ArenaPool {
 // section mapping, unmapping, hole-punching and final handle release take place
 // outside it, while concurrent callers wait on `ready` instead of falling back
 // to private `VirtualAlloc(MEM_COMMIT)` mirrors.
-static POOL: LazyLock<ArenaPool> = LazyLock::new(ArenaPool::default);
+static POOL: LazyLock<ArenaPool> = LazyLock::new(ArenaPool::with_prewarm);
 
 /// Owns a `[offset, offset + rounded)` reservation inside an `Arena`. Both
 /// `View` and every `Mapping` created from that `View` hold an `Arc<Extent>`,
@@ -260,6 +319,7 @@ static POOL: LazyLock<ArenaPool> = LazyLock::new(ArenaPool::default);
 /// `UnmapViewOfFile` for the extent has executed on `victory-unmap`.
 struct Extent {
     arena: Arc<Arena>,
+    dedicated_pool: Option<Weak<PoolInner>>,
     offset: u64,
     rounded: u64,
 }
@@ -268,6 +328,7 @@ impl Drop for Extent {
     fn drop(&mut self) {
         let freed = FreedExtent {
             arena: self.arena.clone(),
+            dedicated_pool: self.dedicated_pool.clone(),
             offset: self.offset,
             rounded: self.rounded,
         };
@@ -281,6 +342,7 @@ impl Drop for Extent {
 
 struct FreedExtent {
     arena: Arc<Arena>,
+    dedicated_pool: Option<Weak<PoolInner>>,
     offset: u64,
     rounded: u64,
 }
@@ -292,6 +354,7 @@ enum ReapJob {
         extent: Option<Arc<Extent>>,
     },
     FreeExtent(FreedExtent),
+    RefillSpares(Weak<PoolInner>),
     #[cfg(test)]
     Fence(std::sync::mpsc::SyncSender<()>),
 }
@@ -348,6 +411,15 @@ impl Reaper {
         }
     }
 
+    fn request_refill(&self, pool: &Arc<PoolInner>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = guard.queue.is_empty();
+        guard.queue.push_back(ReapJob::RefillSpares(Arc::downgrade(pool)));
+        if was_empty {
+            self.wake.notify_one();
+        }
+    }
+
     #[cfg(test)]
     fn flush(&self) {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -374,6 +446,7 @@ impl Reaper {
 
         let mut batch = Vec::new();
         let mut freed = Vec::new();
+        let mut refill_pools: Vec<Weak<PoolInner>> = Vec::new();
         #[cfg(test)]
         let mut fences = Vec::new();
         loop {
@@ -424,6 +497,11 @@ impl Reaper {
                         queued_free_bytes += ext.rounded;
                         freed.push(ext);
                     }
+                    ReapJob::RefillSpares(pool) => {
+                        if !refill_pools.iter().any(|p| Weak::ptr_eq(p, &pool)) {
+                            refill_pools.push(pool);
+                        }
+                    }
                     #[cfg(test)]
                     ReapJob::Fence(tx) => fences.push(tx),
                 }
@@ -436,6 +514,41 @@ impl Reaper {
             if queued_free_bytes != 0 {
                 PENDING_REAP_BYTES.fetch_sub(queued_free_bytes, Relaxed);
             }
+            // Refill pre-warmed 4 MiB sparse files only when no unmap/free work is waiting;
+            // if new work interrupts mid-refill, retain the pool so refill resumes right after.
+            let mut interrupted = Vec::new();
+            for weak in refill_pools.drain(..) {
+                let Some(pool) = weak.upgrade() else { continue };
+                let mut paused = false;
+                loop {
+                    if !self.state.lock().unwrap_or_else(|e| e.into_inner()).queue.is_empty() {
+                        paused = true;
+                        break;
+                    }
+                    let dir = {
+                        let held = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !held.prewarm_enabled || held.spares_4m.len() >= PREWARM_4M_TARGET {
+                            None
+                        } else {
+                            held.prewarm_dir.clone()
+                        }
+                    };
+                    let Some(dir) = dir else { break };
+                    match Arena::create(&dir, CHUNK, None) {
+                        Ok(arena) => {
+                            let mut held = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if held.prewarm_enabled && held.spares_4m.len() < PREWARM_4M_TARGET {
+                                held.spares_4m.push(arena);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if paused {
+                    interrupted.push(weak);
+                }
+            }
+            refill_pools.extend(interrupted);
             #[cfg(test)]
             for tx in fences.drain(..) {
                 let _ = tx.send(());
@@ -454,6 +567,7 @@ fn reap_freed_extents(freed: &mut Vec<FreedExtent>) {
             end += 1;
         }
         let arena = freed[i].arena.clone();
+        let dedicated_pool = freed[i].dedicated_pool.clone();
         let mut total_bytes = 0u64;
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for ext in &freed[i..end] {
@@ -468,7 +582,23 @@ fn reap_freed_extents(freed: &mut Vec<FreedExtent>) {
         }
         i = end;
 
-        let Some(pool) = arena.pool.upgrade() else {
+        // Dedicated per-shadow `>= 1 MiB` file: update pool accounting and let
+        // `FILE_FLAG_DELETE_ON_CLOSE` discard all dirty cache pages instantly on
+        // `CloseHandle` with zero `FSCTL_SET_ZERO_DATA` IOCTLs and zero NTFS FCB
+        // contention against other live shadows.
+        let Some(pool_weak) = arena.pool.as_ref() else {
+            if let Some(pool) = dedicated_pool.and_then(|w| w.upgrade()) {
+                let mut held = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                held.dedicated_files = held.dedicated_files.saturating_sub(1);
+                held.dedicated_bytes = held.dedicated_bytes.saturating_sub(arena.dedicated_bytes);
+                #[cfg(test)]
+                held.dedicated_paths.remove(&arena_id);
+            }
+            drop(arena);
+            continue;
+        };
+
+        let Some(pool) = pool_weak.upgrade() else {
             continue;
         };
 
@@ -508,13 +638,23 @@ fn reap_freed_extents(freed: &mut Vec<FreedExtent>) {
         // Return only verified zero-punched holes to the arena's freelist.
         let mut held = pool.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(idx) = held.blocks.iter().position(|b| b.id == arena_id) {
+            #[cfg(test)]
+            let mut punched_in_pool = 0u64;
             let b = &mut held.blocks[idx];
             b.live_bytes = b.live_bytes.saturating_sub(total_bytes);
             for (off, len) in punched {
                 b.return_free(off, len);
+                #[cfg(test)]
+                {
+                    punched_in_pool += len;
+                }
             }
             if b.live_bytes == 0 {
                 held.blocks.remove(idx);
+            }
+            #[cfg(test)]
+            {
+                held.punched_bytes += punched_in_pool;
             }
         }
     }
@@ -537,13 +677,79 @@ pub(super) fn flush_reaper_for_test() {
 fn extent(pool: &ArenaPool, dir: &Path, size: u64) -> Option<Arc<Extent>> {
     let rounded = size.checked_next_multiple_of(ALIGN)?;
     if rounded == 0 || rounded > LIMIT { return None; }
+
+    // Dedicated sparse `FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE`
+    // file for every shadow >= 1 MiB: zero `held.making` serialization across
+    // threads, zero shared-arena fragmentation, and zero `FSCTL_SET_ZERO_DATA`
+    // NTFS FCB lock stalls on teardown. Shadows in `[1 MiB, 4 MiB]` pop a
+    // pre-warmed untouched 4 MiB sparse file in < 1 us so `CreateFileW` runs
+    // off critical frame threads on `victory-unmap`.
+    if rounded >= DEDICATED_MIN {
+        let mut popped: Option<Arena> = None;
+        let mut need_refill = false;
+        {
+            let mut held = pool.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let total_cap = held.dedicated_bytes
+                + held.blocks.iter().filter(|b| b.arena.strong_count() > 0).map(|b| b.capacity).sum::<u64>();
+            if held.retry.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                || total_cap > LIMIT - rounded
+            {
+                return None;
+            }
+            if held.prewarm_enabled && rounded <= CHUNK {
+                if held.prewarm_dir.is_none() {
+                    held.prewarm_dir = Some(dir.to_path_buf());
+                }
+                if held.prewarm_dir.as_deref() == Some(dir) {
+                    popped = held.spares_4m.pop();
+                    if held.spares_4m.len() <= PREWARM_4M_TARGET / 2 {
+                        need_refill = true;
+                    }
+                }
+            }
+        }
+        if need_refill {
+            reaper().request_refill(&pool.inner);
+        }
+        let arena = match popped {
+            Some(mut a) => {
+                // Account the actual shadow's rounded size (unused sparse tail costs 0 bytes).
+                a.dedicated_bytes = rounded;
+                Arc::new(a)
+            }
+            None => match Arena::create(dir, rounded, None) {
+                Ok(a) => Arc::new(a),
+                Err(e) => {
+                    let mut held = pool.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if held.retry.is_none() { tracing::warn!(error = %e, "could not create dedicated file-backed CPU shadow"); }
+                    held.retry = Some(Instant::now());
+                    return None;
+                }
+            },
+        };
+        {
+            let mut held = pool.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            held.retry = None;
+            held.dedicated_files += 1;
+            held.dedicated_bytes += rounded;
+            #[cfg(test)]
+            held.dedicated_paths.insert(arena.id, arena.path.clone());
+        }
+        return Some(Arc::new(Extent {
+            arena,
+            dedicated_pool: Some(Arc::downgrade(&pool.inner)),
+            offset: 0,
+            rounded,
+        }));
+    }
+
     let capacity = BLOCK.max(rounded);
     let mut held = pool.inner.state.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         held.blocks.retain(|b| b.arena.strong_count() != 0);
 
         // Pass 1: best-fit reuse from zero-punched coalesced holes across all
-        // live arenas before advancing any bump cursor or creating a new file.
+        // live small arenas before advancing any bump cursor or creating a new file.
         let mut best: Option<(usize, usize, u64)> = None;
         for (bi, block) in held.blocks.iter().enumerate() {
             for (fi, &(_, len)) in block.free.iter().enumerate() {
@@ -572,32 +778,33 @@ fn extent(pool: &ArenaPool, dir: &Path, size: u64) -> Option<Arc<Extent>> {
                 block.free[fi] = (offset + rounded, len - rounded);
             }
             block.live_bytes += rounded;
-            return Some(Arc::new(Extent { arena, offset, rounded }));
+            return Some(Arc::new(Extent { arena, dedicated_pool: None, offset, rounded }));
         }
 
-        // Pass 2: allocate from the untouched sparse tail of an existing arena.
+        // Pass 2: allocate from the untouched sparse tail of an existing small arena.
         for block in &mut held.blocks {
             if rounded <= block.capacity - block.next && let Some(arena) = block.arena.upgrade() {
                 let offset = block.next;
                 block.next += rounded;
                 block.live_bytes += rounded;
-                return Some(Arc::new(Extent { arena, offset, rounded }));
+                return Some(Arc::new(Extent { arena, dedicated_pool: None, offset, rounded }));
             }
         }
 
-        // Pass 3: serialise creation of a new sparse arena file outside the lock.
+        // Pass 3: serialise creation of a new sparse small-arena file outside the lock.
         if held.making {
             held = pool.inner.ready.wait(held).unwrap_or_else(|e| e.into_inner());
             continue;
         }
+        let total_cap = held.dedicated_bytes + held.blocks.iter().map(|b| b.capacity).sum::<u64>();
         if held.retry.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
-            || held.blocks.iter().map(|b| b.capacity).sum::<u64>() > LIMIT - capacity
+            || total_cap > LIMIT - capacity
         {
             return None;
         }
         held.making = true;
         drop(held);
-        let made = Arena::create(dir, capacity, Arc::downgrade(&pool.inner));
+        let made = Arena::create(dir, capacity, Some(Arc::downgrade(&pool.inner)));
         let mut held = pool.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         held.making = false;
         let arena = match made {
@@ -621,7 +828,7 @@ fn extent(pool: &ArenaPool, dir: &Path, size: u64) -> Option<Arc<Extent>> {
             path: arena.path.clone(),
         });
         pool.inner.ready.notify_all();
-        return Some(Arc::new(Extent { arena, offset: 0, rounded }));
+        return Some(Arc::new(Extent { arena, dedicated_pool: None, offset: 0, rounded }));
     }
 }
 
@@ -1015,6 +1222,7 @@ pub(super) fn report() {
         punch_fails,
         pending_reap_mb,
         arenas = st.arenas,
+        dedicated_files = st.dedicated_files,
         file_capacity_mb = st.capacity_bytes >> 20,
         assigned_mb = st.assigned_bytes >> 20,
         free_holes_mb = st.free_bytes >> 20,

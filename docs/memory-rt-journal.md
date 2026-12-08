@@ -2607,6 +2607,54 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
   - `cargo test -p victory-gpu --lib --locked -- list::`: **PASS** (`list::thin` 10/10 + `soft_reset_between_lists_resets_guest_state_cleanly_on_gpu` real-GPU PASS).
   - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
 
+---
+
+## 2026-12-09 — 32 GiB Memory-Cliff Sprint (`M1`–`M5`): Zero-FCB-Contention `file_cpu`, `SparseSnapshot`, 1-by-1 NVIDIA `CommandAllocator` Trim & Dual-Metric Smooth Watermark
+
+### 1. Root-Cause Findings & Kernel / Driver Discoveries
+- **NTFS `FSCTL_SET_ZERO_DATA` empirical verification & exclusive `FCB` lock discovery**:
+  - Empirical probing on Windows 11 NTFS confirmed `FSCTL_SET_ZERO_DATA` (`0x980C8`) succeeds at exact `64 KiB` (`ALIGN`) granularity even while `CreateFileMappingW` and disjoint dirty neighbor views remain mapped (`GetCompressedFileSizeW` drops immediately to live bytes only, neighbor dirty bytes untouched).
+  - However, live testing (`opt47-m1-m5`, `opt48-m5-calibrated`) exposed a critical NTFS concurrency hazard: punching holes inside a shared `256 MiB` arena holds the file's exclusive NTFS `FCB` lock for `310–1,398 ms`, stalling concurrent `MapViewOfFile` (`148–313 ms`) and page faults (`refreshes` spiking to `20.7 ms`) on unrelated live shadows sharing that `256 MiB` file.
+  - Switching `>= 1 MiB` shadows (`M1-v2`) to dedicated `FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE` sparse files eliminated all `FSCTL_SET_ZERO_DATA` `FCB` stalls (`reap_punch_ms`: `386–1,398 ms -> 9–42 ms`; Tier 2 12.96 GiB rotation churn bench sped up **`21.3×`**: `57.54s -> 11.40s -> 2.70s`, `reap_punch = 0.0 ms`).
+  - Adding a 32-slot background pre-warm pool (`spares_4m`) on `victory-unmap` for untouched `4 MiB` sparse files (`0` RAM, `0` disk clusters, `0` commit) eliminated `CreateFileW` frame-thread spikes during rotation bursts (`opt49` `ft_p99 = 70.1 ms` -> `opt50` **`49.05 ms` `p95`** / **`map_ms = 0.1–2.5 ms`**).
+- **NVIDIA `nvwgf2umx.dll` `ID3D12CommandAllocator` high-water pool doubling (`M4` Tier 2 discovery)**:
+  - Real-GPU Tier 2 probing (`bench_d3d12_allocator_spike_and_settle`, 256 `HostList`s on RTX 4090 D) showed each `HostList` commits `~848 KiB` (`+212 MiB` for 256 lists), and that NVIDIA's user-mode driver retains its peak simultaneous allocator pool (`PrivateUsage`) permanently.
+  - The legacy `allocator_refresh` retired old allocators via deferred `retire()` while creating fresh ones first, doubling simultaneous live allocators from `N -> 2N` (`+228 MiB` permanent bloat on 256 lists: `335 -> 562 MiB`).
+  - Returning the old `ID3D12CommandAllocator` from `allocator_refresh_with` and dropping it 1-by-1 immediately after `list.Reset(&new, None)` detaches it kept simultaneous allocators at `N + 1`, slashing `settled PrivateUsage` from `562 -> 355 MiB` (**`-207 MiB` saved**) and speeding lightweight recording by **`-30.2%`** (`1.49 -> 1.04 ms/frame`).
+- **`M5` dual-metric watermark calibration (`opt47` vs `opt48` vs `opt49`/`opt50`)**:
+  - `opt47` (`RED_COMMIT = 27.0 GiB`, `0 ms` Red-zone age floor) dropped peak commit `-2,177 MB` (`30,028 -> 27,851 MB`), but thrashed `0.12s`-old walk windows every `500 ms`; `opt48` (`RED_COMMIT = 28.5 GiB`) let commit climb to `28,660 MB` and `file_cpu live_mb` to `1,617 MB`, re-triggering the 32 GiB cliff (`18.7 FPS`).
+  - Sweet-spot calibration (`26.5 / 27.5 GiB` + `4.0 / 2.5 GiB` + `500 ms` Red-zone minimum age floor) kept peak commit at **`27,573 MB`** (`-2,455 MB` vs `opt46`) while boosting BOTH 1st-half walk (`34.77 -> 35.57 FPS`) and 2nd-half 360° orbit (`28.08 -> 31.34 FPS`).
+
+### 2. Implemented Changes (`M1`–`M5`)
+- **`M1` + `M2` (`crates/victory-gpu/src/shadow/file_cpu.rs`, `tests/unit/shadow/file_cpu.rs`)**:
+  - Introduced RAII `Arc<Extent>` shared by `View` and `Mapping` so views and queued worker `MappingLease`s stay valid across unmap/teardown; offloaded `UnmapViewOfFile`, `CloseHandle`, and hole-punching to persistent low-priority `victory-unmap` thread (`keep_off_the_frames_cores` + `THREAD_PRIORITY_BELOW_NORMAL`) with `2 ms` burst coalescing.
+  - Routed `>= 1 MiB` shadows onto dedicated `FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE` sparse files backed by a 32-slot `victory-unmap` pre-warm pool (`spares_4m` for `1–4 MiB` shadows); routed `64 KiB .. < 1 MiB` shadows into compact `16 MiB` arenas with `FSCTL_SET_ZERO_DATA` hole-punching, best-fit coalescing freelist, and high-water tail pullback.
+  - Raised `VICTORY_SHADOW_VIEW_CACHE_MB="auto"` VA caps from `512/1536/3072 MiB` to `1024/8192/16384 MiB` (eliminating `1,536 MiB` LRU thrashing while preserving lazy `4 MiB` sub-window mapping on huge shadows).
+- **`M3` (`crates/victory-gpu/src/shadow.rs`, `tests/unit/shadow/window_tests.rs`)**:
+  - Replaced dense `Shadow::before: Mutex<Option<Vec<u8>>>` with title-aligned `64 KiB` `SparseSnapshot` (`BTreeMap<usize, Box<[u8; PIECE]>>`) backed by a bounded `CHUNK_POOL` (`64 MiB` normal / `16 MiB` Yellow / `8 MiB` Red), saving `99.8%` commit on partial GPU writes inside large loose windows (`128 KiB` vs `64 MiB`) with zero chunk-boundary straddling across `find_all`, `differing`, `copy_back_with`, `relay_merge`, `land_back`, and `merge_page_under_writes`.
+- **`M4` (`crates/victory-gpu/src/host.rs`, `list.rs`, `list/thin.rs`, `tests/unit/list.rs`, `tests/unit/list/thin.rs`)**:
+  - Added per-`HostList` `last_reset_calls` high-watermark tracking (`ALLOCATOR_PEAK_CMDS = 2_048`) triggering immediate `allocator_refresh_with` + 1-by-1 post-`list.Reset` drop of the old `ID3D12CommandAllocator`.
+  - Tightened `list::IDLE` (`1024 -> 256`) and `list/thin::BACKS` (`512 -> 192`) on `<= 32 GiB` hosts (`limited_host_ram()`), added `thin::trim_backs()` draining cold LIFO bottom entries, and routed idle host-list drops asynchronously through `host::drop_async` (`victory-bury`).
+- **`M5` (`crates/victory-gpu/src/host.rs`, `shadow.rs`, `tests/unit/host/batch.rs`, `tests/unit/shadow/window_tests.rs`)**:
+  - Added dual-metric (`process_committed_bytes()` + `avail_phys`) `MemoryZone::{Green, Yellow, Red}` smooth watermark (`ram_watermark_for`: `8,000 ms` Green, linear `5,000 -> 2,000 ms` Yellow, `1,500 ms` Red + `500 ms` sweep cadence).
+  - Added Red-zone incremental LRU cold-window eviction (`select_red_zone_lru`, capped at `256 MiB`/sweep, `>= 500 ms` & `>= 4` frames idle), Yellow/Red trimming of `BAR_HEAPS` / `EXACT` / `CHUNK_POOL` / `LOOSE_SPARE`, and single-lock batched async `Shadow` retirement.
+
+### 3. Three-Tier Verification Results
+- **Tier 1 (Deterministic Unit Tests)**:
+  - `shadow::file_cpu` (`10/10` in `0.29s`): `punches_holes_and_reuses_extents_within_single_arena` (`arenas == 1`, 100% zeroed reuse, `GetCompressedFileSizeW <= 128 KiB`), `dedicated_large_views_reclaim_via_delete_on_close_with_zero_punch_ioctls`, `prewarm_pool_hands_out_4m_sparse_files_without_blocking`, `async_unmap_reaper_never_blocks_caller_and_drains_cleanly`, plus all existing tests.
+  - `shadow::` (`79/79` in `4.53s`): `sparse_before_snapshot_allocates_only_touched_chunks_and_merges_exact_dwords` (`128 KiB / 64 MiB`, bit-exact `back_piece` & `merge_piece`), `red_zone_lru_evicts_oldest_cold_windows_up_to_256mb_cap`.
+  - `list::` (`29/29` in `0.34s`) & `host::batch` (`26/26` in `0.27s`): `backs_cap_tightens_on_32gb_hosts`, `allocator_peak_trigger_detects_spike_above_2048_commands`, `ram_watermark_transitions_smoothly_across_green_yellow_and_red`.
+- **Tier 2 (`--release` Offline Stress & Real-Hardware Benchmarks)**:
+  - `bench_file_cpu_rotation_churn` (`20` waves × `648 MiB` + `800 MiB` pinned = `12.96 GiB` churn): **`2.70s`**, `assigned/live = 1.000x`, `compressed_on_disk = 0 MiB`, `evictions = 0`, `reap_punch = 0.0 ms`, caller `drop p50 = 1.3 us / p99 = 49.4 us`.
+  - `bench_d3d12_allocator_spike_and_settle` (`256` real RTX 4090 D `HostList`s × `8,000` cmds -> `120` light frames): `peak_trims = 256`, `settled PrivateUsage` cut from `562 -> 355 MiB` (**`-207 MiB`**), `light_rec = 1.04 ms/frame`, `0` D3D12 errors.
+  - `bench_under_synthetic_32gb_ram_balloon` (`19,520 MiB` `VirtualAlloc` balloon squeezing `avail_phys` `21,713 -> 2,291 MiB`, `watermark = Red / 1,500 ms`): `10` waves × `384 MiB` completed in **`1.15s`**, `ratio = 1.000x`, `evictions = 0`, `avail_after_waves = 2,342 MiB` (`+51 MiB` net free RAM, zero cache creep), caller `drop p99 = 29.3 us`, clean balloon release.
+- **Tier 3 Live `data-road` Benchmark (`opt50-prewarm-m5` vs `opt46-adaptive-coal-only`, 1440p DLAA, HWRT ON, FG OFF)**:
+  - **Overall FPS: `33.39`** vs `31.40` (**`+1.99 FPS` / `+6.3%`**); **`1st half = 35.57`** vs `34.77` (`+0.80 FPS`); **`2nd half (360° orbit) = 31.34`** vs `28.08` (**`+3.26 FPS` / `+11.6%`**); **`min = 27.4`** vs `20.6` (**`+6.8 FPS`**, cliff eliminated); **tail peak `40.2 FPS`** (first-ever `40+ FPS` at 1440p DLAA + HWRT ON!).
+  - **Frame-time & CPU/GPU**: `ft_p50 = 31.06 ms` (`-3.51 ms`), `ft_p95 = 49.05 ms` (`-6.46 ms`), `cpu_submit_ms = 20.76 ms` (`-1.65 ms`), `refreshes_ms = 9.83 ms` (`-1.14 ms`), `gpu_busy_ms = 21.97 ms`, `gpu_util = 71.11%` (orbit peaks `90–92%`).
+  - **Memory & `file_cpu`**: `committed` peak **`27,573 MB`** vs `30,028 MB` (**`-2,455 MB` / `-2.40 GiB`**), `vram` **`14,101 MB`** vs `15,331 MB` (`-1,230 MB`), `file_cpu evictions = 0` (vs `2,561`), `map_ms = 0.1–2.5 ms` (vs `159–491 ms`), `unmap_ms = 0.0–0.2 ms` (vs `88–390 ms`), `file_capacity_mb = 481 MB` (vs `2,560 MB`), `assigned_mb == live_mb` (`1.000x`, `0 MB` zombie cache), `0` D3D12 errors.
+  - **Dual Visual QA (`opt50-prewarm-m5` vs `baseline` / `opt46`)**: `1,848` unique frames (`40.14 fps`), `canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 1` (`peak1_t16.0s_sc10.2` verified as character arm-swing motion parallax); parent `read_file` inspection + persistent `flash` Visual QA Reviewer (`0606d204`) both **PASS** (`0` dropouts, `0` corruption/NaN blotches, exact 1440p DLAA + HWRT ON + FG OFF HUD parity; `opt50-prewarm-m5.mp4` retained off-repo; intermediate `opt47`/`opt48`/`opt49` videos deleted).
+
+
 
 
 

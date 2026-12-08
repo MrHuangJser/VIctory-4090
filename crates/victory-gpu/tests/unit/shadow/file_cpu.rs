@@ -244,17 +244,20 @@ fn oversize_span_does_not_wipe_shard_entries_while_under_global_limit() {
     flush_reaper_for_test();
 }
 
-/// Tier 1 (M1): pinning 1 small view inside a 256 MiB arena while churning
-/// 10 rounds of 31 × 4 MiB views must stay within 1 single arena, hand out
-/// 100% zeroed reused extents, and release NTFS sparse clusters back to the OS.
+/// Tier 1 (M1): pinning 1 small view inside a 16 MiB small-shadow arena while
+/// churning 10 rounds of 30 × 512 KiB views must stay within 1 single arena,
+/// hand out 100% zeroed reused extents, and release NTFS sparse clusters back
+/// to the OS.
 #[test]
 fn punches_holes_and_reuses_extents_within_single_arena() {
     let dir = tempfile::tempdir().unwrap();
     let pool = ArenaPool::default();
     let cache = Arc::new(Cache::new());
     const LIMIT: u64 = 8192 << 20;
+    const SMALL_CHURN: u64 = 512 << 10; // < DEDICATED_MIN (1 MiB): shared 16 MiB arena
+    const WAVE_COUNT: usize = 30; // 15 MiB + 64 KiB pinned <= 16 MiB single arena
 
-    // One long-lived 64 KiB view pins the first arena open across all 10 rounds.
+    // One long-lived 64 KiB view pins the first small arena open across all 10 rounds.
     let pinned_small = View::map_in(&pool, dir.path(), ALIGN, LIMIT, cache.clone()).unwrap();
     {
         let lease = pinned_small.lease_range(0, ALIGN);
@@ -263,19 +266,18 @@ fn punches_holes_and_reuses_extents_within_single_arena() {
     }
 
     for round in 0..10u8 {
-        let mut wave = Vec::with_capacity(31);
-        for i in 0..31usize {
-            let v = View::map_in(&pool, dir.path(), CHUNK, LIMIT, cache.clone()).unwrap();
-            let lease = v.lease_range(0, CHUNK);
-            // SAFETY: freshly allocated or hole-punched extent of `CHUNK` bytes.
+        let mut wave = Vec::with_capacity(WAVE_COUNT);
+        for i in 0..WAVE_COUNT {
+            let v = View::map_in(&pool, dir.path(), SMALL_CHURN, LIMIT, cache.clone()).unwrap();
+            let lease = v.lease_range(0, SMALL_CHURN);
+            // SAFETY: freshly allocated or hole-punched extent of `SMALL_CHURN` bytes.
             unsafe {
                 let first = lease.data().read();
-                let mid = lease.data().add((CHUNK / 2) as usize).read();
-                let last = lease.data().add((CHUNK - 1) as usize).read();
+                let mid = lease.data().add((SMALL_CHURN / 2) as usize).read();
+                let last = lease.data().add((SMALL_CHURN - 1) as usize).read();
                 assert_eq!((first, mid, last), (0, 0, 0), "round {round} view {i} must start all-zero");
-                // Touch every 64 KiB sparse unit so NTFS allocates real clusters.
                 let pattern = round.wrapping_mul(17).wrapping_add(i as u8).wrapping_add(1);
-                for off in (0..CHUNK as usize).step_by(ALIGN as usize) {
+                for off in (0..SMALL_CHURN as usize).step_by(ALIGN as usize) {
                     lease.data().add(off).write(pattern);
                     lease.data().add(off + ALIGN as usize - 1).write(pattern ^ 0xFF);
                 }
@@ -283,15 +285,15 @@ fn punches_holes_and_reuses_extents_within_single_arena() {
             wave.push(v);
         }
         let st_peak = pool.stats();
-        assert_eq!(st_peak.arenas, 1, "round {round}: must stay inside 1 arena (no fragmentation growth)");
-        assert_eq!(st_peak.assigned_bytes, ALIGN + 31 * CHUNK);
-        assert!(st_peak.high_water_bytes <= ALIGN + 31 * CHUNK, "high-water must not drift across rounds");
+        assert_eq!(st_peak.arenas, 1, "round {round}: must stay inside 1 small arena");
+        assert_eq!(st_peak.assigned_bytes, ALIGN + WAVE_COUNT as u64 * SMALL_CHURN);
+        assert!(st_peak.high_water_bytes <= ALIGN + WAVE_COUNT as u64 * SMALL_CHURN, "high-water must not drift across rounds");
 
         drop(wave);
         flush_reaper_for_test();
 
         let st_after = pool.stats();
-        assert_eq!(st_after.arenas, 1, "pinned_small keeps the 1 arena alive");
+        assert_eq!(st_after.arenas, 1, "pinned_small keeps the 1 small arena alive");
         assert_eq!(st_after.assigned_bytes, ALIGN);
         assert_eq!(st_after.high_water_bytes, ALIGN, "trailing holes must pull `next` back to ALIGN");
         assert_eq!(st_after.paths.len(), 1);
@@ -315,6 +317,80 @@ fn punches_holes_and_reuses_extents_within_single_arena() {
     drop(pinned_small);
     flush_reaper_for_test();
     assert_eq!(pool.stats().arenas, 0);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// Tier 1 (M1-v2): shadows >= 1 MiB own dedicated `FILE_FLAG_DELETE_ON_CLOSE`
+/// sparse files so releasing them reclaims 100% of NTFS backing via `CloseHandle`
+/// with zero `FSCTL_SET_ZERO_DATA` IOCTLs and zero NTFS FCB contention.
+#[test]
+fn dedicated_large_views_reclaim_via_delete_on_close_with_zero_punch_ioctls() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = ArenaPool::default();
+    let cache = Arc::new(Cache::new());
+    const LIMIT: u64 = 8192 << 20;
+
+    let mut views = Vec::new();
+    for i in 0..8u8 {
+        let v = View::map_in(&pool, dir.path(), 4 << 20, LIMIT, cache.clone()).unwrap();
+        let lease = v.lease_range(0, 4 << 20);
+        // SAFETY: `lease` owns 4 MiB writable bytes.
+        unsafe { std::ptr::write_bytes(lease.data(), i + 1, 4 << 20) };
+        views.push(v);
+    }
+    let st_live = pool.stats();
+    assert_eq!(st_live.arenas, 0, ">= 1 MiB views must use dedicated files, not shared small arenas");
+    assert_eq!(st_live.dedicated_files, 8);
+    assert_eq!(st_live.assigned_bytes, 32 << 20);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 8);
+
+    drop(views);
+    flush_reaper_for_test();
+    let st_after = pool.stats();
+    assert_eq!(st_after.dedicated_files, 0);
+    assert_eq!(st_after.assigned_bytes, 0);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert_eq!(
+        st_after.punched_bytes,
+        0,
+        "dedicated >= 1 MiB views must reclaim via DELETE_ON_CLOSE with zero FSCTL_SET_ZERO_DATA IOCTLs"
+    );
+}
+
+#[test]
+fn prewarm_pool_hands_out_4m_sparse_files_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = ArenaPool::with_prewarm();
+    let cache = Arc::new(Cache::new());
+    const LIMIT: u64 = 8192 << 20;
+
+    // First 2 MiB allocation triggers background pre-warm of 4 MiB spares.
+    let seed = View::map_in(&pool, dir.path(), 2 << 20, LIMIT, cache.clone()).unwrap();
+    // Flush until `victory-unmap` finishes refilling (may pause briefly if sibling tests enqueue unmaps).
+    for _ in 0..8 {
+        flush_reaper_for_test();
+        if pool.inner.state.lock().unwrap_or_else(|e| e.into_inner()).spares_4m.len() >= PREWARM_4M_TARGET / 2 {
+            break;
+        }
+    }
+    assert!(
+        pool.inner.state.lock().unwrap_or_else(|e| e.into_inner()).spares_4m.len() >= PREWARM_4M_TARGET / 2,
+        "victory-unmap must pre-warm 4 MiB sparse files in the background"
+    );
+
+    // Burst of 16 × 4 MiB views pops straight from `spares_4m` in microseconds.
+    let t0 = Instant::now();
+    let mut views = Vec::with_capacity(16);
+    for _ in 0..16 {
+        views.push(View::map_in(&pool, dir.path(), CHUNK, LIMIT, cache.clone()).unwrap());
+    }
+    let burst_ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert!(burst_ms < 25.0, "16 pre-warmed 4 MiB views should allocate fast, took {burst_ms:.2} ms");
+
+    drop(views);
+    drop(seed);
+    flush_reaper_for_test();
+    pool.clear_spares();
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
@@ -517,7 +593,7 @@ fn bench_under_synthetic_32gb_ram_balloon() {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
     const MIB: u64 = 1 << 20;
-    const TARGET_AVAIL_BYTES: u64 = 2250 * MIB; // ~2.2 GiB safety floor
+    const TARGET_AVAIL_BYTES: u64 = 2250 * MIB; // ~2.2 GiB (< 2.5 GiB Red watermark)
     const CHUNK_BYTES_BALLOON: usize = 64 << 20;
 
     let avail_phys = || -> u64 {
@@ -566,7 +642,7 @@ fn bench_under_synthetic_32gb_ram_balloon() {
         zone,
     );
     assert_eq!(zone, crate::host::MemoryZone::Red, "balloon must drive watermark into Red zone");
-    assert_eq!(idle_ms, 1_200);
+    assert_eq!(idle_ms, 1_500);
 
     // Run 10 waves of 8-thread file_cpu rotation churn (400 MiB pinned + 384 MiB churn)
     // right against the 2.2 GiB physical RAM ceiling.
