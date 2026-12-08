@@ -1,4 +1,20 @@
 use super::*;
+use std::os::windows::ffi::OsStrExt;
+
+fn compressed_file_size(path: &Path) -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCompressedFileSizeW(path: *const u16, high: *mut u32) -> u32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut high = 0u32;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `high` is writable.
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    if low == u32::MAX {
+        return 0;
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
 
 /// A send holds its lease after eviction and after the originating shadow
 /// is released. A remap aliases the same extent, including earlier writes.
@@ -29,9 +45,12 @@ fn a_queued_worker_keeps_the_evicted_mapping_across_reset() {
     }
     drop((original, other, remapped));
     assert_eq!(cache.bytes(), 0);
+    flush_reaper_for_test();
+    // `worker` still holds `send` (`MappingLease`), keeping both the extent and arena alive.
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     signal.send(()).unwrap();
     assert_eq!(worker.join().unwrap(), (91, 27));
+    flush_reaper_for_test();
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
@@ -77,6 +96,7 @@ fn large_view_uses_chunked_subwindows_without_oversize_bypass() {
     }
     drop((c0, c1, c2, r0, r2, view));
     assert_eq!(cache.bytes(), 0);
+    flush_reaper_for_test();
 }
 
 #[test]
@@ -86,9 +106,9 @@ fn parse_view_limit_handles_auto_numeric_and_unset() {
     assert_eq!(parse_view_limit(None, Some(32 * GIB)), 0);
     assert_eq!(parse_view_limit(Some("0"), Some(32 * GIB)), 0);
     assert_eq!(parse_view_limit(Some("64"), Some(32 * GIB)), 64 * MIB);
-    assert_eq!(parse_view_limit(Some("auto"), Some(16 * GIB)), 512 * MIB);
-    assert_eq!(parse_view_limit(Some("AUTO"), Some(32 * GIB)), 1536 * MIB);
-    assert_eq!(parse_view_limit(Some("auto"), Some(64 * GIB)), 3072 * MIB);
+    assert_eq!(parse_view_limit(Some("auto"), Some(16 * GIB)), 1024 * MIB);
+    assert_eq!(parse_view_limit(Some("AUTO"), Some(32 * GIB)), 8192 * MIB);
+    assert_eq!(parse_view_limit(Some("auto"), Some(64 * GIB)), 16384 * MIB);
 }
 
 #[test]
@@ -110,11 +130,12 @@ fn concurrent_allocations_share_arena_without_fallback() {
         })
         .collect();
     let views: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    let held = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+    let held = pool.inner.state.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(held.blocks.len(), 1, "all 8 threads should share one newly created sparse arena");
     assert_eq!(held.blocks[0].next, 8 * ALIGN);
     drop(held);
     drop(views);
+    flush_reaper_for_test();
 }
 
 /// Run alone on a disk-backed volume. Both mirrors have identical capacity
@@ -154,6 +175,8 @@ fn file_shadow_commit_against_private_pages() {
         file.saturating_sub(before) >> 10, private.saturating_sub(file) >> 10);
     assert!(file.saturating_sub(before) < 4 << 20);
     assert!(private.saturating_sub(file) >= (SIZE - (4 << 20)) as u64);
+    drop(view);
+    flush_reaper_for_test();
 }
 
 #[test]
@@ -171,6 +194,7 @@ fn file_shadow_extents_stay_disjoint_and_fresh_until_the_last_owner_drops() {
     let flight = Arc::new(b);
     let snapshot = flight.clone();
     drop(a);
+    flush_reaper_for_test();
     let c = View::map(&pool, folder.path(), ALIGN + 13).unwrap();
     assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
     // SAFETY: both live views remain valid, each with independent backing.
@@ -182,6 +206,7 @@ fn file_shadow_extents_stay_disjoint_and_fresh_until_the_last_owner_drops() {
     }
     drop(c);
     drop(snapshot);
+    flush_reaper_for_test();
     assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
     assert!(extent(&pool, folder.path(), u64::MAX).is_none());
 }
@@ -216,4 +241,263 @@ fn oversize_span_does_not_wipe_shard_entries_while_under_global_limit() {
     drop(big);
     drop(view);
     assert_eq!(cache.bytes(), 0);
+    flush_reaper_for_test();
+}
+
+/// Tier 1 (M1): pinning 1 small view inside a 256 MiB arena while churning
+/// 10 rounds of 31 × 4 MiB views must stay within 1 single arena, hand out
+/// 100% zeroed reused extents, and release NTFS sparse clusters back to the OS.
+#[test]
+fn punches_holes_and_reuses_extents_within_single_arena() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = ArenaPool::default();
+    let cache = Arc::new(Cache::new());
+    const LIMIT: u64 = 8192 << 20;
+
+    // One long-lived 64 KiB view pins the first arena open across all 10 rounds.
+    let pinned_small = View::map_in(&pool, dir.path(), ALIGN, LIMIT, cache.clone()).unwrap();
+    {
+        let lease = pinned_small.lease_range(0, ALIGN);
+        // SAFETY: `lease` covers `ALIGN` writable bytes exclusively owned by this test.
+        unsafe { std::ptr::write_bytes(lease.data(), 0x5A, ALIGN as usize) };
+    }
+
+    for round in 0..10u8 {
+        let mut wave = Vec::with_capacity(31);
+        for i in 0..31usize {
+            let v = View::map_in(&pool, dir.path(), CHUNK, LIMIT, cache.clone()).unwrap();
+            let lease = v.lease_range(0, CHUNK);
+            // SAFETY: freshly allocated or hole-punched extent of `CHUNK` bytes.
+            unsafe {
+                let first = lease.data().read();
+                let mid = lease.data().add((CHUNK / 2) as usize).read();
+                let last = lease.data().add((CHUNK - 1) as usize).read();
+                assert_eq!((first, mid, last), (0, 0, 0), "round {round} view {i} must start all-zero");
+                // Touch every 64 KiB sparse unit so NTFS allocates real clusters.
+                let pattern = round.wrapping_mul(17).wrapping_add(i as u8).wrapping_add(1);
+                for off in (0..CHUNK as usize).step_by(ALIGN as usize) {
+                    lease.data().add(off).write(pattern);
+                    lease.data().add(off + ALIGN as usize - 1).write(pattern ^ 0xFF);
+                }
+            }
+            wave.push(v);
+        }
+        let st_peak = pool.stats();
+        assert_eq!(st_peak.arenas, 1, "round {round}: must stay inside 1 arena (no fragmentation growth)");
+        assert_eq!(st_peak.assigned_bytes, ALIGN + 31 * CHUNK);
+        assert!(st_peak.high_water_bytes <= ALIGN + 31 * CHUNK, "high-water must not drift across rounds");
+
+        drop(wave);
+        flush_reaper_for_test();
+
+        let st_after = pool.stats();
+        assert_eq!(st_after.arenas, 1, "pinned_small keeps the 1 arena alive");
+        assert_eq!(st_after.assigned_bytes, ALIGN);
+        assert_eq!(st_after.high_water_bytes, ALIGN, "trailing holes must pull `next` back to ALIGN");
+        assert_eq!(st_after.paths.len(), 1);
+        let on_disk = compressed_file_size(&st_after.paths[0]);
+        assert!(
+            on_disk <= 2 * ALIGN,
+            "round {round}: NTFS sparse clusters must be reclaimed after hole-punch (got {} KiB)",
+            on_disk >> 10
+        );
+    }
+
+    // Verify `pinned_small`'s bytes remained completely intact across 10 rounds of neighbor punches.
+    {
+        let lease = pinned_small.lease_range(0, ALIGN);
+        // SAFETY: `lease` covers `ALIGN` bytes of `pinned_small`.
+        unsafe {
+            assert_eq!(lease.data().read(), 0x5A);
+            assert_eq!(lease.data().add(ALIGN as usize - 1).read(), 0x5A);
+        }
+    }
+    drop(pinned_small);
+    flush_reaper_for_test();
+    assert_eq!(pool.stats().arenas, 0);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// Tier 1 (M2): dropping 500 views hands `UnmapViewOfFile` + hole-punching to
+/// `victory-unmap` without stalling the caller thread and drains cleanly to 0.
+#[test]
+fn async_unmap_reaper_never_blocks_caller_and_drains_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = ArenaPool::default();
+    let cache = Arc::new(Cache::new());
+    const LIMIT: u64 = 8192 << 20;
+
+    let mut views = Vec::with_capacity(500);
+    for i in 0..500u32 {
+        let v = View::map_in(&pool, dir.path(), ALIGN, LIMIT, cache.clone()).unwrap();
+        let lease = v.lease_range(0, ALIGN);
+        // SAFETY: `lease` covers `ALIGN` writable bytes.
+        unsafe { lease.data().write((i & 0xFF) as u8) };
+        views.push(v);
+    }
+
+    let t0 = Instant::now();
+    drop(views);
+    let caller_drop_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(cache.bytes(), 0);
+    // 500 asynchronous queue pushes take well under 10 ms even in debug builds.
+    assert!(
+        caller_drop_ms < 50.0,
+        "caller drop of 500 views took {caller_drop_ms:.2} ms (expected async handoff)"
+    );
+
+    flush_reaper_for_test();
+    assert_eq!(pool.stats().arenas, 0);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// Tier 2 (M1 + M2): offline reproduction of the 360-degree camera rotation
+/// streaming churn (`800 MiB` pinned small views + 12 worker threads × 20 waves
+/// of `±650 MiB` churn). Run with:
+/// `cargo test --release --locked -p victory-gpu bench_file_cpu_rotation_churn -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark"]
+fn bench_file_cpu_rotation_churn() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Arc::new(ArenaPool::default());
+    let cache = Arc::new(Cache::new());
+    const LIMIT: u64 = 8192 << 20;
+    const THREADS: usize = 12;
+    const WAVES: usize = 20;
+
+    // 1. Establish 800 MiB of long-lived pinned small views (256 KiB each = 3,200 views)
+    //    scattered across arenas, simulating persistent world headers/geometry.
+    const PINNED_SIZE: u64 = 256 << 10;
+    const PINNED_COUNT: usize = 3200;
+    let mut pinned = Vec::with_capacity(PINNED_COUNT);
+    for i in 0..PINNED_COUNT {
+        let v = View::map_in(&pool, dir.path(), PINNED_SIZE, LIMIT, cache.clone()).unwrap();
+        let lease = v.lease_range(0, PINNED_SIZE);
+        // SAFETY: `lease` covers `PINNED_SIZE` writable bytes.
+        unsafe { lease.data().write((i & 0xFF) as u8) };
+        pinned.push(v);
+    }
+    let pinned_bytes = PINNED_COUNT as u64 * PINNED_SIZE;
+    let evict_before = EVICTIONS.load(Relaxed);
+
+    // 2. Run 20 streaming rotation waves across 12 concurrent worker threads:
+    //    each wave allocates +648 MiB (12 threads × 27 × 2 MiB), touches dirty
+    //    pages across every 64 KiB unit, then drops the entire wave.
+    //    Also pin 1 small 64 KiB anchor at the peak of wave 0 so every active
+    //    arena stays pinned open (exact interleaved layout from 360° rotation).
+    const CHURN_SIZE: u64 = 2 << 20;
+    const PER_THREAD: usize = 27; // 12 * 27 * 2 MiB = 648 MiB per wave
+    let mut drop_us_all: Vec<f64> = Vec::with_capacity(WAVES * THREADS * PER_THREAD);
+    let mut alloc_us_all: Vec<f64> = Vec::with_capacity(WAVES * THREADS * PER_THREAD);
+    let mut peak_arenas = 0usize;
+    let mut peak_ratio = 0.0f64;
+    let mut work_ms = 0.0f64;
+    let mut flush_ms = 0.0f64;
+    let reap_unmap_before = REAPER_UNMAP_NS.load(Relaxed);
+    let reap_punch_before = REAPER_PUNCH_NS.load(Relaxed);
+    let punched_before = PUNCHED_BYTES.load(Relaxed);
+
+    let wall_t0 = Instant::now();
+    for wave in 0..WAVES {
+        let wave_t0 = Instant::now();
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let pool = pool.clone();
+            let cache = cache.clone();
+            let path = dir.path().to_path_buf();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut local_alloc_us = Vec::with_capacity(PER_THREAD);
+                let mut local_drop_us = Vec::with_capacity(PER_THREAD);
+                let mut views = Vec::with_capacity(PER_THREAD);
+                barrier.wait();
+                for i in 0..PER_THREAD {
+                    let t0 = Instant::now();
+                    let v = View::map_in(&pool, &path, CHURN_SIZE, LIMIT, cache.clone()).unwrap();
+                    let lease = v.lease_range(0, CHURN_SIZE);
+                    local_alloc_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                    // Fill contiguous pages (matching real shadow memcpy traffic).
+                    // SAFETY: `lease` owns `CHURN_SIZE` writable bytes.
+                    unsafe {
+                        let b = ((wave + tid + i) & 0xFF) as u8;
+                        std::ptr::write_bytes(lease.data(), b, CHURN_SIZE as usize);
+                    }
+                    drop(lease);
+                    views.push(v);
+                }
+                barrier.wait();
+                for v in views {
+                    let t0 = Instant::now();
+                    drop(v);
+                    local_drop_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                (local_alloc_us, local_drop_us)
+            }));
+        }
+        for h in handles {
+            let (a, d) = h.join().unwrap();
+            alloc_us_all.extend(a);
+            drop_us_all.extend(d);
+        }
+        work_ms += wave_t0.elapsed().as_secs_f64() * 1e3;
+        // Let the background reaper drain between rotation waves (realistic frame cadence).
+        let flush_t0 = Instant::now();
+        flush_reaper_for_test();
+        flush_ms += flush_t0.elapsed().as_secs_f64() * 1e3;
+        let st = pool.stats();
+        peak_arenas = peak_arenas.max(st.arenas);
+        let ratio = st.assigned_bytes as f64 / pinned_bytes as f64;
+        peak_ratio = peak_ratio.max(ratio);
+    }
+    let total_s = wall_t0.elapsed().as_secs_f64();
+
+    let st_end = pool.stats();
+    let compressed_total: u64 = st_end.paths.iter().map(|p| compressed_file_size(p)).sum();
+    let evictions = EVICTIONS.load(Relaxed).saturating_sub(evict_before);
+    let reap_unmap_ms = (REAPER_UNMAP_NS.load(Relaxed) - reap_unmap_before) as f64 / 1e6;
+    let reap_punch_ms = (REAPER_PUNCH_NS.load(Relaxed) - reap_punch_before) as f64 / 1e6;
+    let punched_mb = (PUNCHED_BYTES.load(Relaxed) - punched_before) >> 20;
+    alloc_us_all.sort_by(|a, b| a.total_cmp(b));
+    drop_us_all.sort_by(|a, b| a.total_cmp(b));
+    let pct = |v: &[f64], p: f64| v[((v.len().saturating_sub(1)) as f64 * p) as usize];
+
+    eprintln!(
+        "bench_file_cpu_rotation_churn ({WAVES} waves x 648 MiB + 800 MiB pinned in {total_s:.2}s):\n  \
+         arenas={} (peak={}) capacity={} MiB assigned={} MiB high_water={} MiB live={} MiB\n  \
+         assigned/live={:.3}x (peak={:.3}x) compressed_on_disk={} MiB evictions={}\n  \
+         phases: work={work_ms:.1}ms flush={flush_ms:.1}ms (reap_unmap={reap_unmap_ms:.1}ms reap_punch={reap_punch_ms:.1}ms punched={punched_mb}MiB)\n  \
+         caller alloc: p50={:.1} us p99={:.1} us | caller drop: p50={:.1} us p99={:.1} us max={:.1} us",
+        st_end.arenas,
+        peak_arenas,
+        st_end.capacity_bytes >> 20,
+        st_end.assigned_bytes >> 20,
+        st_end.high_water_bytes >> 20,
+        pinned_bytes >> 20,
+        st_end.assigned_bytes as f64 / pinned_bytes as f64,
+        peak_ratio,
+        compressed_total >> 20,
+        evictions,
+        pct(&alloc_us_all, 0.50),
+        pct(&alloc_us_all, 0.99),
+        pct(&drop_us_all, 0.50),
+        pct(&drop_us_all, 0.99),
+        pct(&drop_us_all, 1.00),
+    );
+
+    assert_eq!(evictions, 0, "must have zero view-cache evictions under 8 GiB auto cap");
+    assert!(
+        (st_end.assigned_bytes as f64 / pinned_bytes as f64) <= 1.15,
+        "assigned/live fragmentation must stay <= 1.15x"
+    );
+    assert!(
+        pct(&drop_us_all, 0.99) < 200.0,
+        "caller drop p99 must stay < 200 us (0.2 ms), got {:.1} us",
+        pct(&drop_us_all, 0.99)
+    );
+
+    drop(pinned);
+    flush_reaper_for_test();
+    assert_eq!(pool.stats().arenas, 0);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
