@@ -2453,6 +2453,38 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// Lock-free / zero-clone equivalent of `view(handle).and_then(|v| host::view_address(&v))`:
+/// decodes `CONSTANT` and `PLACED` descriptors directly from the 12-byte record
+/// and `SHAPE_PAGES` without copying a 128-byte `View::Placed`, and borrows
+/// object-backed views under `with_view_at` without cloning `View`.
+#[cfg(windows)]
+pub(crate) fn view_address_at(handle: u64) -> Option<u64> {
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    if tag != VIEW_TAG {
+        return None;
+    }
+    match generation >> KIND_SHIFT {
+        CONSTANT => match constant_of(i, generation) {
+            View::Constant(address, _) => Some(address),
+            _ => None,
+        },
+        PLACED => {
+            let payload = payload(i, generation);
+            let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+            let number = (payload >> PLACED_ADDRESS_BITS) as usize;
+            let (unordered, resource, rest) = shape_ref_lockfree(number)?;
+            let desc10: &[u32; 10] = rest[..10].try_into().ok()?;
+            host::placed_view_address(*unordered, resource[0] == 1, address, desc10)
+        }
+        0 => with_view_at(i, generation, host::view_address).flatten(),
+        _ => None,
+    }
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.

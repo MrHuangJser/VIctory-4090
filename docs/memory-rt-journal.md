@@ -2388,3 +2388,47 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
 - `cargo test -p victory-gpu --features diagnostics --locked --lib -- descriptor::host::audit_regressions list::tests::enhanced_barrier_sanitization`: **5/5 PASS**.
 - `git diff --stat Cargo.lock crates/victory-shader`: **empty** (warm shader caches preserved).
 - `cargo xtask policy --staged`: verified **0 violations** across every staged commit.
+
+---
+
+## 2026-12-08 — Wave 3B: Zero-Copy Descriptor View Address, Cached `list6`, `Deferred::shared_chunks`, `SAME_BUF_L1`, & Anti-Revalidate `BUFFERS_LAYOUT_CHANGED`
+
+### 1. Root-Cause Findings & Controlled A/B Eliminations (1440p Native DLAA, HWRT ON, FG OFF, Stationary + Jump-Walk + Dual 360° Road Orbit)
+- **Dual-bottleneck decomposition during 360° roadside rotation**:
+  - Live profiling (`VICTORY_PROF_REFRESH=1`, `VICTORY_PROF_TABLES=1`, `VICTORY_BARRIER_STATS=1`, `cardmeter`) showed rotation frames are constrained by **both** CPU (`cpu_submit = 21–24 ms`, `VICTORY_THIN = 126–174 thread-ms` across 6 CCD1 workers + `victory-wide` `refreshes = 9.7–11.8 ms`) and GPU (`cardmeter`: `23.4–23.9 ms` title lists + `1.5–1.6 ms` card-sync upload lists + `0.6 ms` compare lists = `25.5–26.1 ms`, with `539` Enhanced Barrier calls including `25` global barriers and `711` legacy `ResourceBarrier` calls including `5` global UAV barriers).
+- **Eliminated hypotheses (reverted cleanly after live A/B & visual QA)**:
+  1. `ScopedHotAlias` (`watch.rs`/`shadow.rs`): leaving an alias writable while its `block` is `PAGE_READONLY` broke the `ask_once` (`AHEAD_ASKED`) epoch invariant, causing a confirmed 1-frame tree-canopy dropout (`score = 40.3`) caught by both unique-frame motion-compensated scanning and independent visual QA. Reverted completely; subsequent clean builds confirmed `0` dropouts.
+  2. `PbContentCache` with `clear_entries()` overflow (`descriptor/host.rs`): overflowing `PB_SLOTS = 32,768` flushed `views.made` hits (`THIN` regressed to `139.1 ms`, `+900 MB` commit). Reverted.
+  3. Pure `VICTORY_OFF_TITLE_CCD=vcache`: moving `ABOVE_NORMAL` `victory-wide` onto CCD0 preempted title simulation threads (`refreshes` regressed `+1.38 ms`, `AVG` dropped to `29.39 FPS`).
+  4. `VICTORY_SHADOW_VIEW_CACHE_MB=0` and `VICTORY_SHADOW_FILE=0`: did not eliminate the streaming rotation spike (caused by net-new buffers + first-bind pipelines) and regressed `refreshes`/`AVG`.
+  5. `SHARED_ROOT_IDLE_FRAMES = 96`: pinned idle `Arc<Shadow>` slots across 96 frames, adding `+1.1 GB` commit. Restored to `16` while keeping the relaxed prune cadence (`16` frames) and non-forced threshold (`4096`).
+
+### 2. Implemented Changes (Wave 3B)
+- **Zero-copy view address lookup (`crates/victory-gpu/src/descriptor.rs`, `crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/draw.rs`)**:
+  - Added `descriptor::view_address_at(handle)` and `host::placed_view_address` to inspect buffer/TLAS virtual addresses without cloning `View` records or re-acquiring full view metadata on `SLOT_TLAS` and `memory_ready` hot paths.
+- **Per-command-list COM overhead reduction (`crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/draw.rs`)**:
+  - Cached `ID3D12GraphicsCommandList6` on `HostList` (`list.list6()`), eliminating per-`DispatchMesh` `QueryInterface`/`Release`.
+  - Replaced per-entry `ID3D12Resource` clones in `Deferred` CBV writes with deduplicated `Deferred::shared_chunks: Vec<ID3D12Resource>` + `chunk_idx: u32`, removing ~15K/frame COM `AddRef`/`Release` pairs on insert and reset.
+  - Widened `DEFER_REFRESH_TLS` from `64` to `256` entries (`10 KiB`, L1d-resident) to reduce TLS flush stalls during high-draw rotation frames.
+- **Descriptor table hot-path wins (`crates/victory-gpu/src/draw.rs`)**:
+  - Added `SAME_BUF_L1` (512-entry direct-mapped L1d cache fronting `SAME_BUF_ENTRIES` in `tables.direct`, toggleable via `VICTORY_DIRECT_L1`, default ON).
+  - Skipped empty `rec_words[k]` slots early in `tables.fresh`.
+- **Anti-storm `SharedRootSrvs` invalidation (`crates/victory-gpu/src/shadow.rs`, `crates/victory-gpu/src/descriptor/host.rs`)**:
+  - Added `BUFFERS_LAYOUT_CHANGED` (`buf_layout_generation()` / `layout_generations()`), bumped strictly on structural changes (`register`, `unregister`, `in_place_let_go`) and NOT on lazy `entry.shadow = Some(...)` fills inside `lookup`, preventing spurious `SharedRootSrvs` `TlsState::Revalidate` storms during camera rotation.
+  - Switched `shadow::near()` from exclusive write lock `buffers()` to shared read lock `buffers_read()`.
+  - Tuned `prune_shared_root_srvs` cadence (`8 -> 16` frames) and non-forced threshold (`2048 -> 4096`) while keeping `SHARED_ROOT_IDLE_FRAMES = 16`.
+- **Opt-in scheduler switch & shader test (`crates/victory-gpu/src/cores.rs`, `crates/victory-shader/tests/unit/emit/valu_tests.rs`)**:
+  - Allowed opt-in `VICTORY_LIST_SOFT_CCD=1` (default OFF) under `VcacheAll` for controlled A/B testing.
+  - Added `mul_hi_signed_and_unsigned_match_rdna2` unit test in `victory-shader`.
+
+### 3. Verification (`opt23-clean-3b` vs `baseline`, 1440p Native DLAA, HWRT ON, FG OFF)
+- **Static & Unit Tests**:
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+  - `cargo test -p victory-gpu --lib --locked`: **929/929 PASS**.
+  - `cargo test -p victory-shader --lib --locked`: **496/496 PASS**.
+  - `cargo xtask policy --staged`: **0 violations**.
+- **Live Road Benchmark (`opt23-clean-3b` vs `baseline`, 35 s steady window)**:
+  - **Min FPS**: `23.4 -> 25.9 FPS` (**`+2.5 FPS`** floor gain); initial walking window `33.17 -> 33.76 FPS` (**`+0.59 FPS`**); steady avg `32.43 FPS` (`1,764` unique frames captured).
+  - **Stage timings**: `refreshes_ms` `9.87 -> 9.69 ms` (`-0.18 ms`), `cpu_back_ms` `11.79 -> 11.28 ms` (`-0.51 ms`), `SEND` `6.15 -> 5.67 ms` (`-0.48 ms`), `ASK` `3.87 -> 3.83 ms`.
+- **Dual Visual QA**:
+  - Offline unique-frame motion-compensated scan: `canopy_max = 4.91`, `peaks >= 10 = 0`, single peak `score = 9.8` verified via parent ROI inspection + independent `flash` Visual QA Reviewer as benign foreground arm swing during stride. HUD (`2560x1440 100%`, `DLAA`, `HWRT ON`, `FG OFF`), reflections, foliage, shadows, and geometry confirmed 100% parity (**PASS**; recording retained off-repo).

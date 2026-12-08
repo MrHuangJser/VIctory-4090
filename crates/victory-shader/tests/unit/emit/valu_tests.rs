@@ -1568,6 +1568,40 @@ fn bfe_signed_and_unsigned_match_rdna2() {
 }
 
 #[test]
+fn mul_hi_signed_and_unsigned_match_rdna2() {
+    // VOP3 v_mul_hi_u32 (0x16a) and v_mul_hi_i32 (0x16c): v0 = hi32(v1 * v2)
+    let v_umul_hi = build_valu_cs(&vop3(0x16a, 0, vgpr(1), vgpr(2), 0));
+    let v_imul_hi = build_valu_cs(&vop3(0x16c, 0, vgpr(1), vgpr(2), 0));
+
+    let pairs: &[(u32, u32)] = &[
+        (0xFFFF_FFFF, 0xFFFF_FFFF),
+        (0x8000_0000, 0x8000_0000),
+        (0x1234_5678, 0x9ABC_DEF0),
+        (0xFFFF_FFFE, 3),
+        (0x7FFF_FFFF, 0x7FFF_FFFF),
+        (0, 0xFFFF_FFFF),
+    ];
+    let inputs: Vec<[u32; 4]> = pairs.iter().map(|&(a, b)| [a, b, 0, 0]).collect();
+
+    run_cases(&v_umul_hi, &inputs, |backend, _i, inp, got| {
+        let want = ((u64::from(inp[0]) * u64::from(inp[1])) >> 32) as u32;
+        assert_eq!(
+            got, want,
+            "{backend}: v_mul_hi_u32({:#010x}, {:#010x}) = {got:#010x}, want {want:#010x}",
+            inp[0], inp[1],
+        );
+    });
+    run_cases(&v_imul_hi, &inputs, |backend, _i, inp, got| {
+        let want = ((i64::from(inp[0] as i32) * i64::from(inp[1] as i32)) >> 32) as u32;
+        assert_eq!(
+            got, want,
+            "{backend}: v_mul_hi_i32({:#010x}, {:#010x}) = {got:#010x}, want {want:#010x}",
+            inp[0], inp[1],
+        );
+    });
+}
+
+#[test]
 fn f16_omod_applies_before_clamp() {
     // VOP3 v_add_f16 (0x132 = 0x100 + VOP2 0x32): v0 = (v1 + v2) * omod [clamp]
     let mul2 = build_valu_cs(&vop3_mod(0x132, 0, vgpr(1), vgpr(2), 0, 0, 0, 1, false));

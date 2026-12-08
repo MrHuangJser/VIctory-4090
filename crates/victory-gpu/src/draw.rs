@@ -260,6 +260,22 @@ thread_local! {
         u64,
         std::collections::HashSet<(u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     )> = const { std::cell::RefCell::new((0, std::collections::HashSet::with_hasher(std::hash::BuildHasherDefault::new()))) };
+    /// Direct-mapped 512-entry L1d-resident front cache in front of
+    /// [`SAME_BUF_ENTRIES`] (`(epoch, handle, dkey)`): catches ~90%+ of repeated
+    /// direct buffer SRV checks in 2 ns without `HashSet` hashing, `heap.index`,
+    /// `written` bitmaps, or `TESTED_DEPTH` TLS reads.
+    static SAME_BUF_L1: std::cell::RefCell<[(u64, u64, u64); 512]> =
+        const { std::cell::RefCell::new([(0, 0, 0); 512]) };
+}
+
+#[inline]
+fn direct_l1_on() -> bool {
+    crate::toggled!("VICTORY_DIRECT_L1")
+}
+
+#[inline]
+fn direct_l1_idx(handle: u64) -> usize {
+    (((handle >> 5) ^ (handle >> 14)) as usize) & 511
 }
 
 /// A `VIEW_TAG` table entry as [`SAME_ENTRIES`] knows it: its handle,
@@ -2862,9 +2878,9 @@ impl State {
     /// slot `slot` starts at, 0 without one.
     fn view_address(&self, compute: bool, slot: u8, dword: u32) -> u64 {
         match self.roots_ref(compute).get(usize::from(slot)) {
-            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
-                .and_then(|view| crate::descriptor::host::view_address(&view))
-                .unwrap_or(0),
+            Some(&Root::Table(table)) => {
+                crate::descriptor::view_address_at(table + u64::from(dword) * 4).unwrap_or(0)
+            }
             _ => 0,
         }
     }
@@ -6415,8 +6431,8 @@ impl State {
         let ran = if let Some(([x, y, z], _total)) = grid
             && self.prepare_for(list, false, true)
         {
-            match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
+            match list.list6() {
+                Some(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
                     #[cfg(feature = "diagnostics")]
@@ -6438,7 +6454,7 @@ impl State {
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
-                Err(_) => false,
+                None => false,
             }
         } else {
             false
@@ -6609,6 +6625,8 @@ impl State {
         if any_direct && !plan.direct.is_empty() {
             let mut cur_epoch = read_ready_epoch();
             let mut cur_w_epoch = read_write_ready_epoch();
+            let l1_on = same_on && direct_l1_on();
+            SAME_BUF_L1.with_borrow_mut(|l1| {
             SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
                 SAME_BUF_ENTRIES.with_borrow_mut(|(bat, bseen)| {
                     for &(g, e) in &plan.direct {
@@ -6622,6 +6640,23 @@ impl State {
                             continue;
                         };
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        let cache_ok = same_on && u.kind != ResourceType::Uav;
+                        let desc_key: Option<u64> = cache_ok
+                            .then(|| crate::descriptor::record_at(handle))
+                            .flatten()
+                            .map(|[_, i, generation]| u64::from(generation) << 32 | u64::from(i));
+                        if l1_on
+                            && u.kind == ResourceType::Srv
+                            && let Some(dkey) = desc_key
+                            && l1[direct_l1_idx(handle)] == (cur_w_epoch, handle, dkey)
+                        {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                crate::copystat::add(crate::copystat::C::TableEntries, 1);
+                                crate::copystat::add(crate::copystat::C::TableEntriesSame, 1);
+                            }
+                            continue;
+                        }
                         let (heap, host, index) = match heap.index(handle) {
                             Some(index) => (heap, host, index),
                             None => {
@@ -6646,17 +6681,15 @@ impl State {
                         // `shadow.shader_writes` -> `list.note_pending_write` so
                         // `commit_in_list_writes` invalidates any aliasing shadow
                         // refreshed between two dispatches.
-                        let cache_ok = same_on && u.kind != ResourceType::Uav;
-                        let desc_key: Option<u64> = cache_ok
-                            .then(|| crate::descriptor::record_at(handle))
-                            .flatten()
-                            .map(|[_, i, generation]| u64::from(generation) << 32 | u64::from(i));
                         if let Some(dkey) = desc_key {
                             if u.kind == ResourceType::Srv {
                                 if *bat != cur_w_epoch {
                                     *bat = cur_w_epoch;
                                     bseen.clear();
                                 } else if !bseen.is_empty() && bseen.contains(&(handle, dkey)) {
+                                    if l1_on {
+                                        l1[direct_l1_idx(handle)] = (cur_w_epoch, handle, dkey);
+                                    }
                                     #[cfg(feature = "diagnostics")]
                                     crate::copystat::add(crate::copystat::C::TableEntriesSame, 1);
                                     continue;
@@ -6701,6 +6734,9 @@ impl State {
                                         if bseen.len() < 4096 {
                                             bseen.insert((handle, dkey));
                                         }
+                                        if l1_on {
+                                            l1[direct_l1_idx(handle)] = (cur_w_epoch, handle, dkey);
+                                        }
                                     } else {
                                         if *at != cur_epoch {
                                             *at = cur_epoch;
@@ -6730,6 +6766,7 @@ impl State {
                         }
                     }
                 });
+            });
             });
         }
         #[cfg(feature = "diagnostics")]
@@ -7276,6 +7313,10 @@ impl State {
                                 crate::descriptor::host::ListedOutcome::Empty => None,
                             }
                         }
+                    } else if (k as usize) < stack_n {
+                        // `rec_words[k]` was already read above and had `w[0] != VIEW_TAG`,
+                        // so `descriptor::view(at)` is guaranteed to return `None`.
+                        None
                     } else {
                         crate::descriptor::view(at)
                     };

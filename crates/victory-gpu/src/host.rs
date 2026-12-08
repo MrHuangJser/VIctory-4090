@@ -1610,6 +1610,8 @@ pub(crate) struct HostList {
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Cached `ID3D12GraphicsCommandList6` for zero-QI `DispatchMesh`.
+    list6: Option<ID3D12GraphicsCommandList6>,
     /// Cached `ID3D12GraphicsCommandList7` when D3D12 Enhanced Barriers are supported.
     list7: Option<ID3D12GraphicsCommandList7>,
     /// Work for submission time, in recorded order.
@@ -5136,10 +5138,13 @@ struct Deferred {
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Scratch memory [`HostList::with_constants_held`] (and shared [`HostList::fill_scratch`])
-    /// fills since the list last wrote title memory (source, bytes): `(buffer, gpu_va)`.
-    /// Deduplicates repeated constant-buffer views within one command list so
-    /// `fill()` and `card_steps` copy each unique CBV once instead of per draw.
-    filled_held: std::collections::HashMap<(usize, usize), (ID3D12Resource, u64), std::hash::BuildHasherDefault<AddressHash>>,
+    /// fills since the list last wrote title memory (source, bytes): `(chunk_idx, gpu_va)`.
+    /// `chunk_idx` indexes [`Deferred::shared_chunks`] so each unique CBV avoids
+    /// an extra COM `ID3D12Resource` clone on insert and release on reset.
+    filled_held: std::collections::HashMap<(usize, usize), (u32, u64), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Distinct shared-scratch chunk buffers owned by [`Deferred::filled_held`]
+    /// and [`Deferred::active_shared`] for the lifetime of this recording.
+    shared_chunks: Vec<ID3D12Resource>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -5169,11 +5174,11 @@ struct Deferred {
     /// Current per-recording GPU buffer `(buffer, capacity, used)` for
     /// inline placed constant snapshots ([`place`]).
     placed_cbv: Option<(ID3D12Resource, u64, u64)>,
-    /// Active shared scratch chunk `(buffer, base_gpu, base_ptr, cap, used)`
+    /// Active shared scratch chunk `(chunk_idx, base_gpu, base_ptr, cap, used)`
     /// bump-allocated directly under the already-held `deferred` guard in
     /// `with_constants_held` / `fill_scratch_shared` (zero `shared_scratch`
     /// mutex lock and zero extra COM clone per CBV).
-    active_shared: Option<(ID3D12Resource, u64, usize, u64, u64)>,
+    active_shared: Option<(u32, u64, usize, u64, u64)>,
     /// Device-local buffers of `HostList::between` left in `COPY_SOURCE` until
     /// `HostList::close` returns them to `COMMON`.
     between_uavs: Vec<(ID3D12Resource, u64)>,
@@ -5600,6 +5605,7 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
         self.filled_held.clear();
+        self.shared_chunks.clear();
         self.batch_writes = None;
         self.textures.clear();
         self.writes.clear();
@@ -8907,6 +8913,7 @@ impl Host {
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
             #[cfg(feature = "diagnostics")]
             let wbi_list = AtomicU32::new(wbi::alloc_and_begin_list(&list));
+            let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
             let list7 = self
                 .enhanced_barriers()
                 .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
@@ -8914,6 +8921,7 @@ impl Host {
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
+                list6,
                 list7,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -14943,25 +14951,29 @@ impl HostList {
                 .is_some_and(|(_, _, _, cap, used)| *used + aligned <= *cap);
             if need_new {
                 let (buffer, base_gpu, base_ptr, cap) = self.scratch_take_shared_chunk(aligned)?;
-                deferred.active_shared = Some((buffer, base_gpu, base_ptr, cap, 0));
+                let chunk_idx = deferred.shared_chunks.len() as u32;
+                deferred.shared_chunks.push(buffer);
+                deferred.active_shared = Some((chunk_idx, base_gpu, base_ptr, cap, 0));
             }
-            let (buffer, base_gpu, base_ptr, _, used) = deferred.active_shared.as_mut().unwrap();
+            let (chunk_idx, base_gpu, base_ptr, _, used) = deferred.active_shared.as_mut().unwrap();
+            let cidx = *chunk_idx;
             let at = *used;
             *used += aligned;
             let gpu = *base_gpu + at;
             let to = *base_ptr + at as usize;
-            let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
-            let held = buffer.clone();
+            let fill = card_steps::FillTo::Buffer(deferred.shared_chunks[cidx as usize].clone(), at);
             deferred.copies.push(Step::Fill(to, src as usize, len as usize, Some(fill)));
-            deferred.filled_held.insert(key, (held, gpu));
+            deferred.filled_held.insert(key, (cidx, gpu));
             return Some(gpu);
         }
         let (buffer, gpu, at, to) = self.scratch_alloc_from(&self.shared_scratch, len, true)?;
         let buffer = buffer.expect("need_buffer");
         let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
         let mut deferred = self.deferred();
+        let cidx = deferred.shared_chunks.len() as u32;
+        deferred.shared_chunks.push(buffer);
         deferred.copies.push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
-        deferred.filled_held.insert(key, (buffer, gpu));
+        deferred.filled_held.insert(key, (cidx, gpu));
         Some(gpu)
     }
 
@@ -14987,9 +14999,9 @@ impl HostList {
         let aligned = len.max(1).next_multiple_of(256);
         if shared && aligned <= SCRATCH_CHUNK {
             let mut deferred = self.deferred();
-            if let Some((buffer, gpu)) = deferred.filled_held.get(&key) {
+            if let Some(&(cidx, g)) = deferred.filled_held.get(&key) {
+                let buffer = &deferred.shared_chunks[cidx as usize];
                 let res_raw = windows::core::Interface::as_raw(buffer) as usize;
-                let g = *gpu;
                 use_it(buffer, g);
                 return Some(Some((g, res_raw)));
             }
@@ -14999,28 +15011,33 @@ impl HostList {
                 .is_some_and(|(_, _, _, cap, used)| *used + aligned <= *cap);
             if need_new {
                 let (buffer, base_gpu, base_ptr, cap) = self.scratch_take_shared_chunk(aligned)?;
-                deferred.active_shared = Some((buffer, base_gpu, base_ptr, cap, 0));
+                let chunk_idx = deferred.shared_chunks.len() as u32;
+                deferred.shared_chunks.push(buffer);
+                deferred.active_shared = Some((chunk_idx, base_gpu, base_ptr, cap, 0));
             }
-            let (buffer, base_gpu, base_ptr, _, used) = deferred.active_shared.as_mut().unwrap();
+            let (chunk_idx, base_gpu, base_ptr, _, used) = deferred.active_shared.as_mut().unwrap();
+            let cidx = *chunk_idx;
             let at = *used;
             *used += aligned;
             let gpu = *base_gpu + at;
             let to = *base_ptr + at as usize;
-            let res_raw = windows::core::Interface::as_raw(buffer) as usize;
-            use_it(buffer, gpu);
-            let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
-            let held = buffer.clone();
+            let fill = {
+                let buffer = &deferred.shared_chunks[cidx as usize];
+                let res_raw = windows::core::Interface::as_raw(buffer) as usize;
+                use_it(buffer, gpu);
+                (card_steps::FillTo::Buffer(buffer.clone(), at), res_raw)
+            };
             deferred
                 .copies
-                .push(Step::Fill(to, src as usize, len as usize, Some(fill)));
-            deferred.filled_held.insert(key, (held, gpu));
-            return Some(Some((gpu, res_raw)));
+                .push(Step::Fill(to, src as usize, len as usize, Some(fill.0)));
+            deferred.filled_held.insert(key, (cidx, gpu));
+            return Some(Some((gpu, fill.1)));
         }
         {
             let deferred = self.deferred();
-            if let Some((buffer, gpu)) = deferred.filled_held.get(&key) {
+            if let Some(&(cidx, g)) = deferred.filled_held.get(&key) {
+                let buffer = &deferred.shared_chunks[cidx as usize];
                 let res_raw = windows::core::Interface::as_raw(buffer) as usize;
-                let g = *gpu;
                 use_it(buffer, g);
                 return Some(Some((g, res_raw)));
             }
@@ -15032,10 +15049,12 @@ impl HostList {
             use_it(&buffer, gpu);
             let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
             let mut deferred = self.deferred();
+            let cidx = deferred.shared_chunks.len() as u32;
+            deferred.shared_chunks.push(buffer);
             deferred
                 .copies
                 .push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
-            deferred.filled_held.insert(key, (buffer, gpu));
+            deferred.filled_held.insert(key, (cidx, gpu));
             return Some(Some((gpu, res_raw)));
         }
         let (buffer, gpu, to) = self.scratch_held(len)?;
@@ -15081,14 +15100,14 @@ impl HostList {
             hi: usize,
         }
         thread_local! {
-            static DEFER_REFRESH_TLS: [std::cell::Cell<RefreshCacheEntry>; 64] =
-                const { [const { std::cell::Cell::new(RefreshCacheEntry { list: 0, epoch: 0, shadow: 0, lo: 0, hi: 0 }) }; 64] };
+            static DEFER_REFRESH_TLS: [std::cell::Cell<RefreshCacheEntry>; 256] =
+                const { [const { std::cell::Cell::new(RefreshCacheEntry { list: 0, epoch: 0, shadow: 0, lo: 0, hi: 0 }) }; 256] };
         }
         let ptr = std::sync::Arc::as_ptr(shadow) as usize;
         let end = address.saturating_add(len);
         let list_ptr = std::ptr::from_ref(self) as usize;
         let rgen = self.refresh_gen.load(Ordering::Acquire);
-        let slot = ((ptr >> 6) ^ (ptr >> 12)) & 63;
+        let slot = ((ptr >> 6) ^ (ptr >> 14)) & 255;
         let tls_hit = DEFER_REFRESH_TLS.with(|arr| {
             let e = arr[slot].get();
             e.list == list_ptr && e.epoch == rgen && e.shadow == ptr && address >= e.lo && end <= e.hi
@@ -15599,6 +15618,12 @@ impl HostList {
             .into_iter()
             .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).chunks.iter().map(|c| c.1).sum::<u64>())
             .sum()
+    }
+
+    /// Returns the cached [`ID3D12GraphicsCommandList6`] for zero-QI `DispatchMesh`.
+    #[inline]
+    pub(crate) fn list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        self.list6.as_ref()
     }
 
     /// Returns the cached [`ID3D12GraphicsCommandList7`] when D3D12 Enhanced

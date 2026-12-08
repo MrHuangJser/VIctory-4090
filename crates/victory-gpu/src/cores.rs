@@ -819,8 +819,10 @@ pub(crate) fn keep_list_worker(what: &str) {
         SetThreadSelectedCpuSets, THREAD_PRIORITY_NORMAL,
     };
     let isolated_other = list_on_other_ccd() && placed().is_some() && OFF_TITLE_SETS.get().is_none();
-    let soft_vcache_list = off_title_ccd_mode() == OffTitleCcd::VcacheSubmit
-        && list_soft_ccd()
+    let soft_vcache_list = matches!(
+        off_title_ccd_mode(),
+        OffTitleCcd::VcacheSubmit | OffTitleCcd::VcacheAll
+    ) && list_soft_ccd()
         && ALL_BUT_SUBMIT.get().is_some();
     if soft_vcache_list
         && let Some((all_sets, mask, worker_lps)) = ALL_BUT_SUBMIT.get()

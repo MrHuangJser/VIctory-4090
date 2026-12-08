@@ -7875,6 +7875,13 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
+/// How often the address layout of [`BUFFERS`] changed (buffer registered,
+/// unregistered, or `in_place_let_go` dropped a shadow). Lazy first-use shadow
+/// creation for an already-registered buffer bumps [`BUFFERS_CHANGED`] for RCU
+/// snapshot refresh, but never changes which buffer owns any address that
+/// already resolved to a live placed-buffer [`Shadow`].
+static BUFFERS_LAYOUT_CHANGED: AtomicU64 = AtomicU64::new(1);
+
 /// How often [`LOOSE`] was mutated (window inserted, moved, grown, or evicted).
 static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
 
@@ -8254,8 +8261,8 @@ fn snap_loose_find(
 }
 
 #[inline]
-pub(crate) fn buf_generation() -> u64 {
-    load_changed(&BUFFERS_CHANGED)
+pub(crate) fn buf_layout_generation() -> u64 {
+    load_changed(&BUFFERS_LAYOUT_CHANGED)
 }
 
 #[inline]
@@ -8264,8 +8271,8 @@ pub(crate) fn loose_generation() -> u64 {
 }
 
 #[inline]
-pub(crate) fn generations() -> (u64, u64) {
-    (buf_generation(), loose_generation())
+pub(crate) fn layout_generations() -> (u64, u64) {
+    (buf_layout_generation(), loose_generation())
 }
 
 #[inline]
@@ -8513,7 +8520,9 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let mut map = buffers();
+    BUFFERS_LAYOUT_CHANGED.fetch_add(1, Ordering::SeqCst);
+    map.insert(
         (start, resource),
         Entry {
             end: start + len,
@@ -8527,6 +8536,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     if map.remove(&(start, resource)).is_some() {
         BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+        BUFFERS_LAYOUT_CHANGED.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -8568,6 +8578,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 if !bumped {
                     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+                    BUFFERS_LAYOUT_CHANGED.fetch_add(1, Ordering::SeqCst);
                     bumped = true;
                 }
                 gone.extend(entry.shadow.take());
@@ -10583,7 +10594,7 @@ mod exact_tests;
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
+    let mut all: Vec<(u64, u64, u64)> = buffers_read()
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();

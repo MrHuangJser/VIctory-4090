@@ -5850,7 +5850,7 @@ impl HostHeap {
         use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         let shared = &self.shared_root_srvs;
         let last = shared.last_prune_frame.load(Relaxed);
-        if !force && cur_frame < last.saturating_add(8) {
+        if !force && cur_frame < last.saturating_add(16) {
             return;
         }
         if !force
@@ -5863,7 +5863,7 @@ impl HostHeap {
         }
         let idle_limit = if force { 4 } else { SHARED_ROOT_IDLE_FRAMES };
         let mut evicted: Vec<(u64, u32, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
-        if force || shared.count.load(Relaxed) > 2048 {
+        if force || shared.count.load(Relaxed) > 4096 {
             for shard in &shared.shards {
                 let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
                 map.retain(|_, entry| {
@@ -5937,7 +5937,7 @@ impl HostHeap {
         let shared = &self.shared_root_srvs;
         let cur_frame = crate::frame::current();
         let evict_gen = shared.evict_gen.load(Acquire);
-        let cur_bgen = crate::shadow::buf_generation();
+        let cur_bgen = crate::shadow::buf_layout_generation();
 
         // 1. Lock-free thread-local fast path (zero mutex, zero Arc clone/drop).
         // Placed-buffer shadows (`!is_window`) take precedence over `LOOSE`, so
@@ -5978,7 +5978,7 @@ impl HostHeap {
         let stale_candidate = match tls_state {
             TlsState::Hit(res) => return Some(res),
             TlsState::Revalidate(entry) => {
-                let (chk_bgen, chk_lgen) = crate::shadow::generations();
+                let (chk_bgen, chk_lgen) = crate::shadow::layout_generations();
                 if let Some(s) = crate::shadow::find(a, 1) {
                     if s.id() == entry.shadow.id() {
                         entry.bgen.store(chk_bgen, Relaxed);
@@ -6013,7 +6013,7 @@ impl HostHeap {
                 {
                     true
                 } else {
-                    let (chk_bgen, chk_lgen) = crate::shadow::generations();
+                    let (chk_bgen, chk_lgen) = crate::shadow::layout_generations();
                     if let Some(s) = crate::shadow::find(a, 1)
                         && s.id() == entry.shadow.id()
                     {
@@ -6050,7 +6050,7 @@ impl HostHeap {
         let (find_bgen, find_lgen, shadow) = match stale_candidate {
             Some((bg, lg, found)) => (bg, lg, found),
             None => {
-                let (bg, lg) = crate::shadow::generations();
+                let (bg, lg) = crate::shadow::layout_generations();
                 (bg, lg, crate::shadow::find(a, 1))
             }
         };
@@ -7437,6 +7437,34 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
     };
     let address = u64::from(words[4]) | u64::from(words[5]) << 32;
     (address != 0).then_some(address)
+}
+
+/// Zero-copy [`view_address`] for inline `PLACED` records decoded directly from
+/// `SHAPE_PAGES`, avoiding 128-byte `View::Placed` stack copies on `SLOT_TLAS`
+/// and `memory_ready` lookups.
+#[inline]
+pub(super) fn placed_view_address(
+    unordered: bool,
+    is_buffer: bool,
+    address: u64,
+    desc10: &[u32; 10],
+) -> Option<u64> {
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    if !unordered && desc10[1] == STRUCTURE {
+        let va = u64::from(desc10[4]) | u64::from(desc10[5]) << 32;
+        return (va != 0).then_some(va);
+    }
+    if !is_buffer {
+        return None;
+    }
+    if unordered {
+        return unordered_range(address, desc10).map(|range| range.0);
+    }
+    let desc = srv_desc(desc10);
+    let element = element_size(&desc);
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    address.checked_add(buffer.FirstElement.checked_mul(element)?)
 }
 
 /// The title memory the host slot of buffer view `view` is made on
