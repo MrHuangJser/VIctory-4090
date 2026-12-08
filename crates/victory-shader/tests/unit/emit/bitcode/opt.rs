@@ -3856,3 +3856,68 @@ fn fuse_guarded_diamonds_merges_rayquery_state_and_cses_getters() {
     assert_eq!(rq_calls, 1, "consecutive rayQuery_State diamonds must fuse and CSE duplicate getters");
     let _ = m.write();
 }
+
+#[test]
+fn bool_select_facts_cmp_canon_and_single_use_not_fold() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i1t = m.int(1);
+    let void = m.void();
+    let rdi_ty = m.func_ty(i32t, vec![]);
+    let rdi = m.function("rdi", rdi_ty, None, false);
+    let sink_ty = m.func_ty(void, vec![i1t, i1t]);
+    let sink = m.function("sink", sink_ty, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+
+    let b0 = m.new_block();
+    let b_then = m.new_block();
+    let b_else = m.new_block();
+    let x = m.call(b0, rdi, vec![]);
+    let y = m.call(b0, rdi, vec![]);
+    let k1 = m.i32(1);
+    let k2 = m.i32(2);
+    let k0 = m.i32(0);
+    let t = m.bool(true);
+    let f = m.bool(false);
+    // Constant-on-left `1 == x` and `2 == x` are mutually exclusive after canonicalization.
+    let eq1 = m.cmp(b0, pred::EQ, k1, x);
+    let eq2 = m.cmp(b0, pred::EQ, k2, x);
+    let y_nz = m.cmp(b0, pred::NE, k0, y);
+    // Single-use `xor(icmp, true)` collapses to inverted predicate.
+    let y_eq0 = m.cmp(b0, pred::EQ, y, k0);
+    let not_y_eq0 = m.bin(b0, Bin::Xor, y_eq0, t);
+    // `select i1 eq1, false, y_nz` encodes `!eq1 & y_nz`.
+    let cond = m.select(b0, eq1, f, y_nz);
+    // Disjoint `select i1 eq1, false, eq2` simplifies directly to `eq2` (`eq1` and `eq2` disjoint).
+    let disj = m.select(b0, eq1, f, eq2);
+    m.terminate(b0, Term::CondBr(cond, b_then, b_else));
+
+    // Inside `b_then`, `cond` (`!eq1 & y_nz`) holds => `eq1 == false` and `y_nz == true`,
+    // so `select(eq1, false, not_y_eq0)` must fold all the way to constant `true`!
+    let in_then = m.select(b_then, eq1, f, not_y_eq0);
+    m.call(b_then, sink, vec![in_then, disj]);
+    m.terminate(b_then, Term::Ret);
+    m.terminate(b_else, Term::Ret);
+
+    m.optimise(ALL);
+
+    // Check `b_then`'s sink first arg folded to `true` and no `Xor` survived.
+    let has_xor = m
+        .blocks
+        .iter()
+        .flat_map(|b| b.body.iter())
+        .any(|&id| matches!(m.insts[id as usize].op, Op::Bin(Bin::Xor, ..)));
+    assert!(!has_xor, "single-use xor(cmp, true) must fold to inverted cmp");
+    let sink_call = m.blocks[b_then]
+        .body
+        .iter()
+        .find_map(|&id| match &m.insts[id as usize].op {
+            Op::Call(fid, args) if m.funcs[*fid as usize].name == "sink" => Some(args.clone()),
+            _ => None,
+        })
+        .expect("sink call");
+    assert_eq!(m.int_k(sink_call[0]), Some((1, 1)), "select i1 facts must fold in_then to true");
+    assert_eq!(sink_call[1], eq2, "disjoint constant-on-left eq1/eq2 select must fold to eq2");
+    let _ = m.write();
+}

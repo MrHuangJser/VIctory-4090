@@ -585,3 +585,72 @@ fn sat_under_atoms_and_implies_atom_handle_deep_diamonds() {
     assert!(b.implies_atom(Bool::FALSE, phi_atom, true));
     assert!(!b.implies_atom(Bool::TRUE, phi_atom, true));
 }
+
+#[test]
+fn compact_bool_expr_and_care_minimization_match_truth_table() {
+    let mut b = Bools::new();
+    // Interleaved variable order `a0, a1, ..., a5, b0, b1, ..., b5` makes
+    // `(a0 | b0) & (a1 | b1) & ... & (a5 | b5)` blow up in ROBDD node count
+    // (`2^6 = 64+` nodes) while the algebraic `BoolExpr` DAG stays linear (11 gates).
+    let a: Vec<Bool> = (0..6).map(|i| b.atom(Atom::Lane(Value(i)), 0)).collect();
+    let c: Vec<Bool> = (0..6).map(|i| b.atom(Atom::Lane(Value(100 + i)), 0)).collect();
+    let mut f = Bool::TRUE;
+    for i in 0..6 {
+        let pair = b.or(a[i], c[i]);
+        f = b.and(f, pair);
+    }
+    let bdd_sz = b.bdd_size_bounded(f, 256);
+    let eid = b.best_expr(f).expect("compact BoolExpr must be recorded");
+    let expr_sz = b.expr_size_bounded(eid, 256);
+    assert!(
+        bdd_sz > 40 && expr_sz <= 11,
+        "expected ROBDD blowup ({bdd_sz}) vs compact DAG ({expr_sz})"
+    );
+    assert!(b.expr_vars[eid as usize].is_subset_of(&b.bdd_vars[f.0 as usize]));
+
+    // Exhaustively verify truth-table equivalence over all 2^12 = 4096 assignments.
+    fn eval_bdd(b: &Bools, mut n: Bool, bits: u32) -> bool {
+        while let Some((Atom::Lane(Value(id)), lo, hi)) = b.node(n) {
+            let bit = if id < 6 { id } else { 6 + (id - 100) };
+            n = if (bits >> bit) & 1 != 0 { hi } else { lo };
+        }
+        n == Bool::TRUE
+    }
+    fn eval_expr(b: &Bools, eid: u32, bits: u32) -> bool {
+        match b.expr(eid) {
+            BoolExpr::Const(k) => k,
+            BoolExpr::Atom(Atom::Lane(Value(id))) => {
+                let bit = if id < 6 { id } else { 6 + (id - 100) };
+                (bits >> bit) & 1 != 0
+            }
+            BoolExpr::Not(x) => !eval_expr(b, x, bits),
+            BoolExpr::And(x, y) => eval_expr(b, x, bits) && eval_expr(b, y, bits),
+            BoolExpr::Or(x, y) => eval_expr(b, x, bits) || eval_expr(b, y, bits),
+            BoolExpr::Xor(x, y) => eval_expr(b, x, bits) ^ eval_expr(b, y, bits),
+            BoolExpr::Ite(k, t, fl) => {
+                if eval_expr(b, k, bits) {
+                    eval_expr(b, t, bits)
+                } else {
+                    eval_expr(b, fl, bits)
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    for bits in 0..(1u32 << 12) {
+        assert_eq!(eval_bdd(&b, f, bits), eval_expr(&b, eid, bits));
+    }
+
+    // Coudert-Madre care minimization: under `care = (a0 & a1) | (c0 & c1)`,
+    // `g = (a0 & a1 & a2) | (c0 & c1 & a2)` collapses strictly to `a2` while
+    // preserving `support(res) ⊆ support(g)` and exact equivalence on `care`.
+    let p0 = b.and(a[0], a[1]);
+    let p1 = b.and(c[0], c[1]);
+    let care = b.or(p0, p1);
+    let q0 = b.and(p0, a[2]);
+    let q1 = b.and(p1, a[2]);
+    let g = b.or(q0, q1);
+    let reduced = b.given(g, care);
+    assert_eq!(reduced, a[2], "care minimization must collapse redundant path disjuncts");
+    assert!(b.bdd_vars[reduced.0 as usize].is_subset_of(&b.bdd_vars[g.0 as usize]));
+}

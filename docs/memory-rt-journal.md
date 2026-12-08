@@ -2493,4 +2493,43 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
 - `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
 - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
 
+---
+
+## 2026-12-09 — Wave 4C-1: `victory-shader` Compact `BoolExpr` DAG, Coudert-Madre Care Minimization, Left-Associative BDD Prefix Sharing & `opt.rs` `select i1` / `Cmp` Passes (`-2.70 ms` p50 / `-3.19 ms` avg GPU)
+
+### 1. Eliminated `victory-gpu` Micro-Optimisations (Isolated Out of Wave 4C-1)
+- `SharedPbViews` (64-shard L2 placed-buffer CPU descriptor cache in `descriptor/host.rs`): passed 51/51 unit/GPU tests and `0` flicker (`opt40a`, `canopy_max=0.0`), but matched back-to-back A/B (`opt40a` ON vs `opt40b` OFF) regressed `VICTORY_THIN` by `+3.8 ms` (`149.5` vs `145.7 ms`) because the `~16.4K` cold `pb` misses/frame are largely single-use per-frame transient ring views with low cross-thread reuse; reverted.
+- `opt40b` (`FillTo::SharedChunk`, `SpansL1`, `rw_sig` in `host.rs`, `host/card_steps.rs`, `host/cross.rs`): stripped back to `d63a5780` so Wave 4C-1 lands as a pure `victory-shader` commit without confounding `victory-gpu` CPU edits.
+- `VICTORY_LIST_SOFT_CCD=1` + `VICTORY_THIN_THREADS=10` (verified from `opt05-softccd-bar` log): regressed FPS (`28.76`, min `17.1`, `cpu_submit 23.9 ms`, `refreshes 11.35 ms`) by stealing CCD0 V-Cache cores from title threads; kept disabled.
+
+### 2. Wave 4C-1 (`victory-shader`: Compact `BoolExpr` DAG, Coudert-Madre Care Minimization, Left-Associative BDD Prefix Sharing & `opt.rs` `select i1` / `Cmp` Passes)
+- **Root-cause diagnosis from 85-shader RTX 4090 D `cardmeter` census**:
+  - Profiling the top 85 unique GPU shaders (weighted by `cardmeter` ms/frame) revealed `413,725` console instructions expanding to `800,984` DXIL instructions (`1.94x`), with `120,248` `select` instructions — dominated by pure `i1` boolean ROBDD blowups (`28.7%` of top heavy material pixel shaders, `41.6%` of the top folded compute shader at `26,547` `i1` ops, `30.5%` of the top barrier-heavy compute shader, `21.6%` of sibling folded compute shaders).
+  - Three structural causes drove the explosion:
+    1. `structure.rs::Bools` materialized canonical fixed-order ROBDDs directly as DXIL even when the original boolean circuit (`s_and`/`s_or`/`s_not`/`s_xor`) had an exponentially smaller algebraic DAG (e.g., 18 atoms expanding to `560` `select i1` instructions in a single pixel block), and `Bools::given` only restricted single forced atoms rather than simplifying modulo multi-atom care sets.
+    2. `lower.rs::boolean` emitted right-associative ROBDD conjunction/disjunction chains (`a0 & (a1 & (... & tail))`), preventing `opt::REUSE` from CSE'ing shared prefixes (`a0 & !a1 & a2 & ...`) across multiple guards within and across dominated blocks (`13,677` distinct `and i1` pairs in one compute shader).
+    3. `opt.rs::learn` (`FACTS`), `bool_implies`, and `bool_disjoint` did not inspect `Op::Select` with constant `i1` arms (`!c & f`, `!c | t`) or constant-on-left integer comparisons (`icmp eq K, x`), and single-use `xor(cmp(p, x, y), true)` left trailing `xor i1` instructions.
+- **Implemented (`crates/victory-shader/src/structure.rs`, `emit/lower.rs`, `emit/bitcode/opt.rs`)**:
+  - `structure.rs`: added `VarSet` (128-bit inline / heap-overflow exact variable support bitset), acyclic `BoolExpr` arena (`Const | Atom | Not | And | Or | Xor | Ite`) attached to ROBDD nodes strictly when `expr_vars ⊆ bdd_vars` (preserving exact SSA dominance), `restrict_expr` constant-folding during `given`, and exact Coudert-Madre `simplify_care(f, c)` gated monotonically on `min_lowering_cost(cand) < cur_cost` with `support(r) ⊆ support(f)`.
+  - `emit/lower.rs`: upgraded `Lower::boolean` to emit the lower-cost representation between `best_expr` DAG and ROBDD (memoized via `expr_vals`), and flattened ROBDD conjunction/disjunction chains in `boolean_bdd` left-to-right (`And`/`Or` + 1-op left-associative `Select(va, false, acc)` / `Select(va, acc, true)`) so shared guard prefixes CSE across entire shaders via `opt::REUSE`.
+  - `emit/bitcode/opt.rs`: taught `learn`, `bool_implies`, and `bool_disjoint` about `Op::Select` constant `i1` arms and symmetric `Cmp(EQ, k, x)`; canonicalized integer `Cmp(const, var) -> Cmp(swap_pred(p), var, const)`; added `i1` `And`/`Or`/`Select` implication/disjointness folds and single-use `xor(cmp(p, x, y), true) -> cmp(opposite(p), x, y)`.
+  - Added Tier-1 unit tests: `compact_bool_expr_and_care_minimization_match_truth_table` (`crates/victory-shader/tests/unit/structure.rs`, exhaustive 4096-entry truth-table + care-minimization proof) and `bool_select_facts_cmp_canon_and_single_use_not_fold` (`crates/victory-shader/tests/unit/emit/bitcode/opt.rs`).
+
+### 3. Verification (`opt41-wave4c1-bools`, 1440p Native DLAA, HWRT ON, FG OFF)
+- **Offline 85-shader DXIL census & `dxil.dll` validation (`VICTORY_HOST_MAX_WAVE=32`)**:
+  - **85/85 translated & validated by `dxil.dll` (0 errors)**; full `preload` translated **25,790** shaders and warmed **5,293** pipelines (`0` failures, `0` crashes).
+  - Total DXIL instructions across top 85 GPU shaders: **`800,984 -> 741,707` (`-59,277`, `-7.40%`)**; `select`: **`120,248 -> 84,174` (`-36,074`, `-30.00%`)**; `arith`: **`336,621 -> 313,549` (`-23,072`, `-6.85%`)**; `68/85` shaders shrunk (`-25.8%` on top folded compute shader, `-19.6% to -25.0%` across all 5 heavy material pixel shaders, `-18.3%` on top barrier-heavy compute shader, `-874 to -1,379` instructions across every RT compute shader).
+- **Unit tests & static gates**:
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+  - `cargo test -p victory-shader --lib --locked`: **498/498 PASS** (including hardware RTX 4090 D `valu_tests`, `folded_tests`, `crosslane_tests`, `wave64_tests`, `ray_query_tests`, plus 2 new Wave 4C-1 unit tests).
+  - `cargo test -p victory-gpu --lib --locked -- card_steps cross`: **43/43 PASS**.
+  - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+- **Live RTX 4090 D Road Benchmarks (`opt41-wave4c1-bools`, `opt42-wave4c1-pure` vs matched dirty-VRAM `opt40b-w4b1` & clean-VRAM `opt24-stripe1024`)**:
+  - **GPU busy median (`opt41`)**: `24.30 ms` (`opt40b`) -> **`21.60 ms`** (`opt41`, **`-2.70 ms` / `-11.1%` GPU**; benchmark-window avg **`20.83 ms`**, beating even clean-VRAM `opt24`'s `22.80 ms` p50 / `22.99 ms` avg despite `1,626 MB` shared-VRAM spill from background desktop apps).
+  - **Pure Wave 4C-1 confirmation (`opt42-wave4c1-pure`, after stripping `opt40b`)**: `0` shader translations and `0` runtime pipeline builds (`loaded=5329, made=0`), `0` flicker (`1,503` unique frames, `canopy_max=0.0`, `ge10=0`, `1f=0`, `2f=0`). Total run FPS (`22.67`, `refreshes` spiking `20–38 ms`) was dominated by a physical-RAM paging cliff (`RAM REAL SYS 30.1–30.6 / 31.6 GB`, idle OS + background desktop holding `9.04 GB` RAM + `4.2 GB` VRAM so `VRAM budget = 19.7 GB` with `1.5 GB` shared-RAM spill); during non-paging intervals `gpu_busy_ms` dropped to `15.4–21.3 ms`.
+- **Dual Visual QA (`opt41-wave4c1-bools` & `opt42-wave4c1-pure` vs `baseline.mp4`)**:
+  - Full-clip motion-compensated scan: `opt41` `1,569` unique frames (`canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 0`); `opt42` `1,503` unique frames (`canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 0`).
+  - Parent storyboard + HUD inspection and independent `flash` Visual QA Reviewer (`opt41-wave4c1-bools.mp4`, storyboard, HUD crop) both confirmed **PASS** (100% parity on HUD, foliage, sky, RT reflections, shadows, lighting, and character; `opt41` recording retained off-repo).
+
+
 

@@ -52,11 +52,137 @@ pub enum Atom {
     Constant(u64),
 }
 
+/// Compact bitset of [`Bools`] atom variable indices (inline up to 128 atoms,
+/// heap-backed only for shaders with > 128 distinct lane-mask atoms).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VarSet {
+    Small([u64; 2]),
+    Many(Box<[u64]>),
+}
+
+impl VarSet {
+    const EMPTY: Self = Self::Small([0, 0]);
+
+    #[inline]
+    fn singleton(v: u32) -> Self {
+        let word = (v / 64) as usize;
+        let bit = 1u64 << (v % 64);
+        if word < 2 {
+            let mut w = [0u64; 2];
+            w[word] = bit;
+            Self::Small(w)
+        } else {
+            let mut w = vec![0u64; word + 1];
+            w[word] = bit;
+            Self::Many(w.into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    fn words(&self) -> &[u64] {
+        match self {
+            Self::Small(w) => w,
+            Self::Many(w) => w,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, v: u32) -> bool {
+        let word = (v / 64) as usize;
+        let bit = 1u64 << (v % 64);
+        self.words().get(word).is_some_and(|&w| w & bit != 0)
+    }
+
+    #[inline]
+    fn is_subset_of(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Small(a), Self::Small(b)) => (a[0] & !b[0]) == 0 && (a[1] & !b[1]) == 0,
+            _ => {
+                let (a, b) = (self.words(), other.words());
+                for (i, &wa) in a.iter().enumerate() {
+                    let wb = b.get(i).copied().unwrap_or(0);
+                    if (wa & !wb) != 0 {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    #[inline]
+    fn union(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Small(a), Self::Small(b)) => Self::Small([a[0] | b[0], a[1] | b[1]]),
+            _ => {
+                let (a, b) = (self.words(), other.words());
+                let n = a.len().max(b.len());
+                let mut out = vec![0u64; n];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let wa = a.get(i).copied().unwrap_or(0);
+                    let wb = b.get(i).copied().unwrap_or(0);
+                    *slot = wa | wb;
+                }
+                Self::Many(out.into_boxed_slice())
+            }
+        }
+    }
+
+    #[inline]
+    fn with(&self, v: u32) -> Self {
+        let word = (v / 64) as usize;
+        let bit = 1u64 << (v % 64);
+        match self {
+            Self::Small(w) if word < 2 => {
+                let mut out = *w;
+                out[word] |= bit;
+                Self::Small(out)
+            }
+            _ => {
+                let src = self.words();
+                let mut out = vec![0u64; src.len().max(word + 1)];
+                out[..src.len()].copy_from_slice(src);
+                out[word] |= bit;
+                Self::Many(out.into_boxed_slice())
+            }
+        }
+    }
+}
+
+/// Compact algebraic boolean circuit node stored alongside the canonical ROBDD
+/// in [`Bools`]. Always acyclic (children have strictly smaller IDs) and only
+/// attached to a [`Bool`] when its variable support is a subset of that
+/// [`Bool`]'s ROBDD support (preserving exact SSA dominance).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoolExpr {
+    Const(bool),
+    Atom(Atom),
+    Not(u32),
+    And(u32, u32),
+    Or(u32, u32),
+    Xor(u32, u32),
+    Ite(u32, u32, u32),
+}
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
+    /// Exact variable support of each ROBDD node (parallel to `nodes`).
+    bdd_vars: Vec<VarSet>,
+    /// Best known compact algebraic [`BoolExpr`] ID for each ROBDD node (parallel
+    /// to `nodes`), guaranteed semantically equal to the node and with
+    /// `expr_vars[id] ⊆ bdd_vars[node]`.
+    best_expr: Vec<Option<u32>>,
+    /// Compact boolean expression arena (`0 = Const(false)`, `1 = Const(true)`).
+    expr_nodes: Vec<BoolExpr>,
+    /// Exact variable support of each expression node (parallel to `expr_nodes`).
+    expr_vars: Vec<VarSet>,
+    /// Approximate gate count of each expression node (capped to avoid overflow).
+    expr_cost: Vec<u32>,
+    /// Atom variable index -> expression ID in `expr_nodes`.
+    atom_expr: Vec<u32>,
     unique: Map<(u32, Bool, Bool), Bool>,
     memo: Map<(Bool, Bool, Bool), Bool>,
     atoms: Vec<Atom>,
@@ -119,6 +245,12 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
+            bdd_vars: vec![VarSet::EMPTY, VarSet::EMPTY],
+            best_expr: vec![Some(0), Some(1)],
+            expr_nodes: vec![BoolExpr::Const(false), BoolExpr::Const(true)],
+            expr_vars: vec![VarSet::EMPTY, VarSet::EMPTY],
+            expr_cost: vec![0, 0],
+            atom_expr: Vec::new(),
             unique: Map::default(),
             memo: Map::default(),
             atoms: Vec::new(),
@@ -126,6 +258,134 @@ impl Bools {
             ids: Map::default(),
             overflow: false,
         }
+    }
+
+    /// Best compact algebraic expression ID for `b`, if one is known.
+    pub fn best_expr(&self, b: Bool) -> Option<u32> {
+        self.best_expr[b.0 as usize]
+    }
+
+    /// Expression node for an ID returned by [`Self::best_expr`].
+    pub fn expr(&self, id: u32) -> BoolExpr {
+        self.expr_nodes[id as usize]
+    }
+
+    /// Counts distinct non-terminal ROBDD nodes reachable from `b`, stopping
+    /// once `limit` is reached.
+    pub fn bdd_size_bounded(&self, b: Bool, limit: usize) -> usize {
+        if b == Bool::FALSE || b == Bool::TRUE {
+            return 0;
+        }
+        let mut seen: Map<Bool, ()> = Map::default();
+        let mut stack = vec![b];
+        while let Some(cur) = stack.pop() {
+            let (v, lo, hi) = self.nodes[cur.0 as usize];
+            if v == TERMINAL || seen.insert(cur, ()).is_some() {
+                continue;
+            }
+            if seen.len() >= limit {
+                return limit;
+            }
+            stack.push(lo);
+            stack.push(hi);
+        }
+        seen.len()
+    }
+
+    /// Counts distinct gate nodes (excluding `Const`/`Atom`) reachable from
+    /// expression `id`, stopping once `limit` is reached.
+    fn expr_size_bounded(&self, id: u32, limit: usize) -> usize {
+        let mut seen: Map<u32, ()> = Map::default();
+        let mut gates = 0usize;
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if seen.insert(cur, ()).is_some() {
+                continue;
+            }
+            match self.expr_nodes[cur as usize] {
+                BoolExpr::Const(_) | BoolExpr::Atom(_) => {}
+                BoolExpr::Not(a) => {
+                    gates += 1;
+                    if gates >= limit {
+                        return limit;
+                    }
+                    stack.push(a);
+                }
+                BoolExpr::And(a, b) | BoolExpr::Or(a, b) | BoolExpr::Xor(a, b) => {
+                    gates += 1;
+                    if gates >= limit {
+                        return limit;
+                    }
+                    stack.push(a);
+                    stack.push(b);
+                }
+                BoolExpr::Ite(c, t, f) => {
+                    gates += 1;
+                    if gates >= limit {
+                        return limit;
+                    }
+                    stack.push(c);
+                    stack.push(t);
+                    stack.push(f);
+                }
+            }
+        }
+        gates
+    }
+
+    fn min_lowering_cost(&self, b: Bool, limit: usize) -> usize {
+        let bdd = self.bdd_size_bounded(b, limit);
+        if bdd <= 2 {
+            return bdd;
+        }
+        match self.best_expr[b.0 as usize] {
+            Some(eid) => bdd.min(self.expr_size_bounded(eid, bdd)),
+            None => bdd,
+        }
+    }
+
+    fn push_expr(&mut self, node: BoolExpr, vars: VarSet, cost: u32) -> u32 {
+        let id = self.expr_nodes.len() as u32;
+        self.expr_nodes.push(node);
+        self.expr_vars.push(vars);
+        self.expr_cost.push(cost);
+        id
+    }
+
+    fn record_expr(&mut self, res: Bool, node: BoolExpr, vars: VarSet, cost: u32) {
+        if res == Bool::FALSE || res == Bool::TRUE {
+            return;
+        }
+        if !vars.is_subset_of(&self.bdd_vars[res.0 as usize]) {
+            return;
+        }
+        if let Some(old) = self.best_expr[res.0 as usize]
+            && cost >= self.expr_cost[old as usize]
+        {
+            return;
+        }
+        if self.expr_nodes.len() >= MAX_NODES {
+            return;
+        }
+        let id = self.push_expr(node, vars, cost);
+        self.best_expr[res.0 as usize] = Some(id);
+    }
+
+    fn attach_existing_expr(&mut self, res: Bool, eid: u32) {
+        if res == Bool::FALSE || res == Bool::TRUE {
+            return;
+        }
+        if !self.expr_vars[eid as usize].is_subset_of(&self.bdd_vars[res.0 as usize]) {
+            return;
+        }
+        if let Some(old) = self.best_expr[res.0 as usize] {
+            let new_sz = self.expr_size_bounded(eid, 64);
+            let old_sz = self.expr_size_bounded(old, 64);
+            if new_sz >= old_sz {
+                return;
+            }
+        }
+        self.best_expr[res.0 as usize] = Some(eid);
     }
 
     /// The atom tested at the top of `b` and the results when it is false
@@ -160,11 +420,21 @@ impl Bools {
 
     fn atom(&mut self, atom: Atom, born: usize) -> Bool {
         let v = *self.ids.entry(atom).or_insert_with(|| {
+            let vid = self.atoms.len() as u32;
             self.atoms.push(atom);
             self.born.push(born);
-            (self.atoms.len() - 1) as u32
+            let eid = self.expr_nodes.len() as u32;
+            self.expr_nodes.push(BoolExpr::Atom(atom));
+            self.expr_vars.push(VarSet::singleton(vid));
+            self.expr_cost.push(0);
+            self.atom_expr.push(eid);
+            vid
         });
-        self.mk(v, Bool::FALSE, Bool::TRUE)
+        let b = self.mk(v, Bool::FALSE, Bool::TRUE);
+        if b != Bool::FALSE && b != Bool::TRUE {
+            self.best_expr[b.0 as usize] = Some(self.atom_expr[v as usize]);
+        }
+        b
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
@@ -179,8 +449,13 @@ impl Bools {
             self.overflow = true;
             return Bool::FALSE;
         }
+        let vars = self.bdd_vars[lo.0 as usize]
+            .union(&self.bdd_vars[hi.0 as usize])
+            .with(v);
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
+        self.bdd_vars.push(vars);
+        self.best_expr.push(None);
         self.unique.insert((v, lo, hi), b);
         b
     }
@@ -209,7 +484,7 @@ impl Bools {
     /// Evaluates an if-then-else without making native recursion proportional
     /// to the ordered decision diagram's depth. Adapted from ghptc's
     /// trustno1-coder/VIctory-NVIDIA#1103, commit 1a35cb3.
-    fn ite(&mut self, mut f: Bool, mut g: Bool, mut h: Bool) -> Bool {
+    fn ite_bdd(&mut self, mut f: Bool, mut g: Bool, mut h: Bool) -> Bool {
         struct Branch {
             key: (Bool, Bool, Bool),
             variable: u32,
@@ -249,21 +524,102 @@ impl Bools {
         }
     }
 
+    fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        let res = self.ite_bdd(f, g, h);
+        if res != Bool::FALSE
+            && res != Bool::TRUE
+            && res != f
+            && res != g
+            && res != h
+            && let (Some(ef), Some(eg), Some(eh)) = (
+                self.best_expr[f.0 as usize],
+                self.best_expr[g.0 as usize],
+                self.best_expr[h.0 as usize],
+            )
+        {
+            let vars = self.expr_vars[ef as usize]
+                .union(&self.expr_vars[eg as usize])
+                .union(&self.expr_vars[eh as usize]);
+            let cost = self.expr_cost[ef as usize]
+                .saturating_add(self.expr_cost[eg as usize])
+                .saturating_add(self.expr_cost[eh as usize])
+                .saturating_add(1)
+                .min(1_000_000);
+            self.record_expr(res, BoolExpr::Ite(ef, eg, eh), vars, cost);
+        }
+        res
+    }
+
     fn and(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, b, Bool::FALSE)
+        let res = self.ite_bdd(a, b, Bool::FALSE);
+        if res != Bool::FALSE
+            && res != Bool::TRUE
+            && res != a
+            && res != b
+            && let (Some(ea), Some(eb)) = (self.best_expr[a.0 as usize], self.best_expr[b.0 as usize])
+        {
+            let vars = self.expr_vars[ea as usize].union(&self.expr_vars[eb as usize]);
+            let cost = self.expr_cost[ea as usize]
+                .saturating_add(self.expr_cost[eb as usize])
+                .saturating_add(1)
+                .min(1_000_000);
+            self.record_expr(res, BoolExpr::And(ea, eb), vars, cost);
+        }
+        res
     }
 
     fn or(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, Bool::TRUE, b)
+        let res = self.ite_bdd(a, Bool::TRUE, b);
+        if res != Bool::FALSE
+            && res != Bool::TRUE
+            && res != a
+            && res != b
+            && let (Some(ea), Some(eb)) = (self.best_expr[a.0 as usize], self.best_expr[b.0 as usize])
+        {
+            let vars = self.expr_vars[ea as usize].union(&self.expr_vars[eb as usize]);
+            let cost = self.expr_cost[ea as usize]
+                .saturating_add(self.expr_cost[eb as usize])
+                .saturating_add(1)
+                .min(1_000_000);
+            self.record_expr(res, BoolExpr::Or(ea, eb), vars, cost);
+        }
+        res
     }
 
     fn not(&mut self, a: Bool) -> Bool {
-        self.ite(a, Bool::FALSE, Bool::TRUE)
+        let res = self.ite_bdd(a, Bool::FALSE, Bool::TRUE);
+        if res != Bool::FALSE
+            && res != Bool::TRUE
+            && let Some(ea) = self.best_expr[a.0 as usize]
+        {
+            if let BoolExpr::Not(inner) = self.expr_nodes[ea as usize] {
+                self.attach_existing_expr(res, inner);
+            } else {
+                let vars = self.expr_vars[ea as usize].clone();
+                let cost = self.expr_cost[ea as usize].saturating_add(1).min(1_000_000);
+                self.record_expr(res, BoolExpr::Not(ea), vars, cost);
+            }
+        }
+        res
     }
 
     fn xor(&mut self, a: Bool, b: Bool) -> Bool {
-        let nb = self.not(b);
-        self.ite(a, nb, b)
+        let nb = self.ite_bdd(b, Bool::FALSE, Bool::TRUE);
+        let res = self.ite_bdd(a, nb, b);
+        if res != Bool::FALSE
+            && res != Bool::TRUE
+            && res != a
+            && res != b
+            && let (Some(ea), Some(eb)) = (self.best_expr[a.0 as usize], self.best_expr[b.0 as usize])
+        {
+            let vars = self.expr_vars[ea as usize].union(&self.expr_vars[eb as usize]);
+            let cost = self.expr_cost[ea as usize]
+                .saturating_add(self.expr_cost[eb as usize])
+                .saturating_add(1)
+                .min(1_000_000);
+            self.record_expr(res, BoolExpr::Xor(ea, eb), vars, cost);
+        }
+        res
     }
 
     /// Whether some lane can satisfy every `(b, holds)` of `all` at once:
@@ -477,8 +833,8 @@ impl Bools {
     }
 
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+        let nb = self.ite_bdd(b, Bool::FALSE, Bool::TRUE);
+        self.ite_bdd(a, nb, Bool::FALSE) == Bool::FALSE
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
@@ -494,7 +850,7 @@ impl Bools {
         let lo = self.forget(lo, from, memo);
         let hi = self.forget(hi, from, memo);
         let r = if self.born[v as usize] >= from {
-            self.or(lo, hi)
+            self.ite_bdd(lo, Bool::TRUE, hi)
         } else {
             self.mk(v, lo, hi)
         };
@@ -520,15 +876,226 @@ impl Bools {
         r
     }
 
-    /// `b` with each atom that `known` decides replaced by its value.
+    /// Substitutes `atom_v = value` throughout expression DAG `eid`, folding
+    /// constants so restricted expressions stay strictly smaller. Returns `None`
+    /// if the node budget is exhausted.
+    fn restrict_expr(
+        &mut self,
+        eid: u32,
+        v: u32,
+        target: Atom,
+        value: bool,
+        memo: &mut Map<u32, u32>,
+        budget: &mut usize,
+    ) -> Option<u32> {
+        if !self.expr_vars[eid as usize].contains(v) {
+            return Some(eid);
+        }
+        if let Some(&r) = memo.get(&eid) {
+            return Some(r);
+        }
+        if *budget == 0 || self.expr_nodes.len() >= MAX_NODES {
+            return None;
+        }
+        *budget -= 1;
+        let out = match self.expr_nodes[eid as usize] {
+            BoolExpr::Const(_) => eid,
+            BoolExpr::Atom(a) => {
+                if a == target {
+                    u32::from(value)
+                } else {
+                    eid
+                }
+            }
+            BoolExpr::Not(a) => {
+                let na = self.restrict_expr(a, v, target, value, memo, budget)?;
+                match na {
+                    0 => 1,
+                    1 => 0,
+                    _ => {
+                        if let BoolExpr::Not(inner) = self.expr_nodes[na as usize] {
+                            inner
+                        } else {
+                            let vars = self.expr_vars[na as usize].clone();
+                            let cost = self.expr_cost[na as usize].saturating_add(1).min(1_000_000);
+                            self.push_expr(BoolExpr::Not(na), vars, cost)
+                        }
+                    }
+                }
+            }
+            BoolExpr::And(a, b) => {
+                let na = self.restrict_expr(a, v, target, value, memo, budget)?;
+                let nb = self.restrict_expr(b, v, target, value, memo, budget)?;
+                if na == 0 || nb == 0 {
+                    0
+                } else if na == 1 {
+                    nb
+                } else if nb == 1 || na == nb {
+                    na
+                } else {
+                    let vars = self.expr_vars[na as usize].union(&self.expr_vars[nb as usize]);
+                    let cost = self.expr_cost[na as usize]
+                        .saturating_add(self.expr_cost[nb as usize])
+                        .saturating_add(1)
+                        .min(1_000_000);
+                    self.push_expr(BoolExpr::And(na, nb), vars, cost)
+                }
+            }
+            BoolExpr::Or(a, b) => {
+                let na = self.restrict_expr(a, v, target, value, memo, budget)?;
+                let nb = self.restrict_expr(b, v, target, value, memo, budget)?;
+                if na == 1 || nb == 1 {
+                    1
+                } else if na == 0 {
+                    nb
+                } else if nb == 0 || na == nb {
+                    na
+                } else {
+                    let vars = self.expr_vars[na as usize].union(&self.expr_vars[nb as usize]);
+                    let cost = self.expr_cost[na as usize]
+                        .saturating_add(self.expr_cost[nb as usize])
+                        .saturating_add(1)
+                        .min(1_000_000);
+                    self.push_expr(BoolExpr::Or(na, nb), vars, cost)
+                }
+            }
+            BoolExpr::Xor(a, b) => {
+                let na = self.restrict_expr(a, v, target, value, memo, budget)?;
+                let nb = self.restrict_expr(b, v, target, value, memo, budget)?;
+                if na == nb {
+                    0
+                } else if na == 0 {
+                    nb
+                } else if nb == 0 {
+                    na
+                } else if na == 1 {
+                    let vars = self.expr_vars[nb as usize].clone();
+                    let cost = self.expr_cost[nb as usize].saturating_add(1).min(1_000_000);
+                    self.push_expr(BoolExpr::Not(nb), vars, cost)
+                } else if nb == 1 {
+                    let vars = self.expr_vars[na as usize].clone();
+                    let cost = self.expr_cost[na as usize].saturating_add(1).min(1_000_000);
+                    self.push_expr(BoolExpr::Not(na), vars, cost)
+                } else {
+                    let vars = self.expr_vars[na as usize].union(&self.expr_vars[nb as usize]);
+                    let cost = self.expr_cost[na as usize]
+                        .saturating_add(self.expr_cost[nb as usize])
+                        .saturating_add(1)
+                        .min(1_000_000);
+                    self.push_expr(BoolExpr::Xor(na, nb), vars, cost)
+                }
+            }
+            BoolExpr::Ite(c, t, f) => {
+                let nc = self.restrict_expr(c, v, target, value, memo, budget)?;
+                let nt = self.restrict_expr(t, v, target, value, memo, budget)?;
+                let nf = self.restrict_expr(f, v, target, value, memo, budget)?;
+                if nc == 1 || nt == nf {
+                    nt
+                } else if nc == 0 {
+                    nf
+                } else {
+                    let vars = self.expr_vars[nc as usize]
+                        .union(&self.expr_vars[nt as usize])
+                        .union(&self.expr_vars[nf as usize]);
+                    let cost = self.expr_cost[nc as usize]
+                        .saturating_add(self.expr_cost[nt as usize])
+                        .saturating_add(self.expr_cost[nf as usize])
+                        .saturating_add(1)
+                        .min(1_000_000);
+                    self.push_expr(BoolExpr::Ite(nc, nt, nf), vars, cost)
+                }
+            }
+        };
+        memo.insert(eid, out);
+        Some(out)
+    }
+
+    /// Exact Coudert-Madre BDD `restrict` (`f` simplified modulo care set `c`):
+    /// returns `r` such that `(r & c) == (f & c)` and `support(r) ⊆ support(f)`.
+    fn simplify_care(
+        &mut self,
+        f: Bool,
+        c: Bool,
+        memo: &mut Map<(Bool, Bool), Bool>,
+        budget: &mut usize,
+    ) -> Bool {
+        if f == Bool::FALSE || f == Bool::TRUE || c == Bool::TRUE || c == Bool::FALSE || self.overflow {
+            return f;
+        }
+        if f == c {
+            return Bool::TRUE;
+        }
+        if let Some(&r) = memo.get(&(f, c)) {
+            return r;
+        }
+        if *budget == 0 {
+            return f;
+        }
+        *budget -= 1;
+        let (fv, f0, f1) = self.nodes[f.0 as usize];
+        let (cv, c0, c1) = self.nodes[c.0 as usize];
+        let r = if cv < fv {
+            let c_any = self.ite_bdd(c0, Bool::TRUE, c1);
+            if self.overflow {
+                return f;
+            }
+            self.simplify_care(f, c_any, memo, budget)
+        } else {
+            let (nc0, nc1) = if cv == fv { (c0, c1) } else { (c, c) };
+            if nc0 == Bool::FALSE {
+                self.simplify_care(f1, nc1, memo, budget)
+            } else if nc1 == Bool::FALSE {
+                self.simplify_care(f0, nc0, memo, budget)
+            } else {
+                let lo = self.simplify_care(f0, nc0, memo, budget);
+                let hi = self.simplify_care(f1, nc1, memo, budget);
+                self.mk(fv, lo, hi)
+            }
+        };
+        memo.insert((f, c), r);
+        r
+    }
+
+    /// `b` with each atom that `known` decides replaced by its value, plus
+    /// Coudert-Madre care-set minimization whenever it strictly reduces the
+    /// lowering gate count while preserving `support(result) ⊆ support(b)`.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
-            if self.implies(known, x) {
-                b = self.restrict(b, v, true, &mut Map::default());
+            let nx = self.ite_bdd(x, Bool::FALSE, Bool::TRUE);
+            let forced = if self.implies(known, x) {
+                Some(true)
             } else if self.implies(known, nx) {
-                b = self.restrict(b, v, false, &mut Map::default());
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(val) = forced {
+                let prev_expr = self.best_expr[b.0 as usize];
+                let next = self.restrict(b, v, val, &mut Map::default());
+                if let Some(eid) = prev_expr {
+                    let target = self.atoms[v as usize];
+                    let mut budget = 1024usize;
+                    if let Some(re) = self.restrict_expr(eid, v, target, val, &mut Map::default(), &mut budget) {
+                        self.attach_existing_expr(next, re);
+                    }
+                }
+                b = next;
+            }
+        }
+        if b != Bool::FALSE
+            && b != Bool::TRUE
+            && known != Bool::FALSE
+            && known != Bool::TRUE
+            && !self.overflow
+        {
+            let cur_cost = self.min_lowering_cost(b, 512);
+            if cur_cost >= 2 {
+                let mut budget = 4096usize;
+                let cand = self.simplify_care(b, known, &mut Map::default(), &mut budget);
+                if !self.overflow && cand != b && self.min_lowering_cost(cand, cur_cost) < cur_cost {
+                    b = cand;
+                }
             }
         }
         b

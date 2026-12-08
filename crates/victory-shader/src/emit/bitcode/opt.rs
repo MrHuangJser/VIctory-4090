@@ -600,6 +600,26 @@ impl Module {
                 };
                 self.learn(x, holds != (k != 0), facts, learned, depth - 1);
             }
+            // `select i1` with constant arms encodes `!c & f`, `c & t`, `c | f`, `!c | t`.
+            Op::Select(c, t, f) => {
+                let kt = self.int_k(t).map(|k| k.1);
+                let kf = self.int_k(f).map(|k| k.1);
+                if holds {
+                    if kt == Some(0) {
+                        self.learn(c, false, facts, learned, depth - 1);
+                        self.learn(f, true, facts, learned, depth - 1);
+                    } else if kf == Some(0) {
+                        self.learn(c, true, facts, learned, depth - 1);
+                        self.learn(t, true, facts, learned, depth - 1);
+                    }
+                } else if kt == Some(1) {
+                    self.learn(c, false, facts, learned, depth - 1);
+                    self.learn(f, false, facts, learned, depth - 1);
+                } else if kf == Some(1) {
+                    self.learn(c, true, facts, learned, depth - 1);
+                    self.learn(t, false, facts, learned, depth - 1);
+                }
+            }
             // The opposite comparison of the same operands.
             Op::Cmp(p, a, b) => {
                 let key = (opposite(p), a, b);
@@ -2735,17 +2755,35 @@ impl Module {
         if depth == 0 {
             return false;
         }
-        if let V::Inst(ai) = a
-            && let Op::Bin(Bin::And, x, y) = self.insts[ai as usize].op
-            && (self.bool_implies(x, b, depth - 1) || self.bool_implies(y, b, depth - 1))
-        {
-            return true;
+        if let V::Inst(ai) = a {
+            match self.insts[ai as usize].op {
+                Op::Bin(Bin::And, x, y)
+                    if self.bool_implies(x, b, depth - 1) || self.bool_implies(y, b, depth - 1) =>
+                {
+                    return true;
+                }
+                Op::Select(_, t, f)
+                    if self.int_k(t).map(|k| k.1) == Some(0) && self.bool_implies(f, b, depth - 1) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
         }
-        if let V::Inst(bi) = b
-            && let Op::Bin(Bin::Or, x, y) = self.insts[bi as usize].op
-            && (self.bool_implies(a, x, depth - 1) || self.bool_implies(a, y, depth - 1))
-        {
-            return true;
+        if let V::Inst(bi) = b {
+            match self.insts[bi as usize].op {
+                Op::Bin(Bin::Or, x, y)
+                    if self.bool_implies(a, x, depth - 1) || self.bool_implies(a, y, depth - 1) =>
+                {
+                    return true;
+                }
+                Op::Select(_, t, f)
+                    if self.int_k(f).map(|k| k.1) == Some(1) && self.bool_implies(a, t, depth - 1) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
         }
         false
     }
@@ -2758,17 +2796,37 @@ impl Module {
         if depth == 0 {
             return false;
         }
-        if let V::Inst(ai) = a
-            && let Op::Bin(Bin::And, x, y) = self.insts[ai as usize].op
-            && (self.bool_disjoint(x, b, depth - 1) || self.bool_disjoint(y, b, depth - 1))
-        {
-            return true;
+        if let V::Inst(ai) = a {
+            match self.insts[ai as usize].op {
+                Op::Bin(Bin::And, x, y)
+                    if self.bool_disjoint(x, b, depth - 1) || self.bool_disjoint(y, b, depth - 1) =>
+                {
+                    return true;
+                }
+                Op::Select(c, t, f)
+                    if self.int_k(t).map(|k| k.1) == Some(0)
+                        && (self.bool_implies(b, c, depth - 1) || self.bool_disjoint(f, b, depth - 1)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
         }
-        if let V::Inst(bi) = b
-            && let Op::Bin(Bin::And, x, y) = self.insts[bi as usize].op
-            && (self.bool_disjoint(a, x, depth - 1) || self.bool_disjoint(a, y, depth - 1))
-        {
-            return true;
+        if let V::Inst(bi) = b {
+            match self.insts[bi as usize].op {
+                Op::Bin(Bin::And, x, y)
+                    if self.bool_disjoint(a, x, depth - 1) || self.bool_disjoint(a, y, depth - 1) =>
+                {
+                    return true;
+                }
+                Op::Select(c, t, f)
+                    if self.int_k(t).map(|k| k.1) == Some(0)
+                        && (self.bool_implies(a, c, depth - 1) || self.bool_disjoint(a, f, depth - 1)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
         }
         // Complementary integer comparisons on the same operands (e.g. `x == k1` vs
         // `x == k2` with `k1 != k2`, or `x < y` vs `x >= y`).
@@ -2777,10 +2835,20 @@ impl Module {
                 (&self.insts[ai as usize].op, &self.insts[bi as usize].op)
         {
             let (pa, a1, a2, pb, b1, b2) = (*pa, *a1, *a2, *pb, *b1, *b2);
-            if pa == pred::EQ
-                && pb == pred::EQ
-                && a1 == b1
-                && let (Some((_, ka)), Some((_, kb))) = (self.int_k(a2), self.int_k(b2))
+            let eq_var_const = |p: u8, x: V, y: V| -> Option<(V, u64)> {
+                if p != pred::EQ {
+                    return None;
+                }
+                if let Some((_, k)) = self.int_k(y) {
+                    Some((x, k))
+                } else if let Some((_, k)) = self.int_k(x) {
+                    Some((y, k))
+                } else {
+                    None
+                }
+            };
+            if let (Some((va, ka)), Some((vb, kb))) = (eq_var_const(pa, a1, a2), eq_var_const(pb, b1, b2))
+                && va == vb
                 && ka != kb
             {
                 return true;
@@ -2996,6 +3064,51 @@ impl Module {
                         _ => {}
                     }
                 }
+                // Single-use `xor(cmp(p, x, y), true)` -> `cmp(opposite(p), x, y)`
+                // (bit-exact across all integer predicates `32..=41` and all IEEE float
+                // predicates `0..=15` including NaN, eliminating the trailing `xor i1`).
+                if bits == 1 && op == Bin::Xor {
+                    let inner_v = match (ka, kb) {
+                        (None, Some(1)) => Some(a),
+                        (Some(1), None) => Some(b),
+                        _ => None,
+                    };
+                    if let Some(V::Inst(ci)) = inner_v
+                        && uses.get(ci as usize).copied().unwrap_or(0) == 1
+                        && let Op::Cmp(p, x, y) = self.insts[ci as usize].op
+                        && (p <= pred::TRUE || (pred::EQ..=pred::SLE).contains(&p))
+                    {
+                        self.insts[i as usize].op = Op::Cmp(opposite(p), x, y);
+                        *changed = true;
+                        return self.simplify(i, fprops, uses, zsign, changed);
+                    }
+                }
+                // `and(a, b)` / `or(a, b)` on `i1`: implication & disjointness folding
+                // (`a & b -> a` when `a => b`, `a & b -> false` when disjoint, `a | b -> b` when `a => b`).
+                if bits == 1 {
+                    match op {
+                        Bin::And => {
+                            if self.bool_implies(a, b, 3) {
+                                return Some(a);
+                            }
+                            if self.bool_implies(b, a, 3) {
+                                return Some(b);
+                            }
+                            if self.bool_disjoint(a, b, 3) {
+                                return Some(self.bool(false));
+                            }
+                        }
+                        Bin::Or => {
+                            if self.bool_implies(a, b, 3) {
+                                return Some(b);
+                            }
+                            if self.bool_implies(b, a, 3) {
+                                return Some(a);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 // Associative constant re-folding: `(x op k1) op k2 -> x op (k1 op k2)`
                 // (folds `xor(xor(c, true), true) -> c`, stacked masks, stacked offsets).
                 if matches!(op, Bin::Add | Bin::And | Bin::Or | Bin::Xor) {
@@ -3091,9 +3204,17 @@ impl Module {
                 };
                 Some(self.bool(holds))
             }
-            Op::Cmp(p, a, b) => {
+            Op::Cmp(mut p, mut a, mut b) => {
                 if !(pred::EQ..=pred::SLE).contains(&p) {
                     return None;
+                }
+                // Canonicalize integer `cmp(const, var)` -> `cmp(swap_pred(p), var, const)`
+                // so constant-on-right rules and CSE match uniformly.
+                if self.int_k(a).is_some() && self.int_k(b).is_none() {
+                    p = swap_pred(p);
+                    std::mem::swap(&mut a, &mut b);
+                    self.insts[i as usize].op = Op::Cmp(p, a, b);
+                    *changed = true;
                 }
                 let holds = |x: u64, y: u64, bits: u32| {
                     let (sx, sy) = (signed(bits, x), signed(bits, y));
@@ -3394,6 +3515,17 @@ impl Module {
                         self.insts[i as usize].op = Op::Bin(Bin::And, c, t);
                         *changed = true;
                         return self.simplify(i, fprops, uses, zsign, changed);
+                    }
+                    if kt == Some(0) {
+                        if f == c || self.bool_implies(f, c, 3) {
+                            return Some(self.bool(false));
+                        }
+                        if self.bool_disjoint(c, f, 3) {
+                            return Some(f);
+                        }
+                    }
+                    if kf == Some(1) && (t == c || self.bool_implies(c, t, 3)) {
+                        return Some(self.bool(true));
                     }
                 }
                 if inner {

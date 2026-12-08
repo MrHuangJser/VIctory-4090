@@ -19,7 +19,7 @@ use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, BoolExpr, LaneExit, Structured};
 
 #[path = "descriptor_data.rs"]
 mod descriptor_data;
@@ -327,6 +327,7 @@ struct Lower<'a> {
     block: Vec<Option<usize>>,
     cur: usize,
     bools: HashMap<(usize, Bool), V>,
+    expr_vals: HashMap<(usize, u32), V>,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
@@ -1671,6 +1672,7 @@ impl<'a> Lower<'a> {
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
+            expr_vals: HashMap::new(),
             lane_bits: HashMap::new(),
             phi_at,
             mask_phis: HashMap::new(),
@@ -4564,6 +4566,121 @@ impl<'a> Lower<'a> {
 
     // ---- lane booleans ----
 
+    fn count_bdd_uncached(&self, b: Bool, at: usize, limit: usize) -> usize {
+        if b == Bool::TRUE || b == Bool::FALSE || self.bools.contains_key(&(at, b)) {
+            return 0;
+        }
+        let mut seen: HashSet<Bool> = HashSet::new();
+        let mut ops = 0usize;
+        let mut stack = vec![b];
+        while let Some(cur) = stack.pop() {
+            if cur == Bool::TRUE
+                || cur == Bool::FALSE
+                || self.bools.contains_key(&(at, cur))
+                || !seen.insert(cur)
+            {
+                continue;
+            }
+            let Some((_, lo, hi)) = self.x.st.bools.node(cur) else {
+                continue;
+            };
+            if lo == Bool::FALSE && hi == Bool::TRUE {
+                continue;
+            }
+            ops += 1;
+            if ops >= limit {
+                return limit;
+            }
+            if lo != Bool::FALSE && lo != Bool::TRUE {
+                stack.push(lo);
+            }
+            if hi != Bool::FALSE && hi != Bool::TRUE {
+                stack.push(hi);
+            }
+        }
+        ops
+    }
+
+    fn count_expr_uncached(&self, eid: u32, at: usize, limit: usize) -> usize {
+        if self.expr_vals.contains_key(&(at, eid)) {
+            return 0;
+        }
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut ops = 0usize;
+        let mut stack = vec![eid];
+        while let Some(cur) = stack.pop() {
+            if self.expr_vals.contains_key(&(at, cur)) || !seen.insert(cur) {
+                continue;
+            }
+            match self.x.st.bools.expr(cur) {
+                BoolExpr::Const(_) | BoolExpr::Atom(_) => {}
+                BoolExpr::Not(a) => {
+                    ops += 1;
+                    if ops >= limit {
+                        return limit;
+                    }
+                    stack.push(a);
+                }
+                BoolExpr::And(a, b) | BoolExpr::Or(a, b) | BoolExpr::Xor(a, b) => {
+                    ops += 1;
+                    if ops >= limit {
+                        return limit;
+                    }
+                    stack.push(a);
+                    stack.push(b);
+                }
+                BoolExpr::Ite(c, t, f) => {
+                    ops += 1;
+                    if ops >= limit {
+                        return limit;
+                    }
+                    stack.push(c);
+                    stack.push(t);
+                    stack.push(f);
+                }
+            }
+        }
+        ops
+    }
+
+    fn lower_bool_expr(&mut self, eid: u32, at: usize) -> Result<V, Why> {
+        if let Some(&v) = self.expr_vals.get(&(at, eid)) {
+            return Ok(v);
+        }
+        let v = match self.x.st.bools.expr(eid) {
+            BoolExpr::Const(k) => self.s.m.bool(k),
+            BoolExpr::Atom(atom) => self.atom(atom, at)?,
+            BoolExpr::Not(a) => {
+                let va = self.lower_bool_expr(a, at)?;
+                let t = self.s.m.bool(true);
+                self.s.m.bin(at, Bin::Xor, va, t)
+            }
+            BoolExpr::And(a, b) => {
+                let va = self.lower_bool_expr(a, at)?;
+                let vb = self.lower_bool_expr(b, at)?;
+                self.s.m.bin(at, Bin::And, va, vb)
+            }
+            BoolExpr::Or(a, b) => {
+                let va = self.lower_bool_expr(a, at)?;
+                let vb = self.lower_bool_expr(b, at)?;
+                self.s.m.bin(at, Bin::Or, va, vb)
+            }
+            BoolExpr::Xor(a, b) => {
+                let va = self.lower_bool_expr(a, at)?;
+                let vb = self.lower_bool_expr(b, at)?;
+                self.s.m.bin(at, Bin::Xor, va, vb)
+            }
+            BoolExpr::Ite(c, t, f) => {
+                let vc = self.lower_bool_expr(c, at)?;
+                let vt = self.lower_bool_expr(t, at)?;
+                let vf = self.lower_bool_expr(f, at)?;
+                self.s.m.select(at, vc, vt, vf)
+            }
+        };
+        self.expr_vals.insert((at, eid), v);
+        Ok(v)
+    }
+
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
@@ -4571,22 +4688,135 @@ impl<'a> Lower<'a> {
         if let Some(&v) = self.bools.get(&(at, b)) {
             return Ok(v);
         }
-        let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
-        let a = self.atom(atom, at)?;
+        if let Some(eid) = self.x.st.bools.best_expr(b) {
+            let bdd_ops = self.count_bdd_uncached(b, at, 1024);
+            if bdd_ops > 2 {
+                let expr_ops = self.count_expr_uncached(eid, at, bdd_ops);
+                if expr_ops < bdd_ops {
+                    let v = self.lower_bool_expr(eid, at)?;
+                    self.bools.insert((at, b), v);
+                    return Ok(v);
+                }
+            }
+        }
+        self.boolean_bdd(b, at)
+    }
+
+    fn boolean_bdd(&mut self, b: Bool, at: usize) -> Result<V, Why> {
+        if b == Bool::TRUE || b == Bool::FALSE {
+            return Ok(self.s.m.bool(b == Bool::TRUE));
+        }
+        if let Some(&v) = self.bools.get(&(at, b)) {
+            return Ok(v);
+        }
+        // Flatten right-associative ROBDD conjunction chains (`a0 & !a1 & a2 & ... & tail`)
+        // and disjunction chains (`a0 | !a1 | a2 | ... | tail`) into left-associative
+        // prefix chains so shared prefixes (`a0 & !a1 & a2`) CSE across every guard
+        // in the block and across dominated blocks via `opt::REUSE`.
+        let (atom0, lo0, hi0) = self.x.st.bools.node(b).expect("not a constant");
+        if (lo0 == Bool::FALSE && hi0 != Bool::TRUE) || (hi0 == Bool::FALSE && lo0 != Bool::TRUE) {
+            let mut terms: Vec<(Atom, bool)> = Vec::new();
+            let mut cur = b;
+            while let Some((atom, lo, hi)) = self.x.st.bools.node(cur) {
+                if lo == Bool::FALSE && hi == Bool::TRUE {
+                    terms.push((atom, true));
+                    cur = Bool::TRUE;
+                    break;
+                } else if lo == Bool::TRUE && hi == Bool::FALSE {
+                    terms.push((atom, false));
+                    cur = Bool::TRUE;
+                    break;
+                } else if lo == Bool::FALSE {
+                    terms.push((atom, true));
+                    cur = hi;
+                } else if hi == Bool::FALSE {
+                    terms.push((atom, false));
+                    cur = lo;
+                } else {
+                    break;
+                }
+            }
+            let mut acc = {
+                let (a0, pos0) = terms[0];
+                let v0 = self.atom(a0, at)?;
+                if pos0 {
+                    v0
+                } else {
+                    let t = self.s.m.bool(true);
+                    self.s.m.bin(at, Bin::Xor, v0, t)
+                }
+            };
+            for &(atom, pos) in &terms[1..] {
+                let va = self.atom(atom, at)?;
+                acc = if pos {
+                    self.s.m.bin(at, Bin::And, acc, va)
+                } else {
+                    let f = self.s.m.bool(false);
+                    self.s.m.select(at, va, f, acc)
+                };
+            }
+            if cur != Bool::TRUE {
+                let tail = self.boolean(cur, at)?;
+                acc = self.s.m.bin(at, Bin::And, acc, tail);
+            }
+            self.bools.insert((at, b), acc);
+            return Ok(acc);
+        }
+        if (hi0 == Bool::TRUE && lo0 != Bool::FALSE) || (lo0 == Bool::TRUE && hi0 != Bool::FALSE) {
+            let mut terms: Vec<(Atom, bool)> = Vec::new();
+            let mut cur = b;
+            while let Some((atom, lo, hi)) = self.x.st.bools.node(cur) {
+                if lo == Bool::FALSE && hi == Bool::TRUE {
+                    terms.push((atom, true));
+                    cur = Bool::FALSE;
+                    break;
+                } else if lo == Bool::TRUE && hi == Bool::FALSE {
+                    terms.push((atom, false));
+                    cur = Bool::FALSE;
+                    break;
+                } else if hi == Bool::TRUE {
+                    terms.push((atom, true));
+                    cur = lo;
+                } else if lo == Bool::TRUE {
+                    terms.push((atom, false));
+                    cur = hi;
+                } else {
+                    break;
+                }
+            }
+            let mut acc = {
+                let (a0, pos0) = terms[0];
+                let v0 = self.atom(a0, at)?;
+                if pos0 {
+                    v0
+                } else {
+                    let t = self.s.m.bool(true);
+                    self.s.m.bin(at, Bin::Xor, v0, t)
+                }
+            };
+            for &(atom, pos) in &terms[1..] {
+                let va = self.atom(atom, at)?;
+                acc = if pos {
+                    self.s.m.bin(at, Bin::Or, acc, va)
+                } else {
+                    let t = self.s.m.bool(true);
+                    self.s.m.select(at, va, acc, t)
+                };
+            }
+            if cur != Bool::FALSE {
+                let tail = self.boolean(cur, at)?;
+                acc = self.s.m.bin(at, Bin::Or, acc, tail);
+            }
+            self.bools.insert((at, b), acc);
+            return Ok(acc);
+        }
+        let a = self.atom(atom0, at)?;
         let m = &mut self.s.m;
-        let v = match (lo, hi) {
+        let v = match (lo0, hi0) {
             (Bool::FALSE, Bool::TRUE) => a,
             (Bool::TRUE, Bool::FALSE) => {
                 let t = m.bool(true);
                 m.bin(at, Bin::Xor, a, t)
-            }
-            (Bool::FALSE, h) => {
-                let h = self.boolean(h, at)?;
-                self.s.m.bin(at, Bin::And, a, h)
-            }
-            (l, Bool::TRUE) => {
-                let l = self.boolean(l, at)?;
-                self.s.m.bin(at, Bin::Or, a, l)
             }
             (l, h) => {
                 let l = self.boolean(l, at)?;
