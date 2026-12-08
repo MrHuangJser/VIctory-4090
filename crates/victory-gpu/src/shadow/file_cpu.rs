@@ -439,9 +439,14 @@ impl View {
             if let Some(prev) = guard.remove_key((self.id, key), &self.cache.cached_bytes) {
                 expired.push(prev);
             }
+            // Only enforce the per-shard target for spans that fit within a
+            // single shard (`win_size <= shard_target`); an oversize multi-chunk
+            // span (`> shard_target`, e.g. >96 MiB) must not wipe every other
+            // cached entry in its shard while global `cached_bytes` is still
+            // well under `self.limit`.
             while !guard.entries.is_empty()
-                && (guard.bytes + win_size > shard_target
-                    || self.cache.cached_bytes.load(Relaxed) + win_size > self.limit)
+                && (self.cache.cached_bytes.load(Relaxed) + win_size > self.limit
+                    || (win_size <= shard_target && guard.bytes + win_size > shard_target))
             {
                 let Some(lease) = guard.evict_oldest(None, &self.cache.cached_bytes) else {
                     break;

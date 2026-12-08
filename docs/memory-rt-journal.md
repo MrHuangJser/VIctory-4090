@@ -2476,3 +2476,21 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
 - **Live manual verification**: confirmed in-game phone photo capture and gallery preview now render the actual scene cleanly instead of solid black, with `0` extra `texback` read-backs during world load or normal gameplay.
 - **Full CI gates**: `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --locked`, `cargo test -p victory-gpu --features diagnostics --locked`, and `cargo xtask policy` verified before commit & push.
 
+---
+
+## 2026-12-08 — Wave 4A: `file_cpu` Oversize-Span Shard-Wipe Guard & `SCATTER_MULTI` Live A/B
+
+### 1. Root-Cause Findings & Controlled A/B
+- **`file_cpu` premature shard eviction (`crates/victory-gpu/src/shadow/file_cpu.rs`)**:
+  - Under the `1,536 MiB` (`16`-shard -> `96 MiB/shard`) CPU view cache budget, `try_evict_shard` previously triggered `guard.bytes + win_size > shard_target` even when `win_size > shard_target`, causing a single oversize (`> 96 MiB`) shadow window to wipe every cached sibling entry in that shard even while global `cached_bytes <= self.limit` (leading to `1,976` evictions and `719 ms` remap spikes near 20 GB DXGI budget).
+  - Guarded the per-shard cap with `win_size <= shard_target` so oversize spans only evict when global `cached_bytes + win_size > self.limit`, and added unit test `oversize_span_does_not_wipe_shard_entries_while_under_global_limit` in `crates/victory-gpu/tests/unit/shadow/file_cpu.rs`.
+- **14-slot `SCATTER_MULTI` (`crates/victory-gpu/src/host/send.rs`) — tested and reverted**:
+  - Prototyped a 14-slot word-packed multi-buffer scatter compute shader (`cs_5_1`, 60 root dwords) with bit-exact GPU unit tests (`scatter_multi_updates_all_17_buffers_bit_exact_on_gpu`, 5/5 PASS on RTX 4090 D).
+  - Matched back-to-back live `data-road` A/B (`opt39a-scatter-multi-on` vs `opt39b-scatter-multi-off`, 1440p DLAA, HWRT ON, FG OFF) showed no measurable improvement on GPU (`25.24 ms` ON vs `25.10 ms` OFF) or `victory-send` recording (`5.6–5.9 ms` ON vs `5.5–6.0 ms` OFF) because `card_sync` is dominated by `~11.8 MB` `CopyBufferRegion` DMA and barriers rather than scatter dispatch count. Reverted `send.rs` cleanly; retained only the verified `file_cpu` eviction-guard fix (`99.9%` hit rate, `116–182` evictions, `0` oversize bypasses).
+
+### 2. Verification
+- `cargo test -p victory-gpu --lib --locked file_cpu`: **6/6 PASS**.
+- `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings`: **PASS (0 warnings)**.
+- `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
+
+

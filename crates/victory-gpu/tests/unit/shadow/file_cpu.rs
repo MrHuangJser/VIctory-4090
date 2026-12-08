@@ -185,3 +185,35 @@ fn file_shadow_extents_stay_disjoint_and_fresh_until_the_last_owner_drops() {
     assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
     assert!(extent(&pool, folder.path(), u64::MAX).is_none());
 }
+
+#[test]
+fn oversize_span_does_not_wipe_shard_entries_while_under_global_limit() {
+    let folder = tempfile::tempdir().unwrap();
+    let pool = ArenaPool::default();
+    let cache = Arc::new(Cache::new());
+    // Global limit 64 MiB -> shard_target = 64 MiB / 16 = 4 MiB (= CHUNK).
+    // A 12 MiB span (> shard_target, < limit) must NOT wipe an existing 4 MiB
+    // chunk in the same shard while total cached bytes (16 MiB) <= 64 MiB.
+    const LIMIT: u64 = 64 << 20;
+    const TOTAL: u64 = 32 << 20;
+    let view = View::map_in(&pool, folder.path(), TOTAL, LIMIT, cache.clone()).unwrap();
+
+    // Populate a 4 MiB chunk at offset 0 and request an oversize span [0, 12 MiB)
+    // that hashes into the cache while plenty of global budget remains.
+    let c0 = view.lease_range(0, 4096);
+    assert_eq!(c0.len(), CHUNK as usize);
+    assert_eq!(cache.bytes(), CHUNK);
+
+    let big = view.lease_range(0, 12 << 20);
+    assert_eq!(big.len(), 12 << 20);
+    // Both the 4 MiB chunk and the 12 MiB span must remain cached (16 MiB total <= 64 MiB limit).
+    assert_eq!(
+        cache.bytes(),
+        CHUNK + (12 << 20),
+        "oversize span > shard_target must not wipe cached chunks while under global limit"
+    );
+    drop(c0);
+    drop(big);
+    drop(view);
+    assert_eq!(cache.bytes(), 0);
+}
