@@ -397,6 +397,17 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
+/// Maximum pooled idle [`HostList`] count: tightened on <= 32 GiB hosts (`M4`)
+/// so bursts do not retain hundreds of bloated `ID3D12CommandAllocator`s.
+#[cfg(windows)]
+fn idle_list_limit() -> usize {
+    if crate::residency::limited_host_ram() {
+        256
+    } else {
+        IDLE_MOST.0
+    }
+}
+
 /// For the memory bench (`crate::host::membench`): the host lists idle in
 /// [`IDLE`] and the scratch bytes they keep.
 #[cfg(all(windows, test))]
@@ -406,23 +417,32 @@ pub(crate) fn idle() -> (usize, u64) {
 }
 
 /// Drop old excess lists only under pressure. Recent lists and a small warm
-/// reserve stay reusable; only reset, GPU-complete lists are in IDLE.
+/// reserve stay reusable; only reset, GPU-complete lists are in IDLE. Also
+/// trims cold backing lists sitting at the bottom of `list/thin::BACKS`.
 #[cfg(windows)]
 pub(crate) fn trim_idle(now: u64) {
     const WARM: usize = 16;
     const REST_MS: u64 = 2_000;
+    let limit = idle_list_limit();
     let retired = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        // Share the upstream age calculation; pressure adds a warm reserve.
-        let n = stale(idle.0.iter().map(|entry| entry.2), now, REST_MS)
+        // Share the upstream age calculation; pressure adds a warm reserve
+        // and enforces the RAM-aware pool ceiling.
+        let by_age = stale(idle.0.iter().map(|entry| entry.2), now, REST_MS)
             .min(idle.0.len().saturating_sub(WARM));
+        let by_cap = idle.0.len().saturating_sub(limit);
+        let n = by_age.max(by_cap);
         let retired: Vec<Idle> = idle.0.drain(..n).collect();
         idle.1 -= retired.iter().map(|entry| entry.1).sum::<u64>();
         retired
     };
     TRIMMED_LISTS.fetch_add(retired.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    // Releasing D3D12 objects and returning scratch must not hold the pool lock.
-    drop(retired);
+    // Releasing D3D12 objects and command allocators off critical threads.
+    if !retired.is_empty() {
+        crate::host::drop_async(retired);
+    }
+    let backs_keep = if crate::residency::limited_host_ram() { 96 } else { 256 };
+    thin::trim_backs(backs_keep);
 }
 
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -485,26 +505,40 @@ pub(crate) fn fresh_list() -> Option<crate::host::HostList> {
 /// a warm `HostList` and its pooled VRAM buffers.
 #[cfg(all(windows, not(test)))]
 pub(super) fn return_idle_host(host: crate::host::HostList) {
+    let limit = idle_list_limit();
     let has_room = {
         let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        idle.0.len() < IDLE_MOST.0
+        idle.0.len() < limit
     };
     if !has_room {
+        crate::host::drop_async(Idle(host, 0, 0));
         return;
     }
     host.reset();
     let bytes = host.scratch_kept();
     let overflow = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < limit && idle.1 + bytes <= IDLE_MOST.1 {
             idle.1 += bytes;
             idle.0.push(Idle(host, bytes, crate::host::now_ms()));
             None
         } else {
-            Some(host)
+            Some(Idle(host, 0, 0))
         }
     };
-    drop(overflow);
+    if let Some(host) = overflow {
+        crate::host::drop_async(host);
+    }
+}
+
+/// Drops a batch of excess `HostList`s asynchronously off frame-critical threads.
+#[cfg(all(windows, not(test)))]
+pub(super) fn drop_idle_hosts(hosts: Vec<crate::host::HostList>) {
+    if hosts.is_empty() {
+        return;
+    }
+    let wrapped: Vec<Idle> = hosts.into_iter().map(|h| Idle(h, 0, 0)).collect();
+    crate::host::drop_async(wrapped);
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -520,18 +554,20 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let limit = idle_list_limit();
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= limit {
             // Its submission has run: its prelude and read-backs serve another list.
             host.give_prelude();
             host.recycle_read_backs();
+            crate::host::drop_async(Idle(host, 0, 0));
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
+        // goes, its allocators stay (unless peak-command refresh swapped it).
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < limit && idle.1 + bytes <= IDLE_MOST.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
@@ -545,8 +581,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
                 TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                 drop(idle);
-                drop(gone);
+                if !gone.is_empty() {
+                    crate::host::drop_async(gone);
+                }
             }
+        } else {
+            drop(idle);
+            crate::host::drop_async(Idle(host, 0, 0));
         }
     }
 }

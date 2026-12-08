@@ -883,6 +883,25 @@ fn bury_drop_async(done: Vec<(u64, Retired)>) {
     drop(done);
 }
 
+/// Hands an owned value to the background `victory-bury` thread for
+/// asynchronous teardown off frame-critical threads (`victory-submit`,
+/// `victory-relay`, `victory-sweep`).
+pub(crate) fn drop_async<T: Send + 'static>(object: T) {
+    bury_drop_async(vec![(0, Retired::Any(Box::new(object)))]);
+}
+
+/// Test-only helper that drains all currently queued `RETIRED` entries inline
+/// on the calling thread so memory probes observe deterministic COM release.
+#[cfg(test)]
+pub(crate) fn flush_retired_for_test() {
+    let mut done: Vec<(u64, Retired)> = Vec::new();
+    for shard in &RETIRED {
+        let mut retired = shard.lock().unwrap_or_else(|e| e.into_inner());
+        done.extend(retired.drain(..));
+    }
+    drop(done);
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order within each thread's shard.
 fn bury(finished: u64) {
@@ -1701,6 +1720,10 @@ pub(crate) struct HostList {
     batch_write_state: std::sync::atomic::AtomicU8,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// `title_calls` recorded at the previous `HostList::reset`, used to detect
+    /// high-watermark command bursts (`> ALLOCATOR_PEAK_CMDS`) whose
+    /// `ID3D12CommandAllocator` grew large and should be refreshed immediately.
+    last_reset_calls: std::sync::atomic::AtomicU64,
     /// Whether this recording has any `Step::Placed` copy (`place::HostList::place_constant`).
     has_placed: std::sync::atomic::AtomicBool,
     /// The upscaling (`crate::streamline`) recorded in the list, noted for
@@ -1829,41 +1852,79 @@ pub(crate) fn allocator_trim() -> Option<u64> {
     })
 }
 
+/// Per-recording command count above which `HostList::reset` replaces the
+/// `ID3D12CommandAllocator` immediately rather than waiting for the 30 s
+/// periodic timer (`M4`: defeats D3D12 allocator high-water ratcheting).
+pub(crate) const ALLOCATOR_PEAK_CMDS: u64 = 2_048;
+
+#[inline]
+pub(crate) fn allocator_peak_exceeded(prev_calls: u64, cur_calls: u64) -> bool {
+    cur_calls.saturating_sub(prev_calls) > ALLOCATOR_PEAK_CMDS
+}
+
 /// Since the start: host list allocators and prelude allocators taken anew
 /// ([`allocator_trim`]).
 pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Since the start: host list allocators replaced immediately due to a
+/// high-watermark command burst (`> ALLOCATOR_PEAK_CMDS`).
+pub(crate) static ALLOCATOR_PEAK_TRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// With [`allocator_trim`]: `allocator`, made at `made`, is replaced by a
-/// new one if it is old enough, and the old one is retired. Whether it was
-/// (the new one needs no reset). To be called only where the allocator's
-/// last commands have run. Without the switch: nothing, false.
-fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, count: &std::sync::atomic::AtomicU64) -> bool {
-    let Some(secs) = allocator_trim() else {
-        return false;
-    };
+/// new one if it is old enough or if `force_peak` is set, returning the old
+/// allocator to drop immediately after `list.Reset(&new, None)` detaches it
+/// (dropping 1-by-1 keeps NVIDIA's internal `nvwgf2umx.dll` allocator pool at
+/// `N + 1` peak instead of doubling to `2 * N` via deferred `retire()`).
+/// To be called only where the allocator's last commands have already run.
+fn allocator_refresh_with(
+    allocator: &mut ID3D12CommandAllocator,
+    made: &mut u64,
+    force_peak: bool,
+    count: &std::sync::atomic::AtomicU64,
+) -> Option<ID3D12CommandAllocator> {
     let now = now_ms();
-    if now.saturating_sub(*made) < secs * 1000 {
-        return false;
+    if force_peak {
+        static PEAK_ENABLED: OnceLock<bool> = OnceLock::new();
+        let allow = *PEAK_ENABLED.get_or_init(|| {
+            std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_none_or(|v| v != "0")
+        });
+        if !allow {
+            return None;
+        }
+    } else {
+        let secs = allocator_trim()?;
+        if now.saturating_sub(*made) < secs * 1000 {
+            return None;
+        }
     }
-    let Some(host) = host() else {
-        return false;
-    };
+    let host = host()?;
     // SAFETY: plain object creation.
     let fresh: windows::core::Result<ID3D12CommandAllocator> =
         unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
     match fresh {
         Ok(fresh) => {
-            retire(std::mem::replace(allocator, fresh));
+            let old = std::mem::replace(allocator, fresh);
             *made = now;
             count.fetch_add(1, Ordering::Relaxed);
-            true
+            if force_peak {
+                ALLOCATOR_PEAK_TRIMS.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(old)
         }
         Err(_) => {
             // No new one now: the old one serves on, and is asked again later.
             *made = now;
-            false
+            None
         }
     }
+}
+
+fn allocator_refresh(
+    allocator: &mut ID3D12CommandAllocator,
+    made: &mut u64,
+    count: &std::sync::atomic::AtomicU64,
+) -> Option<ID3D12CommandAllocator> {
+    allocator_refresh_with(allocator, made, false, count)
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -6319,12 +6380,13 @@ fn record_prelude_pooled(plan: &PreludePlan, wbi_list: u32) -> Option<(ID3D12Com
     else {
         fail(format_args!("no host list for a state prelude"));
     };
-    let fresh = allocator_refresh(&mut allocator, &mut made, &ALLOCATOR_TRIMS[1]);
+    let old_alloc = allocator_refresh(&mut allocator, &mut made, &ALLOCATOR_TRIMS[1]);
     // SAFETY: the prelude is not executing; all textures referenced by `plan`
     // are kept alive by `plan._keep`, `plan.syncs`, `plan.uploads`.
     let recorded = unsafe {
-        (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+        (if old_alloc.is_some() { Ok(()) } else { allocator.Reset() }).and_then(|()| {
             list.Reset(&allocator, None)?;
+            drop(old_alloc);
             #[cfg(feature = "diagnostics")]
             let wbi_tok = wbi::begin_standalone(&list, || {
                 format!(
@@ -8948,6 +9010,7 @@ impl Host {
                 has_pending_writes: std::sync::atomic::AtomicBool::new(false),
                 batch_write_state: std::sync::atomic::AtomicU8::new(0),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                last_reset_calls: std::sync::atomic::AtomicU64::new(0),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
@@ -13893,18 +13956,25 @@ impl HostList {
             // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew
             // here, where it holds nothing that runs; memory stack by
             // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-            let (allocator, made) = &mut *allocator;
-            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
-            // SAFETY: the list is not executing; a fresh allocator is new
-            // and empty.
-            if !fresh && let Err(e) = unsafe { allocator.Reset() } {
-                fail(format_args!("{}", reset_error("allocator", &e)));
-            }
-            // SAFETY: the list is not executing and its allocator is ready.
-            if let Err(e) = unsafe { self.list.Reset(&*allocator, None) } {
-                fail(format_args!("{}", reset_error("list", &e)));
-            }
+            let cur_calls = self.title_calls.load(Ordering::Relaxed);
+            let prev_calls = self.last_reset_calls.swap(cur_calls, Ordering::Relaxed);
+            let peak_hit = allocator_peak_exceeded(prev_calls, cur_calls);
+            let old_alloc = {
+                let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+                let (allocator, made) = &mut *allocator;
+                let old_alloc = allocator_refresh_with(allocator, made, peak_hit, &ALLOCATOR_TRIMS[0]);
+                // SAFETY: the list is not executing; a fresh allocator is new
+                // and empty.
+                if old_alloc.is_none() && let Err(e) = unsafe { allocator.Reset() } {
+                    fail(format_args!("{}", reset_error("allocator", &e)));
+                }
+                // SAFETY: the list is not executing and its allocator is ready.
+                if let Err(e) = unsafe { self.list.Reset(&*allocator, None) } {
+                    fail(format_args!("{}", reset_error("list", &e)));
+                }
+                old_alloc
+            };
+            drop(old_alloc);
             #[cfg(feature = "diagnostics")]
             {
                 self.wbi_list.store(wbi::alloc_and_begin_list(&self.list), Ordering::Release);
@@ -13927,17 +13997,21 @@ impl HostList {
     /// `victory-submit`).
     pub(super) fn reset_d3d12_for_card_steps(&self) {
         self.left_open[0].store(0, Ordering::Release);
-        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-        let (allocator, made) = &mut *allocator;
-        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
-        // SAFETY: the list is not executing; a fresh allocator is new and empty.
-        if !fresh && let Err(e) = unsafe { allocator.Reset() } {
-            fail(format_args!("{}", reset_error("allocator", &e)));
-        }
-        // SAFETY: the list is not executing and its allocator is ready.
-        if let Err(e) = unsafe { self.list.Reset(&*allocator, None) } {
-            fail(format_args!("{}", reset_error("list", &e)));
-        }
+        let old_alloc = {
+            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            let (allocator, made) = &mut *allocator;
+            let old_alloc = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+            // SAFETY: the list is not executing; a fresh allocator is new and empty.
+            if old_alloc.is_none() && let Err(e) = unsafe { allocator.Reset() } {
+                fail(format_args!("{}", reset_error("allocator", &e)));
+            }
+            // SAFETY: the list is not executing and its allocator is ready.
+            if let Err(e) = unsafe { self.list.Reset(&*allocator, None) } {
+                fail(format_args!("{}", reset_error("list", &e)));
+            }
+            old_alloc
+        };
+        drop(old_alloc);
         #[cfg(feature = "diagnostics")]
         {
             self.wbi_list.store(wbi::alloc_and_begin_list(&self.list), Ordering::Release);
@@ -14634,13 +14708,14 @@ impl HostList {
         let Some(((allocator, list), made)) = held.as_mut() else {
             fail(format_args!("no host list for a state prelude"));
         };
-        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
+        let old_alloc = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
         let (allocator, list) = (&*allocator, &*list);
         // SAFETY: the prelude is not executing; all textures referenced by `plan`
         // are kept alive by `plan._keep`, `plan.syncs`, `plan.uploads`.
         let recorded = unsafe {
-            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+            (if old_alloc.is_some() { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
+                drop(old_alloc);
                 #[cfg(feature = "diagnostics")]
                 let wbi_tok = wbi::begin_standalone(list, || {
                     format!(

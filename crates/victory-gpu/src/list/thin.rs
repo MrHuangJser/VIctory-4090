@@ -444,7 +444,16 @@ static WORK: Condvar = Condvar::new();
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
 /// Lists of ours nobody uses, closed (capped so loading spikes return surplus
 /// backing `List`s and their pooled `HostList`s rather than growing without bound).
-const BACKS_CAP: usize = 512;
+/// Cap on cached closed backing `List`s (`M4`: tightened to 192 on <= 32 GiB
+/// hosts so idle `HostList` / `ID3D12CommandAllocator` pairs stay bounded).
+fn backs_cap_for(limited_ram: bool) -> usize {
+    if limited_ram { 192 } else { 512 }
+}
+
+fn backs_cap() -> usize {
+    backs_cap_for(crate::residency::limited_host_ram())
+}
+
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
@@ -774,12 +783,13 @@ impl Drop for Recording {
     }
 }
 
-/// Puts a closed backing list back in [`BACKS`] up to [`BACKS_CAP`]; beyond
+/// Puts a closed backing list back in [`BACKS`] up to [`backs_cap`]; beyond
 /// that, returns any warm `HostList` it holds to `list::IDLE` and frees the
 /// `Box<List>`.
 fn recycle_back(back: usize) {
+    let cap = backs_cap();
     let mut backs = held(&BACKS);
-    if backs.len() < BACKS_CAP {
+    if backs.len() < cap {
         backs.push(back);
         return;
     }
@@ -793,6 +803,38 @@ fn recycle_back(back: usize) {
             super::return_idle_host(host);
         }
     }
+}
+
+/// Releases cold backing lists sitting at the bottom of the [`BACKS`] LIFO
+/// stack down to `keep`, freeing their held `HostList` and bloated
+/// `ID3D12CommandAllocator` instances asynchronously off critical threads.
+#[cfg(windows)]
+pub(super) fn trim_backs(keep: usize) {
+    let drained: Vec<usize> = {
+        let mut backs = held(&BACKS);
+        let excess = backs.len().saturating_sub(keep);
+        if excess == 0 {
+            return;
+        }
+        backs.drain(..excess).collect()
+    };
+    #[cfg(not(test))]
+    {
+        let mut hosts = Vec::with_capacity(drained.len());
+        for back in drained {
+            // SAFETY: each entry was created by `Box::into_raw(super::boxed(...))`
+            // and uniquely owned by `BACKS` prior to removal above.
+            let mut boxed = unsafe { Box::from_raw(back as *mut List) };
+            if let Some(host) = boxed.host.take() {
+                hosts.push(host);
+            }
+        }
+        if !hosts.is_empty() {
+            super::drop_idle_hosts(hosts);
+        }
+    }
+    #[cfg(test)]
+    let _ = drained;
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {

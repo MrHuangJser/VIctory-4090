@@ -858,3 +858,179 @@ fn soft_reset_between_lists_resets_guest_state_cleanly_on_gpu() {
     hl.close();
     assert_eq!(host.log_messages(), None, "D3D12 validation errors after soft_reset_between_lists");
 }
+
+/// Tier 2 (M4): spikes 256 real D3D12 `HostList`s with 8,000 commands each to
+/// bloat their `ID3D12CommandAllocator`s, waits on the GPU fence, then resets
+/// into lightweight recordings and measures `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage`
+/// reclamation after peak-triggered allocator refresh.
+/// Run with:
+/// `cargo test --release --locked -p victory-gpu --lib bench_d3d12_allocator_spike_and_settle -- --ignored --nocapture`
+#[cfg(windows)]
+#[test]
+#[ignore = "benchmark"]
+fn bench_d3d12_allocator_spike_and_settle() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Instant;
+    use windows::Win32::Foundation::{CloseHandle, RECT};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12CommandList, ID3D12Fence};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let private_bytes = || -> u64 {
+        // SAFETY: zeroed struct with exact `cb` size for current process.
+        unsafe {
+            let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+            c.cb = size_of_val(&c) as u32;
+            assert_ne!(K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb), 0);
+            c.PrivateUsage as u64
+        }
+    };
+
+    const LISTS: usize = 256;
+    const SPIKE_CMDS: usize = 8_000;
+    const LIGHT_FRAMES: usize = 120;
+
+    // SAFETY: plain D3D12 fence and Win32 auto-reset event creation.
+    let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    let mut fence_val = 0u64;
+
+    let wait_gpu = |val: &mut u64| {
+        *val += 1;
+        // SAFETY: valid fence, queue, and Win32 event.
+        unsafe {
+            host.queue().Signal(&fence, *val).unwrap();
+            if fence.GetCompletedValue() < *val {
+                fence.SetEventOnCompletion(*val, event).unwrap();
+                WaitForSingleObject(event, 10_000);
+            }
+        }
+    };
+
+    // Test A: measure per-list baseline cost AND whether NVIDIA reuses a
+    // dropped allocator's pool slot when replaced one-by-one vs batched via `retire()`.
+    let base_before_lists = private_bytes();
+    let lists: Vec<_> = (0..LISTS).map(|_| host.new_list().expect("host list")).collect();
+    let base_commit = private_bytes();
+    let peak_trims_before = crate::host::ALLOCATOR_PEAK_TRIMS.load(Relaxed);
+
+    // Phase 1: spike all 256 allocators with 8,000 real D3D12 commands each.
+    let rects = [RECT { left: 0, top: 0, right: 1280, bottom: 720 }];
+    let blend = [0.25f32, 0.5, 0.75, 1.0];
+    for hl in &lists {
+        let raw = &hl.list;
+        for i in 0..SPIKE_CMDS {
+            // SAFETY: open Direct command list; valid scissor/blend state commands.
+            unsafe {
+                if i & 1 == 0 {
+                    raw.RSSetScissorRects(&rects);
+                } else {
+                    raw.OMSetBlendFactor(Some(&blend));
+                }
+            }
+            hl.title_call();
+        }
+        hl.close();
+    }
+    let raw_cls: Vec<Option<ID3D12CommandList>> = lists.iter().map(|h| Some(h.list.clone().into())).collect();
+    // SAFETY: all lists closed cleanly above.
+    unsafe { host.queue().ExecuteCommandLists(&raw_cls) };
+    wait_gpu(&mut fence_val);
+    let spike_commit = private_bytes();
+
+    // Phase 2: reset all 256 lists (triggering M4 peak-command allocator refresh),
+    // record 120 lightweight rounds, wait on GPU, and flush retired allocators.
+    let light_t0 = Instant::now();
+    let mut after_f0_reset = 0u64;
+    let mut after_f0_flush = 0u64;
+    for frame in 0..LIGHT_FRAMES {
+        for hl in &lists {
+            hl.reset();
+            let raw = &hl.list;
+            for _ in 0..8 {
+                // SAFETY: open Direct command list.
+                unsafe { raw.RSSetScissorRects(&rects) };
+                hl.title_call();
+            }
+            hl.close();
+        }
+        if frame == 0 {
+            after_f0_reset = private_bytes();
+            unsafe { host.queue().ExecuteCommandLists(&raw_cls) };
+            wait_gpu(&mut fence_val);
+            crate::host::flush_retired_for_test();
+            after_f0_flush = private_bytes();
+        } else if frame + 1 == LIGHT_FRAMES {
+            unsafe { host.queue().ExecuteCommandLists(&raw_cls) };
+            wait_gpu(&mut fence_val);
+        }
+    }
+    let light_ms_per_frame = light_t0.elapsed().as_secs_f64() * 1e3 / LIGHT_FRAMES as f64;
+    crate::host::flush_retired_for_test();
+    let settled_commit = private_bytes();
+    let peak_trims = crate::host::ALLOCATOR_PEAK_TRIMS.load(Relaxed) - peak_trims_before;
+
+    // Phase 3: probe raw D3D12 CreateCommandAllocator drop-before-create vs batch-retire!
+    drop(raw_cls);
+    drop(lists);
+    let after_drop = private_bytes();
+    let mut raw_allocs = Vec::with_capacity(LISTS);
+    for _ in 0..LISTS {
+        // SAFETY: plain D3D12 allocator creation.
+        raw_allocs.push(unsafe {
+            host.device
+                .CreateCommandAllocator::<windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator>(
+                    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                )
+        }.unwrap());
+    }
+    let after_256_reuse = private_bytes();
+    // Create 256 MORE concurrently (total 512)
+    let mut raw_allocs2 = Vec::with_capacity(LISTS);
+    for _ in 0..LISTS {
+        raw_allocs2.push(unsafe {
+            host.device
+                .CreateCommandAllocator::<windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator>(
+                    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                )
+        }.unwrap());
+    }
+    let after_512 = private_bytes();
+    drop(raw_allocs);
+    drop(raw_allocs2);
+    let after_drop_raw = private_bytes();
+
+    eprintln!(
+        "bench_d3d12_allocator_spike_and_settle ({LISTS} lists x {SPIKE_CMDS} cmds -> {LIGHT_FRAMES} light frames):\n  \
+         before_lists={} MiB base={} MiB (+{} MiB) spike={} MiB (+{} MiB)\n  \
+         f0_reset={} MiB f0_flush={} MiB settled={} MiB peak_trims={} light_rec={:.2} ms/f\n  \
+         after_drop={} MiB | raw_256_reuse={} MiB | raw_512={} MiB | after_drop_raw={} MiB",
+        base_before_lists >> 20,
+        base_commit >> 20,
+        base_commit.saturating_sub(base_before_lists) >> 20,
+        spike_commit >> 20,
+        spike_commit.saturating_sub(base_commit) >> 20,
+        after_f0_reset >> 20,
+        after_f0_flush >> 20,
+        settled_commit >> 20,
+        peak_trims,
+        light_ms_per_frame,
+        after_drop >> 20,
+        after_256_reuse >> 20,
+        after_512 >> 20,
+        after_drop_raw >> 20,
+    );
+    assert_eq!(peak_trims, LISTS as u64, "every spiked list must trigger peak allocator refresh on reset");
+    assert!(
+        settled_commit.saturating_sub(base_commit) < 64 << 20,
+        "peak allocator refresh must drop old allocators 1-by-1 without doubling NVIDIA's pool (settled delta {} MiB)",
+        settled_commit.saturating_sub(base_commit) >> 20
+    );
+    assert_eq!(host.log_messages(), None, "D3D12 validation errors during allocator spike/settle");
+    // SAFETY: valid Win32 event handle created above.
+    let _ = unsafe { CloseHandle(event) };
+}

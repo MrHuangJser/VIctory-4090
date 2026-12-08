@@ -637,3 +637,21 @@ fn bench_thin_scheduler_makespan() {
 
     SIM_COST_SCALE_NS.store(0, Relaxed);
 }
+
+#[test]
+fn backs_cap_tightens_on_32gb_hosts() {
+    assert_eq!(backs_cap_for(true), 192);
+    assert_eq!(backs_cap_for(false), 512);
+}
+
+#[test]
+fn allocator_peak_trigger_detects_spike_above_2048_commands() {
+    use crate::host::{ALLOCATOR_PEAK_CMDS, allocator_peak_exceeded};
+    assert_eq!(ALLOCATOR_PEAK_CMDS, 2_048);
+    assert!(!allocator_peak_exceeded(0, 0));
+    assert!(!allocator_peak_exceeded(0, 2_048));
+    assert!(allocator_peak_exceeded(0, 2_049));
+    // Monotonic title_calls across subsequent lightweight resets stay below threshold.
+    assert!(!allocator_peak_exceeded(2_049, 2_049 + 512));
+    assert!(allocator_peak_exceeded(2_561, 2_561 + 4_000));
+}
