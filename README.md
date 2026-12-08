@@ -61,8 +61,8 @@
 
 ## 核心特性与本分支优化
 
-- **原生 DXR 1.1 硬件光线追踪（`VICTORY_HW_RT=1`）**：修复 DXIL `RayQuery` 矩阵操作码与 Committed 状态保护，强化 BLAS/TLAS 生命周期与延迟回收，支持零物化 `hwrt` 软视图几何读取（`vq_ms` 降约 85%）并收窄 HWRT Barrier。
-- **32 GB 内存受控运行**：默认开启 `VICTORY_SOFT_VIEWS=1`、按需文件映射视图、64 MiB `GPU_UPLOAD` `BarHeapPool`、`LOOSE_SPARE` 缓冲池与 `VICTORY_CARD_CPU_HEAP` 可分页镜像，在原生 `2560x1440` + HWRT 下将进程峰值提交内存压至 **`~26.4–27.5 GB`**，避免 32 GB 主机发生 OOM。
+- **原生 DXR 1.1 硬件光线追踪（`VICTORY_HW_RT=1`）**：修复 DXIL `RayQuery` 矩阵操作码与 Committed 状态保护，强化 BLAS/TLAS 生命周期与延迟回收，支持零物化 `hwrt` 软视图几何读取（`vq_ms` 降约 85%）、收窄 HWRT Barrier，并修复阴影缓冲 WAR Barrier（`id=1332`）与 Enhanced Barrier 命令列表关闭校验（`HostList::close() -> 0x80070057`）。
+- **32 GB 内存受控运行与原生 4K DLAA**：默认开启原生稀疏文件物理页（`VICTORY_FILE_BACKED_PAGES=native`）、按需 WC 堆（`wcdemand`）、`VICTORY_SOFT_VIEWS=1`、64 MiB `GPU_UPLOAD` `BarHeapPool`、`LOOSE_SPARE` 缓冲池与 `VICTORY_CARD_CPU_HEAP` 可分页镜像；在 4K 原生 / **4K DLAA** 下自动扩容 RT 堆并按需提交内存，显著压低 32 GB 主机的真实物理内存与提交内存峰值，避免 OOM 与高负载描述符死锁（已修复 `VIEW_SHARDS` 重入读写锁死锁）。
 - **画质与贴图加载修复**：
   - 修复人物黑斑（`VICTORY_FAST_FLOAT=188` + `VICTORY_NAN_SCRUB=1`，禁用破坏精度的 `BINOP_FAST`/`FMAD`）、SM 6.0 `CARD_COMPARE` 波洗牌，以及跨提交/Barrier/UAV 同步导致的树冠与植被闪烁；
   - 并行场景贴图预加载（`TEX-1`：多线程并行准备 + 4 线程 / `192 MiB` 异步拷贝队列 + `O(1)` 池化与 `GetResourceAllocationInfo` 缓存），消除开场漫长白模等待。
@@ -72,7 +72,7 @@
   - `HostList::close()` 并行 `DeferredSummary`、O(1) `ComingBundle` 零拷贝挂载、稳态异步 Present、`VICTORY_ASK_FIRST` 并行写监视、AVX2 `soft_read_wc` 与 4 KiB 写保护差分拷贝；
   - `texture::digest` 8 路 AES-NI 硬件哈希与 `victory-formats` Zen 4/5 AVX-512 BCPack/XMA 解码加速。
 - **GPU 着色器与 Barrier 优化（`GPU-6A` / `GPU-6B`）**：合并 Draw/Dispatch 纹理状态 Barrier（`StateBarrierGuard`），消除有界循环冗余检查并裁剪 LDS 写越界 clamp。
-- **NVIDIA DLSS、多后端帧生成与开箱即用观测**：支持 Win32 原生 GUI 启动器（开箱默认启用 `RTX 4090` 性能预设、DXR 1.1 硬件光追与全部稳态引擎优化，裸跑 `victory run` 同样内置核心运行期默认值）、NVIDIA Streamline（DLSS SR + RTX 40/50 DLSS FG 2x–6x）与 AMD FSR 3（2x）；内置 **F3** 实时性能/CCD 核心占用 HUD 开关、直接 GPU 硬件 NVENC 录制（`VICTORY_GPU_RECORD`）、原生 1:1 键鼠与全手柄支持。
+- **中英双语原生 GUI 启动器、DLSS / 帧生成与实时 HUD**：内置 Win32 原生双语启动器（支持右上角 **简体中文 / English** 免重启热切换与 `victory gui --config <toml>` 多配置隔离，完整图解见 [docs/launcher-guide.md](docs/launcher-guide.md)）；开箱默认启用 DXR 1.1 硬件光追与全部稳态引擎优化；支持 NVIDIA Streamline（原生 4K DLAA / DLSS SR + RTX 40/50 DLSS FG 2×–6×）与 AMD FSR 3（2×）；内置 **F3** 实时性能/内存/CCD 核心占用 HUD（支持启动器内 1:1 所见即所得预览）、直接 GPU 硬件 NVENC 录制（`VICTORY_GPU_RECORD`）、原生 1:1 键鼠与全手柄支持。
 
 ---
 
@@ -172,11 +172,16 @@ cargo build --locked --profile diag -p victory --features diagnostics
 
 ### 方式一：原生启动器 GUI（推荐）
 
-直接双击 `target\release\victory.exe`（无参数时默认打开启动器，等价于 `victory.exe gui`）：
+> 完整 4 标签页图解手册请查阅 **[GUI 启动器操作指南（中文）](docs/launcher-guide.md)** | **[GUI Launcher Guide (English)](docs/launcher-guide_en.md)**
 
-- 选择目标可执行文件、主机配置（Series X / Series S）、分辨率、DLSS 档位、帧生成后端与倍率、光追模式（`HWRT` / `SWRT` / 关闭）；
-- 核心引擎加速、32 GB 内存页池、水体深度光照与 NaN 防黑块清理均已内置默认生效，高级页仅保留「默认最优 / 安全兼容模式」切换与自定义 `VICTORY_*` 环境变量覆写；
-- 在“性能统计 HUD”页实时 1:1 预览并配置 HUD 位置、CPU 核心视图与显示模块；
+直接双击 `target\release\victory.exe`（无参数时默认打开启动器，等价于 `victory.exe gui`；支持 `victory.exe gui --config <路径.toml>` 管理多套独立配置）：
+
+![VIctory 原生 GUI 启动器图解预览（标签页 2：画质、DLSS、帧生成与光追）](examples/launcher-tab2-zh.png)
+
+- **中英双语实时切换**：右上角 **`中文 / EN`** 按钮支持免重启热切换简体中文与英文界面，并自动持久化保存；
+- **一站式图形与光追配置**：选择目标可执行文件、主机配置（Series X / Series S）、输出分辨率、DLSS 档位（含原生 4K DLAA 自动扩容 RT 堆）、帧生成后端与倍率（2×–6×）、光追模式（`DXR 1.1 HWRT` / `SW BVH` / 关闭）；
+- **内置生产默认项 + 高级 ENV 覆写**：核心引擎加速、32 GB 内存稀疏物理页与按需 WC 堆、水体深度光照与 NaN 防黑块清理均已内置默认生效；高级页提供「默认最优 / 安全兼容模式」切换、可逐条启停的自定义 `VICTORY_*` 环境变量覆写与最终生效预览；
+- **1:1 实时性能 HUD 预览**：在“性能统计 HUD”页实时 1:1 预览并自定义 HUD 停靠角、逻辑/物理 CPU 核心视图与六大监测模块（游戏内按 **`F3`** 一键显隐）；
 - 所有设置保存在 `victory-launcher.toml`（位于 `VICTORY_HOME`，未设置时为 `%LOCALAPPDATA%\victory`）。
 
 ### 方式二：无界面按配置启动（`victory launch`）
@@ -214,7 +219,7 @@ $env:VICTORY_HW_RT = '1'
 
 | 子命令 | 用途 |
 | --- | --- |
-| `victory gui` | 打开原生启动器（无参数运行 `victory.exe` 的默认动作） |
+| `victory gui [--config <toml>]` | 打开双语原生 GUI 启动器（无参数运行 `victory.exe` 的默认动作；可选指定独立配置文件） |
 | `victory launch [--config <toml>]` | 按启动器 TOML 配置无界面启动目标程序 |
 | `victory run <exe> --execute [--console series-x\|series-s]` | 准备、映射、绑定并执行目标程序（底层调试入口） |
 | `victory preload [paths...] [--config <toml>] [--used \| --all] [--jobs N]` | 离线转译着色器并预编译 D3D12 驱动管线缓存 |
@@ -252,7 +257,7 @@ $env:VICTORY_HW_RT = '1'
 | | `VICTORY_SUBMIT_CORE_ALONE` / `VICTORY_THIN_THREADS` | `1` / `8` | 7900X3D/7950X3D 为提交线程保留独立 V-Cache 物理核 + 8 线程命令列表转译 |
 | | `VICTORY_WAIT_SPIN` | `250` | 工作线程池短自旋等待（微秒），减少提交线程唤醒抖动 |
 | **输入与调试** | `VICTORY_NATIVE_MOUSE` / `VICTORY_MOUSE_SENS` | `1` / `0.0015` | 原生 1:1 鼠标视角控制与灵敏度 |
-| | `VICTORY_MENU_PAD` | `menu` 或 `1` | 允许手柄十字键操作 F1 菜单（`1` 额外支持 `L3+R3` 呼出） |
+| | `VICTORY_HUD` / `VICTORY_HUD_POS` | `1` / `top-left` | 启动时默认显示 F3 性能 HUD 及停靠位置（支持 `top-left` / `top-right` / `bottom-left` / `bottom-right`） |
 | | `VICTORY_KEEP_AWAKE` | `1`（默认） / `0` | 防止仅用手柄游玩时 Windows 自动息屏 |
 | | `VICTORY_D3D12_DRED` / `VICTORY_LOG` | `1` / `info` | 开启 D3D12 DRED 崩溃诊断（需 `diag` 构建）与日志级别 |
 
@@ -272,10 +277,12 @@ $env:VICTORY_HW_RT = '1'
 
 ## 延伸文档
 
+- [docs/launcher-guide.md](docs/launcher-guide.md) / [docs/launcher-guide_en.md](docs/launcher-guide_en.md)：原生双语 GUI 启动器完整图解操作指南（含 4 标签页标注截图与硬件推荐配置）
 - [docs/architecture.md](docs/architecture.md)：跨 crate 架构与数据流总览
 - [docs/testing-layout.md](docs/testing-layout.md)：三层测试目录规范（`src/` 纯实现代码 + `<crate>/tests/unit/` 白盒单测镜像 + `xtask` 静态门禁）
 - [docs/asset-policy.md](docs/asset-policy.md)：第一准则——零游戏资产仓库策略与静态检查规则
 - [docs/dlss.md](docs/dlss.md)：DLSS、帧生成与 Streamline 详细开关说明
+- [docs/env-switches.md](docs/env-switches.md)：完整环境变量与内置生产默认值参考
 - [docs/memory-rt-journal.md](docs/memory-rt-journal.md)：本分支 32 GB 内存优化、DXR 硬件光追与性能迭代实验日志
 - [docs/troubleshooting.md](docs/troubleshooting.md)：常见报错与排查指引
 - [docs/windows-memory.md](docs/windows-memory.md)：32 GB 内存 / 8 GB 显存系统排查指南
@@ -316,7 +323,7 @@ $env:VICTORY_HW_RT = '1'
    - 本项目为独立开源项目，与任何游戏发行商、开发商、Microsoft / Xbox、NVIDIA、AMD 或任何其他硬件/软件公司均无任何隶属、合作、授权或背书关系。文中提及的所有产品名称、品牌及商标均归其各自合法所有者所有，仅作技术兼容性描述之用。
 5. **免责与例外说明**：
    - 本软件按“现状（AS IS）”提供，不附带任何明示或暗示的担保（包括但不限于适销性、特定用途适用性及不侵权担保）；任何因使用本软件引发的数据损失、硬件异常或法律责任均由使用者自行承担。
-   - 关于 `crates/victory-formats/src/bcpack-tables.bin` 的历史例外声明，请参阅 [docs/asset-policy.md](docs/asset-policy.md)；该文件不属于本仓库 GPL 许可代码范围。
+   - 关于 `crates/victory-formats/src/bcpack-tables.bin` 的历史格式表例外与 `examples/launcher-tab*.png`（本仓库开源启动器自绘界面图解，不含任何游戏内容）的显式白名单说明，请参阅 [docs/asset-policy.md](docs/asset-policy.md)；其中 `bcpack-tables.bin` 不属于本仓库 GPL 许可代码范围。
 
 ---
 

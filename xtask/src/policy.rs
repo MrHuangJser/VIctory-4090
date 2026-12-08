@@ -36,6 +36,20 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
 )];
 
+/// Exact allowlist of self-captured annotated GUI launcher guide PNGs
+/// (zero game assets or gameplay frames; validated for PNG magic and size).
+const LAUNCHER_DOC_PNGS: &[&str] = &[
+    "examples/launcher-tab1-zh.png",
+    "examples/launcher-tab2-zh.png",
+    "examples/launcher-tab3-zh.png",
+    "examples/launcher-tab4-zh.png",
+    "examples/launcher-tab1-en.png",
+    "examples/launcher-tab2-en.png",
+    "examples/launcher-tab3-en.png",
+    "examples/launcher-tab4-en.png",
+];
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"MZ", "PE executable"),
@@ -150,8 +164,10 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    let is_launcher_doc_png = LAUNCHER_DOC_PNGS.contains(&path);
     // The launcher ships the root bindings.ini as its default key bindings.
     let allowed = path == "bindings.ini"
+        || is_launcher_doc_png
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
@@ -170,7 +186,11 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
             problems.push(format!("looks like a {what}"));
         }
     }
-    if content.contains(&0) {
+    if is_launcher_doc_png {
+        if !content.starts_with(PNG_MAGIC) {
+            problems.push("allowlisted launcher doc image must be a valid PNG".to_owned());
+        }
+    } else if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
     } else if let Some(run) = longest_encoded_run(content)
         && run > MAX_ENCODED_RUN

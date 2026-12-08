@@ -22,6 +22,23 @@ fn accepts_only_the_root_bindings_template_with_content_checks() {
 }
 
 #[test]
+fn accepts_only_allowlisted_launcher_doc_pngs_with_png_magic_and_size_checks() {
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    assert!(check("examples/launcher-tab1-zh.png", png).is_empty());
+    assert!(check("examples/launcher-tab4-en.png", png).is_empty());
+    // Unlisted PNGs anywhere (even inside examples/) stay rejected.
+    assert!(!check("examples/other.png", png).is_empty());
+    assert!(!check("docs/screenshot.png", png).is_empty());
+    // Allowlisted path with non-PNG or forbidden magic stays rejected.
+    assert!(!check("examples/launcher-tab1-zh.png", b"MZ\x90\0").is_empty());
+    assert!(!check("examples/launcher-tab1-zh.png", b"not a png").is_empty());
+    // Oversized PNG stays rejected.
+    let mut huge = png.to_vec();
+    huge.resize(1024 * 1024 + 1, 0);
+    assert!(!check("examples/launcher-tab1-zh.png", &huge).is_empty());
+}
+
+#[test]
 fn rejects_game_like_files() {
     assert!(!check("bindings.ini", b"MZ\x90\0").is_empty());
     assert!(!check("assets/bindings.ini", b"MoveUp = W\n").is_empty());

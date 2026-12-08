@@ -61,8 +61,8 @@ This repository builds directly upon the work of several open-source projects (s
 
 ## Highlights of This Fork
 
-- **Native DXR 1.1 Hardware Ray Tracing (`VICTORY_HW_RT=1`)**: fixes DXIL `RayQuery` matrix opcodes, guards Committed getters, hardens BLAS/TLAS lifetime & deferred reclamation, adds zero-materialize `hwrt` soft geometry reads (`-85% vq_ms`), and narrows HWRT barriers.
-- **Bounded Memory Footprint for 32 GB RAM Hosts**: defaults `VICTORY_SOFT_VIEWS=1` with pageable CPU shadow mirrors (`VICTORY_CARD_CPU_HEAP=1`), `BarHeapPool` 64 MiB `GPU_UPLOAD` suballocation, `LOOSE_SPARE` recycling, and 1 MiB window gridding (`VICTORY_WINDOW_KB=1024`), holding native `2560x1440` + HWRT peak committed RAM around **`~26.4–27.5 GB`** with zero OOMs.
+- **Native DXR 1.1 Hardware Ray Tracing (`VICTORY_HW_RT=1`)**: fixes DXIL `RayQuery` matrix opcodes, guards Committed getters, hardens BLAS/TLAS lifetime & deferred reclamation, adds zero-materialize `hwrt` soft geometry reads (`-85% vq_ms`), narrows HWRT barriers, and fixes shadow-buffer WAR barriers (`id=1332`) plus D3D12 Enhanced Barrier `HostList::close() -> 0x80070057` validation failures.
+- **Bounded 32 GB RAM Footprint & Native 4K DLAA**: defaults native sparse file-backed physical pages (`VICTORY_FILE_BACKED_PAGES=native`), on-demand write-combined heap (`wcdemand`), `VICTORY_SOFT_VIEWS=1`, pageable CPU shadow mirrors (`VICTORY_CARD_CPU_HEAP=1`), `BarHeapPool` 64 MiB `GPU_UPLOAD` suballocation, and `LOOSE_SPARE` recycling; auto-expands the RT heap with on-demand commit for true Native 4K / **4K DLAA** and resolves the re-entrant `VIEW_SHARDS` `RwLock` deadlock under heavy scene streaming.
 - **Visual Correctness & Streaming Texture Catch-Up**:
   - Eliminates character NaN blotches (`VICTORY_FAST_FLOAT=188` + `VICTORY_NAN_SCRUB=1` without `BINOP_FAST`/`FMAD`), adds SM 6.0 wave-shuffle `CARD_COMPARE`, and resolves cross-submission/barrier/UAV foliage dropouts;
   - Parallel streaming texture catch-up (`TEX-1`: multi-threaded prep + 4-worker / `192 MiB` async copy queue + `O(1)` pool/ahead bookkeeping & `GetResourceAllocationInfo` cache) eliminates prolonged untextured white-clay models at scene entry.
@@ -71,7 +71,7 @@ This repository builds directly upon the work of several open-source projects (s
   - `SharedRootSrvs` persistent cross-list/cross-frame root SRV slot cache, 64B `ListView`, persistent `cbv_made`, `TLS_DYNAMIC_SLAB`, 256/2048-entry direct-mapped shadow caches, and `UPLOAD`-aware 6-slice `split_recording`;
   - Parallel `DeferredSummary`, O(1) `ComingBundle` attachment, async steady-state `Present`, `VICTORY_ASK_FIRST`, AVX2 `soft_read_wc`, 4 KiB guarded diff-copy, 8-lane AES-NI `texture::digest`, and AVX-512 BCPack/XMA decoders.
 - **GPU Shader & Barrier Optimizations (`GPU-6A` / `GPU-6B`)**: batched draw/dispatch texture state barriers (`StateBarrierGuard`), bounded loop counter elision, and trimmed LDS write clamps.
-- **Upscaling, Frame Generation & Built-in Tooling**: native Win32 GUI launcher, runtime-loaded NVIDIA Streamline (DLSS SR + DLSS FG 2x–6x) and AMD FSR 3 (2x), **F1** settings overlay, **F3** live telemetry HUD (with per-core CCD bars), direct-GPU NVENC recording (`VICTORY_GPU_RECORD`), native 1:1 mouse/keyboard, and Xbox / DualSense / HID gamepad support.
+- **Bilingual Native GUI Launcher, Upscaling, Frame Generation & Live HUD**: native Win32 GUI launcher with instant **简体中文 / English** switching and `victory gui --config <toml>` multi-profile support (illustrated walkthrough in [docs/launcher-guide_en.md](docs/launcher-guide_en.md)), runtime-loaded NVIDIA Streamline (Native 4K DLAA / DLSS SR + DLSS FG 2×–6×) and AMD FSR 3 (2×), **F3** live telemetry HUD (with 1:1 WYSIWYG preview in the launcher and per-core CCD bars), direct-GPU NVENC recording (`VICTORY_GPU_RECORD`), native 1:1 mouse/keyboard, and Xbox / DualSense / HID gamepad support.
 
 ---
 
@@ -171,11 +171,16 @@ After **a new build, a driver update, or a change of shader-translation switches
 
 ### Option 1: Native Launcher GUI (Recommended)
 
-Double-click `target\release\victory.exe` (with no arguments it opens the launcher, same as `victory.exe gui`):
+> Full 4-tab illustrated walkthrough: **[GUI Launcher Guide (English)](docs/launcher-guide_en.md)** | **[GUI 启动器操作指南（中文）](docs/launcher-guide.md)**
 
-- Pick the title executable, console profile (Series X / Series S), resolution, DLSS mode, frame generation backend & multiplier, and ray tracing mode (`HWRT` / `SWRT` / off);
-- Proven engine optimizations, 32 GB memory safeguards, water depth lighting, and NaN/Inf scrubbing are built-in production defaults; the Advanced tab exposes only a clean `Optimal` / `Safe` run-mode toggle plus custom `VICTORY_*` overrides and live effective-env preview;
-- Configure and 1:1 live-preview the in-game performance HUD (toggled live with `F3`);
+Double-click `target\release\victory.exe` (with no arguments it opens the launcher, same as `victory.exe gui`; pass `victory.exe gui --config <profile.toml>` to manage multiple isolated profiles):
+
+![VIctory Native GUI Launcher Preview (Tab 2: Graphics, DLSS, Frame Generation & Ray Tracing)](examples/launcher-tab2-en.png)
+
+- **Instant Bilingual UI**: Click **`EN / 中文`** in the top-right corner to switch live between English and Simplified Chinese with zero restart (saved automatically in TOML);
+- **Graphics, Upscaling, FG & RT**: Pick the title executable, console profile (Series X / Series S), resolution, DLSS mode (including true Native 4K DLAA with auto RT-heap expansion), frame generation backend & multiplier (2×–6×), and ray tracing mode (`DXR 1.1 HWRT` / `SW BVH` / Off);
+- **Built-in Production Defaults + Custom ENV**: Proven engine speedups, 32 GB RAM sparse pages & on-demand WC heap, water depth lighting, and NaN/Inf scrubbing are enabled automatically; Tab 4 provides a clean `Optimal` / `Safe Mode` toggle, per-entry toggleable `VICTORY_*` overrides, and a live effective-env preview;
+- **1:1 Live Performance HUD Preview**: Configure anchor corner, logical/physical CPU core bars, and 6 telemetry modules with 1:1 pixel preview (toggled live in-game with **`F3`**);
 - Everything is saved to `victory-launcher.toml` (in `VICTORY_HOME`, else `%LOCALAPPDATA%\victory`).
 
 ### Option 2: Headless Launch from Config (`victory launch`)
@@ -213,7 +218,7 @@ For the Steam overlay or Steam Input controller mapping: in Steam choose **Add a
 
 | Subcommand | Purpose |
 | --- | --- |
-| `victory gui` | Open the native launcher (default when `victory.exe` runs without arguments) |
+| `victory gui [--config <toml>]` | Open the bilingual native GUI launcher (default when `victory.exe` runs without arguments; optional profile path) |
 | `victory launch [--config <toml>]` | Launch the title headless from a launcher TOML config |
 | `victory run <exe> --execute [--console series-x\|series-s]` | Prepare, map, bind and execute the title (low-level debugging entry) |
 | `victory preload [paths...] [--config <toml>] [--used \| --all] [--jobs N]` | Translate shaders offline and pre-build D3D12 driver pipeline caches |
@@ -251,7 +256,7 @@ For the Steam overlay or Steam Input controller mapping: in Steam choose **Add a
 | | `VICTORY_SUBMIT_CORE_ALONE` / `VICTORY_THIN_THREADS` | `1` / `8` | Dedicated V-Cache core for `victory-submit` on dual-CCD X3D CPUs + 8 list translators |
 | | `VICTORY_WAIT_SPIN` | `250` | Worker pool spin-wait (microseconds) to cut submit wake latency |
 | **Input & Debug** | `VICTORY_NATIVE_MOUSE` / `VICTORY_MOUSE_SENS` | `1` / `0.0015` | Native 1:1 raw mouse aiming & sensitivity |
-| | `VICTORY_MENU_PAD` | `menu` or `1` | Navigate F1 menu via controller (`1` also binds `L3+R3` toggle) |
+| | `VICTORY_HUD` / `VICTORY_HUD_POS` | `1` / `top-left` | Show F3 performance HUD on startup and choose corner (`top-left` / `top-right` / `bottom-left` / `bottom-right`) |
 | | `VICTORY_KEEP_AWAKE` | `1` (default) / `0` | Prevent Windows display sleep while using a gamepad |
 | | `VICTORY_D3D12_DRED` / `VICTORY_LOG` | `1` / `info` | Enable D3D12 DRED breadcrumbs (`diag` build) and log filter |
 
@@ -271,10 +276,12 @@ For the Steam overlay or Steam Input controller mapping: in Steam choose **Add a
 
 ## Further Documentation
 
+- [docs/launcher-guide_en.md](docs/launcher-guide_en.md) / [docs/launcher-guide.md](docs/launcher-guide.md) — full illustrated bilingual Native GUI Launcher guide (annotated 4-tab screenshots & hardware presets)
 - [docs/architecture.md](docs/architecture.md) — cross-crate architecture and execution flow
 - [docs/testing-layout.md](docs/testing-layout.md) — 3-tier test layout standard (`src/` production-only + `<crate>/tests/unit/` mirror + `xtask` static gate)
 - [docs/asset-policy.md](docs/asset-policy.md) — Rule #1 zero-asset repository policy & enforcement
 - [docs/dlss.md](docs/dlss.md) — DLSS, Frame Generation, and Streamline details
+- [docs/env-switches.md](docs/env-switches.md) — environment switches & built-in production defaults reference
 - [docs/memory-rt-journal.md](docs/memory-rt-journal.md) — 32 GB RAM, HWRT, and performance engineering journal
 - [docs/troubleshooting.md](docs/troubleshooting.md) — common issues and fixes
 - [docs/windows-memory.md](docs/windows-memory.md) — troubleshooting 32 GB RAM / 8 GB VRAM setups
@@ -315,7 +322,7 @@ Please read and comply with the following terms before building, using, or redis
    - This is an independent open-source project and is **not affiliated with, sponsored by, authorized by, or endorsed by** any game developer or publisher, Microsoft / Xbox, NVIDIA, AMD, or any other hardware/software company. All trademarks and brand names are the property of their respective owners and are used strictly for technical identification and compatibility description.
 5. **Warranty Disclaimer & Exception Notice**:
    - This software is provided **"AS IS"**, without warranty of any kind, express or implied. Users assume full responsibility and risk for its use.
-   - For the single historical format-table exception (`crates/victory-formats/src/bcpack-tables.bin`, excluded from the repository license), refer to [docs/asset-policy.md](docs/asset-policy.md).
+   - For the historical format-table exception (`crates/victory-formats/src/bcpack-tables.bin`, excluded from the repository license) and the narrow allowlist of self-captured GUI launcher documentation PNGs (`examples/launcher-tab*.png`, zero game content), refer to [docs/asset-policy.md](docs/asset-policy.md).
 
 ---
 
