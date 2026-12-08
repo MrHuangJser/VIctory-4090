@@ -2561,6 +2561,7 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
 - **Static & Unit Gates**:
   - `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings` + `--all-features`: **PASS (0 warnings)**.
   - `cargo test -p victory-gpu --lib --locked -- watch::tests`: **40/40 PASS** (+ 20/20 stress loop).
+  - Pre-push full-workspace `watch::many_askers_tests` caught a linearizability window where `guard_stripe` consumed `BESIDE.take(block)` and inserted `g.clean` before dropping `GUARDS[shard]` for out-of-lock `VirtualProtect` (or before re-verifying cross-shard aliases after `protect_alias_runs_unlocked`). Fixed by keeping `pending_clean_mask` local, deferring `BESIDE.take` and `g.clean.insert` until after all out-of-lock VPs and `advance_journal_committed` complete under `g`, and re-verifying both `need_same` and `need_cross` aliases after re-acquiring `g`; verified **10/10 consecutive runs (`80/80`)** of `watch::many_askers_tests` PASS plus full workspace `cargo clippy --workspace --all-targets --locked -- -D warnings`, `--all-features`, and `cargo test --workspace --locked --exclude xtask` 100% PASS.
   - `cargo xtask policy --staged`: **PASS (0 violations)**; `Cargo.lock` untouched.
 
 ---

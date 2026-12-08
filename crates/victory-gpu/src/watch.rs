@@ -4043,6 +4043,7 @@ fn guard_and_commit(start: usize, end: usize) -> Option<u64> {
 #[derive(Default)]
 struct AliasScratch {
     need_same: Vec<(usize, usize)>,
+    need_cross: Vec<(usize, usize)>,
     to_vp: Vec<usize>,
 }
 
@@ -4165,12 +4166,18 @@ fn guard_stripe(
     need.clear();
     let mut need_mask = 0u64;
     let mut prot_cover_mask = 0u64;
+    // Track candidate clean blocks locally; NEVER insert into `g.clean` or
+    // consume `BESIDE` until AFTER every out-of-lock `VirtualProtect` finishes
+    // and `WRITTEN_EPOCHS` is committed under `g`, otherwise a concurrent asker
+    // arriving while `g` is dropped sees `g.clean` before the new epoch or
+    // alias guard exists.
+    let mut pending_clean_mask = 0u64;
     for bit in BitsOf(written_w) {
         let block = word_base + bit;
         if (unsettled_w >> bit) & 1 != 0 || unsettled(block, block + 1) {
             continue;
         }
-        if BESIDE.take(block) {
+        if !use_unlocked && BESIDE.take(block) {
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
         if (prot_w >> bit) & 1 != 0 {
@@ -4178,7 +4185,11 @@ fn guard_stripe(
                 pub_w |= 1u64 << bit;
                 continue;
             }
-            g.clean.insert(block);
+            if use_unlocked {
+                pending_clean_mask |= 1u64 << bit;
+            } else {
+                g.clean.insert(block);
+            }
             prot_cover_mask |= 1u64 << bit;
         } else if (pend_w >> bit) & 1 == 0
             && !g.foreign.contains(&block)
@@ -4207,8 +4218,12 @@ fn guard_stripe(
                         g.protected.insert(b);
                         VIEW_BLOCKS.set(b);
                         WATCHED_BLOCKS.clear(b);
-                        if !OPENING.any(b, b + 1) && !BESIDE.any(b, b + 1) {
-                            g.clean.insert(b);
+                        // Do not check `!BESIDE` yet: a prior VEH fault (`open_unlocked`)
+                        // sets `BESIDE` on `b` and we intentionally defer `BESIDE.take(b)`
+                        // until after all out-of-lock VPs finish (right before `note_global_page`),
+                        // where `!BESIDE.any(b, b+1)` is re-verified before `g.clean.insert(b)`.
+                        if !OPENING.any(b, b + 1) {
+                            pending_clean_mask |= 1u64 << (b - word_base);
                         }
                     }
                     VpOutcome::Absent(is_held) => {
@@ -4237,7 +4252,15 @@ fn guard_stripe(
             let prof = prof_refresh();
             let pc_t = prof.then(std::time::Instant::now);
             if let Some(vp_gate) = vp_gate.as_ref() {
-                cover_in_shard_plan(&mut g, s, word_base, aliased_mask, deferred_aliases, alias_scratch);
+                cover_in_shard_plan(
+                    &mut g,
+                    s,
+                    word_base,
+                    aliased_mask,
+                    &mut pending_clean_mask,
+                    deferred_aliases,
+                    alias_scratch,
+                );
                 if !alias_scratch.to_vp.is_empty() {
                     alias_scratch.to_vp.sort_unstable();
                     alias_scratch.to_vp.dedup();
@@ -4277,8 +4300,24 @@ fn guard_stripe(
                     }
                     let mut failed_blocks = 0u64;
                     for &(parent, ob) in &alias_scratch.need_same {
-                        if !g.protected.contains(ob) || OPENING.any(ob, ob + 1) || BESIDE.any(parent, parent + 1) {
+                        if !g.protected.contains(ob)
+                            || OPENING.any(ob, ob + 1)
+                            || unsettled(parent, parent + 1)
+                        {
                             failed_blocks += 1;
+                            pending_clean_mask &= !(1u64 << (parent - word_base));
+                            g.clean.remove(parent);
+                        }
+                    }
+                    for &(parent, ob) in &alias_scratch.need_cross {
+                        if !PROTECTED.any(ob, ob + 1)
+                            || PENDING_PROTECT.any(ob, ob + 1)
+                            || !ALIASED.any(ob, ob + 1)
+                            || OPENING.any(ob, ob + 1)
+                            || unsettled(parent, parent + 1)
+                        {
+                            failed_blocks += 1;
+                            pending_clean_mask &= !(1u64 << (parent - word_base));
                             g.clean.remove(parent);
                         }
                     }
@@ -4294,11 +4333,24 @@ fn guard_stripe(
             }
         }
     }
-    if prot_cover_mask != 0 {
-        pub_w |= g.clean.word(w) & prot_cover_mask;
-    }
-    if need_mask != 0 {
-        pub_w |= (g.clean.word(w) | g.held.word(w)) & need_mask;
+    if use_unlocked {
+        // Now that all out-of-lock `VirtualProtect` calls are complete and `g`
+        // will not be dropped again, safely consume `BESIDE` bits for settled
+        // dirty blocks right before committing their epoch in `WRITTEN_EPOCHS`.
+        for bit in BitsOf(written_w) {
+            let block = word_base + bit;
+            if unsettled(block, block + 1) {
+                pending_clean_mask &= !(1u64 << bit);
+                continue;
+            }
+            if BESIDE.take(block) {
+                put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        // Validate any candidate clean blocks still hold their guard after any
+        // lock-drop window before marking `g.clean` (deferred until after
+        // `advance_journal_committed` on `commit_inline` below).
+        pending_clean_mask &= g.protected.word(w);
     }
     let mut committed = 0u64;
     if commit_inline {
@@ -4311,6 +4363,24 @@ fn guard_stripe(
         committed = shard_now;
         if let Some(t) = jw_t {
             WPROF[8].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        if use_unlocked && pending_clean_mask != 0 {
+            for bit in BitsOf(pending_clean_mask) {
+                let block = word_base + bit;
+                if g.protected.contains(block)
+                    && !OPENING.any(block, block + 1)
+                    && !BESIDE.any(block, block + 1)
+                    && !unsettled(block, block + 1)
+                {
+                    g.clean.insert(block);
+                }
+            }
+        }
+        if prot_cover_mask != 0 {
+            pub_w |= g.clean.word(w) & prot_cover_mask;
+        }
+        if need_mask != 0 {
+            pub_w |= (g.clean.word(w) | g.held.word(w)) & need_mask;
         }
         if pub_w != 0 {
             for bit in BitsOf(pub_w) {
@@ -4326,8 +4396,28 @@ fn guard_stripe(
                 }
             }
         }
-    } else if pub_w != 0 {
-        all_publishable.extend(BitsOf(pub_w).map(|bit| word_base + bit));
+    } else {
+        if use_unlocked && pending_clean_mask != 0 {
+            for bit in BitsOf(pending_clean_mask) {
+                let block = word_base + bit;
+                if g.protected.contains(block)
+                    && !OPENING.any(block, block + 1)
+                    && !BESIDE.any(block, block + 1)
+                    && !unsettled(block, block + 1)
+                {
+                    g.clean.insert(block);
+                }
+            }
+        }
+        if prot_cover_mask != 0 {
+            pub_w |= g.clean.word(w) & prot_cover_mask;
+        }
+        if need_mask != 0 {
+            pub_w |= (g.clean.word(w) | g.held.word(w)) & need_mask;
+        }
+        if pub_w != 0 {
+            all_publishable.extend(BitsOf(pub_w).map(|bit| word_base + bit));
+        }
     }
     drop(g);
     if !commit_inline {
@@ -4975,6 +5065,7 @@ fn cover_in_shard_plan(
     shard: usize,
     word_base: usize,
     aliased_mask: u64,
+    pending_clean_mask: &mut u64,
     deferred_aliases: &mut Vec<(usize, usize, Vec<usize>)>,
     scratch: &mut AliasScratch,
 ) {
@@ -4983,6 +5074,7 @@ fn cover_in_shard_plan(
     let mut deferred = 0u64;
     let mut failed_blocks = 0u64;
     scratch.need_same.clear();
+    scratch.need_cross.clear();
     scratch.to_vp.clear();
     let rest_dur = rest();
     let mut rem = aliased_mask;
@@ -5025,6 +5117,7 @@ fn cover_in_shard_plan(
             g.alias(block);
             if has_cross && (need_cross_lock || TOLD.any(block, block + 1) || BESIDE.any(block, block + 1)) {
                 deferred += 1;
+                *pending_clean_mask &= !(1u64 << (block - word_base));
                 g.clean.remove(block);
                 let others: Vec<usize> = all_views.iter().copied().filter(|&at| at != self_page).collect();
                 deferred_aliases.push((shard, block, others));
@@ -5041,13 +5134,17 @@ fn cover_in_shard_plan(
                     if OPENING.any(ob, ob + 1) || g.pending_protect.contains(ob) {
                         covered = false;
                     } else if g.protected.contains(ob) {
-                        // Already guarded in this shard.
+                        // Track already-protected same-shard aliases too so we
+                        // re-verify they didn't fault open while `g` is dropped
+                        // for another alias in `to_vp`.
+                        scratch.need_same.push((block, ob));
                     } else if g.left_alone(ob) {
                         covered = false;
                     } else if soft_block(ob) {
                         PROTECTED.set(ob);
                         g.protected.insert(ob);
                         SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        scratch.need_same.push((block, ob));
                     } else if g.rests(ob, rest_dur) {
                         covered = false;
                     } else {
@@ -5061,10 +5158,13 @@ fn cover_in_shard_plan(
                         scratch.need_same.push((block, ob));
                         scratch.to_vp.push(ob);
                     }
+                } else {
+                    scratch.need_cross.push((block, ob));
                 }
             }
             if !covered {
                 failed_blocks += 1;
+                *pending_clean_mask &= !(1u64 << (block - word_base));
                 g.clean.remove(block);
             }
         });
@@ -5100,6 +5200,7 @@ fn cover_in_shard_mask(
     let mut deferred = 0u64;
     let mut failed_blocks = 0u64;
     scratch.need_same.clear();
+    scratch.need_cross.clear();
     scratch.to_vp.clear();
     let rest_dur = rest();
     let mut rem = aliased_mask;
@@ -5179,6 +5280,8 @@ fn cover_in_shard_mask(
                         scratch.need_same.push((block, ob));
                         scratch.to_vp.push(ob);
                     }
+                } else {
+                    scratch.need_cross.push((block, ob));
                 }
             }
             if !covered {
