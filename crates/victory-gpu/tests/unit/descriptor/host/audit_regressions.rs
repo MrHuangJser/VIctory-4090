@@ -146,7 +146,7 @@ fn stage_listed_on_hit_releases_view_shard_lock() {
     let mut batch = host_heap.begin_table_batch();
     let mut retired = Vec::new();
     let mut on_hit_called = false;
-    let outcome = batch.stage_listed_with(0x1234, words, 0, &mut retired, |_, hit| {
+    let outcome = batch.stage_listed_with(0x1234, words, 0, &mut retired, |_, _, hit| {
         assert!(!hit, "first lookup must be a cold miss");
         on_hit_called = true;
         // Must NOT hold `VIEW_SHARDS[shard].read()` here; otherwise a

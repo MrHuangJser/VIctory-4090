@@ -185,6 +185,46 @@ unsafe impl Send for CrossWork {}
 
 static CROSS_WORK: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
 
+/// Maximum total dirty bytes per submission staged into GPU-ordered
+/// `PreUpload` batches (`VICTORY_CROSS_UPLOAD_MAX_MB`, default `64` MiB,
+/// clamped to `16..=128` MiB). Batches exceeding [`RING_SLAB_BYTES`] (`32 MiB`)
+/// are split cleanly across multiple ring-slab slices so `CROSS_RING` BAR
+/// memory absorbs heavy camera-turn spikes without falling back to a full GPU
+/// fence wait (`nc_wait`).
+fn max_submission_upload_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = std::env::var("VICTORY_CROSS_UPLOAD_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .clamp(16, 128);
+        mb << 20
+    })
+}
+
+/// Partitions `sizes` into contiguous `(start, end, batch_bytes)` ranges where
+/// each batch fits within `slab_limit` (except a single item larger than
+/// `slab_limit`, which forms its own batch).
+fn pack_upload_batches(sizes: &[usize], slab_limit: usize) -> Vec<(usize, usize, usize)> {
+    let mut batches = Vec::new();
+    let mut start = 0usize;
+    let mut acc = 0usize;
+    for (i, &sz) in sizes.iter().enumerate() {
+        if i > start && acc.saturating_add(sz) > slab_limit {
+            batches.push((start, i, acc));
+            start = i;
+            acc = sz;
+        } else {
+            acc = acc.saturating_add(sz);
+        }
+    }
+    if start < sizes.len() {
+        batches.push((start, sizes.len(), acc));
+    }
+    batches
+}
+
 /// Persistent 32 MiB ring slabs (Resizable BAR `GPU_UPLOAD` VRAM when
 /// available and within budget, falling back to Write-Back L0 SysRAM)
 /// servicing transient non-carded pre-uploads with zero per-frame
@@ -355,6 +395,11 @@ fn release_ring_slice(slab_idx: usize, ticket: u64) {
 /// 0: take_pooled_upload ns, 1: copy_mapped ns, 2: commit_dirty_runs ns,
 /// 3: slab/fallback allocations, 4: last upload backing (0=WC SysRAM, 1=WB SysRAM, 2=BAR VRAM).
 static NC_COPY_PROF: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Breakdown of `non-carded fence waits` triggers (`VICTORY_PROF_REFRESH=1`):
+/// 0=writers, 1=cap_a, 2=c_gpu_wr, 3=c_landing, 4=c_noprefront,
+/// 5=c_has_run, 6=c_title_alias, 7=c_inplace, 8=c_dirty, 9=alloc_or_defcap,
+/// 10=max_shadow_kb, 11=max_dirty_kb.
+static NC_WAIT_WHY: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 pub(super) fn nc_copy_prof_take() -> [u64; 5] {
     let mut out = [0u64; 5];
@@ -1644,7 +1689,7 @@ pub(super) fn stage_noncarded_conflicts(
     // Align conflict checks to `watch::PAGE` (64 KiB) because guarded/whole-page
     // refreshes copy full 64 KiB pages into `dst.data`.
     const PAGE_MASK: usize = PIECE - 1;
-    const MAX_SUBMISSION_UPLOAD_BYTES: usize = 16 << 20;
+    let max_submission_upload_bytes = max_submission_upload_bytes();
     let mut max_host: Option<u64> = None;
 
     // 1. Merge all active flights' `noncarded_reads` once per `batch.spans`
@@ -1700,6 +1745,9 @@ pub(super) fn stage_noncarded_conflicts(
                                 let landing_touches =
                                     !landing_ranges.is_empty() && landing_ranges.iter().any(|&(a, b)| a < ov_hi && b > ov_lo);
                                 if landing_touches || !w.nothing_new_raw(&batch.ahead_snap, ov_lo, ov_hi - ov_lo) {
+                                    if prof {
+                                        NC_WAIT_WHY[0].fetch_add(1, Ordering::Relaxed);
+                                    }
                                     max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
                                 }
                             }
@@ -1906,6 +1954,23 @@ pub(super) fn stage_noncarded_conflicts(
             });
             continue;
         }
+        if prof {
+            let reason = if has_gpu_write && gpu_written {
+                2
+            } else if landing_touches {
+                3
+            } else if !batch.pre_front_ready {
+                4
+            } else if batch.front_has_run {
+                5
+            } else if title_hit || alias_hit {
+                6
+            } else {
+                7
+            };
+            NC_WAIT_WHY[reason].fetch_add(1, Ordering::Relaxed);
+            NC_WAIT_WHY[10].fetch_max(s_size >> 10, Ordering::Relaxed);
+        }
         max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
     }
     MERGED_TLS.with_borrow_mut(|m| *m = merged);
@@ -1957,7 +2022,7 @@ pub(super) fn stage_noncarded_conflicts(
                     batch.ahead.insert(job.key, (job.r_from, job.r_to));
                     continue;
                 }
-                if total_upload_bytes.saturating_add(dirty.bytes) <= MAX_SUBMISSION_UPLOAD_BYTES {
+                if total_upload_bytes.saturating_add(dirty.bytes) <= max_submission_upload_bytes {
                     total_upload_bytes += dirty.bytes;
                     to_stage.push(Staged {
                         idx: job.idx,
@@ -1969,6 +2034,10 @@ pub(super) fn stage_noncarded_conflicts(
                         dirty,
                     });
                 } else {
+                    if prof {
+                        NC_WAIT_WHY[1].fetch_add(1, Ordering::Relaxed);
+                        NC_WAIT_WHY[11].fetch_max((dirty.bytes >> 10) as u64, Ordering::Relaxed);
+                    }
                     max_host = Some(max_host.map_or(job.fence, |m| m.max(job.fence)));
                 }
             } else if dirty.runs.is_empty() {
@@ -1977,6 +2046,11 @@ pub(super) fn stage_noncarded_conflicts(
                     batch.ahead.insert(job.key, (job.r_from, job.r_to));
                 }
             } else {
+                if prof {
+                    NC_WAIT_WHY[8].fetch_add(1, Ordering::Relaxed);
+                    NC_WAIT_WHY[10].fetch_max(batch.spans[job.idx].0.span().1 >> 10, Ordering::Relaxed);
+                    NC_WAIT_WHY[11].fetch_max((dirty.bytes >> 10) as u64, Ordering::Relaxed);
+                }
                 max_host = Some(max_host.map_or(job.fence, |m| m.max(job.fence)));
             }
         }
@@ -1987,137 +2061,147 @@ pub(super) fn stage_noncarded_conflicts(
 
     if !to_stage.is_empty() {
         let t_copy = prof.then(std::time::Instant::now);
-        let t_alloc = prof.then(std::time::Instant::now);
-        let upload_opt = take_pooled_upload(host, total_upload_bytes);
-        if let Some(t) = t_alloc {
-            NC_COPY_PROF[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        if let Some(upload) = upload_opt {
-            let mut items: Vec<(Arc<Shadow>, Vec<(usize, usize, usize)>)> = Vec::with_capacity(to_stage.len());
-            let mut copies: Vec<(usize, usize, usize)> = Vec::new();
-            let mut to_commit: Vec<(Arc<Shadow>, crate::shadow::DirtyRuns)> = Vec::with_capacity(to_stage.len());
-            let mut off = 0usize;
-            for s in to_stage {
-                let mut runs = Vec::with_capacity(s.dirty.runs.len());
-                for &(a, b) in &s.dirty.runs {
-                    let len = b - a;
-                    copies.push((a, off, len));
-                    runs.push((a, b, off));
-                    off += len;
-                }
-                batch.front_spans[s.idx] = (s.key, usize::MAX, 0);
-                batch.ahead.insert(s.key, (s.r_from, s.r_to));
-                items.push((s.dst.clone(), runs));
-                to_commit.push((s.dst, s.dirty));
+        let sizes: Vec<usize> = to_stage.iter().map(|s| s.dirty.bytes).collect();
+        let batches = pack_upload_batches(&sizes, RING_SLAB_BYTES);
+        let mut stage_iter = to_stage.into_iter();
+        for (b_start, b_end, batch_bytes) in batches {
+            let b_len = b_end - b_start;
+            let batch_staged: Vec<Staged> = stage_iter.by_ref().take(b_len).collect();
+            let t_alloc = prof.then(std::time::Instant::now);
+            let upload_opt = take_pooled_upload(host, batch_bytes);
+            if let Some(t) = t_alloc {
+                NC_COPY_PROF[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            const COPY_CHUNK: usize = 128 << 10;
-            const TASK_TARGET: usize = 32 << 10;
-            let mut chunks: Vec<(usize, usize, usize)> = Vec::with_capacity(copies.len());
-            for &(mut a, mut dst_off, mut len) in &copies {
-                while len > COPY_CHUNK {
-                    chunks.push((a, dst_off, COPY_CHUNK));
-                    a += COPY_CHUNK;
-                    dst_off += COPY_CHUNK;
-                    len -= COPY_CHUNK;
+            if let Some(upload) = upload_opt {
+                let mut items: Vec<(Arc<Shadow>, Vec<(usize, usize, usize)>)> = Vec::with_capacity(batch_staged.len());
+                let mut copies: Vec<(usize, usize, usize)> = Vec::new();
+                let mut to_commit: Vec<(Arc<Shadow>, crate::shadow::DirtyRuns)> = Vec::with_capacity(batch_staged.len());
+                let mut off = 0usize;
+                for s in batch_staged {
+                    let mut runs = Vec::with_capacity(s.dirty.runs.len());
+                    for &(a, b) in &s.dirty.runs {
+                        let len = b - a;
+                        copies.push((a, off, len));
+                        runs.push((a, b, off));
+                        off += len;
+                    }
+                    batch.front_spans[s.idx] = (s.key, usize::MAX, 0);
+                    batch.ahead.insert(s.key, (s.r_from, s.r_to));
+                    items.push((s.dst.clone(), runs));
+                    to_commit.push((s.dst, s.dirty));
                 }
-                if len > 0 {
-                    chunks.push((a, dst_off, len));
-                }
-            }
-            let base_ptr = upload.ptr as usize;
-            let upload_on_card = upload.on_card;
-            let mut tasks: Vec<(usize, usize)> = Vec::new();
-            if total_upload_bytes >= (64 << 10) && chunks.len() >= 2 {
-                // Pack small 4 KiB runs into >= 32 KiB worker tasks to cut
-                // atomic claim traffic on the wide pool.
-                let mut start = 0usize;
-                let mut acc = 0usize;
-                for (i, &(_, _, len)) in chunks.iter().enumerate() {
-                    acc += len;
-                    if acc >= TASK_TARGET || i + 1 == chunks.len() {
-                        tasks.push((start, i + 1));
-                        start = i + 1;
-                        acc = 0;
+                const COPY_CHUNK: usize = 128 << 10;
+                const TASK_TARGET: usize = 32 << 10;
+                let mut chunks: Vec<(usize, usize, usize)> = Vec::with_capacity(copies.len());
+                for &(mut a, mut dst_off, mut len) in &copies {
+                    while len > COPY_CHUNK {
+                        chunks.push((a, dst_off, COPY_CHUNK));
+                        a += COPY_CHUNK;
+                        dst_off += COPY_CHUNK;
+                        len -= COPY_CHUNK;
+                    }
+                    if len > 0 {
+                        chunks.push((a, dst_off, len));
                     }
                 }
-            }
-            let n_copy_tasks = tasks.len();
-            let n_commit_tasks = if to_commit.len() >= 8 { to_commit.len().div_ceil(8) } else { 0 };
-            if n_copy_tasks >= 2 || n_commit_tasks >= 2 {
-                let chunks_ref = &chunks;
-                let tasks_ref = &tasks;
-                let commit_ref = &to_commit;
-                let copy_jobs = n_copy_tasks.max(usize::from(!chunks.is_empty()));
-                let total_jobs = copy_jobs + n_commit_tasks.max(usize::from(!to_commit.is_empty()));
-                crate::shadow::wide_each_scoped(total_jobs, 1, &|lo, hi| {
-                    for job in lo..hi {
-                        if job < copy_jobs {
-                            let tc = prof.then(std::time::Instant::now);
-                            let (c_lo, c_hi) = if n_copy_tasks >= 2 {
-                                tasks_ref[job]
-                            } else {
-                                (0, chunks_ref.len())
-                            };
-                            for &(a, dst_off, len) in &chunks_ref[c_lo..c_hi] {
-                                // SAFETY: disjoint non-overlapping slices inside `upload.ptr`.
-                                let dst_ptr = unsafe { (base_ptr as *mut u8).add(dst_off) };
-                                if upload_on_card {
-                                    crate::host::copy_mapped_wc(dst_ptr, a as *const u8, len);
-                                } else {
-                                    crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
-                                }
-                            }
-                            if let Some(t) = tc {
-                                NC_COPY_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                            }
-                        } else {
-                            let tm = prof.then(std::time::Instant::now);
-                            let ci = job - copy_jobs;
-                            let (s_lo, s_hi) = if n_commit_tasks >= 2 {
-                                (ci * 8, ((ci + 1) * 8).min(commit_ref.len()))
-                            } else {
-                                (0, commit_ref.len())
-                            };
-                            for (dst, dirty) in &commit_ref[s_lo..s_hi] {
-                                dst.commit_dirty_runs(dirty);
-                            }
-                            if let Some(t) = tm {
-                                NC_COPY_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                            }
+                let base_ptr = upload.ptr as usize;
+                let upload_on_card = upload.on_card;
+                let mut tasks: Vec<(usize, usize)> = Vec::new();
+                if batch_bytes >= (64 << 10) && chunks.len() >= 2 {
+                    // Pack small 4 KiB runs into >= 32 KiB worker tasks to cut
+                    // atomic claim traffic on the wide pool.
+                    let mut start = 0usize;
+                    let mut acc = 0usize;
+                    for (i, &(_, _, len)) in chunks.iter().enumerate() {
+                        acc += len;
+                        if acc >= TASK_TARGET || i + 1 == chunks.len() {
+                            tasks.push((start, i + 1));
+                            start = i + 1;
+                            acc = 0;
                         }
                     }
-                });
-            } else {
-                let tc = prof.then(std::time::Instant::now);
-                for &(a, dst_off, len) in &chunks {
-                    // SAFETY: `upload.ptr` spans `upload.cap >= total_upload_bytes`,
-                    // and `dst_off + len <= total_upload_bytes`.
-                    let dst_ptr = unsafe { (base_ptr as *mut u8).add(dst_off) };
-                    if upload_on_card {
-                        crate::host::copy_mapped_wc(dst_ptr, a as *const u8, len);
-                    } else {
-                        crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                }
+                let n_copy_tasks = tasks.len();
+                let n_commit_tasks = if to_commit.len() >= 8 { to_commit.len().div_ceil(8) } else { 0 };
+                if n_copy_tasks >= 2 || n_commit_tasks >= 2 {
+                    let chunks_ref = &chunks;
+                    let tasks_ref = &tasks;
+                    let commit_ref = &to_commit;
+                    let copy_jobs = n_copy_tasks.max(usize::from(!chunks.is_empty()));
+                    let total_jobs = copy_jobs + n_commit_tasks.max(usize::from(!to_commit.is_empty()));
+                    crate::shadow::wide_each_scoped(total_jobs, 1, &|lo, hi| {
+                        for job in lo..hi {
+                            if job < copy_jobs {
+                                let tc = prof.then(std::time::Instant::now);
+                                let (c_lo, c_hi) = if n_copy_tasks >= 2 {
+                                    tasks_ref[job]
+                                } else {
+                                    (0, chunks_ref.len())
+                                };
+                                for &(a, dst_off, len) in &chunks_ref[c_lo..c_hi] {
+                                    // SAFETY: disjoint non-overlapping slices inside `upload.ptr`.
+                                    let dst_ptr = unsafe { (base_ptr as *mut u8).add(dst_off) };
+                                    if upload_on_card {
+                                        crate::host::copy_mapped_wc(dst_ptr, a as *const u8, len);
+                                    } else {
+                                        crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                                    }
+                                }
+                                if let Some(t) = tc {
+                                    NC_COPY_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                }
+                            } else {
+                                let tm = prof.then(std::time::Instant::now);
+                                let ci = job - copy_jobs;
+                                let (s_lo, s_hi) = if n_commit_tasks >= 2 {
+                                    (ci * 8, ((ci + 1) * 8).min(commit_ref.len()))
+                                } else {
+                                    (0, commit_ref.len())
+                                };
+                                for (dst, dirty) in &commit_ref[s_lo..s_hi] {
+                                    dst.commit_dirty_runs(dirty);
+                                }
+                                if let Some(t) = tm {
+                                    NC_COPY_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    let tc = prof.then(std::time::Instant::now);
+                    for &(a, dst_off, len) in &chunks {
+                        // SAFETY: `upload.ptr` spans `upload.cap >= batch_bytes`,
+                        // and `dst_off + len <= batch_bytes`.
+                        let dst_ptr = unsafe { (base_ptr as *mut u8).add(dst_off) };
+                        if upload_on_card {
+                            crate::host::copy_mapped_wc(dst_ptr, a as *const u8, len);
+                        } else {
+                            crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                        }
+                    }
+                    if let Some(t) = tc {
+                        NC_COPY_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    let tm = prof.then(std::time::Instant::now);
+                    for (dst, dirty) in &to_commit {
+                        dst.commit_dirty_runs(dirty);
+                    }
+                    if let Some(t) = tm {
+                        NC_COPY_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                 }
-                if let Some(t) = tc {
-                    NC_COPY_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                STATS[6].fetch_add(items.len() as u64, Ordering::Relaxed);
+                if prof {
+                    super::SPLIT1_PROF[8].fetch_add(batch_bytes as u64, Ordering::Relaxed);
                 }
-                let tm = prof.then(std::time::Instant::now);
-                for (dst, dirty) in &to_commit {
-                    dst.commit_dirty_runs(dirty);
+                uploads.push(PreUpload { upload, items });
+            } else {
+                if prof {
+                    NC_WAIT_WHY[9].fetch_add(1, Ordering::Relaxed);
                 }
-                if let Some(t) = tm {
-                    NC_COPY_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                for s in batch_staged {
+                    max_host = Some(max_host.map_or(s.fence, |m| m.max(s.fence)));
                 }
-            }
-            STATS[6].fetch_add(items.len() as u64, Ordering::Relaxed);
-            if prof {
-                super::SPLIT1_PROF[8].fetch_add(total_upload_bytes as u64, Ordering::Relaxed);
-            }
-            uploads.push(PreUpload { upload, items });
-        } else {
-            for s in to_stage {
-                max_host = Some(max_host.map_or(s.fence, |m| m.max(s.fence)));
             }
         }
         if let Some(t) = t_copy {
@@ -2143,7 +2227,7 @@ pub(super) fn stage_deferred_preuploads(
     if batch.ahead_snap.is_empty() && crate::watch::is_kept() {
         crate::watch::ahead_snapshot_into(&mut batch.ahead_snap);
     }
-    const MAX_DEFERRED_UPLOAD_BYTES: usize = 8 << 20;
+    const MAX_DEFERRED_UPLOAD_BYTES: usize = RING_SLAB_BYTES;
     struct DeferredStaged {
         dst: Arc<Shadow>,
         from: usize,
@@ -2176,6 +2260,10 @@ pub(super) fn stage_deferred_preuploads(
                 dirty,
             });
         } else {
+            if crate::watch::prof_refresh() {
+                NC_WAIT_WHY[9].fetch_add(1, Ordering::Relaxed);
+                NC_WAIT_WHY[11].fetch_max((dirty.bytes >> 10) as u64, Ordering::Relaxed);
+            }
             max_fence = max_fence.max(fence);
             fallback.push((dst, u_from, u_to));
         }
@@ -2953,6 +3041,26 @@ pub(super) fn log(frames: f64) {
         s[12] as f64 / frames,
         s[13] as f64 / 1024.0 / frames,
     );
+    if crate::watch::prof_refresh() {
+        let w: [u64; 12] = std::array::from_fn(|i| NC_WAIT_WHY[i].swap(0, Ordering::Relaxed));
+        if w[..10].iter().any(|&n| n != 0) {
+            tracing::info!(
+                "nc_wait_why/f: writers={:.2} cap_a={:.2} c_gpu_wr={:.2} c_land={:.2} c_nopre={:.2} c_run={:.2} c_ta={:.2} c_inp={:.2} c_dirty={:.2} alloc_def={:.2} (max_sh={}KB max_dirty={}KB)",
+                w[0] as f64 / frames,
+                w[1] as f64 / frames,
+                w[2] as f64 / frames,
+                w[3] as f64 / frames,
+                w[4] as f64 / frames,
+                w[5] as f64 / frames,
+                w[6] as f64 / frames,
+                w[7] as f64 / frames,
+                w[8] as f64 / frames,
+                w[9] as f64 / frames,
+                w[10],
+                w[11],
+            );
+        }
+    }
 }
 
 #[cfg(test)]

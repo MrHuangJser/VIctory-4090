@@ -7042,7 +7042,7 @@ impl State {
                             };
                             if let Some(words) = rec
                                 && lookup
-                                    .with_entry(words, |listed| {
+                                    .with_entry(words, |listed, pooled| {
                                         let Some(kind) = kind.or_else(|| listed.kind()) else {
                                             return;
                                         };
@@ -7075,7 +7075,7 @@ impl State {
                                             list,
                                             kind,
                                             listed.view_ref(),
-                                            listed.buf_copy_ref(),
+                                            listed.buf_copy_arc(pooled),
                                             bw,
                                             iw,
                                         );
@@ -7264,7 +7264,7 @@ impl State {
                                 words,
                                 index,
                                 &mut retired,
-                                |listed, hit| {
+                                |listed, pooled, hit| {
                                     if let Some(t) = slot_t {
                                         let ns = t.elapsed().as_nanos() as u64;
                                         if hit {
@@ -7311,7 +7311,7 @@ impl State {
                                                     list,
                                                     kind,
                                                     listed.view_ref(),
-                                                    listed.buf_copy_ref(),
+                                                    listed.buf_copy_arc(pooled),
                                                     false,
                                                     false,
                                                 );
@@ -7340,7 +7340,7 @@ impl State {
                                                 list,
                                                 kind,
                                                 listed.view_ref(),
-                                                listed.buf_copy_ref(),
+                                                listed.buf_copy_arc(pooled),
                                                 false,
                                                 false,
                                             );
@@ -7378,7 +7378,7 @@ impl State {
                                                     list,
                                                     kind,
                                                     listed.view_ref(),
-                                                    listed.buf_copy_ref(),
+                                                    listed.buf_copy_arc(pooled),
                                                     bw,
                                                     iw,
                                                 );
@@ -8995,20 +8995,20 @@ fn readable_listed_uav(
     list: &HostList,
     kind: ResourceType,
     view: Option<&View>,
-    buf_copy: Option<&(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    buf_copy: Option<(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     buf_stores: bool,
     img_stores: bool,
 ) {
     if let Some((shadow, address, len)) = buf_copy {
-        shadow.refresh(list, *address, *len);
+        shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
             if buf_stores {
-                shadow.shader_writes(list, *address, *len, 0);
+                shadow.shader_writes(list, address, len, 0);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
-                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, *len);
+                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
                 }
             }
         }

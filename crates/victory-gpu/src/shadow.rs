@@ -8548,6 +8548,18 @@ pub(crate) fn all_layout_generations() -> (u64, u64, u64) {
 }
 
 #[inline]
+pub(crate) fn shadow_generations() -> (u64, u64) {
+    (load_changed(&BUFFERS_CHANGED), load_changed(&LOOSE_CHANGED))
+}
+
+#[inline]
+pub(crate) fn note_loose_hit(shadow: &Shadow, address: u64, end: u64) {
+    if shadow.window {
+        note_loose_use(shadow, address, end, false);
+    }
+}
+
+#[inline]
 pub(crate) fn note_loose_root_use(shadow: &Shadow, address: u64) {
     if shadow.window {
         note_loose_use(shadow, address, address.saturating_add(1), true);
@@ -8584,13 +8596,28 @@ fn note_loose_use(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
 /// `remember()` (avoiding cross-CCD `Arc::downgrade`/`Weak::drop` bounces on
 /// shared ring-buffer heaps). `FOUND` caches `LOOSE` hits before falling back
 /// to binary searching `TLS_BSNAP` and `TLS_LSNAP`.
+/// Valid lookup interval `(lo, hi, backing_end, (bgen, lgen))` under which any
+/// sized (`len > 1`, `any == false`) lookup with `lo <= addr < hi && addr + len <= backing_end`
+/// resolves to the exact same [`Shadow`] as long as [`shadow_generations`] matches.
+pub(crate) type ShadowValidSpan = (u64, u64, u64, (u64, u64));
+
 fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Shadow>> {
+    found_lockfree_with_span(address, len, end, any).map(|(s, _)| s)
+}
+
+fn found_lockfree_with_span(
+    address: u64,
+    len: u64,
+    end: u64,
+    any: bool,
+) -> Option<(Arc<Shadow>, Option<ShadowValidSpan>)> {
     enum BufRes {
-        Hit(u64, Arc<Shadow>),
+        Hit(u64, Arc<Shadow>, u64, u64, u64),
         Unmade,
         Miss(u64),
     }
     let bgen = load_changed(&BUFFERS_CHANGED);
+    let lgen_for_span = load_changed(&LOOSE_CHANGED);
     // 1. O(1) hot-interval + direct-mapped check inside `TLS_BSNAP` (covers
     //    dynamic ring buffers even when every draw passes a unique offset).
     let hot_res = TLS_BSNAP.with(|cell| {
@@ -8603,7 +8630,7 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
                     s.hot[..=i].rotate_right(1);
                 }
                 return match s.snap[idx].shadow.as_ref().and_then(std::sync::Weak::upgrade) {
-                    Some(shadow) => BufRes::Hit(s.bgen, shadow),
+                    Some(shadow) => BufRes::Hit(s.bgen, shadow, lo, hi, buf_end),
                     None => BufRes::Unmade,
                 };
             }
@@ -8613,19 +8640,20 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
             s.hot.rotate_right(1);
             s.hot[0] = (lo, hi, buf_end, idx);
             return match s.snap[idx].shadow.as_ref().and_then(std::sync::Weak::upgrade) {
-                Some(shadow) => BufRes::Hit(s.bgen, shadow),
+                Some(shadow) => BufRes::Hit(s.bgen, shadow, lo, hi, buf_end),
                 None => BufRes::Unmade,
             };
         }
         BufRes::Miss(s.bgen)
     });
     let snap_bgen = match hot_res {
-        BufRes::Hit(sg, shadow) => {
+        BufRes::Hit(sg, shadow, lo, hi, buf_end) => {
             // Whoever takes the map to let a copy go finds it held now, or had
             // counted before: then it is not handed out.
             fence_after_upgrade();
             if load_changed(&BUFFERS_CHANGED) == sg {
-                return Some(shadow);
+                let span = (len > 1 && !any).then_some((lo, hi, buf_end, (sg, lgen_for_span)));
+                return Some((shadow, span));
             }
             return None;
         }
@@ -8650,18 +8678,22 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
             && address < h.hi
             && end <= h.win_end
         {
-            s.snap[h.idx].shadow.upgrade()
+            s.snap[h.idx]
+                .shadow
+                .upgrade()
+                .map(|sh| (sh, h.lo, h.hi, h.win_end))
         } else {
             None
         }
     });
-    if let Some(shadow) = hot_loose {
+    if let Some((shadow, lo, hi, win_end)) = hot_loose {
         fence_after_upgrade();
         if load_changed(&BUFFERS_CHANGED) == snap_bgen
             && load_changed(&LOOSE_CHANGED) == lgen
         {
             note_loose_use(&shadow, address, end, unsized_ask);
-            return Some(shadow);
+            let span = (len > 1 && !any).then_some((lo, hi, win_end, (snap_bgen, lgen)));
+            return Some((shadow, span));
         }
         return None;
     }
@@ -8683,14 +8715,14 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
             && load_changed(&LOOSE_CHANGED) == lgen
         {
             note_loose_use(&shadow, address, end, unsized_ask);
-            return Some(shadow);
+            return Some((shadow, None));
         }
     }
 
     // 3. Binary search flat RCU snapshot of `BUFFERS` and record either its
     //    exact validity interval in `hot` or the buffer-free gap `[buf_lo, buf_hi)`.
     enum BufSearch {
-        Hit(u64, Arc<Shadow>),
+        Hit(u64, Arc<Shadow>, Option<(u64, u64, u64)>),
         Unmade,
         Gap(u64, u64, u64),
     }
@@ -8702,14 +8734,17 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
         match snap_buf_find_or_gap(&s.snap, address, end) {
             Ok((idx, lo, hi)) => {
                 let buf_end = s.snap[idx].end;
-                if lo < hi && lo < buf_end {
+                let valid = if lo < hi && lo < buf_end {
                     let entry = (lo, hi, buf_end, idx);
                     s.hot.rotate_right(1);
                     s.hot[0] = entry;
                     s.dm[buf_dm_slot(address)] = entry;
-                }
+                    Some((lo, hi, buf_end))
+                } else {
+                    None
+                };
                 match s.snap[idx].shadow.as_ref().and_then(std::sync::Weak::upgrade) {
-                    Some(shadow) => BufSearch::Hit(s.bgen, shadow),
+                    Some(shadow) => BufSearch::Hit(s.bgen, shadow, valid),
                     None => BufSearch::Unmade,
                 }
             }
@@ -8717,10 +8752,15 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
         }
     });
     let (snap_bgen, buf_lo, buf_hi) = match bres {
-        BufSearch::Hit(sg, shadow) => {
+        BufSearch::Hit(sg, shadow, valid) => {
             fence_after_upgrade();
             if load_changed(&BUFFERS_CHANGED) == sg {
-                return Some(shadow);
+                let span = if len > 1 && !any {
+                    valid.map(|(lo, hi, buf_end)| (lo, hi, buf_end, (sg, lgen)))
+                } else {
+                    None
+                };
+                return Some((shadow, span));
             }
             return None;
         }
@@ -8756,19 +8796,27 @@ fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Sha
                 idx,
             };
         }
-        s.snap[idx].shadow.upgrade().map(|sh| (s.lgen, sh, cached_hot))
+        s.snap[idx]
+            .shadow
+            .upgrade()
+            .map(|sh| (s.lgen, sh, cached_hot.then_some((lo, hi, win_end))))
     });
-    if let Some((snap_lgen, shadow, cached_hot)) = lres {
+    if let Some((snap_lgen, shadow, valid)) = lres {
         fence_after_upgrade();
         if load_changed(&BUFFERS_CHANGED) == snap_bgen
             && load_changed(&LOOSE_CHANGED) == snap_lgen
         {
             note_loose_use(&shadow, address, end, unsized_ask);
-            if !cached_hot {
+            if valid.is_none() {
                 let lg_store = if want_any_loose { snap_lgen | ANY_BIT } else { snap_lgen };
                 remember(address, len, snap_bgen, lg_store, &shadow);
             }
-            return Some(shadow);
+            let span = if len > 1 && !any {
+                valid.map(|(lo, hi, win_end)| (lo, hi, win_end, (snap_bgen, snap_lgen)))
+            } else {
+                None
+            };
+            return Some((shadow, span));
         }
     }
     None
@@ -8892,6 +8940,20 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
+}
+
+/// As [`find`], additionally returning the exact validity span `(lo, hi, end, (bgen, lgen))`
+/// when resolved through the lock-free RCU snapshots so per-thread caches (such as
+/// `ListViews`) can reuse a locally pooled strong `Arc<Shadow>` with zero `Weak::upgrade`,
+/// `SeqCst` fence, or cross-core refcount traffic while `(bgen, lgen)` stay unchanged.
+pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, Option<ShadowValidSpan>)> {
+    if len > 1
+        && let Some(end) = address.checked_add(len)
+        && let Some(hit) = found_lockfree_with_span(address, len, end, false)
+    {
+        return Some(hit);
+    }
+    lookup(address, len, false).map(|s| (s, None))
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has

@@ -545,25 +545,44 @@ pub(super) fn buffer_srv_pinned(
 pub(super) fn buffer_srv_copy(
     address: u64,
     len: u64,
-    mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
-    let mut shadow = crate::shadow::find(address, len)?;
-    let mut offset = shadow.offset(address);
+    let shadow = crate::shadow::find(address, len)?;
+    let (exact_override, start, view_len) =
+        buffer_srv_copy_with_shadow(&shadow, address, len, desc, at, twin)?;
+    Some((exact_override.unwrap_or(shadow), start, view_len))
+}
+
+/// Builds a buffer SRV at `at` (and optional `twin`) against an already-resolved
+/// `&Shadow`, returning `Some((exact_override, start, view_len))` without cloning
+/// `Arc<Shadow>` on the 96% non-exact fast path.
+pub(super) fn buffer_srv_copy_with_shadow(
+    base_shadow: &crate::shadow::Shadow,
+    address: u64,
+    _len: u64,
+    mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<(Option<std::sync::Arc<crate::shadow::Shadow>>, u64, u64)> {
+    let mut offset = base_shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let view_len = u64::from(own.NumElements) * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    if let Some(home) = view_home_exact(&shadow, start, view_len, kind, false) {
+    let exact_override = view_home_exact(base_shadow, start, view_len, kind, false);
+    let shadow: &crate::shadow::Shadow = if let Some(ref home) = exact_override {
         // Its own bytes: it begins at `home.offset(start)` (0 for dedicated,
         // slab bias for suballocated read-only exact copies).
         offset = home.offset(start);
-        shadow = home;
         own.FirstElement = 0;
-    }
+        home
+    } else {
+        base_shadow
+    };
     // A structured view as a raw view of the same bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
@@ -583,7 +602,7 @@ pub(super) fn buffer_srv_copy(
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     if window.is_none() {
-        if element == 0 || offset % element != 0 {
+        if element == 0 || !offset.is_multiple_of(element) {
             once!(
                 offset,
                 element,
@@ -643,7 +662,7 @@ pub(super) fn buffer_srv_copy(
             null_buffer_view(twin);
         }
     }
-    Some((shadow, start, view_len))
+    Some((exact_override, start, view_len))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -665,11 +684,27 @@ pub(super) fn buffer_uav(
 pub(super) fn buffer_uav_copy(
     address: u64,
     len: u64,
-    mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let shadow = crate::shadow::find(address, len)?;
+    let (exact_override, start, view_len) =
+        buffer_uav_copy_with_shadow(&shadow, address, len, desc, at, twin)?;
+    Some((exact_override.unwrap_or(shadow), start, view_len))
+}
+
+/// Builds a buffer UAV at `at` (and optional `twin`) against an already-resolved
+/// `&Shadow`, returning `Some((exact_override, start, view_len))` without cloning
+/// `Arc<Shadow>` on the non-exact fast path.
+pub(super) fn buffer_uav_copy_with_shadow(
+    base_shadow: &crate::shadow::Shadow,
+    address: u64,
+    _len: u64,
+    mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<(Option<std::sync::Arc<crate::shadow::Shadow>>, u64, u64)> {
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -687,11 +722,15 @@ pub(super) fn buffer_uav_copy(
     let view_len = u64::from(own.NumElements) * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
     let mut address = address;
-    if let Some(home) = view_home_exact(&shadow, start, view_len, kind, true) {
+    let exact_override = view_home_exact(base_shadow, start, view_len, kind, true);
+    let shadow: &crate::shadow::Shadow = if let Some(ref home) = exact_override {
         // Its own bytes: it begins where they do.
-        (shadow, address) = (home, start);
+        address = start;
         own.FirstElement = 0;
-    }
+        home
+    } else {
+        base_shadow
+    };
     if !shadow.allow_uav() {
         once!("unordered access to a buffer whose host copy shaders cannot write");
         return None;
@@ -716,7 +755,7 @@ pub(super) fn buffer_uav_copy(
         buffer.StructureByteStride = 0;
         buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     } else {
-        if element == 0 || offset % element != 0 {
+        if element == 0 || !offset.is_multiple_of(element) {
             once!(offset, element, "unordered buffer view not on an element of its host copy");
             return None;
         }
@@ -775,7 +814,7 @@ pub(super) fn buffer_uav_copy(
             null_buffer_view(twin);
         }
     }
-    Some((shadow, start, view_len))
+    Some((exact_override, start, view_len))
 }
 
 /// Whether the host can make a shader (or unordered access) view of

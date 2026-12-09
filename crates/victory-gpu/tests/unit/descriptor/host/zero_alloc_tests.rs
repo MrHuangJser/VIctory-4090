@@ -149,8 +149,8 @@ fn list_views_recycles_evicted_cpu_descriptor_slots() {
     assert_eq!(views.next, 3);
     let k0 = view_key([1, 10, 20]);
     let k1 = view_key([1, 30, 40]);
-    views.insert(k0, ListView::new_placed_buf(None, s0, false, false, 1, 0, 0, false));
-    views.insert(k1, ListView::new_placed_buf(None, s1, true, false, 1, 0, 0, false));
+    views.insert(k0, ListView::new_placed_buf(None, None, 0, 0, s0, false, false, 1, 0, 0, false));
+    views.insert(k1, ListView::new_placed_buf(None, None, 0, 0, s1, true, false, 1, 0, 0, false));
     assert!(views.remove(k0).is_some());
     assert!(views.remove(k1).is_some());
     assert_eq!(views.peek_slots(false), Some((s0, true)));
@@ -210,4 +210,208 @@ fn list_views_exact_retains_active_entries_one_frame_and_evicts_idle() {
     assert!(views.get(k_active).is_some());
     assert!(views.get(k_idle).is_none());
     assert_eq!(views.exact_keys, vec![(k_active, idx_active)]);
+}
+
+#[test]
+fn pb_ring_due_buckets_selects_exact_expiring_slots() {
+    // 1-frame advance: only `frame % 5` expires (last_used == frame - 5).
+    let (b, n) = pb_ring_due_buckets(10, 11);
+    assert_eq!(&b[..n], &[1]);
+    let (b, n) = pb_ring_due_buckets(14, 15);
+    assert_eq!(&b[..n], &[0]);
+    // 2-frame jump: buckets for `last_frame + 1` and `last_frame + 2` expire in order.
+    let (b, n) = pb_ring_due_buckets(10, 12);
+    assert_eq!(&b[..n], &[1, 2]);
+    // >= 5-frame jump or backwards frame: scans all 5 buckets safely.
+    let (b, n) = pb_ring_due_buckets(10, 15);
+    assert_eq!(&b[..n], &[0, 1, 2, 3, 4]);
+    let (b, n) = pb_ring_due_buckets(20, 18);
+    assert_eq!(&b[..n], &[0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn list_views_pb_ring_preserves_4f_ttl_migrates_rehits_and_handles_frame_jumps() {
+    let Some(mut views) = ListViews::new() else {
+        return;
+    };
+    let make_pb = |at: u32, frame: u64| {
+        ListView::new_placed_buf(None, None, 0x1000, 256, at, false, false, frame, 0, 0, false)
+    };
+    let epoch = (1, 1);
+    let mut flushes = 0u32;
+    prepare_list_views(&mut views, 1, 10, epoch, || flushes += 1);
+
+    let k_idle = view_key([1, 10, 1]);
+    let k_rehit = view_key([1, 11, 1]);
+    let (idx_idle, _) = views.insert(k_idle, make_pb(0, 10));
+    let (idx_rehit, _) = views.insert(k_rehit, make_pb(1, 10));
+    views.pb_ring[10 % PB_RING_LEN].push((k_idle, idx_idle));
+    views.pb_ring[10 % PB_RING_LEN].push((k_rehit, idx_rehit));
+
+    // Frames 11..=14: both stay alive (`10 + 4 >= 14`). Touch `k_rehit` on frame 12.
+    for f in 11..=14 {
+        prepare_list_views(&mut views, f, f, epoch, || flushes += 1);
+        assert!(views.get(k_idle).is_some(), "k_idle must survive frame {f}");
+        assert!(views.get(k_rehit).is_some(), "k_rehit must survive frame {f}");
+        if f == 12 {
+            views.get_mut(k_rehit).unwrap().last_used_frame = 12;
+        }
+    }
+    assert_eq!(flushes, 1, "no eviction flush should occur during frames 11..=14");
+
+    // Frame 15 (`15 % 5 == 0`): bucket 0 is scanned; `k_idle` (last=10) evicts,
+    // while `k_rehit` (last=12, 12 + 4 >= 15) migrates to bucket `12 % 5 == 2`.
+    prepare_list_views(&mut views, 15, 15, epoch, || flushes += 1);
+    assert_eq!(flushes, 2);
+    assert!(views.get(k_idle).is_none());
+    assert!(views.get(k_rehit).is_some());
+    assert!(views.pb_ring[0].is_empty());
+    assert_eq!(views.pb_ring[12 % PB_RING_LEN], vec![(k_rehit, idx_rehit)]);
+
+    // Frame 16: `k_rehit` (last=12, 12 + 4 >= 16) still survives.
+    prepare_list_views(&mut views, 16, 16, epoch, || flushes += 1);
+    assert!(views.get(k_rehit).is_some());
+
+    // Frame 17 (`17 % 5 == 2`): `k_rehit` (last=12, 12 + 4 < 17) evicts cleanly.
+    prepare_list_views(&mut views, 17, 17, epoch, || flushes += 1);
+    assert!(views.get(k_rehit).is_none());
+    assert!(views.pb_ring.iter().all(Vec::is_empty));
+}
+
+#[test]
+fn list_view_pool_idx_roundtrips_within_64_byte_layout() {
+    assert_eq!(std::mem::size_of::<Option<ListView>>(), 64);
+    let lv_none = ListView::new_placed_buf(None, None, 0x2000, 512, 5, false, false, 100, 0, 0, false);
+    assert_eq!(lv_none.pool_idx(), None);
+    let lv_zero = ListView::new_placed_buf(Some(0), None, 0x2000, 512, 5, false, false, 100, 0, 0, false);
+    assert_eq!(lv_zero.pool_idx(), Some(0));
+    let lv_max = ListView::new_placed_buf(Some(LV_POOL_MAX), None, 0x2000, 512, 5, false, false, 100, 0, 0, false);
+    assert_eq!(lv_max.pool_idx(), Some(LV_POOL_MAX));
+    assert!(lv_max.is_placed_buf());
+    assert!(lv_max.is_buffer_srv());
+    assert_eq!(lv_max.kind(), Some(victory_shader::ResourceType::Srv));
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_pb_ring_eviction_and_pooled_refcount_throughput() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+
+    const THREADS: usize = 8;
+    const FRAMES: usize = 60;
+    const NEW_PER_FRAME: usize = 2200;
+    const SHARED_SHADOWS: usize = 16;
+
+    // 1. Baseline: 8 threads doing 4-frame full-vector swap_remove eviction + Arc clone/drop.
+    let shared: Vec<Arc<AtomicU64>> = (0..SHARED_SHADOWS).map(|i| Arc::new(AtomicU64::new(i as u64))).collect();
+    let t0 = Instant::now();
+    std::thread::scope(|s| {
+        for tid in 0..THREADS {
+            let shared = &shared;
+            s.spawn(move || {
+                let mut map: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>> = Default::default();
+                let mut entries: Vec<Option<(Arc<AtomicU64>, u32)>> = Vec::new();
+                let mut free: Vec<u32> = Vec::new();
+                let mut keys: Vec<(u64, u32)> = Vec::new();
+                let mut next_key = (tid as u64) << 32;
+                for f in 1..=FRAMES as u64 {
+                    let mut i = 0;
+                    while i < keys.len() {
+                        let (k, idx) = keys[i];
+                        let keep = entries[idx as usize].as_ref().is_some_and(|e| u64::from(e.1) + 4 >= f);
+                        if keep {
+                            i += 1;
+                        } else {
+                            map.remove(&k);
+                            entries[idx as usize] = None;
+                            free.push(idx);
+                            keys.swap_remove(i);
+                        }
+                    }
+                    for j in 0..NEW_PER_FRAME {
+                        next_key += 1;
+                        let sh = Arc::clone(&shared[j & (SHARED_SHADOWS - 1)]);
+                        let idx = if let Some(fr) = free.pop() {
+                            entries[fr as usize] = Some((sh, f as u32));
+                            fr
+                        } else {
+                            let id = entries.len() as u32;
+                            entries.push(Some((sh, f as u32)));
+                            id
+                        };
+                        map.insert(next_key, idx);
+                        keys.push((next_key, idx));
+                    }
+                }
+                std::hint::black_box(map.len());
+            });
+        }
+    });
+    let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. Optimized: 5-bucket ring eviction + thread-local non-atomic shadow RC pool.
+    let t1 = Instant::now();
+    std::thread::scope(|s| {
+        for tid in 0..THREADS {
+            let shared = &shared;
+            s.spawn(move || {
+                let mut map: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>> = Default::default();
+                let mut entries: Vec<Option<(u32, u32)>> = Vec::new();
+                let mut free: Vec<u32> = Vec::new();
+                let mut ring: [Vec<(u64, u32)>; PB_RING_LEN] = std::array::from_fn(|_| Vec::new());
+                let mut pool: Vec<Option<(Arc<AtomicU64>, u32)>> =
+                    (0..SHARED_SHADOWS).map(|i| Some((Arc::clone(&shared[i]), 1u32))).collect();
+                let mut next_key = (tid as u64) << 32;
+                let mut last_f = 0u64;
+                for f in 1..=FRAMES as u64 {
+                    let (due, dn) = pb_ring_due_buckets(last_f, f);
+                    for &b in &due[..dn] {
+                        let mut bucket = std::mem::take(&mut ring[b]);
+                        for (k, idx) in bucket.drain(..) {
+                            let keep_b = entries[idx as usize]
+                                .and_then(|(_, lf)| (u64::from(lf) + 4 >= f).then_some((lf as usize) % PB_RING_LEN));
+                            if let Some(nb) = keep_b {
+                                ring[nb].push((k, idx));
+                            } else {
+                                map.remove(&k);
+                                if let Some((pidx, _)) = entries[idx as usize].take()
+                                    && let Some(slot) = pool[pidx as usize].as_mut()
+                                {
+                                    slot.1 -= 1;
+                                }
+                                free.push(idx);
+                            }
+                        }
+                        ring[b] = bucket;
+                    }
+                    last_f = f;
+                    for j in 0..NEW_PER_FRAME {
+                        next_key += 1;
+                        let pidx = (j & (SHARED_SHADOWS - 1)) as u32;
+                        pool[pidx as usize].as_mut().unwrap().1 += 1;
+                        let idx = if let Some(fr) = free.pop() {
+                            entries[fr as usize] = Some((pidx, f as u32));
+                            fr
+                        } else {
+                            let id = entries.len() as u32;
+                            entries.push(Some((pidx, f as u32)));
+                            id
+                        };
+                        map.insert(next_key, idx);
+                        ring[(f as usize) % PB_RING_LEN].push((next_key, idx));
+                    }
+                }
+                std::hint::black_box((map.len(), pool.len()));
+            });
+        }
+    });
+    let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "pb_ring + pooled RC (8T x {FRAMES}f x {NEW_PER_FRAME}): old={old_ms:.2}ms ({:.3}ms/f) -> new={new_ms:.2}ms ({:.3}ms/f), speedup={:.2}x",
+        old_ms / FRAMES as f64,
+        new_ms / FRAMES as f64,
+        old_ms / new_ms.max(0.001)
+    );
 }

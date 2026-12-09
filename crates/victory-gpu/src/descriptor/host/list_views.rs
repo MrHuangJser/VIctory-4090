@@ -21,6 +21,10 @@ pub(super) static LIST_VIEWS_TEX_GEN: std::sync::atomic::AtomicU64 = std::sync::
 /// `VICTORY_PROF_REFRESH=1`: `[obj_tex, obj_buf, pl_tex, pl_buf, epoch_clears, slot_clears, cold_exact]`.
 pub(crate) static LIST_COLD_KIND: [std::sync::atomic::AtomicU64; 7] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// Cold placed-buffer micro-profile when `VICTORY_PROF_REFRESH=1`:
+/// `[copy_ns, insert_ns, evict_ns, evicted_pb_total, evicted_pb_unused, pb_hot_hits]`.
+pub(crate) static PB_COLD_PROF: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 #[inline]
 pub(super) fn view_key(words: [u32; 3]) -> u64 {
@@ -102,8 +106,13 @@ pub(super) const LV_PLACED_BUF: u32 = 1 << 3;
 pub(super) const LV_CROSS_FRAME: u32 = 1 << 4;
 pub(super) const LV_TEXTURE: u32 = 1 << 5;
 pub(super) const LV_IS_BUF_SRV: u32 = 1 << 6;
+pub(super) const LV_EVER_HIT: u32 = 1 << 7;
 pub(super) const LV_KIND_SHIFT: u32 = 8;
 pub(super) const LV_KIND_MASK: u32 = 0x7;
+/// High 21 bits of `ListView::flags` store `pool_idx + 1` into
+/// `ListViews::pb_shadows` (`0` = unpooled / uses `ListView::buf_shadow`).
+pub(super) const LV_POOL_SHIFT: u32 = 11;
+pub(super) const LV_POOL_MAX: u32 = (1u32 << (32 - LV_POOL_SHIFT)) - 2;
 
 #[inline]
 pub(super) fn encode_lv_kind(kind: Option<victory_shader::native::ResourceType>) -> u32 {
@@ -132,8 +141,14 @@ pub(super) fn decode_lv_kind(bits: u32) -> Option<victory_shader::native::Resour
 /// Single-cache-line (`size_of::<Option<ListView>>() == 64`) entry stored in
 /// [`ListViews::entries`]: keeps the 95% read-only buffer-SRV hot path
 /// completely inside one 64-byte line across all 8 CCD1 worker threads.
+///
+/// For pooled placed-buffer views, `buf_shadow` is `None` and the high 21 bits
+/// of `flags` store `pool_idx + 1` into `ListViews::pb_shadows`, eliminating
+/// ~34K cross-core `Arc<Shadow>` refcount operations per frame.
 pub(crate) struct ListView {
-    pub(super) buf_copy: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    pub(super) buf_shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    pub(super) buf_start: u64,
+    pub(super) buf_len: u64,
     pub(super) cold: Option<Box<ListViewCold>>,
     pub(super) pinned: u64,
     pub(super) ready_buf: u64,
@@ -159,7 +174,9 @@ impl ListView {
         texture: bool,
         is_buffer_srv: bool,
         kind: Option<victory_shader::native::ResourceType>,
+        pool_idx: Option<u32>,
     ) -> u32 {
+        let pool_bits = pool_idx.map_or(0, |i| (i + 1) << LV_POOL_SHIFT);
         (u32::from(twin) * LV_TWIN)
             | (u32::from(is_buf) * LV_IS_BUF)
             | (u32::from(exact) * LV_EXACT)
@@ -168,12 +185,16 @@ impl ListView {
             | (u32::from(texture) * LV_TEXTURE)
             | (u32::from(is_buffer_srv) * LV_IS_BUF_SRV)
             | (encode_lv_kind(kind) << LV_KIND_SHIFT)
+            | pool_bits
     }
 
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(super) fn new_placed_buf(
-        buf_copy: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+        pool_idx: Option<u32>,
+        buf_shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+        buf_start: u64,
+        buf_len: u64,
         at: u32,
         twin: bool,
         exact: bool,
@@ -200,14 +221,16 @@ impl ListView {
             })
         });
         Self {
-            buf_copy,
+            buf_shadow,
+            buf_start,
+            buf_len,
             cold,
             pinned,
             ready_buf: 0,
             at_plus_one: std::num::NonZeroU32::new(at + 1).expect("at < ListViews::SLOTS"),
             stride_word,
             last_used_frame: frame as u32,
-            flags: Self::make_flags(twin, true, exact, !exact, !exact, false, is_buffer_srv, kind),
+            flags: Self::make_flags(twin, true, exact, !exact, !exact, false, is_buffer_srv, kind, pool_idx),
         }
     }
 
@@ -243,8 +266,14 @@ impl ListView {
                 tabled_rec: u64::MAX,
             })
         });
+        let (buf_shadow, buf_start, buf_len) = match buf_copy {
+            Some((s, start, len)) => (Some(s), start, len),
+            None => (None, 0, 0),
+        };
         Self {
-            buf_copy,
+            buf_shadow,
+            buf_start,
+            buf_len,
             cold,
             pinned,
             ready_buf: 0,
@@ -260,6 +289,7 @@ impl ListView {
                 texture,
                 is_buffer_srv,
                 kind,
+                None,
             ),
         }
     }
@@ -310,13 +340,23 @@ impl ListView {
     }
 
     #[inline]
+    pub(super) fn pool_idx(&self) -> Option<u32> {
+        (self.flags >> LV_POOL_SHIFT).checked_sub(1)
+    }
+
+    #[inline]
     pub(crate) fn view_ref(&self) -> Option<&View> {
         self.cold.as_deref().and_then(|c| c.view.as_ref())
     }
 
     #[inline]
-    pub(crate) fn buf_copy_ref(&self) -> Option<&(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
-        self.buf_copy.as_ref()
+    pub(crate) fn buf_copy_arc<'a>(
+        &'a self,
+        pooled: Option<&'a std::sync::Arc<crate::shadow::Shadow>>,
+    ) -> Option<(&'a std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+        pooled
+            .or(self.buf_shadow.as_ref())
+            .map(|s| (s, self.buf_start, self.buf_len))
     }
 
     #[inline]
@@ -410,13 +450,23 @@ impl ListView {
     }
 
     #[inline]
-    pub(super) fn kept_ref(&self) -> Option<&ID3D12Resource> {
+    pub(super) fn kept_ref_with<'a>(
+        &'a self,
+        pb_shadows: &'a [Option<PbShadowSlot>],
+    ) -> Option<&'a ID3D12Resource> {
         if let Some(cold) = self.cold.as_deref()
             && let Some(k) = cold.kept.as_ref()
         {
             return Some(k);
         }
-        self.buf_copy.as_ref().map(|(s, _, _)| &s.buffer)
+        if let Some(pidx) = self.pool_idx() {
+            pb_shadows
+                .get(pidx as usize)?
+                .as_ref()
+                .map(|slot| &slot.shadow.buffer)
+        } else {
+            self.buf_shadow.as_deref().map(|s| &s.buffer)
+        }
     }
 }
 
@@ -453,6 +503,42 @@ pub(crate) struct CachedCbvHandle {
     pub(crate) pinned: u64,
 }
 
+/// Per-thread deduplicated strong `Arc<Shadow>` holder with non-atomic local
+/// reference count so transient `placed_buf` entries share one `Arc` per
+/// backing buffer without cross-core atomic `clone`/`drop` contention.
+pub(super) struct PbShadowSlot {
+    pub(super) shadow: std::sync::Arc<crate::shadow::Shadow>,
+    pub(super) rc: u32,
+}
+
+/// Number of frame buckets in [`ListViews::pb_ring`]: live window is
+/// `last_used_frame + 4 >= frame` (5 distinct frame stamps `frame-4..=frame`),
+/// so each frame advance scans only the single expiring bucket (`frame % 5`).
+pub(super) const PB_RING_LEN: usize = 5;
+pub(super) const PB_HOT_LEN: usize = 16;
+
+/// Pure per-frame bucket selection for the 5-bucket placed-buffer eviction ring.
+/// Returns the buckets (in order, up to 5) that can hold entries expiring at
+/// `frame` given the previous frame `last_frame`.
+#[inline]
+pub(super) fn pb_ring_due_buckets(last_frame: u64, frame: u64) -> ([usize; PB_RING_LEN], usize) {
+    let mut out = [0usize; PB_RING_LEN];
+    if frame > last_frame {
+        let delta = frame - last_frame;
+        if delta < PB_RING_LEN as u64 {
+            let n = delta as usize;
+            for (i, slot) in out.iter_mut().enumerate().take(n) {
+                *slot = ((last_frame + 1 + i as u64) % PB_RING_LEN as u64) as usize;
+            }
+            return (out, n);
+        }
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = i;
+    }
+    (out, PB_RING_LEN)
+}
+
 pub(super) struct ListViews {
     pub(super) recording: u64,
     pub(super) epoch: (u64, u64),
@@ -476,9 +562,21 @@ pub(super) struct ListViews {
     /// `(key, entry_idx)` pairs in `made` holding an `exact` `Arc<Shadow>`,
     /// pruned on frame change via direct `entries[idx]` indexing without hash lookups.
     pub(super) exact_keys: Vec<(u64, u32)>,
-    /// `(key, entry_idx)` pairs in `made` holding transient placed-buffer views
-    /// (`View::Placed`), pruned on frame rollover via O(1) `entries[idx]` checks.
-    pub(super) placed_buf_keys: Vec<(u64, u32)>,
+    /// 5-bucket generational ring of `(key, entry_idx)` pairs for transient
+    /// placed-buffer views (`View::Placed`), indexed by `last_used_frame % 5`.
+    /// Each frame advance scans only the single expiring bucket instead of all
+    /// 5 frames' entries and never performs `swap_remove`.
+    pub(super) pb_ring: [Vec<(u64, u32)>; PB_RING_LEN],
+    /// Thread-local deduplicated `Arc<Shadow>` pool for non-exact `placed_buf`
+    /// views with non-atomic local refcounts.
+    pub(super) pb_shadows: Vec<Option<PbShadowSlot>>,
+    pub(super) pb_shadow_map: std::collections::HashMap<usize, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    pub(super) pb_free_shadows: Vec<u32>,
+    /// 16-entry MRU validity-span cache `(lo, hi, buf_end, pool_idx)` guarded
+    /// by `pb_hot_gen == shadow::shadow_generations()` so hot cold-pb lookups
+    /// skip `Weak::upgrade`, `SeqCst` fences, and cross-core `Arc` refcounts.
+    pub(super) pb_hot: [(u64, u64, u64, u32); PB_HOT_LEN],
+    pub(super) pb_hot_gen: (u64, u64),
     /// Cross-list per-thread CPU CBV descriptor cache backed by `[SLOTS .. SLOTS + CBV_SLOTS)`
     /// inside `heap`, storing `(slot, res_raw, pinned_stamp)` to elide COM creation,
     /// cross-list `PENDING_TABLE_COPIES` flushes, and repeated `DynamicPinRing` checks.
@@ -525,7 +623,12 @@ impl ListViews {
                 free_slots_1: Vec::new(),
                 free_slots_2: Vec::new(),
                 exact_keys: Vec::new(),
-                placed_buf_keys: Vec::new(),
+                pb_ring: std::array::from_fn(|_| Vec::new()),
+                pb_shadows: Vec::new(),
+                pb_shadow_map: Default::default(),
+                pb_free_shadows: Vec::new(),
+                pb_hot: [(0, 0, 0, u32::MAX); PB_HOT_LEN],
+                pb_hot_gen: (0, 0),
                 cbv_next: 0,
                 cbv_gen: next_cbv_gen(),
                 cbv_made: Default::default(),
@@ -541,6 +644,7 @@ impl ListViews {
         self.entries.get(idx as usize)?.as_ref()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn get_mut(&mut self, key: u64) -> Option<&mut ListView> {
         let &idx = self.made.get(&key)?;
@@ -548,9 +652,118 @@ impl ListViews {
     }
 
     #[inline]
+    pub(super) fn get_mut_with_pool(
+        &mut self,
+        key: u64,
+    ) -> Option<(&mut ListView, &[Option<PbShadowSlot>])> {
+        let &idx = self.made.get(&key)?;
+        let lv = self.entries.get_mut(idx as usize)?.as_mut()?;
+        Some((lv, &self.pb_shadows))
+    }
+
+    #[inline]
+    pub(super) fn acquire_pb_shadow(&mut self, shadow: std::sync::Arc<crate::shadow::Shadow>) -> u32 {
+        let ptr = std::sync::Arc::as_ptr(&shadow) as usize;
+        if let Some(&pidx) = self.pb_shadow_map.get(&ptr)
+            && let Some(slot) = self.pb_shadows.get_mut(pidx as usize).and_then(Option::as_mut)
+        {
+            slot.rc += 1;
+            return pidx;
+        }
+        let pidx = if let Some(free) = self.pb_free_shadows.pop() {
+            self.pb_shadows[free as usize] = Some(PbShadowSlot { shadow, rc: 1 });
+            free
+        } else {
+            let pidx = self.pb_shadows.len() as u32;
+            self.pb_shadows.push(Some(PbShadowSlot { shadow, rc: 1 }));
+            pidx
+        };
+        self.pb_shadow_map.insert(ptr, pidx);
+        pidx
+    }
+
+    #[inline]
+    pub(super) fn release_pb_shadow(&mut self, pidx: u32) {
+        let Some(slot_opt) = self.pb_shadows.get_mut(pidx as usize) else {
+            return;
+        };
+        let Some(slot) = slot_opt.as_mut() else {
+            return;
+        };
+        if slot.rc > 1 {
+            slot.rc -= 1;
+            return;
+        }
+        let ptr = std::sync::Arc::as_ptr(&slot.shadow) as usize;
+        self.pb_shadow_map.remove(&ptr);
+        for h in &mut self.pb_hot {
+            if h.3 == pidx {
+                h.3 = u32::MAX;
+            }
+        }
+        *slot_opt = None;
+        self.pb_free_shadows.push(pidx);
+    }
+
+    #[inline]
+    pub(super) fn resolve_pb_shadow(&mut self, address: u64, len: u64) -> Option<u32> {
+        let end = address.checked_add(len.max(1))?;
+        let gens = crate::shadow::shadow_generations();
+        if self.pb_hot_gen != gens {
+            self.pb_hot = [(0, 0, 0, u32::MAX); PB_HOT_LEN];
+            self.pb_hot_gen = gens;
+        }
+        if len > 1 {
+            for i in 0..PB_HOT_LEN {
+                let (lo, hi, buf_end, pidx) = self.pb_hot[i];
+                if pidx != u32::MAX && address >= lo && address < hi && end <= buf_end {
+                    if let Some(slot) = self.pb_shadows.get_mut(pidx as usize).and_then(Option::as_mut) {
+                        if i != 0 {
+                            self.pb_hot[..=i].rotate_right(1);
+                        }
+                        crate::shadow::note_loose_hit(&slot.shadow, address, end);
+                        slot.rc += 1;
+                        if crate::watch::prof_refresh() {
+                            PB_COLD_PROF[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        return Some(pidx);
+                    }
+                    self.pb_hot[i].3 = u32::MAX;
+                }
+            }
+        }
+        let (shadow, span) = crate::shadow::find_with_span(address, len)?;
+        let pidx = self.acquire_pb_shadow(shadow);
+        if len > 1
+            && let Some((lo, hi, buf_end, span_gens)) = span
+            && span_gens == self.pb_hot_gen
+        {
+            if let Some(pos) = self
+                .pb_hot
+                .iter()
+                .position(|&(elo, ehi, eend, ep)| ep == pidx && elo == lo && ehi == hi && eend == buf_end)
+            {
+                if pos != 0 {
+                    self.pb_hot[..=pos].rotate_right(1);
+                }
+            } else {
+                self.pb_hot.rotate_right(1);
+                self.pb_hot[0] = (lo, hi, buf_end, pidx);
+            }
+        }
+        Some(pidx)
+    }
+
+    #[inline]
     pub(super) fn insert(&mut self, key: u64, val: ListView) -> (u32, Option<ListView>) {
         if let Some(&idx) = self.made.get(&key) {
-            return (idx, self.entries[idx as usize].replace(val));
+            let prev = self.entries[idx as usize].replace(val);
+            if let Some(ref old) = prev
+                && let Some(pidx) = old.pool_idx()
+            {
+                self.release_pb_shadow(pidx);
+            }
+            return (idx, prev);
         }
         let idx = if let Some(free) = self.free_entries.pop() {
             self.entries[free as usize] = Some(val);
@@ -569,6 +782,9 @@ impl ListViews {
         let idx = self.made.remove(&key)?;
         let old = self.entries.get_mut(idx as usize).and_then(Option::take);
         if let Some(ref lv) = old {
+            if let Some(pidx) = lv.pool_idx() {
+                self.release_pb_shadow(pidx);
+            }
             self.free_entries.push(idx);
             if lv.is_twin() {
                 self.free_slots_2.push(lv.at());
@@ -617,7 +833,13 @@ impl ListViews {
         self.free_slots_1.clear();
         self.free_slots_2.clear();
         self.exact_keys.clear();
-        self.placed_buf_keys.clear();
+        for b in &mut self.pb_ring {
+            b.clear();
+        }
+        self.pb_shadows.clear();
+        self.pb_shadow_map.clear();
+        self.pb_free_shadows.clear();
+        self.pb_hot = [(0, 0, 0, u32::MAX); PB_HOT_LEN];
     }
 
     pub(super) fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -684,15 +906,19 @@ impl ListedLookup<'_> {
     pub(crate) fn with_entry<R>(
         &mut self,
         words: [u32; 3],
-        f: impl FnOnce(&mut ListView) -> R,
+        f: impl FnOnce(&mut ListView, Option<&std::sync::Arc<crate::shadow::Shadow>>) -> R,
     ) -> Option<R> {
         let views = self.views.as_mut()?;
-        let made = views.get_mut(view_key(words))?;
+        let (made, pb_shadows) = views.get_mut_with_pool(view_key(words))?;
         if !made.valid_for(self.frame, self.tex_gen) {
             return None;
         }
         made.last_used_frame = self.frame as u32;
-        Some(f(made))
+        made.flags |= LV_EVER_HIT;
+        let pooled = made
+            .pool_idx()
+            .and_then(|pidx| pb_shadows.get(pidx as usize)?.as_ref().map(|slot| &slot.shadow));
+        Some(f(made, pooled))
     }
 }
 
@@ -720,7 +946,7 @@ pub(crate) fn with_listed_entries<R>(f: impl FnOnce(&mut ListedLookup<'_>) -> R)
 #[allow(dead_code)]
 pub(crate) fn with_listed_entry<R>(
     words: [u32; 3],
-    f: impl FnOnce(&mut ListView) -> R,
+    f: impl FnOnce(&mut ListView, Option<&std::sync::Arc<crate::shadow::Shadow>>) -> R,
 ) -> Option<R> {
     with_listed_entries(|lookup| lookup.with_entry(words, f))
 }
@@ -1141,29 +1367,67 @@ pub(super) fn prepare_list_views(
                     }
                 }
             }
-            if !views.placed_buf_keys.is_empty() {
-                // Keep placed-buffer views warm across a 4-frame window so
-                // 2/3-frame ring-buffered descriptors do not cold-miss while
-                // bounding `views.made` and commit memory cleanly (`a143b`
-                // showed 16-frame TTL added +600 MB RAM; `a146a` showed
-                // 1-frame TTL caused +5,500 cold `pb` misses/f).
-                let mut i = 0;
-                while i < views.placed_buf_keys.len() {
-                    let (key, idx) = views.placed_buf_keys[i];
-                    let keep = views
-                        .entries
-                        .get(idx as usize)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|v| v.is_placed_buf() && u64::from(v.last_used_frame) + 4 >= frame);
-                    if keep {
-                        i += 1;
-                    } else {
-                        if !flushed {
-                            on_evict();
-                            flushed = true;
+            let (due_buckets, due_n) = pb_ring_due_buckets(views.last_frame, frame);
+            let any_due = due_buckets[..due_n].iter().any(|&b| !views.pb_ring[b].is_empty());
+            if any_due {
+                let prof = crate::watch::prof_refresh();
+                let ev_t = prof.then(std::time::Instant::now);
+                let mut ev_total = 0u64;
+                let mut ev_unused = 0u64;
+                // Keep placed-buffer views warm across a 4-frame window
+                // (`last_used_frame + 4 >= frame`) using a 5-bucket generational
+                // ring: each 1-frame advance inspects only the single expiring
+                // bucket (`frame % 5`) and moves re-hit survivors to their new
+                // bucket without `swap_remove` or scanning the other 4 buckets.
+                for &b in &due_buckets[..due_n] {
+                    if views.pb_ring[b].is_empty() {
+                        continue;
+                    }
+                    let mut bucket = std::mem::take(&mut views.pb_ring[b]);
+                    for (key, idx) in bucket.drain(..) {
+                        let next_bucket = views
+                            .entries
+                            .get(idx as usize)
+                            .and_then(Option::as_ref)
+                            .and_then(|v| {
+                                (v.is_placed_buf() && u64::from(v.last_used_frame) + 4 >= frame)
+                                    .then_some((v.last_used_frame as usize) % PB_RING_LEN)
+                            });
+                        if let Some(nb) = next_bucket {
+                            if nb == b {
+                                // Only possible on frame jump or non-monotonic frame;
+                                // keep directly in `views.pb_ring[b]` after restore.
+                                views.pb_ring[b].push((key, idx));
+                            } else {
+                                views.pb_ring[nb].push((key, idx));
+                            }
+                        } else {
+                            if !flushed {
+                                on_evict();
+                                flushed = true;
+                            }
+                            if let Some(old) = views.remove(key)
+                                && prof
+                            {
+                                ev_total += 1;
+                                if (old.flags & LV_EVER_HIT) == 0 {
+                                    ev_unused += 1;
+                                }
+                            }
                         }
-                        views.remove(key);
-                        views.placed_buf_keys.swap_remove(i);
+                    }
+                    if views.pb_ring[b].is_empty() {
+                        views.pb_ring[b] = bucket;
+                    } else {
+                        bucket.append(&mut views.pb_ring[b]);
+                        views.pb_ring[b] = bucket;
+                    }
+                }
+                if let Some(t) = ev_t {
+                    PB_COLD_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    if ev_total > 0 {
+                        PB_COLD_PROF[3].fetch_add(ev_total, std::sync::atomic::Ordering::Relaxed);
+                        PB_COLD_PROF[4].fetch_add(ev_unused, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             }
@@ -1228,7 +1492,7 @@ impl FreshTableSession<'_, '_> {
         words: [u32; 3],
         index: u32,
         retired: &mut Vec<ID3D12Resource>,
-        on_hit: impl FnOnce(&mut ListView, bool),
+        on_hit: impl FnOnce(&mut ListView, Option<&std::sync::Arc<crate::shadow::Shadow>>, bool),
     ) -> ListedOutcome {
         if self.batch.host.sampler {
             return ListedOutcome::Empty;
@@ -1251,10 +1515,11 @@ impl FreshTableSession<'_, '_> {
         let slot_at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: heap_start + i as usize * heap_step,
         };
-        if let Some(made) = views.get_mut(key)
+        if let Some((made, pb_shadows)) = views.get_mut_with_pool(key)
             && made.valid_for(frame, tex_gen)
         {
             made.last_used_frame = frame as u32;
+            made.flags |= LV_EVER_HIT;
             let at = made.at();
             let twin = made.is_twin();
             let stride_word = made.stride_word;
@@ -1276,7 +1541,7 @@ impl FreshTableSession<'_, '_> {
             }
             if is_dynamic {
                 if made.pinned != cur_pin {
-                    if let Some(res) = made.kept_ref() {
+                    if let Some(res) = made.kept_ref_with(pb_shadows) {
                         self.batch.host.pin_dynamic_ref_with(
                             frame,
                             res,
@@ -1287,17 +1552,20 @@ impl FreshTableSession<'_, '_> {
                     made.pinned = cur_pin;
                 }
             } else {
-                let kept_ref = made.kept_ref();
+                let kept_ref = made.kept_ref_with(pb_shadows);
                 let slab_pin = made
-                    .buf_copy
+                    .buf_shadow
                     .as_ref()
-                    .filter(|(s, _, _)| s.is_exact_slab())
-                    .map(|(s, _, _)| s.clone());
+                    .filter(|s| s.is_exact_slab())
+                    .cloned();
                 self.batch
                     .host
                     .keep_ref_slab_batched(index, kept_ref, slab_pin, retired);
             }
-            on_hit(made, true);
+            let pooled = made
+                .pool_idx()
+                .and_then(|pidx| pb_shadows.get(pidx as usize)?.as_ref().map(|slot| &slot.shadow));
+            on_hit(made, pooled, true);
             return ListedOutcome::Hit;
         }
         // Zero-copy fast path for inline `PLACED` buffer views (~95% of all
@@ -1319,30 +1587,71 @@ impl FreshTableSession<'_, '_> {
                 }
             };
             let twin_slot = twin.then(|| views.slot(at + 1));
-            let copy = if unordered {
-                buffer_uav_copy(address, len, uav_desc(desc10), views.slot(at), twin_slot)
-            } else {
-                buffer_srv_copy(address, len, srv_desc(desc10), views.slot(at), twin_slot)
-            };
-            if let Some((shadow, start, view_len)) = copy
-                && view_len > 0
-                && start >= address
-                && start - address < len
-            {
+            let prof_pb = crate::watch::prof_refresh();
+            let pb_t0 = prof_pb.then(std::time::Instant::now);
+            let slot_h = views.slot(at);
+            let resolved = views.resolve_pb_shadow(address, len).and_then(|pidx| {
+                let copy = {
+                    let base_shadow = views.pb_shadows[pidx as usize].as_ref()?.shadow.as_ref();
+                    if unordered {
+                        buffer_uav_copy_with_shadow(base_shadow, address, len, uav_desc(desc10), slot_h, twin_slot)
+                    } else {
+                        buffer_srv_copy_with_shadow(base_shadow, address, len, srv_desc(desc10), slot_h, twin_slot)
+                    }
+                };
+                match copy {
+                    Some((exact_override, start, view_len))
+                        if view_len > 0 && start >= address && start - address < len =>
+                    {
+                        Some((pidx, exact_override, start, view_len))
+                    }
+                    _ => {
+                        views.release_pb_shadow(pidx);
+                        None
+                    }
+                }
+            });
+            if let Some(t) = pb_t0 {
+                PB_COLD_PROF[0].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some((pidx, exact_override, start, view_len)) = resolved {
                 views.commit_slots(twin, from_free);
                 let stride_word = buffer_words_stride_word(unordered, desc10);
-                if crate::watch::prof_refresh() {
+                if prof_pb {
                     LIST_COLD_KIND[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                let exact = shadow.is_exact();
-                if exact && crate::watch::prof_refresh() {
+                let (entry_pool, owned_shadow) = if let Some(exact_sh) = exact_override {
+                    views.release_pb_shadow(pidx);
+                    (None, Some(exact_sh))
+                } else if pidx <= LV_POOL_MAX {
+                    (Some(pidx), None)
+                } else {
+                    let sh = views.pb_shadows[pidx as usize]
+                        .as_ref()
+                        .expect("pooled shadow live")
+                        .shadow
+                        .clone();
+                    views.release_pb_shadow(pidx);
+                    (None, Some(sh))
+                };
+                let (exact, is_exact_slab) = if let Some(ref sh) = owned_shadow {
+                    (sh.is_exact(), sh.is_exact_slab())
+                } else {
+                    let sh = views.pb_shadows[entry_pool.expect("pooled") as usize]
+                        .as_ref()
+                        .expect("pooled shadow live")
+                        .shadow
+                        .as_ref();
+                    (sh.is_exact(), sh.is_exact_slab())
+                };
+                if exact && prof_pb {
                     LIST_COLD_KIND[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 if batched {
-                    self.pending.push_src(self.batch.host, self.batch.device, index, views.slot(at));
+                    self.pending.push_src(self.batch.host, self.batch.device, index, slot_h);
                 } else {
                     self.pending.flush();
-                    self.batch.host.copy_from(index, views.slot(at));
+                    self.batch.host.copy_from(index, slot_h);
                     if twin && twins {
                         self.batch
                             .host
@@ -1356,20 +1665,42 @@ impl FreshTableSession<'_, '_> {
                 if write_stride {
                     self.batch.host.write_stride(index, stride_word);
                 }
-                let pinned = if is_dynamic {
-                    self.batch
-                        .host
-                        .pin_dynamic_ref_with(frame, &shadow.buffer, self.pin_tls, retired);
-                    cur_pin
-                } else {
-                    let slab_pin = shadow.is_exact_slab().then(|| shadow.clone());
-                    self.batch
-                        .host
-                        .keep_ref_slab_batched(index, Some(&shadow.buffer), slab_pin, retired);
-                    0
+                let pinned = {
+                    let sh_ref: &crate::shadow::Shadow = if let Some(ref sh) = owned_shadow {
+                        sh
+                    } else {
+                        views.pb_shadows[entry_pool.expect("pooled") as usize]
+                            .as_ref()
+                            .expect("pooled shadow live")
+                            .shadow
+                            .as_ref()
+                    };
+                    if is_dynamic {
+                        self.batch
+                            .host
+                            .pin_dynamic_ref_with(frame, &sh_ref.buffer, self.pin_tls, retired);
+                        cur_pin
+                    } else {
+                        let slab_pin = is_exact_slab.then(|| {
+                            owned_shadow.clone().unwrap_or_else(|| {
+                                views.pb_shadows[entry_pool.expect("pooled") as usize]
+                                    .as_ref()
+                                    .expect("pooled shadow live")
+                                    .shadow
+                                    .clone()
+                            })
+                        });
+                        self.batch
+                            .host
+                            .keep_ref_slab_batched(index, Some(&sh_ref.buffer), slab_pin, retired);
+                        0
+                    }
                 };
                 let mut entry = ListView::new_placed_buf(
-                    Some((shadow, start, view_len)),
+                    entry_pool,
+                    owned_shadow,
+                    start,
+                    view_len,
                     at,
                     twin,
                     exact,
@@ -1378,7 +1709,12 @@ impl FreshTableSession<'_, '_> {
                     stride_word,
                     unordered,
                 );
-                on_hit(&mut entry, false);
+                {
+                    let pooled = entry_pool
+                        .and_then(|ep| views.pb_shadows.get(ep as usize)?.as_ref().map(|s| &s.shadow));
+                    on_hit(&mut entry, pooled, false);
+                }
+                let ins_t0 = prof_pb.then(std::time::Instant::now);
                 let (idx, prev) = views.insert(key, entry);
                 let prev_exact = prev.as_ref().is_some_and(ListView::is_exact);
                 let prev_placed_buf = prev.as_ref().is_some_and(ListView::is_placed_buf);
@@ -1387,7 +1723,10 @@ impl FreshTableSession<'_, '_> {
                         views.exact_keys.push((key, idx));
                     }
                 } else if !prev_placed_buf {
-                    views.placed_buf_keys.push((key, idx));
+                    views.pb_ring[(frame as usize) % PB_RING_LEN].push((key, idx));
+                }
+                if let Some(t) = ins_t0 {
+                    PB_COLD_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 return ListedOutcome::Hit;
             }
@@ -1537,7 +1876,7 @@ impl FreshTableSession<'_, '_> {
                 exact,
                 is_placed_buf,
             } => {
-                on_hit(&mut entry, false);
+                on_hit(&mut entry, None, false);
                 let (idx, prev) = views.insert(key, entry);
                 let prev_exact = prev.as_ref().is_some_and(ListView::is_exact);
                 let prev_placed_buf = prev.as_ref().is_some_and(ListView::is_placed_buf);
@@ -1546,7 +1885,7 @@ impl FreshTableSession<'_, '_> {
                         views.exact_keys.push((key, idx));
                     }
                 } else if is_placed_buf && !prev_placed_buf {
-                    views.placed_buf_keys.push((key, idx));
+                    views.pb_ring[(frame as usize) % PB_RING_LEN].push((key, idx));
                 }
                 ListedOutcome::Hit
             }
@@ -1836,7 +2175,7 @@ impl FreshTableBatch<'_> {
         words: [u32; 3],
         index: u32,
         retired: &mut Vec<ID3D12Resource>,
-        on_hit: impl FnOnce(&mut ListView, bool),
+        on_hit: impl FnOnce(&mut ListView, Option<&std::sync::Arc<crate::shadow::Shadow>>, bool),
     ) -> ListedOutcome {
         self.with_session(recording, |session| {
             session.stage_listed_with(words, index, retired, on_hit)

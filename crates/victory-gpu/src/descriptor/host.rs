@@ -22,7 +22,7 @@ mod texture_queue;
 mod translate;
 
 pub(crate) use list_views::{
-    CachedCbvHandle, LIST_COLD_KIND, Listed, ListedOutcome, TableBatchContext,
+    CachedCbvHandle, LIST_COLD_KIND, Listed, ListedOutcome, PB_COLD_PROF, TableBatchContext,
     flush_thread_table_batch, invalidate_list_texture_views, is_buffer_srv_view,
     with_listed_entries,
 };
@@ -3671,7 +3671,7 @@ impl HostHeap {
                     self.clear_twin(index);
                 }
                 self.write_stride(index, made.stride_word);
-                self.keep_ref(index, made.kept_ref());
+                self.keep_ref(index, made.kept_ref_with(&views.pb_shadows));
                 made.to_listed()
             };
             let key = view_key(words);

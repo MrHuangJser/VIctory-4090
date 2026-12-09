@@ -1732,13 +1732,18 @@ pub(crate) fn line(frames: f64) {
             .iter()
             .map(|a| a.swap(0, Relaxed) as f64 / frames)
             .collect();
+        let pb: Vec<f64> = crate::descriptor::host::PB_COLD_PROF
+            .iter()
+            .map(|a| a.swap(0, Relaxed) as f64 / frames)
+            .collect();
         tracing::info!(
-            "thin_prof/f (thread-ms / calls): draw={:.1}ms/{:.0} dispatch={:.1}ms/{:.0} indirect={:.1}ms/{:.0} bind={:.1}ms/{:.0} [pipe={:.1} tbl={:.1} vc={:.1} rtv={:.1} bar={:.1} st={:.1}] reset_close={:.1}ms/{:.0} hwrt={:.1}ms/{:.0} other={:.1}ms/{:.0} | rec_max={:.2}ms[c={} ind={:.1}/{}, drw={:.1}/{}, dsp={:.1}/{}, rc={:.1}, hwrt={:.1}, maxop={:.2}ms/op={}] (>2ms={:.1}/f >5ms={:.1}/f split={:.1}->{:.1}/f coal={:.1}->{:.1}/f) | cold/f(ot={:.0} ob={:.0} pt={:.0} pb={:.0} exact={:.0} ep={:.2} ov={:.2})",
+            "thin_prof/f (thread-ms / calls): draw={:.1}ms/{:.0} dispatch={:.1}ms/{:.0} indirect={:.1}ms/{:.0} bind={:.1}ms/{:.0} [pipe={:.1} tbl={:.1} vc={:.1} rtv={:.1} bar={:.1} st={:.1}] reset_close={:.1}ms/{:.0} hwrt={:.1}ms/{:.0} other={:.1}ms/{:.0} | rec_max={:.2}ms[c={} ind={:.1}/{}, drw={:.1}/{}, dsp={:.1}/{}, rc={:.1}, hwrt={:.1}, maxop={:.2}ms/op={}] (>2ms={:.1}/f >5ms={:.1}/f split={:.1}->{:.1}/f coal={:.1}->{:.1}/f) | cold/f(ot={:.0} ob={:.0} pt={:.0} pb={:.0} exact={:.0} ep={:.2} ov={:.2}) | pb_prof/f(copy={:.1}ms ins={:.1}ms evict={:.1}ms ev_tot={:.0} ev_unused={:.0} hot={:.0})",
             p[0], c[0], p[1], c[1], p[2], c[2], bind_ms, bind_c, p[3], p[4], p[5], p[6], p[7], p[8], p[9], c[9], p[10], c[10], p[11], c[11],
             max_rec_ms, sr.calls, sr.ind_us as f64 / 1000.0, sr.ind_n, sr.drw_us as f64 / 1000.0, sr.drw_n,
             sr.dsp_us as f64 / 1000.0, sr.dsp_n, sr.rc_us as f64 / 1000.0, sr.hwrt_us as f64 / 1000.0,
             sr.max_op_us as f64 / 1000.0, sr.max_op, slow2, slow5, sp0, sp1, co0, co1,
-            ck[0], ck[1], ck[2], ck[3], ck[6], ck[4], ck[5]
+            ck[0], ck[1], ck[2], ck[3], ck[6], ck[4], ck[5],
+            pb[0] / 1e6, pb[1] / 1e6, pb[2] / 1e6, pb[3], pb[4], pb[5]
         );
         crate::draw::prof_line(frames);
     }

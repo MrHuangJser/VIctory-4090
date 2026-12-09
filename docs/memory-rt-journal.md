@@ -2965,6 +2965,61 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
   3. **`opt.rs::clear_uniform_handle_flags` SIMT uniformity upgrade + post-clear GVN**: current `uniform_cf` poisons every `phi` in the shader after any divergent early-out (`if (tid >= N) return;`), leaving `960` HWRT + `715` CS `nonUniform=true` handles behind; upgrading to exact Join-Divergence + Temporal-Divergence uniformity analysis (plus re-running `merge()` on cleared flags) eliminates false waterfall loops soundly.
   4. **`lower.rs::uav_barrier_sites` backward reachability completion**: complete the documented post-barrier global access check so trailing `s_barrier`s after final UAV writes downgrade from `AllMemoryBarrierWithGroupSync` (`MEMBAR.GL`) to `GroupMemoryBarrierWithGroupSync` (`MEMBAR.CTA`).
 
+### 3. Wave 4D Shader Experiment Results & Clean Revert (2026-12-09)
+- Implemented and verified Wave 4D on `crates/victory-shader` (`52/52` unit tests + `dxil.dll` + RT Core validation green):
+  - Exact IR-CFG liveness graph-coloring pooling of `dx.op.allocateRayQuery` handles (`36 -> 14`, `18 -> 8`, `0x280` slot `12 -> 1`; Top-20 HWRT `279 -> 169`) + `MergedQuery` dispatch deduplication by pooled `slot_id`.
+  - `single_step_opaque`: elided `while (Proceed()) {}` self-loop for provably opaque-only queries.
+  - Upgraded `opt.rs::clear_uniform_handle_flags` to optimistic greatest-fixed-point SIMT Join-Divergence + Temporal-Divergence uniformity analysis + post-clear `merge()`.
+  - Note: `uav_barrier_sites` backward downgrade and `MAX_COALESCE_SPAN = 48` were eliminated prior to game run — Top-90 shaders had `0` redundant `s_barrier` sites (all `199` `mode=2` barriers are atomic-write builder fences required by unit test `uav_barrier_sites_downgrades_pre_store_lds_barrier_and_keeps_post_store_fence`), and widening `MAX_COALESCE_SPAN` violated `coalesce_raw_buffer_loads_wrap_safe_and_alias_safe` (VGPR lifetime guard).
+- **Critical scientific findings**:
+  1. Even with complete greatest-fixed-point SIMT Join+Temporal Uniformity Analysis, the remaining `nonUniform=true` handle count across Top-20 HWRT/CS/PS/MS dropped by **`0`** (`960 / 715 / 30 / 29` unchanged), proving all remaining non-uniform flags are genuinely per-lane divergent bindless material/hit indices — existing `clear_uniform_handle_flags` already catches every provably wave-uniform handle.
+  2. Live roadside 360° A/B run (`w4d-shader-on`, async NV12 HEVC 1440p60 recording ON, `1,787` unique frames, `0` confirmed flicker) measured **`35.07 FPS`**, `gpu_busy = 21.81 ms` (tail-12s `title = 20.08 ms`), regressing **`+0.86 ms` GPU** and **`-2.44 FPS`** vs. baseline `w2-crossbar-on` (`37.51 FPS`, `gpu_busy = 20.94 ms`, tail-12s `title = 19.38 ms`). Reusing pooled `RayQuery` handles across distinct sites increased live-range interference / shader register pressure in DXC/NVPTX rather than reducing it.
+  3. Full `victory preload` (all `9,174` historical pipelines) also inflated `host-pipelines.bin` from `344 MB` (`~5,329` actually used pipelines) to **`1,032 MB` (`+738 MB`)**, adding `+852 MB` process commit and `+772 MB` VRAM at startup. Future shader benchmarks must keep pipeline caches trimmed to the active `--used` set rather than bloating `host-pipelines.bin`.
+- **Decision**: Cleanly reverted all Wave 4D shader edits (`git checkout -- crates/victory-shader`), restoring the clean `f57eaa3c` tree and rebuilding `target\release\victory.exe`. Pivoting next to cutting the `4.23–4.47 ms/f` GPU idle gap (`sub_gap = 3.04–3.21 ms` + `rest_gap = 1.19–1.26 ms`) to push recording-ON average steadily past `40+ FPS`, followed by targeted profiling of `nsys02` Top-12 individual shaders before touching DXIL again.
+
+---
+
+## 2026-12-09 (Wave 5A: 64 MiB Multi-Slab `CROSS_RING`, `nsys03-cross64` GPU/CPU Audit & `ListViews` 5-Bucket Ring + Pooled `Shadow` + `pb_hot`)
+
+### 1. First Cut (`cross64` — `crates/victory-gpu/src/host/cross.rs`, `tests/unit/host/cross.rs`)
+- **Problem**: `VICTORY_PROF_REFRESH=1` diagnostics (`base-prof`) showed `0.23–0.31/f` non-carded fence waits (`nc_wait = 1.43 ms/f` average, spikes `> 10 ms`) caused by `CROSS_UPLOAD_MAX = 32 MiB` capping a single submission's cross-shadow pre-upload budget to one 32 MiB slab.
+- **Change**:
+  - Raised single-submission cross-shadow upload ceiling to `VICTORY_CROSS_UPLOAD_MAX_MB` (default `64 MiB`, clamped `16..=128 MiB`) and raised `MAX_DEFERRED_UPLOAD_BYTES` to `32 MiB`.
+  - Added `pack_upload_batches(&[usize], RING_SLAB_BYTES)` to pack uploads automatically across 32 MiB BAR/SysRAM slabs without spilling back into blocking non-carded fence waits.
+  - Added unit test `host::cross::tests::pack_upload_batches_splits_at_slab_limit_and_keeps_single_batch_when_small` (`12/12` `host::cross::` passing).
+- **Controlled A/B (`g1-cross64-prof` vs `base-prof`, 1440p DLAA, HWRT ON, Async NV12 HEVC Recording ON, `VICTORY_PROF_REFRESH=1`)**:
+  - Non-carded fence waits: **`0.23–0.31/f -> 0.00/f`** (`nc_wait`: **`1.43 -> 0.00 ms/f`**).
+  - `cpu_submit_ms`: **`20.76 -> 17.94 ms (-2.82 ms/f)`**; `gpu_gap_ms`: **`4.76 -> 4.07 ms (-0.69 ms/f)`**.
+
+### 2. Nsight Systems `nsys03-cross64` Steady 360° Trace & Eliminated Hypothesis (`VICTORY_CCD1_CORE_PIN=0`)
+- Captured fresh 74-frame steady roadside 360° Nsight Systems trace (`--trace=dx12,dx12-annotations,osrt --dx12-gpu-workload=individual --dx12-wait-calls=true`, stored outside repo):
+  - **Stage GPU breakdown**: `Compute 11.870 ms/f` (`1,512 calls/f`), `Mesh+Pixel 5.667 ms/f` (`2,092 calls/f`), `Vertex+Pixel 2.541 ms/f` (`444 calls/f`), `Xfer/Check 1.792 ms/f` (`CrossSync 0.829 + CardCheck 0.624 + CardSyncUp 0.340`), `HWRT:AS 0.783 ms/f` (`BLAS 0.404 + TLAS 0.379`), `DLSS DLAA 0.651 ms/f`.
+  - **Uncovered 3 major remaining CPU-gap/stutter causes**:
+    1. `WATCH_SUM` (`prot = 8.4–9.4 ms`, `pcov_d`: `361–379` `VirtualProtect` calls/f — `94%` on `< 100 ms` hot alias blocks!).
+    2. `decoration bake` (`draw.rs:4517-4580`): 10 consecutive synchronous `early_us = 14–36 ms` (`~250 ms` total) GPU drains within 1 s because `is_bake` also invokes full-heap `heap_textures(bake_list, 2 GiB)` + `execute_sync_internal`.
+    3. `host-pipelines.bin` bloat (`776 MB` vs `344 MB` in `w2-crossbar-on`) pushing process commit to `29.0–31.1 GB` against the `31.6 GiB` RAM ceiling.
+- **Eliminated hypothesis (`g2-nopin-prof`: `VICTORY_CCD1_CORE_PIN=0`)**:
+  - Unpinning `victory-list-*` from explicit CCD1 cores regressed roadside FPS by **`-2.15 FPS`** (`36.30 -> 34.15 FPS`), raised `rec_max` median `18.0 -> 29.3 ms`, and increased `lane_wait: rec` `5.40 -> 6.01 ms` (confirming AMD 3D V-Cache PPM parks unpinned CCD1 cores). Kept `VICTORY_CCD1_CORE_PIN=1`.
+
+### 3. Wave 5A (`ListViews` 5-Bucket Ring Eviction + Non-Atomic Pooled `Shadow` + 16-Entry `pb_hot`)
+- **Modified files**: `crates/victory-gpu/src/shadow.rs`, `descriptor/host/translate.rs`, `descriptor/host/list_views.rs`, `descriptor/host.rs`, `draw.rs`, `list/thin.rs`, and `tests/unit/descriptor/host/{zero_alloc_tests,audit_regressions}.rs`.
+- **Changes**:
+  - Exposed `shadow_generations()`, `note_loose_hit()`, and `find_with_span()` (shared helper `found_lockfree_with_span`) returning the exact RCU-verified valid `(lo, hi, end, (bgen, lgen))` window.
+  - Added `buffer_srv_copy_with_shadow` and `buffer_uav_copy_with_shadow` in `translate.rs`, eliminating per-hit `Arc::clone` for `~96%` non-exact `placed_buf` descriptors.
+  - Replaced full-vector `placed_buf_keys` scans in `ListViews` with a 5-bucket ring (`pb_ring: [Vec<(u64, u32)>; 5]` + `pb_ring_due_buckets`, zero `swap_remove`, scanning only the expiring 1/5 bucket per frame), a thread-local non-atomic `Arc<Shadow>` pool (`pb_shadows`, `pool_idx + 1` packed into `ListView::flags >> LV_POOL_SHIFT` keeping `size_of::<Option<ListView>>() == 64`), and a 16-entry MRU `pb_hot` interval cache bypassing `Weak::upgrade` and `SeqCst` barriers on `~96%` of lookups.
+- **Verification**:
+  - Unit tests (`cargo test -p victory-gpu --lib --locked -- descriptor:: host::cross::`): **`128 passed, 0 failed`** (added `pb_ring_due_buckets_selects_exact_expiring_slots`, `list_views_pb_ring_preserves_4f_ttl_migrates_rehits_and_handles_frame_jumps`, `list_view_pool_idx_roundtrips_within_64_byte_layout`).
+  - Release 8-thread synthetic benchmark (`bench_pb_ring_eviction_and_pooled_refcount_throughput`): **`17.01 ms -> 5.32 ms (3.20x speedup)`**.
+  - Controlled live A/B (`w5a-pbpool-prof` vs `g2-probe`, `VICTORY_PROF_REFRESH=1` + Async NV12 HEVC Recording ON):
+    - `pb_hot` hit rate **`~96%`** (`16,067–16,724 / 17,000`);
+    - `evict`: **`5.9 -> 3.9 thread-ms/f (-34%)`**;
+    - `thin_ms (all threads)`: **`135.3 -> 130.3 ms (-5.0 thread-ms/f)`** (`med 128.3 -> 124.1 ms`, `max 181.8 -> 172.6 ms`);
+    - `lane_wait/f: rec`: **`6.28 -> 5.23 ms (-1.05 ms/f)`** (`med 5.80 -> 5.09 ms`);
+    - Roadside 46 s avg FPS (with PROF overhead): **`34.93 -> 35.55 FPS (+0.62 FPS)`**, CW 360° segment **`33.32 -> 34.95 FPS (+1.63 FPS)`**, `rest_gap 1.63 -> 1.44 ms`.
+  - Remaining `pb_prof/f` `copy = 10.3 ms` confirmed to be the ~17,000 raw `ID3D12Device::CreateShaderResourceView` COM calls (~0.55 µs each); next highest-leverage wins are **Wave 5B** (`watch.rs` `diff_guarded`-only hot-block `VirtualProtect` skip + `decoration bake` sync drain fix + `host-pipelines.bin` trim).
+
+
+
 
 
 

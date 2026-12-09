@@ -276,3 +276,14 @@ fn slab_keep_target_preserves_hot_bar_and_sysram_slabs_under_policy() {
     assert_eq!(slab_keep_target(false, true, false, false), 0);
     assert_eq!(slab_keep_target(false, true, false, true), 0);
 }
+
+#[test]
+fn pack_upload_batches_splits_at_slab_limit_and_keeps_single_batch_when_small() {
+    assert_eq!(pack_upload_batches(&[], 32), Vec::<(usize, usize, usize)>::new());
+    // Under limit: stays one single batch (zero extra overhead on the common path).
+    assert_eq!(pack_upload_batches(&[10, 12, 8], 32), vec![(0, 3, 30)]);
+    // Exceeds one 32-unit slab: cleanly splits into two ring-slab batches.
+    assert_eq!(pack_upload_batches(&[16, 12, 10, 8], 32), vec![(0, 2, 28), (2, 4, 18)]);
+    // Single item larger than slab_limit forms its own standalone batch without looping.
+    assert_eq!(pack_upload_batches(&[4, 40, 5, 6], 32), vec![(0, 1, 4), (1, 2, 40), (2, 4, 11)]);
+}
