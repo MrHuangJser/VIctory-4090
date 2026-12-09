@@ -372,12 +372,12 @@ pub fn run(
     // when both `VICTORY_RT_HEAP_MB` and `VICTORY_SCENE_POOL_MB` expand the
     // title's built-in 1440p render-target heap and scene pool (`heap_budget`).
     let output_1440p = ["VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P"].iter().any(|v| std::env::var(v).as_deref() == Ok("1"));
-    let expanded_4k = heap_budget::rt_heap_asked().is_some() && heap_budget::scene_pool_asked().is_some();
+    let expanded_4k = heap_budget::has_explicit_series_x_budget();
     let full_size_fits = matches!(console, Console::SeriesX) && (output_1440p || expanded_4k);
     let mode = asked.mode.for_scene(full_size_fits);
     if mode != asked.mode {
         println!(
-            "upscaling      {} needs a scene the size of the output, which the title has no room for here (Series X 1440p, or 4K with VICTORY_RT_HEAP_MB=8000 and VICTORY_SCENE_POOL_MB=1600): {} instead",
+            "upscaling      {} needs a scene the size of the output, which the title has no room for here (Series X 1440p, or 4K with VICTORY_RT_HEAP_MB=3840 and VICTORY_SCENE_POOL_MB=2048): {} instead",
             asked.mode.name(),
             mode.name()
         );
@@ -544,15 +544,80 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
-    // Room for a full-size scene on Series X (`heap_budget`): the title's
-    // render-target heap and its scene pool made bigger, each in a folder of
-    // its own beside the others.
-    let series_x = matches!(console, Console::SeriesX);
-    let images = match heap_budget::rt_heap_asked().filter(|_| series_x) {
-        Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, bytes) {
+    // Resolve the title manifest and persistent storage directory early so
+    // hidden engine graphics settings (`settings.ini`) can inform heap/pool
+    // expansion before the patched executable image is written and mapped.
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    // A missing manifest leaves id 0 and no storage quota.
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = victory_hle::runtime::Title::from_manifest(&manifest);
+    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    let gfx_settings_path = victory_game::settings::runtime::resolve_settings_path(&storage);
+    let gfx_preset = victory_game::settings::runtime::asked_preset();
+    let gfx_report = victory_game::settings::runtime::load(gfx_settings_path, gfx_preset);
+    if gfx_report.created_default {
+        println!(
+            "gfx settings   {} created with stock defaults (preset {})",
+            gfx_report.path.display(),
+            gfx_report.preset.as_str()
+        );
+    } else if gfx_report.active_overrides == 0 {
+        println!(
+            "gfx settings   {}: all 88 hidden settings at stock default",
+            gfx_report.path.display()
+        );
+    } else {
+        println!(
+            "gfx settings   {}: {} of {} hidden settings active (preset {}, {} reset-tier)",
+            gfx_report.path.display(),
+            gfx_report.active_overrides,
+            victory_game::settings::SETTINGS.len(),
+            gfx_report.preset.as_str(),
+            gfx_report.reset_overrides
+        );
+    }
+    if !gfx_report.launcher_managed_ignored.is_empty() {
+        println!(
+            "gfx settings   ignored {} launcher-managed Larp key(s) (configure in VIctory Launcher): {}",
+            gfx_report.launcher_managed_ignored.len(),
+            gfx_report.launcher_managed_ignored.join(", ")
+        );
+    }
+    for bad in &gfx_report.bad_values {
+        eprintln!("VIctory: gfx settings: ignored invalid value ({bad})");
+    }
+    for unknown in &gfx_report.unknown_keys {
+        eprintln!("VIctory: gfx settings: ignored unknown key ({unknown})");
+    }
+    for warn in &gfx_report.warnings {
+        eprintln!("VIctory: gfx settings: {warn}");
+    }
+
+    // Room for a full-size scene or Ultra hidden graphics settings (`heap_budget`):
+    // expand the title's render-target (WC) heap and scene/alias pool before
+    // mapping. Auto-expands whenever non-default high/ultra hidden settings are
+    // loaded (opt out with `VICTORY_GFX_AUTO_BUDGET=0`).
+    let series_s = matches!(console, Console::SeriesS);
+    let auto_budget = gfx_report.needs_expanded_budget()
+        && std::env::var("VICTORY_GFX_AUTO_BUDGET").as_deref() != Ok("0");
+    let stock_rt_mb = if series_s { 1277 } else { 2199 };
+    let stock_pool_mb = if series_s { 297 } else { 710 };
+    let rt_heap_bytes = heap_budget::rt_heap_asked(series_s)
+        .or_else(|| auto_budget.then_some(heap_budget::SAFE_MAX_RT_HEAP_BYTES));
+    let images = match rt_heap_bytes {
+        Some(bytes) => match heap_budget::prepare_rt_heap_for(&mut prepared, bytes, series_s) {
             Ok(()) => {
-                println!("memory         render-target heap {} MB (stock 2199 MB)", bytes >> 20);
-                image_folder_with(&images, &format!("rtheap{}", bytes >> 20))?
+                println!(
+                    "memory         render-target heap {} MB (stock {stock_rt_mb} MB{})",
+                    bytes >> 20,
+                    if auto_budget && std::env::var_os("VICTORY_RT_HEAP_MB").is_none() {
+                        ", auto for hidden gfx settings"
+                    } else {
+                        ""
+                    }
+                );
+                image_folder_with(&images, &format!("rtheap{}{}", bytes >> 20, if series_s { "s" } else { "" }))?
             }
             Err(e) => {
                 println!("memory         the render-target heap was not made bigger: {e:#}");
@@ -561,11 +626,21 @@ pub fn run(
         },
         None => images,
     };
-    let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
-        Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
+    let scene_pool_units = heap_budget::scene_pool_asked(series_s)
+        .or_else(|| auto_budget.then_some(heap_budget::AUTO_SCENE_POOL_UNITS));
+    let images = match scene_pool_units {
+        Some(units) => match heap_budget::prepare_scene_pool_for(&mut prepared, units, series_s) {
             Ok(array) => {
-                println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
-                image_folder_with(&images, &format!("scenepool{}", units / 16))?
+                println!(
+                    "memory         scene pool {} MB (stock {stock_pool_mb} MB{}), its array of units in a new section at +{array:#x}",
+                    units / 16,
+                    if auto_budget && std::env::var_os("VICTORY_SCENE_POOL_MB").is_none() {
+                        ", auto for hidden gfx settings"
+                    } else {
+                        ""
+                    }
+                );
+                image_folder_with(&images, &format!("scenepool{}{}", units / 16, if series_s { "s" } else { "" }))?
             }
             Err(e) => {
                 println!("memory         the scene pool was not made bigger: {e:#}");
@@ -596,12 +671,6 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = victory_hle::runtime::Title::from_manifest(&manifest);
-    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -706,6 +775,7 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
         install_wc_heap_demand_hooks(&image, build);
+        install_gfx_settings_hooks(&image, build);
     }
     // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
@@ -1043,6 +1113,143 @@ fn install_wc_heap_demand_hooks(
     if placed {
         victory_hle::wcdemand::arm(base + wc.allocator);
         println!("memory         write-combined heap demand commit armed (MEM_DECOMMIT on free)");
+    }
+}
+
+#[cfg(windows)]
+static GFX_SETTINGS_APPLY_ORIG: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static GFX_SETTINGS_ASK_ORIG: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(windows, feature = "diagnostics"))]
+static GFX_SETTINGS_UPDATE_ORIG: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+extern "system" fn gfx_settings_apply_hook(manager: usize, settings: usize, flag: u32) -> u64 {
+    // SAFETY: `settings` is the title's writable `0x6F8`-byte settings block on the
+    // applying thread before `frame_settings_mgr_apply` copies it into `current`.
+    unsafe { victory_game::settings::runtime::applying(settings as *mut u8) };
+    // SAFETY: `GFX_SETTINGS_APPLY_ORIG` holds the callable trampoline installed before title start.
+    let original: extern "system" fn(usize, usize, u32) -> u64 = unsafe {
+        std::mem::transmute(GFX_SETTINGS_APPLY_ORIG.load(std::sync::atomic::Ordering::Acquire))
+    };
+    original(manager, settings, flag)
+}
+
+#[cfg(windows)]
+extern "system" fn gfx_settings_ask_hook(manager: usize) -> u64 {
+    // SAFETY: `manager` is the title's live settings manager on the job-graph polling thread.
+    unsafe { victory_game::settings::runtime::asking(manager) };
+    // SAFETY: `GFX_SETTINGS_ASK_ORIG` holds the callable trampoline installed before title start.
+    let original: extern "system" fn(usize) -> u64 = unsafe {
+        std::mem::transmute(GFX_SETTINGS_ASK_ORIG.load(std::sync::atomic::Ordering::Acquire))
+    };
+    original(manager)
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+extern "system" fn gfx_settings_update_hook(manager: usize) -> u64 {
+    victory_game::settings::runtime::note_update();
+    // SAFETY: `GFX_SETTINGS_UPDATE_ORIG` holds the callable trampoline installed before title start.
+    let original: extern "system" fn(usize) -> u64 = unsafe {
+        std::mem::transmute(GFX_SETTINGS_UPDATE_ORIG.load(std::sync::atomic::Ordering::Acquire))
+    };
+    original(manager)
+}
+
+#[cfg(windows)]
+fn reload_gfx_settings_hotkey() {
+    let _ = victory_game::settings::runtime::reload_from_disk();
+}
+
+/// Detours `frame_settings_mgr_apply` (boot/commit injection) and
+/// `frame_settings_mgr_needs_update` (`F6` live hot-reload) on known builds.
+/// Verifies every prologue byte-for-byte first so unknown builds stay untouched.
+#[cfg(windows)]
+fn install_gfx_settings_hooks(
+    image: &victory_loader::LoadedImage,
+    build: Option<&'static victory_game::KnownBuild>,
+) {
+    let Some(hooks) = build.and_then(|b| b.settings.as_ref()) else {
+        if victory_game::settings::runtime::has_active_overrides() {
+            println!("gfx settings   hooks unavailable for this build; hidden settings not applied");
+        }
+        return;
+    };
+    let base = image.base();
+    let size = image.info().size_of_image as usize;
+    let check_bounds = |f: victory_game::HookFunction| f.rva.saturating_add(f.entry.len()) <= size;
+    if !check_bounds(hooks.apply) || !check_bounds(hooks.needs_update) {
+        eprintln!("VIctory: gfx settings: hook offsets exceed mapped image size; leaving title settings untouched");
+        return;
+    }
+    // SAFETY: known retail build verified above, mapped at `base`, and no title
+    // code is executing yet; `detour` checks prologue bytes before patching.
+    match unsafe {
+        victory_loader::detour::detour(
+            base + hooks.apply.rva,
+            hooks.apply.entry,
+            hooks.apply.rip_relative,
+            gfx_settings_apply_hook as *const () as usize,
+            &GFX_SETTINGS_APPLY_ORIG,
+        )
+    } {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!(
+                "VIctory: gfx settings: frame_settings_mgr_apply at title+{:#x} not detoured: {e}",
+                hooks.apply.rva
+            );
+            return;
+        }
+    }
+    // SAFETY: as above; optional live-reload hook polled once per frame.
+    let live = match unsafe {
+        victory_loader::detour::detour(
+            base + hooks.needs_update.rva,
+            hooks.needs_update.entry,
+            hooks.needs_update.rip_relative,
+            gfx_settings_ask_hook as *const () as usize,
+            &GFX_SETTINGS_ASK_ORIG,
+        )
+    } {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!(
+                "VIctory: gfx settings: frame_settings_mgr_needs_update at title+{:#x} not detoured: {e}; F6 live reload disabled",
+                hooks.needs_update.rva
+            );
+            false
+        }
+    };
+    #[cfg(feature = "diagnostics")]
+    if check_bounds(hooks.update) {
+        // SAFETY: as above; optional diagnostics counter.
+        let _ = unsafe {
+            victory_loader::detour::detour(
+                base + hooks.update.rva,
+                hooks.update.entry,
+                hooks.update.rip_relative,
+                gfx_settings_update_hook as *const () as usize,
+                &GFX_SETTINGS_UPDATE_ORIG,
+            )
+        };
+    }
+    victory_game::settings::runtime::hooks_installed(hooks, live);
+    if live {
+        victory_hle::on_gfx_reload(reload_gfx_settings_hotkey);
+        println!(
+            "gfx settings   hooks armed (boot apply + F6 live reload{})",
+            if victory_game::settings::runtime::live_reset_allowed() {
+                ", VICTORY_GFX_LIVE_RESET=1"
+            } else {
+                ""
+            }
+        );
+    } else {
+        println!("gfx settings   boot apply hook armed (F6 live reload unavailable)");
     }
 }
 

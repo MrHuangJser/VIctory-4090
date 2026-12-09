@@ -37,6 +37,12 @@ use victory_loader::PreparedImage;
 
 use super::native_1440p::{RETAIL_BUILD, same};
 
+/// The Series S's table: its total, then nine heap sizes.
+const SERIES_S_TABLE: u32 = 0x0618_6250;
+/// Heap 2's size in the Series S table.
+const SERIES_S_RT_HEAP: u32 = SERIES_S_TABLE + 8 + 2 * 8;
+const STOCK_SERIES_S_RT_HEAP: u64 = 0x4FD0_0000;
+
 /// The Series X's table: its total, then nine heap sizes.
 const SERIES_X_TABLE: u32 = 0x0618_6250 + 0x50;
 /// Heap 2's size in it.
@@ -44,58 +50,130 @@ const RT_HEAP: u32 = SERIES_X_TABLE + 8 + 2 * 8;
 const STOCK_TOTAL: u64 = 13_312 << 20;
 const STOCK_RT_HEAP: u64 = 2_199 << 20;
 
-/// The size asked for (`VICTORY_RT_HEAP_MB`), if it is more than the stock
-/// one and no more than 24 GB.
-pub(super) fn rt_heap_asked() -> Option<u64> {
-    let mb: u64 = std::env::var("VICTORY_RT_HEAP_MB").ok()?.trim().parse().ok()?;
+/// Maximum safe write-combined render-target heap size (`3,840 MiB` = `0xF000_0000`).
+///
+/// The title's external heap allocator (`xmem_extheap_ctor`) stores byte offsets
+/// and lengths in 32-bit `u32` integers, so any size `>= 4,096 MiB` wraps modulo
+/// 4 GiB inside the allocator (e.g. `6,000 MiB` wraps to `1,904 MiB`, smaller
+/// than stock `2,199 MiB`, while `8,000 MiB` wraps to `3,904 MiB` and wastes
+/// 4 GiB of virtual address space). Clamping to `3,840 MiB` gives maximum usable
+/// room on 2 MiB pages with zero `u32` wraparound; paired with `wcdemand`,
+/// unused pages remain uncommitted.
+pub(super) const SAFE_MAX_RT_HEAP_MB: u64 = 3_840;
+pub(super) const SAFE_MAX_RT_HEAP_BYTES: u64 = SAFE_MAX_RT_HEAP_MB << 20;
+
+/// Expanded scene/alias pool size (`2,048 MiB` = `0x8000` 64 KiB units) used
+/// automatically when hidden high/ultra graphics settings are active.
+pub(super) const AUTO_SCENE_POOL_UNITS: u32 = 0x8000;
+
+/// Parses and clamps a `VICTORY_RT_HEAP_MB` specification against the stock
+/// heap floor and `xmem_extheap_ctor`'s 32-bit `< 4 GiB` ceiling.
+/// Returns `Some((bytes, clamped_from_mb))`.
+pub(super) fn parse_rt_heap_mb(spec: &str, series_s: bool) -> Option<(u64, Option<u64>)> {
+    let mb: u64 = spec.trim().parse().ok()?;
+    let stock_bytes = if series_s { STOCK_SERIES_S_RT_HEAP } else { STOCK_RT_HEAP };
+    if mb > 24 * 1024 {
+        return None;
+    }
+    if mb >= 4096 {
+        return Some((SAFE_MAX_RT_HEAP_BYTES, Some(mb)));
+    }
     let bytes = mb.checked_mul(1 << 20)?;
-    (bytes > STOCK_RT_HEAP && mb <= 24 * 1024).then_some(bytes)
+    (bytes > stock_bytes).then_some((bytes, None))
 }
 
-/// Patches `image`: heap 2 is `bytes` long and the total grows by as much.
-pub(super) fn prepare_rt_heap(image: &mut PreparedImage, bytes: u64) -> Result<()> {
+/// Pure check for whether both `VICTORY_RT_HEAP_MB` and `VICTORY_SCENE_POOL_MB`
+/// are set high enough to expand the Series X 4K budgets without printing.
+pub(super) fn has_explicit_series_x_budget() -> bool {
+    let rt_ok = std::env::var("VICTORY_RT_HEAP_MB")
+        .ok()
+        .and_then(|s| parse_rt_heap_mb(&s, false))
+        .is_some();
+    rt_ok && scene_pool_asked(false).is_some()
+}
+
+/// The size asked for (`VICTORY_RT_HEAP_MB`), clamped to [`SAFE_MAX_RT_HEAP_BYTES`]
+/// so `xmem_extheap_ctor` never truncates a `>= 4 GiB` heap size in 32 bits.
+pub(super) fn rt_heap_asked(series_s: bool) -> Option<u64> {
+    let spec = std::env::var("VICTORY_RT_HEAP_MB").ok()?;
+    let (bytes, clamped) = parse_rt_heap_mb(&spec, series_s)?;
+    if let Some(raw_mb) = clamped {
+        println!(
+            "memory         VICTORY_RT_HEAP_MB={raw_mb} exceeds the title allocator's 32-bit limit (<4096 MB); clamped to {} MB",
+            SAFE_MAX_RT_HEAP_MB
+        );
+    }
+    Some(bytes)
+}
+
+/// Patches `image` for the active console model (`series_s`): heap 2 becomes
+/// `bytes` long and that table's total grows by the same delta.
+pub(super) fn prepare_rt_heap_for(image: &mut PreparedImage, bytes: u64, series_s: bool) -> Result<()> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "the render-target heap is only known for the retail build {RETAIL_BUILD}"
     );
-    let total = u64::from_le_bytes(*field::<8>(image, SERIES_X_TABLE)?);
-    let heap = u64::from_le_bytes(*field::<8>(image, RT_HEAP)?);
+    let (table_rva, heap_rva, expected_heap, expected_total) = if series_s {
+        (SERIES_S_TABLE, SERIES_S_RT_HEAP, STOCK_SERIES_S_RT_HEAP, None)
+    } else {
+        (SERIES_X_TABLE, RT_HEAP, STOCK_RT_HEAP, Some(STOCK_TOTAL))
+    };
+    let total = u64::from_le_bytes(*field::<8>(image, table_rva)?);
+    let heap = u64::from_le_bytes(*field::<8>(image, heap_rva)?);
     ensure!(
-        total == STOCK_TOTAL && heap == STOCK_RT_HEAP,
-        "the Series X heap table is not the stock one (total {total:#x}, heap 2 {heap:#x})"
+        heap == expected_heap && expected_total.is_none_or(|t| total == t),
+        "the console heap table is not the stock one (total {total:#x}, heap 2 {heap:#x})"
     );
     ensure!(bytes > heap, "the render-target heap asked for is not bigger than the stock one");
-    *field::<8>(image, RT_HEAP)? = bytes.to_le_bytes();
-    *field::<8>(image, SERIES_X_TABLE)? = (total + (bytes - heap)).to_le_bytes();
+    *field::<8>(image, heap_rva)? = bytes.to_le_bytes();
+    *field::<8>(image, table_rva)? = (total + (bytes - heap)).to_le_bytes();
     Ok(())
 }
 
+/// Patches `image`: Series X heap 2 is `bytes` long and the total grows by as much.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn prepare_rt_heap(image: &mut PreparedImage, bytes: u64) -> Result<()> {
+    prepare_rt_heap_for(image, bytes, false)
+}
+
 /// The two loads of the pool's unit count (`mov eax, <Series S>; mov esi,
-/// <Series X>`, 10 bytes): the Series X count is its last four bytes.
+/// <Series X>`, 10 bytes): bytes `1..5` hold Series S (`0x1290`), bytes
+/// `6..10` hold Series X (`0x2C60`).
 const SCENE_POOL_UNITS: u32 = 0x01d4_88ac;
 const STOCK_SCENE_POOL: &str = "24ee573f2d52472e3a964bcf583618cb9f02f00ec4d9d98735fdab6bd3034a88";
+const STOCK_UNITS_S: u32 = 0x1290;
 const STOCK_UNITS: u32 = 0x2c60;
 
 /// `VICTORY_SCENE_POOL_MB=<MB>`: the pool's size, as its count of 64 KiB
-/// units (more than the stock 710 MB, less than 4,096 MB).
-pub(super) fn scene_pool_asked() -> Option<u32> {
+/// units (more than stock, less than 4,096 MB).
+pub(super) fn scene_pool_asked(series_s: bool) -> Option<u32> {
     let mb: u32 = std::env::var("VICTORY_SCENE_POOL_MB").ok()?.trim().parse().ok()?;
     let units = mb.checked_mul(16)?;
-    (units > STOCK_UNITS && units <= 0xffff).then_some(units)
+    let floor = if series_s { STOCK_UNITS_S } else { STOCK_UNITS };
+    (units > floor && units <= 0xffff).then_some(units)
 }
 
-/// Patches `image`: the Series X's scene pool is `units` of 64 KiB, and its
-/// per-unit array lies in a section of its own, whose RVA is returned.
-pub(super) fn prepare_scene_pool(image: &mut PreparedImage, units: u32) -> Result<u32> {
+/// Patches `image`: the selected console's scene pool becomes `units` of
+/// 64 KiB, and its per-unit array lies in a section of its own, whose RVA is returned.
+pub(super) fn prepare_scene_pool_for(image: &mut PreparedImage, units: u32, series_s: bool) -> Result<u32> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "the scene pool is only known for the retail build {RETAIL_BUILD}"
     );
-    ensure!(units > STOCK_UNITS && units <= 0xffff, "the scene pool asked for is not bigger than the stock one");
+    let floor = if series_s { STOCK_UNITS_S } else { STOCK_UNITS };
+    ensure!(units > floor && units <= 0xffff, "the scene pool asked for is not bigger than the stock one");
     ensure!(same(&field::<10>(image, SCENE_POOL_UNITS)?[..], STOCK_SCENE_POOL), "unexpected scene pool unit counts");
     let array = relocate_unit_array(image, units)?;
-    field::<10>(image, SCENE_POOL_UNITS)?[6..10].copy_from_slice(&units.to_le_bytes());
+    let span = if series_s { 1..5 } else { 6..10 };
+    field::<10>(image, SCENE_POOL_UNITS)?[span].copy_from_slice(&units.to_le_bytes());
     Ok(array)
+}
+
+/// Patches `image`: the Series X's scene pool is `units` of 64 KiB, and its
+/// per-unit array lies in a section of its own, whose RVA is returned.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn prepare_scene_pool(image: &mut PreparedImage, units: u32) -> Result<u32> {
+    prepare_scene_pool_for(image, units, false)
 }
 
 /// The only four places that take the per-unit array's address, each a

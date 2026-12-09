@@ -43,6 +43,11 @@ Settled default-on mechanisms are now unconditional behaviour; falsified or supe
 | `VICTORY_FPS_LINE` | bool (default: on, `0` disables) | Yes | `crates/victory-gpu/src/host/menu.rs` |
 | `VICTORY_FSR_PATH` | bool (default: off, `1` enables) |  | `apps/victory/src/run.rs` |
 | `VICTORY_GAME_DIR` | path |  | `crates/victory-core/src/config.rs` |
+| `VICTORY_GFX_AUTO_BUDGET` | bool (default: on, `0` disables) |  | `apps/victory/src/run.rs` |
+| `VICTORY_GFX_DUMP_STOCK` | bool (default: off, `1` logs stock values on first apply) |  | `crates/victory-game/src/settings/runtime.rs` |
+| `VICTORY_GFX_LIVE_RESET` | bool (default: off, `1` allows `F6` hot-reload on `Reset` keys) |  | `crates/victory-game/src/settings/runtime.rs` |
+| `VICTORY_GFX_PRESET` | mode / string (`default`, `performance`, `high`, `ultra`) |  | `crates/victory-game/src/settings/runtime.rs` |
+| `VICTORY_GFX_SETTINGS` | path (default `<data>/<TitleId>/settings.ini`) |  | `crates/victory-game/src/settings/runtime.rs` |
 | `VICTORY_HOME` | path | Yes | `crates/victory-core/src/config.rs` |
 | `VICTORY_HOST_MAX_WAVE` | numeric / tuning |  | `apps/victory/src/translate.rs` |
 | `VICTORY_HOST_WAVE` | numeric / tuning |  | `apps/victory/src/main.rs` |

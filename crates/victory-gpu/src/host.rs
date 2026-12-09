@@ -8091,7 +8091,7 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 mod buffers;
-pub use buffers::{log_defrag_counters};
+pub use buffers::{log_defrag_counters, on_gfx_reload, trigger_gfx_reload};
 pub(crate) use buffers::{bind_defrag_counter, transition, trim_spare_local_uavs_to};
 #[cfg(feature = "diagnostics")]
 use buffers::{fault_in, indirects_around};

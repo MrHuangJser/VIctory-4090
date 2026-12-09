@@ -6,10 +6,12 @@
 //!
 //! Features:
 //! - Persistent configuration stored in `victory-launcher.toml` (`victory-core`).
-//! - 4 tabbed pages: Paths & System, Graphics / DLSS / FrameGen / Ray Tracing,
+//! - 5 tabbed pages: Paths & System, Graphics / DLSS / FrameGen / RT,
 //!   Performance HUD (with a live 1:1 pixel-identical WYSIWYG preview rendered
-//!   by `victory_hle::hud`), and Advanced Run Mode & Custom `VICTORY_*`
-//!   Environment Editor + Live Effective ENV Preview.
+//!   by `victory_hle::hud`), Advanced Run Mode & Custom `VICTORY_*`
+//!   Environment Editor + Live Effective ENV Preview, and Hidden Engine
+//!   Graphics Settings (all 88 hidden engine settings with category filter,
+//!   live search, Inspector editor, batch category presets & Larp import).
 //! - Spawns a clean `victory.exe run <exe> --console <model> --execute` child
 //!   process so Win32 GUI/Shell DLLs never fragment the title's reserved virtual
 //!   address space.
@@ -24,7 +26,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use victory_core::launcher_config::{EnvOverride, LauncherConfig, RtMode, RunMode, UiLanguage};
+use victory_game::settings::ini::IniFile;
+use victory_game::settings::{GfxPreset, SETTINGS};
 use victory_hle::hud::{self, HudConfig, HudCpuMode, HudItems, HudPosition};
+
+#[path = "launcher_gfx.rs"]
+mod gfx_ui;
+use gfx_ui::GfxFilter;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
@@ -263,10 +271,15 @@ const CB_SETCURSEL: u32 = 0x014E;
 const CBN_SELCHANGE: u16 = 1;
 
 const LB_ADDSTRING: u32 = 0x0180;
+const LB_INSERTSTRING: u32 = 0x0181;
+const LB_DELETESTRING: u32 = 0x0182;
 const LB_RESETCONTENT: u32 = 0x0184;
-const LB_GETCURSEL: u32 = 0x0188;
 const LB_SETCURSEL: u32 = 0x0186;
+const LB_GETCURSEL: u32 = 0x0188;
+const LB_GETTOPINDEX: u32 = 0x018E;
+const LB_SETTOPINDEX: u32 = 0x0197;
 const LBN_SELCHANGE: u16 = 1;
+const LBN_DBLCLK: u16 = 2;
 
 const EN_CHANGE: u16 = 0x0300;
 const BN_CLICKED: u16 = 0;
@@ -284,6 +297,9 @@ const LBS_NOTIFY: u32 = 0x0001;
 const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
 const SS_LEFT: u32 = 0x0000;
 const SS_RIGHT: u32 = 0x0002;
+const SS_NOPREFIX: u32 = 0x0080;
+const SS_ENDELLIPSIS: u32 = 0x4000;
+const EM_SETCUEBANNER: u32 = 0x1501;
 
 const TRANSPARENT: i32 = 1;
 const SRCCOPY: u32 = 0x00CC_0020;
@@ -376,6 +392,32 @@ const ID_BTN_SAVE: u16 = 705;
 const ID_BTN_LAUNCH: u16 = 706;
 const ID_BTN_LANG: u16 = 707;
 
+// Page 4: Hidden Engine Graphics Settings (all 88 settings in `settings.ini`)
+const ID_GFX_PRESET: u16 = 801;
+const ID_GFX_APPLY_PRESET: u16 = 802;
+const ID_GFX_OPEN_INI: u16 = 803;
+const ID_GFX_IMPORT_LARP: u16 = 804;
+const ID_GFX_RESET_INI: u16 = 805;
+const ID_GFX_LIVE_RESET: u16 = 806;
+const ID_GFX_STATUS: u16 = 807;
+const ID_GFX_FILTER: u16 = 810;
+const ID_GFX_SEARCH: u16 = 811;
+const ID_GFX_CLEAR_FILTER: u16 = 812;
+const ID_GFX_FILTER_COUNT: u16 = 813;
+const ID_GFX_LIST: u16 = 814;
+const ID_GFX_SEL_TITLE: u16 = 815;
+const ID_GFX_SEL_META: u16 = 816;
+const ID_GFX_SEL_TIMING: u16 = 817;
+const ID_GFX_SEL_ABOUT: u16 = 818;
+const ID_GFX_SEL_VALUE: u16 = 819;
+const ID_GFX_SEL_PREV: u16 = 820;
+const ID_GFX_SEL_NEXT: u16 = 821;
+const ID_GFX_SEL_RESET: u16 = 822;
+const ID_GFX_BATCH_PERF: u16 = 823;
+const ID_GFX_BATCH_HIGH: u16 = 824;
+const ID_GFX_BATCH_ULTRA: u16 = 825;
+const ID_GFX_BATCH_DEFAULT: u16 = 826;
+
 #[inline]
 const fn tr<'a>(lang: UiLanguage, zh: &'a str, en: &'a str) -> &'a str {
     if lang.is_en() { en } else { zh }
@@ -463,6 +505,12 @@ const RUN_MODE_OPTS: &[(RunMode, &str, &str)] = &[
         "Safe Mode (Debug: Disables Thin Lists / ReBAR / Fast Float)",
     ),
 ];
+const GFX_PRESET_OPTS: &[(&str, &str, &str)] = &[
+    ("", "原生主机 / 仅按 settings.ini", "Stock Console / settings.ini Only"),
+    ("performance", "性能优先 (Performance)", "Performance (Lower GPU Load)"),
+    ("high", "PC 高画质 (High)", "High (PC Quality + Auto Budget)"),
+    ("ultra", "PC 极致 (Ultra · 4090/5090)", "Ultra (Max PC Benchmark + Auto Budget)"),
+];
 
 struct PreviewState {
     enabled: bool,
@@ -507,9 +555,15 @@ struct LauncherState {
     status_label: HWND,
     summary_label: HWND,
     preview_hwnd: HWND,
-    pages: [Vec<HWND>; 4],
+    pages: [Vec<HWND>; 5],
     i18n_ctrls: Vec<(HWND, &'static str, &'static str)>,
     current_page: usize,
+    gfx_ini: IniFile,
+    gfx_ini_path: Option<PathBuf>,
+    gfx_filter: GfxFilter,
+    gfx_search: String,
+    gfx_filtered: Vec<usize>,
+    gfx_selected_setting: Option<usize>,
 }
 
 thread_local! {
@@ -719,6 +773,81 @@ fn browse_exe(hwnd: HWND, current: &str, lang: UiLanguage) -> Option<String> {
     ok.then(|| from_wide(&file_buf))
 }
 
+fn browse_ini(hwnd: HWND, lang: UiLanguage) -> Option<String> {
+    let mut file_buf = vec![0u16; 1024];
+    let filter_str = tr(
+        lang,
+        "画质配置文件 (*.ini;*.log)\0*.ini;*.log\0所有文件 (*.*)\0*.*\0\0",
+        "Graphics Settings (*.ini;*.log)\0*.ini;*.log\0All Files (*.*)\0*.*\0\0",
+    );
+    let filter: Vec<u16> = filter_str.encode_utf16().collect();
+    let title = wide(tr(
+        lang,
+        "选择 Larp 或自定义 settings.ini / settings.log 导入",
+        "Select Larp or Custom settings.ini / settings.log to Import",
+    ));
+    let mut ofn = OpenFileNameW {
+        struct_size: size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: hwnd,
+        instance: std::ptr::null_mut(),
+        filter: filter.as_ptr(),
+        custom_filter: std::ptr::null_mut(),
+        max_cust_filter: 0,
+        filter_index: 1,
+        file: file_buf.as_mut_ptr(),
+        max_file: file_buf.len() as u32,
+        file_title: std::ptr::null_mut(),
+        max_file_title: 0,
+        initial_dir: std::ptr::null(),
+        title: title.as_ptr(),
+        flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        file_offset: 0,
+        file_extension: 0,
+        def_ext: std::ptr::null(),
+        cust_data: 0,
+        hook: std::ptr::null(),
+        template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    // SAFETY: all pointers inside `ofn` stay alive across the synchronous modal call.
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) != 0 };
+    ok.then(|| from_wide(&file_buf))
+}
+
+/// Resolves `<data_dir>/<TitleId:08X>/settings.ini` matching `run.rs` exactly.
+fn resolve_launcher_settings_ini_path(cfg: &LauncherConfig) -> Option<PathBuf> {
+    let data_dir = cfg.effective_data_dir().ok()?;
+    let exe = cfg.game_exe.trim();
+    if !exe.is_empty()
+        && let Some(title_dir) = Path::new(exe).parent()
+        && let Ok(manifest) = std::fs::read_to_string(title_dir.join("MicrosoftGame.config"))
+    {
+        let title = victory_hle::runtime::Title::from_manifest(&manifest);
+        if title.id != 0 {
+            return Some(data_dir.join(format!("{:08X}", title.id)).join("settings.ini"));
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&data_dir) {
+        let mut candidates: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let name = e.file_name().into_string().ok()?;
+                let is_hex8 = name.len() == 8 && name.bytes().all(|b| b.is_ascii_hexdigit());
+                (is_hex8 && p.is_dir() && (p.join("settings.ini").is_file() || p.join("storage").is_dir()))
+                    .then(|| p.join("settings.ini"))
+            })
+            .collect();
+        candidates.sort();
+        if let Some(found) = candidates.into_iter().next() {
+            return Some(found);
+        }
+    }
+    Some(data_dir.join("00000000").join("settings.ini"))
+}
+
 fn browse_folder(hwnd: HWND, title_str: &str) -> Option<String> {
     let mut display = vec![0u16; 260];
     let title = wide(title_str);
@@ -822,6 +951,7 @@ impl LauncherState {
                 "2. Graphics / DLSS / FG / RT",
                 "3. Performance HUD (Live)",
                 "4. Advanced & Custom ENV",
+                "5. Engine Hidden Graphics",
             ]
         } else {
             [
@@ -829,6 +959,7 @@ impl LauncherState {
                 "2. 画质 / DLSS / 帧生成 / 光追",
                 "3. 性能统计 HUD（实时预览）",
                 "4. 高级配置与自定义 ENV",
+                "5. 引擎隐藏画质 (INI)",
             ]
         };
         for (idx, title) in tab_titles.iter().enumerate() {
@@ -947,6 +1078,29 @@ impl LauncherState {
             .unwrap_or(0);
         refill_combo(get_ctrl(h, ID_RUN_MODE), &pick_labels(RUN_MODE_OPTS, en), m_idx);
 
+        let gfx_p_idx = GFX_PRESET_OPTS
+            .iter()
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.gfx_preset))
+            .unwrap_or(0);
+        refill_combo(
+            get_ctrl(h, ID_GFX_PRESET),
+            &pick_labels(GFX_PRESET_OPTS, en),
+            gfx_p_idx,
+        );
+        let cue = wide(if en {
+            "Search name, key, or Larp alias..."
+        } else {
+            "输入中/英名、键名或 Larp 旧名筛选..."
+        });
+        let search_ctrl = get_ctrl(h, ID_GFX_SEARCH);
+        if !search_ctrl.is_null() {
+            // SAFETY: EM_SETCUEBANNER sets a ComCtl32 placeholder string on our EDIT control.
+            unsafe {
+                wm::SendMessageW(search_ctrl, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
+            }
+        }
+        self.refresh_gfx_browser(true);
+
         let lb = get_ctrl(h, ID_ENV_LIST);
         // SAFETY: querying current ListBox selection before refreshing localized tags.
         let sel = if lb.is_null() {
@@ -1064,9 +1218,226 @@ impl LauncherState {
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_RUN_MODE), m_idx);
 
+        // Page 4: Hidden Engine Graphics Settings
+        let gfx_p_idx = GFX_PRESET_OPTS
+            .iter()
+            .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.gfx_preset))
+            .unwrap_or(0);
+        set_combo_idx(get_ctrl(h, ID_GFX_PRESET), gfx_p_idx);
+        set_checked(get_ctrl(h, ID_GFX_LIVE_RESET), self.cfg.gfx_live_reset);
+        self.reload_gfx_ini_from_disk();
+
         self.apply_language();
         drop(_guard);
         self.refresh_dynamic_views();
+    }
+
+    fn reload_gfx_ini_from_disk(&mut self) {
+        self.gfx_ini_path = resolve_launcher_settings_ini_path(&self.cfg);
+        self.gfx_ini = match self
+            .gfx_ini_path
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+        {
+            Some(text) => IniFile::parse(&text),
+            None => IniFile::default_template(),
+        };
+    }
+
+    fn refresh_gfx_filter_combo(&self) {
+        let lang = self.cfg.language;
+        let labels: Vec<String> = gfx_ui::FILTER_OPTIONS
+            .iter()
+            .map(|&f| gfx_ui::filter_option_label(f, &self.gfx_ini, lang))
+            .collect();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let sel = gfx_ui::FILTER_OPTIONS
+            .iter()
+            .position(|&f| f == self.gfx_filter)
+            .unwrap_or(0);
+        refill_combo(get_ctrl(self.hwnd, ID_GFX_FILTER), &refs, sel);
+    }
+
+    fn refresh_gfx_browser(&mut self, preserve_scroll: bool) {
+        let _guard = SuppressGuard::enter();
+        self.refresh_gfx_filter_combo();
+        let h = self.hwnd;
+        let lang = self.cfg.language;
+        let lb = get_ctrl(h, ID_GFX_LIST);
+        let prev_top = if preserve_scroll && !lb.is_null() {
+            // SAFETY: querying current top scroll index on live ListBox.
+            unsafe { wm::SendMessageW(lb, LB_GETTOPINDEX, 0, 0) }
+        } else {
+            0
+        };
+        let prev_selected = self.gfx_selected_setting;
+
+        self.gfx_filtered = gfx_ui::filter_indices(self.gfx_filter, &self.gfx_search, &self.gfx_ini);
+        let selected_row = prev_selected
+            .and_then(|s_idx| self.gfx_filtered.iter().position(|&i| i == s_idx))
+            .or_else(|| (!self.gfx_filtered.is_empty()).then_some(0));
+        self.gfx_selected_setting = selected_row.map(|row| self.gfx_filtered[row]);
+
+        if !lb.is_null() {
+            // SAFETY: repopulating our ListBox synchronously while events are suppressed.
+            unsafe {
+                wm::SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+                for &idx in &self.gfx_filtered {
+                    let row_txt = gfx_ui::format_list_row(idx, &self.gfx_ini, lang);
+                    let w = wide(&row_txt);
+                    wm::SendMessageW(lb, LB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+                }
+                if let Some(row) = selected_row {
+                    wm::SendMessageW(lb, LB_SETCURSEL, row, 0);
+                }
+                if preserve_scroll && prev_top > 0 && (prev_top as usize) < self.gfx_filtered.len() {
+                    wm::SendMessageW(lb, LB_SETTOPINDEX, prev_top as WPARAM, 0);
+                }
+            }
+        }
+
+        let count_msg = if lang.is_en() {
+            format!("Showing {} / {}", self.gfx_filtered.len(), SETTINGS.len())
+        } else {
+            format!("显示 {} / {} 项", self.gfx_filtered.len(), SETTINGS.len())
+        };
+        set_text(get_ctrl(h, ID_GFX_FILTER_COUNT), &count_msg);
+        self.refresh_gfx_inspector();
+        self.refresh_gfx_status_label();
+    }
+
+    fn refresh_gfx_inspector(&self) {
+        let h = self.hwnd;
+        let lang = self.cfg.language;
+        let has_sel = self.gfx_selected_setting.is_some();
+        let has_filtered = !self.gfx_filtered.is_empty();
+        // SAFETY: toggling enabled state on our live child controls.
+        unsafe {
+            for id in [ID_GFX_SEL_VALUE, ID_GFX_SEL_PREV, ID_GFX_SEL_NEXT, ID_GFX_SEL_RESET] {
+                EnableWindow(get_ctrl(h, id), i32::from(has_sel));
+            }
+            for id in [
+                ID_GFX_BATCH_PERF,
+                ID_GFX_BATCH_HIGH,
+                ID_GFX_BATCH_ULTRA,
+                ID_GFX_BATCH_DEFAULT,
+            ] {
+                EnableWindow(get_ctrl(h, id), i32::from(has_filtered));
+            }
+        }
+        let Some(idx) = self.gfx_selected_setting else {
+            set_text(
+                get_ctrl(h, ID_GFX_SEL_TITLE),
+                tr(lang, "无匹配配置项", "No matching setting"),
+            );
+            set_text(get_ctrl(h, ID_GFX_SEL_META), "");
+            set_text(get_ctrl(h, ID_GFX_SEL_TIMING), "");
+            set_text(
+                get_ctrl(h, ID_GFX_SEL_ABOUT),
+                tr(
+                    lang,
+                    "请调整上方分类筛选或清空搜索关键词以浏览全部 88 项引擎隐藏画质。",
+                    "Adjust the category filter or clear the search box to browse all 88 engine settings.",
+                ),
+            );
+            refill_combo(get_ctrl(h, ID_GFX_SEL_VALUE), &[], 0);
+            return;
+        };
+        let def = &SETTINGS[idx];
+        set_text(get_ctrl(h, ID_GFX_SEL_TITLE), gfx_ui::setting_label(def, lang));
+        set_text(get_ctrl(h, ID_GFX_SEL_META), &gfx_ui::format_meta_line(def));
+        set_text(
+            get_ctrl(h, ID_GFX_SEL_TIMING),
+            &gfx_ui::format_timing_line(def, lang),
+        );
+        set_text(get_ctrl(h, ID_GFX_SEL_ABOUT), gfx_ui::setting_about(def, lang));
+        let labels = gfx_ui::choice_labels(def, lang);
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let cur = gfx_ui::current_choice_index(def, &self.gfx_ini);
+        refill_combo(get_ctrl(h, ID_GFX_SEL_VALUE), &refs, cur);
+    }
+
+    fn set_selected_gfx_choice(&mut self, new_choice: usize) {
+        let Some(idx) = self.gfx_selected_setting else {
+            return;
+        };
+        let def = &SETTINGS[idx];
+        let val_txt = if new_choice == 0 {
+            "default"
+        } else {
+            def.choices.get(new_choice - 1).map_or("default", |c| c.text)
+        };
+        self.gfx_ini.set(def.key, val_txt, def.section);
+        if let Some(p) = self.gfx_ini_path.as_deref() {
+            let _ = self.gfx_ini.save(p);
+        }
+        // If `ModifiedOnly` is active and the item was reset to `default`,
+        // rebuild the filtered list cleanly; otherwise update the row in place
+        // to keep exact scroll position and avoid flicker.
+        if self.gfx_filter == GfxFilter::ModifiedOnly && val_txt == "default" {
+            self.refresh_gfx_browser(true);
+            return;
+        }
+        let _guard = SuppressGuard::enter();
+        if let Some(row) = self.gfx_filtered.iter().position(|&i| i == idx) {
+            let lb = get_ctrl(self.hwnd, ID_GFX_LIST);
+            if !lb.is_null() {
+                let row_txt = gfx_ui::format_list_row(idx, &self.gfx_ini, self.cfg.language);
+                let w = wide(&row_txt);
+                // SAFETY: replacing single row in-place while preserving scroll index & selection.
+                unsafe {
+                    let top = wm::SendMessageW(lb, LB_GETTOPINDEX, 0, 0);
+                    wm::SendMessageW(lb, LB_DELETESTRING, row, 0);
+                    wm::SendMessageW(lb, LB_INSERTSTRING, row, w.as_ptr() as LPARAM);
+                    wm::SendMessageW(lb, LB_SETCURSEL, row, 0);
+                    if top >= 0 {
+                        wm::SendMessageW(lb, LB_SETTOPINDEX, top as WPARAM, 0);
+                    }
+                }
+            }
+        }
+        self.refresh_gfx_filter_combo();
+        self.refresh_gfx_inspector();
+        self.refresh_gfx_status_label();
+    }
+
+    fn step_selected_gfx_choice(&mut self, delta: isize) {
+        let Some(idx) = self.gfx_selected_setting else {
+            return;
+        };
+        let def = &SETTINGS[idx];
+        let total = def.choices.len() + 1; // 0 = default, 1..=choices.len()
+        let cur = gfx_ui::current_choice_index(def, &self.gfx_ini) as isize;
+        let next = (cur + delta).rem_euclid(total as isize) as usize;
+        self.set_selected_gfx_choice(next);
+    }
+
+    fn refresh_gfx_status_label(&self) {
+        let lang = self.cfg.language;
+        let custom_count = self.gfx_ini.non_default_count();
+        let path_disp = self
+            .gfx_ini_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| tr(lang, "<未确定路径>", "<unresolved path>").to_owned());
+        let preset_name = GfxPreset::parse(&self.cfg.gfx_preset)
+            .unwrap_or(GfxPreset::Default)
+            .as_str();
+        let auto_budget = custom_count > 0 || matches!(preset_name, "high" | "ultra");
+        let msg = if lang.is_en() {
+            format!(
+                "INI: {path_disp}  |  Customized: {custom_count}/{}  |  Auto Budget: {}",
+                SETTINGS.len(),
+                if auto_budget { "WC 3840MB + Pool 2048MB" } else { "Stock" }
+            )
+        } else {
+            format!(
+                "配置：{path_disp}  |  已自定义：{custom_count}/{} 项  |  自动扩容：{}",
+                SETTINGS.len(),
+                if auto_budget { "WC 3840MB + 池 2048MB" } else { "默认" }
+            )
+        };
+        set_text(get_ctrl(self.hwnd, ID_GFX_STATUS), &msg);
     }
 
     fn read_cfg_from_ui(&mut self) {
@@ -1112,6 +1483,10 @@ impl LauncherState {
         self.cfg.hud.show_cpu_cores = get_checked(get_ctrl(h, ID_HUD_CPU));
 
         self.cfg.run_mode = RUN_MODE_OPTS[get_combo_idx(get_ctrl(h, ID_RUN_MODE)).min(RUN_MODE_OPTS.len() - 1)].0;
+        self.cfg.gfx_preset = GFX_PRESET_OPTS[get_combo_idx(get_ctrl(h, ID_GFX_PRESET)).min(GFX_PRESET_OPTS.len() - 1)]
+            .0
+            .to_owned();
+        self.cfg.gfx_live_reset = get_checked(get_ctrl(h, ID_GFX_LIVE_RESET));
     }
 
     fn refresh_env_listbox(&self, select: Option<usize>) {
@@ -1292,6 +1667,7 @@ impl LauncherState {
             lines.push(format!("{k}={v}"));
         }
         set_text(get_ctrl(h, ID_ENV_PREVIEW), &lines.join("\r\n"));
+        self.refresh_gfx_status_label();
 
         // Update live 1:1 HUD WYSIWYG preview image
         let hud_cfg = hud_config_from_launcher(&self.cfg);
@@ -1370,6 +1746,10 @@ impl LauncherState {
             unsafe {
                 InvalidateRect(self.preview_hwnd, std::ptr::null(), 0);
             }
+        }
+        if self.current_page == 4 {
+            self.reload_gfx_ini_from_disk();
+            self.refresh_gfx_browser(true);
         }
     }
 }
@@ -1767,6 +2147,8 @@ fn handle_command(id: u16, code: u16) {
                         let _g = SuppressGuard::enter();
                         set_text(get_ctrl(st.hwnd, ID_GAME_EXE), &st.cfg.game_exe);
                     }
+                    st.reload_gfx_ini_from_disk();
+                    st.refresh_gfx_browser(false);
                     st.refresh_dynamic_views();
                 });
             }
@@ -1801,6 +2183,8 @@ fn handle_command(id: u16, code: u16) {
                         let _g = SuppressGuard::enter();
                         set_text(get_ctrl(st.hwnd, ID_DATA_DIR), &st.cfg.data_dir);
                     }
+                    st.reload_gfx_ini_from_disk();
+                    st.refresh_gfx_browser(false);
                     st.refresh_dynamic_views();
                 });
             }
@@ -1818,6 +2202,8 @@ fn handle_command(id: u16, code: u16) {
                         let _g = SuppressGuard::enter();
                         set_text(get_ctrl(st.hwnd, ID_HOME_DIR), &st.cfg.home_dir);
                     }
+                    st.reload_gfx_ini_from_disk();
+                    st.refresh_gfx_browser(false);
                     st.refresh_dynamic_views();
                 });
             }
@@ -2046,6 +2432,256 @@ fn handle_command(id: u16, code: u16) {
             launch_game_detached(hwnd, &config_path, &program_dir, &cfg);
             return;
         }
+        ID_GFX_APPLY_PRESET if code == BN_CLICKED => {
+            let Some((hwnd, lang, preset_str, res)) = with_state(|st| {
+                st.read_cfg_from_ui();
+                let preset = GfxPreset::parse(&st.cfg.gfx_preset).unwrap_or(GfxPreset::Default);
+                st.reload_gfx_ini_from_disk();
+                st.gfx_ini.apply_preset(preset);
+                let save_res = match st.gfx_ini_path.as_deref() {
+                    Some(p) => st.gfx_ini.save(p).map(|()| p.to_path_buf()),
+                    None => Err(std::io::Error::other("settings.ini path could not be resolved")),
+                };
+                st.refresh_gfx_browser(true);
+                st.refresh_dynamic_views();
+                (st.hwnd, st.cfg.language, preset.as_str(), save_res)
+            }) else {
+                return;
+            };
+            match res {
+                Ok(p) => {
+                    let body = if lang.is_en() {
+                        format!(
+                            "Applied preset `{preset_str}` into:\n{}\n\nYou can fine-tune individual keys below or edit the INI directly.",
+                            p.display()
+                        )
+                    } else {
+                        format!(
+                            "已将预设 `{preset_str}` 写入：\n{}\n\n你可在下方直接微调核心下拉项，或点击「编辑 INI」调整全部 88 项参数。",
+                            p.display()
+                        )
+                    };
+                    msg_box(
+                        hwnd,
+                        tr(lang, "已写入画质预设", "Preset Written"),
+                        &body,
+                        wm::MB_OK | wm::MB_ICONINFORMATION,
+                    );
+                }
+                Err(e) => {
+                    msg_box(
+                        hwnd,
+                        tr(lang, "写入 settings.ini 失败", "Failed to Write settings.ini"),
+                        &format!("{e}"),
+                        wm::MB_OK | wm::MB_ICONERROR,
+                    );
+                }
+            }
+            return;
+        }
+        ID_GFX_OPEN_INI if code == BN_CLICKED => {
+            let Some((hwnd, lang, path_res)) = with_state(|st| {
+                st.read_cfg_from_ui();
+                st.reload_gfx_ini_from_disk();
+                let res = match st.gfx_ini_path.as_deref() {
+                    Some(p) => {
+                        if !p.is_file() {
+                            st.gfx_ini.save(p).map(|()| p.to_path_buf())
+                        } else {
+                            Ok(p.to_path_buf())
+                        }
+                    }
+                    None => Err(std::io::Error::other("settings.ini path could not be resolved")),
+                };
+                (st.hwnd, st.cfg.language, res)
+            }) else {
+                return;
+            };
+            match path_res {
+                Ok(p) => {
+                    let op = wide("open");
+                    let path_w = wide(&p.to_string_lossy());
+                    // SAFETY: launching user's default editor on `settings.ini` outside repo.
+                    unsafe {
+                        ShellExecuteW(
+                            hwnd,
+                            op.as_ptr(),
+                            path_w.as_ptr(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            wm::SW_SHOWNORMAL,
+                        );
+                    }
+                }
+                Err(e) => {
+                    msg_box(
+                        hwnd,
+                        tr(lang, "无法打开 settings.ini", "Cannot Open settings.ini"),
+                        &format!("{e}"),
+                        wm::MB_OK | wm::MB_ICONERROR,
+                    );
+                }
+            }
+            return;
+        }
+        ID_GFX_IMPORT_LARP if code == BN_CLICKED => {
+            let Some((hwnd, lang)) = with_state(|st| (st.hwnd, st.cfg.language)) else {
+                return;
+            };
+            let Some(src_path) = browse_ini(hwnd, lang) else {
+                return;
+            };
+            let text = match std::fs::read_to_string(&src_path) {
+                Ok(t) => t,
+                Err(e) => {
+                    msg_box(
+                        hwnd,
+                        tr(lang, "读取导入文件失败", "Failed to Read File"),
+                        &format!("{e}"),
+                        wm::MB_OK | wm::MB_ICONERROR,
+                    );
+                    return;
+                }
+            };
+            let src = IniFile::parse(&text);
+            let Some((imported, launcher_ignored, unknown, inverted_warn, save_res)) =
+                with_state(|st| {
+                    st.read_cfg_from_ui();
+                    st.reload_gfx_ini_from_disk();
+                    let (imported, launcher_ignored, unknown) = st.gfx_ini.import_from(&src);
+                    let mut inverted_warn = Vec::new();
+                    for inv_key in [
+                        "decoration_texture_shift",
+                        "lens_flares_screen_res_div_exponent",
+                        "small_cull_threshold",
+                    ] {
+                        if let Some(v) = st.gfx_ini.get(inv_key)
+                            && !v.eq_ignore_ascii_case("default")
+                            && v != "0"
+                        {
+                            inverted_warn.push(format!("{inv_key}={v}"));
+                        }
+                    }
+                    // Switch preset back to stock/custom so imported INI values win cleanly.
+                    st.cfg.gfx_preset.clear();
+                    let save_res = match st.gfx_ini_path.as_deref() {
+                        Some(p) => st.gfx_ini.save(p).map(|()| p.to_path_buf()),
+                        None => Err(std::io::Error::other("settings.ini path could not be resolved")),
+                    };
+                    {
+                        let _g = SuppressGuard::enter();
+                        set_combo_idx(get_ctrl(st.hwnd, ID_GFX_PRESET), 0);
+                    }
+                    st.refresh_gfx_browser(true);
+                    st.refresh_dynamic_views();
+                    (imported, launcher_ignored, unknown, inverted_warn, save_res)
+                })
+            else {
+                return;
+            };
+            match save_res {
+                Ok(dst) => {
+                    let mut body = if lang.is_en() {
+                        format!(
+                            "Imported {imported} hidden graphics setting(s) into:\n{}",
+                            dst.display()
+                        )
+                    } else {
+                        format!(
+                            "成功导入 {imported} 项引擎隐藏画质设置至：\n{}",
+                            dst.display()
+                        )
+                    };
+                    if !launcher_ignored.is_empty() {
+                        if lang.is_en() {
+                            body.push_str(&format!(
+                                "\n\nSkipped {} Larp launcher-level key(s) (configure in VIctory Tabs 1-2): {}",
+                                launcher_ignored.len(),
+                                launcher_ignored.join(", ")
+                            ));
+                        } else {
+                            body.push_str(&format!(
+                                "\n\n已跳过 {} 项由 VIctory 启动器管理的 Larp 项：{}",
+                                launcher_ignored.len(),
+                                launcher_ignored.join(", ")
+                            ));
+                        }
+                    }
+                    if !inverted_warn.is_empty() {
+                        if lang.is_en() {
+                            body.push_str(&format!(
+                                "\n\nNote (inverted quality keys — 0 is Ultra): {}",
+                                inverted_warn.join(", ")
+                            ));
+                        } else {
+                            body.push_str(&format!(
+                                "\n\n提示（以下为反向画质项，0 才是最高画质 Ultra）：{}",
+                                inverted_warn.join(", ")
+                            ));
+                        }
+                    }
+                    if !unknown.is_empty() {
+                        body.push_str(&format!("\n\nIgnored: {}", unknown.join(", ")));
+                    }
+                    msg_box(
+                        hwnd,
+                        tr(lang, "导入完成", "Import Complete"),
+                        &body,
+                        wm::MB_OK | wm::MB_ICONINFORMATION,
+                    );
+                }
+                Err(e) => {
+                    msg_box(
+                        hwnd,
+                        tr(lang, "保存导入配置失败", "Failed to Save Imported INI"),
+                        &format!("{e}"),
+                        wm::MB_OK | wm::MB_ICONERROR,
+                    );
+                }
+            }
+            return;
+        }
+        ID_GFX_RESET_INI if code == BN_CLICKED => {
+            let Some((hwnd, lang)) = with_state(|st| (st.hwnd, st.cfg.language)) else {
+                return;
+            };
+            let ans = msg_box(
+                hwnd,
+                tr(lang, "确认恢复隐藏画质默认", "Reset Hidden Graphics Settings"),
+                tr(
+                    lang,
+                    "将把 settings.ini 中的全部 88 项引擎隐藏画质恢复为 default（原生主机值），是否继续？",
+                    "Reset all 88 hidden graphics settings in settings.ini back to `default` (stock console values)?",
+                ),
+                wm::MB_YESNO | wm::MB_ICONQUESTION,
+            );
+            if ans == wm::IDYES {
+                let res = with_state(|st| {
+                    st.gfx_ini = IniFile::default_template();
+                    st.cfg.gfx_preset.clear();
+                    let save_res = match st.gfx_ini_path.as_deref() {
+                        Some(p) => st.gfx_ini.save(p),
+                        None => Ok(()),
+                    };
+                    {
+                        let _g = SuppressGuard::enter();
+                        set_combo_idx(get_ctrl(st.hwnd, ID_GFX_PRESET), 0);
+                    }
+                    st.refresh_gfx_browser(false);
+                    st.refresh_dynamic_views();
+                    save_res
+                });
+                if let Some(Err(e)) = res {
+                    msg_box(
+                        hwnd,
+                        tr(lang, "重置失败", "Reset Failed"),
+                        &format!("{e}"),
+                        wm::MB_OK | wm::MB_ICONERROR,
+                    );
+                }
+            }
+            return;
+        }
         ID_ENV_ADD if code == BN_CLICKED => {
             let Some((hwnd, lang, k, v)) = with_state(|st| {
                 (
@@ -2161,11 +2797,81 @@ fn handle_command(id: u16, code: u16) {
                 set_text(get_ctrl(st.hwnd, ID_ENV_VAL), &item.value);
             }
         }
+        ID_GFX_FILTER if code == CBN_SELCHANGE => {
+            let idx = get_combo_idx(get_ctrl(st.hwnd, ID_GFX_FILTER))
+                .min(gfx_ui::FILTER_OPTIONS.len() - 1);
+            st.gfx_filter = gfx_ui::FILTER_OPTIONS[idx];
+            st.refresh_gfx_browser(false);
+        }
+        ID_GFX_SEARCH if code == EN_CHANGE => {
+            st.gfx_search = get_text(get_ctrl(st.hwnd, ID_GFX_SEARCH));
+            st.refresh_gfx_browser(false);
+        }
+        ID_GFX_CLEAR_FILTER if code == BN_CLICKED => {
+            st.gfx_filter = GfxFilter::All;
+            st.gfx_search.clear();
+            {
+                let _g = SuppressGuard::enter();
+                set_text(get_ctrl(st.hwnd, ID_GFX_SEARCH), "");
+            }
+            st.refresh_gfx_browser(false);
+        }
+        ID_GFX_LIST if code == LBN_SELCHANGE => {
+            let lb = get_ctrl(st.hwnd, ID_GFX_LIST);
+            // SAFETY: querying ListBox selection.
+            let sel = unsafe { wm::SendMessageW(lb, LB_GETCURSEL, 0, 0) };
+            if sel >= 0 && (sel as usize) < st.gfx_filtered.len() {
+                st.gfx_selected_setting = Some(st.gfx_filtered[sel as usize]);
+                let _g = SuppressGuard::enter();
+                st.refresh_gfx_inspector();
+            }
+        }
+        ID_GFX_LIST if code == LBN_DBLCLK => {
+            let lb = get_ctrl(st.hwnd, ID_GFX_LIST);
+            // SAFETY: querying ListBox selection on double-click to cycle next value.
+            let sel = unsafe { wm::SendMessageW(lb, LB_GETCURSEL, 0, 0) };
+            if sel >= 0 && (sel as usize) < st.gfx_filtered.len() {
+                st.gfx_selected_setting = Some(st.gfx_filtered[sel as usize]);
+                st.step_selected_gfx_choice(1);
+            }
+        }
+        ID_GFX_SEL_VALUE if code == CBN_SELCHANGE => {
+            let sel = get_combo_idx(get_ctrl(st.hwnd, ID_GFX_SEL_VALUE));
+            st.set_selected_gfx_choice(sel);
+        }
+        ID_GFX_SEL_PREV if code == BN_CLICKED => {
+            st.step_selected_gfx_choice(-1);
+        }
+        ID_GFX_SEL_NEXT if code == BN_CLICKED => {
+            st.step_selected_gfx_choice(1);
+        }
+        ID_GFX_SEL_RESET if code == BN_CLICKED => {
+            st.set_selected_gfx_choice(0);
+        }
+        ID_GFX_BATCH_PERF | ID_GFX_BATCH_HIGH | ID_GFX_BATCH_ULTRA | ID_GFX_BATCH_DEFAULT
+            if code == BN_CLICKED =>
+        {
+            let preset = match id {
+                ID_GFX_BATCH_PERF => GfxPreset::Performance,
+                ID_GFX_BATCH_HIGH => GfxPreset::High,
+                ID_GFX_BATCH_ULTRA => GfxPreset::Ultra,
+                _ => GfxPreset::Default,
+            };
+            let visible = st.gfx_filtered.clone();
+            let changed = gfx_ui::apply_preset_to_indices(&mut st.gfx_ini, &visible, preset);
+            if changed > 0
+                && let Some(p) = st.gfx_ini_path.as_deref()
+            {
+                let _ = st.gfx_ini.save(p);
+            }
+            st.refresh_gfx_browser(true);
+        }
         _ => {
             if matches!(code, BN_CLICKED | CBN_SELCHANGE | EN_CHANGE)
                 && id != ID_ENV_KEY
                 && id != ID_ENV_VAL
                 && id != ID_ENV_PREVIEW
+                && id != ID_GFX_SEARCH
             {
                 st.read_cfg_from_ui();
                 st.refresh_dynamic_views();
@@ -2221,7 +2927,7 @@ fn build_controls(st: &mut LauncherState) {
 
     // TabControl (titles populated by `apply_language`)
     st.tab = create_child(h, "SysTabControl32", "", wm::WS_CLIPSIBLINGS, 0, 12, 50, 916, 562, ID_TAB, f, d);
-    for idx in 0..4 {
+    for idx in 0..5 {
         let mut w = wide("");
         let item = TcItemW {
             mask: TCIF_TEXT,
@@ -2696,6 +3402,394 @@ fn build_controls(st: &mut LauncherState) {
         d,
     ));
 
+    // ---- Page 4: Hidden Engine Graphics Settings (All 88 settings in `settings.ini`) ----
+    let p4 = &mut st.pages[4];
+    p4.push(mk(
+        "BUTTON",
+        "隐藏画质预设与 settings.ini 管理（兼容 Larp 格式与全部 88 项引擎参数）",
+        "Hidden Quality Preset & settings.ini Manager (Larp-Compatible, All 88 Engine Settings)",
+        BS_GROUPBOX,
+        0,
+        26,
+        90,
+        888,
+        96,
+        0,
+        fb,
+    ));
+    p4.push(mk("STATIC", "全局预设：", "Global Preset:", SS_LEFT, 0, 42, 119, 104, 20, 0, f));
+    p4.push(create_child(
+        h,
+        "COMBOBOX",
+        "",
+        wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL,
+        0,
+        148,
+        115,
+        248,
+        180,
+        ID_GFX_PRESET,
+        f,
+        d,
+    ));
+    p4.push(mk(
+        "BUTTON",
+        "写入 settings.ini",
+        "Write to INI",
+        BS_PUSHBUTTON | wm::WS_TABSTOP,
+        0,
+        404,
+        114,
+        136,
+        26,
+        ID_GFX_APPLY_PRESET,
+        f,
+    ));
+    p4.push(mk(
+        "BUTTON",
+        "编辑 INI...",
+        "Open INI...",
+        BS_PUSHBUTTON | wm::WS_TABSTOP,
+        0,
+        548,
+        114,
+        104,
+        26,
+        ID_GFX_OPEN_INI,
+        f,
+    ));
+    p4.push(mk(
+        "BUTTON",
+        "导入 Larp INI",
+        "Import Larp",
+        BS_PUSHBUTTON | wm::WS_TABSTOP,
+        0,
+        660,
+        114,
+        116,
+        26,
+        ID_GFX_IMPORT_LARP,
+        f,
+    ));
+    p4.push(mk(
+        "BUTTON",
+        "全部恢复默认",
+        "Reset All",
+        BS_PUSHBUTTON | wm::WS_TABSTOP,
+        0,
+        784,
+        114,
+        116,
+        26,
+        ID_GFX_RESET_INI,
+        f,
+    ));
+    p4.push(create_child(
+        h,
+        "STATIC",
+        "",
+        SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
+        0,
+        42,
+        155,
+        584,
+        20,
+        ID_GFX_STATUS,
+        f,
+        d,
+    ));
+    p4.push(mk(
+        "BUTTON",
+        "允许 F6 热重载 Reset 项（实验）",
+        "Allow F6 Live Reset (Exp.)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        634,
+        152,
+        266,
+        24,
+        ID_GFX_LIVE_RESET,
+        f,
+    ));
+
+    // Bottom full 88-setting browser & inspector
+    p4.push(mk(
+        "BUTTON",
+        "全部 88 项引擎隐藏画质浏览与编辑（修改实时写入 settings.ini · 双击行可快速切换 · 游戏内按 F6 热重载）",
+        "All 88 Hidden Engine Settings (Auto-Saved to settings.ini · Double-Click Row to Cycle · Press F6 In-Game)",
+        BS_GROUPBOX,
+        0,
+        26,
+        194,
+        888,
+        398,
+        0,
+        fb,
+    ));
+    p4.push(mk("STATIC", "分类：", "Cat:", SS_LEFT, 0, 40, 224, 46, 20, 0, f));
+    p4.push(create_child(
+        h,
+        "COMBOBOX",
+        "",
+        wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL,
+        0,
+        88,
+        220,
+        228,
+        260,
+        ID_GFX_FILTER,
+        f,
+        d,
+    ));
+    p4.push(mk("STATIC", "搜索：", "Find:", SS_LEFT, 0, 326, 224, 46, 20, 0, f));
+    p4.push(create_child(
+        h,
+        "EDIT",
+        "",
+        wm::WS_TABSTOP | ES_AUTOHSCROLL,
+        wm::WS_EX_CLIENTEDGE,
+        374,
+        220,
+        234,
+        24,
+        ID_GFX_SEARCH,
+        f,
+        d,
+    ));
+    p4.push(mk(
+        "BUTTON",
+        "清除筛选",
+        "Clear",
+        BS_PUSHBUTTON | wm::WS_TABSTOP,
+        0,
+        616,
+        219,
+        84,
+        26,
+        ID_GFX_CLEAR_FILTER,
+        f,
+    ));
+    p4.push(create_child(
+        h,
+        "STATIC",
+        "",
+        SS_RIGHT,
+        0,
+        708,
+        224,
+        192,
+        20,
+        ID_GFX_FILTER_COUNT,
+        f,
+        d,
+    ));
+
+    // Left pane: scrollable 88-setting ListBox
+    p4.push(create_child(
+        h,
+        "LISTBOX",
+        "",
+        wm::WS_TABSTOP | wm::WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+        wm::WS_EX_CLIENTEDGE,
+        40,
+        254,
+        516,
+        322,
+        ID_GFX_LIST,
+        f,
+        d,
+    ));
+
+    // Right pane: Selected Setting Inspector & Batch Category Controls
+    p4.push(mk(
+        "BUTTON",
+        "当前选中项配置与说明",
+        "Selected Setting Editor",
+        BS_GROUPBOX,
+        0,
+        568,
+        250,
+        332,
+        326,
+        0,
+        fb,
+    ));
+    p4.push(create_child(
+        h,
+        "STATIC",
+        "",
+        SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
+        0,
+        582,
+        274,
+        304,
+        22,
+        ID_GFX_SEL_TITLE,
+        fb,
+        d,
+    ));
+    p4.push(create_child(
+        h,
+        "STATIC",
+        "",
+        SS_LEFT | SS_NOPREFIX,
+        0,
+        582,
+        298,
+        304,
+        32,
+        ID_GFX_SEL_META,
+        fm,
+        d,
+    ));
+    p4.push(create_child(
+        h,
+        "STATIC",
+        "",
+        SS_LEFT | SS_NOPREFIX,
+        0,
+        582,
+        332,
+        304,
+        46,
+        ID_GFX_SEL_TIMING,
+        f,
+        d,
+    ));
+    p4.push(create_child(
+        h,
+        "STATIC",
+        "",
+        SS_LEFT | SS_NOPREFIX,
+        0,
+        582,
+        380,
+        304,
+        46,
+        ID_GFX_SEL_ABOUT,
+        f,
+        d,
+    ));
+    p4.push(mk("STATIC", "当前值：", "Value:", SS_LEFT, 0, 582, 434, 68, 20, 0, f));
+    p4.push(create_child(
+        h,
+        "COMBOBOX",
+        "",
+        wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL,
+        0,
+        652,
+        430,
+        234,
+        220,
+        ID_GFX_SEL_VALUE,
+        f,
+        d,
+    ));
+    p4.push(mk(
+        "BUTTON",
+        "← 上一档",
+        "< Prev",
+        BS_PUSHBUTTON | wm::WS_TABSTOP,
+        0,
+        582,
+        466,
+        94,
+        26,
+        ID_GFX_SEL_PREV,
+        f,
+    ));
+    p4.push(mk(
+        "BUTTON",
+        "下一档 →",
+        "Next >",
+        BS_PUSHBUTTON | wm::WS_TABSTOP,
+        0,
+        684,
+        466,
+        94,
+        26,
+        ID_GFX_SEL_NEXT,
+        f,
+    ));
+    p4.push(mk(
+        "BUTTON",
+        "恢复默认",
+        "Default",
+        BS_PUSHBUTTON | wm::WS_TABSTOP,
+        0,
+        786,
+        466,
+        100,
+        26,
+        ID_GFX_SEL_RESET,
+        f,
+    ));
+    p4.push(mk(
+        "STATIC",
+        "批量设置当前列表可见项（自动纠偏反向项）：",
+        "Batch-Set Filtered Items (Inverted-Safe):",
+        SS_LEFT,
+        0,
+        582,
+        504,
+        304,
+        20,
+        0,
+        f,
+    ));
+    p4.push(mk(
+        "BUTTON",
+        "性能",
+        "Perf",
+        BS_PUSHBUTTON | wm::WS_TABSTOP,
+        0,
+        582,
+        530,
+        70,
+        26,
+        ID_GFX_BATCH_PERF,
+        f,
+    ));
+    p4.push(mk(
+        "BUTTON",
+        "高",
+        "High",
+        BS_PUSHBUTTON | wm::WS_TABSTOP,
+        0,
+        660,
+        530,
+        70,
+        26,
+        ID_GFX_BATCH_HIGH,
+        f,
+    ));
+    p4.push(mk(
+        "BUTTON",
+        "极致",
+        "Ultra",
+        BS_PUSHBUTTON | wm::WS_TABSTOP,
+        0,
+        738,
+        530,
+        70,
+        26,
+        ID_GFX_BATCH_ULTRA,
+        f,
+    ));
+    p4.push(mk(
+        "BUTTON",
+        "默认",
+        "Reset",
+        BS_PUSHBUTTON | wm::WS_TABSTOP,
+        0,
+        816,
+        530,
+        70,
+        26,
+        ID_GFX_BATCH_DEFAULT,
+        f,
+    ));
+
     // ---- Persistent Footer Bar ----
     mk("BUTTON", "预热着色器 (Preload)", "Preload Shaders", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 16, 624, 152, 34, ID_BTN_PRELOAD, f);
     mk("BUTTON", "下载 D3D12", "Get D3D12", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 176, 624, 108, 34, ID_BTN_GET_D3D12, f);
@@ -2865,6 +3959,12 @@ pub(crate) fn run(config_override: Option<PathBuf>) -> Result<()> {
         pages: Default::default(),
         i18n_ctrls: Vec::new(),
         current_page: 0,
+        gfx_ini: IniFile::default_template(),
+        gfx_ini_path: None,
+        gfx_filter: GfxFilter::All,
+        gfx_search: String::new(),
+        gfx_filtered: Vec::new(),
+        gfx_selected_setting: None,
     };
     {
         let _init_guard = SuppressGuard::enter();
@@ -2893,3 +3993,7 @@ pub(crate) fn run(config_override: Option<PathBuf>) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/launcher.rs"]
+mod tests;
