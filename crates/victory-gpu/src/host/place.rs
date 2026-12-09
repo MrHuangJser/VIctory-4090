@@ -145,6 +145,14 @@ pub(crate) fn narrow_access() -> bool {
     crate::toggled!("VICTORY_NARROW_ACCESS")
 }
 
+/// Whether `card_steps::record` and `cross::record_into` emit 100% Enhanced
+/// `ID3D12GraphicsCommandList7::Barrier` groups instead of mixing legacy
+/// `ResourceBarrier` transitions into the same command list (`VICTORY_PURE_ENHANCED`,
+/// on by default; `0` restores the legacy transitions).
+pub(crate) fn pure_enhanced() -> bool {
+    crate::toggled!("VICTORY_PURE_ENHANCED")
+}
+
 /// Since the last frame-rate line (when `VICTORY_NARROW_BARRIERS` is enabled):
 /// `[0]` place buffer barriers narrowed,
 /// `[1..4]` enhanced barrier groups (skipped, narrowed, global fallback),
@@ -245,6 +253,62 @@ unsafe fn buffer_barriers(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_BU
     unsafe { list7.Barrier(&group) };
     NARROW_STATS[0].fetch_add(barriers.len() as u64, Ordering::Relaxed);
     true
+}
+
+/// Builds a non-owning `D3D12_BUFFER_BARRIER` borrowing `resource` without COM
+/// `AddRef`/`Release` traffic.
+///
+/// # Safety
+/// `resource` must remain live until every `list7.Barrier` call referencing the
+/// returned descriptor returns (and the returned `D3D12_BUFFER_BARRIER` must
+/// never have its `ManuallyDrop<Option<ID3D12Resource>>` field manually dropped).
+#[inline]
+pub(crate) unsafe fn borrowed_buf_barrier(
+    resource: &ID3D12Resource,
+    sync_before: D3D12_BARRIER_SYNC,
+    sync_after: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+    access_after: D3D12_BARRIER_ACCESS,
+) -> D3D12_BUFFER_BARRIER {
+    const _: () = assert!(
+        size_of::<ID3D12Resource>() == size_of::<std::mem::ManuallyDrop<Option<ID3D12Resource>>>()
+    );
+    D3D12_BUFFER_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
+        // SAFETY: non-owning pointer copy into `ManuallyDrop`; caller keeps `resource` live.
+        pResource: unsafe { std::mem::transmute_copy(resource) },
+        Offset: 0,
+        Size: u64::MAX,
+    }
+}
+
+/// Emits one Enhanced `D3D12_BARRIER_TYPE_BUFFER` group on `list7` and updates
+/// `barstat` counters. No-op when `barriers` is empty.
+///
+/// # Safety
+/// `list7` is open and every resource referenced by `barriers` is live for the
+/// duration of the command list.
+#[inline]
+pub(crate) unsafe fn emit_buf_barriers(
+    list7: &ID3D12GraphicsCommandList7,
+    barriers: &[D3D12_BUFFER_BARRIER],
+) {
+    if barriers.is_empty() {
+        return;
+    }
+    crate::barstat::enhanced(0, barriers.len(), 0);
+    let group = [D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pBufferBarriers: barriers.as_ptr(),
+        },
+    }];
+    // SAFETY: caller guarantees open list and live resources.
+    unsafe { list7.Barrier(&group) };
 }
 
 fn buf_barrier(

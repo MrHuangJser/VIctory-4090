@@ -1082,6 +1082,68 @@ enum To {
     Buffer(ID3D12Resource, u64),
 }
 
+/// Enhanced Barrier sync/access tuple for `between` after `reads` finish copying into it.
+#[inline]
+fn between_post_reads_barrier() -> (
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+    D3D12_BARRIER_ACCESS,
+) {
+    (
+        D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0),
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0),
+    )
+}
+
+/// Enhanced Barrier sync/access tuple for a `reads` source buffer once `reads` finish:
+/// copy->copy WAR when the same buffer is also written in `writes`, or a lightweight
+/// read-only WAR sync (`BUF_SYNC_WRITERS / COMMON`, zero cache flush / zero ROP stall)
+/// when it is only read.
+#[inline]
+fn source_post_reads_barrier(
+    also_dest: bool,
+) -> (
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+    D3D12_BARRIER_ACCESS,
+) {
+    if also_dest {
+        (
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+        )
+    } else {
+        (
+            D3D12_BARRIER_SYNC_COPY,
+            place::BUF_SYNC_WRITERS,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            D3D12_BARRIER_ACCESS_COMMON,
+        )
+    }
+}
+
+/// Enhanced Barrier sync/access tuple for a `writes` destination buffer after `writes` finish.
+#[inline]
+fn dest_done_barrier() -> (
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+    D3D12_BARRIER_ACCESS,
+) {
+    (
+        D3D12_BARRIER_SYNC_COPY,
+        place::BUF_SYNC_ALL,
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_ACCESS_COMMON,
+    )
+}
+
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
@@ -1095,18 +1157,97 @@ fn record(
     reads: &[(&ID3D12Resource, u64, u64, u64)],
     writes: &[(&ID3D12Resource, u64, u64, u64)],
 ) {
-    let common = D3D12_RESOURCE_STATE_COMMON;
-    let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     let mut sources: Vec<&ID3D12Resource> = Vec::new();
     let mut dests: Vec<&ID3D12Resource> = Vec::new();
-    for (all, list) in [(reads, &mut sources), (writes, &mut dests)] {
+    for (all, seen) in [(reads, &mut sources), (writes, &mut dests)] {
         for &(buffer, ..) in all {
-            if !list.iter().any(|b| b.as_raw() == buffer.as_raw()) {
-                list.push(buffer);
+            if !seen.iter().any(|b| b.as_raw() == buffer.as_raw()) {
+                seen.push(buffer);
             }
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
+    let enhanced_on = host().is_some_and(place::enhanced_barriers) && place::narrow_access();
+    let list7 = if enhanced_on { list.cast::<ID3D12GraphicsCommandList7>().ok() } else { None };
+    let pure_enhanced = list7.is_some() && place::pure_enhanced();
+
+    if pure_enhanced && let Some(list7) = list7 {
+        // Pure Enhanced Barriers path: zero mixed legacy `ResourceBarrier` calls,
+        // zero COM `AddRef`/`Release` churn, and buffer-scoped sync masks that keep
+        // ROP/RTV/DSV running across card_steps copies.
+        // SAFETY: an open list; live buffers (`between`, `sources`, `dests`) whose
+        // ranges lie inside each resource for the duration of this command list.
+        unsafe {
+            if first {
+                if !sources.is_empty() {
+                    const MAX_BUF_BARRIERS: usize = 64;
+                    if sources.len() <= MAX_BUF_BARRIERS {
+                        let mut bars: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(sources.len());
+                        for &b in &sources {
+                            bars.push(place::borrowed_buf_barrier(
+                                b,
+                                D3D12_BARRIER_SYNC_ALL_SHADING,
+                                D3D12_BARRIER_SYNC_COPY,
+                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            ));
+                        }
+                        place::emit_buf_barriers(&list7, &bars);
+                    } else {
+                        let g = [D3D12_GLOBAL_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        }];
+                        crate::barstat::enhanced(1, 0, 0);
+                        list7.Barrier(&[D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_GLOBAL,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 {
+                                pGlobalBarriers: g.as_ptr(),
+                            },
+                        }]);
+                    }
+                }
+            } else {
+                let b = [place::borrowed_buf_barrier(
+                    between,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                )];
+                place::emit_buf_barriers(&list7, &b);
+            }
+            for &(buffer, offset, at, len) in reads {
+                list.CopyBufferRegion(between, at, buffer, offset, len);
+            }
+            let mut mid: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(1 + sources.len());
+            let (sb, sa, ab, aa) = between_post_reads_barrier();
+            mid.push(place::borrowed_buf_barrier(between, sb, sa, ab, aa));
+            for &b in &sources {
+                let (sb, sa, ab, aa) = source_post_reads_barrier(both(b));
+                mid.push(place::borrowed_buf_barrier(b, sb, sa, ab, aa));
+            }
+            place::emit_buf_barriers(&list7, &mid);
+            for &(buffer, offset, at, len) in writes {
+                list.CopyBufferRegion(buffer, offset, between, at, len);
+            }
+            if !dests.is_empty() {
+                let (sb, sa, ab, aa) = dest_done_barrier();
+                let mut done_bars: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(dests.len());
+                for &b in &dests {
+                    done_bars.push(place::borrowed_buf_barrier(b, sb, sa, ab, aa));
+                }
+                place::emit_buf_barriers(&list7, &done_bars);
+            }
+        }
+        return;
+    }
+
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
     let mut barriers = vec![transition(between, dest, constants)];
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
@@ -1116,39 +1257,21 @@ fn record(
     // its call) and are promoted by their first use.
     unsafe {
         if first {
-            // What earlier lists' shaders wrote, first. Narrow to per-buffer
-            // Enhanced Barriers over `&sources` (the exact buffers `reads`
-            // copies from) instead of flushing the entire GPU with a global
-            // barrier ~16 times/frame; skip completely when `sources` is empty.
-            if host().is_some_and(place::enhanced_barriers)
-                && place::narrow_access()
-                && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
-            {
+            if let Some(list7) = list7 {
                 if !sources.is_empty() {
                     const MAX_BUF_BARRIERS: usize = 64;
                     if sources.len() <= MAX_BUF_BARRIERS {
                         let mut bars: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(sources.len());
                         for &b in &sources {
-                            bars.push(D3D12_BUFFER_BARRIER {
-                                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
-                                SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                                // SAFETY: non-owning borrow inside `ManuallyDrop`; `b` is live
-                                // for the duration of this `Barrier` call and kept on the list.
-                                pResource: std::mem::transmute_copy(b),
-                                Offset: 0,
-                                Size: u64::MAX,
-                            });
+                            bars.push(place::borrowed_buf_barrier(
+                                b,
+                                D3D12_BARRIER_SYNC_ALL_SHADING,
+                                D3D12_BARRIER_SYNC_COPY,
+                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            ));
                         }
-                        crate::barstat::enhanced(0, bars.len(), 0);
-                        list7.Barrier(&[D3D12_BARRIER_GROUP {
-                            Type: D3D12_BARRIER_TYPE_BUFFER,
-                            NumBarriers: bars.len() as u32,
-                            Anonymous: D3D12_BARRIER_GROUP_0 {
-                                pBufferBarriers: bars.as_ptr(),
-                            },
-                        }]);
+                        place::emit_buf_barriers(&list7, &bars);
                     } else {
                         let g = [D3D12_GLOBAL_BARRIER {
                             SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,

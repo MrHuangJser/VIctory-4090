@@ -2107,6 +2107,159 @@ pub(super) fn prepare(
     Some((CrossWork { recorded }, slot))
 }
 
+/// Per-buffer access state inside [`record_into`] under Pure Enhanced Barriers.
+///
+/// Any `CopyDest -> CopySource` or `CopyDest -> ComputeSrv` transition flushes
+/// the copy write to `BUF_SYNC_ALL / COMMON` immediately, so later reads (RAR
+/// across copy & compute) need no intermediate barrier and the end-of-list
+/// `to_done` barrier only needs a lightweight read-only WAR sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrossBufState {
+    CopyDest,
+    CopySource,
+    ComputeSrv,
+    CopySourceAndComputeSrv,
+}
+
+impl CrossBufState {
+    #[inline]
+    fn enter_copy_source(
+        &mut self,
+    ) -> Option<(D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS)> {
+        match *self {
+            Self::CopyDest => {
+                *self = Self::CopySource;
+                Some((
+                    D3D12_BARRIER_SYNC_COPY,
+                    place::BUF_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                ))
+            }
+            Self::CopySource | Self::CopySourceAndComputeSrv => None,
+            Self::ComputeSrv => {
+                *self = Self::CopySourceAndComputeSrv;
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn enter_copy_dest(
+        &mut self,
+    ) -> Option<(D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS)> {
+        match *self {
+            Self::CopyDest => None,
+            Self::CopySource => {
+                *self = Self::CopyDest;
+                Some((
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                ))
+            }
+            Self::ComputeSrv => {
+                *self = Self::CopyDest;
+                Some((
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                ))
+            }
+            Self::CopySourceAndComputeSrv => {
+                *self = Self::CopyDest;
+                Some((
+                    D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0),
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS(
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+                    ),
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                ))
+            }
+        }
+    }
+
+    #[inline]
+    fn enter_compute_srv(
+        &mut self,
+    ) -> Option<(D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS)> {
+        match *self {
+            Self::CopyDest => {
+                *self = Self::ComputeSrv;
+                Some((
+                    D3D12_BARRIER_SYNC_COPY,
+                    place::BUF_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                ))
+            }
+            Self::CopySource => {
+                *self = Self::CopySourceAndComputeSrv;
+                None
+            }
+            Self::ComputeSrv | Self::CopySourceAndComputeSrv => None,
+        }
+    }
+
+    #[inline]
+    fn to_done(
+        self,
+    ) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS) {
+        match self {
+            Self::CopyDest => (
+                D3D12_BARRIER_SYNC_COPY,
+                place::BUF_SYNC_ALL,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+                D3D12_BARRIER_ACCESS_COMMON,
+            ),
+            Self::CopySource => (
+                D3D12_BARRIER_SYNC_COPY,
+                place::BUF_SYNC_WRITERS,
+                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                D3D12_BARRIER_ACCESS_COMMON,
+            ),
+            Self::ComputeSrv => (
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                place::BUF_SYNC_WRITERS,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                D3D12_BARRIER_ACCESS_COMMON,
+            ),
+            Self::CopySourceAndComputeSrv => (
+                D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0),
+                place::BUF_SYNC_WRITERS,
+                D3D12_BARRIER_ACCESS(
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+                ),
+                D3D12_BARRIER_ACCESS_COMMON,
+            ),
+        }
+    }
+}
+
+/// Identifies pre-upload destination buffers (currently in `COPY_DEST`) whose
+/// first appearance in `ops` is as a `writer`, so they can transition to
+/// `COPY_SOURCE` together in one batched barrier before the `ops` loop starts.
+fn prebatch_upload_writers(
+    is_upload_dst: impl Fn(usize) -> bool,
+    ops_pairs: impl IntoIterator<Item = (usize, usize)>,
+) -> Vec<usize> {
+    let mut decided: Vec<usize> = Vec::new();
+    let mut flip: Vec<usize> = Vec::new();
+    for (w, r) in ops_pairs {
+        if is_upload_dst(w) && !decided.contains(&w) {
+            decided.push(w);
+            flip.push(w);
+        }
+        if is_upload_dst(r) && !decided.contains(&r) {
+            decided.push(r);
+        }
+    }
+    flip
+}
+
 /// Records the standalone `cross_copy` command list for `uploads` and `ops`
 /// (to execute strictly after `card_sync` and strictly before `own.list()` and
 /// `runs`) and parks its prelude/shadows inside `slot` for recycling when the
@@ -2146,6 +2299,9 @@ pub(super) fn record_into(
             BufRef::OpWriter(i) => &ops[i].writer.buffer,
         }
     };
+    let enhanced_on = place::enhanced_barriers(host) && place::narrow_access();
+    let list7 = if enhanced_on { list.cast::<ID3D12GraphicsCommandList7>().ok() } else { None };
+    let pure_enhanced = list7.is_some() && place::pure_enhanced();
     // SAFETY: `prelude` came from `CROSS_WORK` (only returned after its GPU
     // fence completed) or was freshly created; every `Shadow` buffer and
     // transient `PreUpload` buffer is live and kept in `Recorded` until this
@@ -2157,47 +2313,35 @@ pub(super) fn record_into(
             list.Reset(allocator, None)?;
             let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync);
             // Flush prior shader UAV writes on the queue before copying from them.
-            // Prefer per-writer Enhanced buffer barriers (capped at 32 unique writers)
+            // Prefer per-writer Enhanced buffer barriers (capped at 64 unique writers)
             // so unrelated graphics/compute shaders are not drained on the GPU.
             if !ops.is_empty() {
-                if place::enhanced_barriers(host)
-                    && place::narrow_access()
-                    && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
-                {
-                    let mut seen_w: Vec<usize> = Vec::with_capacity(ops.len().min(33));
-                    let mut w_bars: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(ops.len().min(32));
+                if let Some(list7) = &list7 {
+                    const MAX_WRITER_BARRIERS: usize = 64;
+                    let mut seen_w: Vec<usize> = Vec::with_capacity(ops.len().min(MAX_WRITER_BARRIERS + 1));
+                    let mut w_bars: Vec<D3D12_BUFFER_BARRIER> =
+                        Vec::with_capacity(ops.len().min(MAX_WRITER_BARRIERS));
                     let mut overflow = false;
                     for op in ops {
                         let raw = op.writer.buffer.as_raw() as usize;
                         if seen_w.contains(&raw) {
                             continue;
                         }
-                        if seen_w.len() >= 32 {
+                        if seen_w.len() >= MAX_WRITER_BARRIERS {
                             overflow = true;
                             break;
                         }
                         seen_w.push(raw);
-                        w_bars.push(D3D12_BUFFER_BARRIER {
-                            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
-                            SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                            // SAFETY: non-owning borrow inside `ManuallyDrop`; `op.writer.buffer`
-                            // stays live for this call and is kept in `Recorded` until fence completion.
-                            pResource: std::mem::transmute_copy(&op.writer.buffer),
-                            Offset: 0,
-                            Size: u64::MAX,
-                        });
+                        w_bars.push(place::borrowed_buf_barrier(
+                            &op.writer.buffer,
+                            D3D12_BARRIER_SYNC_ALL_SHADING,
+                            D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        ));
                     }
                     if !overflow && !w_bars.is_empty() {
-                        crate::barstat::enhanced(0, w_bars.len(), 0);
-                        list7.Barrier(&[D3D12_BARRIER_GROUP {
-                            Type: D3D12_BARRIER_TYPE_BUFFER,
-                            NumBarriers: w_bars.len() as u32,
-                            Anonymous: D3D12_BARRIER_GROUP_0 {
-                                pBufferBarriers: w_bars.as_ptr(),
-                            },
-                        }]);
+                        place::emit_buf_barriers(list7, &w_bars);
                     } else {
                         let g = [D3D12_GLOBAL_BARRIER {
                             SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
@@ -2226,177 +2370,370 @@ pub(super) fn record_into(
                     }]);
                 }
             }
-            let mut state_map: std::collections::HashMap<
-                usize,
-                (BufRef, D3D12_RESOURCE_STATES),
-                std::hash::BuildHasherDefault<AddressHash>,
-            > = std::collections::HashMap::with_capacity_and_hasher(
-                ops.len() + uploads.len() + 2,
-                Default::default(),
-            );
-            // 1. Pre-uploads replacing CPU refreshes on conflicting non-carded buffers.
-            // Buffers start in `COMMON` and implicitly promote to `COPY_DEST` on first
-            // `CopyBufferRegion` without any explicit transition barrier (Microsoft Learn:
-            // D3D12 Common State Promotion); record `COPY_DEST` in `state_map` so later
-            // `COPY_DEST -> COPY_SOURCE` or end-of-list `-> COMMON` stays tracked.
-            for (ui, u) in uploads.iter().enumerate() {
-                for (ii, (dst, _)) in u.items.iter().enumerate() {
-                    let d_raw = dst.buffer.as_raw() as usize;
-                    state_map
-                        .entry(d_raw)
-                        .or_insert((BufRef::UploadDst(ui, ii), D3D12_RESOURCE_STATE_COPY_DEST));
+            if pure_enhanced && let Some(list7) = &list7 {
+                // Pure Enhanced Barriers path: zero mixed legacy `ResourceBarrier`
+                // calls, pre-batched upload-to-op transitions, stack-batched
+                // intra-op transitions, and read-only WAR post-barriers.
+                let mut state_map: std::collections::HashMap<
+                    usize,
+                    (BufRef, CrossBufState),
+                    std::hash::BuildHasherDefault<AddressHash>,
+                > = std::collections::HashMap::with_capacity_and_hasher(
+                    ops.len() + uploads.len() + 2,
+                    Default::default(),
+                );
+                // 1. Pre-uploads replacing CPU refreshes on conflicting non-carded buffers.
+                for (ui, u) in uploads.iter().enumerate() {
+                    for (ii, (dst, _)) in u.items.iter().enumerate() {
+                        let d_raw = dst.buffer.as_raw() as usize;
+                        state_map
+                            .entry(d_raw)
+                            .or_insert((BufRef::UploadDst(ui, ii), CrossBufState::CopyDest));
+                    }
                 }
-            }
-            let mut segs: Vec<(usize, usize)> = Vec::new();
-            let mut next_segs: Vec<(usize, usize)> = Vec::new();
-            for u in uploads.iter() {
-                for (dst, runs) in &u.items {
-                    for &(run_from, run_to, src_off) in runs {
-                        if run_to <= run_from {
-                            continue;
-                        }
-                        segs.clear();
-                        segs.push((run_from, run_to));
-                        for op in ops {
-                            if !Arc::ptr_eq(&op.reader, dst) || op.hi <= run_from || op.lo >= run_to {
+                let mut segs: Vec<(usize, usize)> = Vec::new();
+                let mut next_segs: Vec<(usize, usize)> = Vec::new();
+                for u in uploads.iter() {
+                    for (dst, runs) in &u.items {
+                        for &(run_from, run_to, src_off) in runs {
+                            if run_to <= run_from {
                                 continue;
                             }
-                            next_segs.clear();
-                            for &(a, b) in &segs {
-                                if b <= op.lo || a >= op.hi {
-                                    next_segs.push((a, b));
-                                } else {
-                                    if a < op.lo {
-                                        next_segs.push((a, op.lo));
-                                    }
-                                    if op.hi < b {
-                                        next_segs.push((op.hi, b));
+                            segs.clear();
+                            segs.push((run_from, run_to));
+                            for op in ops {
+                                if !Arc::ptr_eq(&op.reader, dst) || op.hi <= run_from || op.lo >= run_to {
+                                    continue;
+                                }
+                                next_segs.clear();
+                                for &(a, b) in &segs {
+                                    if b <= op.lo || a >= op.hi {
+                                        next_segs.push((a, b));
+                                    } else {
+                                        if a < op.lo {
+                                            next_segs.push((a, op.lo));
+                                        }
+                                        if op.hi < b {
+                                            next_segs.push((op.hi, b));
+                                        }
                                     }
                                 }
+                                std::mem::swap(&mut segs, &mut next_segs);
+                                if segs.is_empty() {
+                                    break;
+                                }
                             }
-                            std::mem::swap(&mut segs, &mut next_segs);
-                            if segs.is_empty() {
-                                break;
+                            for &(a, b) in &segs {
+                                let len = (b - a) as u64;
+                                list.CopyBufferRegion(
+                                    &dst.buffer,
+                                    dst.offset(a as u64),
+                                    &u.upload.buffer,
+                                    (u.upload.base_offset + src_off + (a - run_from)) as u64,
+                                    len,
+                                );
+                                bytes_copied += len;
                             }
                         }
-                        for &(a, b) in &segs {
-                            let len = (b - a) as u64;
-                            list.CopyBufferRegion(
-                                &dst.buffer,
-                                dst.offset(a as u64),
-                                &u.upload.buffer,
-                                (u.upload.base_offset + src_off + (a - run_from)) as u64,
-                                len,
-                            );
-                            bytes_copied += len;
+                    }
+                }
+                // Pre-batch upload destinations whose first `ops` role is `writer`.
+                if !state_map.is_empty() && !ops.is_empty() {
+                    let flip = prebatch_upload_writers(
+                        |k| state_map.contains_key(&k),
+                        ops.iter().map(|op| (op.writer.buffer.as_raw() as usize, op.reader.buffer.as_raw() as usize)),
+                    );
+                    if !flip.is_empty() {
+                        let mut pre_bars: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(flip.len());
+                        for k in flip {
+                            if let Some((buf, st)) = state_map.get_mut(&k)
+                                && let Some((sb, sa, ab, aa)) = st.enter_copy_source()
+                            {
+                                pre_bars.push(place::borrowed_buf_barrier(res_of(*buf), sb, sa, ab, aa));
+                            }
+                        }
+                        place::emit_buf_barriers(list7, &pre_bars);
+                    }
+                }
+                // 2. Cross-shadow GPU-to-GPU copies from in-flight writers to readers.
+                for (i, op) in ops.iter().enumerate() {
+                    let mut step_bars: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; 2] =
+                        [std::mem::MaybeUninit::uninit(), std::mem::MaybeUninit::uninit()];
+                    let mut step_n = 0usize;
+                    let w_raw = op.writer.buffer.as_raw() as usize;
+                    match state_map.entry(w_raw) {
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            if let Some((sb, sa, ab, aa)) = e.get_mut().1.enter_copy_source() {
+                                step_bars[step_n].write(place::borrowed_buf_barrier(&op.writer.buffer, sb, sa, ab, aa));
+                                step_n += 1;
+                            }
+                        }
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert((BufRef::OpWriter(i), CrossBufState::CopySource));
+                        }
+                    }
+                    let r_raw = op.reader.buffer.as_raw() as usize;
+                    match state_map.entry(r_raw) {
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            if let Some((sb, sa, ab, aa)) = e.get_mut().1.enter_copy_dest() {
+                                step_bars[step_n].write(place::borrowed_buf_barrier(&op.reader.buffer, sb, sa, ab, aa));
+                                step_n += 1;
+                            }
+                        }
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert((BufRef::OpReader(i), CrossBufState::CopyDest));
+                        }
+                    }
+                    if step_n > 0 {
+                        let bars = std::slice::from_raw_parts(step_bars.as_ptr().cast(), step_n);
+                        place::emit_buf_barriers(list7, bars);
+                    }
+                    let len = (op.hi - op.lo) as u64;
+                    list.CopyBufferRegion(
+                        &op.reader.buffer,
+                        op.reader.offset(op.lo as u64),
+                        &op.writer.buffer,
+                        op.writer.offset(op.lo as u64),
+                        len,
+                    );
+                    bytes_copied += len;
+                }
+                // 3. Re-hash carded readers so `card_check` won't mistake forwarded bytes
+                // for shader writes of a later submission.
+                if let Some(shared) = CARD_SHARED.get() {
+                    let mut to_rehash: Vec<(&Shadow, Vec<(usize, usize)>)> = Vec::new();
+                    for op in ops {
+                        if op.reader.card_before_gpu().is_none() {
+                            continue;
+                        }
+                        let start = op.reader.span().0 as usize;
+                        let rel = (op.lo.saturating_sub(start), op.hi.saturating_sub(start));
+                        if rel.0 >= rel.1 {
+                            continue;
+                        }
+                        let ptr = std::ptr::from_ref::<Shadow>(&op.reader);
+                        match to_rehash.iter_mut().find(|(s, _)| std::ptr::from_ref(*s) == ptr) {
+                            Some((_, ranges)) => ranges.push(rel),
+                            None => to_rehash.push((&op.reader, vec![rel])),
+                        }
+                    }
+                    if !to_rehash.is_empty() {
+                        let mut to_srv: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(to_rehash.len());
+                        for (reader, _) in &to_rehash {
+                            let raw = reader.buffer.as_raw() as usize;
+                            if let Some((_, st)) = state_map.get_mut(&raw)
+                                && let Some((sb, sa, ab, aa)) = st.enter_compute_srv()
+                            {
+                                to_srv.push(place::borrowed_buf_barrier(&reader.buffer, sb, sa, ab, aa));
+                            }
+                        }
+                        place::emit_buf_barriers(list7, &to_srv);
+                        let differs_gpu = shared.differs_vram.GetGPUVirtualAddress();
+                        list.SetComputeRootSignature(&shared.root);
+                        list.SetPipelineState(&shared.pso);
+                        list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                        for (reader, rel_ranges) in to_rehash {
+                            let Some(before_gpu) = reader.card_before_gpu() else {
+                                continue;
+                            };
+                            let size = reader.card_hash_size();
+                            let runs = reader.card_piece_runs(&rel_ranges);
+                            if runs.is_empty() {
+                                continue;
+                            }
+                            list.SetComputeRootShaderResourceView(1, reader.buffer_gpu());
+                            list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                            for run in runs {
+                                card_pass(list, &run, size as u32, 0, 0);
+                            }
+                            rehashed += 1;
                         }
                     }
                 }
-            }
-            // 2. Cross-shadow GPU-to-GPU copies from in-flight writers to readers.
-            for (i, op) in ops.iter().enumerate() {
-                let w_raw = op.writer.buffer.as_raw() as usize;
-                match state_map.entry(w_raw) {
-                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                        let cur = &mut e.get_mut().1;
-                        if *cur != D3D12_RESOURCE_STATE_COPY_SOURCE {
-                            crate::barstat::rb(list, &[transition(&op.writer.buffer, *cur, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                            *cur = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                        }
+                // 4. End-of-list Enhanced barriers: flush remaining `COPY_DEST` writes
+                // to `BUF_SYNC_ALL / COMMON` and issue read-only WAR syncs (`BUF_SYNC_WRITERS / COMMON`)
+                // for readers/sources with zero ROP/RTV/DSV stalls.
+                if !state_map.is_empty() {
+                    let mut done: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(state_map.len());
+                    for &(buf, st) in state_map.values() {
+                        let (sb, sa, ab, aa) = st.to_done();
+                        done.push(place::borrowed_buf_barrier(res_of(buf), sb, sa, ab, aa));
                     }
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert((BufRef::OpWriter(i), D3D12_RESOURCE_STATE_COPY_SOURCE));
-                    }
+                    place::emit_buf_barriers(list7, &done);
                 }
-                let r_raw = op.reader.buffer.as_raw() as usize;
-                match state_map.entry(r_raw) {
-                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                        let cur = &mut e.get_mut().1;
-                        if *cur != D3D12_RESOURCE_STATE_COPY_DEST {
-                            crate::barstat::rb(list, &[transition(&op.reader.buffer, *cur, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                            *cur = D3D12_RESOURCE_STATE_COPY_DEST;
-                        }
-                    }
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        // Implicit promotion from `COMMON` to `COPY_DEST` on `CopyBufferRegion`.
-                        e.insert((BufRef::OpReader(i), D3D12_RESOURCE_STATE_COPY_DEST));
-                    }
-                }
-                let len = (op.hi - op.lo) as u64;
-                list.CopyBufferRegion(
-                    &op.reader.buffer,
-                    op.reader.offset(op.lo as u64),
-                    &op.writer.buffer,
-                    op.writer.offset(op.lo as u64),
-                    len,
+            } else {
+                let mut state_map: std::collections::HashMap<
+                    usize,
+                    (BufRef, D3D12_RESOURCE_STATES),
+                    std::hash::BuildHasherDefault<AddressHash>,
+                > = std::collections::HashMap::with_capacity_and_hasher(
+                    ops.len() + uploads.len() + 2,
+                    Default::default(),
                 );
-                bytes_copied += len;
-            }
-            // If any carded reader already has `card_before` piece hashes, re-hash
-            // its touched 64 KiB pieces so future `card_check` passes do not treat
-            // these forwarded bytes as shader writes of a later submission.
-            if let Some(shared) = CARD_SHARED.get() {
-                let mut to_rehash: Vec<(&Shadow, Vec<(usize, usize)>)> = Vec::new();
-                for op in ops {
-                    if op.reader.card_before_gpu().is_none() {
-                        continue;
-                    }
-                    let start = op.reader.span().0 as usize;
-                    let rel = (op.lo.saturating_sub(start), op.hi.saturating_sub(start));
-                    if rel.0 >= rel.1 {
-                        continue;
-                    }
-                    let ptr = std::ptr::from_ref::<Shadow>(&op.reader);
-                    match to_rehash.iter_mut().find(|(s, _)| std::ptr::from_ref(*s) == ptr) {
-                        Some((_, ranges)) => ranges.push(rel),
-                        None => to_rehash.push((&op.reader, vec![rel])),
+                // 1. Pre-uploads replacing CPU refreshes on conflicting non-carded buffers.
+                // Buffers start in `COMMON` and implicitly promote to `COPY_DEST` on first
+                // `CopyBufferRegion` without any explicit transition barrier (Microsoft Learn:
+                // D3D12 Common State Promotion); record `COPY_DEST` in `state_map` so later
+                // `COPY_DEST -> COPY_SOURCE` or end-of-list `-> COMMON` stays tracked.
+                for (ui, u) in uploads.iter().enumerate() {
+                    for (ii, (dst, _)) in u.items.iter().enumerate() {
+                        let d_raw = dst.buffer.as_raw() as usize;
+                        state_map
+                            .entry(d_raw)
+                            .or_insert((BufRef::UploadDst(ui, ii), D3D12_RESOURCE_STATE_COPY_DEST));
                     }
                 }
-                if !to_rehash.is_empty() {
-                    let mut to_srv: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(to_rehash.len());
-                    for (reader, _) in &to_rehash {
-                        let raw = reader.buffer.as_raw() as usize;
-                        if let Some((_, cur)) = state_map.get_mut(&raw)
-                            && *cur != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                        {
-                            to_srv.push(transition(&reader.buffer, *cur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
-                            *cur = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                let mut segs: Vec<(usize, usize)> = Vec::new();
+                let mut next_segs: Vec<(usize, usize)> = Vec::new();
+                for u in uploads.iter() {
+                    for (dst, runs) in &u.items {
+                        for &(run_from, run_to, src_off) in runs {
+                            if run_to <= run_from {
+                                continue;
+                            }
+                            segs.clear();
+                            segs.push((run_from, run_to));
+                            for op in ops {
+                                if !Arc::ptr_eq(&op.reader, dst) || op.hi <= run_from || op.lo >= run_to {
+                                    continue;
+                                }
+                                next_segs.clear();
+                                for &(a, b) in &segs {
+                                    if b <= op.lo || a >= op.hi {
+                                        next_segs.push((a, b));
+                                    } else {
+                                        if a < op.lo {
+                                            next_segs.push((a, op.lo));
+                                        }
+                                        if op.hi < b {
+                                            next_segs.push((op.hi, b));
+                                        }
+                                    }
+                                }
+                                std::mem::swap(&mut segs, &mut next_segs);
+                                if segs.is_empty() {
+                                    break;
+                                }
+                            }
+                            for &(a, b) in &segs {
+                                let len = (b - a) as u64;
+                                list.CopyBufferRegion(
+                                    &dst.buffer,
+                                    dst.offset(a as u64),
+                                    &u.upload.buffer,
+                                    (u.upload.base_offset + src_off + (a - run_from)) as u64,
+                                    len,
+                                );
+                                bytes_copied += len;
+                            }
                         }
-                    }
-                    if !to_srv.is_empty() {
-                        crate::barstat::rb(list, &to_srv);
-                    }
-                    let differs_gpu = shared.differs_vram.GetGPUVirtualAddress();
-                    list.SetComputeRootSignature(&shared.root);
-                    list.SetPipelineState(&shared.pso);
-                    list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                    for (reader, rel_ranges) in to_rehash {
-                        let Some(before_gpu) = reader.card_before_gpu() else {
-                            continue;
-                        };
-                        let size = reader.card_hash_size();
-                        let runs = reader.card_piece_runs(&rel_ranges);
-                        if runs.is_empty() {
-                            continue;
-                        }
-                        list.SetComputeRootShaderResourceView(1, reader.buffer_gpu());
-                        list.SetComputeRootUnorderedAccessView(2, before_gpu);
-                        for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
-                        }
-                        rehashed += 1;
                     }
                 }
-            }
-            // Return every touched buffer to `COMMON` so downstream lists see the
-            // expected initial state regardless of batch boundaries.
-            let done: Vec<D3D12_RESOURCE_BARRIER> = state_map
-                .values()
-                .filter(|(_, cur)| *cur != D3D12_RESOURCE_STATE_COMMON)
-                .map(|&(buf, cur)| transition(res_of(buf), cur, D3D12_RESOURCE_STATE_COMMON))
-                .collect();
-            if !done.is_empty() {
-                crate::barstat::rb(list, &done);
+                // 2. Cross-shadow GPU-to-GPU copies from in-flight writers to readers.
+                for (i, op) in ops.iter().enumerate() {
+                    let w_raw = op.writer.buffer.as_raw() as usize;
+                    match state_map.entry(w_raw) {
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            let cur = &mut e.get_mut().1;
+                            if *cur != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                                crate::barstat::rb(list, &[transition(&op.writer.buffer, *cur, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                                *cur = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                            }
+                        }
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert((BufRef::OpWriter(i), D3D12_RESOURCE_STATE_COPY_SOURCE));
+                        }
+                    }
+                    let r_raw = op.reader.buffer.as_raw() as usize;
+                    match state_map.entry(r_raw) {
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            let cur = &mut e.get_mut().1;
+                            if *cur != D3D12_RESOURCE_STATE_COPY_DEST {
+                                crate::barstat::rb(list, &[transition(&op.reader.buffer, *cur, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                                *cur = D3D12_RESOURCE_STATE_COPY_DEST;
+                            }
+                        }
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            // Implicit promotion from `COMMON` to `COPY_DEST` on `CopyBufferRegion`.
+                            e.insert((BufRef::OpReader(i), D3D12_RESOURCE_STATE_COPY_DEST));
+                        }
+                    }
+                    let len = (op.hi - op.lo) as u64;
+                    list.CopyBufferRegion(
+                        &op.reader.buffer,
+                        op.reader.offset(op.lo as u64),
+                        &op.writer.buffer,
+                        op.writer.offset(op.lo as u64),
+                        len,
+                    );
+                    bytes_copied += len;
+                }
+                // If any carded reader already has `card_before` piece hashes, re-hash
+                // its touched 64 KiB pieces so future `card_check` passes do not treat
+                // these forwarded bytes as shader writes of a later submission.
+                if let Some(shared) = CARD_SHARED.get() {
+                    let mut to_rehash: Vec<(&Shadow, Vec<(usize, usize)>)> = Vec::new();
+                    for op in ops {
+                        if op.reader.card_before_gpu().is_none() {
+                            continue;
+                        }
+                        let start = op.reader.span().0 as usize;
+                        let rel = (op.lo.saturating_sub(start), op.hi.saturating_sub(start));
+                        if rel.0 >= rel.1 {
+                            continue;
+                        }
+                        let ptr = std::ptr::from_ref::<Shadow>(&op.reader);
+                        match to_rehash.iter_mut().find(|(s, _)| std::ptr::from_ref(*s) == ptr) {
+                            Some((_, ranges)) => ranges.push(rel),
+                            None => to_rehash.push((&op.reader, vec![rel])),
+                        }
+                    }
+                    if !to_rehash.is_empty() {
+                        let mut to_srv: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(to_rehash.len());
+                        for (reader, _) in &to_rehash {
+                            let raw = reader.buffer.as_raw() as usize;
+                            if let Some((_, cur)) = state_map.get_mut(&raw)
+                                && *cur != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                            {
+                                to_srv.push(transition(&reader.buffer, *cur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                                *cur = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                            }
+                        }
+                        if !to_srv.is_empty() {
+                            crate::barstat::rb(list, &to_srv);
+                        }
+                        let differs_gpu = shared.differs_vram.GetGPUVirtualAddress();
+                        list.SetComputeRootSignature(&shared.root);
+                        list.SetPipelineState(&shared.pso);
+                        list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                        for (reader, rel_ranges) in to_rehash {
+                            let Some(before_gpu) = reader.card_before_gpu() else {
+                                continue;
+                            };
+                            let size = reader.card_hash_size();
+                            let runs = reader.card_piece_runs(&rel_ranges);
+                            if runs.is_empty() {
+                                continue;
+                            }
+                            list.SetComputeRootShaderResourceView(1, reader.buffer_gpu());
+                            list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                            for run in runs {
+                                card_pass(list, &run, size as u32, 0, 0);
+                            }
+                            rehashed += 1;
+                        }
+                    }
+                }
+                // Return every touched buffer to `COMMON` so downstream lists see the
+                // expected initial state regardless of batch boundaries.
+                let done: Vec<D3D12_RESOURCE_BARRIER> = state_map
+                    .values()
+                    .filter(|(_, cur)| *cur != D3D12_RESOURCE_STATE_COMMON)
+                    .map(|&(buf, cur)| transition(res_of(buf), cur, D3D12_RESOURCE_STATE_COMMON))
+                    .collect();
+                if !done.is_empty() {
+                    crate::barstat::rb(list, &done);
+                }
             }
             crate::cardmeter::end(list, timed);
             list.Close()?;

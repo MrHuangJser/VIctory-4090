@@ -947,3 +947,53 @@ fn shared_scratch_eliminates_flight_settle_end_to_end() {
         assert_eq!(fills_done, 0);
     }
 }
+
+#[test]
+fn pure_enhanced_card_steps_barriers_stay_buffer_scoped_without_no_access() {
+    let (sb, sa, ab, aa) = between_post_reads_barrier();
+    assert_eq!(sb, D3D12_BARRIER_SYNC_COPY);
+    assert_eq!(sa, D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0));
+    assert_eq!(ab, D3D12_BARRIER_ACCESS_COPY_DEST);
+    assert_eq!(
+        aa,
+        D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0),
+    );
+    assert_ne!(sa, D3D12_BARRIER_SYNC_ALL);
+
+    // Source that is also a destination transitions COPY_SOURCE -> COPY_DEST within SYNC_COPY.
+    let (sb, sa, ab, aa) = source_post_reads_barrier(true);
+    assert_eq!(
+        (sb, sa, ab, aa),
+        (
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+        ),
+    );
+    // Read-only source emits lightweight WAR sync (BUF_SYNC_WRITERS / COMMON, never NO_ACCESS).
+    let (sb, sa, ab, aa) = source_post_reads_barrier(false);
+    assert_eq!(
+        (sb, sa, ab, aa),
+        (
+            D3D12_BARRIER_SYNC_COPY,
+            place::BUF_SYNC_WRITERS,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            D3D12_BARRIER_ACCESS_COMMON,
+        ),
+    );
+    assert_ne!(aa, D3D12_BARRIER_ACCESS_NO_ACCESS);
+
+    // Destination flushes COPY_DEST -> BUF_SYNC_ALL / COMMON without stalling ROP/RTV/DSV.
+    let (sb, sa, ab, aa) = dest_done_barrier();
+    assert_eq!(
+        (sb, sa, ab, aa),
+        (
+            D3D12_BARRIER_SYNC_COPY,
+            place::BUF_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_ACCESS_COMMON,
+        ),
+    );
+    assert_ne!(sa, D3D12_BARRIER_SYNC_ALL);
+}

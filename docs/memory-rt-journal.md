@@ -2689,6 +2689,41 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
 - **`file_cpu` spillover eliminated**: `dedicated_files = 5 -> 3` across the entire 45s run (`0` `card room for windows` spillover), `map_ms = 0.0–0.9 ms`, `reap_unmap_ms = 0.0–2.2 ms`, `RAM REAL SYS = 16.7 / 31.6 GiB` (`14.9 GiB` free), `VRAM = 16.0 / 22.8 GiB`, `0` `host memory pressure` warnings.
 - **Dual Visual QA (`opt54-bar9216`)**: `1,814` unique frames (`38.76 fps`), `canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 1` (`peak1_t16.7s_sc9.9` confirmed benign character hand swing over asphalt); both parent `read_file` inspection and persistent `flash` Visual QA Reviewer (`0606d204`) **PASS** (`0` dropouts, `0` Wave 4C-2 NaNs/blotches, `0` `A1`/`A2` artifacts, exact 1440p DLAA + HWRT ON + FG OFF HUD parity; `opt54-bar9216.mp4` retained off-repo).
 
+---
+
+## 2026-12-09 — `B1` Pure Enhanced Barriers, `C1b` Disjoint-Buffer `BUFFERS_EXIST_CHANGED`, `SAME_TEX_L1` & Direct `list_cbv_cache` Handles + CCD1 Saturation Audit
+
+### 1. Synthetic Pre-Screening & Eliminated Candidates
+- Every CPU candidate was pre-screened via `--release` microbenchmarks before live testing; zero-gain or regressive changes were eliminated immediately or reverted cleanly after A/B falsification:
+  - **`C1a` (`SharedPlacedBufViews` + `CopyDescriptorsSimple(1)`) — ELIMINATED (`0.80×` synthetic bench)**: copying 1 descriptor from a shared placed-buffer heap is slower than direct per-list view creation on cache miss.
+  - **`T1-PB` (shared `RwLock` placed-buffer cache on miss) — ELIMINATED (`0.27×` synthetic bench at 0% cross-thread reuse)**.
+  - **`C2a` (`VICTORY_GUARD_BATCH`) — ELIMINATED (`34.24 -> 32.66 FPS`)**.
+  - **`ListViews` 2048-slot L1 + 5-bucket ring — ELIMINATED (`0.52×` synthetic bench: `1.39 -> 2.68 thread-ms/f`)**.
+  - **`S2` (`VICTORY_THIN_PREPREP` pre-allocating `HostList` / `ID3D12CommandAllocator` on `Front::close()`) — ELIMINATED & REVERTED**: synthetic bench was `14.25 -> 14.05 ms`, and live `opt57b-nohelp` proved eager allocator reservation bloated peak commit by `+1.6 GiB` (`28,805 MB`) and stalled loading by ~8 s.
+  - **`VICTORY_SUBMIT_HELP_THIN` (`help_one_of` on `victory-submit`) — ELIMINATED & REVERTED**: synthetic bench showed `-26.5%` (`9.90 -> 7.28 ms`), but live `opt57-cpu-mega` proved stealing heavy recordings onto `victory-submit`'s CCD0 core (`C10`) created a cold 9th `ListViews` cache across Infinity Fabric, pegged `C10` at `97%`, inflated `thin_ms` (`125 -> 137 ms`), and regressed `cpu_submit` (`20.05 -> 22.2 ms`).
+- **True Physical Bottleneck Revealed (`opt58-clean` HUD & `prof-opt54`)**:
+  - CCD0 (`C0..C9`, title) runs at `50–84%` (avg `~66%`, ample headroom for `45+ FPS`) and `C10` (`victory-submit`) at `69%`, while **CCD1 (`C12..C23`, all Rust workers under `VcacheAll`) is wall-to-wall saturated at `81–94%` (`C13=91%, C15=94%, C16=91%, C17=88%`)**.
+  - Total CCD1 thread-time is `~202 thread-ms/f` (`victory-list-0..7 = ~128 ms`, `victory-wide-0..5 = ~46 ms`, `victory-send/relay/land/ask/prelude/unmap = ~28 ms`) across 6 physical Zen 4 cores (`~7.8` SMT-equivalent cores -> `~25.9 ms` minimum + serial gaps = `~29.0 ms` / `34.5 FPS`), while RTX 4090 D `gpu_busy` sits at `21.9–22.3 ms` (`84–91%` card clock busy during walk & 360° orbit). Breaking `>= 40.0 FPS` (`<= 25.0 ms`) requires both (1) cutting `gpu_busy` (`22.2 -> <= 19.5–20.0 ms`) via **Wave 4C-3** in `victory-shader` and (2) slashing `victory-list-0..7` (`128 thread-ms/f`) + `victory-wide`/`cpu_submit` (`20.0 ms`) at the architectural level.
+
+### 2. Landed Changes (`victory-gpu`, zero shader cache invalidation)
+- **`B1` (`crates/victory-gpu/src/host/place.rs`, `host/card_steps.rs`, `host/cross.rs`, `tests/unit/host/{card_steps,cross}.rs`)**:
+  - 100% Pure Enhanced Barriers (`VICTORY_PURE_ENHANCED`, default ON via `toggled!`) across `card_steps` and `cross` — eliminates mixed legacy `ResourceBarrier` calls and per-barrier COM `AddRef`/`Release` (`borrowed_buf_barrier`, `emit_buf_barriers`), introduces a 4-state `CrossBufState` machine, raises `prebatch_upload_writers` cap `32 -> 64`, and uses 2-element stack-batched `MaybeUninit` barriers.
+- **`C1b` (`crates/victory-gpu/src/shadow.rs`, `descriptor/host.rs`, `tests/unit/descriptor/host/shared_placed_tests.rs`)**:
+  - Added `BUFFERS_EXIST_CHANGED` generation counter so disjoint buffer registrations no longer invalidate `TLS_SHARED_ROOT_SRVS`, preserving invalidation on overlap or unregister.
+- **`SAME_TEX_L1` (`crates/victory-gpu/src/draw.rs`)**:
+  - Added a 1024-entry direct-mapped L1 cache `(cur_epoch, handle, dkey, tested_depth, depth_hit)` for direct non-buffer SRVs ahead of `bseen`/`seen` HashMap lookups (`2.91×` faster in `--release` `bench_list_views_and_table_lookups`: `0.198 -> 0.068 thread-ms/f`).
+- **`list_cbv_cache` Direct CPU Handle (`crates/victory-gpu/src/descriptor/host.rs`, `draw.rs`)**:
+  - Added `CachedCbvHandle` + `ListViews::cbv_gen` + `FreshTableSession::constant_handle_at` to bypass the second `views.cbv_made` HashMap lookup on repeat table CBVs while staying safe across thread migration and 65,536-slot wraps (`2.65×` faster in `--release` bench: `0.165 -> 0.062 thread-ms/f`).
+
+### 3. Verification (`opt56-c1b-eb`, `opt58-clean`, 1440p DLAA, HWRT ON, FG OFF)
+- **Live A/B (`opt54-bar9216` vs `opt56-c1b-eb` vs `opt58-clean`, matched post-load 37–38 s gameplay windows)**:
+  - `opt54-bar9216`: `34.54 FPS` (`1st=35.79, 2nd=33.30, p50=30.96, sub=20.05, ref=9.16, gpu=22.35 ms, util=72.6%`)
+  - `opt56-c1b-eb` (`B1 + C1b`): `gpu_busy = 21.88 ms` (`-0.47 ms` GPU from Pure Enhanced Barriers), `0` D3D12 errors.
+  - `opt58-clean` (`B1 + C1b + SAME_TEX_L1 + CBV_HANDLE`): `33.86 FPS` (`1st=35.12, 2nd=32.68, p50=30.90, sub=20.71, ref=9.65, gpu=22.22 ms` under elevated baseline host OS RAM `14.9 GiB` pre-launch vs `~8 GiB` in `opt54`), `0` gameplay D3D12 errors.
+- **Visual QA (`opt58-clean`)**: full-clip motion-compensated scan reported `1,791` unique frames (`38.72 fps`), `canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 0`; parent inspection of HUD + storyboard confirmed spotless parity (`opt58-clean.mp4` pruned after sign-off, keeping `opt54-bar9216.mp4` as the current FPS reference).
+- **Static & Unit Gates**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`), `cargo test -p victory-gpu --lib --locked`, and `cargo xtask policy --staged` **PASS**.
+
+
 
 
 

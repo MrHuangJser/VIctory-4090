@@ -8141,6 +8141,14 @@ static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 /// already resolved to a live placed-buffer [`Shadow`].
 static BUFFERS_LAYOUT_CHANGED: AtomicU64 = AtomicU64::new(1);
 
+/// How often an existing registered title buffer in [`BUFFERS`] could have been
+/// invalidated or shadowed (buffer unregistered, `in_place_let_go` dropped an
+/// in-place shadow, or a newly registered buffer overlapped an existing entry).
+/// Disjoint streaming allocations bump [`BUFFERS_LAYOUT_CHANGED`] (so loose
+/// windows revalidate) without bumping this counter, keeping live placed-buffer
+/// root-SRV and shared placed-view caches hot across streaming frames.
+static BUFFERS_EXIST_CHANGED: AtomicU64 = AtomicU64::new(1);
+
 /// How often [`LOOSE`] was mutated (window inserted, moved, grown, or evicted).
 static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
 
@@ -8525,13 +8533,18 @@ pub(crate) fn buf_layout_generation() -> u64 {
 }
 
 #[inline]
+pub(crate) fn buf_exist_generation() -> u64 {
+    load_changed(&BUFFERS_EXIST_CHANGED)
+}
+
+#[inline]
 pub(crate) fn loose_generation() -> u64 {
     load_changed(&LOOSE_CHANGED)
 }
 
 #[inline]
-pub(crate) fn layout_generations() -> (u64, u64) {
-    (buf_layout_generation(), loose_generation())
+pub(crate) fn all_layout_generations() -> (u64, u64, u64) {
+    (buf_layout_generation(), buf_exist_generation(), loose_generation())
 }
 
 #[inline]
@@ -8780,7 +8793,18 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let mut map = buffers();
+    let end = start.saturating_add(len);
+    let overlaps = len > 0
+        && (map.range((start, 0)..(end, 0)).next().is_some()
+            || map
+                .range(..=(start, usize::MAX))
+                .rev()
+                .take(64)
+                .any(|(_, e)| e.end > start));
     BUFFERS_LAYOUT_CHANGED.fetch_add(1, Ordering::SeqCst);
+    if overlaps {
+        BUFFERS_EXIST_CHANGED.fetch_add(1, Ordering::SeqCst);
+    }
     map.insert(
         (start, resource),
         Entry {
@@ -8796,6 +8820,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     if map.remove(&(start, resource)).is_some() {
         BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
         BUFFERS_LAYOUT_CHANGED.fetch_add(1, Ordering::SeqCst);
+        BUFFERS_EXIST_CHANGED.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -8838,6 +8863,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
                 if !bumped {
                     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
                     BUFFERS_LAYOUT_CHANGED.fetch_add(1, Ordering::SeqCst);
+                    BUFFERS_EXIST_CHANGED.fetch_add(1, Ordering::SeqCst);
                     bumped = true;
                 }
                 gone.extend(entry.shadow.take());

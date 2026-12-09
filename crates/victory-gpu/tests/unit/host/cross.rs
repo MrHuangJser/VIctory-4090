@@ -169,3 +169,92 @@ fn ring_state_wraps_and_reclaims_out_of_order_without_overlap() {
     assert!(r.live.is_empty());
     assert_eq!((r.head, r.tail), (0, 0));
 }
+
+#[test]
+fn prebatch_upload_writers_selects_only_upload_dsts_used_first_as_writer() {
+    let uploads = [10usize, 20, 30, 40];
+    let ops = [
+        (10, 99), // 10 used first as writer -> flip
+        (99, 20), // 20 used first as reader -> stays COPY_DEST
+        (20, 88), // 20 later used as writer -> must NOT be pre-flipped before (99, 20)
+        (30, 77), // 30 used first as writer -> flip
+        (10, 66), // duplicate 10 -> deduplicated
+    ];
+    let flip = prebatch_upload_writers(|k| uploads.contains(&k), ops);
+    assert_eq!(flip, vec![10, 30]);
+}
+
+#[test]
+fn cross_buf_state_transitions_preserve_flush_and_war_semantics() {
+    // 1. CopyDest -> CopySource flushes write to BUF_SYNC_ALL / COMMON once,
+    //    then subsequent ComputeSrv read is hazard-free RAR (no barrier) and
+    //    done issues combined COPY|COMPUTE WAR sync (BUF_SYNC_WRITERS / COMMON).
+    let mut s = CrossBufState::CopyDest;
+    assert_eq!(
+        s.enter_copy_source(),
+        Some((
+            D3D12_BARRIER_SYNC_COPY,
+            place::BUF_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_ACCESS_COMMON,
+        )),
+    );
+    assert_eq!(s, CrossBufState::CopySource);
+    assert_eq!(s.enter_copy_source(), None);
+    assert_eq!(s.enter_compute_srv(), None);
+    assert_eq!(s, CrossBufState::CopySourceAndComputeSrv);
+    assert_eq!(
+        s.to_done(),
+        (
+            D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0),
+            place::BUF_SYNC_WRITERS,
+            D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0),
+            D3D12_BARRIER_ACCESS_COMMON,
+        ),
+    );
+
+    // 2. CopyDest -> ComputeSrv flushes write to BUF_SYNC_ALL / COMMON once;
+    //    done issues compute WAR sync only.
+    let mut s2 = CrossBufState::CopyDest;
+    assert_eq!(
+        s2.enter_compute_srv(),
+        Some((
+            D3D12_BARRIER_SYNC_COPY,
+            place::BUF_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_ACCESS_COMMON,
+        )),
+    );
+    assert_eq!(s2, CrossBufState::ComputeSrv);
+    assert_eq!(
+        s2.to_done(),
+        (
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            place::BUF_SYNC_WRITERS,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_ACCESS_COMMON,
+        ),
+    );
+
+    // 3. CopySource -> CopyDest emits copy-to-copy WAR; done flushes COPY_DEST.
+    let mut s3 = CrossBufState::CopySource;
+    assert_eq!(
+        s3.enter_copy_dest(),
+        Some((
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+        )),
+    );
+    assert_eq!(s3, CrossBufState::CopyDest);
+    assert_eq!(
+        s3.to_done(),
+        (
+            D3D12_BARRIER_SYNC_COPY,
+            place::BUF_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_ACCESS_COMMON,
+        ),
+    );
+}

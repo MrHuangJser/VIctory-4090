@@ -5938,11 +5938,13 @@ impl HostHeap {
         let cur_frame = crate::frame::current();
         let evict_gen = shared.evict_gen.load(Acquire);
         let cur_bgen = crate::shadow::buf_layout_generation();
+        let cur_egen = crate::shadow::buf_exist_generation();
 
         // 1. Lock-free thread-local fast path (zero mutex, zero Arc clone/drop).
-        // Placed-buffer shadows (`!is_window`) take precedence over `LOOSE`, so
-        // they never invalidate on `LOOSE_CHANGED` bumps and never need
-        // `note_loose_root_use`.
+        // Placed-buffer shadows (`!is_window`) only revalidate when an existing
+        // buffer is unregistered or overlapped (`cur_egen`), avoiding global
+        // revalidation storms on disjoint streaming allocations; loose windows
+        // still revalidate against `cur_bgen` and `LOOSE_CHANGED`.
         enum TlsState<T> {
             Hit(T),
             Revalidate(std::sync::Arc<SharedRootSlot>),
@@ -5960,8 +5962,12 @@ impl HostHeap {
             let Some(entry) = tls.map.get(&key) else {
                 return TlsState::Miss;
             };
-            let gen_ok = entry.bgen.load(Relaxed) == cur_bgen
-                && (!entry.is_window || entry.lgen.load(Relaxed) == crate::shadow::loose_generation());
+            let gen_ok = if entry.is_window {
+                entry.bgen.load(Relaxed) == cur_bgen
+                    && entry.lgen.load(Relaxed) == crate::shadow::loose_generation()
+            } else {
+                entry.bgen.load(Relaxed) == cur_egen
+            };
             if gen_ok {
                 if entry.last_used_frame.load(Relaxed).saturating_add(4) <= cur_frame {
                     entry.last_used_frame.store(cur_frame, Relaxed);
@@ -5978,10 +5984,10 @@ impl HostHeap {
         let stale_candidate = match tls_state {
             TlsState::Hit(res) => return Some(res),
             TlsState::Revalidate(entry) => {
-                let (chk_bgen, chk_lgen) = crate::shadow::layout_generations();
+                let (chk_bgen, chk_egen, chk_lgen) = crate::shadow::all_layout_generations();
                 if let Some(s) = crate::shadow::find(a, 1) {
                     if s.id() == entry.shadow.id() {
-                        entry.bgen.store(chk_bgen, Relaxed);
+                        entry.bgen.store(if entry.is_window { chk_bgen } else { chk_egen }, Relaxed);
                         if entry.is_window {
                             entry.lgen.store(chk_lgen, Relaxed);
                             crate::shadow::note_loose_root_use(&entry.shadow, a);
@@ -5991,9 +5997,9 @@ impl HostHeap {
                         }
                         return Some(f_opt.take().expect("consumed once")(entry.slot, Some(&entry.shadow)));
                     }
-                    Some((chk_bgen, chk_lgen, Some(s)))
+                    Some((chk_bgen, chk_egen, chk_lgen, Some(s)))
                 } else {
-                    Some((chk_bgen, chk_lgen, None))
+                    Some((chk_bgen, chk_egen, chk_lgen, None))
                 }
             }
             TlsState::Miss => None,
@@ -6008,16 +6014,18 @@ impl HostHeap {
                 map.get(&key).cloned()
             };
             if let Some(entry) = shared_hit {
-                let valid = if entry.bgen.load(Relaxed) == cur_bgen
-                    && (!entry.is_window || entry.lgen.load(Relaxed) == crate::shadow::loose_generation())
+                let valid = if (entry.is_window
+                    && entry.bgen.load(Relaxed) == cur_bgen
+                    && entry.lgen.load(Relaxed) == crate::shadow::loose_generation())
+                    || (!entry.is_window && entry.bgen.load(Relaxed) == cur_egen)
                 {
                     true
                 } else {
-                    let (chk_bgen, chk_lgen) = crate::shadow::layout_generations();
+                    let (chk_bgen, chk_egen, chk_lgen) = crate::shadow::all_layout_generations();
                     if let Some(s) = crate::shadow::find(a, 1)
                         && s.id() == entry.shadow.id()
                     {
-                        entry.bgen.store(chk_bgen, Relaxed);
+                        entry.bgen.store(if entry.is_window { chk_bgen } else { chk_egen }, Relaxed);
                         if entry.is_window {
                             entry.lgen.store(chk_lgen, Relaxed);
                         }
@@ -6047,11 +6055,11 @@ impl HostHeap {
         }
 
         // 3. Global cache miss or replaced shadow: resolve & build descriptor outside shard lock.
-        let (find_bgen, find_lgen, shadow) = match stale_candidate {
-            Some((bg, lg, found)) => (bg, lg, found),
+        let (find_bgen, find_egen, find_lgen, shadow) = match stale_candidate {
+            Some((bg, eg, lg, found)) => (bg, eg, lg, found),
             None => {
-                let (bg, lg) = crate::shadow::layout_generations();
-                (bg, lg, crate::shadow::find(a, 1))
+                let (bg, eg, lg) = crate::shadow::all_layout_generations();
+                (bg, eg, lg, crate::shadow::find(a, 1))
             }
         };
         let Some(shadow) = shadow else {
@@ -6090,11 +6098,12 @@ impl HostHeap {
             return Some(f(null_slot, Some(&shadow)));
         }
         let is_window = shadow.is_window();
+        let store_bgen = if is_window { find_bgen } else { find_egen };
         let candidate = std::sync::Arc::new(SharedRootSlot {
             slot,
             is_window,
             shadow,
-            bgen: std::sync::atomic::AtomicU64::new(find_bgen),
+            bgen: std::sync::atomic::AtomicU64::new(store_bgen),
             lgen: std::sync::atomic::AtomicU64::new(find_lgen),
             last_used_frame: std::sync::atomic::AtomicU64::new(cur_frame),
         });
@@ -6105,7 +6114,7 @@ impl HostHeap {
             if let Some(existing) = map.get(&key)
                 && existing.shadow.id() == candidate.shadow.id()
             {
-                existing.bgen.store(find_bgen, Relaxed);
+                existing.bgen.store(store_bgen, Relaxed);
                 existing.lgen.store(find_lgen, Relaxed);
                 existing.last_used_frame.store(cur_frame, Relaxed);
                 unused_slot = Some(slot);
@@ -9988,6 +9997,25 @@ impl ListView {
 /// `made` stores compact 16-byte `([u32; 3], u32)` index buckets into `entries`
 /// so hash-table probes stay L2-resident across all 8 CCD1 list threads instead
 /// of striding across 280-byte inline `ListView` structs.
+/// Monotonic generation bumped whenever any thread's `ListViews::cbv_made`
+/// resets (epoch bump or 65,536-slot wrap), validating cached direct handles.
+#[inline]
+fn next_cbv_gen() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Direct CPU descriptor handle cached inside `draw::State::list_cbv_cache`
+/// so repeat CBVs in the same command list bypass the second `views.cbv_made`
+/// HashMap probe while remaining safe across thread migration and cache wraps.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CachedCbvHandle {
+    pub(crate) heap_start: usize,
+    pub(crate) cbv_gen: u64,
+    pub(crate) handle_ptr: usize,
+    pub(crate) pinned: u64,
+}
+
 struct ListViews {
     recording: u64,
     epoch: (u64, u64),
@@ -10018,6 +10046,7 @@ struct ListViews {
     /// inside `heap`, storing `(slot, res_raw, pinned_stamp)` to elide COM creation,
     /// cross-list `PENDING_TABLE_COPIES` flushes, and repeated `DynamicPinRing` checks.
     cbv_next: u32,
+    cbv_gen: u64,
     cbv_made: std::collections::HashMap<(u64, u32), (u32, usize, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Cross-list per-thread CPU cache for bounded root SRV/UAV raw buffer views
     /// backed by `[SLOTS + CBV_SLOTS .. SLOTS + CBV_SLOTS + RAW_SLOTS)` inside `heap`.
@@ -10061,6 +10090,7 @@ impl ListViews {
                 exact_keys: Vec::new(),
                 placed_buf_keys: Vec::new(),
                 cbv_next: 0,
+                cbv_gen: next_cbv_gen(),
                 cbv_made: Default::default(),
                 raw_next: 0,
                 raw_made: Default::default(),
@@ -10643,6 +10673,7 @@ fn prepare_list_views(
         views.recording = recording;
         views.clear_entries();
         views.cbv_next = 0;
+        views.cbv_gen = next_cbv_gen();
         views.cbv_made.clear();
         views.raw_next = 0;
         views.raw_made.clear();
@@ -11085,35 +11116,38 @@ impl FreshTableSession<'_, '_> {
         }
     }
 
-    /// Lock-free repeat-CBV fast path: stages an already-built & already-pinned
-    /// CBV descriptor from `views.cbv_made` without touching `HostList::deferred()`
-    /// or `ID3D12Resource`. Returns `false` if not cached/pinned so the caller
-    /// falls back to `list.with_constants_held(...)` + `constant_at(...)`.
+    /// Lock-free direct CPU handle fast path for repeat table CBVs: skips the
+    /// second `views.cbv_made` HashMap probe when `ListViews` is still on the
+    /// same thread, same `cbv_gen`, and same `(host.id, frame)` pin stamp.
     #[inline]
-    pub(crate) fn constant_cached_at(
+    pub(crate) fn constant_handle_at(
         &mut self,
         index: u32,
-        gpu: u64,
         size: u32,
-        res_raw: usize,
+        cached: CachedCbvHandle,
     ) -> bool {
-        if self.batch.device.is_none() || self.batch.stage.is_none() || index < self.batch.host.count {
+        if cached.handle_ptr == 0
+            || self.batch.device.is_none()
+            || self.batch.stage.is_none()
+            || index < self.batch.host.count
+        {
             return false;
         }
         let Some(views) = self.views.as_ref() else {
             return false;
         };
-        let bytes = constant_bytes(size);
         let cur_pin = (self.batch.host.id << 32) | (self.batch.frame & 0xFFFF_FFFF);
-        let Some(&(slot, prev_res, pinned)) = views.cbv_made.get(&(gpu, bytes)) else {
-            return false;
-        };
-        if prev_res != res_raw || pinned != cur_pin {
+        if views.start != cached.heap_start || views.cbv_gen != cached.cbv_gen || cached.pinned != cur_pin {
             return false;
         }
-        let h = views.cbv_slot(slot);
-        self.pending.push_src(self.batch.host, self.batch.device, index, h);
+        self.pending.push_src(
+            self.batch.host,
+            self.batch.device,
+            index,
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cached.handle_ptr },
+        );
         if self.batch.write_strides {
+            let bytes = constant_bytes(size);
             self.batch.host.write_stride(
                 index,
                 if bytes > 0 {
@@ -11126,6 +11160,49 @@ impl FreshTableSession<'_, '_> {
         true
     }
 
+    /// Lock-free repeat-CBV fast path: stages an already-built & already-pinned
+    /// CBV descriptor from `views.cbv_made` without touching `HostList::deferred()`
+    /// or `ID3D12Resource`. Returns `None` if not cached/pinned so the caller
+    /// falls back to `list.with_constants_held(...)` + `constant_at(...)`.
+    #[inline]
+    pub(crate) fn constant_cached_at(
+        &mut self,
+        index: u32,
+        gpu: u64,
+        size: u32,
+        res_raw: usize,
+    ) -> Option<CachedCbvHandle> {
+        if self.batch.device.is_none() || self.batch.stage.is_none() || index < self.batch.host.count {
+            return None;
+        }
+        let views = self.views.as_ref()?;
+        let bytes = constant_bytes(size);
+        let cur_pin = (self.batch.host.id << 32) | (self.batch.frame & 0xFFFF_FFFF);
+        let &(slot, prev_res, pinned) = views.cbv_made.get(&(gpu, bytes))?;
+        if prev_res != res_raw || pinned != cur_pin {
+            return None;
+        }
+        let h = views.cbv_slot(slot);
+        let out = CachedCbvHandle {
+            heap_start: views.start,
+            cbv_gen: views.cbv_gen,
+            handle_ptr: h.ptr,
+            pinned: cur_pin,
+        };
+        self.pending.push_src(self.batch.host, self.batch.device, index, h);
+        if self.batch.write_strides {
+            self.batch.host.write_stride(
+                index,
+                if bytes > 0 {
+                    victory_shader::emit::VIEW_CONSTANT
+                } else {
+                    0
+                },
+            );
+        }
+        Some(out)
+    }
+
     #[inline]
     pub(crate) fn constant_at(
         &mut self,
@@ -11134,7 +11211,7 @@ impl FreshTableSession<'_, '_> {
         gpu: u64,
         size: u32,
         retired: &mut Vec<ID3D12Resource>,
-    ) {
+    ) -> Option<CachedCbvHandle> {
         if let Some(device) = self.batch.device
             && self.batch.stage.is_some()
         {
@@ -11143,6 +11220,7 @@ impl FreshTableSession<'_, '_> {
             let cur_pin = (self.batch.host.id << 32) | (self.batch.frame & 0xFFFF_FFFF);
             let res_raw = windows::core::Interface::as_raw(buffer) as usize;
             let mut need_pin = !is_dynamic;
+            let mut cached_handle = None;
             let src_h = if let Some(views) = self.views.as_mut() {
                 if let Some((slot, prev_res, pinned)) = views.cbv_made.get_mut(&(gpu, bytes)) {
                     let s = *slot;
@@ -11151,11 +11229,21 @@ impl FreshTableSession<'_, '_> {
                         *pinned = cur_pin;
                         need_pin = true;
                     }
-                    Some(views.cbv_slot(s))
+                    let h = views.cbv_slot(s);
+                    if is_dynamic {
+                        cached_handle = Some(CachedCbvHandle {
+                            heap_start: views.start,
+                            cbv_gen: views.cbv_gen,
+                            handle_ptr: h.ptr,
+                            pinned: cur_pin,
+                        });
+                    }
+                    Some(h)
                 } else {
                     if views.cbv_next >= ListViews::CBV_SLOTS {
                         self.pending.flush();
                         views.cbv_next = 0;
+                        views.cbv_gen = next_cbv_gen();
                         views.cbv_made.clear();
                     }
                     let slot = views.cbv_next;
@@ -11168,6 +11256,14 @@ impl FreshTableSession<'_, '_> {
                     // SAFETY: valid CPU-only CBV slot inside this thread's `ListViews::heap`.
                     unsafe { device.CreateConstantBufferView(Some(&desc), h) };
                     views.cbv_made.insert((gpu, bytes), (slot, res_raw, if is_dynamic { cur_pin } else { 0 }));
+                    if is_dynamic {
+                        cached_handle = Some(CachedCbvHandle {
+                            heap_start: views.start,
+                            cbv_gen: views.cbv_gen,
+                            handle_ptr: h.ptr,
+                            pinned: cur_pin,
+                        });
+                    }
                     need_pin = true;
                     Some(h)
                 }
@@ -11202,11 +11298,12 @@ impl FreshTableSession<'_, '_> {
                         self.batch.host.keep_ref_batched(index, Some(buffer), retired);
                     }
                 }
-                return;
+                return cached_handle;
             }
         }
         self.pending.flush();
         self.batch.host.constant_at(index, buffer, gpu, size);
+        None
     }
 
     #[inline]
@@ -11431,6 +11528,10 @@ mod zero_alloc_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/descriptor/host/bake_flip_tests.rs"]
 mod bake_flip_tests;
+
+#[cfg(all(test, windows))]
+#[path = "../../tests/unit/descriptor/host/shared_placed_tests.rs"]
+mod shared_placed_tests;
 
 #[cfg(all(test, windows))]
 #[path = "../../tests/unit/descriptor/host/audit_regressions.rs"]
