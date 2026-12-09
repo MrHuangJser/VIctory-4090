@@ -3018,6 +3018,28 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
     - Roadside 46 s avg FPS (with PROF overhead): **`34.93 -> 35.55 FPS (+0.62 FPS)`**, CW 360° segment **`33.32 -> 34.95 FPS (+1.63 FPS)`**, `rest_gap 1.63 -> 1.44 ms`.
   - Remaining `pb_prof/f` `copy = 10.3 ms` confirmed to be the ~17,000 raw `ID3D12Device::CreateShaderResourceView` COM calls (~0.55 µs each); next highest-leverage wins are **Wave 5B** (`watch.rs` `diff_guarded`-only hot-block `VirtualProtect` skip + `decoration bake` sync drain fix + `host-pipelines.bin` trim).
 
+### 4. Eliminated Hypothesis — Wave 5B-1 (`diff_guarded`-Only Hot-Block `VirtualProtect` Skip, `w5b1-hotskip-prof`, Cleanly Reverted)
+- **Hypothesis tested**: Pass caller-scoped `hot_skip = 100 ms` (`VICTORY_DIFF_GUARD_HOT_MS`) into `watch::ensure_asked_with_hot_skip` strictly when `Shadow::can_diff_guarded()` is true, without mutating `GUARDS.opened` so non-carded/texture callers keep `hot_skip = 0`.
+- **Synthetic bench (`watch::tests::bench_diff_guard_hot_skip_throughput`, 4 guard + 2 writer threads)**: `guard_round` `97.5 -> 14.9 µs` (`6.54x`), `prot` `112.3 -> 0.1 µs/r`, `writer` `8.4 -> 0.1 µs/round` (`84x`).
+- **Live A/B (`w5b1-hotskip-prof` vs `w5a-pbpool-prof`, 1440p DLAA, HWRT ON, Async NV12 HEVC Recording ON, `VICTORY_PROF_REFRESH=1`) — ELIMINATED**:
+  - Steady roadside FPS regressed **`35.59 -> 27.90 FPS (-7.69 FPS)`**, `refreshes` `9.18 -> 19.62 ms`, `cpu_sub` `19.68 -> 31.13 ms`, `guard` `514 -> 1062`, `glock` `2.10 -> 6.04 ms`, `takeMB` `90.2 -> 413.7 MB (+359%)`.
+  - Root cause proved by telemetry: leaving `diff_guarded` blocks unprotected (`!PUBLISHED`) for 100 ms forced all `14+` intra-frame submissions (and other shadows sharing those 64 KiB blocks) to miss `PUBLISHED`, re-enter `guard_inner`, and re-scan the same blocks repeatedly; meanwhile `pcov_d` (`vp 389 -> 378`, `hot 343 -> 337`) barely moved, proving the `~340/f` hot alias `VirtualProtect`s originate from non-`diff_guarded` objects (textures / non-carded / `wc_no_back` buffers).
+  - Cleanly reverted all Wave 5B-1 edits (`git checkout -- crates/victory-gpu/src/{watch,shadow}.rs crates/victory-gpu/tests/unit/watch.rs`).
+- **Critical Positive Finding from `w5a-pbpool-prof` (`ba8769f2`) Telemetry**: Even *with* `VICTORY_PROF_REFRESH=1` overhead and bloated `740.9 MB` `host-pipelines.bin`, `w5a-pbpool-prof` already reaches **`90–91%` RTX 4090 D busy** with **`gpu_gap_ms = 2.5–2.8 ms`** (`sub_gap = 2.2–2.4 ms`, `rest_gap = 0.1–0.5 ms`) and `cardmeter` = `21.0–21.4 ms` title + `0.9 ms` sync + `0.5–0.6 ms` compare! Thus, hitting `40+ FPS` clean and pushing toward `45–55+ FPS` now centers on: (1) eliminating `decoration bake` synchronous full-GPU stalls + trimming `host-pipelines.bin`, and (2) cutting **title GPU shader time (`20.9 -> 16–18 ms`)** using `nsys03-cross64` Top-10 shader diagnostics.
+
+### 5. Wave 5B-2: Scoped Decoration Bake Flush & Zero-Drain Inline `other_bytes` Upload (`draw.rs`, `descriptor/host.rs`, `bake_flip_tests.rs`)
+- **Root Cause**: During roadside gameplay, `is_bake_draw` ran `flush_for_bake` unconditionally over the entire descriptor heap (`ahead::drain()` + `needs_gpu_settle_for_bake()` + `take_pending_list_flips()`), dragging `1,289` unrelated streaming world textures into `settle_for_fence()` and `41` unrelated pending flips into synchronous `bake_list -> execute_sync_internal -> Host::submit(..., late=false)` full-GPU drains (`14–36 ms` each, up to `10x` in 1 s). Moreover, `>95%` of runtime decoration bakes had all source slots already mirrored (`shown == true`, `showed_another_view == 0`, `other_bytes == 2–3`), where `publish_uploaded_slot` is a proven no-op (`made.get(index) == Some(key)`).
+- **Changes (`VICTORY_BAKE_SCOPED_FLUSH`, default on via `toggled!`)**:
+  - `crates/victory-gpu/src/descriptor/host.rs`: added slot-scoped `needs_gpu_settle_for_bake_slots(Option<&[u32]>)` (filtering `PENDING_LIST_FLIPS`, `FLIPS`, and `RESHOWN_AFTER` via `placed.slots_at(start)`) and `take_pending_list_flips_for_slots(Option<&[u32]>)` backed by `HostHeap::take_pending_list_flips_for_heap`.
+  - `crates/victory-gpu/src/draw.rs`: computed `sources = self.bake_sources(p, heap)` up front; when `!run_pass` and all source slots are already mirrored (`bake_sources_inline_ready`), recorded `other_bytes` refreshes directly onto the bake draw's own `HostList` immediately before the draw (`BAKING=true`, zero `BAKE_UPLOAD` lock, zero GPU drain, automatic fallback to synchronous `bake_list` if a concurrent slot rewrite flips any slot to `!shown`); otherwise scoped `flush_for_bake` strictly to `&sources`.
+  - `crates/victory-gpu/tests/unit/descriptor/host/bake_flip_tests.rs`: added `scoped_bake_pending_flips_extract_only_requested_slots`.
+- **Controlled Live Verification (`w5b2-bake-clean` vs `g1-cross64-clean`, clean non-PROF, same `740.9 MB` pipeline library, 1440p DLAA, HWRT ON, Async NV12 HEVC Recording ON)**:
+  - `ALL_3D`: **`31.38 -> 34.78 FPS (+3.40 FPS)`**, `ft_p95`: **`100.80 -> 50.80 ms (-50.00 ms)`**, `gpu_gap_ms`: **`17.56 -> 5.13 ms (-12.43 ms)`**.
+  - `STEADY`: **`33.28 -> 35.80 FPS (+2.52 FPS)`**, `ft_p95`: **`53.89 -> 45.10 ms (-8.79 ms)`**, `gpu_gap_ms`: **`6.94 -> 4.22 ms`** (live HUD reaching `36.3–39.8 FPS`, `GAP 3.3 ms`, `88%` GPU busy); `flushed deferred` cut to `4` load-time events (`0` in steady gameplay).
+  - Full-clip motion-compensated flicker scan (`1,795` unique frames, `86.17 MB` HEVC): **`canopy_max = 4.27`, `ge10 = 0`, `1f = 0`, `2f = 0`**; parent visual inspection of `storyboard` + `HUD` confirmed crisp character vest decals, camo, skin, storefronts, and calibrated roadside 360° orbit with zero defects.
+
+
+
 
 
 

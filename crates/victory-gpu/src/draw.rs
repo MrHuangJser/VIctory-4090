@@ -292,6 +292,14 @@ fn direct_tex_l1_idx(handle: u64) -> usize {
 /// `(generation << 32) | index`, resource kind, tested depth target, and write flags.
 type SameEntry = (u64, u64, ResourceType, usize, u8);
 
+/// Whether decoration bakes scope `flush_for_bake` to the draw's own source
+/// slots and inline already-shown `other_bytes` refreshes onto the bake's
+/// current command list without draining the entire host GPU queue
+/// (`VICTORY_BAKE_SCOPED_FLUSH`, default on via `toggled!`).
+fn bake_scoped_flush() -> bool {
+    crate::toggled!("VICTORY_BAKE_SCOPED_FLUSH")
+}
+
 /// Resolves the synchronous full-heap texture pass budget before decoration
 /// bakes: when `sources_on` is true and `VICTORY_BAKE_TEXTURES_MS` is not
 /// explicitly set, return `0` so decoration bakes upload only their own
@@ -4105,25 +4113,27 @@ impl State {
         &self,
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
+        only_slots: Option<&[u32]>,
+        drain_ahead: bool,
         mut sync: Option<&mut BakeSync>,
     ) {
         static RESCUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-        let drained = crate::texture::ahead::drain();
+        let drained = if drain_ahead { crate::texture::ahead::drain() } else { 0 };
         let mut settled = false;
         let mut flipped = 0usize;
         for _ in 0..4 {
-            let need_settle = host.needs_gpu_settle_for_bake();
+            let need_settle = host.needs_gpu_settle_for_bake_slots(only_slots);
             if need_settle {
                 settled = true;
                 crate::host::settle_for_fence();
             }
             flipped += host.texture_views_remade();
             flipped += host.texture_slots_flip();
-            if !need_settle || !host.needs_gpu_settle_for_bake() {
+            if !need_settle || !host.needs_gpu_settle_for_bake_slots(only_slots) {
                 break;
             }
         }
-        let pending = host.take_pending_list_flips();
+        let pending = host.take_pending_list_flips_for_slots(only_slots);
         let mut promoted = 0usize;
         if !pending.is_empty() {
             let this_list = (std::ptr::from_ref(list) as usize, list.epoch());
@@ -4317,19 +4327,51 @@ impl State {
     /// holds now (`crate::texture::unchanged`), is uploaded on `list` (the
     /// bake's own, run before the bake) whatever the card's room and the
     /// pass's budget, and published with the others in `sync`. Returns
-    /// the counts for the line ([`BAKE_SOURCES`]). `VICTORY_BAKE_SOURCES=0`:
-    /// not done (only the pass, as before).
-    fn bring_bake_sources(
+    /// Checks whether every bake source slot in `sources` is already mirrored
+    /// in `host` (no global descriptor rewrite needed) and absent from the
+    /// background `ahead` queue, so any `other_bytes` refreshes can be recorded
+    /// directly onto the bake's own command list right before the draw without
+    /// acquiring `BAKE_UPLOAD` or stalling the GPU queue.
+    fn bake_sources_inline_ready(
         &self,
-        list: &HostList,
-        p: &HostPipeline,
+        sources: &[u32],
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
-        sync: &mut BakeSync,
-    ) -> Option<[u64; BAKE_SOURCE_COUNTS]> {
+    ) -> bool {
+        if host.needs_gpu_settle_for_bake_slots(Some(sources)) {
+            return false;
+        }
+        for &index in sources {
+            let Some(handle) = heap.handle(index) else { continue };
+            let Some((view, _)) = host.prepare_bake_slot(index, handle) else { continue };
+            if !host.texture_slot_made_from(index, handle) {
+                return false;
+            }
+            let placed = crate::descriptor::host::placed_texture(&view);
+            if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view))
+                && crate::texture::ahead::there(resource as This)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Brings `sources` up to date for a decoration bake. When `sync` is
+    /// `None` (inline fast path on the draw's own `list`), returns `Err(())`
+    /// immediately if a concurrent rewrite changed any slot to `!shown` so the
+    /// caller falls back to the synchronous `bake_list` path without races.
+    fn bring_bake_sources_for(
+        &self,
+        list: &HostList,
+        sources: &[u32],
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        mut sync: Option<&mut BakeSync>,
+    ) -> Result<[u64; BAKE_SOURCE_COUNTS], ()> {
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
         n[0] = 1;
-        for index in self.bake_sources(p, heap) {
+        for &index in sources {
             let Some(handle) = heap.handle(index) else { continue };
             let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
             n[1] += 1;
@@ -4351,6 +4393,9 @@ impl State {
                 }
             }
             let shown = host.texture_slot_made_from(index, handle);
+            if !shown && sync.is_none() {
+                return Err(());
+            }
             let had_copy = crate::resource::made_copy(resource).is_some();
             let Some(texture) = crate::resource::host_resource(resource) else {
                 // The host refused it (its creation failed).
@@ -4366,7 +4411,9 @@ impl State {
             if crate::resource::is_aliased(resource) {
                 readable(list, ResourceType::Srv, &view);
                 n[if shown { 2 } else { 5 }] += 1;
-                if !shown {
+                if !shown
+                    && let Some(sync) = sync.as_deref_mut()
+                {
                     sync.publish.push((index, handle, key));
                 }
                 continue;
@@ -4378,7 +4425,9 @@ impl State {
                     n[2] += 1;
                 } else {
                     n[5] += 1;
-                    sync.publish.push((index, handle, key));
+                    if let Some(sync) = sync.as_deref_mut() {
+                        sync.publish.push((index, handle, key));
+                    }
                 }
                 continue;
             }
@@ -4393,7 +4442,9 @@ impl State {
             // The pass recorded its upload on this list already (with
             // `BAKING`: read exactly at submission): nothing more to do.
             if crate::texture::upload_listed(list, resource, first) {
-                sync.publish.push((index, handle, key));
+                if let Some(sync) = sync.as_deref_mut() {
+                    sync.publish.push((index, handle, key));
+                }
                 continue;
             }
             let was_staged = crate::texture::is_staged(resource);
@@ -4417,12 +4468,16 @@ impl State {
                 bake_source_failed(index, &view, why);
                 continue;
             }
-            if let Some(copy) = crate::resource::host_copy(resource) {
-                sync.keep.push(copy);
+            if let Some(sync) = sync.as_deref_mut() {
+                if let Some(copy) = crate::resource::host_copy(resource) {
+                    sync.keep.push(copy);
+                }
+                if !shown {
+                    sync.publish.push((index, handle, key));
+                }
             }
-            sync.publish.push((index, handle, key));
         }
-        Some(n)
+        Ok(n)
     }
 
     /// Runs the pass that uploads textures picked by index
@@ -4481,6 +4536,29 @@ impl State {
             return;
         }
         if is_bake {
+            let scoped = bake_scoped_flush();
+            let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+            let run_pass = left > 0
+                && (first
+                    || {
+                        let (writes, noted) = host.texture_news();
+                        noted || BAKE_SERVED.load(Ordering::Relaxed) != writes + 1
+                    });
+            let sources = self.bake_sources(p, heap);
+            if scoped && !run_pass {
+                if sources.is_empty() {
+                    return;
+                }
+                if self.bake_sources_inline_ready(&sources, heap, host) {
+                    crate::texture::BAKING.set(true);
+                    let inline_res = self.bring_bake_sources_for(list, &sources, heap, host, None);
+                    crate::texture::BAKING.set(false);
+                    if let Ok(n) = inline_res {
+                        note_bake_sources(frame, n);
+                        return;
+                    }
+                }
+            }
             let _bake_guard = BakeActiveGuard::enter();
             let began = std::time::Instant::now();
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
@@ -4493,17 +4571,24 @@ impl State {
                     Err(e) => tracing::warn!(error = %e, "no host list for synchronous bake uploads"),
                 }
             }
+            let only_slots = (scoped && !run_pass).then_some(sources.as_slice());
+            let drain_ahead = !scoped
+                || run_pass
+                || sources.iter().any(|&index| {
+                    heap.handle(index)
+                        .and_then(|h| host.prepare_bake_slot(index, h).map(|(v, _)| (h, v)))
+                        .is_some_and(|(h, v)| {
+                            !host.texture_slot_made_from(index, h)
+                                || match crate::descriptor::host::placed_texture(&v).as_ref().or(Some(&v)) {
+                                    Some(&View::Shader(r, _)) => crate::texture::ahead::there(r as This),
+                                    _ => false,
+                                }
+                        })
+                });
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
                 crate::texture::BAKING.set(true);
-                self.flush_for_bake(bake_list, host, Some(&mut sync));
-                let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-                let run_pass = left > 0
-                    && (first
-                        || {
-                            let (writes, noted) = host.texture_news();
-                            noted || BAKE_SERVED.load(Ordering::Relaxed) != writes + 1
-                        });
+                self.flush_for_bake(bake_list, host, only_slots, drain_ahead, Some(&mut sync));
                 let mut served = false;
                 if run_pass {
                     let n = EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed) + 1;
@@ -4526,7 +4611,7 @@ impl State {
                 // Whatever the pass got to: the slots this very draw picks
                 // from are what title memory holds (still uploading with
                 // `BAKING`, on the bake's own list).
-                if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
+                if let Ok(n) = self.bring_bake_sources_for(bake_list, &sources, heap, host, Some(&mut sync)) {
                     note_bake_sources(frame, n);
                 }
                 crate::texture::BAKING.set(false);
@@ -4551,7 +4636,7 @@ impl State {
             }
             // Fallback when no host GPU list can be created (e.g. headless tests).
             crate::texture::BAKING.set(true);
-            self.flush_for_bake(list, host, None);
+            self.flush_for_bake(list, host, only_slots, drain_ahead, None);
             crate::texture::BAKING.set(false);
             let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
             if left == 0 {

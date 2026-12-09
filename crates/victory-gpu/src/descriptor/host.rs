@@ -2640,43 +2640,59 @@ impl HostHeap {
         });
     }
 
-    /// Whether any deferred slot flip or view remake for this heap requires
-    /// settling in-flight GPU submissions before exposing real textures to a
-    /// one-shot decoration bake draw.
-    pub(crate) fn needs_gpu_settle_for_bake(&self) -> bool {
+    /// Whether any deferred slot flip or view remake for this heap (optionally
+    /// restricted to `only_slots`) requires settling in-flight GPU submissions
+    /// before exposing real textures to a one-shot decoration bake draw.
+    pub(crate) fn needs_gpu_settle_for_bake_slots(&self, only_slots: Option<&[u32]>) -> bool {
         let own = std::ptr::from_ref(self) as usize;
         let finished = crate::host::submissions().1;
         if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
             let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.iter().any(|p| p.flip.heap == own) {
+            if pending
+                .iter()
+                .any(|p| p.flip.heap == own && only_slots.is_none_or(|s| s.contains(&p.flip.index)))
+            {
                 return true;
             }
         }
         {
             let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if flips.iter().any(|f| f.heap == own && f.after > finished) {
+            if flips.iter().any(|f| {
+                f.heap == own
+                    && f.after > finished
+                    && only_slots.is_none_or(|s| s.contains(&f.index))
+            }) {
                 return true;
             }
         }
         let after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
-        after.iter().any(|&(at, _)| at > finished)
+        let Some(slots) = only_slots else {
+            return after.iter().any(|&(at, _)| at > finished);
+        };
+        if !after.iter().any(|&(at, _)| at > finished) {
+            return false;
+        }
+        let starts: Vec<u64> = after
+            .iter()
+            .filter(|&&(at, _)| at > finished)
+            .map(|&(_, start)| start)
+            .collect();
+        drop(after);
+        let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+        starts
+            .into_iter()
+            .any(|start| placed.slots_at(start).into_iter().any(|idx| slots.contains(&idx)))
     }
 
     /// Drains deferred flips still sitting in unsubmitted command lists for
-    /// this heap so a decoration bake can mirror them out of `neutral()`.
-    /// Entries that cannot be promoted yet (unmapped memory or deferred
-    /// staging) must be returned via [`HostHeap::restore_pending_list_flip`].
-    pub(crate) fn take_pending_list_flips(&self) -> Vec<PendingListFlip> {
-        if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            return Vec::new();
-        }
-        let own = std::ptr::from_ref(self) as usize;
-        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-        let (mine, rest): (Vec<PendingListFlip>, Vec<PendingListFlip>) =
-            pending.drain(..).partition(|p| p.flip.heap == own);
-        *pending = rest;
-        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
-        mine
+    /// this heap (optionally restricted to `only_slots`) so a decoration bake
+    /// can mirror them out of `neutral()`. Entries that cannot be promoted yet
+    /// must be returned via [`HostHeap::restore_pending_list_flip`].
+    pub(crate) fn take_pending_list_flips_for_slots(
+        &self,
+        only_slots: Option<&[u32]>,
+    ) -> Vec<PendingListFlip> {
+        Self::take_pending_list_flips_for_heap(std::ptr::from_ref(self) as usize, only_slots)
     }
 
     /// Re-queues an unpromoted deferred flip drained by
@@ -2686,6 +2702,24 @@ impl HostHeap {
         let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
         pending.push(item);
         PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Extracts deferred flips belonging to `own` (and optionally restricted to
+    /// `only_slots`) from `PENDING_LIST_FLIPS`.
+    fn take_pending_list_flips_for_heap(
+        own: usize,
+        only_slots: Option<&[u32]>,
+    ) -> Vec<PendingListFlip> {
+        if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let (mine, rest): (Vec<PendingListFlip>, Vec<PendingListFlip>) = pending
+            .drain(..)
+            .partition(|p| p.flip.heap == own && only_slots.is_none_or(|s| s.contains(&p.flip.index)));
+        *pending = rest;
+        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+        mine
     }
 
     /// Whether title descriptor slot `handle` still holds record `key`.

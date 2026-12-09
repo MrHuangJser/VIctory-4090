@@ -101,3 +101,30 @@ fn a_moved_texture_is_kept_only_with_the_same_ends() {
     // Under 8 KiB: compared whole.
     assert!(super::same_ends(base(0), base(1), 6000, read));
 }
+
+#[test]
+fn scoped_bake_pending_flips_extract_only_requested_slots() {
+    let heap = 0xfeed_faceusize;
+    let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id3 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, idx) in [(id1, 100), (id2, 200), (id3, 300)] {
+            pending.push(PendingListFlip {
+                id,
+                origin: (1, 1),
+                flip: Flip { after: 0, heap, index: idx, handle: 0, key: idx as u64 + 1, late: Some(1) },
+            });
+        }
+        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+    }
+    // Extract only slot 200 via the production scoped helper.
+    let taken = HostHeap::take_pending_list_flips_for_heap(heap, Some(&[200, 999]));
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].index(), 200);
+    // Unrelated slots 100 and 300 remain intact for asynchronous flipping.
+    assert_eq!(take_pending_list_flip(id1).map(|f| f.index), Some(100));
+    assert_eq!(take_pending_list_flip(id3).map(|f| f.index), Some(300));
+    assert!(take_pending_list_flip(id2).is_none());
+}
