@@ -103,6 +103,11 @@ fn writer(dir: &std::path::Path, wait: std::time::Duration) -> Option<std::fs::F
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
+/// Live resident `ID3D12PipelineState` COM objects, cumulative evictions back
+/// to the disk-mapped pipeline library, and cumulative lazy reloads.
+pub(crate) static RESIDENT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static EVICTED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static RELOADED: AtomicU64 = AtomicU64::new(0);
 /// Time spent in the loads from the library and in the makes, in µs (for the log).
 pub(crate) static LOAD_US: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MAKE_US: AtomicU64 = AtomicU64::new(0);
@@ -787,11 +792,22 @@ fn never_load() -> bool {
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
+#[allow(dead_code)]
 pub(crate) fn pipeline(
     name: &str,
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    pipeline_tracked(name, load, create).map(|(pso, _)| pso)
+}
+
+/// Like [`pipeline`], also returning whether the PSO is backed by the on-disk
+/// `ID3D12PipelineLibrary` and therefore eligible for idle eviction & lazy reload.
+pub(crate) fn pipeline_tracked(
+    name: &str,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<(ID3D12PipelineState, bool)> {
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         // The driver's compiler takes gigabytes for a big program, and where
@@ -802,7 +818,7 @@ pub(crate) fn pipeline(
             return Err(crate::memguard::refusal());
         };
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return create().map(|pso| (pso, false));
     };
     let began = std::time::Instant::now();
     let (loaded, named, during_save) = if never_load() {
@@ -850,7 +866,7 @@ pub(crate) fn pipeline(
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
             });
-            return Ok(pso);
+            return Ok((pso, true));
         }
         Err(e) => e,
     };
@@ -883,6 +899,42 @@ pub(crate) fn pipeline(
             store(library, &wide, &pso);
         }
     }
+    Ok((pso, true))
+}
+
+/// Reloads a previously evicted PSO directly from the disk-mapped
+/// `ID3D12PipelineLibrary` (falling back to `create` if the library load
+/// unexpectedly fails). Never pins into `LIVE` unless compaction is active.
+pub(crate) fn reload_pso(
+    name: &str,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let wide = HSTRING::from(name);
+    if let Some(library) = library() {
+        let began = std::time::Instant::now();
+        let loaded = {
+            let _turn = load_turn();
+            let _one = same_name(name);
+            let _call = call("reload", name);
+            if shard_count() > 1 {
+                load_sharded(library, PCWSTR(wide.as_ptr()), name, load)
+            } else {
+                load(&library.library, PCWSTR(wide.as_ptr()))
+            }
+        };
+        LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+        TRIMMED.store(false, Ordering::Relaxed);
+        if let Ok(pso) = loaded {
+            RELOADED.fetch_add(1, Ordering::Relaxed);
+            LOAD_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            note_live(&wide, &pso);
+            return Ok(pso);
+        }
+    }
+    let pso = create()?;
+    RELOADED.fetch_add(1, Ordering::Relaxed);
+    note_live(&wide, &pso);
     Ok(pso)
 }
 
@@ -1080,15 +1132,48 @@ pub(crate) fn save(now: bool) {
 }
 
 /// The pipelines this run loaded from the library or stored in it, by
-/// name ([`compact`] keeps those).
-static LIVE: Mutex<Vec<(HSTRING, Later)>> = Mutex::new(Vec::new());
+/// name ([`compact`] keeps those). Keyed by name so idle PSO eviction
+/// ([`release_live_ref`]) can drop duplicate COM references and actually free
+/// NVIDIA driver memory.
+static LIVE: Mutex<Option<std::collections::HashMap<String, (HSTRING, Later)>>> = Mutex::new(None);
 /// The library was rebuilt at the end of the run ([`compact`]).
 static COMPACTED: AtomicBool = AtomicBool::new(false);
 
 fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
-    if keep_bytes() != 0 {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((name.clone(), Later(pso.clone())));
+    // Only pin duplicate COM references when the library exceeds `keep_bytes()`
+    // (and therefore may actually be compacted at exit), or when idle PSO
+    // eviction is explicitly disabled (`VICTORY_PSO_EVICT=0`).
+    let keep = keep_bytes();
+    if keep == 0 {
+        return;
     }
+    if super::host::pso_evict_enabled() && BLOB.load(Ordering::Relaxed) <= keep {
+        return;
+    }
+    let key = name.to_string();
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(std::collections::HashMap::new)
+        .insert(key, (name.clone(), Later(pso.clone())));
+}
+
+/// Whether `LIVE` currently holds a duplicate COM reference for `name`.
+pub(crate) fn has_live_ref(name: &str) -> bool {
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|map| map.contains_key(name))
+}
+
+/// Drops any duplicate COM reference held in `LIVE` for `name` when an idle
+/// PSO is evicted back to the disk-mapped library.
+pub(crate) fn release_live_ref(name: &str) {
+    let removed = LIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|map| map.remove(name));
+    drop(removed);
 }
 
 /// The library is rebuilt at the end of a title's run once it is larger
@@ -1163,7 +1248,12 @@ fn compact() {
         return;
     };
     let Ok(device) = host.device.cast::<ID3D12Device1>() else { return };
-    let live = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
+    let live: Vec<(HSTRING, Later)> = LIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .map(|map| map.into_values().collect())
+        .unwrap_or_default();
     let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a plain query.
     let before = unsafe { library.library.GetSerializedSize() } as u64;

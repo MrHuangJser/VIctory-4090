@@ -1185,6 +1185,23 @@ pub(super) fn allocate(size: u64) -> Option<View> {
     found
 }
 
+/// Trims cached file-backed CPU shadow views down to `target_bytes` under host
+/// physical RAM pressure (e.g. after repeated save reloads when mapped sparse
+/// views ballooned to ~5 GiB and starved the process working set).
+pub(super) fn trim_to(target_bytes: u64) {
+    if CACHE.bytes() <= target_bytes {
+        return;
+    }
+    let mut expired = Vec::new();
+    CACHE.trim_over_limit(target_bytes, 0, (u64::MAX, u64::MAX), &mut expired);
+    drop(expired);
+}
+
+/// Lock-free `(live_bytes, mapped_bytes)` for the F3 HUD.
+pub(crate) fn hud_bytes() -> (u64, u64) {
+    (LIVE.load(Relaxed), MAPPED.load(Relaxed))
+}
+
 pub(super) fn report() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();

@@ -130,3 +130,50 @@ fn place_constant_reads_what_place_copy_wrote() {
         VirtualFree(base as *mut _, 0, MEM_RELEASE);
     }
 }
+
+#[test]
+fn place_constant_recycles_placed_cbv_into_uav_pool() {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    let Some(host) = super::host() else {
+        return;
+    };
+    const LEN: usize = 64 << 10;
+    // SAFETY: fresh 64 KiB page-aligned allocation for the test.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert!(base != 0);
+    let src = base + 4096;
+    let dst = base + 8192;
+    crate::shadow::register(0x501a_ce02, base as u64, LEN as u64);
+    let _shadow = crate::shadow::find(dst as u64, 256).expect("shadow for registered range");
+
+    let list = host.new_list().unwrap();
+    assert!(list.place_copy(dst, src, 256));
+    let (_buf1, gpu1) = list.place_constant(dst, 256).expect("first placed_cbv");
+    list.close();
+    assert!(list.deferred().placed_cbv.is_none(), "close() must move placed_cbv into retired_uavs");
+    assert!(
+        !list.deferred().retired_uavs.is_empty(),
+        "close() must queue placed_cbv for UAV_SPARE retirement"
+    );
+    host.execute(&[&list]);
+    list.reset();
+
+    let hits_before = super::uav_pool::UAV_SPARE_STATS[0].load(Ordering::Relaxed);
+    assert!(list.place_copy(dst, src, 256));
+    let (_buf2, gpu2) = list.place_constant(dst, 256).expect("reused placed_cbv");
+    list.close();
+    host.execute(&[&list]);
+    let hits_after = super::uav_pool::UAV_SPARE_STATS[0].load(Ordering::Relaxed);
+    assert!(
+        hits_after > hits_before,
+        "second place_constant must reuse a pooled UAV buffer (hits {hits_before} -> {hits_after}, gpu1={gpu1:#x}, gpu2={gpu2:#x})"
+    );
+    assert_eq!(host.log_messages(), None);
+
+    crate::shadow::unregister(0x501a_ce02, base as u64);
+    // SAFETY: `base` was allocated with `VirtualAlloc` and `list` has finished.
+    unsafe {
+        VirtualFree(base as *mut _, 0, MEM_RELEASE);
+    }
+}

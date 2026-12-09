@@ -637,3 +637,84 @@ fn deferred_screen_pass_wakes_waiter_immediately() {
     wait(&p, 999_002);
     assert!(instant_start.elapsed() < Duration::from_millis(50));
 }
+
+#[test]
+fn bg_compute_strictly_yields_caps_concurrency_and_promotes() {
+    let new = || Arc::new(Pending::new(Vec::new(), None));
+    let (bg1, bg2, bg3, early, req) = (new(), new(), new(), new(), new());
+    let mut queue = Queue::new();
+
+    assert_eq!(queue.push_as(&bg1, BG_COMPUTE, false), Some(true));
+    assert_eq!(queue.push_as(&bg2, BG_COMPUTE, false), Some(true));
+    assert_eq!(queue.push_as(&bg3, BG_COMPUTE, false), Some(true));
+    assert_eq!(queue.push_as(&early, EARLY, false), Some(true));
+    assert_eq!(queue.push_as(&req, REQUESTED, false), Some(true));
+
+    // Requested and early always drain before any BG_COMPUTE work.
+    assert!(Arc::ptr_eq(&queue.pop_with_bg(false, false, usize::MAX, true).unwrap(), &req));
+    assert!(Arc::ptr_eq(&queue.pop_with_bg(false, false, usize::MAX, true).unwrap(), &early));
+
+    // Cold library or host memory pressure (`allow_bg = false`) blocks BG_COMPUTE.
+    assert!(queue.pop_with_bg(false, false, usize::MAX, false).is_none());
+    // Asked-only and screen-only workers never pop BG_COMPUTE.
+    assert!(queue.pop_with_bg(true, false, usize::MAX, true).is_none());
+    assert!(queue.pop_with_bg(false, true, usize::MAX, true).is_none());
+
+    // Promoting bg3 to REQUESTED bypasses the BG_COMPUTE queue and cap.
+    assert_eq!(queue.push_as(&bg3, REQUESTED, false), Some(false));
+    assert!(Arc::ptr_eq(&queue.pop_with_bg(false, false, usize::MAX, true).unwrap(), &bg3));
+
+    // Warm, unpressured workers pop up to BG_COMPUTE_CAP (2) concurrently.
+    let got1 = queue.pop_with_bg(false, false, usize::MAX, true).unwrap();
+    assert!(Arc::ptr_eq(&got1, &bg1));
+    assert!(got1.was_bg_compute.load(Ordering::Relaxed));
+    let got2 = queue.pop_with_bg(false, false, usize::MAX, true).unwrap();
+    assert!(Arc::ptr_eq(&got2, &bg2));
+    assert_eq!(queue.bg_compute_now, BG_COMPUTE_CAP);
+
+    // Extra BG_COMPUTE item waits while BG_COMPUTE_CAP workers are busy.
+    let bg4 = new();
+    assert_eq!(queue.push_as(&bg4, BG_COMPUTE, false), Some(true));
+    assert!(queue.pop_with_bg(false, false, usize::MAX, true).is_none());
+    queue.bg_compute_now -= 1;
+    let got4 = queue.pop_with_bg(false, false, usize::MAX, true).unwrap();
+    assert!(Arc::ptr_eq(&got4, &bg4));
+}
+
+#[test]
+fn depth_only_pipelines_jump_ahead_of_general_requested_draws() {
+    let mut general_g = GraphicsState::default();
+    general_g.targets.NumRenderTargets = 1;
+    general_g.targets.RTFormats[0] = DXGI_FORMAT(28);
+    general_g.depth_format = DXGI_FORMAT(40);
+    assert!(!general_g.depth_only());
+
+    let mut depth_g = GraphicsState::default();
+    depth_g.targets.NumRenderTargets = 0;
+    depth_g.depth_format = DXGI_FORMAT(40);
+    assert!(depth_g.depth_only());
+
+    let general = Arc::new(Pending::new(Vec::new(), Some(Box::new(general_g))));
+    let depth_only = Arc::new(Pending::new(Vec::new(), Some(Box::new(depth_g))));
+    let mut queue = Queue::new();
+
+    assert_eq!(queue.push_as(&general, REQUESTED, false), Some(true));
+    assert_eq!(queue.push_as(&depth_only, REQUESTED, false), Some(true));
+
+    let first = queue.pop_with_bg(false, false, usize::MAX, true).unwrap();
+    let second = queue.pop_with_bg(false, false, usize::MAX, true).unwrap();
+    assert!(Arc::ptr_eq(&first, &depth_only), "depth-only shadow/z-prepass must pop before general draws");
+    assert!(Arc::ptr_eq(&second, &general));
+}
+
+#[test]
+fn pso_idle_thresholds_scale_down_under_ram_pressure() {
+    let (g_drawn, g_unasked) = pso_idle_thresholds_ms(crate::host::MemoryZone::Green, 120);
+    let (y_drawn, y_unasked) = pso_idle_thresholds_ms(crate::host::MemoryZone::Yellow, 120);
+    let (r_drawn, r_unasked) = pso_idle_thresholds_ms(crate::host::MemoryZone::Red, 120);
+    assert_eq!((g_drawn, g_unasked), (120_000, 30_000));
+    assert_eq!((y_drawn, y_unasked), (45_000, 15_000));
+    assert_eq!((r_drawn, r_unasked), (15_000, 5_000));
+    assert!(g_unasked < g_drawn);
+    assert!(y_drawn < g_drawn && r_drawn < y_drawn);
+}

@@ -1,6 +1,6 @@
 use super::{
     NV12_PACK_HLSL, RecordCodec, ffmpeg_args_nvenc, nv12_dimensions, nv12_pixel_to_rgb,
-    staging_formats, write_ppm_thumbnail_nv12,
+    resolve_output_path, staging_formats, write_ppm_thumbnail_nv12,
 };
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -65,6 +65,16 @@ fn ffmpeg_args_default_to_hevc_nv12_and_support_h264() {
 
     let h264 = ffmpeg_args_nvenc(RecordCodec::H264, "2560x1440", "60", "20", "out.mp4");
     assert!(h264.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+
+    let hevc_lossless = ffmpeg_args_nvenc(RecordCodec::Hevc, "2560x1440", "60", "0", "out.mp4");
+    assert!(hevc_lossless.windows(2).any(|w| w == ["-tune", "lossless"]));
+    assert!(hevc_lossless.windows(2).any(|w| w == ["-rc", "constqp"]));
+    assert!(hevc_lossless.windows(2).any(|w| w == ["-qp", "0"]));
+    assert!(!hevc_lossless.iter().any(|a| a == "-maxrate"));
+
+    let h264_lossless = ffmpeg_args_nvenc(RecordCodec::H264, "2560x1440", "60", "0", "out.mp4");
+    assert!(h264_lossless.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+    assert!(h264_lossless.windows(2).any(|w| w == ["-tune", "lossless"]));
 }
 
 #[test]
@@ -82,4 +92,16 @@ fn ppm_thumbnail_from_nv12_writes_valid_p6() {
     let body = &data[b"P6\n4 2\n255\n".len()..];
     assert_eq!(body.len(), 4 * 2 * 3);
     assert!(body.iter().all(|&b| b == 255));
+}
+
+#[test]
+fn resolve_output_path_keeps_mp4_and_generates_timestamp_for_directory() {
+    let explicit = resolve_output_path(r"D:\captures\clip.mp4");
+    assert_eq!(explicit, std::path::PathBuf::from(r"D:\captures\clip.mp4"));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let generated = resolve_output_path(&dir.path().to_string_lossy());
+    assert_eq!(generated.parent(), Some(dir.path()));
+    let name = generated.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("victory-rec-") && name.ends_with(".mp4"), "got {name}");
 }

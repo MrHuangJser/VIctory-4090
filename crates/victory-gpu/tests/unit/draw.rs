@@ -29,12 +29,13 @@ fn a_frames_pass_runs_share_the_texspk_cap() {
 fn texspk_cap_scales_with_vram_and_catchup() {
     use super::texspk_cap_ms;
     const GIB: u64 = 1 << 30;
-    // 12 GiB baseline keeps 8 ms when calm and scales to 24 ms on catchup.
+    // 12 GiB baseline keeps 8 ms when calm and scales to 16 ms on foreground catchup.
     assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, false), 8);
-    assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, true), 24);
-    // >12 GiB (e.g. 16 GiB RTX 5080 / 24 GiB RTX 4090) with room doubles calm cap to 16 ms, 96 ms on catchup.
+    assert_eq!(texspk_cap_ms(8, Some(12 * GIB), true, false, true), 16);
+    // >12 GiB (e.g. 16 GiB RTX 5080 / 24 GiB RTX 4090) with room doubles calm cap to 16 ms,
+    // and caps foreground catchup at 24 ms (down from 96 ms) so driving stays smooth.
     assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, false), 16);
-    assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, true), 96);
+    assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, false, true), 24);
     // Full card or host-RAM pressure never expands the cap.
     assert_eq!(texspk_cap_ms(8, Some(16 * GIB), false, false, true), 8);
     assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, true, true), 8);

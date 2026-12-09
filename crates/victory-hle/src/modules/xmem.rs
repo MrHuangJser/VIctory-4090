@@ -777,6 +777,61 @@ const PAGE: usize = 64 << 10;
 /// The directory for sparse physical-page sections when selected at startup.
 static PAGE_FILES: OnceLock<PathBuf> = OnceLock::new();
 
+/// Removes orphaned `victory-pages-<pid>-*.tmp` sparse files left behind by
+/// crashed or forcefully terminated runs whose owning PID is no longer alive.
+/// Never touches files belonging to a live process.
+fn prune_dead_page_files(dir: &Path) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut removed = 0u64;
+    let mut bytes = 0u64;
+    let me = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(rest) = s.strip_prefix("victory-pages-") else { continue };
+        let Some((pid_str, _)) = rest.split_once('-') else { continue };
+        let Ok(pid) = pid_str.parse::<u32>() else { continue };
+        if pid == 0 || pid == me {
+            continue;
+        }
+        let alive = {
+            // SAFETY: querying whether a foreign PID is still active with minimal access.
+            let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if h.is_null() {
+                false
+            } else {
+                let mut code = 0u32;
+                // SAFETY: valid process handle and writable out parameter.
+                let ok = unsafe { GetExitCodeProcess(h, &mut code) } != 0;
+                // SAFETY: closing the handle we just opened.
+                unsafe { CloseHandle(h) };
+                ok && code == STILL_ACTIVE
+            }
+        };
+        if !alive {
+            let sz = entry.metadata().map_or(0, |m| m.len());
+            if std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+                bytes = bytes.saturating_add(sz);
+            }
+        }
+    }
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            logical_mb = bytes >> 20,
+            dir = %dir.display(),
+            "xmem: removed orphaned physical-page sparse files from dead runs"
+        );
+    }
+}
+
 /// Enables sparse file-backed physical-page sections (`FSCTL_SET_SPARSE`,
 /// `FILE_FLAG_DELETE_ON_CLOSE`), shifting multi-GB `XMemAllocatePhysicalPages`
 /// pools off Windows system pagefile commit charge (`-5` to `-8 GiB` commit).
@@ -786,6 +841,9 @@ pub fn use_page_files(dir: PathBuf) {
     let disabled = std::env::var_os("VICTORY_FILE_BACKED_PAGES")
         .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
     if on_wine() || !disabled {
+        if !on_wine() {
+            prune_dead_page_files(&dir);
+        }
         tracing::info!(
             dir = %dir.display(),
             "xmem: sparse file-backed physical-page sections enabled (VICTORY_FILE_BACKED_PAGES=0 disables)"

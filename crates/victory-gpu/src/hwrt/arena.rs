@@ -285,26 +285,27 @@ pub(super) fn idle_ms_explicit() -> bool {
     })
 }
 
-/// Effective `(idle_ms, target_bvh)` for [`HwRtManager::sweep`].
-///
-/// Explicit `VICTORY_HW_RT_IDLE_S` overrides (including `0` to disable idle
-/// eviction) are honoured verbatim. Under default settings, BLAS idle eviction
-/// stays off while `bvh_bytes <= target_bvh`, then steps down from the 300 s
-/// baseline to 45 s under VRAM/host pressure (`> 1 GiB`) or 90 s unpressured
-/// (`> 1.5 GiB`). Because [`HwRtManager::sweep`] still gates eviction on
-/// `oldest_tlas_age < effective_idle` and retains referenced BLASes in each
-/// TLAS's graveyard, long-lived secondary TLASes never see dangling BLAS VAs
-/// while streamed-out neighborhoods stop accumulating unboundedly during the
-/// first five minutes of play.
-pub(super) fn effective_bvh_idle_ms(
+/// Effective `(idle_ms, target_bvh)` for [`HwRtManager::sweep`], scaling
+/// unpressured BVH headroom up to `2 GiB` on `>= 18 GiB` VRAM adapters so
+/// sustained cross-map driving does not thrash BLAS rebuilds while VRAM is
+/// plentiful (`<= 12-16 GiB` keeps `1.5 GiB`; VRAM-pressured keeps `1 GiB`).
+pub(super) fn effective_bvh_idle_ms_for_budget(
     configured_ms: u64,
     explicit: bool,
     pressured: bool,
     bvh_bytes: u64,
+    vram_budget: Option<u64>,
 ) -> (u64, u64) {
+    const GIB: u64 = 1 << 30;
     const PRESSURE_IDLE_MS: u64 = 45_000;
     const OVER_HEADROOM_IDLE_MS: u64 = 90_000;
-    let target_bvh: u64 = if pressured { 1024 << 20 } else { 1536 << 20 };
+    let target_bvh: u64 = if pressured {
+        1024 << 20
+    } else if vram_budget.is_some_and(|b| b >= 18 * GIB) {
+        2048 << 20
+    } else {
+        1536 << 20
+    };
     if explicit || configured_ms == 0 {
         return (configured_ms, target_bvh);
     }
@@ -316,6 +317,18 @@ pub(super) fn effective_bvh_idle_ms(
         configured_ms
     };
     (effective, target_bvh)
+}
+
+/// Effective `(idle_ms, target_bvh)` for [`HwRtManager::sweep`] using the
+/// default 1 GiB (pressured) / 1.5 GiB (unpressured) headroom tiers.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn effective_bvh_idle_ms(
+    configured_ms: u64,
+    explicit: bool,
+    pressured: bool,
+    bvh_bytes: u64,
+) -> (u64, u64) {
+    effective_bvh_idle_ms_for_budget(configured_ms, explicit, pressured, bvh_bytes, None)
 }
 
 /// How often each TLAS (by its address) stamps BLAS liveness from its copied

@@ -155,7 +155,6 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
-        || copy.grown.load(Relaxed)
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
@@ -272,7 +271,10 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                 std::thread::Builder::new()
                     .name(format!("uploads ahead {n}"))
                     .spawn(move || {
-                        crate::cores::keep_low_priority_off_title("uploads ahead");
+                        crate::cores::keep_streaming_worker(
+                            "uploads ahead",
+                            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                        );
                         worker.work()
                     })
                     .ok()?;
@@ -327,12 +329,16 @@ impl Worker {
                 // arrivals over a 2 ms window so the 4 copy workers do not
                 // fire ~21 tiny ExecuteCommandLists/frame (`nsys03-cross64`
                 // measured 2.66 ms/f CPU, 13.69 ms WDDM spikes). Skip whenever
-                // loading (`now_ms < 45_000`) or a waiter (`drain`/`listed`) is active.
-                if jobs.len() < BATCH.1
-                    && bytes < BATCH.0
-                    && DRAINING.load(std::sync::atomic::Ordering::Acquire) == 0
-                    && crate::host::now_ms() >= 45_000
-                {
+                // loading (`now_ms < 45_000`), a waiter (`drain`/`listed`) is
+                // active, or a driving/streaming burst already has >= 16 jobs
+                // in flight.
+                if !should_skip_coalesce(
+                    jobs.len(),
+                    bytes,
+                    IN_FLIGHT.load(Ordering::Acquire),
+                    DRAINING.load(Ordering::Acquire),
+                    crate::host::now_ms(),
+                ) {
                     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
                     while jobs.len() < BATCH.1
                         && bytes < BATCH.0
@@ -441,6 +447,12 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
+        // A grown host copy (mip-level upgrade) filled on the CopyQueue:
+        // tell descriptor slots still pointing at the old lower-mip copy to
+        // remake their views now that the full higher-mip copy has landed.
+        if job.staging.first == job.staging.level0 && job.copy.grown.swap(false, Relaxed) {
+            crate::descriptor::host::levels_changed(job.staging.memory as u64);
+        }
         job.copy.ahead.store(DONE, Ordering::Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
@@ -487,6 +499,22 @@ pub(crate) fn there(resource: This) -> bool {
 /// The state of [`HostTexture::ahead`] of a new host copy.
 pub(crate) fn fresh() -> AtomicU8 {
     AtomicU8::new(NONE)
+}
+
+/// Whether a CopyQueue worker should launch its collected batch immediately
+/// without waiting in the 2 ms trickle-coalescing window.
+pub(super) fn should_skip_coalesce(
+    batch_len: usize,
+    batch_bytes: u64,
+    in_flight: usize,
+    draining: usize,
+    now_ms: u64,
+) -> bool {
+    batch_len >= BATCH.1
+        || batch_bytes >= BATCH.0
+        || draining != 0
+        || now_ms < 45_000
+        || in_flight >= 16
 }
 
 #[cfg(test)]

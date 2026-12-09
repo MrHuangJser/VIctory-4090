@@ -145,6 +145,7 @@ impl HostList {
         }
         self.batches_common();
         self.between_common();
+        self.placed_cbv_common();
         self.card_budget_out();
         if !coming_at_submit() && self.has_coming.load(Ordering::Acquire) {
             self.take_coming();
@@ -2602,6 +2603,27 @@ impl HostList {
         // `COPY_SOURCE`.
         unsafe { self.list.ResourceBarrier(&barriers) };
         self.deferred().retired_uavs.extend(between);
+    }
+
+    /// Before the list closes: moves the per-list `placed_cbv` scratch buffer
+    /// back to `COMMON` (if legacy barriers left it in `GENERIC_READ`) and
+    /// queues it for [`uav_pool::retire_uavs`] so subsequent recordings reuse
+    /// it without hitting `CreateCommittedResource`.
+    pub(super) fn placed_cbv_common(&self) {
+        let Some((buf, cap, _, legacy_read)) = self.deferred().placed_cbv.take() else {
+            return;
+        };
+        if legacy_read {
+            // SAFETY: an open list and a live buffer left in `GENERIC_READ`
+            // by legacy `place_constant` transitions in this recording.
+            unsafe {
+                crate::barstat::rb(
+                    &self.list,
+                    &[transition(&buf, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COMMON)],
+                );
+            }
+        }
+        self.deferred().retired_uavs.push((buf, cap));
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go

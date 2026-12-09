@@ -93,6 +93,17 @@ fn blas_arena_enabled() -> bool {
     *ON.get_or_init(|| crate::toggled!("VICTORY_HW_RT_ARENA"))
 }
 
+/// Cached lock-free HWRT BVH/BLAS live bytes and AS count for the F3 HUD.
+static HUD_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+static HUD_LIVE_AS: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free `(live_bvh_bytes, live_as_count)` for the F3 HUD.
+pub(crate) fn hud_bytes() -> (u64, u64) {
+    let live = HUD_LIVE_BYTES.load(Ordering::Relaxed);
+    let pool = BVH_POOL_BYTES.load(Ordering::Relaxed);
+    (live.saturating_add(pool), HUD_LIVE_AS.load(Ordering::Relaxed))
+}
+
 /// Stage sync mask for acceleration structure reads/writes.
 /// `victory-shader` (`rayquery.rs`) only lowers `RayQuery` in compute shaders
 /// (`HwStage::Cs`), so scoping shading sync to `COMPUTE_SHADING` (instead of
@@ -1759,19 +1770,24 @@ impl HwRtManager {
             lv.last_sweep_ms = now;
             (lv.first_ok_ms, lv.last_ok_ms)
         };
-        let vram_pressured = crate::host::host()
-            .and_then(|h| h.video_memory())
-            .is_some_and(|[budget, used, ..]| {
-                budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 85
-            });
-        let host_pressured = crate::residency::pressured();
-        let pressured = vram_pressured || host_pressured;
+        let video = crate::host::host().and_then(|h| h.video_memory());
+        let vram_budget = video.map(|[budget, ..]| budget);
+        let vram_pressured = video.is_some_and(|[budget, used, ..]| {
+            budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 85
+        });
+        // BLAS buffers live in GPU VRAM (`D3D12_HEAP_TYPE_DEFAULT`), not host
+        // RAM: gate VRAM pool/BVH shrinkage on actual VRAM pressure or critical
+        // OS commit exhaustion instead of soft physical-RAM pressure (which is
+        // permanent on 32 GiB PCs even with 4+ GiB free VRAM and caused 1 GiB
+        // BLAS eviction storms / 350-508 ms `blas_prep_ms` while driving).
+        let commit_critical = crate::residency::critical_commit();
+        let pressured = vram_pressured || commit_critical;
         let finished = crate::host::submissions().1;
         let max_spares = usize::from(!pressured);
         let mut trimmed = BlasArena::trim(&BLAS_ARENA, finished, max_spares);
         trimmed.extend(BlasArena::trim(&COMPACT_ARENA, finished, max_spares));
         if pressured {
-            let (keep_build, keep_compact) = if host_pressured {
+            let (keep_build, keep_compact) = if commit_critical {
                 (12 << 20, 4 << 20)
             } else {
                 (24 << 20, 8 << 20)
@@ -1792,15 +1808,9 @@ impl HwRtManager {
         if !trimmed.is_empty() {
             retire_resources(trimmed);
         }
-        // Under default settings (`VICTORY_HW_RT_IDLE_S` unset), LRU-evict
-        // idle BLASes once BVH bytes pass headroom (1 GiB pressured / 1.5 GiB
-        // normal) using a pressure-aware idle window (45 s pressured / 90 s
-        // unpressured) while still requiring every live TLAS to have rebuilt
-        // inside `effective_idle` (`oldest_tlas_age < effective_idle`) so
-        // long-lived secondary TLASes never see dangling BLAS VAs.
         let bvh_bytes = BVH_BYTES.load(Ordering::Relaxed);
         let (effective_idle, target_bvh) =
-            effective_bvh_idle_ms(idle, explicit, pressured, bvh_bytes);
+            effective_bvh_idle_ms_for_budget(idle, explicit, pressured, bvh_bytes, vram_budget);
         let over_bvh_headroom = explicit || bvh_bytes > target_bvh;
         let may_evict = effective_idle > 0
             && first_ok_ms != 0
@@ -2011,6 +2021,8 @@ impl HwRtManager {
                     }
                 }
             }
+            HUD_LIVE_BYTES.store(bytes.saturating_add(gy_bytes), Ordering::Relaxed);
+            HUD_LIVE_AS.store((blas_map.len() + tlas_map.len()) as u64, Ordering::Relaxed);
             (
                 blas_map.len() + tlas_map.len(),
                 bytes >> 20,

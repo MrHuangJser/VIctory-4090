@@ -2524,6 +2524,51 @@ fn unlocked_vp() -> bool {
 /// `GetWriteWatch` failure.
 static WATCHED_BLOCKS: Bits = Bits::new();
 
+/// Lock-free bitsets classifying 64 KiB guarded (`ww=0`) blocks for scoped
+/// hot-block rest (`VICTORY_GUARD_HOT_DIFF_MS`):
+/// - `DIFF_ELIGIBLE_BLOCKS`: blocks owned by a `can_diff_guarded()` carded
+///   shadow whose 4 KiB AVX2 diff (`diff_copy_into`) prevents redundant PCIe
+///   uploads while resting.
+/// - `NON_DIFF_BLOCKS`: blocks touched by any guarded shadow that is NOT
+///   `can_diff_guarded()` (non-carded or `changes_only`). Any overlap vetoes
+///   hot-diff rest immediately so non-carded staging (`nc_mb`) never regresses.
+static DIFF_ELIGIBLE_BLOCKS: Bits = Bits::new();
+static NON_DIFF_BLOCKS: Bits = Bits::new();
+
+/// Notes whether `[start, end)` is currently refreshed by a `can_diff_guarded()`
+/// carded shadow (`diff_guarded = true`) or a non-diff guarded shadow (`false`).
+/// Fast-path read check avoids atomic cache-line writes once steady state is set.
+#[inline]
+pub(crate) fn note_shadow_diff_guarded(start: usize, end: usize, diff_guarded: bool) {
+    if start >= end {
+        return;
+    }
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    if diff_guarded {
+        if !DIFF_ELIGIBLE_BLOCKS.all(first, last) {
+            DIFF_ELIGIBLE_BLOCKS.set_range(first, last);
+        }
+    } else if !NON_DIFF_BLOCKS.all(first, last) {
+        NON_DIFF_BLOCKS.set_range(first, last);
+    }
+}
+
+#[inline]
+fn clear_diff_blocks(first: usize, last: usize) {
+    DIFF_ELIGIBLE_BLOCKS.clear_all(first, last);
+    NON_DIFF_BLOCKS.clear_all(first, last);
+}
+
+#[inline]
+fn block_hot_diff_eligible(block: usize) -> bool {
+    DIFF_ELIGIBLE_BLOCKS.any(block, block + 1) && !NON_DIFF_BLOCKS.any(block, block + 1)
+}
+
+#[inline]
+fn alias_views_non_diff_free(views: &[usize]) -> bool {
+    views.iter().all(|&at| !NON_DIFF_BLOCKS.any(at / BLOCK, at / BLOCK + 1))
+}
+
 /// Whether every 64 KiB block of `[start, end)` was previously confirmed as
 /// `MEM_WRITE_WATCH` memory and is neither view-mapped nor read-only guarded.
 pub(crate) fn all_known_watched(start: usize, end: usize) -> bool {
@@ -3110,6 +3155,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     VIEW_BLOCKS.clear_all(first, last);
     WATCHED_BLOCKS.clear_all(first, last);
+    clear_diff_blocks(first, last);
     forget_watched_regions(first, last);
     let mut cur = first;
     while cur < last {
@@ -3534,6 +3580,8 @@ thread_local! {
     static REST_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
     /// [`hot`], for this thread's faults.
     static HOT_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// [`hot_diff`], for scoped diff-guarded hot-block rest in unit tests.
+    static HOT_DIFF_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
 /// How long a block the title writes again and again is left open
@@ -3601,6 +3649,34 @@ fn hot_alias() -> Option<std::time::Duration> {
     }
 }
 
+/// Scoped hot-block rest duration (`VICTORY_GUARD_HOT_DIFF_MS`, default `50` ms
+/// in production, `0` to disable) applied strictly to blocks (and their write
+/// aliases) exclusively owned by `can_diff_guarded()` carded shadows.
+///
+/// Unlike global `VICTORY_GUARD_HOT` / `VICTORY_GUARD_HOT_ALIAS`, non-carded
+/// and `changes_only` blocks (`NON_DIFF_BLOCKS`) veto this rest immediately,
+/// avoiding `a145b`'s `nc_mb` inflation while eliminating per-frame alias
+/// `VirtualProtect` + VEH TLB shootdowns on constantly-written streaming buffers.
+fn hot_diff() -> Option<std::time::Duration> {
+    #[cfg(test)]
+    {
+        let keep = HOT_DIFF_IN_TEST.get();
+        (!keep.is_zero()).then_some(keep)
+    }
+    #[cfg(not(test))]
+    {
+        static HOT_DIFF: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+        let keep = *HOT_DIFF.get_or_init(|| {
+            let ms = match std::env::var("VICTORY_GUARD_HOT_DIFF_MS") {
+                Ok(v) => v.trim().parse::<f64>().ok().filter(|ms| *ms >= 0.0).unwrap_or(50.0),
+                Err(_) => 50.0,
+            };
+            std::time::Duration::from_secs_f64(ms.min(1e6) / 1000.0)
+        });
+        (!keep.is_zero()).then_some(keep)
+    }
+}
+
 struct Guards {
     /// Blocks we made read-only.
     protected: Blocks,
@@ -3626,10 +3702,10 @@ struct Guards {
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
     /// these are looked up.)
     aliased: Blocks,
-    /// Blocks opened by a write fault: `(opened_at, hot_rest)`.
+    /// Blocks opened by a write fault: `(opened_at, explicit_hot_rest, rapid_fault_streak)`.
     opened: std::collections::HashMap<
         usize,
-        (std::time::Instant, std::time::Duration),
+        (std::time::Instant, std::time::Duration, u8),
         std::hash::BuildHasherDefault<PageHash>,
     >,
 }
@@ -3710,7 +3786,21 @@ impl Guards {
 
     /// Whether `block` is left open (`rest` or `VICTORY_GUARD_HOT`).
     fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
-        self.opened.get(&block).is_some_and(|&(at, hot)| at.elapsed() < rest.max(hot))
+        self.opened.get(&block).is_some_and(|&(at, hot, _)| at.elapsed() < rest.max(hot))
+    }
+
+    /// Like [`rests`], also honoring scoped `VICTORY_GUARD_HOT_DIFF_MS` rest
+    /// for blocks/aliases that faulted repeatedly (`streak >= 1`) when the
+    /// caller has confirmed exclusive `can_diff_guarded()` ownership.
+    fn rests_for_diff(&self, block: usize, rest: std::time::Duration) -> bool {
+        let Some(&(at, hot, streak)) = self.opened.get(&block) else {
+            return false;
+        };
+        let elapsed = at.elapsed();
+        if elapsed < rest.max(hot) {
+            return true;
+        }
+        streak >= 1 && hot_diff().is_some_and(|hd| elapsed < hd)
     }
 
     /// Records a temporary rest window on `block` (e.g. when `VirtualProtect`
@@ -3721,12 +3811,12 @@ impl Guards {
         const MANY: usize = 1 << 11;
         if self.opened.len() >= MANY {
             let floor = std::time::Duration::from_millis(50);
-            self.opened.retain(|_, (at, hot)| at.elapsed() < (*hot).max(floor));
+            self.opened.retain(|_, (at, hot, _)| at.elapsed() < (*hot).max(floor));
             if self.opened.len() >= MANY {
                 self.opened.clear();
             }
         }
-        self.opened.insert(block, (std::time::Instant::now(), duration));
+        self.opened.insert(block, (std::time::Instant::now(), duration, 0));
     }
 
     /// A write fault opened `block`.
@@ -3753,23 +3843,36 @@ impl Guards {
         const MANY: usize = 1 << 11;
         if self.opened.len() >= MANY {
             let floor = std::time::Duration::from_millis(50);
-            self.opened.retain(|_, (at, hot)| at.elapsed() < (*hot).max(floor));
+            self.opened.retain(|_, (at, hot, _)| at.elapsed() < (*hot).max(floor));
             if self.opened.len() >= MANY {
                 self.opened.clear();
             }
         }
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         let prev = self.opened.get(&block).copied();
+        let rest_now = rest();
         // Opened again within that time after its last rest: it rests that
         // long now.
-        let hot = hot
+        let explicit_hot = hot
             .filter(|&keep| {
-                prev.is_some_and(|(before, rested)| {
-                    at.saturating_duration_since(before) < rested.max(rest()) + keep
+                prev.is_some_and(|(before, rested, _)| {
+                    at.saturating_duration_since(before) < rested.max(rest_now) + keep
                 })
             })
             .unwrap_or_default();
-        self.opened.insert(block, (at, hot));
+        // Track rapid repeat faults (hysteresis >= 2 faults) so scoped
+        // `VICTORY_GUARD_HOT_DIFF_MS` rests only genuinely hot per-frame blocks
+        // while one-off writes still re-protect immediately.
+        let repeat_window = hot_diff().unwrap_or(std::time::Duration::from_millis(50));
+        let rapid = prev.is_some_and(|(before, rested, _)| {
+            at.saturating_duration_since(before) < rested.max(rest_now).max(repeat_window) + repeat_window
+        });
+        let streak = if rapid {
+            prev.map_or(1, |(_, _, s)| s.saturating_add(1))
+        } else {
+            0
+        };
+        self.opened.insert(block, (at, explicit_hot, streak));
     }
 
     /// `block`'s page is guarded together with its other views ([`ALIASED`]
@@ -4194,7 +4297,11 @@ fn guard_stripe(
         } else if (pend_w >> bit) & 1 == 0
             && !g.foreign.contains(&block)
             && !g.left_alone(block)
-            && !g.rests(block, rest)
+            && !if block_hot_diff_eligible(block) {
+                g.rests_for_diff(block, rest)
+            } else {
+                g.rests(block, rest)
+            }
         {
             need.push(block);
             need_mask |= 1u64 << bit;
@@ -4439,15 +4546,27 @@ fn finish_deferred_aliases(
 ) -> u64 {
     let prof = prof_refresh();
     let use_unlocked = unlocked_vp();
-    let mut by_shard: Vec<(usize, usize)> = Vec::new();
-    for (_, _, others) in deferred_aliases.iter() {
+    let mut by_shard: Vec<(usize, usize, bool)> = Vec::new();
+    for &(_, parent_block, ref others) in deferred_aliases.iter() {
+        let parent_diff_ok = block_hot_diff_eligible(parent_block) && alias_views_non_diff_free(others);
         for &other in others {
             let ob = other / BLOCK;
-            by_shard.push((guard_shard(ob), ob));
+            by_shard.push((guard_shard(ob), ob, parent_diff_ok));
         }
     }
-    by_shard.sort_unstable();
-    by_shard.dedup();
+    by_shard.sort_unstable_by_key(|&(sh, ob, _)| (sh, ob));
+    let mut deduped: Vec<(usize, usize, bool)> = Vec::with_capacity(by_shard.len());
+    for (sh, ob, diff_ok) in by_shard {
+        if let Some(last) = deduped.last_mut()
+            && last.0 == sh
+            && last.1 == ob
+        {
+            last.2 &= diff_ok;
+        } else {
+            deduped.push((sh, ob, diff_ok));
+        }
+    }
+    let by_shard = deduped;
     if use_unlocked {
         // Hold `GUARD_VP_GATE.read()` across Phase 1A -> 1B -> 1C so `open_range`/
         // `views_mapped`/`title_memory_unmapping` cannot cancel and recycle a
@@ -4464,13 +4583,18 @@ fn finish_deferred_aliases(
             }
             let mut gs = guard_lock_timed(sh);
             let mut token = 0u64;
-            for &(_, ob) in &by_shard[chunk_start..i] {
+            for &(_, ob, diff_ok) in &by_shard[chunk_start..i] {
                 gs.alias(ob);
+                let resting = if diff_ok {
+                    gs.rests_for_diff(ob, rest_dur)
+                } else {
+                    gs.rests(ob, rest_dur)
+                };
                 if !OPENING.any(ob, ob + 1)
                     && !gs.protected.contains(ob)
                     && !gs.pending_protect.contains(ob)
                     && !gs.left_alone(ob)
-                    && !gs.rests(ob, rest_dur)
+                    && !resting
                 {
                     if soft_block(ob) {
                         PROTECTED.set(ob);
@@ -4481,7 +4605,7 @@ fn finish_deferred_aliases(
                             && gs
                                 .opened
                                 .get(&ob)
-                                .is_some_and(|&(at, _)| at.elapsed() < std::time::Duration::from_millis(100))
+                                .is_some_and(|&(at, _, _)| at.elapsed() < std::time::Duration::from_millis(100))
                         {
                             PCOV_PROF[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -4548,12 +4672,17 @@ fn finish_deferred_aliases(
             }
             shard_vp.clear();
             let mut gs = guard_lock_timed(sh);
-            for &(_, ob) in &by_shard[chunk_start..i] {
+            for &(_, ob, diff_ok) in &by_shard[chunk_start..i] {
                 gs.alias(ob);
+                let resting = if diff_ok {
+                    gs.rests_for_diff(ob, rest_dur)
+                } else {
+                    gs.rests(ob, rest_dur)
+                };
                 if !OPENING.any(ob, ob + 1)
                     && !gs.protected.contains(ob)
                     && !gs.left_alone(ob)
-                    && !gs.rests(ob, rest_dur)
+                    && !resting
                 {
                     if soft_block(ob) {
                         PROTECTED.set(ob);
@@ -4564,7 +4693,7 @@ fn finish_deferred_aliases(
                             && gs
                                 .opened
                                 .get(&ob)
-                                .is_some_and(|&(at, _)| at.elapsed() < std::time::Duration::from_millis(100))
+                                .is_some_and(|&(at, _, _)| at.elapsed() < std::time::Duration::from_millis(100))
                         {
                             PCOV_PROF[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -5124,6 +5253,7 @@ fn cover_in_shard_plan(
                 return;
             }
             let mut covered = true;
+            let parent_diff_ok = block_hot_diff_eligible(block) && alias_views_non_diff_free(all_views);
             for &other in all_views {
                 if other == self_page {
                     continue;
@@ -5145,13 +5275,13 @@ fn cover_in_shard_plan(
                         g.protected.insert(ob);
                         SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         scratch.need_same.push((block, ob));
-                    } else if g.rests(ob, rest_dur) {
+                    } else if if parent_diff_ok { g.rests_for_diff(ob, rest_dur) } else { g.rests(ob, rest_dur) } {
                         covered = false;
                     } else {
                         if prof
                             && g.opened
                                 .get(&ob)
-                                .is_some_and(|&(at, _)| at.elapsed() < std::time::Duration::from_millis(100))
+                                .is_some_and(|&(at, _, _)| at.elapsed() < std::time::Duration::from_millis(100))
                         {
                             PCOV_PROF[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -5250,6 +5380,7 @@ fn cover_in_shard_mask(
                 return;
             }
             let mut covered = true;
+            let parent_diff_ok = block_hot_diff_eligible(block) && alias_views_non_diff_free(all_views);
             for &other in all_views {
                 if other == self_page {
                     continue;
@@ -5267,13 +5398,13 @@ fn cover_in_shard_mask(
                         PROTECTED.set(ob);
                         g.protected.insert(ob);
                         SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    } else if g.rests(ob, rest_dur) {
+                    } else if if parent_diff_ok { g.rests_for_diff(ob, rest_dur) } else { g.rests(ob, rest_dur) } {
                         covered = false;
                     } else {
                         if prof
                             && g.opened
                                 .get(&ob)
-                                .is_some_and(|&(at, _)| at.elapsed() < std::time::Duration::from_millis(100))
+                                .is_some_and(|&(at, _, _)| at.elapsed() < std::time::Duration::from_millis(100))
                         {
                             PCOV_PROF[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -6301,6 +6432,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     VIEW_BLOCKS.clear_all(first, last);
     WATCHED_BLOCKS.clear_all(first, last);
+    clear_diff_blocks(first, last);
     forget_watched_regions(first, last);
     let _vp_gate = GUARD_VP_GATE.write().unwrap_or_else(|e| e.into_inner());
     let mut cur = first;
@@ -6415,6 +6547,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     };
     VIEW_BLOCKS.clear_all(first, end);
     WATCHED_BLOCKS.clear_all(first, end);
+    clear_diff_blocks(first, end);
     let mut cur = first;
     while cur < end {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(end);
@@ -6467,8 +6600,9 @@ fn title_memory_changed(at: usize, len: usize) {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     VIEW_BLOCKS.clear_all(first, last);
     WATCHED_BLOCKS.clear_all(first, last);
+    clear_diff_blocks(first, last);
     BESIDE.clear_all(first, last);
-    let clear_hot = hot().is_some() || cfg!(test);
+    let clear_hot = hot().is_some() || hot_diff().is_some() || cfg!(test);
     let mut cur = first;
     while cur < last {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);

@@ -1050,6 +1050,7 @@ impl Host {
         READY_PRESENT[2].store(p.format.0 as u32, Ordering::Release);
         let composer_bits = u32::from(p.composer.is_some()) | (u32::from(p.single.is_some()) << 1);
         READY_PRESENT[3].store(composer_bits, Ordering::Release);
+        super::live_config::poll();
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {

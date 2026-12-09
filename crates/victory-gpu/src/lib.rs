@@ -191,6 +191,15 @@ pub fn keep_off_the_frames_cores(what: &str) {
     cores::keep_off_the_frames_cores(what);
 }
 
+/// Places a cross-crate streaming worker (DirectStorage) across all non-submit
+/// cores with soft worker-CCD ideal-processor hints and the requested priority
+/// so saturated worker-CCD bursts can spill onto idle V-Cache threads without
+/// touching `victory-submit`'s dedicated core.
+#[cfg(windows)]
+pub fn keep_streaming_worker(what: &str, priority: i32) {
+    cores::keep_streaming_worker(what, priority);
+}
+
 /// The logical processors [`keep_off_the_frames_cores`] leaves a thread on.
 pub fn off_the_frames_cores() -> usize {
     #[cfg(windows)]

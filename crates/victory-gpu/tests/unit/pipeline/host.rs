@@ -115,9 +115,9 @@ fn a_mesh_pipeline_loads_from_the_library() {
     g.targets.NumRenderTargets = 1;
     g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
-    mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made");
+    mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name, false).expect("made");
     let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-    mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made again");
+    mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name, false).expect("made again");
     assert!(
         super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
         "the mesh pipeline was compiled again instead of loaded from the library"
@@ -254,10 +254,10 @@ fn depth_bounds_pipeline_loads_and_filters_draws() {
         &[&vs, &ps],
         &g.describe(),
     );
-    let pso = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+    let (pso, _) = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name, false)
         .expect("depth-bounds PSO made");
     let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-    graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+    graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name, false)
         .expect("depth-bounds PSO made again");
     assert!(
         super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
@@ -882,7 +882,7 @@ fn shared_root_signatures_load_from_library_and_execute_across_pso_switches() {
     let cs_other =
         HostPipeline::new(std::slice::from_ref(&cs_other_shader), None).expect("cs_other PSO");
 
-    assert_ne!(cs1.pso.as_raw(), cs2.pso.as_raw());
+    assert_ne!(cs1.pso().unwrap().as_raw(), cs2.pso().unwrap().as_raw());
     assert_eq!(
         cs1.root.as_raw(),
         cs2.root.as_raw(),
@@ -999,7 +999,7 @@ fn shared_root_signatures_load_from_library_and_execute_across_pso_switches() {
     let gfx_other = HostPipeline::new(&[vs_shader.clone(), ps_other_shader], Some(&g))
         .expect("gfx_other PSO");
 
-    assert_ne!(gfx1.pso.as_raw(), gfx2.pso.as_raw());
+    assert_ne!(gfx1.pso().unwrap().as_raw(), gfx2.pso().unwrap().as_raw());
     assert_eq!(
         gfx1.root.as_raw(),
         gfx2.root.as_raw(),
@@ -1047,7 +1047,7 @@ fn shared_root_signatures_load_from_library_and_execute_across_pso_switches() {
         HostPipeline::new(&[vs_shader.clone(), ps_samp1], Some(&g)).expect("gfx_samp1 PSO");
     let gfx_samp2 =
         HostPipeline::new(&[vs_shader.clone(), ps_samp2], Some(&g)).expect("gfx_samp2 PSO");
-    assert_ne!(gfx_samp1.pso.as_raw(), gfx_samp2.pso.as_raw());
+    assert_ne!(gfx_samp1.pso().unwrap().as_raw(), gfx_samp2.pso().unwrap().as_raw());
     assert_eq!(gfx_samp1.root.as_raw(), gfx_samp2.root.as_raw());
     assert_ne!(gfx_samp1.root.as_raw(), gfx1.root.as_raw());
 
@@ -1093,16 +1093,23 @@ fn shared_root_signatures_load_from_library_and_execute_across_pso_switches() {
         lib.unwrap().cast().unwrap()
     };
     let lib_out = make_lib(&[]);
+    let (cs1_pso, cs2_pso, gfx1_pso, gfx2_pso) = (
+        cs1.pso().unwrap(),
+        cs2.pso().unwrap(),
+        gfx1.pso().unwrap(),
+        gfx2.pso().unwrap(),
+    );
     for (n, pso) in [
-        ("cs1", &cs1.pso),
-        ("cs2", &cs2.pso),
-        ("gfx1", &gfx1.pso),
-        ("gfx2", &gfx2.pso),
+        ("cs1", &*cs1_pso),
+        ("cs2", &*cs2_pso),
+        ("gfx1", &*gfx1_pso),
+        ("gfx2", &*gfx2_pso),
     ] {
         let wide = HSTRING::from(n);
         // SAFETY: live PSOs stored under unique names.
         unsafe { lib_out.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.unwrap();
     }
+    drop((cs1_pso, cs2_pso, gfx1_pso, gfx2_pso));
     // SAFETY: plain size query and serialization into matching buffer.
     let serialized = unsafe {
         let size = lib_out.GetSerializedSize();

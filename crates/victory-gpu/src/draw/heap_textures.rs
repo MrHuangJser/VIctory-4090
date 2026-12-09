@@ -20,6 +20,12 @@ unsafe impl Sync for ParallelHeapRef<'_> {}
 pub(super) enum FreshSlotOutcome {
     Skipped,
     Away(u32, u64),
+    Same {
+        index: u32,
+        write: u64,
+        handle: u64,
+        recheck: Option<(u64, u64, u64)>,
+    },
     Ahead {
         index: u32,
         write: u64,
@@ -36,7 +42,11 @@ pub(super) fn tex_prep_workers() -> usize {
         std::env::var("VICTORY_TEX_PREP_WORKERS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(4, |n| n.clamp(1, 6))
+            // Keep background catch-up prep at 2 workers by default so CCD1
+            // stays responsive for `victory-submit` and `victory-list-*`
+            // during high-speed driving streaming bursts (4 workers saturated
+            // CCD1 and spiked `refreshes_ms` / `1% low`).
+            .map_or(2, |n| n.clamp(1, 6))
     })
 }
 
@@ -70,7 +80,7 @@ pub(super) fn prep_fresh_ahead_slot(
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let first = crate::resource::first_mip(desc);
     let len = crate::resource::placed_bytes_from(resource_desc, first).unwrap_or(1);
-    let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+    let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
     if mapped == 0 {
         return FreshSlotOutcome::Away(index, write);
     }
@@ -80,12 +90,10 @@ pub(super) fn prep_fresh_ahead_slot(
     if !crate::residency::admit_texture_pass(false) {
         return FreshSlotOutcome::Stop;
     }
-    if (crate::resource::held_only() && refs.host.texture_slot_shows_other(index, handle))
-        || refs.host.texture_slot_made_from(index, handle)
-    {
+    if refs.host.texture_slot_made_from(index, handle) {
         return FreshSlotOutcome::Fallback(index, write);
     }
-    let placed = crate::descriptor::host::placed_texture(&held);
+    let placed = timed(6, || crate::descriptor::host::placed_texture(&held));
     if crate::residency::upload_refused() {
         return FreshSlotOutcome::Stop;
     }
@@ -96,22 +104,33 @@ pub(super) fn prep_fresh_ahead_slot(
     if crate::texture::has_seed_pending(resource) {
         return FreshSlotOutcome::Fallback(index, write);
     }
-    let texture = crate::resource::host_resource(resource);
+    let texture = timed(5, || crate::resource::host_resource(resource));
     if crate::residency::upload_refused() {
         return FreshSlotOutcome::Stop;
     }
     let Some(texture) = texture else {
         return FreshSlotOutcome::Fallback(index, write);
     };
-    if !crate::texture::title_written(texture)
-        || crate::texture::is_staged(resource)
-        || crate::texture::unchanged(resource, first)
-        || !crate::pool::fresh(texture)
-    {
+    // Check cheap flags BEFORE `unchanged()` so non-fresh / staged / host-written
+    // textures never pay a full digest only to fall back to the sequential loop.
+    if !crate::texture::title_written(texture) || crate::texture::is_staged(resource) {
+        return FreshSlotOutcome::Fallback(index, write);
+    }
+    if let Some(recheck) = timed(2, || crate::texture::unchanged_with_fingerprint(resource, first)) {
+        // Complete `Same` directly here instead of returning `Fallback` (which
+        // previously forced the sequential loop to re-hash the same texture a
+        // second time, wasting 1.6-3.8 s per 5 s while driving).
+        let needs_show_after = crate::pool::fresh(texture) && !crate::texture::ahead::there(resource);
+        if needs_show_after {
+            return FreshSlotOutcome::Fallback(index, write);
+        }
+        return FreshSlotOutcome::Same { index, write, handle, recheck: Some(recheck) };
+    }
+    if !crate::pool::fresh(texture) {
         return FreshSlotOutcome::Fallback(index, write);
     }
     let _ = crate::residency::take_staging_deferred();
-    let Some(taken) = crate::texture::ahead::take(resource, first, mapped) else {
+    let Some(taken) = rest(3, || crate::texture::ahead::take(resource, first, mapped)) else {
         let _ = crate::residency::take_staging_deferred();
         if crate::residency::upload_refused() {
             return FreshSlotOutcome::Stop;
@@ -123,16 +142,16 @@ pub(super) fn prep_fresh_ahead_slot(
         Taken::New(job) => (job, true),
         Taken::Known(job) => (job, false),
     };
-    refs.host.texture_slot_show_ahead(job, index, handle);
+    rest(3, || refs.host.texture_slot_show_ahead(job, index, handle));
     let (at, staged_len) = job.staged_memory();
     let bytes = if is_new {
-        crate::texture::ahead::send(job);
-        crate::texture::unstage(resource);
+        rest(3, || crate::texture::ahead::send(job));
+        rest(6, || crate::texture::unstage(resource));
         job.staged_bytes()
     } else {
         0
     };
-    let print = crate::texture::fingerprint(at, staged_len);
+    let print = rest(2, || crate::texture::fingerprint(at, staged_len));
     FreshSlotOutcome::Ahead { index, write, bytes, recheck: (at, staged_len, print) }
 }
 
@@ -256,9 +275,10 @@ pub(super) fn run_heap_textures(
         if room {
             before(0, || host.texture_slots_waiting(frame));
         }
-        // (And what the queue knew of each, `known`: see `Tells`.)
+        // (And what the queue knew of each, `known`, plus the exact range of
+        // genuinely brand-new `fresh` slots excluding `Away` retries.)
         let due_cap = if baking { 1 << 16 } else if async_bg { 8192 } else { 4096 };
-        let (mut due, mut known, census) = before(2, || host.texture_slots_due_known(frame, due_cap));
+        let (mut due, mut known, fresh_range, census) = before(2, || host.texture_slots_due_known_fresh(frame, due_cap));
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -283,16 +303,15 @@ pub(super) fn run_heap_textures(
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
         // room, and every five seconds after it).
         State::card_accounting(heap, host, frame, room);
-        // The frames in about four seconds, between 16 and 256: how long a
-        // slot with nothing to upload waits at most for its next look. In
-        // frames alone it was 120: four minutes at the opening cutscene's
-        // half a frame per second, while the title streams by the clock.
-        // (About a second before the runtime told of the memory it maps:
-        // the looks are now only for what that does not tell.)
+        // The frames in about eight seconds, between 32 and 512: how long a
+        // slot with nothing to upload waits at most for its next polling look.
+        // Because `xmem` already wakes mapped slots via `texture_slots_remapped`,
+        // a wider ceiling cuts wasted `memory not there` polling probes by ~2-4x
+        // during high-speed open-world driving while preserving a safety fallback.
         static PASSED: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
         let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
-        let most = (4000 / took).clamp(16, 256);
+        let most = (8000 / took).clamp(32, 512);
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
@@ -320,8 +339,16 @@ pub(super) fn run_heap_textures(
         // commit exhaustion rather than soft `pressured` (`prefetch_limit` below
         // still keeps staging bytes capped under soft pressure);
         // `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
-        let fresh_due = known.iter().filter(|k| k.is_none()).count();
+        // Count ONLY genuinely never-seen `fresh` slots (excluding 16k-20k
+        // previously-unmapped `Away` open-world slots that used to falsely
+        // latch `catchup_active` on every driving frame).
+        let fresh_due = fresh_range.len();
         let catchup_active = catchup && fresh_due >= 512 && on_time >= 512 && room && !critical;
+        // High-speed driving streams 100-450 fresh road/building mips per frame
+        // (below the 512 world-entry cliff). Give the dedicated background
+        // `victory-heap-textures` worker (`async_bg`) a driving burst tier from
+        // 128 fresh slots upward without relaxing foreground frame caps.
+        let async_bg_burst = async_bg && catchup && fresh_due >= 128 && room && !critical;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -349,7 +376,7 @@ pub(super) fn run_heap_textures(
                 crate::residency::limited_host_ram(),
                 staging,
             );
-            if catchup_active && !critical && staging < (256 << 20) {
+            if (catchup_active || async_bg_burst) && !critical && staging < (256 << 20) {
                 let burst = if async_bg { 384 << 20 } else { 192 << 20 };
                 capped.max(bytes_at_most.min(burst))
             } else {
@@ -363,8 +390,13 @@ pub(super) fn run_heap_textures(
         // fresh marina/streaming backlog (`catchup_active`), slice into 100 ms
         // chunks so `texture_slots_due_known` lock overhead drops ~4x while
         // `SHADER_HEAPS.read()` still yields promptly.
-        let span = if async_bg && catchup_active {
-            std::time::Duration::from_millis(100)
+        // Dedicated background worker (`async_bg`) never blocks `victory-submit`
+        // or `victory-list-*`, so give it its own 32 ms (driving/catch-up burst)
+        // or 16 ms (calm) slice instead of sharing the foreground 8 ms
+        // `VICTORY_TEXSPK_PASS_MS` ceiling.
+        let span = if async_bg {
+            let ms = if catchup_active || async_bg_burst || fresh_due >= 64 { 32 } else { 16 };
+            std::time::Duration::from_millis(ms)
         } else {
             match texspk_pass_ms() {
                 Some(cap) if frame_pass => {
@@ -396,30 +428,31 @@ pub(super) fn run_heap_textures(
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH), rechecks: Vec::new() };
         use crate::descriptor::host::Told;
         let bg_unbounded_frame = async_bg
-            && catchup_active
+            && (catchup_active || async_bg_burst)
             && !critical
             && room
             && crate::texture::live_staging_bytes() < (256 << 20);
-        // Parallel fresh marina/world-entry catch-up: spread `CreatePlacedResource`
-        // + staging + `ahead::take` + `fingerprint` across CCD1 workers so the
-        // 35,000+ fresh marina textures drain in ~1s (including during the BLAS
-        // load screen) instead of saturating a single `BELOW_NORMAL` thread.
+        // Parallel fresh marina/world-entry and high-speed driving catch-up:
+        // spread `CreatePlacedResource` + staging + `ahead::take` + `fingerprint`
+        // across CCD1 workers so both scene loads (35k+) and driving bursts
+        // (128-500 fresh map mips/frame) drain promptly without saturating a
+        // single thread.
         let mut seq_items: Vec<((u32, u64), Option<crate::descriptor::host::Checked>)> = Vec::new();
         let use_parallel = crate::toggled!("VICTORY_PARALLEL_TEX_CATCHUP")
             && async_bg
-            && catchup_active
+            && (catchup_active || async_bg_burst)
             && !baking
             && sync.is_none()
             && room
             && crate::descriptor::host::show_after()
             && crate::texture::ahead::on()
-            && fresh_due >= 256
+            && fresh_due >= 128
             && tex_prep_workers() > 1;
         if use_parallel {
             let mut fresh_items = Vec::with_capacity(fresh_due);
             seq_items.reserve(due.len().saturating_sub(fresh_due));
-            for (item, knew) in due.into_iter().zip(known) {
-                if knew.is_none() {
+            for (pos, (item, knew)) in due.into_iter().zip(known).enumerate() {
+                if fresh_range.contains(&pos) && knew.is_none() {
                     fresh_items.push(item);
                 } else {
                     seq_items.push((item, knew));
@@ -428,7 +461,7 @@ pub(super) fn run_heap_textures(
             let refs = ParallelHeapRef { heap, host };
             let workers = tex_prep_workers();
             let mut stopped = false;
-            for chunk in fresh_items.chunks(1024) {
+            for chunk in fresh_items.chunks(512) {
                 if BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
                     served = false;
                     stopped = true;
@@ -456,7 +489,10 @@ pub(super) fn run_heap_textures(
                             std::thread::Builder::new()
                                 .name(format!("victory-tex-prep-{wi}"))
                                 .spawn_scoped(s, move || {
-                                    crate::cores::keep_off_the_frames_cores("victory-tex-prep");
+                                    crate::cores::keep_streaming_worker(
+                                        "victory-tex-prep",
+                                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                                    );
                                     let mut out = Vec::with_capacity(sub.len());
                                     for &(index, write) in sub {
                                         out.push(prep_fresh_ahead_slot(refs_ref, index, write));
@@ -478,6 +514,22 @@ pub(super) fn run_heap_textures(
                                 outcome(slot_outcome::AWAY);
                                 rest(0, || host.texture_slot_gone(index));
                                 tells.tell(index, write, Told::Later(frame, most));
+                            }
+                            FreshSlotOutcome::Same { index, write, handle, recheck } => {
+                                outcome(slot_outcome::TAKEN);
+                                HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
+                                outcome(slot_outcome::SAME);
+                                rest(0, || host.texture_slot_here(index));
+                                shown(0, || {
+                                    let _ = host.mirror(index, handle, true);
+                                });
+                                tells.tell(index, write, match recheck {
+                                    Some((at, slen, print)) => {
+                                        let (wait, looks) = first_look(at, RECHECK_FRAMES[0], 0);
+                                        Told::Recheck(frame + wait, (at, slen), print, looks, frame)
+                                    }
+                                    None => Told::Done(None),
+                                });
                             }
                             FreshSlotOutcome::Ahead { index, write, bytes, recheck: (at, len, print) } => {
                                 outcome(slot_outcome::TAKEN);
@@ -775,7 +827,7 @@ pub(super) fn run_heap_textures(
                 && !sync_bake
                 && crate::descriptor::host::show_after()
                 && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
-            if ahead_only && (!late || shows_other) {
+            if ahead_only && !late && !shows_other {
                 served = false;
                 continue;
             }
@@ -847,8 +899,12 @@ pub(super) fn run_heap_textures(
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
-            if same {
+            let same = if tabled {
+                None
+            } else {
+                timed(2, || crate::texture::unchanged_with_fingerprint(resource, first))
+            };
+            if let Some(same_fp) = same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
@@ -876,10 +932,7 @@ pub(super) fn run_heap_textures(
                     }
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
-                let memory = rest(2, || {
-                    let memory = if again.is_none() { crate::texture::title_span(resource, first) } else { None };
-                    memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
-                });
+                let memory = again.is_none().then_some(same_fp);
                 tells.tell(index, write, match memory {
                     Some((at, len, print)) => {
                         let (wait, looks) = first_look(at, again_in, looks_next);
@@ -889,9 +942,11 @@ pub(super) fn run_heap_textures(
                 });
                 continue;
             }
-            // The first upload of a texture no list has used: on a queue of
-            // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            // The first upload of a texture no list has used (including grown
+            // mip upgrades whose old lower-mip view stays shown via
+            // `kept_meanwhile`): on a queue of its own, and the slot flips as
+            // soon as the CopyQueue upload has run.
+            let ahead = if (late || shows_other) && !tabled && texture.is_some_and(crate::pool::fresh) {
                 rest(3, || {
                     crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
                 })
@@ -918,6 +973,7 @@ pub(super) fn run_heap_textures(
                 served = false;
                 continue;
             }
+            let shows_other = shows_other && ahead.is_none();
             let late = late && ahead.is_none();
             let _ = crate::residency::take_staging_deferred();
             if let Some(view) = &view
@@ -1042,14 +1098,13 @@ pub(super) fn run_heap_textures(
         let took = began.elapsed().as_nanos() as u64;
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
-        if frame_pass && texspk_pass_ms().is_some() {
+        if frame_pass && !async_bg && texspk_pass_ms().is_some() {
             PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
         }
-        // Only chain continuous background chunks during genuine large
-        // scene/marina load backlogs (`census[1] >= 512` due slots with real
-        // uploads making progress); normal gameplay runs once per frame wakeup.
-        let burst_more = catchup_active
-            && census[1] >= 512
+        // Chain continuous background chunks during genuine scene/marina loads
+        // or sustained high-speed driving fresh-texture bursts (`fresh_due >= 128`)
+        // while real uploads make progress; calm frames wake once per frame.
+        let burst_more = ((catchup_active && census[1] >= 512) || async_bg_burst)
             && uploaded_now > 0
             && (!hit_bytes || bg_unbounded_frame)
             && room

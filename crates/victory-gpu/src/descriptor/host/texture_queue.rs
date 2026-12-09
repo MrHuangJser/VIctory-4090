@@ -453,10 +453,11 @@ impl DueBuckets {
             for e in bucket {
                 let mapped = e.flags & FLAG_MAPPED != 0;
                 let again = e.flags & FLAG_CHECKED != 0;
+                let soon = e.flags & FLAG_SOON != 0;
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(e.written));
                 }
-                if e.looks > 0 || mapped {
+                if again || mapped || soon {
                     let checked_pos = if again {
                         if let Some(&checked) = checked_map.get(&e.index) {
                             let pos = due.checked.len() as u32;
@@ -469,6 +470,8 @@ impl DueBuckets {
                         NO_CHECKED
                     };
                     due.again.push((e.index, e.write, checked_pos));
+                } else if e.looks > 0 {
+                    due.away.push((e.index, e.write));
                 } else {
                     due.fresh.push((e.index, e.write));
                 }
@@ -697,7 +700,7 @@ impl TextureQueue {
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(e.written));
                 }
-                if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
+                if again || mapped || e.flags & FLAG_SOON != 0 {
                     // (Only these can wait for a look again: `recheck`
                     // leaves a look, `partly` some bytes mapped; and slots
                     // given up as streamed out go first when they come back.)
@@ -713,6 +716,8 @@ impl TextureQueue {
                         NO_CHECKED
                     };
                     due.again.push((e.index, e.write, checked_pos));
+                } else if e.looks > 0 {
+                    due.away.push((e.index, e.write));
                 } else {
                     due.fresh.push((e.index, e.write));
                 }
@@ -798,11 +803,13 @@ pub(crate) enum Told {
 }
 
 /// The slots due, taken from the queue ([`TextureQueue::collect_due_and_census`]):
-/// `(slot, write, checked_pos_or_NO_CHECKED)` of those looked at before,
-/// `(slot, write)` of the others, and the side table of [`Checked`] records.
+/// `(slot, write, checked_pos_or_NO_CHECKED)` of active rechecks/partial/remapped
+/// slots, `(slot, write)` of previously unmapped (`Away`) retries, `(slot, write)`
+/// of genuinely brand-new fresh slots, and the side table of [`Checked`] records.
 #[derive(Default)]
 pub(super) struct Due {
     pub(super) again: Vec<(u32, u64, u32)>,
+    pub(super) away: Vec<(u32, u64)>,
     pub(super) fresh: Vec<(u32, u64)>,
     pub(super) checked: Vec<Checked>,
 }
@@ -814,6 +821,7 @@ impl Due {
     pub(super) fn with_capacity(again: usize, fresh: usize, checked: usize) -> Self {
         Due {
             again: Vec::with_capacity(again),
+            away: Vec::new(),
             fresh: Vec::with_capacity(fresh),
             checked: Vec::with_capacity(checked),
         }
@@ -827,19 +835,37 @@ impl Due {
 
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
+    #[cfg(test)]
     pub(super) fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        let (order, known, _) = self.ordered_with_fresh(max);
+        (order, known)
+    }
+
+    /// Like [`Due::ordered`], also returning the exact slice range inside `order`
+    /// belonging to genuinely brand-new `fresh` slots (excluding `away` retries
+    /// whose memory was previously unmapped).
+    pub(super) fn ordered_with_fresh(
+        self,
+        max: usize,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, std::ops::Range<usize>) {
         if max == 0 {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), 0..0);
         }
-        let Due { mut again, mut fresh, checked } = self;
-        // During a scene-load backlog (`fresh.len() >= 64`, e.g. 37,000+ slots
-        // dumped at world entry), defer speculative rechecks of already-uploaded
-        // whole textures (`checked_pos != NO_CHECKED`) behind never-uploaded
-        // `fresh` textures (and streaming/remapped `again` entries). Without
-        // this, ~23,000 rechecks cut ahead of ~13,700 untextured white-model
-        // slots and consumed 64% of the texture pass budget for ~10 seconds.
+        let Due { mut again, mut away, mut fresh, checked } = self;
+        // During a scene-load or high-speed driving streaming burst
+        // (`fresh.len() >= 32`), or whenever a large backlog of speculative
+        // rechecks / unmapped open-world slots (`again + away >= 256`) would
+        // otherwise starve even a small batch of incoming map textures, defer
+        // both speculative rechecks (`checked_pos != NO_CHECKED`) AND
+        // previously-unmapped `away` retries behind genuinely new `fresh` map
+        // textures (and active partial/remapped `again` entries). Without this,
+        // 16,000-36,000 unmapped/unchanged slots cut ahead of newly streamed
+        // road/building mips whenever `fresh` dipped below 64 in a frame.
         let mut deferred_rechecks: Vec<(u32, u64, u32)> = Vec::new();
-        if fresh.len() >= 64 {
+        let mut deferred_away: Vec<(u32, u64)> = Vec::new();
+        let defer_cold = fresh.len() >= 32
+            || (!fresh.is_empty() && again.len().saturating_add(away.len()) >= 256);
+        if defer_cold {
             let mut streaming = Vec::with_capacity(again.len());
             for item in again {
                 if item.2 != NO_CHECKED {
@@ -849,6 +875,13 @@ impl Due {
                 }
             }
             again = streaming;
+            deferred_away = std::mem::take(&mut away);
+        } else if !away.is_empty() {
+            // Calm small queue: preserve original ordering of `again` + `away` before `fresh`.
+            again.reserve(away.len());
+            for (index, write) in away.drain(..) {
+                again.push((index, write, NO_CHECKED));
+            }
         }
         // By the number of the write, counted over the run.
         if again.len() > max {
@@ -856,13 +889,14 @@ impl Due {
             again.truncate(max);
         }
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-        let cap = (again.len() + fresh.len() + deferred_rechecks.len()).min(max);
+        let cap = (again.len() + fresh.len() + deferred_away.len() + deferred_rechecks.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
         for &(index, write, checked_pos) in &again {
             order.push((index, write));
             known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
         }
+        let fresh_start = order.len();
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
             let mut hot = Vec::new();
@@ -882,41 +916,52 @@ impl Due {
             }
             let need = max - order.len();
             if need > 0 && !fresh.is_empty() {
-            if fresh.len() > need {
-                // Only select the `top_n` newest and `bot_n` oldest entries
-                // instead of sorting the entire fresh backlog.
-                let top_n = need.div_ceil(2);
-                let bot_n = need / 2;
-                fresh.select_nth_unstable_by_key(top_n, |e| std::cmp::Reverse(e.1));
-                let (top, rest) = fresh.split_at_mut(top_n);
-                top.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-                if bot_n > 0 {
-                    rest.select_nth_unstable_by_key(bot_n, |e| e.1);
-                    let bot = &mut rest[..bot_n];
-                    bot.sort_unstable_by_key(|e| e.1);
-                    for i in 0..bot_n {
-                        order.push(top[i]);
-                        order.push(bot[i]);
+                if fresh.len() > need {
+                    // Only select the `top_n` newest and `bot_n` oldest entries
+                    // instead of sorting the entire fresh backlog.
+                    let top_n = need.div_ceil(2);
+                    let bot_n = need / 2;
+                    fresh.select_nth_unstable_by_key(top_n, |e| std::cmp::Reverse(e.1));
+                    let (top, rest) = fresh.split_at_mut(top_n);
+                    top.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+                    if bot_n > 0 {
+                        rest.select_nth_unstable_by_key(bot_n, |e| e.1);
+                        let bot = &mut rest[..bot_n];
+                        bot.sort_unstable_by_key(|e| e.1);
+                        for i in 0..bot_n {
+                            order.push(top[i]);
+                            order.push(bot[i]);
+                        }
+                    }
+                    if top_n > bot_n {
+                        order.push(top[bot_n]);
+                    }
+                } else {
+                    fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+                    let (mut new, mut old) = (0, fresh.len());
+                    while new < old && order.len() < max {
+                        order.push(fresh[new]);
+                        new += 1;
+                        if new < old && order.len() < max {
+                            old -= 1;
+                            order.push(fresh[old]);
+                        }
                     }
                 }
-                if top_n > bot_n {
-                    order.push(top[bot_n]);
-                }
-            } else {
-                fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-                let (mut new, mut old) = (0, fresh.len());
-                while new < old && order.len() < max {
-                    order.push(fresh[new]);
-                    new += 1;
-                    if new < old && order.len() < max {
-                        old -= 1;
-                        order.push(fresh[old]);
-                    }
-                }
-            }
             }
         }
+        let fresh_end = order.len();
         known.resize(order.len(), None);
+        let need = max - order.len();
+        if need > 0 && !deferred_away.is_empty() {
+            if deferred_away.len() > need {
+                deferred_away.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+                deferred_away.truncate(need);
+            }
+            deferred_away.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            order.extend_from_slice(&deferred_away);
+            known.resize(order.len(), None);
+        }
         let need = max - order.len();
         if need > 0 && !deferred_rechecks.is_empty() {
             if deferred_rechecks.len() > need {
@@ -929,7 +974,7 @@ impl Due {
                 known.push(Some(checked[checked_pos as usize]));
             }
         }
-        (order, known)
+        (order, known, fresh_start..fresh_end)
     }
 }
 
@@ -1100,9 +1145,8 @@ impl TextureQueue {
     /// memory came back: taken first by the next pass that has it due.
     pub(super) fn changed_soon(&mut self, index: u32, frame: u64, due: u64) {
         self.changed(index, frame, due);
-        if let Some(&pos) = self.by_slot.get(&index) {
-            self.entries[pos as usize].flags |= FLAG_SOON;
-        }
+        let write = self.writes;
+        let _ = self.update_same(index, write, |e| e.flags |= FLAG_SOON);
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload

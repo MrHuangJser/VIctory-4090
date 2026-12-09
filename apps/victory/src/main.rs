@@ -825,6 +825,10 @@ fn launch_from_config(config: Option<PathBuf>) -> Result<()> {
         .then(|| play::ensure_mnk_bindings(&home_dir))
         .flatten();
     let mut env = cfg.build_launch_env(sl.as_deref(), ffx.as_deref(), bindings.as_deref());
+    env.insert(
+        "VICTORY_LIVE_CONFIG".to_owned(),
+        path.to_string_lossy().into_owned(),
+    );
 
     let log_path = if let Some(explicit) = env.get("VICTORY_LOG_FILE").filter(|v| !v.is_empty()) {
         PathBuf::from(explicit)

@@ -28,31 +28,40 @@ impl Host {
     /// instead, ~150,000 slots were held back a 5 s line for a minute of the
     /// cutscene). Looked at twice a second.
     pub(super) fn sweep_every_ms(&self) -> u64 {
-        const PRESSED_MS: u64 = 1500;
+        const URGENT_MS: u64 = 1_500;
+        const SOFT_PRESSED_MS: u64 = 4_000;
         static EVERY: OnceLock<u64> = OnceLock::new();
         let every = *EVERY.get_or_init(|| {
             std::env::var("VICTORY_SWEEP_EVERY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000)
         });
-        if every <= PRESSED_MS {
+        if every <= URGENT_MS {
             return every;
         }
         static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        // 0 = calm (`every`), 1 = soft physical pressure (`SOFT_PRESSED_MS`), 2 = urgent VRAM/commit (`URGENT_MS`)
+        static LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
         let now = now_ms();
         if now >= LOOKED.load(Ordering::Relaxed) + 500 {
             LOOKED.store(now, Ordering::Relaxed);
             crate::residency::refresh();
-            // The card past the line textures are made up to: textures are
-            // held back for room, and it is the sweep that lets idle ones go.
-            // Asked as the texture pass asks it (`crate::resource::room`,
-            // with what is kept for render targets and buffer copies).
             let card = !crate::resource::room(self.video_memory());
-            let pressed = crate::residency::pressured() || card;
-            if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
-                tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
+            let urgent = card || crate::residency::critical_commit();
+            let soft = crate::residency::pressured();
+            let next_level = if urgent { 2 } else if soft { 1 } else { 0 };
+            if LEVEL.swap(next_level, Ordering::Relaxed) != next_level {
+                let effective = match next_level {
+                    2 => URGENT_MS,
+                    1 => SOFT_PRESSED_MS.min(every),
+                    _ => every,
+                };
+                tracing::info!(pressed = next_level > 0, urgent, every_ms = effective, "sweeps behind flights");
             }
         }
-        if PRESSED.load(Ordering::Relaxed) { PRESSED_MS } else { every }
+        match LEVEL.load(Ordering::Relaxed) {
+            2 => URGENT_MS,
+            1 => SOFT_PRESSED_MS.min(every),
+            _ => every,
+        }
     }
 }
 
@@ -1122,6 +1131,7 @@ pub fn on_gfx_reload(f: fn()) {
 
 /// Invokes the registered `F6` graphics settings reload callback, if any.
 pub fn trigger_gfx_reload() {
+    super::live_config::force_reload();
     if let Some(f) = GFX_RELOAD_HOOK.get() {
         f();
     }

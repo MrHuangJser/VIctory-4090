@@ -106,3 +106,42 @@ fn drain_waits_until_then_callbacks_have_run() {
     assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");
     assert_eq!(drain(), 0);
 }
+
+#[test]
+fn burst_in_flight_skips_trickle_coalescing_window() {
+    // Steady trickling arrivals coalesce.
+    assert!(!should_skip_coalesce(2, 128 << 10, 4, 0, 60_000));
+    // Driving streaming bursts (>= 16 in flight) launch immediately.
+    assert!(should_skip_coalesce(2, 128 << 10, 16, 0, 60_000));
+    // Startup (< 45 s), active drain waiter, or full batch also skip sleep.
+    assert!(should_skip_coalesce(1, 4 << 10, 1, 0, 10_000));
+    assert!(should_skip_coalesce(1, 4 << 10, 1, 1, 60_000));
+    assert!(should_skip_coalesce(BATCH.1, 4 << 10, 1, 0, 60_000));
+    assert!(should_skip_coalesce(1, BATCH.0, 1, 0, 60_000));
+}
+
+#[test]
+fn grown_mip_upgrade_takes_ahead_copy_queue_and_clears_grown_flag() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let Some(_host) = crate::host::host() else { return };
+    let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+    let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+    // SAFETY: memory of our own that stays for the test.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+    // SAFETY: as above.
+    unsafe { std::ptr::write_bytes(at, 0x3c, whole) };
+    let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+    crate::resource::want_level(texture, 0);
+    let copy = crate::resource::host_copy(texture).unwrap();
+    if !crate::pool::fresh(&copy.texture) {
+        return;
+    }
+    copy.grown.store(true, Relaxed);
+    let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else {
+        panic!("grown mip upgrade must be admitted to CopyQueue ahead uploads");
+    };
+    send(&job);
+    let _ = drain();
+    assert!(!copy.grown.load(Relaxed), "finish() must clear grown after CopyQueue completion");
+    assert!(there(texture));
+}

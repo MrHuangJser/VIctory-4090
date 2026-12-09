@@ -2325,6 +2325,11 @@ fn effective_bvh_idle_ms_scales_under_pressure_and_respects_explicit_override() 
     assert_eq!(effective_bvh_idle_ms(0, true, true, 3000 * MIB), (0, 1024 * MIB));
     assert_eq!(effective_bvh_idle_ms(180_000, true, true, 3000 * MIB), (180_000, 1024 * MIB));
     assert_eq!(effective_bvh_idle_ms(15_000, true, false, 500 * MIB), (15_000, 1536 * MIB));
+    // Large VRAM adapters (>= 18 GiB, e.g. 24 GiB cards) expand unpressured BVH headroom to 2 GiB.
+    const GIB: u64 = 1 << 30;
+    assert_eq!(effective_bvh_idle_ms_for_budget(300_000, false, false, 1800 * MIB, Some(21 * GIB)), (300_000, 2048 * MIB));
+    assert_eq!(effective_bvh_idle_ms_for_budget(300_000, false, false, 2100 * MIB, Some(21 * GIB)), (90_000, 2048 * MIB));
+    assert_eq!(effective_bvh_idle_ms_for_budget(300_000, false, true, 1100 * MIB, Some(21 * GIB)), (45_000, 1024 * MIB));
 }
 
 #[test]

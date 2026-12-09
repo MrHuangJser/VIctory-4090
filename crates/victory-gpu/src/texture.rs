@@ -111,6 +111,9 @@ pub(crate) static BY_MODE: [std::sync::atomic::AtomicU64; 28] = [const { std::sy
 #[derive(Default)]
 struct Last {
     hash: Option<Digest>,
+    /// Fast 48 KiB head/mid/tail fingerprint matching `hash` for sub-10 us
+    /// change rejection in [`unchanged`].
+    quick_fp: u64,
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
@@ -772,8 +775,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             at += u64::from(fa.RowPitch) * u64::from(rows) * u64::from(fa.Depth.max(1));
         }
     }
-    let Some(buffer) = host.uav_buffer(at.max(512)) else { return false };
-    list.keep(&buffer);
+    let Some(buffer) = list.between(host, at.max(512)) else { return false };
     crate::list::ensure_states(list, &[(source, COPY_SOURCE), (view, COPY_DEST)]);
     let location = |r: &ID3D12Resource, kind: D3D12_TEXTURE_COPY_TYPE, any: D3D12_TEXTURE_COPY_LOCATION_0| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
@@ -2015,8 +2017,9 @@ impl Staging {
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
-        let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
-        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) =
+            last.hash.map(|hash| (self.first, last.quick_fp, hash));
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -2234,6 +2237,7 @@ impl Staging {
                     return false;
                 }
                 last.hash = Some(hash);
+                last.quick_fp = fingerprint_slice(read);
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
@@ -2265,6 +2269,7 @@ impl Staging {
                     return size;
                 }
                 last.hash = Some(hash);
+                last.quick_fp = fingerprint_slice(tiled);
                 found_blind(last);
                 self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -2285,6 +2290,7 @@ impl Staging {
             return size;
         }
         last.hash = Some(hash);
+        last.quick_fp = fingerprint_slice(tiled);
         found_blind(last);
         self.detile(tiled);
         #[cfg(feature = "diagnostics")]
@@ -2308,6 +2314,7 @@ impl Staging {
             let hash = digest_tex(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
+                last.quick_fp = fingerprint_slice(read);
                 last.clean_blinds = 0;
                 self.detile(read);
             }
@@ -2342,6 +2349,7 @@ impl Staging {
             let hash = digest_tex(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
+                last.quick_fp = fingerprint_slice(read);
                 last.clean_blinds = 0;
                 self.detile(read);
                 changed = true;
@@ -2376,6 +2384,7 @@ impl Staging {
             }
             if got != 0 {
                 last.hash = Some(digest_tex(read));
+                last.quick_fp = fingerprint_slice(read);
                 last.clean_blinds = 0;
                 self.detile(read);
             }
@@ -2486,23 +2495,57 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     Some((at as u64, len as u64))
 }
 
+/// Pure 48 KiB head/mid/tail fingerprint over an already-readable byte slice,
+/// matching [`fingerprint`] bit-for-bit (never 0).
+pub(crate) fn fingerprint_slice(bytes: &[u8]) -> u64 {
+    const WINDOW: usize = 16 << 10;
+    let len = bytes.len();
+    let mut print = 0u128;
+    let mut mix = |slice: &[u8]| {
+        print = print.rotate_left(37) ^ digest(slice).0;
+    };
+    if len <= 3 * WINDOW {
+        mix(bytes);
+    } else {
+        mix(&bytes[..WINDOW]);
+        let mid = (len / 2) & !0xfff;
+        mix(&bytes[mid..mid + WINDOW]);
+        mix(&bytes[len - WINDOW..len]);
+    }
+    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
+    u64::from_le_bytes(first) | 1
+}
+
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
-/// (a texture streams in whole mips; the small ones lie first). Read
-/// through the kernel, so pages not there count as zeros.
+/// (a texture streams in whole mips; the small ones lie first).
+///
+/// Uses a zero-syscall direct read when the range is committed and has no
+/// soft-view holes (eliminating ~1.6 s of `ReadProcessMemory` kernel calls
+/// during scene reloads), falling back to `copy_mapped` otherwise.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     const WINDOW: usize = 16 << 10;
+    let start = at as usize;
+    let len = len as usize;
+    if len > 0
+        && let Some(_mapped) = crate::watch::title_memory_reading_of_now(start, len)
+        && committed(start as *const u8, len)
+        && crate::watch::soft_runs(start, len).is_empty()
+    {
+        // SAFETY: committed memory of `len` bytes, kept mapped while `_mapped` is held.
+        let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
+        return fingerprint_slice(bytes);
+    }
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let len = len as usize;
     let mut print = 0u128;
     READ.with(|read| {
         let mut read = read.borrow_mut();
         read.resize(3 * WINDOW, 0);
         let mut take = |from: usize, bytes: usize| {
             read[..bytes].fill(0);
-            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            crate::host::copy_mapped(read.as_mut_ptr(), (start + from) as *const u8, bytes, false);
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
         };
         if len <= 3 * WINDOW {
@@ -2546,26 +2589,28 @@ fn staged_from(resource: This) -> u32 {
 /// byte, and a texture uploaded again costs a staging buffer, a detiling and
 /// a copy more than this look.) `VICTORY_TEXTURE_SAME=0`: not asked.
 pub(crate) fn unchanged(resource: This, first: u32) -> bool {
-    let Some(copy) = crate::resource::made_copy(resource) else {
-        return false;
-    };
-    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
-        return false;
-    };
-    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
-        return false;
-    };
-    let Some(layout) = crate::resource::texture_layout(&desc) else {
-        return false;
-    };
+    unchanged_with_fingerprint(resource, first).is_some()
+}
+
+/// Like [`unchanged`], also returning `(at, span_len, quick_fp)` for the
+/// levels from `first` on so bindless `Same` recheck scheduling reuses the
+/// 48 KiB fingerprint already validated here instead of scanning title memory
+/// a second time.
+pub(crate) fn unchanged_with_fingerprint(resource: This, first: u32) -> Option<(u64, u64, u64)> {
+    let copy = crate::resource::made_copy(resource)?;
+    let (from, held_fp, held) = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let layout = crate::resource::texture_layout(&desc)?;
     let layout = &layout.planes[0].layout;
-    if from > crate::resource::read_from(layout, first).max(copy.base) {
-        return false;
+    let req_from = crate::resource::read_from(layout, first);
+    if from > req_from.max(copy.base) {
+        return None;
     }
     let size = layout.bytes_from(from) as usize;
     if size == 0 {
-        return false;
+        return None;
     }
+    let span_len = layout.bytes_from(req_from);
     let start = memory as usize;
     if let Some(_mapped) = crate::watch::title_memory_reading_of_now(start, size)
         && committed(memory, size)
@@ -2574,23 +2619,41 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         // SAFETY: committed memory of `size` bytes, and it stays committed
         // while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(memory, size) };
-        return digest_tex(tiled) == held;
+        // Quick 48 KiB head/mid/tail check rejects changed multi-MiB streaming
+        // textures in ~3 us without faulting/hashing megabytes of pages.
+        if held_fp != 0 && fingerprint_slice(tiled) != held_fp {
+            return None;
+        }
+        if digest_tex(tiled) != held {
+            return None;
+        }
+        let fp = if held_fp != 0 && span_len as usize == size {
+            held_fp
+        } else if (span_len as usize) <= size {
+            fingerprint_slice(&tiled[..span_len as usize])
+        } else {
+            fingerprint(start as u64, span_len)
+        };
+        return Some((start as u64, span_len, fp));
     }
-    with_read(size, |read| {
+    if held_fp != 0 && size > 64 << 10 && fingerprint(start as u64, size as u64) != held_fp {
+        return None;
+    }
+    let same = with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
         }
         digest_tex(read) == held
-    })
-}
-
-/// Where the levels from `first` on of a title texture are: address and
-/// bytes.
-pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
-    let (memory, desc) = crate::resource::texture_memory(resource)?;
-    let layout = crate::resource::texture_layout(&desc)?;
-    let layout = &layout.planes[0].layout;
-    Some((memory as u64, layout.bytes_from(crate::resource::read_from(layout, first))))
+    });
+    if !same {
+        return None;
+    }
+    let fp = if held_fp != 0 && span_len as usize == size {
+        held_fp
+    } else {
+        fingerprint(start as u64, span_len)
+    };
+    Some((start as u64, span_len, fp))
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {

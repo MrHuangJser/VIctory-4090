@@ -1185,3 +1185,37 @@ fn a_worker_keeps_three_spare_buffers_at_most() {
     .join()
     .expect("the worker");
 }
+
+#[test]
+fn default_io_uses_direct_on_32_gib_or_smaller_hosts_to_protect_working_set() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(Io::default_for_ram(Some(16 * GIB)), Io::Direct);
+    assert_eq!(Io::default_for_ram(Some(32 * GIB)), Io::Direct);
+    assert_eq!(Io::default_for_ram(Some(48 * GIB)), Io::Handles);
+    assert_eq!(Io::default_for_ram(Some(64 * GIB)), Io::Handles);
+    assert_eq!(Io::default_for_ram(None), Io::Handles);
+}
+
+#[test]
+fn scratch_buffers_are_sector_aligned_and_for_read_skips_redundant_rezero() {
+    std::thread::spawn(|| {
+        let mut first = Scratch::zeroed(8192);
+        assert_eq!(first.as_ptr() as usize % SCRATCH_ALIGN, 0, "Scratch must be 4 KiB-aligned for Io::Direct");
+        assert!(first.iter().all(|&b| b == 0));
+        first[0] = 0xAB;
+        first[8191] = 0xCD;
+        drop(first);
+
+        let reused = Scratch::for_read(8192);
+        assert_eq!(reused.as_ptr() as usize % SCRATCH_ALIGN, 0);
+        assert_eq!(reused[0], 0xAB, "for_read must reuse pooled buffer without redundant memset(0)");
+        assert_eq!(reused[8191], 0xCD);
+        drop(reused);
+
+        let zeroed_again = Scratch::zeroed(8192);
+        assert_eq!(zeroed_again.as_ptr() as usize % SCRATCH_ALIGN, 0);
+        assert!(zeroed_again.iter().all(|&b| b == 0), "Scratch::zeroed must clear reused bytes");
+    })
+    .join()
+    .expect("scratch test thread");
+}

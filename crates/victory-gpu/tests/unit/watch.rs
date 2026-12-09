@@ -1890,3 +1890,40 @@ fn bench_watch_guard_throughput() {
     );
     drop_views(section, &[one, two], PAIR_BYTES);
 }
+
+#[test]
+fn scoped_hot_diff_rests_only_for_diff_eligible_and_vetoes_on_non_diff_overlap() {
+    let _serial = one_view_test();
+    let block = 0x7_0000usize;
+    let start = block * BLOCK;
+    let end = start + BLOCK;
+    clear_diff_blocks(block, block + 1);
+    assert!(!block_hot_diff_eligible(block));
+
+    // Only pure `can_diff_guarded()` ownership makes a block eligible.
+    note_shadow_diff_guarded(start, end, true);
+    assert!(block_hot_diff_eligible(block));
+    assert!(alias_views_non_diff_free(&[start, start + BLOCK]));
+
+    // 2-fault hysteresis: first fault does NOT trigger hot_diff rest; rapid
+    // second fault starts the 50 ms scoped rest.
+    let prev = HOT_DIFF_IN_TEST.replace(std::time::Duration::from_millis(50));
+    let mut g = Guards::new();
+    let t0 = std::time::Instant::now();
+    g.opened_at(block, t0, None);
+    assert!(!g.rests_for_diff(block, std::time::Duration::ZERO), "single fault must re-protect immediately");
+    g.opened_at(block, t0 + std::time::Duration::from_millis(5), None);
+    assert!(g.rests_for_diff(block, std::time::Duration::ZERO), "rapid repeat fault must rest for diff_guarded");
+    assert!(!g.rests(block, std::time::Duration::ZERO), "standard non-diff rest must remain unaffected");
+    HOT_DIFF_IN_TEST.set(prev);
+
+    // Any overlapping non-diff (non-carded or changes_only) shadow vetoes immediately.
+    note_shadow_diff_guarded(start, end, false);
+    assert!(!block_hot_diff_eligible(block));
+    assert!(!alias_views_non_diff_free(&[start + BLOCK, start]));
+
+    // Clearing on remap resets both bitsets cleanly.
+    clear_diff_blocks(block, block + 1);
+    assert!(!block_hot_diff_eligible(block));
+    assert!(alias_views_non_diff_free(&[start]));
+}

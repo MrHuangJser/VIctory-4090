@@ -95,7 +95,6 @@ static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::Ato
 /// the library's file (kept whole while the library lives) and what its
 /// last save wrote.
 #[cfg(windows)]
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn kept() -> [u64; 7] {
     use std::sync::atomic::Ordering::Relaxed;
     [
@@ -107,6 +106,13 @@ pub(crate) fn kept() -> [u64; 7] {
         library::SAVED.load(Relaxed),
         library::TRIMMED_BYTES.load(Relaxed),
     ]
+}
+
+/// Lock-free `(live_resident_pso_count, library_blob_bytes)` for the F3 HUD.
+#[cfg(windows)]
+pub(crate) fn hud_pipeline_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (library::RESIDENT.load(Relaxed), library::BLOB.load(Relaxed))
 }
 
 /// The shared container for `bytes`.
@@ -1300,6 +1306,13 @@ pub(crate) mod refused;
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();
+}
+
+/// Releases idle `ID3D12PipelineState` COM objects backed by the on-disk
+/// pipeline library (`make::evict_idle_psos`); called by the host's sweep.
+#[cfg(windows)]
+pub(crate) fn evict_idle_psos() {
+    make::evict_idle_psos();
 }
 
 /// The pipeline library's part of the report when the host device is

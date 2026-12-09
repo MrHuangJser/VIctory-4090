@@ -63,6 +63,33 @@ fn trim_above_and_trim_to_preserve_warm_floor_and_evict_oldest() {
     assert_eq!(spare.bytes, 0);
 }
 
+#[test]
+fn sweep_floor_preserves_vram_spare_under_host_commit_pressure_only() {
+    // True VRAM crisis must still drain to 0.
+    assert_eq!(sweep_uav_spare_floor(true, true, false, false, true), Some(0));
+    assert_eq!(sweep_uav_spare_floor(true, true, true, true, true), Some(0));
+    // Host commit pressure with healthy VRAM retains the 4 MiB device-local floor.
+    assert_eq!(
+        sweep_uav_spare_floor(false, false, true, true, true),
+        Some(UAV_SPARE_HOST_PRESSURE_FLOOR)
+    );
+    assert_eq!(
+        sweep_uav_spare_floor(false, false, true, false, false),
+        Some(UAV_SPARE_HOST_PRESSURE_FLOOR)
+    );
+    // Mild host/VRAM pressure retains the 16 MiB warm floor.
+    assert_eq!(
+        sweep_uav_spare_floor(true, false, false, false, true),
+        Some(UAV_SPARE_WARM_FLOOR)
+    );
+    assert_eq!(
+        sweep_uav_spare_floor(false, false, true, false, true),
+        Some(UAV_SPARE_WARM_FLOOR)
+    );
+    // Unpressured steady state defers to idle-watermark window trim.
+    assert_eq!(sweep_uav_spare_floor(false, false, false, false, true), None);
+}
+
 fn spare_has(raw: usize, size: u64) -> bool {
     UAV_SPARE
         .lock()

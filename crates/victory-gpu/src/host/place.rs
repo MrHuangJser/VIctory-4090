@@ -723,6 +723,8 @@ impl HostList {
         let end = src.checked_add(len)?;
         let host = host()?;
         let alloc = (len as u64).next_multiple_of(256);
+        let narrow = narrow_place() && enhanced_barriers(host);
+        let expect_legacy = !(narrow && self.enhanced_list7().is_some());
         let (from, mut cbv_slot) = {
             let mut deferred = self.deferred();
             let mut matched = None;
@@ -740,7 +742,7 @@ impl HostList {
             }
             let from = matched?;
             let slot = match deferred.placed_cbv.as_mut() {
-                Some((buf, cap, used)) if *used + alloc <= *cap => {
+                Some((buf, cap, used, _)) if *used + alloc <= *cap => {
                     let at = *used;
                     *used += alloc;
                     Some((buf.clone(), at, true))
@@ -750,30 +752,46 @@ impl HostList {
             (from, slot)
         };
         if cbv_slot.is_none() {
-            let cap = alloc.max(64 << 10);
-            let buf = host.uav_buffer(cap)?;
+            let cap = uav_pool::uav_bucket_size(alloc);
+            let buf = uav_pool::take_uav(host, cap)?;
             name(&buf, || "placed constants on the card".into());
-            let old = {
+            let (old, unused) = {
                 let mut deferred = self.deferred();
                 match deferred.placed_cbv.as_mut() {
-                    Some((existing, existing_cap, used)) if *used + alloc <= *existing_cap => {
+                    Some((existing, existing_cap, used, _)) if *used + alloc <= *existing_cap => {
                         let at = *used;
                         *used += alloc;
                         cbv_slot = Some((existing.clone(), at, true));
-                        None
+                        (None, Some((buf, cap)))
                     }
                     _ => {
                         cbv_slot = Some((buf.clone(), 0, false));
-                        deferred.placed_cbv.replace((buf, cap, alloc)).map(|(b, _, _)| b)
+                        (deferred.placed_cbv.replace((buf, cap, alloc, expect_legacy)), None)
                     }
                 }
             };
-            if let Some(old) = old {
-                self.keep(&old);
+            if let Some((unused_buf, unused_cap)) = unused {
+                self.deferred().retired_uavs.push((unused_buf, unused_cap));
+            }
+            if let Some((old_buf, old_cap, _, old_legacy)) = old {
+                if old_legacy {
+                    // SAFETY: `self.list` is open and `old_buf` was left in
+                    // `GENERIC_READ` by legacy transitions in this recording.
+                    unsafe {
+                        crate::barstat::rb(
+                            &self.list,
+                            &[transition(
+                                &old_buf,
+                                D3D12_RESOURCE_STATE_GENERIC_READ,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            )],
+                        );
+                    }
+                }
+                self.deferred().retired_uavs.push((old_buf, old_cap));
             }
         }
         let (cbv_buf, at, was_used) = cbv_slot?;
-        let narrow = narrow_place() && enhanced_barriers(host);
         // SAFETY: `self.list` is open; `cbv_buf` is kept alive in `Deferred`
         // until reset, `from` is a live host copy covering `[src, end)`, and
         // `at..at + len` fits in `cbv_buf`.
@@ -834,6 +852,9 @@ impl HostList {
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_GENERIC_READ,
                     )]);
+                    if let Some((_, _, _, legacy)) = self.deferred().placed_cbv.as_mut() {
+                        *legacy = true;
+                    }
                 }
             } else {
                 if was_used {
@@ -926,7 +947,7 @@ impl HostList {
     }
 
     /// A buffer on the card for this recording alone.
-    pub(super) fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
+    pub(crate) fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
         let size = uav_pool::uav_bucket_size(len);
         let buffer = uav_pool::take_uav(host, size)?;
         name(&buffer, || "bytes between copies".into());

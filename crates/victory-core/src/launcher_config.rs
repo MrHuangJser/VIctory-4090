@@ -155,6 +155,8 @@ pub struct HudSettings {
     #[serde(default = "default_true")]
     pub show_memory: bool,
     #[serde(default = "default_true")]
+    pub show_engine: bool,
+    #[serde(default = "default_true")]
     pub show_cpu_cores: bool,
 }
 
@@ -169,6 +171,7 @@ impl Default for HudSettings {
             show_resolution: true,
             show_gpu: true,
             show_memory: true,
+            show_engine: true,
             show_cpu_cores: true,
         }
     }
@@ -191,6 +194,9 @@ impl HudSettings {
         }
         if self.show_memory {
             items.push("mem");
+        }
+        if self.show_engine {
+            items.push("engine");
         }
         if self.show_cpu_cores {
             items.push("cpu");
@@ -244,6 +250,10 @@ pub struct LauncherConfig {
     pub gfx_preset: String,
     pub gfx_live_reset: bool,
 
+    // Optional high-performance GPU back-buffer recording on launch (default off)
+    #[serde(default)]
+    pub record_video: bool,
+
     // Performance HUD, runtime mode & custom ENV overrides
     pub hud: HudSettings,
     pub run_mode: RunMode,
@@ -278,6 +288,7 @@ impl Default for LauncherConfig {
             rt_mode: RtMode::HwRt,
             gfx_preset: String::new(),
             gfx_live_reset: false,
+            record_video: false,
             hud: HudSettings::default(),
             run_mode: RunMode::Optimal,
             custom_env: Vec::new(),
@@ -557,6 +568,16 @@ impl LauncherConfig {
 
         let (dlss_mode, _) = self.effective_dlss_mode();
         let dlss_on = !matches!(dlss_mode.as_str(), "" | "off");
+        let fg_type = self.framegen_type.trim().to_ascii_lowercase();
+        let live_standby_disabled = self.custom_env.iter().any(|item| {
+            item.enabled
+                && item.key.trim().eq_ignore_ascii_case("VICTORY_DLSS_LIVE")
+                && item.value.trim() == "0"
+        });
+        let can_live_sl = streamline_dir.is_some()
+            && !live_standby_disabled
+            && !matches!(fg_type.as_str(), "fsr" | "fsr4");
+
         if dlss_on {
             set("VICTORY_DLSS", "1");
             set("VICTORY_DLSS_MODE", &dlss_mode);
@@ -575,9 +596,22 @@ impl LauncherConfig {
             if let Some(sl) = streamline_dir {
                 set("VICTORY_STREAMLINE_DIR", &sl.to_string_lossy());
             }
+        } else if can_live_sl {
+            // Arm Streamline DLSS in zero-cost bypassed standby so toggling DLSS
+            // ON from the launcher takes effect live in-game without restarting
+            // (opt out with `VICTORY_DLSS_LIVE=0` in custom_env).
+            let standby_mode = if self.is_series_s() || is_4k { "quality" } else { "dlaa" };
+            set("VICTORY_DLSS", "1");
+            set("VICTORY_DLSS_MODE", standby_mode);
+            set("VICTORY_DLSS_START_OFF", "1");
+            if !self.dlss_preset.trim().is_empty() {
+                set("VICTORY_DLSS_PRESET", self.dlss_preset.trim());
+            }
+            if let Some(sl) = streamline_dir {
+                set("VICTORY_STREAMLINE_DIR", &sl.to_string_lossy());
+            }
         }
 
-        let fg_type = self.framegen_type.trim().to_ascii_lowercase();
         if self.framegen_mult >= 2 {
             let mult = self.framegen_mult.clamp(2, 6).to_string();
             match fg_type.as_str() {
@@ -618,8 +652,20 @@ impl LauncherConfig {
                     }
                 }
             }
-            set("VICTORY_TEXTURE_ROOM_PERCENT", "80");
+            // Leave `VICTORY_TEXTURE_ROOM_PERCENT` unset so `victory-gpu`
+            // scales the FrameGen VRAM reserve dynamically by adapter budget
+            // (80% on <=12 GiB, 85% on 16 GiB, budget-2 GiB on >=18 GiB cards)
+            // instead of locking 24 GiB GPUs out of >4 GiB of VRAM.
             set("VICTORY_FRAMEGEN_ROOM_RESERVE", "1");
+        } else if can_live_sl {
+            // Arm Streamline Frame Generation swapchain proxy in standby (`X=0`:
+            // DLSSG_OFF, 0 generated frames) so toggling FrameGen ON/OFF in the
+            // launcher takes effect immediately on the next Present without restart.
+            set("VICTORY_FRAMEGEN", "1");
+            set("VICTORY_FRAMEGEN_X", "0");
+            if let Some(sl) = streamline_dir {
+                set("VICTORY_STREAMLINE_DIR", &sl.to_string_lossy());
+            }
         }
         if self.movie_gate {
             set("VICTORY_MOVIE_GATE", "1");
@@ -671,7 +717,7 @@ impl LauncherConfig {
         }
 
         // 5. In-game performance HUD (initial state from launcher; live `F3` hotkey toggle).
-        // `HudConfig::from_env()` defaults to off / `top-left` / `logical` / all 6 items,
+        // `HudConfig::from_env()` defaults to off / `top-left` / `logical` / all 7 items,
         // so only emit keys that differ from those defaults.
         if self.hud.enabled {
             set("VICTORY_HUD", "1");
@@ -684,9 +730,20 @@ impl LauncherConfig {
                 set("VICTORY_HUD_CPU_MODE", cpu_mode);
             }
             let csv = self.hud.items_csv();
-            if !csv.is_empty() && csv != "fps,features,res,gpu,mem,cpu" {
+            if !csv.is_empty() && csv != "fps,features,res,gpu,mem,engine,cpu" {
                 set("VICTORY_HUD_ITEMS", &csv);
             }
+        }
+
+        // 5b. Optional high-performance async GPU NVENC recording (default off).
+        if self.record_video
+            && let Ok(home) = self.effective_home_dir()
+        {
+            let videos_dir = home.join("videos");
+            set("VICTORY_GPU_RECORD", &videos_dir.to_string_lossy());
+            set("VICTORY_GPU_RECORD_CODEC", "hevc");
+            set("VICTORY_GPU_RECORD_CQ", "20");
+            set("VICTORY_GPU_RECORD_FPS", "60");
         }
 
         // 6. Runtime mode opt-outs.

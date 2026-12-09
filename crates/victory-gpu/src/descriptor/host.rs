@@ -1954,9 +1954,21 @@ impl HostHeap {
     /// the lock (the pass asked it slot by slot, under the lock each time);
     /// and the queue's counts ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
+        let (order, known, _, census) = self.texture_slots_due_known_fresh(frame, max);
+        (order, known, census)
+    }
+
+    /// Like [`Self::texture_slots_due_known`], also returning the exact range
+    /// inside `order` of genuinely brand-new `fresh` slots (excluding `Away`
+    /// retries whose memory was previously unmapped).
+    pub(crate) fn texture_slots_due_known_fresh(
+        &self,
+        frame: u64,
+        max: usize,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, std::ops::Range<usize>, [u64; 6]) {
         if max == 0 {
             let census = self.queue(super::queue_site::DUE).census(frame);
-            return (Vec::new(), Vec::new(), census);
+            return (Vec::new(), Vec::new(), 0..0, census);
         }
         let hints = self.due_hints.each_ref().map(|h| h.load(Ordering::Relaxed));
         let mut due = Due::with_capacity(hints[0], hints[1], hints[2]);
@@ -1965,11 +1977,11 @@ impl HostHeap {
             textures.collect_due_and_census(frame, &mut due)
         };
         let next_hint = |n: usize| if n == 0 { 0 } else { n.saturating_add((n >> 3).max(16)) };
-        self.due_hints[0].store(next_hint(due.again.len()), Ordering::Relaxed);
+        self.due_hints[0].store(next_hint(due.again.len() + due.away.len()), Ordering::Relaxed);
         self.due_hints[1].store(next_hint(due.fresh.len()), Ordering::Relaxed);
         self.due_hints[2].store(next_hint(due.checked.len()), Ordering::Relaxed);
-        let (order, known) = due.ordered(max);
-        (order, known, census)
+        let (order, known, fresh_range) = due.ordered_with_fresh(max);
+        (order, known, fresh_range, census)
     }
 
     /// The write of the entry the queue holds for title slot `index`, by its

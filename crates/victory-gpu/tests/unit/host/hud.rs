@@ -2,11 +2,11 @@ use super::*;
 
 #[test]
 fn hud_items_round_trip_csv() {
-    let items = HudItems::parse_csv("fps,features,res,gpu,mem,cpu");
+    let items = HudItems::parse_csv("fps,features,res,gpu,mem,engine,cpu");
     assert_eq!(items, HudItems::default());
-    assert_eq!(items.to_csv(), "fps,features,res,gpu,mem,cpu");
-    let subset = HudItems::parse_csv("fps,cpu");
-    assert!(subset.fps && subset.cpu_cores && !subset.gpu && !subset.memory);
+    assert_eq!(items.to_csv(), "fps,features,res,gpu,mem,engine,cpu");
+    let subset = HudItems::parse_csv("fps,engine,cpu");
+    assert!(subset.fps && subset.engine && subset.cpu_cores && !subset.gpu && !subset.memory);
 }
 
 #[test]
@@ -77,14 +77,24 @@ fn mini_hud_renders_32_cores_real_ram_and_cpu_time_within_compact_bounds() {
     assert!(snap.ram_resident_gb > 0.0 && snap.ram_resident_gb <= snap.ram_total_gb);
     assert!(snap.ram_sys_used_gb >= snap.ram_resident_gb);
     assert!(snap.ram_commit_limit_gb >= snap.ram_total_gb);
+    assert!(snap.low_1pct_fps > 0.0 && snap.low_1pct_fps <= snap.base_fps);
+    assert!(snap.low_1pct_ms >= snap.frame_ms);
     assert!(snap.cpu_ms > 0.0);
     assert!(snap.gpu_gap_ms >= 0.0);
     assert!(snap.xfer_up_ms > 0.0);
     assert!(snap.xfer_back_ms > 0.0);
     assert!(snap.xfer_card_ms > 0.0);
 
+    assert!(snap.shader_count > 0 && snap.shader_mb > 0.0);
+    assert!(snap.pso_count > 0 && snap.pso_lib_mb > 0.0);
+    assert!(snap.tex_pool_gb > 0.0);
+    assert!(snap.buf_mirror_gb > 0.0);
+    assert!(snap.hwrt_bvh_gb > 0.0);
+    assert_eq!(snap.frametime_history_ms.len(), 70);
+
     // 32 logical cores (16 columns x 2 rows) must keep cell_w >= 13 so all 2-digit
-    // percentages stay legible while staying compact (220 px wide, <= 225 px tall).
+    // percentages stay legible while staying compact (220 px wide, <= 280 px tall
+    // even with the frametime sparkline and engine/cache memory breakdown).
     const { assert!(CARD_W == 220) };
     const { assert!(INNER_W / 16 >= 13) };
 
@@ -98,7 +108,7 @@ fn mini_hud_renders_32_cores_real_ram_and_cpu_time_within_compact_bounds() {
         let (lw, lh) = card_logical_size(&cfg, snap.cpu_cores.len());
         assert_eq!(lw, 220);
         if mode == HudCpuMode::LogicalBars {
-            assert!(lh <= 225, "expected compact logical height <= 225, got {lh}");
+            assert!(lh <= 280, "expected compact logical height <= 280, got {lh}");
         }
         let (sw, sh, rgb) = render_hud_rgb(&cfg, &snap, hud_scale_for(2160, None));
         assert_eq!(sw, 440);
@@ -107,5 +117,41 @@ fn mini_hud_renders_32_cores_real_ram_and_cpu_time_within_compact_bounds() {
         // Non-uniform render: text/bars must paint beyond plain background + border.
         assert!(rgb.contains(&COL_CYAN));
         assert!(rgb.contains(&COL_GREEN));
+        assert!(rgb.contains(&COL_MINT));
+        assert!(rgb.contains(&COL_AMBER));
     }
+
+    // Recording badge paints red pixels when `recording = true`.
+    let mut rec_snap = snap.clone();
+    rec_snap.recording = true;
+    rec_snap.frametime_history_ms.fill(16.0);
+    let rec_cfg = HudConfig {
+        enabled: true,
+        position: HudPosition::TopLeft,
+        cpu_mode: HudCpuMode::LogicalBars,
+        items: HudItems::parse_csv("fps"),
+    };
+    let (_, _, rec_rgb) = render_hud_rgb(&rec_cfg, &rec_snap, 1);
+    assert!(rec_rgb.contains(&COL_RED), "expected red REC badge when recording is active");
+}
+
+#[test]
+fn compute_one_percent_low_tracks_slowest_one_percent_tail() {
+    assert_eq!(compute_one_percent_low(&[]), None);
+    assert_eq!(compute_one_percent_low(&[0.0, -5.0, f64::NAN]), None);
+
+    // Smooth 40 FPS (25 ms constant) -> 1% low equals 40.0 FPS (25.0 ms).
+    let smooth = vec![25.0; 200];
+    let (fps, ms) = compute_one_percent_low(&smooth).expect("valid smooth samples");
+    assert!((fps - 40.0).abs() < 1e-6);
+    assert!((ms - 25.0).abs() < 1e-6);
+
+    // 200 frames: 198 at 25 ms, 2 stutter spikes at 100 ms and 150 ms.
+    // Slowest 1% (ceil(200/100) = 2 frames) averages (100 + 150)/2 = 125 ms -> 8.0 FPS.
+    let mut spiky = vec![25.0; 198];
+    spiky.push(100.0);
+    spiky.push(150.0);
+    let (fps, ms) = compute_one_percent_low(&spiky).expect("valid spiky samples");
+    assert!((ms - 125.0).abs() < 1e-6, "got {ms}");
+    assert!((fps - 8.0).abs() < 1e-6, "got {fps}");
 }

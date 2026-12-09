@@ -3029,3 +3029,54 @@ dst.Store(i * 4, 0x11111111u * (i + 1));
         h.release(h.id(), slot, 2, true);
     }
 }
+
+#[test]
+fn away_retries_defer_behind_fresh_burst_and_do_not_inflate_fresh_range() {
+    for indexed in [false, true] {
+        let mut q = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(512)), indexed);
+        // 100 previously-unmapped `Away` slots (`looks > 0` via `later`).
+        for slot in 0..100u32 {
+            let w = q.written_returning(slot, 1, 1, false).expect("fresh write");
+            q.later(slot, w, 1, 2);
+        }
+        // 80 genuinely brand-new fresh slots (`>= 64` triggers burst deferral).
+        for slot in 200..280u32 {
+            q.written(slot, 5, 5, false);
+        }
+        let (due, _) = q.due_and_census(5);
+        assert_eq!(due.away.len(), 100, "indexed={indexed}");
+        assert_eq!(due.fresh.len(), 80, "indexed={indexed}");
+        let (order, _, fresh_range) = due.ordered_with_fresh(120);
+        // All 80 genuinely brand-new fresh slots MUST come before the 100 Away retries.
+        assert_eq!(fresh_range, 0..80, "indexed={indexed}");
+        assert!(order[fresh_range.clone()].iter().all(|&(s, _)| (200..280).contains(&s)));
+        assert!(order[80..].iter().all(|&(s, _)| s < 100));
+    }
+}
+
+#[test]
+fn large_away_backlog_defers_behind_even_small_fresh_batches_and_changed_soon_works_when_indexed() {
+    for indexed in [false, true] {
+        let mut q = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(1024)), indexed);
+        // 300 previously-unmapped `Away` slots (`>= 256` cold backlog).
+        for slot in 0..300u32 {
+            let w = q.written_returning(slot, 1, 1, false).expect("fresh write");
+            q.later(slot, w, 1, 2);
+        }
+        // Only 4 genuinely brand-new map textures arrive this frame + 1 `changed_soon` slot.
+        for slot in 500..504u32 {
+            q.written(slot, 5, 5, false);
+        }
+        q.changed_soon(600, 5, 5);
+        let (due, _) = q.due_and_census(5);
+        assert_eq!(due.again.len(), 1, "changed_soon must populate FLAG_SOON -> again (indexed={indexed})");
+        assert_eq!(due.fresh.len(), 4, "indexed={indexed}");
+        assert_eq!(due.away.len(), 300, "indexed={indexed}");
+        let (order, _, fresh_range) = due.ordered_with_fresh(32);
+        // Order: slot 600 (`FLAG_SOON`), then the 4 fresh slots, then `away` retries.
+        assert_eq!(order[0].0, 600, "indexed={indexed}");
+        assert_eq!(fresh_range, 1..5, "indexed={indexed}");
+        assert!(order[fresh_range].iter().all(|&(s, _)| (500..504).contains(&s)));
+        assert!(order[5..].iter().all(|&(s, _)| s < 300));
+    }
+}

@@ -40,6 +40,12 @@ const UAV_SPARE_MAX_ITEM: u64 = 16 << 20;
 /// steady-state command list churn does not fall back to `mapped()` stalls.
 const UAV_SPARE_WARM_FLOOR: u64 = 16 << 20;
 
+/// Small device-local VRAM floor retained under host commit pressure when VRAM
+/// itself is not critical (`UAV_SPARE` holds `D3D12_HEAP_TYPE_DEFAULT` placed
+/// buffers, not host RAM, so keeping 4 MiB avoids `CreateCommittedResource` /
+/// `mapped()` spikes during host-memory trims).
+const UAV_SPARE_HOST_PRESSURE_FLOOR: u64 = 4 << 20;
+
 static UAV_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
 
 type RetiredBatch = (u64, Vec<(ID3D12Resource, u64)>);
@@ -232,13 +238,37 @@ pub(super) fn trim_uav_spare_to(max_bytes: u64) {
     account_trimmed(trimmed);
 }
 
+/// Target byte ceiling for [`UAV_SPARE`] under current VRAM and host-memory
+/// pressure, or `None` when idle-watermark trimming applies.
+pub(super) fn sweep_uav_spare_floor(
+    vram_high: bool,
+    vram_critical: bool,
+    host_pressured: bool,
+    host_critical_commit: bool,
+    keeps_under_pressure: bool,
+) -> Option<u64> {
+    if vram_critical {
+        Some(0)
+    } else if host_critical_commit || (host_pressured && !keeps_under_pressure) {
+        Some(UAV_SPARE_HOST_PRESSURE_FLOOR)
+    } else if host_pressured || vram_high {
+        Some(UAV_SPARE_WARM_FLOOR)
+    } else {
+        None
+    }
+}
+
 /// Called when host memory is pressured (`trim_spare_chunks`).
 pub(super) fn trim_uav_spare_pressure() {
-    let floor = if crate::residency::critical_commit() || !keeps_under_pressure() {
-        0
-    } else {
-        UAV_SPARE_WARM_FLOOR
-    };
+    let (_, vram_critical) = high_vram_usage();
+    let floor = sweep_uav_spare_floor(
+        false,
+        vram_critical,
+        true,
+        crate::residency::critical_commit(),
+        keeps_under_pressure(),
+    )
+    .unwrap_or(UAV_SPARE_WARM_FLOOR);
     trim_uav_spare_to(floor);
 }
 
@@ -246,15 +276,15 @@ pub(super) fn trim_uav_spare_pressure() {
 /// and advances the 10-second idle-watermark window when `allocator_trim` is on.
 pub(super) fn sweep_uav_spare() {
     let (vram_high, vram_critical) = high_vram_usage();
-    if crate::residency::critical_commit()
-        || vram_critical
-        || (crate::residency::pressured() && !keeps_under_pressure())
-    {
-        trim_uav_spare_to(0);
-    } else if crate::residency::pressured() || vram_high {
-        trim_uav_spare_to(UAV_SPARE_WARM_FLOOR);
-    } else {
-        maybe_window_trim();
+    match sweep_uav_spare_floor(
+        vram_high,
+        vram_critical,
+        crate::residency::pressured(),
+        crate::residency::critical_commit(),
+        keeps_under_pressure(),
+    ) {
+        Some(floor) => trim_uav_spare_to(floor),
+        None => maybe_window_trim(),
     }
 }
 

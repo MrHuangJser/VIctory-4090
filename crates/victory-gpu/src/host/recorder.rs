@@ -31,8 +31,11 @@
 //!   readbacks and finalises the `.mp4` immediately.
 //! - `VICTORY_GPU_RECORD_CODEC=<hevc|h264>`: hardware NVENC codec (default
 //!   `hevc` -> `hevc_nvenc -tag:v hvc1`; `h264` -> `h264_nvenc`).
-//! - `VICTORY_GPU_RECORD_CQ=<14..34>`: NVENC constant quality (default `22`
-//!   for HEVC, `20` for H.264).
+//! - `VICTORY_GPU_RECORD_CQ=<0|14..34>`: NVENC constant quality (`0` enables
+//!   true lossless `-tune lossless -rc constqp -qp 0`; otherwise clamped to
+//!   `14..=34`, default `22` for HEVC, `20` for H.264).
+//! - `VICTORY_GPU_RECORD_LOSSLESS=1`: forces true lossless NVENC encoding
+//!   (equivalent to `VICTORY_GPU_RECORD_CQ=0`).
 //! - `VICTORY_GPU_RECORD_FPS=<15..120>`: output CFR framerate (default `60`).
 
 use std::io::Write;
@@ -52,9 +55,48 @@ use windows::core::Interface;
 
 use super::{compile, name, transition};
 
-const SLOTS: usize = 4;
+const SLOTS: usize = 6;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+
+/// True while the background NVENC/ffmpeg video pipe is actively recording.
+static RECORDING_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether direct GPU back-buffer video recording is currently active.
+pub(crate) fn is_recording() -> bool {
+    RECORDING_LIVE.load(Ordering::Relaxed)
+}
+
+/// Resolves `VICTORY_GPU_RECORD` to an `.mp4` path: when given a directory
+/// (existing folder, trailing slash, or path without a video extension),
+/// generates a unique timestamped `victory-rec-YYYYMMDD-HHMMSS-<pid>.mp4` inside it.
+fn resolve_output_path(trimmed: &str) -> PathBuf {
+    let p = PathBuf::from(trimmed);
+    let has_video_ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "mov"));
+    if has_video_ext && !p.is_dir() {
+        return p;
+    }
+    let stamp = local_timestamp_compact();
+    let pid = std::process::id();
+    p.join(format!("victory-rec-{stamp}-{pid}.mp4"))
+}
+
+fn local_timestamp_compact() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    // SAFETY: plain POD struct filled by Win32 `GetLocalTime`.
+    let st = unsafe {
+        let mut st: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut st);
+        st
+    };
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
 
 /// Compute shader that packs a swap-chain back buffer (`RGBA8`/`BGRA8`/
 /// `R10G10B10A2`/`R16G16B16A16_FLOAT`) into tightly contiguous BT.709
@@ -194,7 +236,7 @@ fn config() -> Option<&'static RecordConfig> {
         if trimmed.is_empty() {
             return None;
         }
-        let output = PathBuf::from(trimmed);
+        let output = resolve_output_path(&trimmed);
         if is_inside_repo(&output) {
             tracing::warn!(path = %output.display(), "gpu_record disabled: output path must lie outside the repository");
             return None;
@@ -208,11 +250,20 @@ fn config() -> Option<&'static RecordConfig> {
             RecordCodec::Hevc => 22,
             RecordCodec::H264 => 20,
         };
-        let cq = std::env::var("VICTORY_GPU_RECORD_CQ")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(default_cq)
-            .clamp(14, 34);
+        let lossless_env = std::env::var_os("VICTORY_GPU_RECORD_LOSSLESS")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let cq = if lossless_env {
+            0
+        } else {
+            match std::env::var("VICTORY_GPU_RECORD_CQ")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+            {
+                Some(0) => 0,
+                Some(n) => n.clamp(14, 34),
+                None => default_cq,
+            }
+        };
         let fps = std::env::var("VICTORY_GPU_RECORD_FPS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
@@ -851,52 +902,93 @@ fn ffmpeg_args_nvenc(
     .into_iter()
     .map(str::to_owned)
     .collect();
+    let lossless = cq_s == "0";
     match codec {
         RecordCodec::Hevc => {
-            args.extend(
-                [
-                    "-c:v",
-                    "hevc_nvenc",
-                    "-preset",
-                    "p4",
-                    "-rc",
-                    "vbr",
-                    "-cq",
-                    cq_s,
-                    "-b:v",
-                    "0",
-                    "-maxrate",
-                    "16M",
-                    "-bufsize",
-                    "32M",
-                    "-tag:v",
-                    "hvc1",
-                ]
-                .into_iter()
-                .map(str::to_owned),
-            );
+            if lossless {
+                args.extend(
+                    [
+                        "-c:v",
+                        "hevc_nvenc",
+                        "-preset",
+                        "p4",
+                        "-tune",
+                        "lossless",
+                        "-rc",
+                        "constqp",
+                        "-qp",
+                        "0",
+                        "-tag:v",
+                        "hvc1",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned),
+                );
+            } else {
+                args.extend(
+                    [
+                        "-c:v",
+                        "hevc_nvenc",
+                        "-preset",
+                        "p4",
+                        "-rc",
+                        "vbr",
+                        "-cq",
+                        cq_s,
+                        "-b:v",
+                        "0",
+                        "-maxrate",
+                        "16M",
+                        "-bufsize",
+                        "32M",
+                        "-tag:v",
+                        "hvc1",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned),
+                );
+            }
         }
         RecordCodec::H264 => {
-            args.extend(
-                [
-                    "-c:v",
-                    "h264_nvenc",
-                    "-preset",
-                    "p4",
-                    "-rc",
-                    "vbr",
-                    "-cq",
-                    cq_s,
-                    "-b:v",
-                    "0",
-                    "-maxrate",
-                    "14M",
-                    "-bufsize",
-                    "28M",
-                ]
-                .into_iter()
-                .map(str::to_owned),
-            );
+            if lossless {
+                args.extend(
+                    [
+                        "-c:v",
+                        "h264_nvenc",
+                        "-preset",
+                        "p4",
+                        "-tune",
+                        "lossless",
+                        "-rc",
+                        "constqp",
+                        "-qp",
+                        "0",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned),
+                );
+            } else {
+                args.extend(
+                    [
+                        "-c:v",
+                        "h264_nvenc",
+                        "-preset",
+                        "p4",
+                        "-rc",
+                        "vbr",
+                        "-cq",
+                        cq_s,
+                        "-b:v",
+                        "0",
+                        "-maxrate",
+                        "14M",
+                        "-bufsize",
+                        "28M",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned),
+                );
+            }
         }
     }
     args.extend(["-movflags", "+faststart", out_s].into_iter().map(str::to_owned));
@@ -925,7 +1017,7 @@ fn spawn_ffmpeg(
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .ok()?;
         crate::cores::pin_child_process_off_title(child.as_raw_handle(), "ffmpeg");
@@ -949,6 +1041,7 @@ fn spawn_ffmpeg(
             path = %output.display(),
             "gpu_record: encoder started"
         );
+        RECORDING_LIVE.store(true, Ordering::Relaxed);
         return Some(pipe);
     }
 
@@ -990,6 +1083,7 @@ fn spawn_ffmpeg(
     .collect();
     let pipe = try_spawn(&sw_args);
     if pipe.is_some() {
+        RECORDING_LIVE.store(true, Ordering::Relaxed);
         tracing::info!(
             width,
             height,
@@ -1008,6 +1102,7 @@ fn spawn_ffmpeg(
 
 fn close_ffmpeg(pipe: &mut Option<FfmpegPipe>) {
     if let Some(mut p) = pipe.take() {
+        RECORDING_LIVE.store(false, Ordering::Relaxed);
         let _ = p.stdin.flush();
         drop(p.stdin);
         let _ = p.child.wait();
@@ -1026,10 +1121,10 @@ fn encoder_thread(
     fps: u32,
     dropped: Arc<AtomicU64>,
 ) {
-    // Isolate `victory-record` across the whole non-title worker CCD at
-    // `BELOW_NORMAL` priority so pipe I/O and fence waits never steal CCD0
-    // V-Cache cycles from the title or `victory-submit`.
-    crate::cores::keep_low_priority_off_title("victory-record");
+    // Isolate `victory-record` across the whole non-title worker CCD at normal
+    // priority so pipe I/O never steals CCD0 V-Cache cycles from the title or
+    // `victory-submit`, yet also never starves behind saturated CCD1 workers.
+    crate::cores::keep_off_the_frames_cores("victory-record");
     // SAFETY: creating a private auto-reset Win32 event owned by this thread.
     let event: HANDLE = unsafe { CreateEventW(None, false, false, None).unwrap_or_default() };
     let mut pipe: Option<FfmpegPipe> = None;

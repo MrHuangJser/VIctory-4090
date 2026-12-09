@@ -1231,12 +1231,55 @@ static LAST_UPSCALE: std::sync::Mutex<Option<(u32, [u32; 2], [u32; 2], u32, std:
 /// What DLSS upscaled in the last two seconds: the mode's name, the scene's
 /// size, the output's and the preset's letter (`None` for the default).
 pub(crate) fn upscaled_lately() -> Option<(&'static str, [u32; 2], [u32; 2], Option<char>)> {
+    if !dlss_live_enabled() {
+        return None;
+    }
     let last = *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner());
     let (mode, render, output, preset, at) = last?;
     (at.elapsed() < std::time::Duration::from_secs(2)).then(|| {
         let letter = (preset > 0 && preset <= 26).then(|| char::from(b'A' + (preset - 1) as u8));
         (plan::sl_mode_name(mode), render, output, letter)
     })
+}
+
+/// Live DLSS enable state: `u8::MAX` = startup default (`!VICTORY_DLSS_START_OFF`),
+/// `0` = bypassed/off, `1` = active.
+static DLSS_LIVE_WANTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+/// Live DLSS mode override (`u32::MAX` = auto/startup).
+static DLSS_MODE_LIVE: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Live DLSS preset override (`u32::MAX` = startup preset).
+static DLSS_PRESET_LIVE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn dlss_start_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_DLSS_START_OFF").is_some_and(|v| v == "1"))
+}
+
+/// Returns whether DLSS Super Resolution is currently enabled (respecting live
+/// launcher toggles).
+pub(crate) fn dlss_live_enabled() -> bool {
+    match DLSS_LIVE_WANTED.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => dlss_start_enabled(),
+    }
+}
+
+/// Dynamically toggles DLSS Super Resolution ON/OFF and updates its target mode
+/// and preset at runtime (takes effect on the very next upscaling dispatch).
+pub(crate) fn set_dlss_live(enabled: bool, mode: Option<Mode>, preset: Option<u32>) {
+    DLSS_LIVE_WANTED.store(u8::from(enabled), Relaxed);
+    DLSS_MODE_LIVE.store(mode.map_or(u32::MAX, Mode::sl_mode), Relaxed);
+    DLSS_PRESET_LIVE.store(preset.unwrap_or(u32::MAX), Relaxed);
+    if !enabled {
+        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    tracing::info!(
+        enabled,
+        mode = mode.map_or("auto", Mode::name),
+        preset = preset.map_or("keep", plan::preset_name),
+        "DLSS: live configuration updated"
+    );
 }
 
 pub fn upscaling() -> bool {
@@ -1935,6 +1978,174 @@ pub(crate) fn submitted(id: u64, camera: Option<fsr::camera::Recording>) {
     }
 }
 
+/// Bilinear compute blit used when DLSS is dynamically toggled OFF mid-game
+/// while `camera.render != camera.output` (e.g., booted in Quality 67% and
+/// toggled OFF live). When `render == output` with matching formats, `CopyResource`
+/// runs directly with zero shader overhead.
+pub(crate) const DLSS_BYPASS_BLIT_HLSL: &str = r#"
+#define RS "RootFlags(0), RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Params : register(b0) {
+    uint out_w;
+    uint out_h;
+    float inv_w;
+    float inv_h;
+};
+Texture2D<float4> src : register(t0);
+RWTexture2D<float4> dst : register(u0);
+SamplerState lin : register(s0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= out_w || id.y >= out_h) return;
+    float2 uv = (float2(id.xy) + 0.5) * float2(inv_w, inv_h);
+    dst[id.xy] = src.SampleLevel(lin, uv, 0);
+}
+"#;
+
+struct BypassBlit {
+    device_raw: usize,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    heap: ID3D12DescriptorHeap,
+    stride: u32,
+    turn: AtomicU32,
+}
+
+// SAFETY: D3D12 immutable pipeline/root/heap handles are free-threaded; descriptor
+// slots are indexed atomically over a 32-frame ring.
+unsafe impl Send for BypassBlit {}
+unsafe impl Sync for BypassBlit {}
+
+static BYPASS_BLIT: Mutex<Option<BypassBlit>> = Mutex::new(None);
+
+fn bypass_dlss_pass(
+    host: &crate::host::HostList,
+    colour: &(ID3D12Resource, u32),
+    output: &(ID3D12Resource, u32),
+    render: [u32; 2],
+    out_size: [u32; 2],
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    // SAFETY: live D3D12 textures and open command list.
+    let (in_desc, out_desc) = unsafe { (colour.0.GetDesc(), output.0.GetDesc()) };
+    if render == out_size && in_desc.Format == out_desc.Format {
+        let in_state = D3D12_RESOURCE_STATES(colour.1 as i32);
+        let out_state = D3D12_RESOURCE_STATES(output.1 as i32);
+        let mut pre = Vec::with_capacity(2);
+        if in_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            pre.push(crate::host::transition(&colour.0, in_state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        }
+        if out_state != D3D12_RESOURCE_STATE_COPY_DEST {
+            pre.push(crate::host::transition(&output.0, out_state, D3D12_RESOURCE_STATE_COPY_DEST));
+        }
+        // SAFETY: open command list and valid resource barriers/copy.
+        unsafe {
+            if !pre.is_empty() {
+                crate::barstat::rb(&host.list, &pre);
+            }
+            host.list.CopyResource(&output.0, &colour.0);
+            let mut post = Vec::with_capacity(2);
+            if in_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                post.push(crate::host::transition(&colour.0, D3D12_RESOURCE_STATE_COPY_SOURCE, in_state));
+            }
+            if out_state != D3D12_RESOURCE_STATE_COPY_DEST {
+                post.push(crate::host::transition(&output.0, D3D12_RESOURCE_STATE_COPY_DEST, out_state));
+            }
+            if !post.is_empty() {
+                crate::barstat::rb(&host.list, &post);
+            }
+        }
+        return true;
+    }
+
+    // Scaled or cross-format path: bilinear compute shader directly into UAV `output`.
+    let Some(h) = crate::host::host() else {
+        return false;
+    };
+    let dev_raw = h.device.as_raw() as usize;
+    let mut guard = BYPASS_BLIT.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_none_or(|b| b.device_raw != dev_raw) {
+        let Ok(code) = crate::host::compile(DLSS_BYPASS_BLIT_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1")) else {
+            return false;
+        };
+        // SAFETY: creating an immutable root signature, compute PSO, and 64-slot ring heap on the live device.
+        let built = unsafe {
+            let root: ID3D12RootSignature = match h.device.CreateRootSignature(0, &code) {
+                Ok(r) => r,
+                Err(_) => return false,
+            };
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = match h.device.CreateComputePipelineState(&pso_desc) {
+                Ok(p) => p,
+                Err(_) => return false,
+            };
+            let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 64,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            };
+            let heap: ID3D12DescriptorHeap = match h.device.CreateDescriptorHeap(&heap_desc) {
+                Ok(hp) => hp,
+                Err(_) => return false,
+            };
+            let stride = h.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            BypassBlit { device_raw: dev_raw, root, pso, heap, stride, turn: AtomicU32::new(0) }
+        };
+        *guard = Some(built);
+    }
+    let Some(blit) = guard.as_ref() else {
+        return false;
+    };
+    let slot = (blit.turn.fetch_add(1, Relaxed) % 32) * 2;
+    let params: [u32; 4] = [
+        out_size[0],
+        out_size[1],
+        (1.0f32 / out_size[0].max(1) as f32).to_bits(),
+        (1.0f32 / out_size[1].max(1) as f32).to_bits(),
+    ];
+    // SAFETY: live device, shader-visible descriptor ring slot, open command list, and SRV/UAV textures.
+    unsafe {
+        let mut cpu_srv = blit.heap.GetCPUDescriptorHandleForHeapStart();
+        cpu_srv.ptr += (slot * blit.stride) as usize;
+        let mut cpu_uav = cpu_srv;
+        cpu_uav.ptr += blit.stride as usize;
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: in_desc.Format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: out_desc.Format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV::default(),
+            },
+        };
+        h.device.CreateShaderResourceView(&colour.0, Some(&srv_desc), cpu_srv);
+        h.device.CreateUnorderedAccessView(&output.0, None, Some(&uav_desc), cpu_uav);
+        let mut gpu = blit.heap.GetGPUDescriptorHandleForHeapStart();
+        gpu.ptr += u64::from(slot * blit.stride);
+        host.list.SetDescriptorHeaps(&[Some(blit.heap.clone())]);
+        host.list.SetComputeRootSignature(&blit.root);
+        host.list.SetPipelineState(&blit.pso);
+        host.list.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+        host.list.SetComputeRootDescriptorTable(1, gpu);
+        host.list.Dispatch(out_size[0].div_ceil(8), out_size[1].div_ceil(8), 1);
+    }
+    true
+}
+
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
 /// title's list is now). Whether it recorded anything.
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
@@ -1945,6 +2156,31 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
         false
     };
+    if !dlss_live_enabled() {
+        let mut pair: [Option<(ID3D12Resource, u32)>; 2] = [None, None];
+        for (slot_idx, i) in [COLOUR, OUTPUT].into_iter().enumerate() {
+            let (resource, state) = up.resources[i];
+            if resource.is_null() {
+                return fail("DLSS bypass missing colour or output");
+            }
+            if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
+                return fail("DLSS bypass input could not be prepared");
+            }
+            let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
+            let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted) else {
+                return fail("DLSS bypass texture has no host copy");
+            };
+            pair[slot_idx] = Some((texture, legal));
+        }
+        let [Some(colour), Some(output)] = pair else {
+            return false;
+        };
+        if !bypass_dlss_pass(host, &colour, &output, camera.render, camera.output) {
+            return fail("DLSS bypass blit failed");
+        }
+        crate::external::output_written(up.resources[OUTPUT].0);
+        return true;
+    }
     // The inputs as a compute shader's would be (aliased views, uploads of
     // title-written textures, depth twins), then in the states DLSS is told.
     let used = |i: usize| {
@@ -2106,11 +2342,13 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         spent(T_UPSCALE_LOCK, began);
     }
     let output = camera.output;
+    let live_preset = DLSS_PRESET_LIVE.load(Relaxed);
+    let asked_preset = if live_preset != u32::MAX { live_preset } else { plan.asked.preset };
     let answered = |calls: &mut Calls, mode: u32| -> Option<[[u32; 2]; 3]> {
         if let Some(&(_, _, sizes)) = calls.optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
             return sizes;
         }
-        let options = abi::DlssOptions::new(mode, output, plan::resolve(plan.asked.preset, mode));
+        let options = abi::DlssOptions::new(mode, output, plan::resolve(asked_preset, mode));
         let mut settings = abi::DlssOptimalSettings::default();
         // SAFETY: filled options and a structure to fill.
         let code = unsafe { optimal_of(&options, &mut settings) };
@@ -2157,10 +2395,27 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         }
         Some(opt)
     };
+    let live_mode = DLSS_MODE_LIVE.load(Relaxed);
+    let selected = selected.or_else(|| (live_mode != u32::MAX).then_some(live_mode));
     let modes = selected.as_ref().map_or(plan::MODES.as_slice(), std::slice::from_ref);
-    let sizes: Vec<(u32, Option<[u32; 2]>)> = modes.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
+    let mut sizes: Vec<(u32, Option<[u32; 2]>)> = modes.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
+    let picked = {
+        let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
+        plan::pick_mode(camera.render, output, optimal_of_mode)
+    };
+    let mode = match picked {
+        Some(m) => Some(m),
+        None if selected.is_some() => {
+            // Live-switched DLSS mode cannot accept the boot render resolution;
+            // fall back cleanly to any compatible DLSS mode so the screen never blacks out.
+            sizes = plan::MODES.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
+            let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
+            plan::pick_mode(camera.render, output, optimal_of_mode)
+        }
+        None => None,
+    };
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
-    let Some(mode) = plan::pick_mode(camera.render, output, optimal_of_mode) else {
+    let Some(mode) = mode else {
         // Said once, with what would work: the line below repeats every frame and names
         // neither the cause nor the way out.
         if let Some(fixed) = plan::one_size_for_all(&sizes) {
@@ -2178,7 +2433,8 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         }
         return Err(format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render));
     };
-    let mut options = abi::DlssOptions::new(mode, output, plan::resolve(plan.asked.preset, mode));
+    let resolved_preset = plan::resolve(asked_preset, mode);
+    let mut options = abi::DlssOptions::new(mode, output, resolved_preset);
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
@@ -2190,7 +2446,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
-    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
+    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, resolved_preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
@@ -2894,7 +3150,14 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                 );
             }
             let before = Stuck { count: FG_STUCK.load(Relaxed), tries: FG_TRIES.load(Relaxed) };
-            let (after, rearm) = stuck_step(before, calls.framegen_times, state.num_frames_actually_presented, rearm_after());
+            // DLSS Frame Generation intentionally pauses to 1x when the game
+            // window does not hold OS foreground focus: avoid burning through
+            // `REARM_TRIES` or spamming `slDLSSGSetOptions` while unfocused.
+            let (after, rearm) = if foreground_belongs_to_us() {
+                stuck_step(before, calls.framegen_times, state.num_frames_actually_presented, rearm_after())
+            } else {
+                (Stuck { count: 0, ..before }, false)
+            };
             FG_STUCK.store(after.count, Relaxed);
             FG_TRIES.store(after.tries, Relaxed);
             if after.tries == REARM_TRIES && before.tries < REARM_TRIES {
@@ -2954,6 +3217,22 @@ struct Stuck {
 fn rearm_after() -> u32 {
     static AFTER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *AFTER.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_REARM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(90))
+}
+
+/// Whether the current OS foreground window belongs to this process.
+fn foreground_belongs_to_us() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: Win32 window/process queries with valid out-pointer.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid == GetCurrentProcessId()
+    }
 }
 
 /// One present for the watch: what it was, the frames asked for each rendered one (0 off),

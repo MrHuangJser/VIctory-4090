@@ -1435,6 +1435,33 @@ fn select_red_zone_lru<K: Copy>(candidates: &mut [(u64, u64, K)], budget_bytes: 
     picked
 }
 
+pub(crate) fn file_cpu_hud_bytes() -> (u64, u64) {
+    file_cpu::hud_bytes()
+}
+
+/// Effective idle timeout and Red-zone LRU eviction eligibility for card-local
+/// VRAM `LOOSE` buffer windows (`s.card.is_some()`).
+///
+/// When GPU VRAM has free room and OS commit is not critical (`!card_pressured`),
+/// soft host physical-RAM pressure (`MemoryZone::Red` on 32 GiB PCs) must NOT
+/// evict active VRAM buffer windows after 1.5 s: their CPU mirrors are already
+/// capped in sparse `file_cpu`, so evicting VRAM buffers frees almost zero host
+/// RAM while triggering 250-514 MiB/s GPU re-allocation & re-upload stalls.
+pub(crate) fn card_window_evict_policy(
+    zone: crate::host::MemoryZone,
+    idle_ms: u64,
+    card_ms: u64,
+    card_pressured: bool,
+) -> (u64, bool) {
+    if card_pressured {
+        let ms = if card_ms > 0 { idle_ms.min(card_ms) } else { idle_ms };
+        (ms, zone == crate::host::MemoryZone::Red)
+    } else {
+        let ms = if card_ms > 0 { card_ms } else { idle_ms.max(15_000) };
+        (ms, false)
+    }
+}
+
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called on `victory-sweep` (or before submission if fallback).
 pub(crate) fn let_go_idle() {
@@ -1445,8 +1472,12 @@ pub(crate) fn let_go_idle() {
     report_bar_heaps();
     let (zone, idle_ms) = crate::host::ram_watermark();
     let active_pressure = crate::residency::pressured() || zone != crate::host::MemoryZone::Green;
-    trim_bar_heaps(active_pressure);
-    trim_exact_pool(active_pressure);
+    let card_pressured = !crate::resource::room_lately() || crate::residency::critical_commit();
+    // GPU-side BAR/EXACT slab pools live in VRAM/shared-BAR: only flush them
+    // aggressively when VRAM is tight or commit is critical, not every second
+    // under normal 32 GiB driving.
+    trim_bar_heaps(card_pressured);
+    trim_exact_pool(card_pressured);
     let snap_cap = match zone {
         crate::host::MemoryZone::Red => 8 << 20,
         crate::host::MemoryZone::Yellow => 16 << 20,
@@ -1454,10 +1485,22 @@ pub(crate) fn let_go_idle() {
     };
     trim_snapshot_pool(snap_cap);
     if active_pressure {
-        trim_loose_spares();
+        if card_pressured {
+            trim_loose_spares();
+        }
+        if CardCpu::file_enabled() {
+            let cap = if zone == crate::host::MemoryZone::Red {
+                512 << 20
+            } else {
+                1536 << 20
+            };
+            file_cpu::trim_to(cap);
+        }
     }
     let gone: Vec<Arc<Shadow>> = {
         let card_ms = card_windows_idle_ms();
+        let (card_idle_ms, card_red_lru) =
+            card_window_evict_policy(zone, idle_ms, card_ms, card_pressured);
         // Classify the first condition that prevents eviction. Use the existing checks in
         // order so the census adds no COM reference queries or reads of GPU memory.
         let report = crate::asked_for!("VICTORY_WINDOW_SWEEP_STATS");
@@ -1480,7 +1523,8 @@ pub(crate) fn let_go_idle() {
             let mut age_bytes = 0u64;
             for (&key, s) in map.iter() {
                 let used = s.used.load(Ordering::Relaxed);
-                let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+                let is_card = s.card.is_some();
+                let ms = if is_card { card_idle_ms } else { idle_ms };
                 if crate::host::long_ago(used, ms, IDLE_FRAMES) {
                     if evictable(s) {
                         maybe.push(key);
@@ -1494,7 +1538,12 @@ pub(crate) fn let_go_idle() {
                         }
                     }
                 } else {
-                    if zone == crate::host::MemoryZone::Red
+                    let red_eligible = if is_card {
+                        card_red_lru
+                    } else {
+                        zone == crate::host::MemoryZone::Red
+                    };
+                    if red_eligible
                         && crate::host::long_ago(used, RED_ZONE_MIN_AGE_MS, IDLE_FRAMES)
                         && evictable(s)
                     {
@@ -1533,7 +1582,7 @@ pub(crate) fn let_go_idle() {
             let mut evicted_bytes = 0u64;
             for key in maybe_evict {
                 let Some(s) = map.get(&key) else { continue };
-                let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+                let ms = if s.card.is_some() { card_idle_ms } else { idle_ms };
                 if crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES) && evictable(s) {
                     evicted_bytes = evicted_bytes.saturating_add(s.len);
                     idle.push(key);
@@ -1546,8 +1595,11 @@ pub(crate) fn let_go_idle() {
                         .into_iter()
                         .filter_map(|(_, _, key)| {
                             let s = map.get(&key)?;
+                            let red_eligible = if s.card.is_some() { card_red_lru } else { true };
                             let used = s.used.load(Ordering::Relaxed);
-                            (crate::host::long_ago(used, RED_ZONE_MIN_AGE_MS, IDLE_FRAMES) && evictable(s))
+                            (red_eligible
+                                && crate::host::long_ago(used, RED_ZONE_MIN_AGE_MS, IDLE_FRAMES)
+                                && evictable(s))
                                 .then_some((used, s.len, key))
                         })
                         .collect();
@@ -1557,7 +1609,7 @@ pub(crate) fn let_go_idle() {
             if report {
                 let mut bytes = [0u64; 4];
                 for (&key, s) in map.iter() {
-                    let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+                    let ms = if s.card.is_some() { card_idle_ms } else { idle_ms };
                     if !crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES) {
                         bytes[usize::from(Arc::strong_count(s) == 1)] += s.len;
                     } else if idle.contains(&key) {
@@ -1585,7 +1637,7 @@ pub(crate) fn let_go_idle() {
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
-        recycle_loose_windows(gone, active_pressure);
+        recycle_loose_windows(gone, card_pressured);
     }
 }
 
@@ -3097,6 +3149,9 @@ impl Shadow {
         }
         let base = start / PAGE;
         let prev = self.watched.load(Ordering::Relaxed);
+        if prev == GUARDED {
+            crate::watch::note_shadow_diff_guarded(from, to, self.can_diff_guarded());
+        }
         for (g_from, g_to) in gaps {
             let epoch = if prev == NOT_WATCHED {
                 None
@@ -3115,6 +3170,9 @@ impl Shadow {
             let next = if prev == GUARDED || was_guarded { GUARDED } else { 1 };
             if next != prev {
                 self.watched.store(next, Ordering::Relaxed);
+                if next == GUARDED {
+                    crate::watch::note_shadow_diff_guarded(g_from, g_to, self.can_diff_guarded());
+                }
             }
             // Lock-free read-only scan of `self.copied` + `self.ranged` (matching
             // `copy_stale_lockfree`, safe because `self.copied` uses Acquire
@@ -3371,6 +3429,9 @@ impl Shadow {
             REF_PROF[0].fetch_add(1, Ordering::Relaxed);
         }
         let prev = self.watched.load(Ordering::Relaxed);
+        if prev == GUARDED {
+            crate::watch::note_shadow_diff_guarded(from, to, self.can_diff_guarded());
+        }
         if prev != NOT_WATCHED {
             let t0 = prof.then(std::time::Instant::now);
             let fast = crate::watch::lockfree_known_epoch(ahead, from, to);
@@ -3381,6 +3442,9 @@ impl Shadow {
                 let next = if prev == GUARDED || was_guarded { GUARDED } else { 1 };
                 if next != prev {
                     self.watched.store(next, Ordering::Relaxed);
+                    if next == GUARDED {
+                        crate::watch::note_shadow_diff_guarded(from, to, self.can_diff_guarded());
+                    }
                 }
                 let t1 = prof.then(std::time::Instant::now);
                 let copied = self.copy_stale_lockfree(from, to, now);
@@ -3403,6 +3467,9 @@ impl Shadow {
                 let next = if prev == GUARDED || was_guarded { GUARDED } else { 1 };
                 if next != prev {
                     self.watched.store(next, Ordering::Relaxed);
+                    if next == GUARDED {
+                        crate::watch::note_shadow_diff_guarded(from, to, self.can_diff_guarded());
+                    }
                 }
                 let t1 = prof.then(std::time::Instant::now);
                 let copied = self.copy_stale_lockfree(from, to, now);

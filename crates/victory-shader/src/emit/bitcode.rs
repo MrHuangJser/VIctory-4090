@@ -432,6 +432,272 @@ impl Module {
         }
     }
 
+    /// Whether an `image_store` channel operand `v` (`f32`, possibly bitcast
+    /// from an `i32` register) should be passed through `Lower::scrub_nan`
+    /// under `VICTORY_NAN_SCRUB=1`.
+    ///
+    /// Console compute shaders write both float render textures and raw 32-bit
+    /// integer UAVs (notably `R9G9B9E5_SHAREDEXP` radiance packed via
+    /// `v_or3_b32` into `R32_UINT` UAVs, plus integer indices/masks/sentinels)
+    /// through `image_store dmask:0xf`. Scrubbing `|bits| >= 0x7F80_0000` on
+    /// bit-packed `R9G9B9E5` zeroes every texel with `E5 == 15, B9 >= 480`
+    /// (`B in [0.9375, 1.0)`) or `E5 == 31, B9 >= 480`, causing diagonal black
+    /// bands across skies/clouds and spreading black ink blotches with bright
+    /// Catmull-Rom halos in native TAA (`DLSS=off`).
+    ///
+    /// Returns `false` for proven integer/bit-packed values, compile-time
+    /// constants, and pure pass-through texture/cbuffer loads, while keeping
+    /// `true` for all computed floats, sampled/gathered floats, and opaque
+    /// buffer/LDS/loop-phi values.
+    pub(crate) fn should_scrub_image_store(&self, v: V) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Kind {
+            Float,
+            IntBits,
+            Neutral,
+            Opaque,
+        }
+        fn classify(
+            m: &Module,
+            v: V,
+            depth: u32,
+            visiting: &mut [u32; 16],
+            n_visiting: usize,
+        ) -> Kind {
+            match v {
+                V::Const(_) => return Kind::Neutral,
+                V::Global(_) | V::Func(_) => return Kind::IntBits,
+                V::Inst(_) => {}
+            }
+            let V::Inst(i) = v else { unreachable!() };
+            let Some(depth) = depth.checked_sub(1) else {
+                return Kind::Opaque;
+            };
+            let inst = &m.insts[i as usize];
+            match &inst.op {
+                Op::Cast(Cast::Bitcast, x) => classify(m, *x, depth, visiting, n_visiting),
+                Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Kind::Float,
+                Op::Cast(
+                    Cast::FpToUi | Cast::FpToSi | Cast::Trunc | Cast::ZExt | Cast::SExt,
+                    _,
+                ) => Kind::IntBits,
+                Op::Cmp(..) => Kind::IntBits,
+                Op::Bin(op, a, b) => {
+                    if matches!(m.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Double) {
+                        return Kind::Float;
+                    }
+                    // Preserve sign-bit / abs-bit float manipulations (`& 0x7FFF_FFFF`,
+                    // `^ 0x8000_0000`, `| 0x8000_0000`) by delegating to the non-mask
+                    // operand; every other integer arithmetic or bitwise op produces
+                    // raw integer / packed bits.
+                    let sign_mask = |x: V| -> Option<u32> {
+                        let (bits, k) = m.int_k(x)?;
+                        (bits == 32).then_some(k as u32)
+                    };
+                    let passthrough = |mask_ok: fn(u32) -> bool| -> Option<V> {
+                        if sign_mask(*a).is_some_and(mask_ok) {
+                            Some(*b)
+                        } else if sign_mask(*b).is_some_and(mask_ok) {
+                            Some(*a)
+                        } else {
+                            None
+                        }
+                    };
+                    let forwarded = match op {
+                        Bin::And => passthrough(|k| k == 0x7FFF_FFFF || k == 0xFFFF_FFFF),
+                        Bin::Xor | Bin::Or => passthrough(|k| k == 0x8000_0000),
+                        _ => None,
+                    };
+                    match forwarded {
+                        Some(other) => classify(m, other, depth, visiting, n_visiting),
+                        None => Kind::IntBits,
+                    }
+                }
+                Op::Select(_, a, b) => {
+                    let ka = classify(m, *a, depth, visiting, n_visiting);
+                    let kb = classify(m, *b, depth, visiting, n_visiting);
+                    match (ka, kb) {
+                        (Kind::IntBits, _) | (_, Kind::IntBits) => Kind::IntBits,
+                        (Kind::Float, _) | (_, Kind::Float) => Kind::Float,
+                        (Kind::Opaque, _) | (_, Kind::Opaque) => Kind::Opaque,
+                        _ => Kind::Neutral,
+                    }
+                }
+                Op::Phi(arms) => {
+                    if arms.is_empty()
+                        || visiting[..n_visiting].contains(&i)
+                        || n_visiting >= visiting.len()
+                    {
+                        return Kind::Opaque;
+                    }
+                    visiting[n_visiting] = i;
+                    let mut saw_float = false;
+                    let mut saw_opaque = false;
+                    for &(arm, _) in arms {
+                        match classify(m, arm, depth, visiting, n_visiting + 1) {
+                            Kind::IntBits => return Kind::IntBits,
+                            Kind::Float => saw_float = true,
+                            Kind::Opaque => saw_opaque = true,
+                            Kind::Neutral => {}
+                        }
+                    }
+                    if saw_float {
+                        Kind::Float
+                    } else if saw_opaque {
+                        Kind::Opaque
+                    } else {
+                        Kind::Neutral
+                    }
+                }
+                Op::Extract(V::Inst(j), _) => match &m.insts[*j as usize].op {
+                    Op::Call(f, _) => {
+                        let name = m.funcs[*f as usize].name.as_str();
+                        if name.starts_with("dx.op.sample")
+                            || name.starts_with("dx.op.textureGather")
+                        {
+                            Kind::Float
+                        } else if name.starts_with("dx.op.textureLoad")
+                            || name.starts_with("dx.op.cbufferLoadLegacy")
+                        {
+                            Kind::Neutral
+                        } else if name.starts_with("dx.op.binaryWithTwoOuts.i32")
+                            || name.starts_with("dx.op.waveActiveBallot")
+                        {
+                            Kind::IntBits
+                        } else {
+                            Kind::Opaque
+                        }
+                    }
+                    _ => Kind::Opaque,
+                },
+                Op::Extract(..) => Kind::Opaque,
+                Op::Call(f, args) => {
+                    let name = m.funcs[*f as usize].name.as_str();
+                    if name.starts_with("dx.op.waveReadLane")
+                        || name.starts_with("dx.op.quadRead")
+                    {
+                        return args
+                            .get(1)
+                            .map_or(Kind::Opaque, |&x| classify(m, x, depth, visiting, n_visiting));
+                    }
+                    if name.starts_with("dx.op.textureLoad")
+                        || name.starts_with("dx.op.cbufferLoadLegacy")
+                    {
+                        Kind::Neutral
+                    } else if name.starts_with("dx.op.bufferLoad")
+                        || name.starts_with("dx.op.rawBufferLoad")
+                    {
+                        Kind::Opaque
+                    } else if name == "dx.op.legacyF32ToF16"
+                        || name.ends_with(".i32")
+                        || name.ends_with(".i64")
+                        || name.starts_with("dx.op.atomic")
+                        || name.starts_with("dx.op.threadId")
+                        || name.starts_with("dx.op.groupId")
+                        || name.starts_with("dx.op.flattenedThreadId")
+                        || name.starts_with("dx.op.waveGetLane")
+                        || name.starts_with("dx.op.waveActiveBallot")
+                        || name.starts_with("dx.op.waveActiveBit")
+                        || name.starts_with("dx.op.wavePrefixBit")
+                        || name.starts_with("dx.op.getDimensions")
+                        || name.starts_with("dx.op.dot4Add")
+                    {
+                        Kind::IntBits
+                    } else if name == "dx.op.legacyF16ToF32"
+                        || name.ends_with(".f32")
+                        || name.ends_with(".f64")
+                        || name.starts_with("dx.op.dot")
+                        || name.starts_with("dx.op.eval")
+                        || name.starts_with("dx.op.sample")
+                        || name.starts_with("dx.op.textureGather")
+                    {
+                        Kind::Float
+                    } else {
+                        Kind::Opaque
+                    }
+                }
+                Op::Load(_) | Op::VolatileLoad(_) => Kind::Opaque,
+                Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Gep(..) | Op::Store(..) => Kind::IntBits,
+            }
+        }
+        let mut visiting = [0u32; 16];
+        matches!(
+            classify(self, v, 16, &mut visiting, 0),
+            Kind::Float | Kind::Opaque
+        )
+    }
+
+    /// Post-`fill_phis` pass for `VICTORY_NAN_SCRUB=1`: inserts the integer
+    /// `|bits| >= 0x7F80_0000 -> 0.0` scrub immediately before each
+    /// `dx.op.textureStore.f32` for every channel classified by
+    /// [`Self::should_scrub_image_store`]. Running after `fill_phis` lets
+    /// join-block and loop `Op::Phi` nodes expose all incoming arms so mixed
+    /// `R9G9B9E5`/float sink blocks never scrub packed integer arms.
+    pub(crate) fn scrub_float_texture_stores(&mut self, i32t: Ty, f32t: Ty) {
+        let Some(&store_fn) = self.func_ids.get("dx.op.textureStore.f32") else {
+            return;
+        };
+        let mask = self.i32(0x7FFF_FFFF);
+        let inf = self.i32(0x7F80_0000);
+        let zero = self.f32(0);
+        let i1t = self.int(1);
+        for b in 0..self.blocks.len() {
+            let has_store = self.blocks[b].body.iter().any(|&id| {
+                matches!(&self.insts[id as usize].op, Op::Call(f, args) if *f == store_fn && args.len() == 10)
+            });
+            if !has_store {
+                continue;
+            }
+            let old = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(old.len());
+            for id in old {
+                let store_vals: Option<[V; 4]> = match &self.insts[id as usize].op {
+                    Op::Call(f, args) if *f == store_fn && args.len() == 10 => {
+                        Some([args[5], args[6], args[7], args[8]])
+                    }
+                    _ => None,
+                };
+                if let Some(vals) = store_vals {
+                    let mut out = vals;
+                    let mut cache: [(V, V); 4] = [(zero, zero); 4];
+                    let mut cached = 0usize;
+                    let mut changed = false;
+                    for (k, &v) in vals.iter().enumerate() {
+                        if !self.should_scrub_image_store(v) {
+                            continue;
+                        }
+                        if let Some(&(_, scrubbed)) = cache[..cached].iter().find(|&&(src, _)| src == v) {
+                            out[k] = scrubbed;
+                            changed = true;
+                            continue;
+                        }
+                        let mut push_inst = |ty: Ty, op: Op| -> V {
+                            let nid = self.insts.len() as u32;
+                            self.insts.push(Inst { ty, op, flags: 0 });
+                            new_body.push(nid);
+                            V::Inst(nid)
+                        };
+                        let bits = push_inst(i32t, Op::Cast(Cast::Bitcast, v));
+                        let abs = push_inst(i32t, Op::Bin(Bin::And, bits, mask));
+                        let bad = push_inst(i1t, Op::Cmp(pred::IUGE, abs, inf));
+                        let scrubbed = push_inst(f32t, Op::Select(bad, zero, v));
+                        cache[cached] = (v, scrubbed);
+                        cached += 1;
+                        out[k] = scrubbed;
+                        changed = true;
+                    }
+                    if changed
+                        && let Op::Call(_, args) = &mut self.insts[id as usize].op
+                    {
+                        args[5..9].copy_from_slice(&out);
+                    }
+                }
+                new_body.push(id);
+            }
+            self.blocks[b].body = new_body;
+        }
+    }
+
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {

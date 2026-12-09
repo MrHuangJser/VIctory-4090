@@ -1576,10 +1576,19 @@ fn copies_stop_at_the_texture_line() {
 #[test]
 fn unsupported_frame_generation_uses_the_conservative_texture_limit() {
     const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
     let budget = 5_221 * MIB;
     assert_eq!(room_line_for(budget, Some(86), true, false), budget / 100 * 80);
     assert_eq!(room_line_for(budget, Some(86), true, true), budget / 100 * 86);
     assert_eq!(room_line_for(budget, Some(86), false, false), budget / 100 * 86);
+
+    // Budget-aware dynamic FrameGen reserve when explicit `VICTORY_TEXTURE_ROOM_PERCENT` is unset:
+    let b12 = 11 * GIB;
+    assert_eq!(room_line_for(b12, None, true, true), b12 / 100 * 80);
+    let b16 = 15 * GIB;
+    assert_eq!(room_line_for(b16, None, true, true), b16 / 100 * 85);
+    let b24 = 21_600 * MIB;
+    assert_eq!(room_line_for(b24, None, true, true), b24 - 2 * GIB);
 }
 
 /// The room kept for render targets goes once the world's targets are

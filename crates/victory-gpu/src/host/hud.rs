@@ -18,6 +18,7 @@
 //! is encoded into the swap-chain pixel format and blitted with a single
 //! `CopyTextureRegion`, adding negligible GPU cost and zero extra shaders.
 
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -30,12 +31,31 @@ use super::{Host, HostList, transition};
 
 const UPDATE_EVERY: Duration = Duration::from_millis(500);
 const FIRST_SAMPLE_EVERY: Duration = Duration::from_millis(100);
+/// Rolling window used to compute real-time 1% low FPS / frame time.
+const LOW_1PCT_WINDOW: Duration = Duration::from_secs(10);
+/// Upper bound on stored frame intervals so 1% low sorting stays O(1) memory and <20 us.
+const LOW_1PCT_MAX_SAMPLES: usize = 1024;
 const UPLOADS: usize = 4;
 
 static HUD_VISIBLE: OnceLock<AtomicBool> = OnceLock::new();
+/// Pending live HUD config pushed from `VICTORY_LIVE_CONFIG` (`live_config.rs`).
+static HUD_LIVE_CFG: std::sync::Mutex<Option<HudConfig>> = std::sync::Mutex::new(None);
 
 fn visible_flag() -> &'static AtomicBool {
     HUD_VISIBLE.get_or_init(|| AtomicBool::new(HudConfig::from_env().enabled))
+}
+
+/// Applies an updated [`HudConfig`] live from the launcher config watcher.
+pub(crate) fn apply_live_config(cfg: HudConfig) {
+    visible_flag().store(cfg.enabled, Ordering::Release);
+    *HUD_LIVE_CFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg);
+    tracing::info!(
+        enabled = cfg.enabled,
+        pos = cfg.position.as_str(),
+        cpu_mode = cfg.cpu_mode.as_str(),
+        items = %cfg.items.to_csv(),
+        "HUD configuration updated live"
+    );
 }
 
 /// Returns whether the in-game performance HUD is currently visible
@@ -138,6 +158,7 @@ pub struct HudItems {
     pub resolution: bool,
     pub gpu: bool,
     pub memory: bool,
+    pub engine: bool,
     pub cpu_cores: bool,
 }
 
@@ -149,6 +170,7 @@ impl Default for HudItems {
             resolution: true,
             gpu: true,
             memory: true,
+            engine: true,
             cpu_cores: true,
         }
     }
@@ -166,6 +188,7 @@ impl HudItems {
             resolution: false,
             gpu: false,
             memory: false,
+            engine: false,
             cpu_cores: false,
         };
         for tok in trimmed.split(',').map(|s| s.trim().to_ascii_lowercase()) {
@@ -175,6 +198,7 @@ impl HudItems {
                 "res" | "resolution" => out.resolution = true,
                 "gpu" => out.gpu = true,
                 "mem" | "memory" | "ram" | "vram" => out.memory = true,
+                "engine" | "cache" | "shaders" | "pso" => out.engine = true,
                 "cpu" | "cpu_cores" | "cores" => out.cpu_cores = true,
                 "all" => return Self::default(),
                 _ => {}
@@ -200,6 +224,9 @@ impl HudItems {
         if self.memory {
             v.push("mem");
         }
+        if self.engine {
+            v.push("engine");
+        }
         if self.cpu_cores {
             v.push("cpu");
         }
@@ -207,7 +234,13 @@ impl HudItems {
     }
 
     pub fn any(self) -> bool {
-        self.fps || self.features || self.resolution || self.gpu || self.memory || self.cpu_cores
+        self.fps
+            || self.features
+            || self.resolution
+            || self.gpu
+            || self.memory
+            || self.engine
+            || self.cpu_cores
     }
 }
 
@@ -258,6 +291,14 @@ impl HudConfig {
 pub struct HudSnapshot {
     pub base_fps: f64,
     pub frame_ms: f64,
+    /// Rolling 1% low base FPS (mean of the slowest 1% of frames over the last 10 s).
+    pub low_1pct_fps: f64,
+    /// Rolling 1% low frame time in milliseconds (`1000 / low_1pct_fps`).
+    pub low_1pct_ms: f64,
+    /// Whether the async GPU back-buffer NVENC recorder is actively capturing.
+    pub recording: bool,
+    /// Recent frame intervals (ms, oldest->newest, up to 70 bars) for the MangoHud/RTSS-style frametime graph.
+    pub frametime_history_ms: Vec<f32>,
     pub fg_fps: Option<f64>,
     pub fg_mult_badge: String,
     pub rt_label: String,
@@ -295,6 +336,21 @@ pub struct HudSnapshot {
     pub ram_commit_limit_gb: f64,
     /// Windows remaining OS commit headroom (`ullAvailPageFile`) in GiB.
     pub ram_commit_avail_gb: f64,
+    /// Translated/kept shader count and combined container + DXIL RAM footprint (MiB).
+    pub shader_count: u64,
+    pub shader_mb: f64,
+    /// Live host PSO count (`loaded + made`) and active pipeline library mapped bytes (MiB).
+    pub pso_count: u64,
+    pub pso_lib_mb: f64,
+    /// Texture pool occupied VRAM (GiB), free block headroom (GiB), and streaming queue `(due, waiting)`.
+    pub tex_pool_gb: f64,
+    pub tex_free_gb: f64,
+    pub tex_due: u64,
+    pub tex_waiting: u64,
+    /// Buffer mirror VRAM (`buf_card`, GiB), file-backed CPU shadow live bytes (GiB), and HWRT BVH/BLAS VRAM (GiB).
+    pub buf_mirror_gb: f64,
+    pub shadow_file_gb: f64,
+    pub hwrt_bvh_gb: f64,
     /// Per-frame CPU submission/preparation time in milliseconds.
     pub cpu_ms: f64,
     pub cpu_avg_pct: f64,
@@ -387,10 +443,22 @@ pub fn preview_snapshot(
     }
     let cpu_avg_pct = cpu_cores.iter().map(|&c| f64::from(c)).sum::<f64>() / n as f64;
     let frame_ms = 1000.0 / base_fps;
+    let low_1pct_fps = base_fps * 0.78;
+    let low_1pct_ms = 1000.0 / low_1pct_fps;
     let gpu_util_pct = if rt_active { 89.0 } else { 78.0 };
+    let mut frametime_history_ms = Vec::with_capacity(70);
+    for i in 0..70u32 {
+        let wave = ((i as f64) * 0.45).sin() * 2.1;
+        let spike = if i == 22 { 14.5 } else if i == 51 { 9.0 } else { 0.0 };
+        frametime_history_ms.push((frame_ms + wave + spike).max(4.0) as f32);
+    }
     HudSnapshot {
         base_fps,
         frame_ms,
+        low_1pct_fps,
+        low_1pct_ms,
+        recording: false,
+        frametime_history_ms,
         fg_fps,
         fg_mult_badge,
         rt_label,
@@ -415,8 +483,19 @@ pub fn preview_snapshot(
         ram_sys_used_gb: 24.1,
         ram_used_gb: 26.2,
         ram_total_gb: 32.0,
-        ram_commit_limit_gb: 48.0,
-        ram_commit_avail_gb: 15.8,
+        ram_commit_limit_gb: 64.0,
+        ram_commit_avail_gb: 21.6,
+        shader_count: 4280,
+        shader_mb: 184.0,
+        pso_count: 5720,
+        pso_lib_mb: 933.0,
+        tex_pool_gb: 9.8,
+        tex_free_gb: 0.7,
+        tex_due: 12,
+        tex_waiting: 240,
+        buf_mirror_gb: 5.2,
+        shadow_file_gb: 0.6,
+        hwrt_bvh_gb: if rt_active { 1.0 } else { 0.0 },
         cpu_ms: if rt_active { 14.2 } else { 10.6 },
         cpu_avg_pct,
         cpu_cores,
@@ -550,7 +629,7 @@ fn card_logical_size(cfg: &HudConfig, logical_core_count: usize) -> (u32, u32) {
 
     if cfg.items.fps {
         add_sep(&mut y, &mut sections);
-        y += 24; // label row (7) + gap (2) + 2x digits (14) + bottom pad (1)
+        y += 33 + 14; // label+digits+1%low (33) + MangoHud-style 12 px frametime sparkline + 2 px gap
     }
     if cfg.items.features {
         add_sep(&mut y, &mut sections);
@@ -571,6 +650,10 @@ fn card_logical_size(cfg: &HudConfig, logical_core_count: usize) -> (u32, u32) {
             y += 4;
         }
         y += 12 + 3 + 12 + 3 + 12; // VRAM + RAM REAL + COMMIT
+    }
+    if cfg.items.engine {
+        add_sep(&mut y, &mut sections);
+        y += 27; // 3 compact rows (SHD/PSO, TEX/QUEUE, BUF/SHW/BVH): 3 * 9 px
     }
     if cfg.items.cpu_cores {
         add_sep(&mut y, &mut sections);
@@ -614,10 +697,15 @@ fn render_hud_rgb(cfg: &HudConfig, snap: &HudSnapshot, scale: u32) -> (u32, u32,
         *sections += 1;
     };
 
-    // 1. Base FPS & FG Shown FPS
+    // 1. Base FPS, 1% Low, FG Shown FPS & Frametime Sparkline
     if cfg.items.fps {
         next_section(&mut c, &mut y, &mut sections);
         c.draw_text(PAD, y, "BASE FPS", 1, COL_MUTED);
+        if snap.recording {
+            let rec_x = PAD + Canvas::text_width("BASE FPS", 1) + 5;
+            c.fill_rect(rec_x, y, 22, 7, [75, 18, 22]);
+            c.draw_text(rec_x + 2, y, "REC", 1, COL_RED);
+        }
         c.draw_text_right(CARD_W - PAD, y, "FG SHOWN", 1, COL_MUTED);
         y += 9;
 
@@ -646,7 +734,52 @@ fn render_hud_rgb(cfg: &HudConfig, snap: &HudSnapshot, scale: u32) -> (u32, u32,
         } else {
             c.draw_text_right(CARD_W - PAD, y, "OFF", 2, COL_OFF);
         }
-        y += 15;
+        y += 16;
+
+        c.draw_text(PAD, y, "1% LOW", 1, COL_MUTED);
+        let low_x = PAD + Canvas::text_width("1% LOW", 1) + 4;
+        if snap.low_1pct_fps > 0.05 && snap.low_1pct_ms > 0.0 {
+            let low_col = if snap.low_1pct_fps >= 30.0 {
+                COL_GREEN
+            } else if snap.low_1pct_fps >= 20.0 {
+                COL_YELLOW
+            } else {
+                COL_RED
+            };
+            let low_str = format!("{:.1} FPS", snap.low_1pct_fps);
+            c.draw_text(low_x, y, &low_str, 1, low_col);
+            let low_ms_str = format!("{:.1}MS", snap.low_1pct_ms);
+            c.draw_text_right(CARD_W - PAD, y, &low_ms_str, 1, COL_SUB);
+        } else {
+            c.draw_text(low_x, y, "--", 1, COL_OFF);
+            c.draw_text_right(CARD_W - PAD, y, "--", 1, COL_OFF);
+        }
+        y += 9;
+        // Compact 12 px color-coded frametime sparkline (last 70 frames, 0..=66.7 ms)
+        let graph_h = 12u32;
+        c.fill_rect(PAD, y, INNER_W, graph_h, COL_TILE);
+        // Subtle 33.3 ms (30 FPS) and 16.7 ms (60 FPS) horizontal guide lines
+        c.fill_rect(PAD, y + graph_h / 2, INNER_W, 1, COL_DIVIDER);
+        c.fill_rect(PAD, y + (graph_h * 3) / 4, INNER_W, 1, COL_DIVIDER);
+        let max_bars = (INNER_W / 3) as usize; // 70 bars @ 3 px pitch (2 px bar + 1 px gap)
+        let history = &snap.frametime_history_ms;
+        let take = history.len().min(max_bars);
+        let slice = &history[history.len() - take..];
+        let x_start = PAD + ((max_bars - take) as u32) * 3;
+        for (i, &dt) in slice.iter().enumerate() {
+            let dt = f64::from(dt).clamp(0.0, 66.7);
+            let bar_h = ((dt / 66.7) * f64::from(graph_h)).round().clamp(1.0, f64::from(graph_h)) as u32;
+            let bar_col = if dt > 45.0 {
+                COL_RED
+            } else if dt > 25.0 {
+                COL_YELLOW
+            } else {
+                COL_GREEN
+            };
+            let bx = x_start + (i as u32) * 3;
+            c.fill_rect(bx, y + graph_h - bar_h, 2, bar_h, bar_col);
+        }
+        y += graph_h + 1;
     }
 
     // 2. Ray Tracing / DLSS / Frame Gen badges
@@ -798,27 +931,89 @@ fn render_hud_rgb(cfg: &HudConfig, snap: &HudSnapshot, scale: u32) -> (u32, u32,
         } else {
             snap.ram_total_gb
         };
-        let commit_label = if snap.ram_commit_limit_gb > 0.0 {
-            format!("COMMIT FREE {:.1}G", snap.ram_commit_avail_gb)
+        let sys_commit_used = if snap.ram_commit_limit_gb > 0.0 {
+            (snap.ram_commit_limit_gb - snap.ram_commit_avail_gb).max(0.0)
         } else {
-            "COMMIT".to_owned()
+            snap.ram_used_gb
         };
-        let commit_val = format!("{:.1}/{:.1}G", snap.ram_used_gb, commit_limit);
-        let commit_ratio = if commit_limit > 0.0 {
+        // Show Process Private Commit (`P:`), Free headroom (`F:`), AND System Total
+        // Commit (`SYS used/limit`, matching Task Manager) so DX12/kernel commit is transparent.
+        let commit_label = if snap.ram_commit_limit_gb > 0.0 {
+            format!("CMT P:{:.1} F:{:.1}G", snap.ram_used_gb, snap.ram_commit_avail_gb)
+        } else {
+            format!("CMT P:{:.1}G", snap.ram_used_gb)
+        };
+        let commit_val = format!("SYS {:.1}/{:.0}G", sys_commit_used, commit_limit);
+        let proc_commit_ratio = if commit_limit > 0.0 {
             snap.ram_used_gb / commit_limit
         } else {
             0.0
         };
-        let sys_commit_ratio = if snap.ram_commit_limit_gb > 0.0 {
-            (snap.ram_commit_limit_gb - snap.ram_commit_avail_gb).max(0.0) / snap.ram_commit_limit_gb
+        let sys_commit_ratio = if commit_limit > 0.0 {
+            sys_commit_used / commit_limit
         } else {
-            commit_ratio
+            proc_commit_ratio
         };
-        let commit_col = load_colour(commit_ratio.max(sys_commit_ratio) * 100.0);
+        let commit_col = load_colour(sys_commit_ratio * 100.0);
         c.draw_text(PAD, y, &commit_label, 1, COL_MUTED);
         c.draw_text_right(CARD_W - PAD, y, &commit_val, 1, COL_TEXT);
-        c.draw_progress(PAD, y + 8, INNER_W, 3, commit_ratio, commit_col);
+        // Dual-layer bar: total system commit in dim tone + process private commit overlaid.
+        c.draw_progress(PAD, y + 8, INNER_W, 3, sys_commit_ratio, commit_col);
+        let proc_w = ((INNER_W as f64) * proc_commit_ratio.clamp(0.0, 1.0)).round() as u32;
+        if proc_w > 0 {
+            c.fill_rect(PAD, y + 8, proc_w.min(INNER_W), 3, COL_CYAN);
+        }
         y += 12;
+    }
+
+    // 5b. Engine / Cache breakdown (Shaders, Pipelines/PSO lib, Textures & Queue, Buffers/Shadows/BVH)
+    if cfg.items.engine {
+        next_section(&mut c, &mut y, &mut sections);
+        let fmt_count = |n: u64| -> String {
+            if n >= 1000 {
+                format!("{:.1}K", n as f64 / 1000.0)
+            } else {
+                n.to_string()
+            }
+        };
+        let fmt_mb = |mb: f64| -> String {
+            if mb >= 1024.0 {
+                format!("{:.1}G", mb / 1024.0)
+            } else {
+                format!("{:.0}M", mb)
+            }
+        };
+        let shd_str = format!("SHD {} {}", fmt_count(snap.shader_count), fmt_mb(snap.shader_mb));
+        let pso_str = format!("PSO {} {}", fmt_count(snap.pso_count), fmt_mb(snap.pso_lib_mb));
+        c.draw_text(PAD, y, &shd_str, 1, COL_SUB);
+        c.draw_text_right(CARD_W - PAD, y, &pso_str, 1, COL_MINT);
+        y += 9;
+
+        let tex_str = format!("TEX {:.1}G F:{:.1}G", snap.tex_pool_gb, snap.tex_free_gb);
+        let q_str = format!("Q:{} W:{}", snap.tex_due, snap.tex_waiting);
+        let q_col = if snap.tex_due >= 512 {
+            COL_RED
+        } else if snap.tex_due >= 64 {
+            COL_YELLOW
+        } else {
+            COL_GREEN
+        };
+        c.draw_text(PAD, y, &tex_str, 1, COL_CYAN);
+        c.draw_text_right(CARD_W - PAD, y, &q_str, 1, q_col);
+        y += 9;
+
+        let buf_str = format!("BUF {:.1}G SHW {:.1}G", snap.buf_mirror_gb, snap.shadow_file_gb);
+        let bvh_str = if snap.hwrt_bvh_gb >= 0.01 {
+            format!("BVH {:.1}G", snap.hwrt_bvh_gb)
+        } else if snap.rt_active {
+            "BVH 0.0G".to_owned()
+        } else {
+            "RT OFF".to_owned()
+        };
+        let bvh_col = if snap.hwrt_bvh_gb >= 0.01 { COL_AMBER } else { COL_OFF };
+        c.draw_text(PAD, y, &buf_str, 1, COL_SUB);
+        c.draw_text_right(CARD_W - PAD, y, &bvh_str, 1, bvh_col);
+        y += 9;
     }
 
     // 6. CPU time & per-core utilisation
@@ -1196,12 +1391,34 @@ impl GpuBuffers {
     }
 }
 
+/// Computes `(low_1pct_fps, low_1pct_ms)` as the mean of the slowest 1% of
+/// frame intervals (`ceil(n * 0.01)` longest frames). Returns `None` when no
+/// finite positive frame intervals are available yet.
+fn compute_one_percent_low(samples_ms: &[f64]) -> Option<(f64, f64)> {
+    let mut valid: Vec<f64> = samples_ms
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    valid.sort_unstable_by(f64::total_cmp);
+    let tail_n = valid.len().div_ceil(100);
+    let tail = &valid[valid.len() - tail_n..];
+    let avg_slow_ms = tail.iter().sum::<f64>() / tail.len() as f64;
+    let low_fps = 1e3 / avg_slow_ms.max(0.001);
+    Some((low_fps, avg_slow_ms))
+}
+
 /// Live presenter-owned performance HUD overlay.
 pub(super) struct Hud {
     cfg: HudConfig,
     was_visible: bool,
     since: Instant,
     frames: u32,
+    last_frame: Option<Instant>,
+    recent_ms: VecDeque<(Instant, f64)>,
     prev_idle_us: u64,
     prev_idle_behind_us: u64,
     prev_cpu_us: u64,
@@ -1230,6 +1447,8 @@ impl Hud {
             was_visible: initial_visible,
             since: Instant::now(),
             frames: 0,
+            last_frame: None,
+            recent_ms: VecDeque::with_capacity(512),
             prev_idle_us: super::HUD_CARD_IDLE_US.load(Ordering::Relaxed),
             prev_idle_behind_us: super::HUD_CARD_IDLE_BEHIND_US.load(Ordering::Relaxed),
             prev_cpu_us: super::HUD_CPU_SUBMIT_US.load(Ordering::Relaxed),
@@ -1245,10 +1464,33 @@ impl Hud {
         }
     }
 
-    /// Samples frame rate, GPU busy, CPU submission ms, VRAM/RAM, DLSS/FG/RT state,
-    /// and per-core CPU at 2 Hz while the HUD is visible (`VICTORY_HUD` / `F3` toggle).
+    /// Samples frame rate, 1% low FPS, GPU busy, CPU submission ms, VRAM/RAM,
+    /// DLSS/FG/RT state, and per-core CPU at 2 Hz while the HUD is visible
+    /// (`VICTORY_HUD` / `F3` toggle).
     pub(super) fn frame(&mut self, line_due: bool) {
+        // Record every presented frame interval even while hidden so toggling
+        // F3 on mid-gameplay shows an immediately populated 10 s 1% low readout.
+        let now = Instant::now();
+        if let Some(prev) = self.last_frame {
+            let dt_ms = now.saturating_duration_since(prev).as_secs_f64() * 1e3;
+            if dt_ms.is_finite() && dt_ms > 0.0 {
+                self.recent_ms.push_back((now, dt_ms));
+                while self.recent_ms.len() > LOW_1PCT_MAX_SAMPLES {
+                    self.recent_ms.pop_front();
+                }
+            }
+        }
+        self.last_frame = Some(now);
+
         let now_visible = visible();
+        if let Some(live_cfg) = HUD_LIVE_CFG.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let need_cores = live_cfg.items.cpu_cores && !self.cfg.items.cpu_cores;
+            self.cfg = live_cfg;
+            self.dirty = true;
+            if need_cores {
+                self.prev_cores = query_per_core_times();
+            }
+        }
         if !now_visible || !self.cfg.items.any() || self.failed {
             self.was_visible = false;
             return;
@@ -1288,6 +1530,23 @@ impl Hud {
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
         let fps = 1e3 / ms.max(0.001);
 
+        while self
+            .recent_ms
+            .front()
+            .is_some_and(|&(ts, _)| now.saturating_duration_since(ts) > LOW_1PCT_WINDOW)
+        {
+            self.recent_ms.pop_front();
+        }
+        let samples_ms: Vec<f64> = self.recent_ms.iter().map(|&(_, dt)| dt).collect();
+        let (low_1pct_fps, low_1pct_ms) =
+            compute_one_percent_low(&samples_ms).unwrap_or((fps, ms));
+        let hist_take = samples_ms.len().min(70);
+        let frametime_history_ms: Vec<f32> = samples_ms[samples_ms.len() - hist_take..]
+            .iter()
+            .map(|&v| v as f32)
+            .collect();
+        let recording = super::recorder::is_recording();
+
         let now_idle_us = super::HUD_CARD_IDLE_US.load(Ordering::Relaxed);
         let delta_idle_us = now_idle_us.saturating_sub(self.prev_idle_us);
         self.prev_idle_us = now_idle_us;
@@ -1321,6 +1580,7 @@ impl Hud {
         let xfer_card_ms = (delta_xfer_card_us as f64 / 1e3 / frames).max(0.0);
 
         let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        let mb = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
         let (resident, private) = process_memory();
         let (total_phys, avail_phys, total_commit, avail_commit) = system_memory_bytes();
         let ram_total_gb = gb(total_phys);
@@ -1328,6 +1588,24 @@ impl Hud {
         let ram_commit_limit_gb = gb(total_commit);
         let ram_commit_avail_gb = gb(avail_commit);
         let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
+
+        // Lock-free engine memory & streaming breakdown for the expanded HUD.
+        let kept = crate::pipeline::kept();
+        let shader_count = kept[0];
+        let shader_mb = mb(kept[1].saturating_add(kept[3]));
+        let (pso_count, pso_lib_bytes) = crate::pipeline::hud_pipeline_stats();
+        let pso_lib_mb = mb(pso_lib_bytes);
+        let (tex_held, tex_heap, tex_free) = crate::pool::hud_texture_bytes();
+        let tex_pool_gb = gb(tex_held.max(tex_heap.saturating_sub(tex_free)));
+        let tex_free_gb = gb(tex_free);
+        let tex_due = crate::draw::HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
+        let tex_waiting = crate::draw::HEAP_TEXTURES_QUEUE[2].load(Ordering::Relaxed);
+        let [_, buf_card_bytes] = crate::shadow::live_copies();
+        let buf_mirror_gb = gb(buf_card_bytes);
+        let (shw_live, _) = crate::shadow::file_cpu_hud_bytes();
+        let shadow_file_gb = gb(shw_live);
+        let (hwrt_bytes, _) = crate::hwrt::hud_bytes();
+        let hwrt_bvh_gb = gb(hwrt_bytes);
 
         let dlss = crate::streamline::upscaled_lately();
         let (dlss_label, dlss_active, dlss_res) = match dlss {
@@ -1400,6 +1678,10 @@ impl Hud {
         self.snapshot = Some(HudSnapshot {
             base_fps: fps,
             frame_ms: ms,
+            low_1pct_fps,
+            low_1pct_ms,
+            recording,
+            frametime_history_ms,
             fg_fps,
             fg_mult_badge,
             rt_label,
@@ -1426,6 +1708,17 @@ impl Hud {
             ram_total_gb,
             ram_commit_limit_gb,
             ram_commit_avail_gb,
+            shader_count,
+            shader_mb,
+            pso_count,
+            pso_lib_mb,
+            tex_pool_gb,
+            tex_free_gb,
+            tex_due,
+            tex_waiting,
+            buf_mirror_gb,
+            shadow_file_gb,
+            hwrt_bvh_gb,
             cpu_ms,
             cpu_avg_pct,
             cpu_cores,

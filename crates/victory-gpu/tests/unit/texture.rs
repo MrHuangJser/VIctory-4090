@@ -25,3 +25,21 @@ fn a_committed_middle_page_is_not_wholly_unmapped() {
     // SAFETY: release the entire private reservation.
     assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
 }
+
+#[test]
+fn fingerprint_slice_matches_direct_fingerprint_and_detects_edits() {
+    for len in [4096usize, 49152, 131_072] {
+        let mut buf: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect();
+        let fp_slice = fingerprint_slice(&buf);
+        let fp_mem = fingerprint(buf.as_ptr() as u64, buf.len() as u64);
+        assert_ne!(fp_slice, 0);
+        assert_eq!(fp_slice, fp_mem, "len={len}");
+
+        // Single-byte mutation in head, middle, or tail changes the quick fingerprint.
+        for pos in [0usize, len / 2, len - 1] {
+            buf[pos] ^= 0x5A;
+            assert_ne!(fingerprint_slice(&buf), fp_slice, "len={len} pos={pos}");
+            buf[pos] ^= 0x5A;
+        }
+    }
+}

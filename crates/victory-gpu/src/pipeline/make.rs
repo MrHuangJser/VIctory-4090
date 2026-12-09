@@ -44,6 +44,8 @@ pub(crate) struct Pending {
     /// A compute one taken by a worker from [`Queue::early`] or
     /// [`Queue::slow`] while [`compute_kept`] is on.
     was_early_compute: AtomicBool,
+    /// A non-early compute pipeline taken from [`Queue::bg_compute`].
+    was_bg_compute: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -52,6 +54,9 @@ pub(crate) struct Pending {
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
+    /// Depth-only shadow/z-prepass pipeline prioritized ahead of general draws
+    /// (`DexNom/VIctory` pattern).
+    depth_only: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
@@ -71,6 +76,8 @@ pub(crate) struct Pending {
     /// The first frame whose draw of this pass over the screen was dropped
     /// after the whole wait (`u64::MAX`: none, or already drawn since).
     screen_dropped: AtomicU64,
+    /// Ensures this `Pending` is pushed into [`EVICTABLE`] at most once.
+    evict_registered: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -323,12 +330,14 @@ impl Pending {
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let scene_input = scene_input(&shaders);
+        let depth_only = graphics.as_ref().is_some_and(|g| g.depth_only());
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders, dead_rt);
         Pending {
             screen,
+            depth_only,
             scene_input,
             left_out,
             shaders,
@@ -337,6 +346,7 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             was_unasked: AtomicBool::new(false),
             was_early_compute: AtomicBool::new(false),
+            was_bg_compute: AtomicBool::new(false),
             screen_dropped: AtomicU64::new(u64::MAX),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
@@ -345,6 +355,7 @@ impl Pending {
             waiters: AtomicU32::new(0),
             building: Mutex::new(()),
             retry_at: AtomicU64::new(0),
+            evict_registered: AtomicBool::new(false),
         }
     }
 
@@ -547,6 +558,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // Made here, or waited for while a worker makes it.
                 let began = Instant::now();
                 p.make();
+                register_evictable(p);
                 compute_spent(frame, began.elapsed());
             } else {
                 let frame = crate::frame::current();
@@ -700,6 +712,7 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
         return false;
     }
     p.make();
+    register_evictable(p);
     p.made.get().is_some_and(|made| made.is_some())
 }
 
@@ -790,13 +803,30 @@ pub(crate) fn early_masked(host: &Pending) -> Option<Arc<Pending>> {
     Some(masked)
 }
 
+/// Whether non-early compute pipelines are warmed at lowest background priority
+/// once a warm pipeline library is serving (`VICTORY_EAGER_COMPUTE=0`: off).
+/// Keeps newly encountered area/NPC compute shaders from stalling recording
+/// threads (`victory-list-*`) inline for 20-380 ms on first dispatch.
+fn eager_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            std::env::var_os("VICTORY_EAGER_COMPUTE").is_some_and(|v| v == "1")
+        } else {
+            std::env::var_os("VICTORY_EAGER_COMPUTE").is_none_or(|v| v != "0")
+        }
+    })
+}
+
 fn early_start(p: &Arc<Pending>) {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.shaders.is_empty() {
         return;
     }
-    if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
+    if p.scene_input || super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
+    } else if p.graphics.is_none() && eager_compute() {
+        start(p, BG_COMPUTE);
     }
 }
 
@@ -1004,9 +1034,14 @@ fn screen_drawn(p: &Pending) {
 }
 
 const NOT_QUEUED: u8 = 0;
-const EARLY: u8 = 1;
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const BG_COMPUTE: u8 = 1;
+const EARLY: u8 = 2;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
+
+/// Maximum concurrent workers warming non-early compute pipelines in the
+/// background (`Queue::bg_compute`), keeping CPU overhead minimal on CCD1.
+const BG_COMPUTE_CAP: usize = 2;
 
 /// How many workers may make pipelines at once that are known to take long
 /// and that no draw has asked for: a quarter of them. On a fresh cache (a
@@ -1116,6 +1151,11 @@ struct Queue {
     /// ([`compute_kept`]).
     early_compute_now: usize,
     early_compute_cap: usize,
+    /// Non-early compute pipelines warmed strictly after `screen`/`requested`/
+    /// `early`/`slow` drain, only while a warm library serves and host memory is
+    /// not pressured.
+    bg_compute: VecDeque<Arc<Pending>>,
+    bg_compute_now: usize,
 }
 
 impl Queue {
@@ -1131,6 +1171,8 @@ impl Queue {
             others_at: None,
             early_compute_now: 0,
             early_compute_cap: usize::MAX,
+            bg_compute: VecDeque::new(),
+            bg_compute_now: 0,
         }
     }
 
@@ -1152,19 +1194,23 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED || !slow {
+        if priority == REQUESTED || (priority == EARLY && !slow) {
             self.others_at = Some(Instant::now());
         }
         if priority == REQUESTED && p.waits_as_screen() {
             self.screen.push_back(p.clone());
+        } else if priority == REQUESTED && p.depth_only {
+            self.requested.push_front(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if priority == BG_COMPUTE {
+            self.bg_compute.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
         } else {
             self.early.push_back(p.clone());
         }
-        if prev == EARLY {
+        if prev == EARLY || prev == BG_COMPUTE {
             self.promotions_since_sweep += 1;
         }
         Some(prev == NOT_QUEUED)
@@ -1176,15 +1222,28 @@ impl Queue {
     }
 
     /// As [`Queue::pop`]; `asked_only`: of what draws are waiting on alone
-    /// ([`asked_workers`]), never the early or slow lists.
+    /// ([`asked_workers`]), never the early, slow, or background compute lists.
     fn pop_in(&mut self, screens_only: bool, asked_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
-        // Requested work can keep stale early entries behind an unclaimed one.
+        let allow_bg = serving() && !crate::residency::pressured();
+        self.pop_with_bg(screens_only, asked_only, slow_limit, allow_bg)
+    }
+
+    fn pop_with_bg(
+        &mut self,
+        screens_only: bool,
+        asked_only: bool,
+        slow_limit: usize,
+        allow_bg: bool,
+    ) -> Option<Arc<Pending>> {
+        // Requested work can keep stale early/bg entries behind an unclaimed one.
         // Sweep on a worker, only after enough promotions to pay for this scan.
-        let early_slots = self.early.len() + self.slow.len();
-        if self.promotions_since_sweep != 0 && self.promotions_since_sweep >= early_slots.div_ceil(2) {
+        let lower_slots = self.early.len() + self.slow.len() + self.bg_compute.len();
+        if self.promotions_since_sweep != 0 && self.promotions_since_sweep >= lower_slots.div_ceil(2) {
             let early = |p: &Arc<Pending>| p.queue_state.load(Ordering::Relaxed) == EARLY;
+            let bg = |p: &Arc<Pending>| p.queue_state.load(Ordering::Relaxed) == BG_COMPUTE;
             self.early.retain(early);
             self.slow.retain(early);
+            self.bg_compute.retain(bg);
             self.promotions_since_sweep = 0;
         }
         // An early entry can have been promoted and claimed already.
@@ -1220,6 +1279,21 @@ impl Queue {
                 p.was_early_compute.store(true, Ordering::Relaxed);
                 self.early_compute_now += 1;
             }
+            if p.is_none()
+                && free
+                && !asked_only
+                && allow_bg
+                && compute_free
+                && self.bg_compute_now < BG_COMPUTE_CAP
+            {
+                p = std::iter::from_fn(|| self.bg_compute.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == BG_COMPUTE);
+                if let Some(p) = &p {
+                    p.was_bg_compute.store(true, Ordering::Relaxed);
+                    self.bg_compute_now += 1;
+                    unasked = true;
+                }
+            }
         }
         let p = p?;
         if unasked && keep_free() > 0 {
@@ -1243,6 +1317,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make();
+            register_evictable(p);
         }
         return;
     }
@@ -1298,8 +1373,8 @@ fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
         if let Some(p) = queue.pop_in(screens_only, asked_only, cap) {
             return p;
         }
-        if quiet {
-            // (Woken again after QUIET: the slow list's limit can have risen.)
+        if quiet || (!screens_only && !asked_only && !queue.bg_compute.is_empty()) {
+            // (Woken again after QUIET: slow limit, serving(), or memory pressure may have cleared.)
             queue = AVAILABLE.wait_timeout(queue, QUIET).unwrap_or_else(|e| e.into_inner()).0;
         } else {
             queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1387,6 +1462,7 @@ fn workers() -> bool {
                             crate::cores::hold_on_fast_cores(true);
                         }
                         p.make();
+                        register_evictable(&p);
                         p.maker.store(0, Ordering::SeqCst);
                         if hold {
                             crate::cores::hold_on_fast_cores(false);
@@ -1394,11 +1470,13 @@ fn workers() -> bool {
                         let slow = p.was_slow.swap(false, Ordering::Relaxed);
                         let unasked = p.was_unasked.swap(false, Ordering::Relaxed);
                         let early_compute = p.was_early_compute.swap(false, Ordering::Relaxed);
-                        if slow || unasked || early_compute {
+                        let bg_compute = p.was_bg_compute.swap(false, Ordering::Relaxed);
+                        if slow || unasked || early_compute || bg_compute {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= usize::from(slow);
                             queue.unasked_now -= usize::from(unasked);
                             queue.early_compute_now -= usize::from(early_compute);
+                            queue.bg_compute_now -= usize::from(bg_compute);
                             AVAILABLE.notify_all();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -1462,6 +1540,102 @@ fn drained() {
     }
     super::refused::summary(false);
     super::library::save(false);
+}
+
+/// Pipelines backed by the on-disk `ID3D12PipelineLibrary` whose host
+/// `ID3D12PipelineState` COM objects can be released when idle and reloaded on
+/// demand (`VICTORY_PSO_EVICT`, default on).
+static EVICTABLE: Mutex<Vec<std::sync::Weak<Pending>>> = Mutex::new(Vec::new());
+
+fn register_evictable(p: &Arc<Pending>) {
+    if !super::host::pso_evict_enabled() {
+        return;
+    }
+    let Some(Some(host)) = p.made.get() else {
+        return;
+    };
+    if !host.is_evictable() || p.evict_registered.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    EVICTABLE.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(p));
+}
+
+fn pso_idle_base_secs() -> u64 {
+    static SECS: OnceLock<u64> = OnceLock::new();
+    *SECS.get_or_init(|| {
+        std::env::var("VICTORY_PSO_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(120, |s| s.clamp(15, 3600))
+    })
+}
+
+/// Pure `(drawn_idle_ms, unasked_idle_ms)` eviction thresholds by host RAM
+/// pressure zone: early-preloaded pipelines never actually drawn are released
+/// far sooner than actively-drawn pipelines, and `Yellow`/`Red` RAM pressure
+/// tightens both windows automatically.
+pub(super) fn pso_idle_thresholds_ms(zone: crate::host::MemoryZone, base_idle_s: u64) -> (u64, u64) {
+    let base_s = base_idle_s.clamp(15, 3600);
+    match zone {
+        crate::host::MemoryZone::Green => (base_s * 1_000, (base_s / 4).clamp(20, 45) * 1_000),
+        crate::host::MemoryZone::Yellow => ((base_s / 2).clamp(20, 45) * 1_000, 15_000),
+        crate::host::MemoryZone::Red => (15_000, 5_000),
+    }
+}
+
+/// Releases up to `128` idle disk-backed `ID3D12PipelineState` COM objects per
+/// 1 s host sweep, keeping startup/world-entry preloads warm for the first 20 s
+/// of world play. Inspired by `larp`'s disk-backed PSO eviction & drawn-set
+/// residency design.
+pub(crate) fn evict_idle_psos() {
+    const MAX_PER_SWEEP: usize = 128;
+    const WORLD_GRACE: Duration = Duration::from_secs(20);
+    if !super::host::pso_evict_enabled() {
+        return;
+    }
+    if crate::world_since().is_none_or(|since| since.elapsed() < WORLD_GRACE) {
+        return;
+    }
+    let (zone, _) = crate::host::ram_watermark();
+    let (drawn_idle_ms, unasked_idle_ms) = pso_idle_thresholds_ms(zone, pso_idle_base_secs());
+    let now_ms = crate::host::now_ms();
+    let mut list = EVICTABLE.lock().unwrap_or_else(|e| e.into_inner());
+    if list.is_empty() {
+        return;
+    }
+    let mut evicted_now = 0usize;
+    let mut i = 0usize;
+    while i < list.len() {
+        let Some(p) = list[i].upgrade() else {
+            list.swap_remove(i);
+            continue;
+        };
+        if evicted_now < MAX_PER_SWEEP
+            && let Some(Some(host)) = p.made.get()
+            && host.try_evict(now_ms, drawn_idle_ms, unasked_idle_ms)
+        {
+            evicted_now += 1;
+        }
+        i += 1;
+    }
+    drop(list);
+    if evicted_now > 0 {
+        let total = super::library::EVICTED.load(Ordering::Relaxed);
+        static LOGGED_AT: AtomicU64 = AtomicU64::new(0);
+        let prev = LOGGED_AT.load(Ordering::Relaxed);
+        if (prev == 0 || total >= prev.saturating_add(500))
+            && LOGGED_AT.compare_exchange(prev, total, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            tracing::info!(
+                evicted_now,
+                evicted_total = total,
+                resident = super::library::RESIDENT.load(Ordering::Relaxed),
+                reloaded = super::library::RELOADED.load(Ordering::Relaxed),
+                zone = ?zone,
+                "idle disk-backed PSOs released to pipeline library (VICTORY_PSO_EVICT=1)"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -126,10 +126,20 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: [`nan_scrub`] override for this thread.
+    pub(super) static TEST_NAN_SCRUB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_NAN_SCRUB` (on by default in production; off in unit tests unless
 /// `=1`, overridable via `=0`): see `Lower::scrub_nan`. Ported from rorodev6's
 /// victory-nvidia-megafork.
 pub(crate) fn nan_scrub() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         if cfg!(test) {
@@ -2630,6 +2640,9 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
         }
         self.fill_phis()?;
+        if nan_scrub() {
+            self.s.m.scrub_float_texture_stores(self.s.t.i32, self.s.t.f32);
+        }
         if !self.exchange_sites.is_empty() {
             let dropped = self.s.m.batch_exchange_barriers(&self.exchange_sites);
             if !dropped.is_empty() {
@@ -13579,10 +13592,10 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
-            // `VICTORY_NAN_SCRUB=1` (see `scrub_nan`).
-            for v in &mut vals {
-                *v = self.scrub_nan(*v);
-            }
+            // Note: `VICTORY_NAN_SCRUB=1` scrubbing for float channels runs in
+            // `Module::scrub_float_texture_stores` right after `fill_phis()` so
+            // join-block and loop `Op::Phi` nodes expose all incoming arms and
+            // integer / `R9G9B9E5` UAV writes are never zeroed.
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];

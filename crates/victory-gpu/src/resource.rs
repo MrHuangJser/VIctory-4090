@@ -1348,10 +1348,11 @@ pub(crate) struct HostTexture {
     pub(crate) castable_r9g9b9e5: bool,
 }
 
-/// What a host copy was filled with last: the first level of it and the
-/// hash of the title memory it was read from.
+/// What a host copy was filled with last: the first level of it, a fast 48 KiB
+/// head/mid/tail fingerprint for sub-10 us change rejection, and the full hash
+/// of the title memory it was read from.
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+pub(crate) type Holds = std::sync::Mutex<Option<(u32, u64, crate::texture::Digest)>>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -2652,10 +2653,26 @@ pub(crate) fn room_line(budget: u64) -> u64 {
 
 #[cfg(any(windows, test))]
 fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, framegen_available: bool) -> u64 {
+    const GIB: u64 = 1 << 30;
     if framegen_reserve && !framegen_available {
         return budget / 100 * percent.unwrap_or(80).min(80);
     }
-    percent.map_or_else(|| line_for(budget), |p| budget / 100 * p.clamp(50, 97))
+    if let Some(p) = percent {
+        return budget / 100 * p.clamp(50, 97);
+    }
+    if framegen_reserve {
+        // Reserve VRAM proportionally for DLSS/FSR Frame Generation without
+        // locking 16-24 GiB GPUs out of >4 GiB of free VRAM during driving.
+        let cap = if budget >= 18 * GIB {
+            budget.saturating_sub(2 * GIB)
+        } else if budget > 12 * GIB {
+            budget / 100 * 85
+        } else {
+            budget / 100 * 80
+        };
+        return cap.min(line_for(budget));
+    }
+    line_for(budget)
 }
 
 /// The budget less what is left free for the host's own needs that are
@@ -3250,7 +3267,8 @@ pub(crate) fn let_go_idle() {
         }
     }
     // Every 5 s, also reclaim placed render targets / UAVs whose title memory
-    // has been unmapped and which have been idle and unreferenced for 30 s.
+    // has been unmapped and which have been idle and unreferenced for 5 s
+    // (lowered from 30 s so repeated save reloads reclaim dead RTs promptly).
     static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let next_rt = NEXT_DEAD_RT_SWEEP.load(Relaxed);
@@ -3266,7 +3284,7 @@ pub(crate) fn let_go_idle() {
             if used == 0
                 || fills(&r.desc)
                 || !r.host.placed.load(Relaxed)
-                || !crate::host::long_ago(used, 30_000, 60)
+                || !crate::host::long_ago(used, 5_000, 15)
                 || crate::texture::committed(r.data().cast_const(), 1)
             {
                 continue;
@@ -3274,7 +3292,7 @@ pub(crate) fn let_go_idle() {
             let gone = {
                 let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
                 let idle = made.as_ref().is_some_and(|(host, _)| {
-                    crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60)
+                    crate::host::long_ago(r.host.used.load(Relaxed), 5_000, 15)
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::references(&host.texture) == 1
                 });
@@ -3753,7 +3771,7 @@ pub(crate) static STREAMED_OUT: [std::sync::atomic::AtomicU64; 2] = [const { std
 /// fell from 2.0 to 0.3 GB on average, but 17,190 copies (3.7 GB) were made
 /// and uploaded again against 9,226 (1.3 GB) without it (runs f-s1, f-h1).
 #[cfg(windows)]
-const STREAMED_OUT_IDLE_MS: u64 = 6_000;
+const STREAMED_OUT_IDLE_MS: u64 = 3_000;
 
 /// Whether [`let_go_idle`] lets go of copies of streamed-out textures first,
 /// Whether a host copy is one to look at for [`let_go_idle`]'s first part,
@@ -4945,7 +4963,11 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+    made_copy(resource)?
+        .holds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|(first, _, digest)| (first, digest))
 }
 
 /// The resources [`texture_at`] made for views placed where title texture

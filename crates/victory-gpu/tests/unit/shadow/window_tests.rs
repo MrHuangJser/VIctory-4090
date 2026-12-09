@@ -412,3 +412,20 @@ fn red_zone_lru_evicts_oldest_cold_windows_up_to_256mb_cap() {
     assert_eq!(select_red_zone_lru(&mut huge, 256 * MIB), vec![9]);
     assert!(select_red_zone_lru(&mut huge, 0).is_empty());
 }
+
+#[test]
+fn card_window_evict_policy_protects_vram_windows_from_soft_host_red_zone() {
+    use super::card_window_evict_policy;
+    use crate::host::MemoryZone;
+
+    // When VRAM has room and commit is not critical, host Red zone (1.5 s) must
+    // NOT evict card-local VRAM buffer windows or trigger Red-zone LRU thrash.
+    assert_eq!(card_window_evict_policy(MemoryZone::Red, 1_500, 0, false), (15_000, false));
+    assert_eq!(card_window_evict_policy(MemoryZone::Green, 300_000, 0, false), (300_000, false));
+    assert_eq!(card_window_evict_policy(MemoryZone::Red, 1_500, 20_000, false), (20_000, false));
+
+    // Under actual VRAM pressure or critical OS commit, Red-zone eviction activates.
+    assert_eq!(card_window_evict_policy(MemoryZone::Red, 1_500, 0, true), (1_500, true));
+    assert_eq!(card_window_evict_policy(MemoryZone::Yellow, 3_000, 0, true), (3_000, false));
+    assert_eq!(card_window_evict_policy(MemoryZone::Red, 1_500, 1_000, true), (1_000, true));
+}

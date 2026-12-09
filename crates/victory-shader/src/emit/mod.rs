@@ -108,6 +108,9 @@ mod lds;
 #[path = "../../tests/unit/emit/lds_loop_tests.rs"]
 mod lds_loop_tests;
 mod lower;
+#[cfg(all(test, windows))]
+#[path = "../../tests/unit/emit/nan_scrub_tests.rs"]
+mod nan_scrub_tests;
 mod own_bits;
 #[cfg(all(test, windows))]
 #[path = "../../tests/unit/emit/permlane_tests.rs"]

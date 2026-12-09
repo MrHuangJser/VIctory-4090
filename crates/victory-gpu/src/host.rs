@@ -784,10 +784,12 @@ fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_SOFT_TRIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
     let (zone, _) = ram_watermark();
-    let cadence_ms = if zone == MemoryZone::Red { 500 } else { 1000 };
+    let urgent = crate::residency::critical_commit() || !crate::resource::room_lately();
+    let cadence_ms = if zone == MemoryZone::Red && urgent { 750 } else { 2_000 };
     if now < last + cadence_ms
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
@@ -799,7 +801,19 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     let (zone, _) = ram_watermark();
-    if crate::residency::pressured() || zone != MemoryZone::Green {
+    let urgent = crate::residency::critical_commit() || !crate::resource::room_lately();
+    let soft_trim_due = if urgent {
+        true
+    } else if crate::residency::pressured() || zone != MemoryZone::Green {
+        let prev = LAST_SOFT_TRIM.load(Ordering::Relaxed);
+        now >= prev.saturating_add(4_000)
+            && LAST_SOFT_TRIM
+                .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    } else {
+        false
+    };
+    if soft_trim_due {
         if idle_reclaim() {
             crate::list::trim_idle(now);
         }
@@ -813,6 +827,7 @@ fn sweep() {
     crate::pool::room(video);
     memory_now(video);
     crate::pipeline::trim_library();
+    crate::pipeline::evict_idle_psos();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
@@ -2678,9 +2693,12 @@ struct Deferred {
     /// Ranges `[dst, dst + len)` written on the GPU by `Step::Placed` in
     /// this recording, in order, with the destination host copy.
     placed_written: Vec<(usize, usize, std::sync::Arc<crate::shadow::Shadow>)>,
-    /// Current per-recording GPU buffer `(buffer, capacity, used)` for
-    /// inline placed constant snapshots ([`place`]).
-    placed_cbv: Option<(ID3D12Resource, u64, u64)>,
+    /// Current per-recording GPU buffer `(buffer, capacity, used, legacy_read)`
+    /// for inline placed constant snapshots ([`place`]). `legacy_read` is true
+    /// only when legacy `ResourceBarrier` left the buffer in `GENERIC_READ`
+    /// (requiring a `GENERIC_READ -> COMMON` transition in `HostList::close`
+    /// before recycling into [`uav_pool`]).
+    placed_cbv: Option<(ID3D12Resource, u64, u64, bool)>,
     /// Active shared scratch chunk `(chunk_idx, base_gpu, base_ptr, cap, used)`
     /// bump-allocated directly under the already-held `deferred` guard in
     /// `with_constants_held` / `fill_scratch_shared` (zero `shared_scratch`
@@ -3093,6 +3111,9 @@ impl Deferred {
         // the pool (`uav_pool`).
         let mut uavs = std::mem::take(&mut self.retired_uavs);
         uavs.append(&mut self.between_uavs);
+        if let Some((buf, cap, _, false)) = self.placed_cbv.take() {
+            uavs.push((buf, cap));
+        }
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
@@ -3124,7 +3145,6 @@ impl Deferred {
         self.indirect_readable = 0;
         self.framegen_camera = Default::default();
         self.placed_written.clear();
-        self.placed_cbv = None;
         self.active_shared = None;
         self.summary = None;
         self.coming_bundle = None;
@@ -3137,6 +3157,9 @@ impl Drop for Deferred {
         give_uploads(std::mem::take(&mut self.pooled));
         let mut uavs = std::mem::take(&mut self.retired_uavs);
         uavs.append(&mut self.between_uavs);
+        if let Some((buf, cap, _, false)) = self.placed_cbv.take() {
+            uavs.push((buf, cap));
+        }
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
@@ -3478,6 +3501,7 @@ mod cross;
 pub(crate) mod indirects;
 mod font;
 pub mod hud;
+mod live_config;
 pub(crate) mod markers;
 #[cfg(test)]
 #[path = "../tests/unit/host/membench.rs"]

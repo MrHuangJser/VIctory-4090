@@ -380,6 +380,7 @@ const ID_GET_FSR: u16 = 311;
 const ID_MOVIE_GATE: u16 = 312;
 const ID_MFG_UNLOCK: u16 = 313;
 const ID_RT_MODE: u16 = 314;
+const ID_RECORD_VIDEO: u16 = 315;
 
 // Page 2: Performance HUD + live WYSIWYG preview
 const ID_HUD_ENABLE: u16 = 401;
@@ -392,6 +393,7 @@ const ID_HUD_GPU: u16 = 407;
 const ID_HUD_MEM: u16 = 408;
 const ID_HUD_CPU: u16 = 409;
 const ID_HUD_PREVIEW: u16 = 410;
+const ID_HUD_ENGINE: u16 = 411;
 
 // Page 3: Advanced Run Mode & Custom ENV editor + preview
 const ID_RUN_MODE: u16 = 501;
@@ -1025,6 +1027,7 @@ fn hud_config_from_launcher(cfg: &LauncherConfig) -> HudConfig {
             resolution: cfg.hud.show_resolution,
             gpu: cfg.hud.show_gpu,
             memory: cfg.hud.show_memory,
+            engine: cfg.hud.show_engine,
             cpu_cores: cfg.hud.show_cpu_cores,
         },
     }
@@ -1292,6 +1295,7 @@ impl LauncherState {
             .position(|(v, _, _)| *v == self.cfg.rt_mode)
             .unwrap_or(0);
         set_combo_idx(get_ctrl(h, ID_RT_MODE), rt_idx);
+        set_checked(get_ctrl(h, ID_RECORD_VIDEO), self.cfg.record_video);
 
         // Page 2: HUD
         set_checked(get_ctrl(h, ID_HUD_ENABLE), self.cfg.hud.enabled);
@@ -1310,6 +1314,7 @@ impl LauncherState {
         set_checked(get_ctrl(h, ID_HUD_RES), self.cfg.hud.show_resolution);
         set_checked(get_ctrl(h, ID_HUD_GPU), self.cfg.hud.show_gpu);
         set_checked(get_ctrl(h, ID_HUD_MEM), self.cfg.hud.show_memory);
+        set_checked(get_ctrl(h, ID_HUD_ENGINE), self.cfg.hud.show_engine);
         set_checked(get_ctrl(h, ID_HUD_CPU), self.cfg.hud.show_cpu_cores);
 
         // Page 3: Advanced Run Mode & Custom ENV
@@ -1572,6 +1577,7 @@ impl LauncherState {
         self.cfg.movie_gate = get_checked(get_ctrl(h, ID_MOVIE_GATE));
         self.cfg.mfg_unlocker = get_checked(get_ctrl(h, ID_MFG_UNLOCK));
         self.cfg.rt_mode = RT_OPTS[get_combo_idx(get_ctrl(h, ID_RT_MODE)).min(RT_OPTS.len() - 1)].0;
+        self.cfg.record_video = get_checked(get_ctrl(h, ID_RECORD_VIDEO));
 
         self.cfg.hud.enabled = get_checked(get_ctrl(h, ID_HUD_ENABLE));
         self.cfg.hud.position = HUD_POS_OPTS[get_combo_idx(get_ctrl(h, ID_HUD_POS)).min(HUD_POS_OPTS.len() - 1)].0.to_owned();
@@ -1581,6 +1587,7 @@ impl LauncherState {
         self.cfg.hud.show_resolution = get_checked(get_ctrl(h, ID_HUD_RES));
         self.cfg.hud.show_gpu = get_checked(get_ctrl(h, ID_HUD_GPU));
         self.cfg.hud.show_memory = get_checked(get_ctrl(h, ID_HUD_MEM));
+        self.cfg.hud.show_engine = get_checked(get_ctrl(h, ID_HUD_ENGINE));
         self.cfg.hud.show_cpu_cores = get_checked(get_ctrl(h, ID_HUD_CPU));
 
         self.cfg.run_mode = RUN_MODE_OPTS[get_combo_idx(get_ctrl(h, ID_RUN_MODE)).min(RUN_MODE_OPTS.len() - 1)].0;
@@ -1636,6 +1643,7 @@ impl LauncherState {
                 ID_HUD_RES,
                 ID_HUD_GPU,
                 ID_HUD_MEM,
+                ID_HUD_ENGINE,
                 ID_HUD_CPU,
             ] {
                 EnableWindow(get_ctrl(h, id), hud_on);
@@ -1738,8 +1746,13 @@ impl LauncherState {
         } else {
             tr(lang, "HUD 关", "HUD Off")
         };
+        let rec_s = if self.cfg.record_video {
+            tr(lang, " · GPU录屏开", " · REC On")
+        } else {
+            ""
+        };
         let summary = format!(
-            "{} · {ow}×{oh} · {dlss_s} · {fg_s} · {rt_s} · {hud_s}",
+            "{} · {ow}×{oh} · {dlss_s} · {fg_s} · {rt_s} · {hud_s}{rec_s}",
             if self.cfg.is_series_s() { "Series S" } else { "Series X" }
         );
         set_text(self.summary_label, &summary);
@@ -1922,6 +1935,10 @@ fn launch_game_detached(hwnd: HWND, config_path: &Path, program_dir: &Path, cfg:
         .then(|| crate::play::ensure_mnk_bindings(&home_dir))
         .flatten();
     let mut env = cfg.build_launch_env(sl.as_deref(), ffx.as_deref(), bindings.as_deref());
+    env.insert(
+        "VICTORY_LIVE_CONFIG".to_owned(),
+        config_path.to_string_lossy().into_owned(),
+    );
 
     if let Ok(log) = crate::play::log_file(&home_dir.join("logs")) {
         let line: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -2979,6 +2996,24 @@ fn handle_command(id: u16, code: u16) {
             {
                 st.read_cfg_from_ui();
                 st.refresh_dynamic_views();
+                if matches!(
+                    id,
+                    ID_DLSS_MODE
+                        | ID_DLSS_PRESET
+                        | ID_FG_MULT
+                        | ID_HUD_ENABLE
+                        | ID_HUD_POS
+                        | ID_HUD_CPU_MODE
+                        | ID_HUD_FPS
+                        | ID_HUD_FEATURES
+                        | ID_HUD_RES
+                        | ID_HUD_GPU
+                        | ID_HUD_MEM
+                        | ID_HUD_ENGINE
+                        | ID_HUD_CPU
+                ) {
+                    let _ = st.cfg.save(&st.config_path);
+                }
             }
         }
     });
@@ -3191,14 +3226,14 @@ fn build_controls(st: &mut LauncherState) {
     p1.push(mk("BUTTON", "下载 / 更新 NVIDIA DLSS SDK", "Get / Update NVIDIA DLSS SDK", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 494, 212, 268, 28, ID_GET_DLSS, f));
     p1.push(mk(
         "STATIC",
-        "提示：关闭 DLSS 即纯原生分辨率渲染；4K + DLAA 自动扩容 RT 堆并按需提交内存。",
-        "Tip: DLSS Off renders natively; 4K + DLAA auto-expands the RT heap with on-demand commit.",
+        "支持运行中热切换：更改 DLSS 模式/模型或帧生成倍率会自动保存，游戏内 0.5 秒内免重启动态生效。",
+        "Live hot-toggle: changing DLSS mode/model or Frame Gen auto-saves and applies in-game within 0.5s.",
         SS_LEFT,
         0,
         494,
-        254,
+        252,
         400,
-        40,
+        46,
         0,
         f,
     ));
@@ -3239,29 +3274,43 @@ fn build_controls(st: &mut LauncherState) {
     ));
     p1.push(mk("BUTTON", "下载 / 更新 AMD FSR 3 SDK", "Get / Update AMD FSR 3 SDK", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 44, 530, 258, 28, ID_GET_FSR, f));
 
-    // Bottom-right: Ray Tracing & Lighting
-    p1.push(mk("BUTTON", "光线追踪与光照", "Ray Tracing & Lighting", BS_GROUPBOX, 0, 476, 336, 438, 254, 0, fb));
+    // Bottom-right: Ray Tracing, Lighting & GPU Recording
+    p1.push(mk("BUTTON", "光线追踪、光照与录屏", "Ray Tracing, Lighting & Recording", BS_GROUPBOX, 0, 476, 336, 438, 254, 0, fb));
     p1.push(mk("STATIC", "光追模式：", "RT Mode:", SS_LEFT, 0, 494, 370, 96, 20, 0, f));
     p1.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 594, 366, 300, 160, ID_RT_MODE, f, d));
+
+    p1.push(mk(
+        "BUTTON",
+        "启动时开启高性能 GPU 录屏（HEVC CQ=20 → videos/）",
+        "Record Gameplay on Launch (GPU NVENC HEVC CQ=20 → videos/)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        494,
+        408,
+        402,
+        24,
+        ID_RECORD_VIDEO,
+        fb,
+    ));
 
     p1.push(mk(
         "STATIC",
         "内置默认项（无需手动勾选）：\n\
          • 水体深度光照与 NaN / Inf 防黑块清理已默认直接应用；\n\
          • 硬件 / 软件光追开启时自动使用游戏原生光追光照；\n\
-         • 关闭光追时自动启用推荐环境光估算（0.8 / 空气雾上限 1.5）；\n\
-         • 多线程录制、提交拆分、ReBAR 直传、稀疏物理页与按需 WC 堆均已内置默认开启，如需微调请前往「4. 高级配置与自定义 ENV」。",
-        "Built-in defaults (auto-enabled):\n\
+         • 录屏默认关闭；勾选后走异步 NV12 NVENC 直录，视频自动按时间戳存入 videos 目录。\n\
+         • 高级引擎开关可前往「4. 高级配置与自定义 ENV」。",
+        "Built-in defaults:\n\
          • Water depth lighting & NaN/Inf blotch scrub enabled;\n\
          • Native title RT lighting used when HW/SW RT is on;\n\
-         • Ambient lighting (0.8 / fog 1.5) engages when RT is off;\n\
-         • Thin lists, submit split, ReBAR, sparse pages & on-demand WC heap are on; override in Tab 4.",
+         • Recording is off by default; when checked, async NV12 NVENC saves timestamped MP4s into videos/.\n\
+         • Advanced overrides live in Tab 4.",
         SS_LEFT,
         0,
         494,
-        410,
+        440,
         400,
-        166,
+        138,
         0,
         f,
     ));
@@ -3301,17 +3350,17 @@ fn build_controls(st: &mut LauncherState) {
     p2.push(mk("STATIC", "CPU 核心视图：", "CPU Core View:", SS_LEFT, 0, 44, 204, 108, 20, 0, f));
     p2.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 156, 200, 198, 160, ID_HUD_CPU_MODE, f, d));
 
-    p2.push(mk("STATIC", "显示的监测模块：", "Visible Telemetry Modules:", SS_LEFT, 0, 44, 250, 240, 20, 0, fb));
+    p2.push(mk("STATIC", "显示的监测模块：", "Visible Telemetry Modules:", SS_LEFT, 0, 44, 246, 240, 20, 0, fb));
     p2.push(mk(
         "BUTTON",
-        "当前帧率 (Base FPS) 与帧生成帧率 (FG FPS)",
-        "Base FPS & Frame-Gen Shown FPS",
+        "当前帧率 / 1% Low / 帧生成与帧时间波形",
+        "Base FPS, 1% Low, FG FPS & Frametime Graph",
         BS_AUTOCHECKBOX | wm::WS_TABSTOP,
         0,
         44,
-        280,
+        274,
         314,
-        24,
+        22,
         ID_HUD_FPS,
         f,
     ));
@@ -3322,9 +3371,9 @@ fn build_controls(st: &mut LauncherState) {
         BS_AUTOCHECKBOX | wm::WS_TABSTOP,
         0,
         44,
+        302,
         314,
-        314,
-        24,
+        22,
         ID_HUD_FEATURES,
         f,
     ));
@@ -3335,36 +3384,49 @@ fn build_controls(st: &mut LauncherState) {
         BS_AUTOCHECKBOX | wm::WS_TABSTOP,
         0,
         44,
-        348,
+        330,
         314,
-        24,
+        22,
         ID_HUD_RES,
         f,
     ));
     p2.push(mk(
         "BUTTON",
-        "GPU 占用百分比与帧耗时 (ms)",
-        "GPU Utilisation % & Frame Time (ms)",
+        "GPU 占用、帧间隔与传输层耗时 (ms)",
+        "GPU Load, Frame Gap & Transport Time (ms)",
         BS_AUTOCHECKBOX | wm::WS_TABSTOP,
         0,
         44,
-        382,
+        358,
         314,
-        24,
+        22,
         ID_HUD_GPU,
         f,
     ));
     p2.push(mk(
         "BUTTON",
-        "显存 (VRAM)、真实内存与提交内存占用",
-        "VRAM, Real RAM & Commit Memory Usage",
+        "显存 (VRAM)、真实内存与进程/系统提交内存",
+        "VRAM, Real RAM & Process/System Commit",
         BS_AUTOCHECKBOX | wm::WS_TABSTOP,
         0,
         44,
-        416,
+        386,
         314,
-        24,
+        22,
         ID_HUD_MEM,
+        f,
+    ));
+    p2.push(mk(
+        "BUTTON",
+        "着色器 / 管线库 / 贴图队列 / BVH 内存明细",
+        "Shaders / PSO Lib / Tex Queue / BVH Memory",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        414,
+        314,
+        22,
+        ID_HUD_ENGINE,
         f,
     ));
     p2.push(mk(
@@ -3374,22 +3436,22 @@ fn build_controls(st: &mut LauncherState) {
         BS_AUTOCHECKBOX | wm::WS_TABSTOP,
         0,
         44,
-        450,
+        442,
         314,
-        24,
+        22,
         ID_HUD_CPU,
         f,
     ));
     p2.push(mk(
         "STATIC",
-        "说明：游戏内按 F3 可实时显隐性能 HUD（已移除旧版 F1/F2 调试菜单），右侧预览图与游戏内像素渲染完全一致。",
-        "Note: Press F3 in-game to toggle HUD live (legacy F1/F2 menus removed). Right preview matches in-game pixels 1:1.",
+        "说明：游戏内按 F3 可实时显隐性能 HUD；勾选更改自动热同步到运行中的游戏，右侧预览与游戏内像素 1:1 一致。",
+        "Note: Press F3 in-game to toggle HUD; checkbox edits hot-sync live to running games. Preview matches 1:1.",
         SS_LEFT,
         0,
         44,
-        494,
+        476,
         314,
-        76,
+        94,
         0,
         f,
     ));

@@ -523,17 +523,10 @@ fn wake_async_heap_textures(heap: usize, gpu: u64) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("victory-heap-textures".to_owned()).spawn(|| {
-            crate::cores::keep_off_the_frames_cores("victory-heap-textures");
-            // Keep background bindless texture uploads below `victory-list-*`
-            // so frame command-list translation bursts never wait behind them
-            // while still saturating spare CCD1 capacity during marina load.
-            // SAFETY: our own thread.
-            unsafe {
-                windows_sys::Win32::System::Threading::SetThreadPriority(
-                    windows_sys::Win32::System::Threading::GetCurrentThread(),
-                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-                );
-            }
+            crate::cores::keep_streaming_worker(
+                "victory-heap-textures",
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
             async_heap_textures_loop();
         });
         if let Err(e) = spawned {
@@ -1544,7 +1537,7 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
-const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+const RECHECK_FRAMES: [u64; 4] = [4, 16, 64, 256];
 
 /// Slots with no host texture at all admitted just over the 72% room line.
 pub(crate) static HEAP_TEXTURES_FIRST_FULL: AtomicU64 = AtomicU64::new(0);
@@ -3388,10 +3381,13 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        let pso_raw = p.pso.as_raw() as usize;
+        let Some(pso) = p.pso() else {
+            return false;
+        };
+        let pso_raw = pso.as_raw() as usize;
         if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            unsafe { l.SetPipelineState(&*pso) };
             self.host_pipeline = pso_raw;
             if p.mesh {
                 list.mesh_bound();
@@ -3406,9 +3402,10 @@ impl State {
                 || crate::cardmeter::pipelines()
                 || crate::host::markers::enabled()
             {
-                list.bind_pipeline(&p.name, &p.pso, &p.root);
+                list.bind_pipeline(&p.name, &pso, &p.root);
             }
         }
+        drop(pso);
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("bind.heaps_root_pso", &mut mark);
         if let Some(t) = prof_t.as_mut() {
@@ -5377,7 +5374,7 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+        list.ran_indirect(p.pso_raw_hint(), &p.name, kind, max, &self.user);
         if kind == DISPATCH {
             if crate::barstat::on() {
                 let access = self.barstat_access(p, true).map(|mut a| {

@@ -193,6 +193,13 @@ impl GraphicsState {
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
+    /// Whether the draws are a depth-only shadow/z-prepass (no colour render
+    /// targets, depth format present). Lightweight and high visual impact, so
+    /// prioritized ahead of general material pipelines (`DexNom/VIctory` pattern).
+    pub(crate) fn depth_only(&self) -> bool {
+        self.targets.NumRenderTargets == 0 && self.depth_format != DXGI_FORMAT_UNKNOWN
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///
@@ -426,12 +433,73 @@ impl Stage {
     }
 }
 
+/// Whether idle host `ID3D12PipelineState` COM objects backed by the on-disk
+/// `ID3D12PipelineLibrary` are released back to disk (`VICTORY_PSO_EVICT`,
+/// default on via `toggled!`), reloading lazily on first draw in ~1-2 ms.
+pub(crate) fn pso_evict_enabled() -> bool {
+    crate::toggled!("VICTORY_PSO_EVICT")
+}
+
+/// Free-threaded wrapper for COM `ID3D12RootSignature` captured by a lazy PSO
+/// reload closure.
+struct SendRoot(ID3D12RootSignature);
+impl SendRoot {
+    fn get(&self) -> &ID3D12RootSignature {
+        &self.0
+    }
+}
+// SAFETY: D3D12 root signatures are immutable and free-threaded.
+unsafe impl Send for SendRoot {}
+// SAFETY: as above.
+unsafe impl Sync for SendRoot {}
+
+/// Free-threaded wrapper for immutable `GraphicsState` captured by a lazy PSO
+/// reload closure (`inputs` semantic pointers reference its own owned `names`).
+struct SendGraphicsState(GraphicsState);
+impl SendGraphicsState {
+    fn get(&self) -> &GraphicsState {
+        &self.0
+    }
+}
+// SAFETY: `GraphicsState` is immutable once built and owns all semantic strings.
+unsafe impl Send for SendGraphicsState {}
+// SAFETY: as above.
+unsafe impl Sync for SendGraphicsState {}
+
+type PsoReloader = Box<dyn Fn() -> Option<ID3D12PipelineState> + Send + Sync>;
+
+/// Borrowed guard holding a resident `ID3D12PipelineState` without COM
+/// `AddRef`/`Release` traffic on the hot draw path.
+pub(crate) struct PsoGuard<'a>(std::sync::RwLockReadGuard<'a, Option<ID3D12PipelineState>>);
+
+impl std::ops::Deref for PsoGuard<'_> {
+    type Target = ID3D12PipelineState;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("PsoGuard always holds a resident PSO")
+    }
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
-    pub(crate) pso: ID3D12PipelineState,
+    pso: std::sync::RwLock<Option<ID3D12PipelineState>>,
+    /// Cached raw COM pointer while resident (0 when evicted), for diagnostics
+    /// that only need an identity without forcing a reload.
+    pso_raw: std::sync::atomic::AtomicUsize,
+    /// Last draw/creation timestamp (`crate::host::now_ms()`), updated at most
+    /// once per second to avoid cross-core cache-line bouncing.
+    last_used_ms: std::sync::atomic::AtomicU64,
+    /// True once a draw/dispatch actually bound this pipeline (distinguishes
+    /// early-preloaded-never-drawn PSOs from active scene pipelines).
+    drawn: std::sync::atomic::AtomicBool,
+    /// Library entry name when backed by `ID3D12PipelineLibrary`.
+    library_name: Option<String>,
+    /// Lazy reloader from the disk-mapped `ID3D12PipelineLibrary`.
+    reload: Option<PsoReloader>,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -455,6 +523,141 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+}
+
+impl Drop for HostPipeline {
+    fn drop(&mut self) {
+        if self.pso.get_mut().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+            super::library::RESIDENT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl HostPipeline {
+    /// Returns a read guard to the resident `ID3D12PipelineState`, transparently
+    /// reloading it from the disk-mapped `ID3D12PipelineLibrary` if previously
+    /// evicted while idle.
+    pub(crate) fn pso(&self) -> Option<PsoGuard<'_>> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        use windows::core::Interface;
+        if !self.drawn.load(Relaxed) {
+            self.drawn.store(true, Relaxed);
+        }
+        let now = crate::host::now_ms();
+        let prev = self.last_used_ms.load(Relaxed);
+        if now.saturating_sub(prev) >= 1_000 {
+            self.last_used_ms.store(now, Relaxed);
+        }
+        loop {
+            let guard = self.pso.read().unwrap_or_else(|e| e.into_inner());
+            if guard.is_some() {
+                return Some(PsoGuard(guard));
+            }
+            drop(guard);
+            let reload = self.reload.as_ref()?;
+            let mut w = self.pso.write().unwrap_or_else(|e| e.into_inner());
+            if w.is_none() {
+                let pso = reload()?;
+                let raw = pso.as_raw() as usize;
+                crate::host::name(&pso, || self.name.clone());
+                self.pso_raw.store(raw, Release);
+                *w = Some(pso);
+                super::library::RESIDENT.fetch_add(1, Relaxed);
+            }
+            // Refresh timestamp while holding write lock so a concurrent sweep
+            // sees it freshly used before releasing `w`.
+            self.last_used_ms.store(crate::host::now_ms(), Release);
+            drop(w);
+            if self.pso_raw.load(Acquire) == 0 {
+                return None;
+            }
+        }
+    }
+
+    /// Cached raw COM pointer for diagnostics without forcing a reload.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) fn pso_raw_hint(&self) -> usize {
+        self.pso_raw.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether this pipeline is backed by the on-disk pipeline library and
+    /// eligible for idle COM release.
+    pub(crate) fn is_evictable(&self) -> bool {
+        self.reload.is_some()
+    }
+
+    /// Releases the host `ID3D12PipelineState` COM object back to the disk-mapped
+    /// `ID3D12PipelineLibrary` when idle for at least `drawn_idle_ms` (if ever
+    /// drawn) or `unasked_idle_ms` (if only preloaded early) and no in-flight
+    /// command list holds a COM reference.
+    pub(crate) fn try_evict(&self, now_ms: u64, drawn_idle_ms: u64, unasked_idle_ms: u64) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if self.reload.is_none() {
+            return false;
+        }
+        let idle_ms = if self.drawn.load(Relaxed) {
+            drawn_idle_ms
+        } else {
+            unasked_idle_ms
+        };
+        let last = self.last_used_ms.load(Acquire);
+        if now_ms.saturating_sub(last) < idle_ms {
+            return false;
+        }
+        let Ok(mut w) = self.pso.try_write() else {
+            return false;
+        };
+        let Some(pso) = w.as_ref() else {
+            return false;
+        };
+        // Re-check timestamp under write lock in case a draw thread just bound it.
+        if now_ms.saturating_sub(self.last_used_ms.load(Acquire)) < idle_ms {
+            return false;
+        }
+        let has_live = self.library_name.as_deref().is_some_and(super::library::has_live_ref);
+        let expected_refs = 1 + u32::from(has_live);
+        if crate::host::references(pso) > expected_refs {
+            return false;
+        }
+        if has_live && let Some(name) = self.library_name.as_deref() {
+            super::library::release_live_ref(name);
+            if crate::host::references(pso) > 1 {
+                return false;
+            }
+        }
+        let dropped = w.take();
+        self.pso_raw.store(0, Release);
+        drop(w);
+        drop(dropped);
+        super::library::RESIDENT.fetch_sub(1, Relaxed);
+        super::library::EVICTED.fetch_add(1, Relaxed);
+        true
+    }
+
+    fn init_pso_fields(
+        pso: ID3D12PipelineState,
+        library_name: Option<String>,
+        reload: Option<PsoReloader>,
+    ) -> (
+        std::sync::RwLock<Option<ID3D12PipelineState>>,
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicU64,
+        std::sync::atomic::AtomicBool,
+        Option<String>,
+        Option<PsoReloader>,
+    ) {
+        use windows::core::Interface;
+        let raw = pso.as_raw() as usize;
+        super::library::RESIDENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (
+            std::sync::RwLock::new(Some(pso)),
+            std::sync::atomic::AtomicUsize::new(raw),
+            std::sync::atomic::AtomicU64::new(crate::host::now_ms()),
+            std::sync::atomic::AtomicBool::new(false),
+            library_name,
+            reload,
+        )
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -705,28 +908,63 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::library::name("compute", &root_blob, &[stage_bytes(0)], "");
-            let made = super::library::pipeline(
+            let made = super::library::pipeline_tracked(
                 &name,
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
                 // SAFETY: as above.
                 || unsafe { host.device.CreateComputePipelineState(&desc) },
             );
-            let pso = match made {
-                Ok(pso) => pso,
+            let (pso, backed) = match made {
+                Ok(pair) => pair,
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("compute", shaders, &e, &dxils);
                     // SAFETY: as above.
-                    super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?
+                    (super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?, false)
                 }
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let (lib_name, reload): (Option<String>, Option<PsoReloader>) = if backed {
+                let r_root = SendRoot(root.clone());
+                let r_shader = Arc::clone(stages[0].0);
+                let r_name = name.clone();
+                (
+                    Some(name),
+                    Some(Box::new(move || {
+                        let host = crate::host::host()?;
+                        let dxil = r_shader.translated()?.host.dxil.as_slice();
+                        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            // SAFETY: borrowed pointer the description never releases.
+                            pRootSignature: unsafe { std::mem::transmute_copy(r_root.get()) },
+                            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+                            ..Default::default()
+                        };
+                        super::library::reload_pso(
+                            &r_name,
+                            // SAFETY: `desc` points at live shader/root memory for the call.
+                            |library, w| unsafe { library.LoadComputePipeline(w, &desc) },
+                            // SAFETY: as above.
+                            || unsafe { host.device.CreateComputePipelineState(&desc) },
+                        )
+                        .ok()
+                    })),
+                )
+            } else {
+                (None, None)
+            };
+            let (pso, pso_raw, last_used_ms, drawn, library_name, reload) =
+                HostPipeline::init_pso_fields(pso, lib_name, reload);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
+                pso_raw,
+                last_used_ms,
+                drawn,
+                library_name,
+                reload,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -805,8 +1043,8 @@ impl HostPipeline {
                 &[ms, ps],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, bytecode(ms), bytecode(ps), g, depth_bounds, &name) {
-                Ok(pso) => pso,
+            let (pso, backed) = match mesh_pipeline(&host.device, &root, bytecode(ms), bytecode(ps), g, depth_bounds, &name, false) {
+                Ok(pair) => pair,
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("mesh", shaders, &e, &dxils);
@@ -815,10 +1053,43 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let linked = mesh_shader.translated().is_some_and(|t| t.mesh_requires_link);
+            let (lib_name, reload): (Option<String>, Option<PsoReloader>) = if backed && !linked {
+                let r_root = SendRoot(root.clone());
+                let r_ms = Arc::clone(stages[0].0);
+                let r_ps = stages.get(1).map(|&(s, _)| Arc::clone(s));
+                let r_g = SendGraphicsState(g.clone());
+                let r_name = name.clone();
+                (
+                    Some(name),
+                    Some(Box::new(move || {
+                        let host = crate::host::host()?;
+                        let ms_bytes = r_ms.translated()?.host.dxil.as_slice();
+                        let ps_bytes = r_ps.as_ref().and_then(|s| s.translated()).map_or(&[][..], |t| t.host.dxil.as_slice());
+                        let bc = |b: &[u8]| if b.is_empty() {
+                            D3D12_SHADER_BYTECODE::default()
+                        } else {
+                            D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() }
+                        };
+                        mesh_pipeline(&host.device, r_root.get(), bc(ms_bytes), bc(ps_bytes), r_g.get(), depth_bounds, &r_name, true)
+                            .ok()
+                            .map(|(p, _)| p)
+                    })),
+                )
+            } else {
+                (None, None)
+            };
+            let (pso, pso_raw, last_used_ms, drawn, library_name, reload) =
+                HostPipeline::init_pso_fields(pso, lib_name, reload);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
+                pso_raw,
+                last_used_ms,
+                drawn,
+                library_name,
+                reload,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -895,9 +1166,9 @@ impl HostPipeline {
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name, false);
             }
-            super::library::pipeline(
+            super::library::pipeline_tracked(
                 name,
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
@@ -905,17 +1176,19 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut pso_name = name(rect_gs.as_ref());
+        let mut made = make(&desc, &pso_name);
         if made.is_err() && rect_gs.is_some() && !crate::memguard::deferred() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            pso_name = name(None);
+            made = make(&desc, &pso_name);
         }
-        let pso = match made {
-            Ok(pso) => pso,
+        let (pso, backed) = match made {
+            Ok(pair) => pair,
             Err(e) => {
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                 super::refused::failed("graphics", shaders, &e, &dxils);
@@ -923,11 +1196,76 @@ impl HostPipeline {
                     return None;
                 }
                 // SAFETY: as above.
-                super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateGraphicsPipelineState(&desc) })?
+                (super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateGraphicsPipelineState(&desc) })?, false)
             }
         };
         tracing::info!(?shaders, "host pipeline");
         crate::host::name(&pso, || format!("{shaders:?}"));
+        let (lib_name, reload): (Option<String>, Option<PsoReloader>) = if backed {
+            let r_root = SendRoot(root.clone());
+            let r_vs = Arc::clone(stages[0].0);
+            let r_ps = stages.get(1).map(|&(s, _)| Arc::clone(s));
+            let r_gs = rect_gs.clone();
+            let r_g = SendGraphicsState(g.clone());
+            let r_name = pso_name.clone();
+            (
+                Some(pso_name),
+                Some(Box::new(move || {
+                    let host = crate::host::host()?;
+                    let vs_bytes = r_vs.translated()?.host.dxil.as_slice();
+                    let ps_bytes = r_ps.as_ref().and_then(|s| s.translated()).map_or(&[][..], |t| t.host.dxil.as_slice());
+                    let bc = |b: &[u8]| if b.is_empty() {
+                        D3D12_SHADER_BYTECODE::default()
+                    } else {
+                        D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() }
+                    };
+                    let g = r_g.get();
+                    let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                        // SAFETY: borrowed pointer the description never releases.
+                        pRootSignature: unsafe { std::mem::transmute_copy(r_root.get()) },
+                        VS: bc(vs_bytes),
+                        PS: bc(ps_bytes),
+                        GS: r_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| bc(gs)),
+                        BlendState: host_blend(&g.blend, &g.targets),
+                        SampleMask: g.sample_mask,
+                        RasterizerState: g.rasterizer,
+                        DepthStencilState: g.depth,
+                        InputLayout: D3D12_INPUT_LAYOUT_DESC {
+                            pInputElementDescs: g.inputs.as_ptr(),
+                            NumElements: g.inputs.len() as u32,
+                        },
+                        IBStripCutValue: g.strip_cut,
+                        PrimitiveTopologyType: match g.topology.0 {
+                            RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                            _ => g.topology,
+                        },
+                        NumRenderTargets: g.targets.NumRenderTargets,
+                        RTVFormats: g.targets.RTFormats,
+                        DSVFormat: g.depth_format,
+                        SampleDesc: g.samples,
+                        ..Default::default()
+                    };
+                    if depth_bounds {
+                        graphics_depth_bounds_pipeline(&host.device, r_root.get(), &desc, g.depth1(), &r_name, true)
+                            .ok()
+                            .map(|(p, _)| p)
+                    } else {
+                        super::library::reload_pso(
+                            &r_name,
+                            // SAFETY: `desc` points at live data for the call.
+                            |library, w| unsafe { library.LoadGraphicsPipeline(w, &desc) },
+                            // SAFETY: as above.
+                            || unsafe { host.device.CreateGraphicsPipelineState(&desc) },
+                        )
+                        .ok()
+                    }
+                })),
+            )
+        } else {
+            (None, None)
+        };
+        let (pso, pso_raw, last_used_ms, drawn, library_name, reload) =
+            HostPipeline::init_pso_fields(pso, lib_name, reload);
         tracing::debug!(
             ?shaders,
             depth = ?g.depth,
@@ -942,6 +1280,11 @@ impl HostPipeline {
             compute: false,
             mesh: false,
             pso,
+            pso_raw,
+            last_used_ms,
+            drawn,
+            library_name,
+            reload,
             root,
             stages: bound,
             name: format!("{shaders:?}"),
@@ -991,20 +1334,32 @@ fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
     name: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
+    reloading: bool,
+) -> windows::core::Result<(ID3D12PipelineState, bool)> {
     use windows::core::Interface;
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
     let device = device.cast::<ID3D12Device2>()?;
-    super::library::pipeline(
-        name,
-        // SAFETY: the stream holds whole subobjects pointing at live data.
-        |library, name| unsafe { library.LoadPipeline(name, &desc) },
-        // SAFETY: as above.
-        || unsafe { device.CreatePipelineState(&desc) },
-    )
+    if reloading {
+        super::library::reload_pso(
+            name,
+            // SAFETY: the stream holds whole subobjects pointing at live data.
+            |library, name| unsafe { library.LoadPipeline(name, &desc) },
+            // SAFETY: as above.
+            || unsafe { device.CreatePipelineState(&desc) },
+        )
+        .map(|pso| (pso, true))
+    } else {
+        super::library::pipeline_tracked(
+            name,
+            // SAFETY: the stream holds whole subobjects pointing at live data.
+            |library, name| unsafe { library.LoadPipeline(name, &desc) },
+            // SAFETY: as above.
+            || unsafe { device.CreatePipelineState(&desc) },
+        )
+    }
 }
 
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
@@ -1016,7 +1371,8 @@ fn graphics_depth_bounds_pipeline(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
+    reloading: bool,
+) -> windows::core::Result<(ID3D12PipelineState, bool)> {
     use windows::core::Interface;
     #[repr(C)]
     struct Stream {
@@ -1060,13 +1416,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, reloading)
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, reloading)
     }
 }
 
@@ -1081,6 +1437,7 @@ fn graphics_depth_bounds_pipeline(
 /// "already exists"). The translation makes triangle mesh shaders only
 /// (`mesh_prologue` refuses others), and the debug layer wants the two to
 /// agree (1323).
+#[allow(clippy::too_many_arguments)]
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -1089,7 +1446,8 @@ fn mesh_pipeline(
     g: &GraphicsState,
     depth_bounds: bool,
     name: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
+    reloading: bool,
+) -> windows::core::Result<(ID3D12PipelineState, bool)> {
     use windows::core::Interface;
     #[repr(C)]
     struct Stream<D> {
@@ -1122,7 +1480,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, reloading)
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1141,7 +1499,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, reloading)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }

@@ -821,16 +821,16 @@ pub(super) fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u
     span.min(cap.saturating_sub(std::time::Duration::from_nanos(spent_ns)))
 }
 
-/// Effective per-frame texture pass cap in milliseconds from the configured
-/// `VICTORY_TEXSPK_PASS_MS` baseline.
+/// Effective per-frame foreground texture pass cap in milliseconds from the
+/// configured `VICTORY_TEXSPK_PASS_MS` baseline.
 ///
 /// Cards with > 12 GiB VRAM and free room get twice the baseline cap (capped
-/// at 1000 ms) so larger staging budgets can drain, and an active catch-up
-/// burst (`fresh_due >= 512`, `room`, not critically low on commit) scales up
-/// the time ceiling (3x on `<= 12 GiB`, 12x on `> 12 GiB`, e.g. 96 ms for an
-/// 8 ms baseline) so a 38,000-slot scene-load backlog clears white/untextured
-/// models in ~2 seconds instead of stretching across ~225 frames, while
-/// returning immediately to the calm cap as soon as the fresh backlog clears.
+/// at 1000 ms) so larger staging budgets can drain. During an active catch-up
+/// burst (`fresh_due >= 512`, `room`, not critically low on commit), keep the
+/// foreground frame-pass cap bounded (`2x` on `<= 12 GiB`, `3x` on `> 12 GiB`,
+/// e.g. `24 ms` instead of the old `12x = 96 ms`) so high-speed driving into
+/// new map areas does not collapse frame rates to 10 FPS; heavy sustained
+/// streaming bursts drain asynchronously on `victory-heap-textures` (`async_bg`).
 /// Cards at `<= 12 GiB`, full cards (`!room`), or critical commit pressure keep
 /// the baseline cap.
 pub(super) fn texspk_cap_ms(
@@ -846,8 +846,8 @@ pub(super) fn texspk_cap_ms(
     }
     let large_vram = vram_budget.is_some_and(|b| b > 12 * GIB);
     let scaled = match (large_vram, catchup_active) {
-        (true, true) => base_cap_ms.saturating_mul(12),
-        (false, true) => base_cap_ms.saturating_mul(3),
+        (true, true) => base_cap_ms.saturating_mul(3),
+        (false, true) => base_cap_ms.saturating_mul(2),
         (true, false) => base_cap_ms.saturating_mul(2),
         (false, false) => base_cap_ms,
     };

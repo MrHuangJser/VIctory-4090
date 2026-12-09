@@ -726,6 +726,63 @@ pub(crate) fn keep_low_priority_off_title(what: &str) {
     }
 }
 
+/// Whether background streaming workers (`dstorage`, `uploads ahead`,
+/// `victory-heap-textures`, `victory-tex-prep`) may spill onto idle V-Cache
+/// cores when the worker CCD is saturated (`VICTORY_STREAMING_SPILL`, default
+/// on via `toggled!`), using soft CCD1 ideal-processor hints while strictly
+/// excluding `victory-submit`'s dedicated core.
+fn streaming_spill_on() -> bool {
+    crate::toggled!("VICTORY_STREAMING_SPILL")
+}
+
+/// Places a streaming I/O or texture-upload worker thread: when dual-CCD
+/// isolation carved `ALL_BUT_SUBMIT`, allows the thread on all non-submit
+/// cores across both CCDs with a soft `SetThreadIdealProcessor` preference
+/// toward worker-CCD cores and sets its priority (typically `BELOW_NORMAL` so
+/// it uses idle CCD0 headroom during driving bursts without preempting
+/// `NORMAL` title threads or ever touching `victory-submit`'s dedicated core).
+pub(crate) fn keep_streaming_worker(what: &str, priority: i32) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadAffinityMask, SetThreadIdealProcessor, SetThreadPriority,
+        SetThreadSelectedCpuSets,
+    };
+    let clamped = priority.clamp(-2, 2);
+    if streaming_spill_on()
+        && let Some((all_sets, mask, worker_lps)) = ALL_BUT_SUBMIT.get()
+    {
+        // SAFETY: our own thread and valid system CPU set IDs / mask excluding `victory-submit`.
+        unsafe {
+            let _ = SetThreadSelectedCpuSets(GetCurrentThread(), all_sets.as_ptr(), all_sets.len() as u32);
+            if *mask != 0 {
+                let _ = SetThreadAffinityMask(GetCurrentThread(), *mask);
+            }
+            if !worker_lps.is_empty() {
+                static NEXT_IDEAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let idx = NEXT_IDEAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let lp = u32::from(worker_lps[idx % worker_lps.len()]);
+                let _ = SetThreadIdealProcessor(GetCurrentThread(), lp);
+            }
+            SetThreadPriority(GetCurrentThread(), clamped);
+        }
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                what,
+                sets = all_sets.len(),
+                mask = %format!("{mask:#x}"),
+                priority = clamped,
+                "streaming workers allowed on all non-submit cores with soft CCD1 hints (VICTORY_STREAMING_SPILL=1)"
+            );
+        }
+        return;
+    }
+    keep_off_the_frames_cores(what);
+    // SAFETY: setting our own thread's priority.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), clamped);
+    }
+}
+
 /// Constrains a spawned child process (by Win32 `HANDLE`, e.g. `ffmpeg.exe`)
 /// to the non-title worker CCD bitmask when dual-CCD isolation is active.
 pub(crate) fn pin_child_process_off_title(process_handle: *mut std::ffi::c_void, what: &str) {

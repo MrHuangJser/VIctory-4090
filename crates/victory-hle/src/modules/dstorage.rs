@@ -433,6 +433,31 @@ enum Io {
 }
 
 impl Io {
+    /// Selects the default DirectStorage I/O mode when `VICTORY_DSTORAGE_IO` is
+    /// unset: on `<= 32 GiB` hosts, prefer [`Io::Direct`] (`FILE_FLAG_NO_BUFFERING`)
+    /// so streaming tens of GB of `.ttpf`/`.rpf` archives during high-speed
+    /// open-world driving does not bloat the Windows System File Cache and evict
+    /// `victory.exe`'s hot working set to the pagefile. Larger hosts keep
+    /// buffered [`Io::Handles`] to benefit from spare RAM file caching.
+    fn default_for_ram(total_phys: Option<u64>) -> Io {
+        const GIB: u64 = 1 << 30;
+        if total_phys.is_some_and(|ram| ram <= 32 * GIB) {
+            Io::Direct
+        } else {
+            Io::Handles
+        }
+    }
+
+    fn total_physical_ram() -> Option<u64> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: `dwLength` is initialized to the exact struct size.
+        unsafe {
+            let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullTotalPhys)
+        }
+    }
+
     fn chosen() -> Io {
         static CHOSEN: OnceLock<Io> = OnceLock::new();
         *CHOSEN.get_or_init(|| {
@@ -441,14 +466,12 @@ impl Io {
                 Ok("handles") => Io::Handles,
                 Ok("overlapped") => Io::Overlapped,
                 Ok("direct") => Io::Direct,
-                _ => Io::DEFAULT,
+                _ => Self::default_for_ram(Self::total_physical_ram()),
             };
             tracing::info!(?io, "dstorage: how files are read (VICTORY_DSTORAGE_IO)");
             io
         })
     }
-
-    const DEFAULT: Io = Io::Handles;
 }
 
 /// A file as the workers read it: the handle the title opened, and those
@@ -917,13 +940,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
                         #[cfg(windows)]
-                        victory_gpu::keep_off_the_frames_cores("dstorage");
-                        #[cfg(windows)]
-                        if priority != 0 {
-                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                            // SAFETY: this thread's own priority.
-                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                        }
+                        victory_gpu::keep_streaming_worker("dstorage", priority);
                         work(scheduler)
                     })
                     .is_ok()
@@ -2137,7 +2154,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = Scratch::zeroed(request.intermediate_size as usize);
+        let mut packed = Scratch::for_read(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Held::Scratch(packed)
@@ -2255,7 +2272,7 @@ fn read_source(request: &Request) -> Result<Held, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Held::Borrowed(bytes));
     }
-    let mut bytes = Scratch::zeroed(size);
+    let mut bytes = Scratch::for_read(size);
     read_into(request, &mut bytes)?;
     Ok(Held::Scratch(bytes))
 }
@@ -2276,17 +2293,103 @@ impl std::ops::Deref for Held {
     }
 }
 
+/// 4 KiB-aligned owned byte buffer for [`Scratch`] so sector-aligned
+/// `FILE_FLAG_NO_BUFFERING` (`Io::Direct`) reads hit the zero-copy
+/// `read_overlapped` fast path directly without bouncing through a thread-local
+/// copy buffer, while keeping all allocated bytes initialized for safe reuse.
+struct AlignedBuf {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    cap: usize,
+}
+
+const SCRATCH_ALIGN: usize = 4096;
+
+impl AlignedBuf {
+    fn empty() -> Self {
+        Self { ptr: std::ptr::NonNull::dangling(), len: 0, cap: 0 }
+    }
+
+    fn alloc_zeroed(cap: usize, len: usize) -> Self {
+        debug_assert!(len <= cap);
+        if cap == 0 {
+            return Self::empty();
+        }
+        let alloc_cap = cap.next_multiple_of(SCRATCH_ALIGN);
+        let layout = std::alloc::Layout::from_size_align(alloc_cap, SCRATCH_ALIGN)
+            .expect("dstorage aligned scratch layout");
+        // SAFETY: `alloc_cap > 0` and `SCRATCH_ALIGN` is a power of two; zeroed
+        // memory ensures every byte up to `cap` is initialized `u8`.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        Self { ptr, len, cap: alloc_cap }
+    }
+
+    fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    fn set_len_initialized(&mut self, len: usize) {
+        debug_assert!(len <= self.cap);
+        self.len = len;
+    }
+
+    fn zero_first(&mut self, len: usize) {
+        self.set_len_initialized(len);
+        self.as_mut_slice().fill(0);
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.len = len;
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: `self.ptr` points to `self.cap >= self.len` initialized bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            return &mut [];
+        }
+        // SAFETY: `self.ptr` points to `self.cap >= self.len` initialized bytes
+        // with exclusive ownership.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Default for AlignedBuf {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        if self.cap != 0 {
+            let layout = std::alloc::Layout::from_size_align(self.cap, SCRATCH_ALIGN)
+                .expect("dstorage aligned scratch layout");
+            // SAFETY: `self.ptr` was allocated via `std::alloc::alloc_zeroed` with `layout`.
+            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
+        }
+    }
+}
+
 /// Buffers a worker keeps between requests (`VICTORY_DSTORAGE_BUFFERS`, on
-/// unless `0`). A request's source, its zlib intermediate and the buffer of a
-/// write to scattered pages were each `vec![0; size]`: a new allocation of
-/// the size of the read, which for megabytes Windows takes as fresh pages and
-/// gives back at the end, so that every request faulted in all its pages
-/// again. A buffer kept is already in the working set. It is zeroed again
-/// before it is used, as `vec![0; size]` was, so what a request sees is the
-/// same. Per thread, at most `SPARE_COUNT` buffers of at most `SPARE_MAX`
-/// bytes; larger reads allocate as before and keep nothing (the budget is below).
+/// unless `0`). Kept buffers stay 4 KiB-aligned in the working set so
+/// `Io::Direct` sector-aligned reads bypass bounce copies and `Scratch::for_read`
+/// avoids redundant per-request `memset(0)` before full overwrite. Per thread,
+/// at most `SPARE_COUNT` buffers of at most `SPARE_MAX` bytes; larger reads
+/// allocate as before and keep nothing (the budget is below).
 struct Scratch {
-    bytes: Vec<u8>,
+    bytes: AlignedBuf,
     keep: bool,
 }
 
@@ -2346,7 +2449,7 @@ fn scratch_left(kept: &AtomicU64, capacity: u64) {
 
 /// A worker's spare buffers; those it still holds when its thread ends are
 /// let go of in the count of the bytes kept.
-struct Spares(Vec<Vec<u8>>);
+struct Spares(Vec<AlignedBuf>);
 
 impl Drop for Spares {
     fn drop(&mut self) {
@@ -2366,10 +2469,21 @@ fn buffers_on() -> bool {
 }
 
 impl Scratch {
-    /// `len` zero bytes.
+    /// `len` zero bytes (4 KiB-aligned).
     fn zeroed(len: usize) -> Scratch {
+        Self::acquire(len, true)
+    }
+
+    /// `len` initialized bytes (4 KiB-aligned) whose contents will be fully
+    /// overwritten by the caller (`read_into` / `inflate`); reuses pooled
+    /// buffers without redundant `memset(0)`.
+    fn for_read(len: usize) -> Scratch {
+        Self::acquire(len, false)
+    }
+
+    fn acquire(len: usize, zero_reused: bool) -> Scratch {
         if !buffers_on() || len > SPARE_MAX {
-            return Scratch { bytes: vec![0; len], keep: false };
+            return Scratch { bytes: AlignedBuf::alloc_zeroed(len, len), keep: false };
         }
         let spare = SPARE.with_borrow_mut(|spare| {
             let spare = &mut spare.0;
@@ -2379,14 +2493,20 @@ impl Scratch {
         if let Some(bytes) = &spare {
             scratch_left(&KEPT, bytes.capacity() as u64);
         }
-        let mut bytes = if let Some(mut bytes) = spare {
-            bytes.clear();
+        let bytes = if let Some(mut bytes) = spare {
+            if zero_reused {
+                bytes.zero_first(len);
+            } else {
+                bytes.set_len_initialized(len);
+            }
             bytes
         } else {
-            // Room for the next larger request too.
-            Vec::with_capacity(len.next_power_of_two().clamp(64 << 10, SPARE_MAX))
+            // Room for the next larger request too; fresh allocations are
+            // zero-initialized up to full capacity so later `for_read` reuses
+            // never expose uninitialized memory.
+            let cap = len.next_power_of_two().clamp(64 << 10, SPARE_MAX);
+            AlignedBuf::alloc_zeroed(cap, len)
         };
-        bytes.resize(len, 0);
         Scratch { bytes, keep: true }
     }
 
@@ -2398,13 +2518,13 @@ impl Scratch {
 impl std::ops::Deref for Scratch {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_slice()
     }
 }
 
 impl std::ops::DerefMut for Scratch {
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.bytes
+        self.bytes.as_mut_slice()
     }
 }
 

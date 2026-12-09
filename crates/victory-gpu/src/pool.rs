@@ -56,7 +56,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, !pressure) };
-    let texture_limit = limit;
+    // Scale empty texture blocks with VRAM budget (12 blocks = 768 MiB on 24 GiB
+    // instead of keeping 64 empty blocks = 4 GiB of VRAM + Windows commit across
+    // save reloads) unless `VICTORY_SPARE_BLOCKS` was explicitly set.
+    let explicit_spare = std::env::var_os("VICTORY_SPARE_BLOCKS").is_some();
+    let texture_limit = if explicit_spare {
+        limit
+    } else {
+        texture_spares(memory, limit, Some(ahead()))
+    };
     SPARES.store(texture_limit, Ordering::Relaxed);
     let critical = crate::residency::critical_commit();
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
@@ -80,6 +88,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             pool.reclaim(tick, texture_limit, true);
         }
     }
+    refresh_hud_texture_stats();
     if let Ok(mut pool) = LOCAL_UAVS.try_lock() {
         pool.reclaim(tick, local_uav_limit, true);
     }
@@ -99,7 +108,6 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-#[cfg(test)]
 fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {
     match (memory, ripe_ahead) {
         (Some([budget, ..]), Some(ripe_ahead)) => {
@@ -757,6 +765,34 @@ fn take_from_with_growth<B: Clone + 'static>(
 
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
+/// Cached `(total_heap_bytes, free_bytes)` across `&TEXTURES` + `&SMALL`,
+/// refreshed once per second in [`room`] so HUD sampling takes zero locks.
+static HUD_TEX_POOL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn refresh_hud_texture_stats() {
+    let mut total = 0u64;
+    let mut free = 0u64;
+    for p in [&TEXTURES, &SMALL] {
+        if let Ok(guard) = p.try_lock() {
+            let count = guard.blocks.iter().flatten().count() as u64;
+            total = total.saturating_add(count * BLOCK);
+            free = free.saturating_add(guard.free_bytes);
+        }
+    }
+    if total > 0 || HELD.load(Ordering::Relaxed) == 0 {
+        HUD_TEX_POOL[0].store(total, Ordering::Relaxed);
+        HUD_TEX_POOL[1].store(free, Ordering::Relaxed);
+    }
+}
+
+/// Lock-free `(held_bytes, heap_total_bytes, free_bytes)` for the F3 HUD.
+pub(crate) fn hud_texture_bytes() -> (u64, u64, u64) {
+    (
+        HELD.load(Ordering::Relaxed),
+        HUD_TEX_POOL[0].load(Ordering::Relaxed),
+        HUD_TEX_POOL[1].load(Ordering::Relaxed),
+    )
+}
 
 /// Free bytes available for placement in existing texture blocks.
 /// Returned pieces begin contributing when reclaim makes their ranges reusable.

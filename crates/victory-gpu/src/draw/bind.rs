@@ -790,7 +790,7 @@ impl State {
                     list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
+                        list.ran_indirect(p.pso_raw_hint(), &p.name, crate::host::indirects::DIRECT, _total, &self.user);
                     }
                     #[cfg(feature = "diagnostics")]
                     let wbi_tok = list.wbi_begin(|| {

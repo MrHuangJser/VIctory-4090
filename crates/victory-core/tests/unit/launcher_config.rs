@@ -240,3 +240,45 @@ fn gfx_preset_emits_env_and_auto_expands_budgets_for_high_and_ultra() {
     assert_eq!(perf_env.get("VICTORY_GFX_LIVE_RESET"), None);
     assert_eq!(perf_env.get("VICTORY_RT_HEAP_MB"), None);
 }
+
+#[test]
+fn record_video_and_live_dlss_fg_standby_env_behaviour() {
+    let mut cfg = LauncherConfig {
+        home_dir: r"D:\victory-home".to_owned(),
+        dlss_mode: "off".to_owned(),
+        framegen_mult: 0,
+        framegen_type: "dlss".to_owned(),
+        record_video: false,
+        ..Default::default()
+    };
+    // Default record_video is off -> no GPU record vars.
+    let env = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
+    assert_eq!(env.get("VICTORY_GPU_RECORD"), None);
+    // With Streamline SDK present, DLSS + FG arm in zero-cost standby so the user
+    // can toggle either ON/OFF live from the launcher without restarting.
+    assert_eq!(env.get("VICTORY_DLSS").map(String::as_str), Some("1"));
+    assert_eq!(env.get("VICTORY_DLSS_START_OFF").map(String::as_str), Some("1"));
+    assert_eq!(env.get("VICTORY_FRAMEGEN").map(String::as_str), Some("1"));
+    assert_eq!(env.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("0"));
+
+    // Enabling record_video emits CQ=20 HEVC NVENC recording into `<home>/videos`.
+    cfg.record_video = true;
+    let rec_env = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
+    assert_eq!(
+        rec_env.get("VICTORY_GPU_RECORD").map(String::as_str),
+        Some(r"D:\victory-home\videos")
+    );
+    assert_eq!(rec_env.get("VICTORY_GPU_RECORD_CODEC").map(String::as_str), Some("hevc"));
+    assert_eq!(rec_env.get("VICTORY_GPU_RECORD_CQ").map(String::as_str), Some("20"));
+    assert_eq!(rec_env.get("VICTORY_GPU_RECORD_FPS").map(String::as_str), Some("60"));
+
+    // Explicit `VICTORY_DLSS_LIVE=0` opts out of Streamline standby for pure native TAA testing.
+    cfg.custom_env.push(EnvOverride {
+        enabled: true,
+        key: "VICTORY_DLSS_LIVE".to_owned(),
+        value: "0".to_owned(),
+    });
+    let pure_env = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
+    assert_eq!(pure_env.get("VICTORY_DLSS"), None);
+    assert_eq!(pure_env.get("VICTORY_FRAMEGEN"), None);
+}
