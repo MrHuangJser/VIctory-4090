@@ -227,6 +227,8 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
 }
 
 fn give_read_back(raw: RawReadBack) {
+    let prof = crate::watch::prof_refresh();
+    let t0 = prof.then(std::time::Instant::now);
     let most = pool_cap(
         readback_pool(),
         crate::residency::pressured(),
@@ -244,8 +246,14 @@ fn give_read_back(raw: RawReadBack) {
             freed.extend(READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_window());
         }
     }
+    if prof && !freed.is_empty() {
+        TEXBACK_PROF[11].fetch_add(freed.len() as u64, Ordering::Relaxed);
+    }
     // Dropped outside the pool lock (`D3DKMTDestroyAllocation2`).
     drop(freed);
+    if let Some(t) = t0 {
+        TEXBACK_PROF[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Frees all idle read-back buffers when host memory is pressured.
@@ -302,6 +310,16 @@ pub(crate) fn wanted_linear(resource: This) -> bool {
     !kinds().is_empty() && crate::resource::is_linear_render_target(resource)
 }
 
+/// Lightweight `VICTORY_PROF_REFRESH=1` breakdown of [`land`] / [`give_read_back`]:
+/// 0: p1_read_ns, 1: p2_tile_ns, 2: p3_lock_ns, 3: p3_write_ns, 4: p4_notify_ns,
+/// 5: recycle_ns, 6: calls, 7: fully_covered, 8: whole_beside, 9: chunk_beside,
+/// 10: direct_chunks, 11: recycle_freed.
+static TEXBACK_PROF: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+pub(crate) fn prof_take() -> [u64; 12] {
+    std::array::from_fn(|i| TEXBACK_PROF[i].swap(0, Ordering::Relaxed))
+}
+
 /// An outstanding write to a specific allocation. Mapping and resource
 /// changes invalidate only the writes that could touch the replaced memory.
 struct Ticket {
@@ -311,25 +329,49 @@ struct Ticket {
     valid: AtomicBool,
 }
 
-static TICKETS: std::sync::RwLock<Vec<Weak<Ticket>>> = std::sync::RwLock::new(Vec::new());
+/// Inline metadata alongside `Weak<Ticket>` so [`invalidate`] scans under a
+/// shared read lock with zero `Weak::upgrade` atomic traffic and never acquires
+/// `TICKETS.write()` on the 99.999% of `xmem` remaps that do not overlap any
+/// live read-back target.
+struct TicketEntry {
+    owner: usize,
+    at: usize,
+    end: usize,
+    weak: Weak<Ticket>,
+}
+
+static TICKETS: std::sync::RwLock<Vec<TicketEntry>> = std::sync::RwLock::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
     let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
-    tickets.retain(|weak| weak.strong_count() != 0);
-    tickets.push(Arc::downgrade(&ticket));
+    tickets.retain(|e| e.weak.strong_count() != 0);
+    tickets.push(TicketEntry { owner, at, end, weak: Arc::downgrade(&ticket) });
     TRACKING.store(true, Ordering::Relaxed);
     ticket
 }
 
-fn invalidate(matches: impl Fn(&Ticket) -> bool) {
+fn invalidate(matches: impl Fn(usize, usize, usize) -> bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
-    TICKETS.write().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
-        let Some(ticket) = weak.upgrade() else { return false };
-        if matches(&ticket) {
+    // Fast read-only pre-check: 99.999% of streaming `xmem` remaps touch memory
+    // disjoint from the handful of active ocean/RT readback tickets. Avoiding
+    // an exclusive `RwLock::write()` eliminates cross-CCD SRWLock write-starve
+    // convoys between CCD0 streaming threads and CCD1 `victory-relay` / `victory-land`.
+    let hit = {
+        let tickets = TICKETS.read().unwrap_or_else(|e| e.into_inner());
+        tickets
+            .iter()
+            .any(|e| matches(e.owner, e.at, e.end) && e.weak.strong_count() != 0)
+    };
+    if !hit {
+        return;
+    }
+    TICKETS.write().unwrap_or_else(|e| e.into_inner()).retain(|e| {
+        let Some(ticket) = e.weak.upgrade() else { return false };
+        if matches(ticket.owner, ticket.at, ticket.end) {
             ticket.valid.store(false, Ordering::Release);
         }
         true
@@ -337,16 +379,16 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
 }
 
 pub(crate) fn released(owner: usize) {
-    invalidate(|ticket| ticket.owner == owner);
+    invalidate(|t_owner, _, _| t_owner == owner);
 }
 
 pub(crate) fn replaced(at: usize) {
-    invalidate(|ticket| ticket.at == at);
+    invalidate(|_, t_at, _| t_at == at);
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
     let end = at.saturating_add(len);
-    invalidate(|ticket| at < ticket.end && ticket.at < end);
+    invalidate(|_, t_at, t_end| at < t_end && t_at < end);
 }
 
 pub(crate) struct Target {
@@ -604,6 +646,111 @@ fn notify_landed_beside(at: usize, size: usize) {
     }
 }
 
+/// Coalesces an adjacent `(at, len)` span into `spans`.
+#[inline]
+fn push_coalesced_span(spans: &mut Vec<(usize, usize)>, at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.0.saturating_add(last.1) == at
+    {
+        last.1 += len;
+        return;
+    }
+    spans.push((at, len));
+}
+
+/// Reads `[at, at + dst.len())` into `dst` preferring direct whole-section
+/// `inplace::beside` copies (falling back per 64 KiB block when a texture spans
+/// non-contiguous physical pages, and finally to `host::read_into`).
+/// Caller must hold `watch::title_memory_reading_of(at, dst.len())`.
+fn read_via_beside_or_mapped(at: usize, dst: &mut [u8]) -> bool {
+    const K64: usize = 64 << 10;
+    let size = dst.len();
+    if size == 0 {
+        return true;
+    }
+    if let Some(beside_addr) = crate::inplace::beside(at, size) {
+        // SAFETY: `[beside_addr, beside_addr + size)` is a committed section view
+        // valid while the caller holds `title_memory_reading_of(at, size)`.
+        unsafe { std::ptr::copy_nonoverlapping(beside_addr as *const u8, dst.as_mut_ptr(), size) };
+        return true;
+    }
+    let mut off = 0usize;
+    while off < size {
+        let cur = at + off;
+        let step = (K64 - (cur % K64)).min(size - off);
+        if let Some(beside_addr) = crate::inplace::beside(cur, step) {
+            // SAFETY: `[beside_addr, beside_addr + step)` is a committed section view
+            // valid while the caller holds `title_memory_reading_of(at, size)`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(beside_addr as *const u8, dst.as_mut_ptr().add(off), step);
+            }
+        } else if !crate::host::read_into(cur as *const u8, &mut dst[off..off + step]) {
+            return false;
+        }
+        off += step;
+    }
+    true
+}
+
+/// Writes `src` into title memory `[at, at + src.len())` preferring direct
+/// `inplace::beside` copies (both whole-range and per-64 KiB physical block so
+/// fragmented 256/512 KiB ocean textures never fall back to `VirtualProtect` +
+/// `copy_mapped` + `descriptor::host::remapped`), recording written spans for
+/// post-lock watch notification.
+/// Caller must hold `watch::title_memory_reading_of(at, src.len())` and `TICKETS.read()`.
+fn write_via_beside_or_mapped(at: usize, src: &[u8], prof: bool) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    const K64: usize = 64 << 10;
+    let size = src.len();
+    let mut beside_spans = Vec::new();
+    let mut direct_spans = Vec::new();
+    if size == 0 {
+        return (beside_spans, direct_spans);
+    }
+    if let Some(beside_addr) = crate::inplace::beside(at, size) {
+        // SAFETY: `[beside_addr, beside_addr + size)` is a committed writable
+        // whole-section view valid while `_mapping` is held; `src` is disjoint.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), beside_addr as *mut u8, size) };
+        beside_spans.push((at, size));
+        if prof {
+            TEXBACK_PROF[8].fetch_add(1, Ordering::Relaxed);
+        }
+        return (beside_spans, direct_spans);
+    }
+    let mut off = 0usize;
+    let mut chunk_beside = 0u64;
+    let mut chunk_direct = 0u64;
+    while off < size {
+        let cur = at + off;
+        let step = (K64 - (cur % K64)).min(size - off);
+        if let Some(beside_addr) = crate::inplace::beside(cur, step) {
+            // SAFETY: `[beside_addr, beside_addr + step)` is a committed writable
+            // whole-section view valid while `_mapping` is held; `src` is disjoint.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(off), beside_addr as *mut u8, step);
+            }
+            push_coalesced_span(&mut beside_spans, cur, step);
+            chunk_beside += 1;
+        } else {
+            crate::host::copy_mapped(cur as *mut u8, src.as_ptr().wrapping_add(off), step, true);
+            push_coalesced_span(&mut direct_spans, cur, step);
+            chunk_direct += 1;
+        }
+        off += step;
+    }
+    if prof {
+        if chunk_beside > 0 {
+            TEXBACK_PROF[9].fetch_add(chunk_beside, Ordering::Relaxed);
+        }
+        if chunk_direct > 0 {
+            TEXBACK_PROF[10].fetch_add(chunk_direct, Ordering::Relaxed);
+        }
+    }
+    (beside_spans, direct_spans)
+}
+
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
@@ -618,26 +765,38 @@ pub(crate) fn land(back: &Back) {
         note_stale();
         return;
     }
+    let prof = crate::watch::prof_refresh();
+    if prof {
+        TEXBACK_PROF[6].fetch_add(1, Ordering::Relaxed);
+        if back.fully_covered {
+            TEXBACK_PROF[7].fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let (at, end) = back.range();
     let size = end - at;
     let data = back.buffer.data();
     let capacity = back.buffer.capacity() as usize;
-    let outcome = with_tiled_scratch(size, |tiled| -> Option<(Option<(usize, usize)>, Option<(usize, usize)>)> {
+    let outcome = with_tiled_scratch(size, |tiled| -> Option<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
         // Phase 1: snapshot title bytes only when subresources do not bijectively
         // overwrite every byte of `[at, end)`. Full-coverage readbacks skip the
         // locks and title-RAM read entirely.
         if !back.fully_covered {
-            let _mapping = crate::watch::title_memory_reading();
+            let t1 = prof.then(std::time::Instant::now);
+            let _mapping = crate::watch::title_memory_reading_of(at, size);
             let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
             if !back.ticket.valid.load(Ordering::Acquire) {
                 note_stale();
                 return None;
             }
-            if !crate::host::read_into(at as *const u8, tiled) {
+            if !read_via_beside_or_mapped(at, tiled) {
                 return None;
+            }
+            if let Some(t) = t1 {
+                TEXBACK_PROF[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
         }
         // Phase 2: tile from the persistently-mapped readback buffer outside all locks.
+        let t2 = prof.then(std::time::Instant::now);
         for (i, (footprint, rows)) in back.footprints.subresources.iter().enumerate() {
             let mips = back.footprints.mips;
             let (mip, slice) = (i as u32 % mips, i as u32 / mips);
@@ -657,40 +816,42 @@ pub(crate) fn land(back: &Back) {
                 return None;
             }
         }
-        // Phase 3: re-verify ticket validity under both locks and prefer direct
-        // `inplace::beside` copy for physical-page views (zero `VirtualProtect`,
-        // zero `ReadProcessMemory`, zero `GUARDS` lock).
-        let mut wrote_beside = None;
-        let mut wrote_direct = None;
-        {
-            let _mapping = crate::watch::title_memory_reading();
-            let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
-            if !back.ticket.valid.load(Ordering::Acquire) {
-                note_stale();
-                return None;
-            }
-            if size > 0 {
-                if let Some(beside_addr) = crate::inplace::beside(at, size) {
-                    // SAFETY: `[beside_addr, beside_addr + size)` is a committed
-                    // writable whole-section view valid while `_mapping` is held;
-                    // `tiled` is a thread-local buffer disjoint from section memory.
-                    unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), beside_addr as *mut u8, size) };
-                    wrote_beside = Some((at, size));
-                } else {
-                    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
-                    wrote_direct = Some((at, size));
-                }
-            }
+        if let Some(t) = t2 {
+            TEXBACK_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        Some((wrote_beside, wrote_direct))
+        // Phase 3: re-verify ticket validity under both locks and prefer direct
+        // `inplace::beside` copies (whole-range or per-64 KiB physical block so
+        // non-contiguous physical pages never fall back to `VirtualProtect` +
+        // `descriptor::host::remapped`).
+        let t3_lock = prof.then(std::time::Instant::now);
+        let _mapping = crate::watch::title_memory_reading_of(at, size);
+        let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = t3_lock {
+            TEXBACK_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        if !back.ticket.valid.load(Ordering::Acquire) {
+            note_stale();
+            return None;
+        }
+        let t3_wr = prof.then(std::time::Instant::now);
+        let res = write_via_beside_or_mapped(at, tiled, prof);
+        if let Some(t) = t3_wr {
+            TEXBACK_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        Some(res)
     });
-    let Some((wrote_beside, wrote_direct)) = outcome else {
+    let Some((beside_spans, direct_spans)) = outcome else {
         return;
     };
-    if let Some((dst, len)) = wrote_beside {
+    let t4 = prof.then(std::time::Instant::now);
+    for (dst, len) in beside_spans {
         notify_landed_beside(dst, len);
-    } else if let Some((dst, len)) = wrote_direct {
+    }
+    for (dst, len) in direct_spans {
         crate::watch::landed_direct_range(dst, len);
+    }
+    if let Some(t) = t4 {
+        TEXBACK_PROF[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {

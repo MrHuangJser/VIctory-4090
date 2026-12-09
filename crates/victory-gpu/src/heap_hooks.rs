@@ -329,9 +329,9 @@ fn way(block: usize) -> u64 {
         return 1;
     }
     let page = base + block * BLOCK;
-    // No change of mapping meanwhile (the runtime's own change, if one is
-    // under way, ends first).
-    let _reading = crate::watch::title_memory_reading();
+    // No change of mapping on this 64 KiB block meanwhile (the runtime's own
+    // change, if one is under way, ends first).
+    let _reading = crate::watch::title_memory_reading_of(page, BLOCK);
     let Some((ours, _)) = crate::inplace::beside_page(page) else {
         // (Not noted: the page may be shown in a moment.)
         COUNTS[NO_WAY].fetch_add(1, Relaxed);

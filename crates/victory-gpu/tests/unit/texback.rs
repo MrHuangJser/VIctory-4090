@@ -549,3 +549,137 @@ fn linear_2d_render_target_is_wanted_and_lands_bit_exact_on_gpu() {
 
     release(linear_rt);
 }
+
+#[test]
+fn ticket_invalidation_read_fast_path_and_span_coalescing() {
+    let t1 = track(0xAA01, 0x10_0000, 0x18_0000);
+    let t2 = track(0xAA02, 0x20_0000, 0x24_0000);
+
+    // Disjoint remaps/replacements/releases take the read-only fast path and leave both valid.
+    for i in 0..64 {
+        remapped(0x80_0000 + i * 0x10000, 0x10000);
+    }
+    replaced(0x90_0000);
+    released(0xFFFF);
+    assert!(t1.valid.load(Ordering::Acquire));
+    assert!(t2.valid.load(Ordering::Acquire));
+
+    // Boundary touch `[0x18_0000, 0x19_0000)` is disjoint from `[0x10_0000, 0x18_0000)`.
+    remapped(0x18_0000, 0x10000);
+    assert!(t1.valid.load(Ordering::Acquire));
+
+    // Overlapping remap escalates to write lock and invalidates only `t1`.
+    remapped(0x17_F000, 0x2000);
+    assert!(!t1.valid.load(Ordering::Acquire));
+    assert!(t2.valid.load(Ordering::Acquire));
+
+    // Drop `t1` and ensure a dead Weak matching `t1`'s range no longer triggers escalation.
+    drop(t1);
+    remapped(0x10_0000, 0x8_0000);
+    assert!(t2.valid.load(Ordering::Acquire));
+
+    released(0xAA02);
+    assert!(!t2.valid.load(Ordering::Acquire));
+
+    let mut spans = Vec::new();
+    push_coalesced_span(&mut spans, 0x10000, 0x10000);
+    push_coalesced_span(&mut spans, 0x20000, 0x10000);
+    push_coalesced_span(&mut spans, 0x40000, 0x10000);
+    push_coalesced_span(&mut spans, 0x50000, 0x08000);
+    assert_eq!(spans, vec![(0x10000, 0x20000), (0x40000, 0x18000)]);
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_texback_tickets_contention_vs_read_fast_path() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    // Reproduces Harbor/Rotation streaming: 4 `victory-land` threads holding
+    // `TICKETS.read()` across 16x 256 KiB memcpy/frame while 2 CCD0 `xmem`
+    // threads fire 25,000 unrelated `remapped(addr, 64K)` invalidations.
+    let run_mode = |read_fast_path: bool| -> (f64, f64, u64) {
+        let lock = Arc::new(RwLock::new(Vec::<TicketEntry>::new()));
+        let mut live = Vec::new();
+        for i in 0..16usize {
+            let at = 0x1000_0000 + i * 0x10_0000;
+            let t = Arc::new(Ticket { owner: i + 1, at, end: at + 0x8_0000, valid: AtomicBool::new(true) });
+            lock.write().unwrap().push(TicketEntry { owner: t.owner, at, end: t.end, weak: Arc::downgrade(&t) });
+            live.push(t);
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let max_reader_us = Arc::new(AtomicU64::new(0));
+        let reader_ns_sum = Arc::new(AtomicU64::new(0));
+        let mut readers = Vec::new();
+        for r in 0..4usize {
+            let lock = lock.clone();
+            let done = done.clone();
+            let max_us = max_reader_us.clone();
+            let sum_ns = reader_ns_sum.clone();
+            readers.push(std::thread::spawn(move || {
+                let src = vec![(r as u8).wrapping_add(1); 256 << 10];
+                let mut dst = vec![0u8; 256 << 10];
+                let mut ops = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    let t0 = Instant::now();
+                    let _g = lock.read().unwrap();
+                    let wait_ns = t0.elapsed().as_nanos() as u64;
+                    sum_ns.fetch_add(wait_ns, Ordering::Relaxed);
+                    max_us.fetch_max(wait_ns / 1000, Ordering::Relaxed);
+                    dst.copy_from_slice(&src);
+                    std::hint::black_box(dst[0]);
+                    ops += 1;
+                }
+                ops
+            }));
+        }
+        let t_start = Instant::now();
+        let mut writers = Vec::new();
+        for w in 0..2usize {
+            let lock = lock.clone();
+            writers.push(std::thread::spawn(move || {
+                for i in 0..12_000usize {
+                    let at = 0x8000_0000 + (w * 0x1000_0000) + i * 0x10000;
+                    let end = at + 0x10000;
+                    if read_fast_path {
+                        let hit = {
+                            let g = lock.read().unwrap();
+                            g.iter().any(|e| at < e.end && e.at < end && e.weak.strong_count() != 0)
+                        };
+                        if hit {
+                            lock.write().unwrap().retain(|e| e.weak.strong_count() != 0);
+                        }
+                    } else {
+                        lock.write().unwrap().retain(|e| {
+                            let Some(t) = e.weak.upgrade() else { return false };
+                            if at < t.end && t.at < end {
+                                t.valid.store(false, Ordering::Release);
+                            }
+                            true
+                        });
+                    }
+                }
+            }));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        let wall_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        done.store(true, Ordering::Relaxed);
+        let reader_ops: u64 = readers.into_iter().map(|h| h.join().unwrap()).sum();
+        let avg_wait_us = (reader_ns_sum.load(Ordering::Relaxed) as f64) / (reader_ops.max(1) as f64) / 1000.0;
+        let _keep = (live, Duration::ZERO);
+        (wall_ms, avg_wait_us, max_reader_us.load(Ordering::Relaxed))
+    };
+
+    let (old_ms, old_wait, old_max) = run_mode(false);
+    let (new_ms, new_wait, new_max) = run_mode(true);
+    eprintln!(
+        "texback TICKETS bench (24,000 unrelated remaps + 4x 256KiB readers):\n  \
+         OLD (RwLock::write): wall={old_ms:.2} ms, reader_lock_wait_avg={old_wait:.2} us, reader_max_stall={old_max} us\n  \
+         NEW (read fastpath): wall={new_ms:.2} ms, reader_lock_wait_avg={new_wait:.2} us, reader_max_stall={new_max} us\n  \
+         speedup={:.2}x",
+        old_ms / new_ms.max(0.001)
+    );
+    assert!(new_ms < old_ms, "read fast path must beat exclusive write lock");
+}

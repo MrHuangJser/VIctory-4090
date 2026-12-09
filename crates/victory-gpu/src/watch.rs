@@ -5979,14 +5979,17 @@ pub(crate) mod rangelock;
 /// kept out whatever the switch says; a read takes the one the switch says.
 static RANGES: rangelock::RangeLock = rangelock::RangeLock::new();
 
-/// `VICTORY_RANGE_LOCK=1`: reads of title memory in place hold only their
-/// range ([`RANGES`]); off by default, every read holds [`MAPPING`].
+/// `VICTORY_RANGE_LOCK` (on by default; `=0` falls back to global [`MAPPING`]):
+/// reads of title memory in place hold only their range ([`RANGES`]), preventing
+/// streaming `xmem` remaps from starving `texback::land` and texture refreshes
+/// (`p04-texback-xray` measured 45.8 thread-ms / 14.5 ms wall stalls under global
+/// `MAPPING`; enabling range locking dropped `relay_gap` peak 13.6 -> 2.8 ms).
 pub(crate) fn range_lock() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     // 0 not asked yet, 1 off, 2 on.
     match RANGE_LOCK.load(Relaxed) {
         0 => {
-            let on = std::env::var_os("VICTORY_RANGE_LOCK").is_some_and(|v| v == "1");
+            let on = std::env::var_os("VICTORY_RANGE_LOCK").is_none_or(|v| v != "0");
             RANGE_LOCK.store(if on { 2 } else { 1 }, Relaxed);
             on
         }

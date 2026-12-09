@@ -2757,6 +2757,69 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
 - **Dual Visual QA (`opt59b-gpu-bar-clean`)**: full-clip motion-compensated scan reported `1,683` unique frames (`37.33 fps`), `canopy_max = 0.0`, `ge10 = 0`, `1f = 1` (`peak1_t21.1s_sc9.1` confirmed benign protagonist arm/leg stride across sunlit asphalt shadow), `2f = 0`; both parent inspection and persistent `flash` Visual QA Reviewer (`0606d204`) signed off **PASS** (`0` dropouts, `0` BAR/barrier artifacts, exact 1440p DLAA + HWRT ON + FG OFF HUD parity).
 - **Static & Unit Gates**: `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings` (default + `--all-features`), `cargo test -p victory-gpu --lib --locked` (`952 passed; 0 failed`), and `cargo xtask policy --staged` **PASS**.
 
+### 4. Falsified & Reverted: Wave 4C-3 DXIL Bitcode Pass Bundle (`opt60-wave4c3`, `opt60b-wave4c3-hot`)
+- **Tested hypothesis**: adding intra-pipeline `drop_dead_insts`, `narrow_raw_buffer_loads` (including `min_l > 0` offset-shifting `Add` insertion), `StructuredBuffer` coalescing/alignment, loop-induction `Op::Phi` `known_bits`, expanded `clear_uniform_handle_flags`, `MAX_COALESCE_SPAN = 24 -> 64`, and post-`rebranch_guarded_clusters` re-runs in `crates/victory-shader/src/emit/bitcode/opt.rs`.
+- **Verification**: all `503/503` `victory-shader` tests (including `dxil.dll` 1.6, WARP, and RTX 4090 D) passed; `preload` translated all `25,790` shaders (`0` new failures) and warmed `9,172 / 9,172` PSOs (`0` bad); full-clip visual QA on `opt60-wave4c3` was clean (`1,750` unique frames, `canopy_max = 6.03`, `ge10 = 0`, `1f = 0`, `2f = 0`).
+- **Controlled A/B outcome (reverted)**:
+  - `opt60-wave4c3` (first run with uncompacted `1,113 MB` library): `28.74 FPS`, `gpu_busy = 22.81 ms` (`title = 21.08 ms`).
+  - `opt60b-wave4c3-hot` (matched compacted `340.6 MB` library, `pressures = 0`, `FreeGB = 19.42 GiB` vs `opt59b` `340.8 MB`, `FreeGB = 19.69 GiB`): `29.86 FPS`, **`gpu_busy = 22.25 ms` (`+0.42 ms` slower than `opt59b`'s `21.83 ms`; `title = 20.43 ms` vs `20.10 ms`, `+0.33 ms`)**, `p95 = 59.36 ms` vs `54.00 ms`.
+  - **Root cause**: widening `MAX_COALESCE_SPAN` (`24 -> 64`) extended 128-bit load live ranges across long ALU blocks, elevating VGPR pressure / reducing SM occupancy on Ada Lovelace, and `min_l > 0` narrowing inserted extra offset `Add` instructions. Cleanly reverted `crates/victory-shader/` back to `f7db7249` (preserving the hot `f7db7249` shader cache) and pruned `opt60*.mp4`.
+
+---
+
+## 2026-12-09 — GPU-Idle X-Ray (`p02`/`p03`) & Falsification of Wave 5A (`diff_hot_rest` & `VICTORY_CCD1_CLUSTER_PIN`)
+
+### 1. Zero-Overhead GPU-Idle & CCD1 Descriptor-Table X-Ray (`p02-gpu-idle-prof`, `p03-prof-tables`)
+- Added opt-in (`VICTORY_PROF_REFRESH=1`) `card_idle_prof/f` + `send_prof/f` instrumentation (`host.rs`, `queue/behind.rs`) attributing every GPU idle gap (`nothing of ours queued`) to `send_pres` / `send_sub` / `send_idle` (`lane_busy` / `lane_rec` / `lane_empty` / `lane_fv`).
+- **Falsified `SendItem::Present` blocking hypothesis**: `send_prof/f` measured total present work at `0.57 ms/f` (`copy=0.27 dxgi=0.26 meter=0.04`), and `97.5%` of GPU idle time (`7.36 / 7.55 ms`, `92%` in `>= 2 ms` gaps) occurred with `victory-send` completely idle (`send_idle`):
+  - `lane_busy = 3.01–3.46 ms/f` (`victory-submit` `18.3–19.6 ms`, dominated by `refreshes = 8.4 ms` and `cpu_back = 9.0 ms`).
+  - `lane_rec = 1.64–3.24 ms/f` (`lane_wait: rec = 6.5–9.1 ms/f` waiting on CCD1 `victory-list-*` consuming `122–155 thread-ms/f`, with `bind_tables = 85–97 thread-ms/f` and single-list compute spikes `rec_max = 9.9–85.9 ms [c=289..385, 8 ind + 61..85 dsp, maxop=6.9–38.9 ms / op=12]`).
+  - `lane_empty = 0.95–2.38 ms/f` (`lane_wait: empty = 3.5–4.1 ms/f` title submission gap).
+- **`tables_prof/f` breakdown (`p03-prof-tables`, `bind_tables = 84.6–97.2 thread-ms/f`)**:
+  - `listed = 42.3–51.5 ms` (`cold = 13.0–15.2 ms` across `14,606–15,435/f` cold views — `96%` `PLACED` buffer SRVs `pb = 14,108–14,730/f`; `hit = 10.0–11.1 ms` across `66.4–69.4K/f`; `rd = 5.2–11.8 ms` across `22.2–23.0K/f` `readable_listed_uav` runs), `cbv_other = 8.2–9.3 ms`, `key_hit = 8.1–8.8 ms` (`8.6–8.8K` hits + `13.3K` misses), `direct = 4.9–5.5 ms` (`65K/f`), `prep = 3.5–3.9 ms`, `flush = 1.5–1.7 ms`, plus `bind_roots = 12.7–14.4 ms` (`rsrv = 4.5–5.9 ms`).
+
+### 2. Falsified & Reverted: Wave 5A (`VICTORY_CCD1_CLUSTER_PIN` & `watch.rs` `diff_hot_rest`)
+- **`VICTORY_CCD1_CLUSTER_PIN` (`opt61-wave5a`)**: despite `-53.0%` in synthetic preemption microbenchmark, wide CCD1 cluster affinity (`0xfff000` + `SetThreadIdealProcessor`) allowed Windows 11 AMD 3D V-Cache PPM to core-park CCD1 cores, regressing `opt61-wave5a` (`30.45 FPS`, `p95 = 57.3 ms`) vs `opt59b` (`31.36 FPS`, `p95 = 51.2 ms`). Reverted to dedicated per-core 2-SMT pinning.
+- **`watch.rs` `diff_hot_rest` (`opt62-diffhot-clean`, `FreeGB = 22.04 GiB`)**:
+  - First fixed the initial self-blacklisting bug (`Shadow::is_diff_carded()` in `shadow.rs`, validated by `watch::tests` `41/41` and `bench_watch_diff_hot_vs_baseline` showing `21.4×` faster synthetic `guard_round`).
+  - Live `data-road` verification (`opt62-diffhot-clean`) decisively falsified skipping `PAGE_READONLY` protection for hot `diff_guarded` 64 KiB blocks: **`AVG = 28.22 FPS` (vs `opt59b` `31.36 FPS`, `-3.14 FPS`)**, **`MIN = 14.8 FPS` (vs `24.9 FPS`)**, **`refreshes_ms = 10.80 ms` (vs `9.38 ms`, `+1.42 ms`)**, **`cpu_back_ms = 14.14 ms` (vs `10.04 ms`, `+4.10 ms`)**, and card upload ranges doubled from **`7,506` to `15,177 ranges/f` (`2.02×`)**.
+  - **Root cause**: resting 64 KiB blocks unguarded for `150 ms` forces every subsequent frame in the window to CPU-scan/diff untouched blocks and fragments upload ranges `2×`, far outweighing the saved `VirtualProtect` calls (consistent with earlier `opt11-guard-hot` and `opt43-watch-diffhot-uvp`). Cleanly reverted `watch.rs`, `shadow.rs`, `cores.rs`, and pruned `opt62-diffhot-clean.mp4`.
+
+---
+
+## 2026-12-09 — Eliminating the `45.79 thread-ms` Global `MAPPING.read()` Lock Storm (`texback` T1/T2/T3 + Default `VICTORY_RANGE_LOCK`) & B2 Foliage-Dropout Bisection
+
+### 1. Root Cause of Cross-Run Random `10–15 FPS` Collapses (`p04-texback-xray`)
+- Auditing 17 historical runs (`opt58-clean` `33.60 FPS` vs `opt58-recheck` `27.64 FPS`, `p02` vs `p03`, `opt64`, `opt65`) showed identical binaries intermittently dropping to `15–24 FPS` (`idle_out = 11.9 ms`, `bk = 13–22 ms`, `C2 = 91–94%`) whenever streaming overlapped with texture read-backs, with `R = 0.999` correlation against `RELAY_RB(tex)` (`1.0 ms -> 33 FPS` vs `8.7–16.07 ms -> 16–23 FPS`).
+- Adding an opt-in 6-stage `TEXBACK(...)` probe under `VICTORY_PROF_REFRESH=1` (`p04-texback-xray`) pinpointed the exact stall:
+  - `TEXBACK(n=17.0 full=17.0 wb=1.0 cb=0.0 dc=72.0 free=0.0 | p1=0.00 tile=1.16 lock=45.79 wr=0.81 not=0.03 rec=0.00 ms)`.
+  - Actual tiling + writes for 17 read-back textures/frame took only `~1.9 ms`, while `lock=45.79 thread-ms/f` (`14.51 ms` wall-clock on `victory-relay`) was blocked waiting on the global `MAPPING.read()` lock against concurrent `xmem` streaming `MAPPING.write()` calls because `VICTORY_RANGE_LOCK` defaulted to OFF. Holding up `victory-relay` delayed `Late::Signal` and starved the GPU for up to `35 ms`.
+
+### 2. Landed Changes (`victory-gpu`, zero shader cache invalidation)
+- **`texback` T1 (`crates/victory-gpu/src/texback.rs`, `tests/unit/texback.rs`)**:
+  - Replaced unconditional global `TICKETS.write()` locking in `texback::remapped` with inline `TicketEntry` metadata and a read-lock fast path (`TICKETS.read()`), acquiring the write lock only when an actual overlap requires invalidation.
+  - `--release` multi-threaded microbenchmark (`texback::tests::bench_texback_tickets_contention_vs_read_fast_path`, 24,000 non-overlapping remaps + 4 reader threads): `19.81 ms (max stall 100 µs)` -> **`0.38 ms (max stall 0 µs)` (`51.63×` speedup)**.
+- **`texback` T2 + Default `VICTORY_RANGE_LOCK` (`texback.rs`, `watch.rs`, `heap_hooks.rs`, `texture.rs`)**:
+  - Upgraded `texback::land` to chunk non-contiguous 64 KiB pages through `inplace::beside` instead of falling back to whole-texture `copy_mapped`.
+  - Flipped `VICTORY_RANGE_LOCK` (`watch::range_lock()`) to default ON (`toggled!`, disable with `=0`) and migrated the remaining whole-table `title_memory_reading()` call sites in `texback.rs`, `heap_hooks.rs`, and `texture.rs` to range-scoped `title_memory_reading_of(...)`.
+- **`texback` T3 (`texback.rs`, `host.rs`)**:
+  - Added zero-overhead `TEXBACK(...)` 6-stage telemetry emitted only when `VICTORY_PROF_REFRESH=1`.
+
+### 3. B2 Foliage-Dropout Bisection & Clean Baseline Verification (`opt67-rangelock-nob2`)
+- **B2 (`LocalShadow` + `ListViews::l1` + `shadow::find_or_reuse`) bisection**:
+  - While B2 cut `cpu_submit` (`-1.2 ms`) and `thin` (`-12 ms`), both high-FPS B2 runs (`opt63`, `opt66-b2-rangelock`) exhibited a confirmed 1–2 frame canopy dropout on the same background tree (`tile = [7, 2]`, A-B-B-A at `t = 12.03s` in `opt66`).
+  - Across six high-FPS runs without B2 (`opt54-bar9216`, `opt56-c1b-eb`, `opt58-clean`, `opt59b-gpu-bar-clean`, `opt60-wave4c3`, and `opt67-rangelock-nob2`, totalling `10,561` unique frames), `canopy_ge_10 = 0` on every run. B2 was cleanly reverted off-tree for targeted root-cause isolation of its safe subset.
+- **Live A/B (`opt67-rangelock-nob2` vs `opt59b-gpu-bar-clean`, 1440p DLAA, HWRT ON, FG OFF)**:
+  - `victory-relay` title-memory read-lock wait dropped from `14.51 ms` (`p04`) to **`0.01–0.02 ms`**; harbor streaming held **`32.01 FPS` (median `33.45`, peak `37.3`)** with zero lock-storm collapses (`1,553` rendered frames in 45.9s).
+  - Matched roadside + 360° orbit (`TAIL30`): `fps_min = 25.6` (vs `24.9`), `p95 = 54.29 ms` (vs `54.51 ms`), **`refreshes = 9.02 ms` (`-0.41 ms`)**, **`cpu_back = 9.86 ms` (`-0.36 ms`)**, **`CLOCK idle_tot = 7.38 ms` (`inSub = 3.99`, `out = 3.39`, `busy = 78.0%` vs `7.66 ms` / `77.5%`)**, `0` D3D12 errors.
+- **Dual Visual QA (`opt67-rangelock-nob2`)**:
+  - Full-clip motion-compensated scan: `1,740` unique frames (`37.91 fps`), **`canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 0`**.
+  - Both parent `read_file` inspection (HUD + 12-panel storyboard) and persistent `flash` Visual QA Reviewer (`0606d204`) signed off **PASS** (`0` dropouts, `0` texture/lighting regressions, exact 1440p DLAA + HWRT ON + FG OFF HUD parity).
+- **Static, Unit & Policy Gates**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`), `cargo test --locked -p victory-gpu --lib -- texback:: rangelock:: watch::`, `cargo test --locked -p victory-hle --lib -- xmem::`, and `cargo xtask policy --staged` **PASS**.
+
+
+
+
 
 
 

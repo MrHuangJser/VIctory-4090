@@ -16998,8 +16998,9 @@ fn submit_split_line(frames: f64) -> (f64, f64, f64) {
         let lmax_ns = FRONT_LARGE_MAX[0].swap(0, Ordering::Relaxed);
         let lmax_len = FRONT_LARGE_MAX[1].swap(0, Ordering::Relaxed);
         let lmax_fl = FRONT_LARGE_MAX[2].swap(0, Ordering::Relaxed);
+        let tb = crate::texback::prof_take().map(|n| n as f64 / frames);
         tracing::info!(
-            "front_detail/f: sort={:.2} tex_sum={:.2} large_sum={:.2} small_sum={:.2} tail_sum={:.2} (tex={:.2} large={:.2} peak={:.2}ms/{}KB/ww={}/card={}) copylock={:.2} ms | sub_fallback={:.1} under={:.0}/{:.0} [ask={:.2} scan={:.2} mlock={:.2} merge={:.2} fin={:.2}] | s1[snap={:.2} stale={:.2} settle={:.2} nc_scan={:.2} nc_dirty={:.2} nc_copy={:.2} (alloc={:.2} cp={:.2} cmt={:.2} miss={:.1} wb={}) nc_wait={:.2} jobs={:.0} nc_mb={:.1}] | pcov_d(blk={:.0} vp={:.0}/{:.2}ms def={:.0} fail={:.0} hot={:.0} fb={:.0})",
+            "front_detail/f: sort={:.2} tex_sum={:.2} large_sum={:.2} small_sum={:.2} tail_sum={:.2} (tex={:.2} large={:.2} peak={:.2}ms/{}KB/ww={}/card={}) copylock={:.2} ms | sub_fallback={:.1} under={:.0}/{:.0} [ask={:.2} scan={:.2} mlock={:.2} merge={:.2} fin={:.2}] | s1[snap={:.2} stale={:.2} settle={:.2} nc_scan={:.2} nc_dirty={:.2} nc_copy={:.2} (alloc={:.2} cp={:.2} cmt={:.2} miss={:.1} wb={}) nc_wait={:.2} jobs={:.0} nc_mb={:.1}] | pcov_d(blk={:.0} vp={:.0}/{:.2}ms def={:.0} fail={:.0} hot={:.0} fb={:.0}) | TEXBACK(n={:.1} full={:.1} wb={:.1} cb={:.1} dc={:.1} free={:.1} | p1={:.2} tile={:.2} lock={:.2} wr={:.2} not={:.2} rec={:.2} ms)",
             fd[0] / 1e6, fd[1] / 1e6, fd[2] / 1e6, fd[3] / 1e6,
             fd[4] / 1e6, fd[5] / 1e6, fd[6] / 1e6,
             lmax_ns as f64 / 1e6, lmax_len >> 10, lmax_fl & 1, (lmax_fl >> 1) & 1,
@@ -17010,6 +17011,8 @@ fn submit_split_line(frames: f64) -> (f64, f64, f64) {
             nc[0] / 1e6, nc[1] / 1e6, nc[2] / 1e6, nc[3], nc_wb,
             s1[6] / 1e6, s1[7], s1[8] / 1048576.0,
             pc[0], pc[1], pc[2] / 1e6, pc[3], pc[4], pc[5], afb,
+            tb[6], tb[7], tb[8], tb[9], tb[10], tb[11],
+            tb[0] / 1e6, tb[1] / 1e6, tb[2] / 1e6, tb[3] / 1e6, tb[4] / 1e6, tb[5] / 1e6,
         );
     }
     (all + after, ms[6], ms[4])

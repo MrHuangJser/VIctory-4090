@@ -1663,7 +1663,7 @@ fn fill_plane(
     if read {
         return;
     }
-    let _pin = crate::watch::title_memory_reading();
+    let _pin = crate::watch::title_memory_reading_of(at, len);
     if straight && crate::host::read_into(at as *const _, out) {
         return;
     }
