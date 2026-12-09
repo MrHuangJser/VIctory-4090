@@ -2879,16 +2879,27 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
 - Unit tests (`host::recorder` `6/6`, `host::spare` `7/7`, `ahead::` `9/9`, `gameinput::tests::skip_xinput` `1/1`): **PASS**.
 - `cargo xtask policy --staged`: **PASS**.
 
+---
 
+## 2026-12-09 (Large-File Decomposition Waves 4–5 & Sync `Host::submit` `card.sync` Fix)
 
+### 1. Pure Module Decomposition (Waves 4–5 — Zero Behaviour Change, Zero Shader Cache Invalidation)
+- Continued executing `docs/module-decomposition-plan.md` by splitting the two largest GPU runtime files into cohesive, single-responsibility submodules:
+  - **`crates/victory-gpu/src/host.rs`**: reduced **`14,883` → `8,133` lines** (cumulative **`-14,192` lines / `-63.6%`** from the original `22,325` lines) via 3 new submodules:
+    - `crates/victory-gpu/src/host/list_ops.rs` (`3,093` lines): `HostList` recording, `close()`, prelude, barrier, refresh, and scratch helpers.
+    - `crates/victory-gpu/src/host/buffers.rs` (`1,165` lines): `shared_buffer`/`upload_buffer`/`uav_buffer`/`fetch_buffer`, DXGI `video_memory()` budget-jump throttling, and local UAV trimming.
+    - `crates/victory-gpu/src/host/flight.rs` (`2,522` lines): `Sent`, `Flight`, `Late`, `Line`, `Handoff`, `PooledPreludeFlight`, `RelayFetch`, and `RelayBack` in-flight resource lifecycle.
+  - **`crates/victory-gpu/src/hwrt.rs`**: reduced **`7,531` → `4,863` lines (`-2,668` lines / `-35.4%`)** via 3 new submodules:
+    - `crates/victory-gpu/src/hwrt/abi.rs` (`1,118` lines): Xbox GDK DXR ABI layouts, `REMAP_HLSL`, compressed vertex decoding, and `ReadableCache`.
+    - `crates/victory-gpu/src/hwrt/arena.rs` (`1,317` lines): `HostAs`, `AsLease`, `BlasArena`, `BlasPool`, `TableRing`, `ScratchPool`, and `InitQueue`.
+    - `crates/victory-gpu/src/hwrt/check.rs` (`239` lines): externalized `VICTORY_HW_RT_CHECK=1` validation module.
 
+### 2. Synchronous `Host::submit` `card.sync` Bug Fix (`crates/victory-gpu/src/host.rs`)
+- **Problem**: `hwrt::tests` (which run with `!relay()` / non-`publish` synchronous `Host::submit`) caught a regression from `VICTORY_COALESCE_CARD_EXEC`: `card_record()` deferred `card_sync` into `CardPlan::sync`, which `send_published()` consumed, while the synchronous `Host::submit` path (`host.execute` / `VICTORY_SUBMIT_SPLIT=0`) never prepended `card.sync.take()` to `lists`, silently dropping card uploads (`COMMITTED_TRIANGLE_HIT = 0` across 8 DXR tests).
+- **Fix**: Prepended `card.sync.take()` ahead of `cross_copy` / title lists in `Host::submit` and updated `list_tags` for `WBI` tracking.
 
-
-
-
-
-
-
-
-
+### 3. Verification
+- `cargo test -p victory-gpu --lib -- hwrt:: host::` (with Windows SDK `dxcompiler.dll` on `PATH`): **241 passed, 0 failed, 29 ignored** (including all `20/20` `hwrt::tests`).
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` + `--all-features`: **PASS**.
+- `cargo xtask policy --staged`: **PASS**.
 
