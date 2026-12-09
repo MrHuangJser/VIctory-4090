@@ -78,9 +78,13 @@ fn mini_hud_renders_32_cores_real_ram_and_cpu_time_within_compact_bounds() {
     assert!(snap.ram_sys_used_gb >= snap.ram_resident_gb);
     assert!(snap.ram_commit_limit_gb >= snap.ram_total_gb);
     assert!(snap.cpu_ms > 0.0);
+    assert!(snap.gpu_gap_ms >= 0.0);
+    assert!(snap.xfer_up_ms > 0.0);
+    assert!(snap.xfer_back_ms > 0.0);
+    assert!(snap.xfer_card_ms > 0.0);
 
     // 32 logical cores (16 columns x 2 rows) must keep cell_w >= 13 so all 2-digit
-    // percentages stay legible while staying compact (220 px wide, < 210 px tall).
+    // percentages stay legible while staying compact (220 px wide, <= 225 px tall).
     const { assert!(CARD_W == 220) };
     const { assert!(INNER_W / 16 >= 13) };
 
@@ -94,7 +98,7 @@ fn mini_hud_renders_32_cores_real_ram_and_cpu_time_within_compact_bounds() {
         let (lw, lh) = card_logical_size(&cfg, snap.cpu_cores.len());
         assert_eq!(lw, 220);
         if mode == HudCpuMode::LogicalBars {
-            assert!(lh <= 210, "expected compact logical height <= 210, got {lh}");
+            assert!(lh <= 225, "expected compact logical height <= 225, got {lh}");
         }
         let (sw, sh, rgb) = render_hud_rgb(&cfg, &snap, hud_scale_for(2160, None));
         assert_eq!(sw, 440);

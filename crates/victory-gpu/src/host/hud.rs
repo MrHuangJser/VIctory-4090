@@ -270,6 +270,16 @@ pub struct HudSnapshot {
     pub dlss_res: Option<[u32; 2]>,
     pub gpu_util_pct: f64,
     pub gpu_busy_ms: f64,
+    /// Per-frame GPU idle gap (time the host queue had nothing queued, ms).
+    pub gpu_gap_ms: f64,
+    /// Portion of `gpu_gap_ms` while the submitting thread held the lock and worked (ms).
+    pub gpu_gap_behind_ms: f64,
+    /// Per-frame CPU->GPU transport layer time (title-RAM refreshes, copies, card uploads, ms).
+    pub xfer_up_ms: f64,
+    /// Per-frame GPU->CPU copy-back transport layer time (relay compare/write-back, ms).
+    pub xfer_back_ms: f64,
+    /// Per-frame GPU-side transfer list time (card sync + compare lists, ms).
+    pub xfer_card_ms: f64,
     pub vram_used_gb: f64,
     pub vram_budget_gb: f64,
     pub vram_shared_gb: f64,
@@ -393,6 +403,11 @@ pub fn preview_snapshot(
         dlss_res,
         gpu_util_pct,
         gpu_busy_ms: frame_ms * (gpu_util_pct / 100.0),
+        gpu_gap_ms: frame_ms * (1.0 - gpu_util_pct / 100.0),
+        gpu_gap_behind_ms: frame_ms * (1.0 - gpu_util_pct / 100.0) * 0.55,
+        xfer_up_ms: if rt_active { 4.8 } else { 3.2 },
+        xfer_back_ms: if rt_active { 2.6 } else { 1.8 },
+        xfer_card_ms: if rt_active { 0.9 } else { 0.6 },
         vram_used_gb: if rt_active { 14.8 } else { 11.9 },
         vram_budget_gb: 23.6,
         vram_shared_gb: 1.1,
@@ -547,7 +562,7 @@ fn card_logical_size(cfg: &HudConfig, logical_core_count: usize) -> (u32, u32) {
     }
     if cfg.items.gpu {
         add_sep(&mut y, &mut sections);
-        y += 12; // label (7) + gap (1) + bar (3) + pad (1)
+        y += 12 + 3 + 12; // GPU + GAP bar (12) + gap (3) + XFER UP/BK transport bar (12)
     }
     if cfg.items.memory {
         if !cfg.items.gpu {
@@ -672,15 +687,63 @@ fn render_hud_rgb(cfg: &HudConfig, snap: &HudSnapshot, scale: u32) -> (u32, u32,
         y += 13;
     }
 
-    // 4. GPU utilisation & busy ms
+    // 4. GPU utilisation, inter-frame gap & transport layer (XFER UP/BK)
     if cfg.items.gpu {
         next_section(&mut c, &mut y, &mut sections);
         let label = format!("GPU {:.1}MS", snap.gpu_busy_ms);
         let pct_str = format!("{:.0}%", snap.gpu_util_pct.clamp(0.0, 100.0));
+        let gap_str = format!("GAP {:.1}MS", snap.gpu_gap_ms);
         let col = if snap.gpu_util_pct >= 96.0 { COL_AMBER } else { COL_GREEN };
+        let gap_col = if snap.gpu_gap_ms >= 5.0 {
+            COL_RED
+        } else if snap.gpu_gap_ms >= 2.0 {
+            COL_YELLOW
+        } else {
+            COL_GREEN
+        };
         c.draw_text(PAD, y, &label, 1, COL_SUB);
+        let pct_w = Canvas::text_width(&pct_str, 1);
         c.draw_text_right(CARD_W - PAD, y, &pct_str, 1, col);
+        c.draw_text_right(CARD_W - PAD - pct_w - 4, y, &gap_str, 1, gap_col);
         c.draw_progress(PAD, y + 8, INNER_W, 3, snap.gpu_util_pct / 100.0, col);
+        y += 15;
+
+        let xfer_up_str = format!("XFER UP {:.1}MS", snap.xfer_up_ms);
+        let xfer_bk_str = if snap.xfer_card_ms >= 0.05 {
+            format!("BK {:.1} C{:.1}", snap.xfer_back_ms, snap.xfer_card_ms)
+        } else {
+            format!("BK {:.1}MS", snap.xfer_back_ms)
+        };
+        let xfer_crit = snap.xfer_up_ms.max(snap.xfer_back_ms);
+        let xfer_ratio = if snap.frame_ms > 0.001 {
+            xfer_crit / snap.frame_ms
+        } else {
+            0.0
+        };
+        let up_col = if snap.xfer_up_ms >= 6.0 {
+            COL_RED
+        } else if snap.xfer_up_ms >= 3.0 {
+            COL_YELLOW
+        } else {
+            COL_GREEN
+        };
+        let bk_col = if snap.xfer_back_ms >= 6.0 {
+            COL_RED
+        } else if snap.xfer_back_ms >= 3.0 {
+            COL_YELLOW
+        } else {
+            COL_CYAN
+        };
+        let bar_col = if xfer_ratio >= 0.40 {
+            COL_RED
+        } else if xfer_ratio >= 0.20 {
+            COL_YELLOW
+        } else {
+            COL_CYAN
+        };
+        c.draw_text(PAD, y, &xfer_up_str, 1, up_col);
+        c.draw_text_right(CARD_W - PAD, y, &xfer_bk_str, 1, bk_col);
+        c.draw_progress(PAD, y + 8, INNER_W, 3, xfer_ratio, bar_col);
         y += 12;
     }
 
@@ -1140,7 +1203,11 @@ pub(super) struct Hud {
     since: Instant,
     frames: u32,
     prev_idle_us: u64,
+    prev_idle_behind_us: u64,
     prev_cpu_us: u64,
+    prev_xfer_up_ns: u64,
+    prev_xfer_back_us: u64,
+    prev_xfer_card_us: u64,
     prev_cores: Vec<(u64, u64)>,
     snapshot: Option<HudSnapshot>,
     dirty: bool,
@@ -1164,7 +1231,11 @@ impl Hud {
             since: Instant::now(),
             frames: 0,
             prev_idle_us: super::HUD_CARD_IDLE_US.load(Ordering::Relaxed),
+            prev_idle_behind_us: super::HUD_CARD_IDLE_BEHIND_US.load(Ordering::Relaxed),
             prev_cpu_us: super::HUD_CPU_SUBMIT_US.load(Ordering::Relaxed),
+            prev_xfer_up_ns: super::HUD_XFER_UP_NS.load(Ordering::Relaxed),
+            prev_xfer_back_us: super::HUD_XFER_BACK_US.load(Ordering::Relaxed),
+            prev_xfer_card_us: crate::cardmeter::hud_xfer_card_us(),
             prev_cores,
             snapshot: None,
             dirty: false,
@@ -1190,7 +1261,11 @@ impl Hud {
             self.since = Instant::now();
             self.frames = 0;
             self.prev_idle_us = super::HUD_CARD_IDLE_US.load(Ordering::Relaxed);
+            self.prev_idle_behind_us = super::HUD_CARD_IDLE_BEHIND_US.load(Ordering::Relaxed);
             self.prev_cpu_us = super::HUD_CPU_SUBMIT_US.load(Ordering::Relaxed);
+            self.prev_xfer_up_ns = super::HUD_XFER_UP_NS.load(Ordering::Relaxed);
+            self.prev_xfer_back_us = super::HUD_XFER_BACK_US.load(Ordering::Relaxed);
+            self.prev_xfer_card_us = crate::cardmeter::hud_xfer_card_us();
             if self.cfg.items.cpu_cores {
                 self.prev_cores = query_per_core_times();
             }
@@ -1220,10 +1295,30 @@ impl Hud {
         let gpu_busy_ms = (ms - idle_ms).max(0.0);
         let gpu_util_pct = (gpu_busy_ms / ms.max(0.001) * 100.0).clamp(0.0, 100.0);
 
+        let now_idle_behind_us = super::HUD_CARD_IDLE_BEHIND_US.load(Ordering::Relaxed);
+        let delta_idle_behind_us = now_idle_behind_us.saturating_sub(self.prev_idle_behind_us);
+        self.prev_idle_behind_us = now_idle_behind_us;
+        let gpu_gap_behind_ms = (delta_idle_behind_us as f64 / 1e3 / frames).min(idle_ms);
+
         let now_cpu_us = super::HUD_CPU_SUBMIT_US.load(Ordering::Relaxed);
         let delta_cpu_us = now_cpu_us.saturating_sub(self.prev_cpu_us);
         self.prev_cpu_us = now_cpu_us;
         let cpu_ms = (delta_cpu_us as f64 / 1e3 / frames).max(0.0);
+
+        let now_xfer_up_ns = super::HUD_XFER_UP_NS.load(Ordering::Relaxed);
+        let delta_xfer_up_ns = now_xfer_up_ns.saturating_sub(self.prev_xfer_up_ns);
+        self.prev_xfer_up_ns = now_xfer_up_ns;
+        let xfer_up_ms = (delta_xfer_up_ns as f64 / 1e6 / frames).max(0.0);
+
+        let now_xfer_back_us = super::HUD_XFER_BACK_US.load(Ordering::Relaxed);
+        let delta_xfer_back_us = now_xfer_back_us.saturating_sub(self.prev_xfer_back_us);
+        self.prev_xfer_back_us = now_xfer_back_us;
+        let xfer_back_ms = (delta_xfer_back_us as f64 / 1e3 / frames).max(0.0);
+
+        let now_xfer_card_us = crate::cardmeter::hud_xfer_card_us();
+        let delta_xfer_card_us = now_xfer_card_us.saturating_sub(self.prev_xfer_card_us);
+        self.prev_xfer_card_us = now_xfer_card_us;
+        let xfer_card_ms = (delta_xfer_card_us as f64 / 1e3 / frames).max(0.0);
 
         let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         let (resident, private) = process_memory();
@@ -1317,6 +1412,11 @@ impl Hud {
             dlss_res,
             gpu_util_pct,
             gpu_busy_ms,
+            gpu_gap_ms: idle_ms,
+            gpu_gap_behind_ms,
+            xfer_up_ms,
+            xfer_back_ms,
+            xfer_card_ms,
             vram_used_gb: gb(used),
             vram_budget_gb: gb(budget),
             vram_shared_gb: gb(shared),

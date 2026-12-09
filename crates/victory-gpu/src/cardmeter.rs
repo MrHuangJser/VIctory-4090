@@ -63,6 +63,15 @@ impl Kind {
 /// every other host list.
 static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Never-reset cumulative microseconds spent on the GPU inside our transfer/sync
+/// lists (`Kind::Sync` + `Kind::Check`) for the 2 Hz HUD.
+static HUD_XFER_CARD_US: AtomicU64 = AtomicU64::new(0);
+
+/// Returns cumulative GPU microseconds spent in host transfer (`Sync` + `Check`) lists.
+pub(crate) fn hud_xfer_card_us() -> u64 {
+    HUD_XFER_CARD_US.load(Relaxed)
+}
+
 /// Pairs of timestamps in the ring.
 const PAIRS: u32 = 32768;
 /// A pair is read this long after it was recorded (ms).
@@ -442,10 +451,12 @@ pub(crate) fn collect() {
         if syncs > 0 {
             TOTALS[0].fetch_add(sync_us, Relaxed);
             TOTALS[1].fetch_add(syncs, Relaxed);
+            HUD_XFER_CARD_US.fetch_add(sync_us, Relaxed);
         }
         if checks > 0 {
             TOTALS[2].fetch_add(check_us, Relaxed);
             TOTALS[3].fetch_add(checks, Relaxed);
+            HUD_XFER_CARD_US.fetch_add(check_us, Relaxed);
         }
         if lists > 0 {
             TOTALS[4].fetch_add(lists_us, Relaxed);

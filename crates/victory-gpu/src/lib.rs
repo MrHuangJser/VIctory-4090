@@ -86,6 +86,10 @@ pub mod pipeline;
 mod picked;
 #[cfg(windows)]
 mod pool;
+#[cfg(windows)]
+pub(crate) mod range_util;
+#[cfg(windows)]
+pub(crate) mod sync_util;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]

@@ -2311,6 +2311,7 @@ pub(super) fn record_into(
         (|| -> windows::core::Result<ID3D12CommandList> {
             allocator.Reset()?;
             list.Reset(allocator, None)?;
+            let _marker = crate::host::markers::scoped_list(list, "Xfer:CrossSync");
             let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync);
             // Flush prior shader UAV writes on the queue before copying from them.
             // Prefer per-writer Enhanced buffer barriers (capped at 64 unique writers)

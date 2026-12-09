@@ -4556,6 +4556,7 @@ impl HwRtManager {
         };
         // SAFETY: live scratch buffer kept on `list`.
         let scratch_base = unsafe { scratch.GetGPUVirtualAddress() };
+        let _marker_blas = crate::host::markers::scoped_list(&list.list, "HWRT:BLAS");
         let cm_span = if crate::cardmeter::pipelines() {
             crate::cardmeter::begin_named(&list.list, "hwrt_blas")
         } else {
@@ -6078,6 +6079,7 @@ impl HwRtManager {
                     b.dest_va, dest_as.gpu_va
                 )
             });
+            let _marker_tlas = crate::host::markers::scoped_list(&list.list, "HWRT:TLAS");
             let cm_tlas = if crate::cardmeter::pipelines() {
                 crate::cardmeter::begin_named(&list.list, "hwrt_tlas")
             } else {

@@ -2817,6 +2817,33 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
   - Both parent `read_file` inspection (HUD + 12-panel storyboard) and persistent `flash` Visual QA Reviewer (`0606d204`) signed off **PASS** (`0` dropouts, `0` texture/lighting regressions, exact 1440p DLAA + HWRT ON + FG OFF HUD parity).
 - **Static, Unit & Policy Gates**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`), `cargo test --locked -p victory-gpu --lib -- texback:: rangelock:: watch::`, `cargo test --locked -p victory-hle --lib -- xmem::`, and `cargo xtask policy --staged` **PASS**.
 
+---
+
+## 2026-12-09 — HUD Transport Telemetry, GPU Debug Markers, Nsight Systems HWRT Trace, and `host.rs` Decomposition (Waves 1–3)
+
+### 1. HUD Transport Layer & GPU Gap Telemetry + Opt-In D3D12 Markers
+- **HUD Transport Layer (`crates/victory-gpu/src/host/hud.rs`, `host.rs`, `cardmeter.rs`, `tests/unit/host/hud.rs`)**:
+  - Added never-reset monotonic telemetry counters (`HUD_CARD_IDLE_BEHIND_US`, `HUD_XFER_UP_NS`, `HUD_XFER_BACK_US`, `cardmeter::HUD_XFER_CARD_US`) mirrored straight from existing submission/clock/cardmeter hooks with zero extra locks or syscalls.
+  - Extended Scheme A compact HUD (`cfg.items.gpu`, `220 px` wide, `<= 225 px` tall at 32 cores) with inter-frame GPU gap (`GAP xx.xMS`) on the GPU line and a dedicated transport-layer bar (`XFER UP xx.xMS` / `BK xx.x Cxx.x`), plus matching `xfer_up_ms`, `gpu_gap_ms`, and `gpu_gap_behind_ms` fields in `perf summary` logs.
+- **Zero-Alloc D3D12 GPU Debug Markers (`crates/victory-gpu/src/host/markers.rs`, `tests/unit/host/markers.rs`)**:
+  - Extracted an opt-in (`VICTORY_GPU_MARKERS=1`, default OFF) D3D12 `BeginEvent`/`EndEvent` helper using stack-buffered `WINPIX_EVENT_ANSI_VERSION = 1` payloads (no heap allocations, no external DLL dependency), wired into `HWRT:BLAS`, `HWRT:TLAS`, `Xfer:CardSyncUp`, `Xfer:CardCheck`, `Xfer:CrossSync`, `Present`, and per-pipeline bindings (`HostList::used_pipeline`).
+
+### 2. First Native Host D3D12 + HWRT Nsight Systems Capture (`nsys01-hwrt-road360`)
+- Captured `1,307,985` real host D3D12 + HWRT + PIX marker events via `nsys profile --start-later=true --trace=dx12,dx12-annotations --dx12-gpu-workload=individual --dx12-wait-calls=true` (all artifacts kept strictly outside the repo; local hardware counter privilege currently reports `ERR_NVGPUCTRPERM`, and standalone Nsight Graphics / PIX are not installed on this host).
+- **Root-cause findings (119 DLSS frames in active capture window + heavy 360° road orbit logs)**:
+  1. **`CreateCommittedResource` WDDM kernel lock storm on `victory-list-0..7`**: `518` calls in `2.15 s` (**`4.35 calls/f`**, **`10.72 ms/f` CPU across workers**, spikes **`5.5–10.84 ms`** simultaneous across 4 workers and **`rec_max = 25–238 ms`** in `thin_prof`). Root cause located in `host/pool.rs` (`keeps_under_pressure()` requires `>= 8 GiB` free RAM, always `false` on a 32 GiB host running a 20 GiB title) + `host.rs::sweep()` calling `trim_spare_uploads()`, `trim_spare_chunks()`, `send::trim()`, and `texback::trim_read_backs()` every `500–1000 ms`, wiping the `128 MiB` working set down to `16 MiB` / `0` and forcing immediate 8-thread recreation (`shared` sawtooth `1334 -> 1462 -> 1335 MB` per second).
+  2. **GPU idle gaps concentrated between `Xfer:CardCheck` and `Xfer:CardSyncUp`**: `GPU Idle = 6.74 ms/f (37.3%)` in the 119-frame window; 8 of the top 12 gaps (`2.16–5.82 ms`) occur immediately after `Xfer:CardCheck` while waiting on `victory-send` (`10.3–12.2 ms/f` recording `card_before` + `2.8 ms/f` across `63.2 ExecuteCommandLists/f` due to separate `card_sync` submission and `check_cut` splitting).
+  3. **Heavy 360° road orbit GPU transport tax**: `23.7–25.1 ms` total GPU (`19.3–20.2 ms` title lists + **`4.4–4.9 ms`** in `71` host sync/compare transfer lists per frame).
+  4. **In-process recorder interference audit**: confirmed `ddagrab` / `gdigrab` fail with `E_ACCESSDENIED` in this desktop session, while current `host/recorder.rs` copies `14.7 MB/f` raw RGBA on the main graphics queue (`2` barriers + `CopyTextureRegion` + `4×` CPU/pipe/PCIe copies without CCD1 pinning). Next step: upgrade `host/recorder.rs` to GPU Compute NV12 (`-62.5%` bandwidth) + async `COPY` queue + strict CCD1 thread/child-process affinity + direct `hevc_nvenc`.
+
+### 3. Large-File Decomposition & Shared Primitives (Waves 1–3)
+- Documented the workspace-wide footprint and phased roadmap in `docs/module-decomposition-plan.md` (`662` files / `409,940` lines; top 10 files held `27.1%`).
+- Executed Waves 1–3 as pure, zero-behaviour-change refactors (zero shader-cache invalidation):
+  - Extracted shared primitives: `crates/victory-gpu/src/sync_util.rs` (`lock_recover`, `read_recover`, `write_recover`, `FenceWaiter`) and `crates/victory-gpu/src/range_util.rs` (`merge_u64_ranges`, `merge_usize_ranges_with_gap`, `sorted_overlaps_u64`) with unit tests under `crates/victory-gpu/tests/unit/`.
+  - Reduced `crates/victory-gpu/src/host.rs` from **`22,325` → `14,794` lines (`-7,531` lines / `-33.7%`)** by extracting 7 cohesive submodules: `host/markers.rs`, `host/wbi.rs` (`1,174` lines), `host/pool.rs` (`724` lines), `host/mapped_io.rs` (`338` lines), `host/refresh.rs` (`1,730` lines), `host/present.rs` (`1,645` lines), and `host/check.rs` (`2,035` lines).
+- **Verification**: `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test -p victory-gpu --lib -- host:: sync_util range_util` (`218 passed, 0 failed`), and `cargo xtask policy --staged` **PASS**.
+
+
 
 
 

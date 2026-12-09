@@ -3385,7 +3385,10 @@ impl State {
                 self.bound_psos.clear();
                 self.bound_psos_gen = rgen;
             }
-            if self.bound_psos.insert(pso_raw) || crate::cardmeter::pipelines() {
+            if self.bound_psos.insert(pso_raw)
+                || crate::cardmeter::pipelines()
+                || crate::host::markers::enabled()
+            {
                 list.bind_pipeline(&p.name, &p.pso, &p.root);
             }
         }
