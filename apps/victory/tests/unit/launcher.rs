@@ -180,3 +180,38 @@ fn gfx_preset_opts_parse_cleanly() {
         assert!(GfxPreset::parse(val).is_some(), "unparseable preset opt {val:?}");
     }
 }
+
+#[test]
+fn preload_menu_and_args_support_smart_and_all_pipelines() {
+    assert_eq!(
+        build_preload_args("X:\\title", PreloadScope::Smart),
+        vec!["preload", "X:\\title"]
+    );
+    assert_eq!(
+        build_preload_args("X:\\title", PreloadScope::All),
+        vec!["preload", "X:\\title", "--all"]
+    );
+
+    assert_eq!(
+        preload_scope_from_menu_id(ID_MENU_PRELOAD_SMART as i32),
+        Some(PreloadScope::Smart)
+    );
+    assert_eq!(
+        preload_scope_from_menu_id(ID_MENU_PRELOAD_ALL as i32),
+        Some(PreloadScope::All)
+    );
+    assert_eq!(preload_scope_from_menu_id(0), None);
+    assert_eq!(preload_scope_from_menu_id(-1), None);
+
+    for lang in [UiLanguage::Zh, UiLanguage::En] {
+        let items = preload_menu_items(lang);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].0, ID_MENU_PRELOAD_SMART);
+        assert_eq!(items[1].0, ID_MENU_PRELOAD_ALL);
+        assert!(!items[0].1.is_empty());
+        assert!(
+            items[1].1.contains("--all"),
+            "full preload menu entry should mention --all in {lang:?}"
+        );
+    }
+}

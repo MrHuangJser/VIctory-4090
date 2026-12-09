@@ -3129,6 +3129,19 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
   - `high` (fixed): `26.89–31.46 FPS` (`26.14–27.38 ms` GPU, `16.2–16.7 GiB` VRAM, `1,409` unique, `1f=0, 2f=0, canopy=0.0`)
   - `ultra` (fixed, two-run sign-off): Run 1 `24.72 FPS` (`28.08 ms` GPU, `18.0 GiB` VRAM, `1,344` unique, `0` peaks) + Run 2 `27.43 FPS` (`27.29 ms` GPU, `17.5 GiB` VRAM, `1,464` unique, `0` peaks) — **`2,808` combined unique frames, `0` 1f/2f flicker, `canopy_max = 0.0`** (down from `169` severe explosion peaks and `40.94 ms` GPU before fixes).
 - Pruned `29` intermediate off-repo captures (`2,408.17 MiB` freed), retaining `8` reference HEVC recordings for manual review. Full details in `docs/hidden-gfx-settings-research.md` §8.
+- **Independent Visual QA Subagent Sign-Off**: Independently reviewed storyboards and peak strips for `gfx-stock-dump`, `gfx-preset-performance`, `gfx-high-fixed`, `gfx-ultra-fixed-1` & `gfx-ultra-fixed-2` (**dual-run zero-defect PASS**), and `gfx-f6-now` 4-stage compare (**PASS**), while confirming all three single-parameter defects (`bisect-u4-unclamped`, `iso-gi-only`, `exp-vrs-on`) as genuine visual failures.
+
+---
+
+## 2026-12-09 (GUI Preload Button Dropdown Options: Used vs `--all`)
+
+- **Change (`apps/victory/src/launcher.rs`, `apps/victory/tests/unit/launcher.rs`)**:
+  - Updated the persistent footer Preload button (`ID_BTN_PRELOAD`) label to `预热着色器 ▾` / `Preload Shaders ▾` and wired it to a native Win32 popup menu (`CreatePopupMenu` / `AppendMenuW` / `TrackPopupMenuEx` anchored above the button via `TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_NONOTIFY | TPM_RETURNCMD`, destroyed immediately via `DestroyMenu`).
+  - Exposes two bilingual choices mapped through `PreloadScope` & `build_preload_args`:
+    1. **Smart / Used Pipelines** (`预热常用管线（默认 · 快速）` / `Preload Used Pipelines (Default, Fast)`) → `victory preload <folder>`
+    2. **All Known Pipelines** (`预热全部管线（--all · 完整但较慢）` / `Preload All Pipelines (--all, Full / Slower)`) → `victory preload <folder> --all`
+  - Zero `Cargo.toml`/`Cargo.lock` changes (no shader cache invalidation).
+- **Verification**: dual-feature workspace Clippy (`-D warnings`) **PASS**, `cargo test --locked -p victory` **61/61 unit (+ 3 integration) PASS** (including `preload_menu_and_args_support_smart_and_all_pipelines`), `cargo build --release --locked -p victory` **PASS**, `cargo xtask policy --staged` **PASS**.
 
 
 

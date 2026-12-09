@@ -50,6 +50,8 @@ type HDC = *mut c_void;
 type HGDIOBJ = *mut c_void;
 #[allow(clippy::upper_case_acronyms)]
 type HBITMAP = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
+type HMENU = *mut c_void;
 
 #[repr(C)]
 struct InitCommonControlsEx {
@@ -216,6 +218,18 @@ unsafe extern "system" {
     fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
     fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
     fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> i32;
+    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
+    fn CreatePopupMenu() -> HMENU;
+    fn AppendMenuW(hmenu: HMENU, flags: u32, id_new_item: usize, new_item: *const u16) -> i32;
+    fn TrackPopupMenuEx(
+        hmenu: HMENU,
+        flags: u32,
+        x: i32,
+        y: i32,
+        hwnd: HWND,
+        lptpm: *const c_void,
+    ) -> i32;
+    fn DestroyMenu(hmenu: HMENU) -> i32;
     fn AllowSetForegroundWindow(process_id: u32) -> i32;
 }
 
@@ -278,6 +292,12 @@ const LB_SETCURSEL: u32 = 0x0186;
 const LB_GETCURSEL: u32 = 0x0188;
 const LB_GETTOPINDEX: u32 = 0x018E;
 const LB_SETTOPINDEX: u32 = 0x0197;
+
+const MF_STRING: u32 = 0x0000_0000;
+const TPM_LEFTALIGN: u32 = 0x0000;
+const TPM_BOTTOMALIGN: u32 = 0x0020;
+const TPM_NONOTIFY: u32 = 0x0080;
+const TPM_RETURNCMD: u32 = 0x0100;
 const LBN_SELCHANGE: u16 = 1;
 const LBN_DBLCLK: u16 = 2;
 
@@ -391,6 +411,51 @@ const ID_BTN_RESET: u16 = 704;
 const ID_BTN_SAVE: u16 = 705;
 const ID_BTN_LAUNCH: u16 = 706;
 const ID_BTN_LANG: u16 = 707;
+
+// Preload button dropdown menu item IDs (returned directly via TPM_RETURNCMD)
+const ID_MENU_PRELOAD_SMART: usize = 901;
+const ID_MENU_PRELOAD_ALL: usize = 902;
+
+/// Pipeline scope selected from the GUI Preload button's dropdown menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreloadScope {
+    /// Default smart preload: warms only pipelines used by earlier runs when a
+    /// used-pipeline list is present, or all known pipelines on first run.
+    Smart,
+    /// Full preload (`--all`): warms every known pipeline regardless of any
+    /// recorded used-pipeline list.
+    All,
+}
+
+fn preload_menu_items(lang: UiLanguage) -> [(usize, &'static str); 2] {
+    if lang.is_en() {
+        [
+            (ID_MENU_PRELOAD_SMART, "Preload Used Pipelines (Default, Fast)"),
+            (ID_MENU_PRELOAD_ALL, "Preload All Pipelines (--all, Full / Slower)"),
+        ]
+    } else {
+        [
+            (ID_MENU_PRELOAD_SMART, "预热常用管线（默认 · 快速）"),
+            (ID_MENU_PRELOAD_ALL, "预热全部管线（--all · 完整但较慢）"),
+        ]
+    }
+}
+
+fn preload_scope_from_menu_id(cmd_id: i32) -> Option<PreloadScope> {
+    match usize::try_from(cmd_id).ok()? {
+        ID_MENU_PRELOAD_SMART => Some(PreloadScope::Smart),
+        ID_MENU_PRELOAD_ALL => Some(PreloadScope::All),
+        _ => None,
+    }
+}
+
+fn build_preload_args(folder: &str, scope: PreloadScope) -> Vec<String> {
+    let mut args = vec!["preload".to_owned(), folder.to_owned()];
+    if scope == PreloadScope::All {
+        args.push("--all".to_owned());
+    }
+    args
+}
 
 // Page 4: Hidden Engine Graphics Settings (all 88 settings in `settings.ini`)
 const ID_GFX_PRESET: u16 = 801;
@@ -719,6 +784,42 @@ fn msg_box(hwnd: HWND, title: &str, text: &str, flags: u32) -> i32 {
     let m = wide(text);
     // SAFETY: NUL-terminated UTF-16 strings for MessageBoxW.
     unsafe { wm::MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), flags) }
+}
+
+/// Shows a native popup menu anchored above the footer Preload button so the
+/// user can choose between fast used-pipeline preload and full `--all` preload.
+fn show_preload_menu(hwnd: HWND, lang: UiLanguage) -> Option<PreloadScope> {
+    // SAFETY: creates a transient Win32 popup menu destroyed before returning.
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return None;
+    }
+    for (id, label) in preload_menu_items(lang) {
+        let w = wide(label);
+        // SAFETY: `menu` is a valid HMENU and `w` is NUL-terminated UTF-16.
+        unsafe { AppendMenuW(menu, MF_STRING, id, w.as_ptr()) };
+    }
+    let btn = get_ctrl(hwnd, ID_BTN_PRELOAD);
+    let anchor = if btn.is_null() { hwnd } else { btn };
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: `anchor` is a live window handle and `rc` is a valid output RECT.
+    let got_rect = unsafe { GetWindowRect(anchor, &mut rc) } != 0;
+    let (x, y) = if got_rect { (rc.left, rc.top) } else { (0, 0) };
+    // SAFETY: `menu` and `hwnd` are valid; TPM_RETURNCMD returns the chosen ID
+    // synchronously without posting WM_COMMAND.
+    let chosen = unsafe {
+        TrackPopupMenuEx(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_NONOTIFY | TPM_RETURNCMD,
+            x,
+            y,
+            hwnd,
+            std::ptr::null(),
+        )
+    };
+    // SAFETY: release our transient HMENU handle unconditionally.
+    unsafe { DestroyMenu(menu) };
+    preload_scope_from_menu_id(chosen)
 }
 
 fn browse_exe(hwnd: HWND, current: &str, lang: UiLanguage) -> Option<String> {
@@ -2334,6 +2435,9 @@ fn handle_command(id: u16, code: u16) {
                 return;
             };
             let lang = cfg.language;
+            let Some(scope) = show_preload_menu(hwnd, lang) else {
+                return;
+            };
             let exe = match cfg.validate_for_launch() {
                 Ok(p) => p,
                 Err(e) => {
@@ -2350,7 +2454,7 @@ fn handle_command(id: u16, code: u16) {
             let env_map = cfg.build_launch_env(sl.as_deref(), ffx.as_deref(), None);
             let Ok(program) = std::env::current_exe() else { return };
             let mut cmd = std::process::Command::new(program);
-            cmd.arg("preload").arg(&folder_s);
+            cmd.args(build_preload_args(&folder_s, scope));
             // Strip any inherited stale VICTORY_* keys so preload shader cache
             // keys match `launch_game_detached` identically.
             for (k, _) in std::env::vars_os() {
@@ -3791,7 +3895,7 @@ fn build_controls(st: &mut LauncherState) {
     ));
 
     // ---- Persistent Footer Bar ----
-    mk("BUTTON", "预热着色器 (Preload)", "Preload Shaders", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 16, 624, 152, 34, ID_BTN_PRELOAD, f);
+    mk("BUTTON", "预热着色器 ▾", "Preload Shaders ▾", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 16, 624, 152, 34, ID_BTN_PRELOAD, f);
     mk("BUTTON", "下载 D3D12", "Get D3D12", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 176, 624, 108, 34, ID_BTN_GET_D3D12, f);
     mk("BUTTON", "打开配置目录", "Open Data Dir", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 292, 624, 114, 34, ID_BTN_OPEN_DIR, f);
     mk("BUTTON", "恢复默认", "Reset", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 414, 624, 92, 34, ID_BTN_RESET, f);
