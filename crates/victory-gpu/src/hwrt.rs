@@ -3179,42 +3179,52 @@ impl HwRtManager {
             }
         }
         let total_bytes = u64::from(want_cap) * 16 * (TABLE_RING_SLOTS as u64);
-        let mut res: Option<ID3D12Resource> = None;
-        // SAFETY: plain committed UPLOAD buffer creation + persistent map for
-        // the versioned BLAS remap table ring (lives in system RAM with zero
-        // local VRAM cost).
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_UPLOAD,
-                    ..Default::default()
-                },
-                D3D12_HEAP_FLAG_NONE,
-                &D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: total_bytes,
-                    Height: 1,
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                    ..Default::default()
-                },
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-                None,
-                &mut res,
-            )
-        };
-        let buffer = made.ok().and(res)?;
-        crate::host::name(&buffer, || format!("hwrt table ring {want_cap}x{TABLE_RING_SLOTS}"));
-        let mut ptr = std::ptr::null_mut();
-        // SAFETY: persistent CPU mapping of `total_bytes` write-combined upload memory.
-        let gpu_va = unsafe {
-            buffer.Map(0, None, Some(&mut ptr)).ok()?;
-            if ptr.is_null() {
-                return None;
-            }
-            buffer.GetGPUVirtualAddress()
+        // Prefer device-local Resizable BAR (`GPU_UPLOAD`) so the TLAS remap shader
+        // reads the BLAS hash table at GDDR6X speed (~165 GB/s random vs ~9 GB/s PCIe).
+        let (buffer, ptr, gpu_va) = if let Some((buf, data)) =
+            crate::host::host().and_then(|h| h.mapped_card_buffer_local(total_bytes, false))
+        {
+            crate::host::name(&buf, || format!("hwrt table ring BAR {want_cap}x{TABLE_RING_SLOTS}"));
+            // SAFETY: live mapped `GPU_UPLOAD` buffer.
+            let gpu_va = unsafe { buf.GetGPUVirtualAddress() };
+            (buf, data.cast::<std::ffi::c_void>(), gpu_va)
+        } else {
+            let mut res: Option<ID3D12Resource> = None;
+            // SAFETY: plain committed UPLOAD buffer creation + persistent map fallback.
+            let made = unsafe {
+                self.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_UPLOAD,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: total_bytes,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut res,
+                )
+            };
+            let buffer = made.ok().and(res)?;
+            crate::host::name(&buffer, || format!("hwrt table ring {want_cap}x{TABLE_RING_SLOTS}"));
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: persistent CPU mapping of `total_bytes` write-combined upload memory.
+            let gpu_va = unsafe {
+                buffer.Map(0, None, Some(&mut ptr)).ok()?;
+                if ptr.is_null() {
+                    return None;
+                }
+                buffer.GetGPUVirtualAddress()
+            };
+            (buffer, ptr, gpu_va)
         };
         let ring = Arc::new(TableRing {
             buffer,

@@ -3435,8 +3435,12 @@ impl HostHeap {
         let strides = (!sampler)
             .then(|| {
                 // Header, one address per fitted title slot, and a null sentinel.
+                // Prefer device-local Resizable BAR (`GPU_UPLOAD`, ~165 GB/s random GPU reads
+                // vs ~9.2 GB/s PCIe SysRAM `UPLOAD`) since CPU only writes via `stride_shadow`.
                 let bytes = VIEW_ADDRESSES_OFFSET + (u64::from(count) + 2) * 8;
-                let (buffer, data) = host.upload_buffer(bytes)?;
+                let (buffer, data) = host
+                    .mapped_card_buffer_local(bytes, false)
+                    .or_else(|| host.upload_buffer(bytes))?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);

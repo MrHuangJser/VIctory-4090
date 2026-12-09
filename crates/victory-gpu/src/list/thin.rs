@@ -2276,10 +2276,59 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     (calls, closed)
 }
 
+/// Whether consecutive narrow `BARRIER_GROUPS` calls separated only by pure
+/// CPU state-setting ops are coalesced into one `replay_narrow_barrier_groups`
+/// flush right before the next executing GPU command (`VICTORY_COALESCE_BARRIERS`,
+/// default ON via `toggled!`).
+#[cfg(windows)]
+fn coalesce_barriers() -> bool {
+    crate::toggled!("VICTORY_COALESCE_BARRIERS")
+}
+
+/// True for thin-tape opcodes that only update CPU-side `draw::State` or upload
+/// retention lists without emitting any GPU command or D3D12 barrier.
+#[cfg(windows)]
+const fn is_pure_state_op(op: u64) -> bool {
+    op == Plain::TOPOLOGY as u64
+        || op == Plain::STENCIL_REF as u64
+        || op == Plain::DEPTH_BOUNDS as u64
+        || op == Plain::COMPUTE_TABLE as u64
+        || op == Plain::GRAPHICS_TABLE as u64
+        || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        || op == Plain::COMPUTE_VIEW as u64
+        || op == Plain::GRAPHICS_VIEW as u64
+        || op == Plain::SET_PIPELINE as u64
+        || op == Plain::SAMPLE_MASK as u64
+        || op == UPLOAD
+        || op == VIEWPORTS
+        || op == SCISSORS
+        || op == BLEND_FACTOR
+        || op == HEAPS
+        || op == COMPUTE_CONSTANTS
+        || op == GRAPHICS_CONSTANTS
+        || op == INDEX_BUFFER
+        || op == VERTEX_BUFFERS
+        || op == TARGETS
+}
+
+#[cfg(windows)]
+thread_local! {
+    static PENDING_NARROW: std::cell::RefCell<Vec<super::CompactBarrier>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn translate_prof(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, Option<ChunkProf>) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     let prof = crate::asked_for!("VICTORY_PROF_REFRESH");
+    #[cfg(windows)]
+    let coal_bar = coalesce_barriers();
+    #[cfg(windows)]
+    let mut pending_narrow: Vec<super::CompactBarrier> =
+        PENDING_NARROW.with_borrow_mut(|v| {
+            v.clear();
+            std::mem::take(v)
+        });
     let mut local_ns = [0u64; 12];
     let mut local_n = [0u64; 12];
     let mut max_op_ns = 0u64;
@@ -2293,6 +2342,35 @@ fn translate_prof(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, 
             skip = left();
         }
         let t0 = prof.then(std::time::Instant::now);
+        #[cfg(windows)]
+        if coal_bar && op == BARRIER_GROUPS && !skip && w.first().is_some_and(|&h| h & (1u64 << 63) != 0) {
+            let cnt = (w[0] & 0xFFFF_FFFF) as usize;
+            if cnt == 0 {
+                super::replay_narrow_barrier_groups(list, 0, std::ptr::null());
+            } else {
+                let src: *const super::CompactBarrier = at_or(w, 1);
+                // SAFETY: `barrier_groups` serialized `cnt` `CompactBarrier` records inline after `w[0]`.
+                pending_narrow.extend_from_slice(unsafe { std::slice::from_raw_parts(src, cnt) });
+            }
+            if let Some(t0) = t0 {
+                let ns = t0.elapsed().as_nanos() as u64;
+                let b = prof_bucket(op);
+                local_ns[b] += ns;
+                local_n[b] += 1;
+                if ns > max_op_ns {
+                    max_op_ns = ns;
+                    max_op = op;
+                }
+            }
+            continue;
+        }
+        #[cfg(windows)]
+        if !pending_narrow.is_empty() && !is_pure_state_op(op) {
+            if !skip {
+                super::replay_narrow_barrier_groups(list, pending_narrow.len(), pending_narrow.as_ptr());
+            }
+            pending_narrow.clear();
+        }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
@@ -2415,6 +2493,18 @@ fn translate_prof(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, 
                 }
             }
         }
+    }
+    #[cfg(windows)]
+    {
+        if !pending_narrow.is_empty() && !skip {
+            super::replay_narrow_barrier_groups(list, pending_narrow.len(), pending_narrow.as_ptr());
+        }
+        pending_narrow.clear();
+        PENDING_NARROW.with_borrow_mut(|v| {
+            if v.capacity() < pending_narrow.capacity() {
+                *v = pending_narrow;
+            }
+        });
     }
     let cprof = if prof {
         for b in 0..12 {

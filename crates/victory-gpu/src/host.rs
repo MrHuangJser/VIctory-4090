@@ -9218,9 +9218,15 @@ impl Host {
         name(&differs, || "card compare results".into());
         let differs_vram = self.uav_buffer_local(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs_vram, || "card compare results vram".into());
-        let (jobs, jobs_data) = self.upload_buffer_own(JOBS).ok_or_else(windows::core::Error::empty)?;
+        let (jobs, jobs_data) = self
+            .mapped_card_buffer_local(JOBS, false)
+            .or_else(|| self.upload_buffer_own(JOBS))
+            .ok_or_else(windows::core::Error::empty)?;
         name(&jobs, || "card compare batch jobs".into());
-        let (check_jobs, check_jobs_data) = self.upload_buffer_own(JOBS).ok_or_else(windows::core::Error::empty)?;
+        let (check_jobs, check_jobs_data) = self
+            .mapped_card_buffer_local(JOBS, false)
+            .or_else(|| self.upload_buffer_own(JOBS))
+            .ok_or_else(windows::core::Error::empty)?;
         name(&check_jobs, || "card compare check batch jobs".into());
         // SAFETY: the blobs' own bytes; each root signature is inside its
         // shader.
@@ -10140,7 +10146,8 @@ impl Host {
                                         SyncAfter: sync_after,
                                         AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
                                         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-                                        pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),
+                                        // SAFETY: non-owning borrow; `dirty` keeps `shadow.buffer` live through `Barrier`.
+                                        pResource: std::mem::transmute_copy(&shadow.buffer),
                                         Offset: 0,
                                         Size: u64::MAX,
                                     });
@@ -10164,9 +10171,7 @@ impl Host {
                             };
                             list7.Barrier(&[group]);
                             crate::barstat::enhanced(0, sent_eb.len(), 0);
-                            for b in sent_eb.drain(..) {
-                                let _ = std::mem::ManuallyDrop::into_inner(b.pResource);
-                            }
+                            sent_eb.clear();
                         }
                     } else if !sent.is_empty() {
                         crate::barstat::rb(list, &sent);
@@ -10227,7 +10232,8 @@ impl Host {
                                 SyncAfter: war_sync,
                                 AccessBefore: war_ab,
                                 AccessAfter: war_aa,
-                                pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),
+                                // SAFETY: non-owning borrow; `dirty` keeps `shadow.buffer` live through `Barrier`.
+                                pResource: std::mem::transmute_copy(&shadow.buffer),
                                 Offset: 0,
                                 Size: u64::MAX,
                             });
@@ -10237,7 +10243,8 @@ impl Host {
                                     SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                                     AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                                     AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                                    pResource: std::mem::ManuallyDrop::new(Some(before.clone())),
+                                    // SAFETY: non-owning borrow; `dirty` keeps `shadow` (and `before`) live through `Barrier`.
+                                    pResource: std::mem::transmute_copy(before),
                                     Offset: 0,
                                     Size: u64::MAX,
                                 });
@@ -10342,9 +10349,7 @@ impl Host {
                         };
                         list7.Barrier(&[group]);
                         crate::barstat::enhanced(0, post_hash_eb.len(), 0);
-                        for b in post_hash_eb.drain(..) {
-                            let _ = std::mem::ManuallyDrop::into_inner(b.pResource);
-                        }
+                        post_hash_eb.clear();
                     }
                     crate::cardmeter::end(list, timed);
                     #[cfg(feature = "diagnostics")]

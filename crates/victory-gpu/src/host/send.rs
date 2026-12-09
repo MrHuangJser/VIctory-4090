@@ -589,7 +589,8 @@ impl Own {
                             SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                             AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
                             AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                            pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),
+                            // SAFETY: non-owning borrow; `dirty` keeps `shadow.buffer` live through `Barrier`.
+                            pResource: unsafe { std::mem::transmute_copy(&shadow.buffer) },
                             Offset: 0,
                             Size: u64::MAX,
                         });
@@ -616,7 +617,8 @@ impl Own {
                         SyncAfter: sync_after,
                         AccessBefore: access_b,
                         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-                        pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),
+                        // SAFETY: non-owning borrow; `dirty` keeps `shadow.buffer` live through `Barrier`.
+                        pResource: unsafe { std::mem::transmute_copy(&shadow.buffer) },
                         Offset: 0,
                         Size: u64::MAX,
                     });
@@ -628,7 +630,8 @@ impl Own {
                     SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                     AccessBefore: D3D12_BARRIER_ACCESS_COPY_SOURCE,
                     AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                    pResource: std::mem::ManuallyDrop::new(Some(source.clone())),
+                    // SAFETY: non-owning borrow; `self.memory.buffer` stays live through `Barrier`.
+                    pResource: unsafe { std::mem::transmute_copy(source) },
                     Offset: 0,
                     Size: u64::MAX,
                 });
@@ -645,9 +648,7 @@ impl Own {
                 // SAFETY: an open `ID3D12GraphicsCommandList7` with valid live buffer refs.
                 unsafe { list7.Barrier(&[group]) };
                 crate::barstat::enhanced(0, bars.len(), 0);
-                for b in bars.drain(..) {
-                    let _ = std::mem::ManuallyDrop::into_inner(b.pResource);
-                }
+                bars.clear();
             };
             emit_eb(&mut first_eb);
             // SAFETY: the caller's; live objects.

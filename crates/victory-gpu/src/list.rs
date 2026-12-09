@@ -1256,9 +1256,31 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     let visited = crate::shadow::for_each_overlapping_capped(data as u64, size, 32, |shadow| {
                         let raw = shadow.buffer.as_raw().cast_const().cast();
                         if enhanced {
-                            let key = (raw, sb, sa, ab, aa);
-                            if !sc.seen_bufs.contains(&key) {
-                                sc.seen_bufs.push(key);
+                            let merged = sc.seen_bufs.iter().rev().find_map(|&(r, bidx)| {
+                                if r != raw {
+                                    return None;
+                                }
+                                let dst = &sc.buffers[bidx];
+                                let bits = try_merge_buffer_barrier_bits(
+                                    (
+                                        dst.SyncBefore.0 as u32,
+                                        dst.SyncAfter.0 as u32,
+                                        dst.AccessBefore.0 as u32,
+                                        dst.AccessAfter.0 as u32,
+                                    ),
+                                    (sb, sa, ab, aa),
+                                )?;
+                                Some((bidx, bits))
+                            });
+                            if let Some((bidx, (msb, msa, mab, maa))) = merged {
+                                let dst = &mut sc.buffers[bidx];
+                                dst.SyncBefore = D3D12_BARRIER_SYNC(msb as i32);
+                                dst.SyncAfter = D3D12_BARRIER_SYNC(msa as i32);
+                                dst.AccessBefore = D3D12_BARRIER_ACCESS(mab as i32);
+                                dst.AccessAfter = D3D12_BARRIER_ACCESS(maa as i32);
+                            } else {
+                                let bidx = sc.buffers.len();
+                                sc.seen_bufs.push((raw, bidx));
                                 list.keep_resource(&shadow.buffer);
                                 sc.buffers.push(D3D12_BUFFER_BARRIER {
                                     SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
@@ -1348,7 +1370,8 @@ struct BarrierScratch {
     host: Vec<Barrier>,
     globals: Vec<windows::Win32::Graphics::Direct3D12::D3D12_GLOBAL_BARRIER>,
     buffers: Vec<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>,
-    seen_bufs: Vec<(This, u32, u32, u32, u32)>,
+    seen_bufs: Vec<(This, usize)>,
+    buf_undo: Vec<(usize, windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER)>,
     legacy_uavs: Vec<Barrier>,
     legacy_transitions: Vec<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER>,
     seen_tr: Vec<*mut std::ffi::c_void>,
@@ -1362,6 +1385,7 @@ thread_local! {
             globals: Vec::new(),
             buffers: Vec::new(),
             seen_bufs: Vec::new(),
+            buf_undo: Vec::new(),
             legacy_uavs: Vec::new(),
             legacy_transitions: Vec::new(),
             seen_tr: Vec::new(),
@@ -3850,6 +3874,24 @@ fn safe_access(bits: u32, sync: u32, is_buffer: bool) -> u32 {
 
 /// Combines two sanitized `D3D12_BARRIER_ACCESS` masks when deduplicating
 /// barriers with identical sync scopes.
+/// Attempts to merge two Enhanced Buffer Barrier `(sync_before, sync_after, access_before, access_after)`
+/// tuples for the same `ID3D12Resource` into a single valid narrow barrier.
+/// Returns `None` if combining incompatible write+read or multi-write accesses
+/// would degrade a narrow access mask into `D3D12_BARRIER_ACCESS_COMMON (0)`.
+#[cfg(windows)]
+pub(crate) fn try_merge_buffer_barrier_bits(
+    dst: (u32, u32, u32, u32),
+    add: (u32, u32, u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    let mb = merge_access(dst.2, add.2);
+    let ma = merge_access(dst.3, add.3);
+    let (sb, sa, ab, aa) = sanitize_barrier_sync_access(dst.0 | add.0, dst.1 | add.1, mb, ma, true);
+    if (ab == 0 && dst.2 != 0 && add.2 != 0) || (aa == 0 && dst.3 != 0 && add.3 != 0) {
+        return None;
+    }
+    Some((sb, sa, ab, aa))
+}
+
 fn merge_access(a: u32, b: u32) -> u32 {
     const NO_ACCESS: u32 = 0x8000_0000;
     if a == 0 || b == 0 {
@@ -4232,12 +4274,14 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         sc.globals.clear();
         sc.buffers.clear();
         sc.seen_bufs.clear();
+        sc.buf_undo.clear();
         sc.legacy_uavs.clear();
         sc.legacy_transitions.clear();
         sc.seen_tr.clear();
         let globals = &mut sc.globals;
         let buffers = &mut sc.buffers;
         let seen_bufs = &mut sc.seen_bufs;
+        let buf_undo = &mut sc.buf_undo;
         let legacy_uavs = &mut sc.legacy_uavs;
         let legacy_transitions = &mut sc.legacy_transitions;
         let seen_tr = &mut sc.seen_tr;
@@ -4409,13 +4453,41 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                     let buf_start = buffers.len();
                     let seen_start = seen_bufs.len();
                     let uav_start = legacy_uavs.len();
+                    buf_undo.clear();
                     let visited = crate::resource::buffer_bytes(b.resource).map(|(data, size)| {
                         crate::shadow::for_each_overlapping_capped(data as u64, size, 32, |shadow| {
                             let raw = shadow.buffer.as_raw().cast_const().cast();
                             if enhanced {
-                                let key = (raw, sb_u, sa_u, ab, aa);
-                                if !seen_bufs.contains(&key) {
-                                    seen_bufs.push(key);
+                                let merged = seen_bufs.iter().rev().find_map(|&(r, bidx)| {
+                                    if r != raw {
+                                        return None;
+                                    }
+                                    let dst = &buffers[bidx];
+                                    let bits = try_merge_buffer_barrier_bits(
+                                        (
+                                            dst.SyncBefore.0 as u32,
+                                            dst.SyncAfter.0 as u32,
+                                            dst.AccessBefore.0 as u32,
+                                            dst.AccessAfter.0 as u32,
+                                        ),
+                                        (sb_u, sa_u, ab, aa),
+                                    )?;
+                                    Some((bidx, bits))
+                                });
+                                if let Some((bidx, (msb, msa, mab, maa))) = merged {
+                                    if bidx < buf_start {
+                                        // SAFETY: non-owning copy of `D3D12_BUFFER_BARRIER` whose `pResource`
+                                        // is `ManuallyDrop`; restored if this item overflows to global.
+                                        buf_undo.push((bidx, unsafe { std::ptr::read(&buffers[bidx]) }));
+                                    }
+                                    let dst = &mut buffers[bidx];
+                                    dst.SyncBefore = D3D12_BARRIER_SYNC(msb as i32);
+                                    dst.SyncAfter = D3D12_BARRIER_SYNC(msa as i32);
+                                    dst.AccessBefore = D3D12_BARRIER_ACCESS(mab as i32);
+                                    dst.AccessAfter = D3D12_BARRIER_ACCESS(maa as i32);
+                                } else {
+                                    let bidx = buffers.len();
+                                    seen_bufs.push((raw, bidx));
                                     list.keep_resource(&shadow.buffer);
                                     buffers.push(D3D12_BUFFER_BARRIER {
                                         SyncBefore: D3D12_BARRIER_SYNC(sb_u as i32),
@@ -4443,6 +4515,9 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                     });
                     match visited {
                         Some(None) if enhanced => {
+                            for (bidx, prev) in buf_undo.drain(..).rev() {
+                                buffers[bidx] = prev;
+                            }
                             buffers.truncate(buf_start);
                             seen_bufs.truncate(seen_start);
                             legacy_uavs.truncate(uav_start);
@@ -4450,6 +4525,9 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                         }
                         Some(Some(n)) if n > 0 => {}
                         _ => {
+                            for (bidx, prev) in buf_undo.drain(..).rev() {
+                                buffers[bidx] = prev;
+                            }
                             buffers.truncate(buf_start);
                             seen_bufs.truncate(seen_start);
                             legacy_uavs.truncate(uav_start);

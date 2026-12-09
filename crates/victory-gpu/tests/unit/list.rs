@@ -1034,3 +1034,45 @@ fn bench_d3d12_allocator_spike_and_settle() {
     // SAFETY: valid Win32 event handle created above.
     let _ = unsafe { CloseHandle(event) };
 }
+
+#[cfg(windows)]
+#[test]
+fn merge_buffer_barrier_bits_combines_sync_and_access_and_sanitizes_common() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let cs = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+    let copy = D3D12_BARRIER_SYNC_COPY.0 as u32;
+    let ps = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+    let uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    let srv = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+    let cbv = D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32;
+    let copy_dst = D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32;
+    let no_acc = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+
+    // Compatible read-after-write stages/accesses merge cleanly without degrading to COMMON.
+    let (sb, sa, ab, aa) = try_merge_buffer_barrier_bits((cs, ps, uav, srv), (cs, cs, uav, cbv))
+        .expect("compatible UAV -> SRV|CBV merge");
+    assert_eq!(sb, cs);
+    assert_eq!(sa, ps | cs);
+    assert_eq!(ab, uav);
+    assert_eq!(aa, srv | cbv);
+
+    // Incompatible multi-write (`UAV | COPY_DEST`) refuses merge rather than degrading to COMMON.
+    assert_eq!(
+        try_merge_buffer_barrier_bits((cs, ps, uav, srv), (copy, cs, copy_dst, uav)),
+        None
+    );
+
+    // NO_ACCESS yields to concrete access bits on merge.
+    let (sb2, sa2, ab2, aa2) = try_merge_buffer_barrier_bits((0, ps, no_acc, srv), (cs, cs, uav, srv))
+        .expect("NO_ACCESS merge");
+    assert_eq!(sb2, cs);
+    assert_eq!(sa2, ps | cs);
+    assert_eq!(ab2, uav);
+    assert_eq!(aa2, srv);
+
+    // Explicitly merging with an already-COMMON (0) barrier succeeds.
+    let (_, _, ab3, aa3) = try_merge_buffer_barrier_bits((cs, ps, uav, srv), (cs, ps, 0, 0))
+        .expect("COMMON merge");
+    assert_eq!(ab3, 0);
+    assert_eq!(aa3, 0);
+}

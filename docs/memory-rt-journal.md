@@ -2723,6 +2723,41 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
 - **Visual QA (`opt58-clean`)**: full-clip motion-compensated scan reported `1,791` unique frames (`38.72 fps`), `canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 0`; parent inspection of HUD + storyboard confirmed spotless parity (`opt58-clean.mp4` pruned after sign-off, keeping `opt54-bar9216.mp4` as the current FPS reference).
 - **Static & Unit Gates**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (default + `--all-features`), `cargo test -p victory-gpu --lib --locked`, and `cargo xtask policy --staged` **PASS**.
 
+---
+
+## 2026-12-09 — `G4` VRAM BAR Promotion (`SLOT_STRIDES`, `CARD_SHARED.jobs`, HWRT `TableRing`), `G2.1` Barrier Coalescing & `G3.1` Zero-`AddRef` Borrowed Barriers
+
+### 1. RTX 4090 D Hardware Bandwidth Microbenchmark & Replay Limitation Audit (`docs/gpu-low-frame-replay-plan.md`)
+- **Offline `victory replay` HWRT limitation**: confirmed `replay` (`docs/replay.md`) skips `BuildRaytracingAccelerationStructure`, nulls acceleration-structure views, omits non-GlobalSync Enhanced Barriers, and cannot copy AS resources via `CopyBufferRegion`. Pivoted GPU profiling & optimization directly onto real-HWRT `cardmeter`/pipeline telemetry (`prof-opt54`: `title lists = 20.6–21.9 ms`, `card_sync = 1.36–1.49 ms`, `card_compare = 0.58–0.62 ms`, `hwrt_blas = 0.31 ms`, `hwrt_tlas = 0.29 ms`) paired with real RTX 4090 D unit microbenchmarks.
+- **Hardware microbenchmark (`crates/victory-gpu/tests/unit/host/send.rs::bench_gpu_heap_bw_and_scatter_multi`, `--release`, RTX 4090 D + Ryzen 9 7900X3D)**:
+  - `SEQ_256MB` GPU read: `DEFAULT_VRAM = 0.068 ms (3,699 GB/s)` | `GPU_UPLOAD_BAR = 0.068 ms (3,699 GB/s)` | `UPLOAD_SYSMEM = 0.312 ms (800.5 GB/s)` (`4.6×` slower).
+  - `RAND_256MB` GPU read: `DEFAULT_VRAM = 1.513 ms (165.2 GB/s)` | `GPU_UPLOAD_BAR = 1.516 ms (165.0 GB/s)` | `UPLOAD_SYSMEM = 27.067 ms (9.2 GB/s)` (**`18.0×` slower over PCIe**).
+  - `CPU_SCATTER_50K_U32` CPU write-only (`SLOT_STRIDES` pattern): `UPLOAD_SYSMEM = 0.363 ms (7.3 ns/write)` vs `GPU_UPLOAD_BAR = 0.376 ms (7.5 ns/write)` (negligible `+0.013 ms` delta).
+  - `SCATTER_SINGLE_24x29 = 0.033 ms/f` vs `SCATTER_MULTI_24x29 = 0.006 ms/f` (`-0.027 ms`, proving `card_sync`'s `1.36–1.49 ms` was dominated by barrier/read-bandwidth overhead rather than scatter compute).
+  - Confirmed `BarHeapPool` (`GPU_UPLOAD` Resizable BAR) matches `DEFAULT` VRAM random-read bandwidth (`165.0` vs `165.2 GB/s`), while `UPLOAD` SysRAM incurs an `18.0×` PCIe bottleneck on GPU random reads.
+
+### 2. Landed Changes (`victory-gpu`, zero shader cache invalidation)
+- **`G4` VRAM BAR Promotion (`descriptor/host.rs`, `host.rs`, `hwrt.rs`)**:
+  - Promoted four persistent CPU-write-only / GPU-random-read tables from SysRAM `UPLOAD` to device-local `GPU_UPLOAD` BAR via `mapped_card_buffer_local` (with automatic `UPLOAD` fallback):
+    1. `HostHeap::strides` (`SLOT_STRIDES` + `VIEW_ADDRESSES`, ~12 MiB, CPU shadow already in `stride_shadow`/`view_address_shadow`).
+    2. `CARD_SHARED.jobs` + `check_jobs` (2 × 4 MiB, read by every `card_compare` / `card_hash` dispatch).
+    3. `HwRtManager::ensure_table_ring` (`TableRing`, 16 MiB ring, read by every HWRT TLAS remap dispatch).
+  - **Eliminated `G4-d` (`DecodedIb` in `hwrt.rs`)**: reverted `cached_meshlet_ib` back to `D3D12_HEAP_TYPE_UPLOAD` so ~19K small one-shot index buffers do not churn committed 64 KiB WDDM BAR allocations (`hwrt_blas` is only `0.31 ms/f` total).
+- **`G2.1` Barrier Coalescing (`list.rs`, `list/thin.rs`, `tests/unit/list.rs`)**:
+  - Added `try_merge_buffer_barrier_bits` in `list.rs` to combine compatible Enhanced `D3D12_BUFFER_BARRIER` masks targeting the same host shadow `pResource` without ever degrading narrow access bits into full-flush `COMMON (0)` (with `buf_undo` rollback on `> 32` shadow overflow; verified by `merge_buffer_barrier_bits_combines_sync_and_access_and_sanitizes_common`).
+  - Added `VICTORY_COALESCE_BARRIERS` (default ON via `toggled!`) in `list/thin.rs::translate_prof` to batch consecutive narrow `BARRIER_GROUPS` across pure CPU state-setting ops (`is_pure_state_op`).
+- **`G3.1` Zero-`AddRef` Borrowed Barriers (`host.rs`, `host/send.rs`)**:
+  - Replaced `Some(shadow.buffer.clone())` + `ManuallyDrop::into_inner` in `send.rs` (`first_eb`/`last_eb`) and `host.rs` (`sent_eb`/`post_hash_eb`) with non-owning borrowed `transmute_copy`.
+
+### 3. Controlled Same-State A/B Verification (`opt59b-gpu-bar-clean` vs `opt58-recheck`, 1440p DLAA, HWRT ON, FG OFF)
+- **Host RAM pressure finding**: when baseline idle OS RAM rose from `~8–9 GiB` (`opt54`/`opt58-clean`) to `12.5–15.9 GiB`, `RAM REAL SYS` crossed `29.4–30.7 / 31.6 GiB` (`physical_free_mib = 2,444–2,972`), triggering Windows working-set trimming and `+7–10 ms` `idle_out` stalls even on clean `febd821c` (`opt58-recheck`: `27.82 FPS`, `p95 = 79.44 ms`, `idle_out = 11.44 ms`).
+- **Matched same-state roadside A/B (`opt58-recheck` vs `opt59b-gpu-bar-clean`, both `FreeGB ~ 19.1–19.7 GiB` pre-launch)**:
+  - `opt58-recheck` (clean `febd821c`): `27.82 FPS` (`med=26.15`, `1st=30.45`, `2nd=25.18`), `p50=38.92 ms`, `p95=79.44 ms`, `submit=19.09 ms`, `back=14.19 ms`, `gpu_busy=24.70 ms` (`title=22.68 ms`, `sync=1.35 ms`, `cmp=0.68 ms`), `idle_out=11.44 ms`.
+  - `opt59b-gpu-bar-clean` (`G4 + G2.1 + G3.1`): **`31.29 FPS` (`+3.47 FPS / +12.5%`**, `med=32.00` **`+5.85 FPS`**, `1st=33.36`, `2nd=29.34`), **`p50=34.33 ms (-4.59 ms)`**, **`p95=54.00 ms (-25.44 ms)`**, **`submit=18.95 ms`**, **`back=10.09 ms (-4.10 ms)`**, **`gpu_busy=21.83 ms (-2.87 ms)`** (`title=20.10 ms`, `sync=1.15 ms`, `cmp=0.57 ms`; also **`-0.74 ms` GPU / `-0.51 ms` title / `-0.23 ms` sync / `-1.87 ms` submit** faster than earlier low-RAM `opt58-clean`), `0` gameplay D3D12 errors.
+- **Dual Visual QA (`opt59b-gpu-bar-clean`)**: full-clip motion-compensated scan reported `1,683` unique frames (`37.33 fps`), `canopy_max = 0.0`, `ge10 = 0`, `1f = 1` (`peak1_t21.1s_sc9.1` confirmed benign protagonist arm/leg stride across sunlit asphalt shadow), `2f = 0`; both parent inspection and persistent `flash` Visual QA Reviewer (`0606d204`) signed off **PASS** (`0` dropouts, `0` BAR/barrier artifacts, exact 1440p DLAA + HWRT ON + FG OFF HUD parity).
+- **Static & Unit Gates**: `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings` (default + `--all-features`), `cargo test -p victory-gpu --lib --locked` (`952 passed; 0 failed`), and `cargo xtask policy --staged` **PASS**.
+
+
 
 
 
