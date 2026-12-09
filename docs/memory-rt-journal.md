@@ -3059,6 +3059,18 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
   - Memory restored cleanly: `committed` `28,921 -> 28,380 MB (-541 MB)`, `vram` `17,131 -> 16,598 MB (-533 MB)`, `shared` `1,360 MB`.
   - Full-clip motion-compensated flicker scan (`1,826` unique frames across `48.32 s`, `37.79 FPS` avg, peak `40.7 FPS`, `84.11 MB` HEVC): **`canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 0`**.
 
+---
+
+## 2026-12-09 (Phase 2 Decomposition: Split `shadow.rs` into 4 Submodules)
+
+- **Pure Refactor (`crates/victory-gpu/src/shadow.rs` `11,000 → 6,660` lines, `-39.5%`, zero behaviour change, zero shader-cache impact)**:
+  - `crates/victory-gpu/src/shadow/bar_pool.rs` (`1,105` lines): VRAM card-buffer budgets, `BarHeapSlot`/`BarHeapBlock`/`BarHeapPool`, window card-room accounting.
+  - `crates/victory-gpu/src/shadow/card_io.rs` (`771` lines): `SentRuns`, `CardSpan`, `Flights`, `SparseSnapshot`, relay fetch/copy helpers.
+  - `crates/victory-gpu/src/shadow/wide.rs` (`1,321` lines): `victory-wide`/`victory-wide-sub` thread pool (`ScopedWork`, `WorkQueue`, `Workers`, `SubPool`, `Hot`, `Beside`, `wide_each_scoped`, `take_snapshots`, `find_all`).
+  - `crates/victory-gpu/src/shadow/exact.rs` (`1,155` lines): `ExactSlabPool`, `ExactPool`, `ExactStore`, `LooseSpare`, `exact`/`exact_suballoc`, loose-window recycling.
+- **Verification**: dual-feature workspace Clippy (`-D warnings`) **PASS**, `cargo test -p victory-gpu --lib --locked -- shadow::` **83 passed, 0 failed (`0.74s`)**, `cargo xtask policy --staged` **PASS**.
+
+
 
 
 
