@@ -159,7 +159,7 @@ pub(super) const GFX_ZH_META: &[(&str, &str, &str)] = &[
     (
         "global_illumination_quality",
         "全局光照 (GI) 质量",
-        "漫反射间接光与光线追踪全局光照（RTGI）的采样精度与质量。",
+        "漫反射间接光与光线追踪全局光照（RTGI）的采样精度与质量（注意：ultra 档会导致海面反光发青绿及橱窗 2 帧黑闪，最高推荐 high）。",
     ),
     (
         "graphics_quality_preset",
@@ -209,12 +209,12 @@ pub(super) const GFX_ZH_META: &[(&str, &str, &str)] = &[
     (
         "volumetrics_quality",
         "体积雾与体积光质量",
-        "大气雾效、云层及丁达尔光束的整体质量等级。",
+        "大气雾效、云层及丁达尔光束的整体质量等级（Series X 原厂默认 custom=4，按分项控制）。",
     ),
     (
         "water_quality",
         "水体综合着色质量",
-        "水面折射、焦散与综合着色的质量等级。",
+        "水面折射、焦散与综合着色的质量等级（Series X 原厂默认 custom=4，按分项控制）。",
     ),
     (
         "async_compute_enabled",
@@ -484,7 +484,7 @@ pub(super) const GFX_ZH_META: &[(&str, &str, &str)] = &[
     (
         "volumetrics_raymarch_resolution_unclamped",
         "体积全分辨率步进",
-        "解除体积光线步进分辨率上限（画质极佳，显存与 RT 堆开销较高）。",
+        "解除体积光线步进分辨率上限（⚠ 警告：与 Ultra 组合开启会触发全屏巨型几何体拉伸与角色发黑异常，建议保持关闭）。",
     ),
     (
         "water_lighting_quality",
@@ -539,7 +539,7 @@ pub(super) const GFX_ZH_META: &[(&str, &str, &str)] = &[
     (
         "vrs_enabled",
         "可变速率着色 (VRS)",
-        "游戏侧 VRS 开关（当前宿主机 D3D12 端恒定 1×1 全速率着色，此项暂为空操作）。",
+        "游戏侧 VRS 开关（⚠ 警告：虽宿主机 VRS 为 stub，但游戏侧开启会触发多帧树木剔除消失闪烁，请保持默认关闭）。",
     ),
     (
         "timecycle_quality",

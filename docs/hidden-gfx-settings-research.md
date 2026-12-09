@@ -189,4 +189,73 @@ All three planned phases have been implemented inside `feat/hidden-gfx-settings`
   - *(Cancelled `victory-shader` on-GPU tests to avoid GPU contention while main-branch perf tuning runs; `victory-shader` was not modified.)*
 - `cargo xtask policy`: **0 violations** on all new/modified files (including `test_layout` purity); only the pre-existing untouched `crates/victory-loader/src/heap_sites/frame_users.rs` violation on `main-4090` remains.
 - `Cargo.toml` & `Cargo.lock`: **untouched** (zero shader cache invalidation).
-- **Pending (when main-branch tuning finishes)**: on-device live runs on RTX 4090 D / 5090 per Section 6.
+
+---
+
+## 8. Live Hardware Verification Matrix & Defect Fixes (2026-12-09, RTX 4090 D)
+
+After merging `feat/hidden-gfx-settings` into `main-4090` (`399b7bcf`, migrating the `F6` reload hook into `crates/victory-gpu/src/host/buffers.rs`), an automated **32-run live verification matrix** (`2560x1440 DLAA 100%`, `HWRT ON`, `FG OFF`, Async NV12 HEVC 1440p60 recording ON, full-clip unique-frame motion-compensated 1f/2f flicker scan + parent & visual-QA subagent dual review) tested **all 88 hidden settings with guaranteed non-stock mutations**, all 4 built-in presets, Larp legacy alias import, and `F6` live hot-reload (`Now` and `VICTORY_GFX_LIVE_RESET=1`).
+
+### 8.1 Series X Stock Defaults Census (`VICTORY_GFX_DUMP_STOCK=1`)
+All `88/88` stock fields dumped cleanly on first `frame_settings_mgr_apply` (0 crashes, `1,841` unique frames, `0` flicker, `35.40 FPS`, `gpu_busy = 21.89 ms`, `VRAM = 15.1 GiB`):
+- **Notable stock surprises uncovered only on live hardware**:
+  - `volumetrics_quality` (`+0x4D8`) and `water_quality` (`+0x4DC`) both default to **`4`** (`custom`, delegating to individual volumetric/water sub-knobs) rather than `0..3` (`low..ultra`).
+  - `people_texture_limit`, `people_props_texture_limit`, and `vehicle_texture_limit` are already **`ultra`** (`3`) at stock (whereas `weapon_texture_limit` is `medium`).
+  - `decoration_texture_shift` (`+0x504`, inverted) is already **`0`** (full resolution) at stock, while `lens_flares_screen_res_div_exponent` (`+0x568`) is `2` and `small_cull_threshold` (`+0x55C`) is `1`.
+  - Major headroom unlocked above Series X stock: `reflection_quality` (`low`), `rt_directional_shadows` (`low`), `rt_local_shadows` (`low`), `directional_screen_space_shadow_quality` (`0`), `world_height_shadow_quality` (`0`), `global_illumination_quality` (`medium`), `lighting_quality` (`medium`), `tree_quality` (`medium`), `pom_quality` (`medium`), `shadow_grass_shadows` (`medium`), `shadow_alpha_shadow_quality` (`medium`), `shadow_long_shadows` (`off`), `tree_tessellation_enabled` (`off`), `water_tessellation_quality` (`low`), `water_reflection_res` (`512x256`), `ssro_sample_count` (`2`).
+  - Experimental defaults on Series X: `async_compute_enabled = on`, `transfer_queues_enabled = on`, `taa = 2`, `map_msaa = off`, `vrs_enabled = off`.
+
+### 8.2 Category-Isolated Impact Matrix (All 88 Settings Covered)
+Every category was pushed to non-stock overrides independently against Series X stock (`35.40 FPS / gpu_busy 21.89 ms / VRAM 15.1 GiB`):
+
+| Test Case | Mutated Keys | FPS Avg | `gpu_busy` | Peak VRAM | Unique Frames | Confirmed Flicker / Artifacts |
+|---|---:|---:|---:|---:|---:|---|
+| `gfx-stock-dump` (Stock) | 0 (`88` dumped) | 35.40 | 21.89 ms | 15.1 GiB | 1,841 | **0** (clean baseline) |
+| `cat-shadows` (all Ultra) | 10 (`8` vs stock) | 34.14 | 21.94 ms | 16.7 GiB | 1,752 | **0** (`+1.6 GiB` VRAM, softer penumbras) |
+| `cat-lighting-gi` (all Ultra) | 8 (`8` vs stock) | 32.16 | 25.90 ms | 15.7 GiB | 1,572 | **Flat turquoise harbour water** (isolated to `global_illumination_quality=ultra`) |
+| `cat-raytracing` (all Ultra) | 5 (`4` vs stock) | 29.60 | 24.91 ms | 16.0 GiB | 1,586 | **0** (`+3.02 ms` GPU, heaviest single RT group) |
+| `cat-volumetrics` (all Ultra + unclamped) | 3 (`3` vs stock) | 32.79 | 21.92 ms | 15.3 GiB | 1,708 | **0** alone (severe artifact when combined with Ultra preset — see §8.3) |
+| `cat-water` (all Ultra + `2048x1024`) | 8 (`7` vs stock) | 33.58 | 21.56 ms | 15.4 GiB | 1,735 | **0** (harbour water renders cleanly) |
+| `cat-textures-lod` (all 4x + `mip=-1`) | 23 (`19` vs stock) | 34.75 | 20.92 ms | 15.5 GiB | 1,793 | 1 minor 1-frame door-trim mip swap (`sc=10.7`), 0 dropouts |
+| `cat-world-detail` (all Ultra + `small_cull=0`) | 16 (`15` vs stock) | 34.68 | 21.15 ms | 16.2 GiB | 1,781 | **0** (single `t=11.8s` cut-edge residual; 0 geometry glitches) |
+| `cat-postfx-display` (10 non-TAA keys) | 10 (`10` vs stock) | 33.06 | 20.90 ms | 15.5 GiB | 1,720 | **0** (DLAA cleanly overrides `scaling_mode=3/4`) |
+| `cat-stock-max-toggles` (9 stock-maxed flipped) | 9 (`9` vs stock) | 33.85 | 20.96 ms | 15.3 GiB | 1,745 | **0** |
+| `spec-nv-shadow-fix` (NVIDIA combo) | 3 (`1` vs stock) | 35.03 | 20.77 ms | 14.7 GiB | 1,794 | **0** (`-1.12 ms` GPU, `-0.4 GiB` VRAM) |
+| `spec-larp-aliases` (BOM + 9 legacy keys + 3 launcher keys) | 10 (`10` vs stock) | 34.05 | 20.81 ms | 15.0 GiB | 1,755 | **0** (all legacy aliases resolved; 3 launcher keys politely ignored) |
+| `exp-taa-0` (`taa=0` under DLAA) | 1 | 35.55 | 20.72 ms | 15.1 GiB | 1,803 | **0** |
+| `exp-map-msaa` (`map_msaa=on`) | 1 | 35.01 | 21.36 ms | 15.2 GiB | 1,785 | **0** in regular roam (keep experimental for pause/radar map) |
+| `exp-async-off` (`async_compute_enabled=off`) | 1 | 34.64 | 20.72 ms | 15.2 GiB | 1,775 | **0** |
+| `exp-transfer-off` (`transfer_queues_enabled=off`) | 1 | 34.54 | 21.16 ms | 15.2 GiB | 1,790 | **0** |
+| `exp-vrs-on` (`vrs_enabled=on`) | 1 | 34.90 | 20.73 ms | 15.0 GiB | 1,762 | **FAIL — 3-frame mass tree/foliage culling dropout (`sc=38.5`)** |
+
+### 8.3 Root-Cause Isolation of 3 Live Rendering Defects & 5 Code Fixes
+Automated bisection across `bisect-ultra-A/B`, `iso-refl-only`, `iso-gi-only`, `iso-lgi-other6`, `iso-ultra-lod2x`, `bisect-u4-unclamped`, and `bisect-u4-lod4x` pinpointed three real hardware rendering defects:
+1. **`volumetrics_raymarch_resolution_unclamped = on` under Ultra presets (Severe)**:
+   - *Symptom*: Original `PRESET_ULTRA` suffered massive stretched brown/black geometry explosions, blackened character torso/face, `+7.4–10.3 ms` extra GPU time, and `169–175` violent flickers (`canopy_max = 208.1`, reproduced twice).
+   - *Single-parameter proof*: `bisect-u4-unclamped` (only `volumetrics_raymarch_resolution_unclamped = on` added onto clean Ultra) immediately reproduced `1f=72, 2f=103, canopy_max=208.08`, whereas `bisect-u4-lod4x` (keeping full 4x LOD + `small_cull_threshold=0` + `texture_upgrades_a_frame=40` with `volumetrics_raymarch_resolution_unclamped = off`) achieved **`1f=0, 2f=0, canopy_max=0.0`** (`28.06 FPS`).
+   - *Fix*: Set `volumetrics_raymarch_resolution_unclamped` to `"off"` in `PRESET_ULTRA` and added bilingual warnings in `settings.rs` & `launcher_gfx.rs`.
+2. **`global_illumination_quality = ultra` (High)**:
+   - *Symptom*: Single-parameter run `iso-gi-only` proved `global_illumination_quality = ultra` alone flattens harbour water reflections into solid turquoise and triggers 2-frame storefront interior GI blackouts (`sc=24.1`), whereas `reflection_quality = ultra` and `global_illumination_quality = high` render cleanly.
+   - *Fix*: Set `global_illumination_quality` to `"high"` in `PRESET_ULTRA` and added bilingual warnings.
+3. **`vrs_enabled = on` (Medium)**:
+   - *Symptom*: Contrary to the earlier static assumption that host stub `shading_rate` made `vrs_enabled` a no-op, enabling it in-title caused a confirmed 3-frame mass tree/foliage culling dropout (`sc=38.5`).
+   - *Fix*: Updated bilingual descriptions in `settings.rs` & `launcher_gfx.rs` warning users to keep `vrs_enabled` off.
+4. **Stock-value fidelity fixes (`volumetrics_quality`, `water_quality`, `PRESET_HIGH` texture limits)**:
+   - Added `QUALITY_OR_CUSTOM` (`custom = 4`) for `volumetrics_quality` and `water_quality`, leaving both at stock `default` (`4`) in `PRESET_HIGH` and `PRESET_ULTRA`.
+   - Updated `PRESET_HIGH` `people_texture_limit`, `people_props_texture_limit`, and `vehicle_texture_limit` from `"high"` to `"ultra"` so `High` never downgrades Series X stock `ultra` caps.
+   - Added regression assertions in `crates/victory-game/tests/unit/settings.rs`.
+
+### 8.4 `F6` Live Hot-Reload & Post-Fix Preset Sign-Off
+- **`F6` `Now` live reload (`gfx-f6-now`)**: Stationary roadside 4-stage automated test verified live `PostMessageW(VK_F6)` commits with zero crashes and `0` flicker (`1,347` unique frames): Stage 0 stock (`38.7 FPS`, luma `109.8`) → Stage 1 bright/low-LOD (`44.8 FPS`, luma `125.5`) → Stage 2 dark/ultra-LOD + deferred `Reset` key (`25.7 FPS`, luma `90.2`, `directional_shadow_quality` cleanly deferred) → Stage 3 stock restore (`39.3 FPS`, luma `110.5`).
+- **`F6` `VICTORY_GFX_LIVE_RESET=1` (`gfx-f6-reset`)**: Three consecutive full mid-run renderer resets (Stock → Ultra → Low → Stock) completed without crash/TDR/OOM (`0` flicker across `800` unique frames; brief ~2–3 s rebuild stall per reset as expected).
+- **Final Built-In Presets Comparison (Rebuilt Release Binary, Auto `3840 MiB` RT Heap + `2048 MiB` Scene Pool)**:
+
+| Built-In Preset | Overrides vs Stock | FPS Avg | `gpu_busy` | Peak VRAM | Unique Frames | Full-Clip Flicker & Dual QA |
+|---|---:|---:|---:|---:|---:|---|
+| `default` (Stock) | 0 | **35.40** | 21.89 ms | 15.1 GiB | 1,841 | **`1f=0, 2f=0, canopy=0.0` — PASS** |
+| `performance` | 39 | **37.33** | 20.68 ms | 13.2 GiB | 1,873 | **`0` real flicker (`-2.0 GiB` VRAM) — PASS** |
+| `high` (fixed) | 47 | **26.89–31.46** | 26.14–27.38 ms | 16.2–16.7 GiB | 1,409 | **`1f=0, 2f=0, canopy=0.0` — PASS** |
+| `ultra` (fixed, Run 1) | 62 | **24.72** | 28.08 ms | 18.0 GiB | 1,344 | **`1f=0, 2f=0, canopy=0.0` — PASS** |
+| `ultra` (fixed, Run 2) | 62 | **27.43** | 27.29 ms | 17.5 GiB | 1,464 | **`1f=0, 2f=0, canopy=0.0` — PASS** |
+
+Fixed `PRESET_ULTRA` achieved **`2,808` combined unique frames with `0` 1f/2f peaks (`canopy_max = 0.0`)** across two consecutive full-speed runs — down from `169` severe flicker/explosion peaks (`canopy_max = 208.1`) and `-13.65 ms` GPU time (`40.94 -> 27.29 ms`) before the fixes.

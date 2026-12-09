@@ -134,11 +134,46 @@ fn all_presets_use_valid_keys_values_and_invert_semantics_correctly() {
         "taa",
         "async_compute_enabled",
         "transfer_queues_enabled",
+        "volumetrics_quality",
+        "water_quality",
     ] {
         assert!(
             ultra.iter().all(|&(k, _)| k != untouched),
             "Ultra preset must leave {untouched} at default"
         );
+    }
+    // Live hardware bisection guards: keep unclamped volumetric raymarch off
+    // (avoids geometry stretching / character blackout) and GI at high (avoids
+    // flat turquoise water & 2-frame storefront GI flicker).
+    assert_eq!(
+        preset_value_for(GfxPreset::Ultra, "volumetrics_raymarch_resolution_unclamped"),
+        Some("off")
+    );
+    assert_eq!(
+        preset_value_for(GfxPreset::Ultra, "global_illumination_quality"),
+        Some("high")
+    );
+    // High preset must never downgrade fields whose Series X stock is already `ultra`
+    // (`people_texture_limit`, `people_props_texture_limit`, `vehicle_texture_limit`)
+    // or `custom` = 4 (`volumetrics_quality`, `water_quality`).
+    for stock_ultra in [
+        "people_texture_limit",
+        "people_props_texture_limit",
+        "vehicle_texture_limit",
+    ] {
+        assert_eq!(
+            preset_value_for(GfxPreset::High, stock_ultra),
+            Some("ultra"),
+            "High preset must not downgrade stock-ultra {stock_ultra}"
+        );
+    }
+    for stock_custom in ["volumetrics_quality", "water_quality"] {
+        let (_, def) = find_setting(stock_custom).unwrap();
+        assert_eq!(def.format_number(4.0), "custom");
+        assert!(def.parse_value("custom").is_some_and(|p| p.is_some()));
+        assert!(def.parse_value("4").is_some_and(|p| p.is_some()));
+        assert_eq!(preset_value_for(GfxPreset::High, stock_custom), None);
+        assert_eq!(preset_value_for(GfxPreset::Ultra, stock_custom), None);
     }
 }
 

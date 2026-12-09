@@ -173,8 +173,12 @@ pub enum GfxPreset {
     /// distances, and full-res decoration/lens-flare targets.
     High,
     /// Maximum PC benchmark preset (RTX 4090 / 5090): quality levels at
-    /// `ultra`, unclamped volumetric raymarch, 2048x1024 water reflections,
-    /// maximum LOD/texture scales, and inverted fields set to `0`.
+    /// `ultra` (keeping `global_illumination_quality` at `high` to avoid flat
+    /// turquoise harbour water and 2-frame storefront GI blackouts, and
+    /// `volumetrics_raymarch_resolution_unclamped` at `off` to avoid geometry
+    /// stretching/character blackout under full-Ultra load), 2048x1024 water
+    /// reflections, maximum LOD/texture scales, stock `custom` (`4`) preserved
+    /// for `volumetrics_quality`/`water_quality`, and inverted fields set to `0`.
     /// Leaves risky/host-noop switches (`map_msaa`, `async_compute_enabled`,
     /// `transfer_queues_enabled`, `vrs_enabled`, `taa`) at `default`.
     Ultra,
@@ -221,6 +225,15 @@ const QUALITY: &[Choice] = &[
     c("medium", 1.0),
     c("high", 2.0),
     c("ultra", 3.0),
+];
+/// Quality tier plus `custom` (`4`), the stock Series X value for
+/// `volumetrics_quality` and `water_quality` (delegating to sub-knobs).
+const QUALITY_OR_CUSTOM: &[Choice] = &[
+    c("low", 0.0),
+    c("medium", 1.0),
+    c("high", 2.0),
+    c("ultra", 3.0),
+    c("custom", 4.0),
 ];
 const STEP_0_3: &[Choice] = &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)];
 const STEP_0_4: &[Choice] = &[
@@ -422,7 +435,7 @@ pub const SETTINGS: &[GfxSetting] = &[
         IniSection::Untested,
         Category::LightingGi,
         "Global illumination quality",
-        "Quality of global illumination (RTGI / diffuse bounce).",
+        "Quality of global illumination (RTGI / diffuse bounce; `ultra` can cause flat turquoise water and storefront GI flicker, `high` recommended).",
         0x4A8,
         FieldKind::I32,
         QUALITY,
@@ -542,10 +555,10 @@ pub const SETTINGS: &[GfxSetting] = &[
         IniSection::Untested,
         Category::Volumetrics,
         "Volumetrics quality",
-        "Quality of volumetric fog, clouds, and light shafts.",
+        "Quality of volumetric fog, clouds, and light shafts (Series X stock is `custom` = 4, using individual volumetric sub-knobs).",
         0x4D8,
         FieldKind::I32,
-        QUALITY,
+        QUALITY_OR_CUSTOM,
         ApplyWhen::Now,
         false,
     ),
@@ -554,10 +567,10 @@ pub const SETTINGS: &[GfxSetting] = &[
         IniSection::Untested,
         Category::Water,
         "Water quality",
-        "Overall water shading quality.",
+        "Overall water shading quality (Series X stock is `custom` = 4, using individual water sub-knobs).",
         0x4DC,
         FieldKind::I32,
-        QUALITY,
+        QUALITY_OR_CUSTOM,
         ApplyWhen::Now,
         false,
     ),
@@ -1282,7 +1295,7 @@ pub const SETTINGS: &[GfxSetting] = &[
         IniSection::Untested,
         Category::Volumetrics,
         "Volumetric full resolution",
-        "Runs volumetric ray marching at unclamped resolution (heavy VRAM/RT-heap cost).",
+        "Runs volumetric ray marching at unclamped resolution (WARNING: triggers stretched geometry/blackout artifacts when combined with Ultra presets; keep off).",
         0x5E8,
         FieldKind::Bool,
         SWITCH,
@@ -1414,7 +1427,7 @@ pub const SETTINGS: &[GfxSetting] = &[
         IniSection::Untested,
         Category::Experimental,
         "Variable-rate shading",
-        "Title VRS flag (currently a no-op on host D3D12; every pixel shades at 1x1).",
+        "Title VRS flag (WARNING: although host VRS is a stub, enabling this triggers multi-frame foliage/tree culling dropouts in-title; keep off).",
         0x619,
         FieldKind::Bool,
         SWITCH,
@@ -1628,8 +1641,7 @@ const PRESET_HIGH: &[(&str, &str)] = &[
     ("subsurface_scatter_quality", "high"),
     ("tessellation", "high"),
     ("texture_quality", "high"),
-    ("volumetrics_quality", "high"),
-    ("water_quality", "high"),
+    // `volumetrics_quality` & `water_quality` stay at stock `custom` (4) so sub-knobs apply.
     ("alpha_transmission", "high"),
     ("bvh_quality", "high"),
     ("damage_models_enabled", "on"),
@@ -1659,8 +1671,9 @@ const PRESET_HIGH: &[(&str, &str)] = &[
     ("texture_upgrades_a_frame", "20"),
     ("texture_streaming_quality", "high"),
     ("lens_flares_screen_res_div_exponent", "0"),
-    ("people_texture_limit", "high"),
-    ("people_props_texture_limit", "high"),
+    // Series X stock already sets ped/prop/vehicle texture limits to `ultra`; keep `ultra` so High never downgrades.
+    ("people_texture_limit", "ultra"),
+    ("people_props_texture_limit", "ultra"),
     ("pom_quality", "high"),
     ("rt_directional_shadows", "high"),
     ("rt_local_shadows", "high"),
@@ -1677,7 +1690,7 @@ const PRESET_HIGH: &[(&str, &str)] = &[
     ("tree_tessellation_enabled", "on"),
     ("imposter_quality", "high"),
     ("vehicle_lod_bias", "0.5"),
-    ("vehicle_texture_limit", "high"),
+    ("vehicle_texture_limit", "ultra"),
     ("vehicle_hd_count", "6"),
     ("volumetrics_lighting_quality", "high"),
     ("volumetrics_raymarch_resolution_unclamped", "off"),
@@ -1695,7 +1708,10 @@ const PRESET_HIGH: &[(&str, &str)] = &[
 
 const PRESET_ULTRA: &[(&str, &str)] = &[
     ("directional_shadow_quality", "ultra"),
-    ("global_illumination_quality", "ultra"),
+    // Live RTX 4090 D isolation showed `global_illumination_quality=ultra` flattens
+    // harbour water reflections to solid turquoise and triggers 2-frame storefront
+    // GI blackouts; `high` renders cleanly with zero flicker.
+    ("global_illumination_quality", "high"),
     ("graphics_quality_preset", "3"),
     ("lighting_quality", "ultra"),
     ("local_shadow_quality", "ultra"),
@@ -1705,8 +1721,7 @@ const PRESET_ULTRA: &[(&str, &str)] = &[
     ("subsurface_scatter_quality", "ultra"),
     ("tessellation", "ultra"),
     ("texture_quality", "ultra"),
-    ("volumetrics_quality", "ultra"),
-    ("water_quality", "ultra"),
+    // `volumetrics_quality` & `water_quality` stay at stock `custom` (4) so all sub-knobs apply.
     ("alpha_transmission", "ultra"),
     ("bvh_quality", "ultra"),
     ("damage_models_enabled", "on"),
@@ -1760,7 +1775,9 @@ const PRESET_ULTRA: &[(&str, &str)] = &[
     ("vehicle_texture_limit", "ultra"),
     ("vehicle_hd_count", "8"),
     ("volumetrics_lighting_quality", "ultra"),
-    ("volumetrics_raymarch_resolution_unclamped", "on"),
+    // Live single-parameter bisection confirmed `on` combined with Ultra presets
+    // triggers severe stretched-geometry / character-blackout artifacts (+7.4 ms GPU).
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
     ("water_lighting_quality", "ultra"),
     ("water_reflection_res_x", "2048"),
     ("water_reflection_res_y", "1024"),

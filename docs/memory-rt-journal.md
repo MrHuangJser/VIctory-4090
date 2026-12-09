@@ -3101,6 +3101,35 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
 - **`crates/victory-gpu/tests/unit/texback.rs`**: updated `recycle_reuses_immediately_while_drop_retires_and_footprints_cache` to explicitly clear `READBACK_POOL` and assert `!kept.iter().any(|b| b.buffer.as_raw() == ptr1)` so `>= 24 GiB` hot-pool retention in `trim_read_backs()` and concurrent GPU tests never cause false failures (`976 passed, 0 failed` in `victory-gpu`).
 - Pruned `27` obsolete off-repo experiment `.mp4` captures, retaining `final-signoff-1.mp4` (`86.55 MB`) and `final-signoff-2.mp4` (`84.72 MB`) for manual inspection.
 
+---
+
+## 2026-12-09 (Merge `feat/hidden-gfx-settings` & 32-Run All-88 Automated Live Verification — `399b7bcf`)
+
+### 1. Merge & Conflict Resolution (`399b7bcf`)
+- Merged `feat/hidden-gfx-settings` (`c81fe510`, 19 files, 88 hidden engine graphics settings, Larp INI/legacy-alias compatibility, GUI Tab 5 browser, `F6` live hot-reload, safe `3,840 MiB` RT heap / `2,048 MiB` scene pool auto-expansion) into `main-4090`.
+- Resolved the single conflict in `crates/victory-gpu/src/host.rs` by placing `GFX_RELOAD_HOOK`, `on_gfx_reload`, `trigger_gfx_reload`, and `VK_F6` (`0x75`) dispatch in `crates/victory-gpu/src/host/buffers.rs` (where `window_proc` now resides) and re-exporting from `host.rs`. Zero `Cargo.toml`/`Cargo.lock` or `victory-shader` churn.
+
+### 2. Automated 32-Run Live Parameter Verification (`2560x1440 DLAA 100%`, `HWRT ON`, `FG OFF`, Async NV12 HEVC 1440p60)
+- **Stock dump (`VICTORY_GFX_DUMP_STOCK=1`)**: Dumped all `88/88` Series X stock defaults cleanly (`35.40 FPS`, `gpu_busy=21.89 ms`, `VRAM=15.1 GiB`, `1,841` unique frames, `0` flicker). Revealed `volumetrics_quality = 4` & `water_quality = 4` (`custom` delegating to sub-knobs) and stock-`ultra` `people_texture_limit`/`people_props_texture_limit`/`vehicle_texture_limit`.
+- **Category & Experimental Coverage (88/88 non-stock mutations tested)**: Verified all 9 `Category::ALL` groups independently, 9 stock-maxed inverse toggles, NVIDIA shadow-fix combo, Larp UTF-8 BOM + 9 legacy aliases + 3 launcher-managed ignores, and 5 single-parameter experimental isolations (`taa=0`, `map_msaa=on`, `async_compute_enabled=off`, `transfer_queues_enabled=off`, `vrs_enabled=on`).
+- **`F6` Live Hot-Reload**:
+  - `When::Now` (`gfx-f6-now`): Stationary 4-stage automated `PostMessageW(VK_F6)` sequence confirmed immediate luma/grass/LOD/FPS response (`38.7 -> 44.8 -> 25.7 -> 39.3 FPS`, luma `109.8 -> 125.5 -> 90.2 -> 110.5`), clean deferral of `When::Reset` keys, and clean rollback (`1,347` unique frames, `0` flicker).
+  - `VICTORY_GFX_LIVE_RESET=1` (`gfx-f6-reset`): Three consecutive live renderer resets (Stock → Ultra → Low → Stock) completed with `0` crashes, `0` TDR, `0` OOM, and `0` flicker (`800` unique frames).
+
+### 3. Three Live Rendering Defects Isolated & Five Fixes Applied (`settings.rs`, `launcher_gfx.rs`, `tests/unit/settings.rs`)
+1. **`volumetrics_raymarch_resolution_unclamped = on` under Ultra**: Single-parameter bisection (`bisect-u4-unclamped` `1f=72, 2f=103, canopy_max=208.1` vs `bisect-u4-lod4x` `1f=0, 2f=0, canopy_max=0.0`) proved it alone caused massive stretched-geometry explosions, blackened character mesh/face, and `+7.4 ms` GPU overhead in original `PRESET_ULTRA`. Fixed `PRESET_ULTRA` to `"off"` and added bilingual warnings.
+2. **`global_illumination_quality = ultra`**: Single-parameter isolation (`iso-gi-only` vs `iso-refl-only` & `iso-lgi-other6`) proved it alone flattens harbour water reflections to solid turquoise and triggers 2-frame storefront GI blackouts (`sc=24.1`). Fixed `PRESET_ULTRA` to `"high"` and added bilingual warnings.
+3. **`vrs_enabled = on`**: Single-parameter isolation (`exp-vrs-on`) proved enabling it triggers a 3-frame mass tree/foliage culling dropout (`sc=38.5`) despite the host `shading_rate` stub. Updated bilingual warnings to keep it off.
+4. **Stock-fidelity preset fixes**: Added `QUALITY_OR_CUSTOM` (`custom = 4`) for `volumetrics_quality`/`water_quality` (preserved at `default` in `High`/`Ultra`), and raised `PRESET_HIGH`'s `people_texture_limit`, `people_props_texture_limit`, and `vehicle_texture_limit` to `"ultra"` so `High` never downgrades Series X stock values. Added regression unit tests in `crates/victory-game/tests/unit/settings.rs`.
+
+### 4. Final Rebuilt Verification & Off-Repo Pruning
+- Rebuilt `release` binary verified across fixed built-in presets with `0` crashes, `0` OOM, `0` TDR:
+  - `default`: `35.40 FPS` (`21.89 ms` GPU, `15.1 GiB` VRAM, `1,841` unique, `0` flicker)
+  - `performance`: `37.33 FPS` (`20.68 ms` GPU, `13.2 GiB` VRAM, `1,873` unique, `0` real flicker)
+  - `high` (fixed): `26.89–31.46 FPS` (`26.14–27.38 ms` GPU, `16.2–16.7 GiB` VRAM, `1,409` unique, `1f=0, 2f=0, canopy=0.0`)
+  - `ultra` (fixed, two-run sign-off): Run 1 `24.72 FPS` (`28.08 ms` GPU, `18.0 GiB` VRAM, `1,344` unique, `0` peaks) + Run 2 `27.43 FPS` (`27.29 ms` GPU, `17.5 GiB` VRAM, `1,464` unique, `0` peaks) — **`2,808` combined unique frames, `0` 1f/2f flicker, `canopy_max = 0.0`** (down from `169` severe explosion peaks and `40.94 ms` GPU before fixes).
+- Pruned `29` intermediate off-repo captures (`2,408.17 MiB` freed), retaining `8` reference HEVC recordings for manual review. Full details in `docs/hidden-gfx-settings-research.md` §8.
+
 
 
 
