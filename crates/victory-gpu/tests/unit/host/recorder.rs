@@ -1,66 +1,85 @@
-use super::*;
+use super::{
+    NV12_PACK_HLSL, RecordCodec, ffmpeg_args_nvenc, nv12_dimensions, nv12_pixel_to_rgb,
+    staging_formats, write_ppm_thumbnail_nv12,
+};
+use windows::Win32::Graphics::Dxgi::Common::*;
 
 #[test]
-fn pack_rgba8_handles_pitch_padding_and_swap_chain_formats() {
-    // 2x2 image with 16-byte pitch (8 bytes row + 8 bytes padding)
-    let mut src = vec![0u8; 32];
-    // Row 0: pixel 0 = (10,20,30,255), pixel 1 = (40,50,60,255)
-    src[0..8].copy_from_slice(&[10, 20, 30, 255, 40, 50, 60, 255]);
-    // Row 1: pixel 0 = (70,80,90,255), pixel 1 = (100,110,120,255)
-    src[16..24].copy_from_slice(&[70, 80, 90, 255, 100, 110, 120, 255]);
-
-    let mut dst = vec![0u8; 16];
-    pack_rgba8(DXGI_FORMAT_R8G8B8A8_UNORM, 2, 2, 16, &src, &mut dst);
-    assert_eq!(dst, [10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255]);
-
-    pack_rgba8(DXGI_FORMAT_B8G8R8A8_UNORM, 2, 2, 16, &src, &mut dst);
-    assert_eq!(dst, [30, 20, 10, 255, 60, 50, 40, 255, 90, 80, 70, 255, 120, 110, 100, 255]);
-
-    // R10G10B10A2: r=1023, g=512, b=0 -> (255, 128, 0, 255)
-    let mut p10 = vec![0u8; 16];
-    let packed = 1023u32 | (512u32 << 10);
-    p10[0..4].copy_from_slice(&packed.to_le_bytes());
-    let mut out1 = vec![0u8; 4];
-    pack_rgba8(DXGI_FORMAT_R10G10B10A2_UNORM, 1, 1, 16, &p10, &mut out1);
-    assert_eq!(out1, [255, 128, 0, 255]);
-
-    // RGBA16F: (1.0, 0.0, 0.214, 1.0) -> (~255, 0, ~127, 255)
-    let mut p16 = vec![0u8; 16];
-    let one: u16 = 0x3C00;
-    let zero: u16 = 0x0000;
-    let mid: u16 = 0x32DA; // ~0.214 linear -> ~0.50 sRGB
-    p16[0..2].copy_from_slice(&one.to_le_bytes());
-    p16[2..4].copy_from_slice(&zero.to_le_bytes());
-    p16[4..6].copy_from_slice(&mid.to_le_bytes());
-    p16[6..8].copy_from_slice(&one.to_le_bytes());
-    pack_rgba8(DXGI_FORMAT_R16G16B16A16_FLOAT, 1, 1, 16, &p16, &mut out1);
-    assert_eq!(out1[0], 255);
-    assert_eq!(out1[1], 0);
-    assert!((120..=135).contains(&out1[2]), "got {}", out1[2]);
-    assert_eq!(out1[3], 255);
+fn nv12_dimensions_aligns_and_sizes_1440p() {
+    assert_eq!(nv12_dimensions(2560, 1440), Some((2560, 1440, 2560 * 1440 * 3 / 2)));
+    assert_eq!(nv12_dimensions(1923, 1081), Some((1920, 1080, 1920 * 1080 * 3 / 2)));
+    assert_eq!(nv12_dimensions(12, 16), None);
 }
 
 #[test]
-fn write_ppm_thumbnail_downsamples_rgba_cleanly() {
-    let dir = std::env::temp_dir().join(format!("victory-rec-snap-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let out = dir.join("snap.ppm");
-    // 4x2 RGBA image: left half red (255,0,0), right half blue (0,0,255)
-    let mut rgba = vec![0u8; 4 * 2 * 4];
-    for y in 0..2 {
-        for x in 0..4 {
-            let i = (y * 4 + x) * 4;
-            if x < 2 {
-                rgba[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
-            } else {
-                rgba[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
-            }
-        }
-    }
-    write_ppm_thumbnail(&rgba, 4, 2, 2, 1, &out).unwrap();
-    let bytes = std::fs::read(&out).unwrap();
-    let prefix = b"P6\n2 1\n255\n";
-    assert!(bytes.starts_with(prefix));
-    assert_eq!(&bytes[prefix.len()..], &[255, 0, 0, 0, 0, 255]);
-    let _ = std::fs::remove_dir_all(&dir);
+fn staging_formats_preserves_gamma_for_srgb_and_flags_fp16() {
+    assert_eq!(
+        staging_formats(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
+        (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, 0)
+    );
+    assert_eq!(
+        staging_formats(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
+        (DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, 0)
+    );
+    assert_eq!(
+        staging_formats(DXGI_FORMAT_R16G16B16A16_FLOAT),
+        (DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, 1)
+    );
+    assert_eq!(
+        staging_formats(DXGI_FORMAT_R10G10B10A2_UNORM),
+        (DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, 0)
+    );
+}
+
+#[test]
+fn nv12_bt709_roundtrip_primaries_and_grays() {
+    // Pure black (Y=16, U=128, V=128) -> (0, 0, 0).
+    assert_eq!(nv12_pixel_to_rgb(16, 128, 128), [0, 0, 0]);
+    // Pure white (Y=235, U=128, V=128) -> (255, 255, 255).
+    assert_eq!(nv12_pixel_to_rgb(235, 128, 128), [255, 255, 255]);
+    // Mid-gray (Y=126, U=128, V=128) -> ~128.
+    let mid = nv12_pixel_to_rgb(126, 128, 128);
+    assert!(mid.iter().all(|&c| (126..=130).contains(&c)), "mid={mid:?}");
+}
+
+#[test]
+fn nv12_pack_hlsl_compiles_with_fxc() {
+    let code = crate::host::compile(
+        NV12_PACK_HLSL,
+        windows::core::s!("main"),
+        windows::core::s!("cs_5_1"),
+    )
+    .expect("NV12 pack HLSL must compile cleanly under cs_5_1");
+    assert!(!code.is_empty());
+}
+
+#[test]
+fn ffmpeg_args_default_to_hevc_nv12_and_support_h264() {
+    assert_eq!(RecordCodec::parse(None), RecordCodec::Hevc);
+    assert_eq!(RecordCodec::parse(Some("h264")), RecordCodec::H264);
+
+    let hevc = ffmpeg_args_nvenc(RecordCodec::Hevc, "2560x1440", "60", "22", "out.mp4");
+    assert!(hevc.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+    assert!(hevc.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
+    assert!(hevc.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+
+    let h264 = ffmpeg_args_nvenc(RecordCodec::H264, "2560x1440", "60", "20", "out.mp4");
+    assert!(h264.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+}
+
+#[test]
+fn ppm_thumbnail_from_nv12_writes_valid_p6() {
+    let w = 8usize;
+    let h = 4usize;
+    let mut nv12 = vec![0u8; w * h * 3 / 2];
+    nv12[..w * h].fill(235);
+    nv12[w * h..].fill(128);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("thumb.ppm");
+    write_ppm_thumbnail_nv12(&nv12, w, h, 4, 2, &path).expect("write ppm");
+    let data = std::fs::read(&path).expect("read ppm");
+    assert!(data.starts_with(b"P6\n4 2\n255\n"));
+    let body = &data[b"P6\n4 2\n255\n".len()..];
+    assert_eq!(body.len(), 4 * 2 * 3);
+    assert!(body.iter().all(|&b| b == 255));
 }

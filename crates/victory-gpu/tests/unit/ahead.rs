@@ -25,3 +25,18 @@ fn only_idle_pool_is_trimmed() {
     trim_idle(&pool, 0);
     assert!(pool.lock().unwrap().is_empty());
 }
+
+#[test]
+fn steady_state_refill_uses_low_high_hysteresis() {
+    // Initial preload fills eagerly all the way to target.
+    assert!(refill_needed(false, false, 4095, 4096));
+    assert!(!refill_needed(false, false, 4096, 4096));
+
+    // Steady state (target=1024): low=256, high=512.
+    assert!(!refill_needed(true, false, 1023, 1024));
+    assert!(!refill_needed(true, false, 256, 1024));
+    assert!(refill_needed(true, false, 255, 1024));
+    // Once refilling starts, continues up to 512 then stops.
+    assert!(refill_needed(true, true, 511, 1024));
+    assert!(!refill_needed(true, true, 512, 1024));
+}

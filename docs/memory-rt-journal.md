@@ -2843,6 +2843,43 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
   - Reduced `crates/victory-gpu/src/host.rs` from **`22,325` → `14,794` lines (`-7,531` lines / `-33.7%`)** by extracting 7 cohesive submodules: `host/markers.rs`, `host/wbi.rs` (`1,174` lines), `host/pool.rs` (`724` lines), `host/mapped_io.rs` (`338` lines), `host/refresh.rs` (`1,730` lines), `host/present.rs` (`1,645` lines), and `host/check.rs` (`2,035` lines).
 - **Verification**: `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test -p victory-gpu --lib -- host:: sync_util range_util` (`218 passed, 0 failed`), and `cargo xtask policy --staged` **PASS**.
 
+---
+
+## 2026-12-09 (Wave 1 Performance, Low-Overhead Async NV12 Recorder & Source Fixes)
+
+### 1. Low-Overhead Direct GPU Recorder (`crates/victory-gpu/src/host/recorder.rs`, `cores.rs`, `host/present.rs`, `tests/unit/host/recorder.rs`)
+- Replaced the synchronous main-queue `14.75 MB/f` RGBA `CopyTextureRegion` + unpinned `ffmpeg` pipeline with a 4-slot async `COMPUTE`-queue pipeline:
+  1. Main graphics queue only performs a ~15 µs VRAM-to-VRAM `CopyResource` into a per-slot staging texture (`TYPELESS` + `UNORM` SRV for sRGB back buffers; linear-to-sRGB flag for FP16) and returns it to `COMMON`.
+  2. Background `victory-record` thread owns a private `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue, GPU-waits on the main fence, executes a pre-recorded static command list (`NV12_PACK_HLSL`, `cs_5_1`) packing 4×2 pixel tiles into tightly contiguous BT.709 NV12 (`5.53 MB/f` at 1440p, **`-62.5%` PCIe/RAM bandwidth**) + `CopyBufferRegion` into persistently mapped readback memory, and zero-copy streams directly to `ffmpeg` stdin (`hevc_nvenc -cq 22 -tag:v hvc1` by default, `h264_nvenc`/`libx264` fallback).
+  3. Added `cores::off_frames_affinity_mask()`, `cores::keep_low_priority_off_title()`, and `cores::pin_child_process_off_title()` so both `victory-record` and the spawned `ffmpeg.exe` child process are strictly isolated to the non-title worker CCD (`0x00fff000` on 7900X3D) at `BELOW_NORMAL` priority.
+- **Same-binary A/B recorder overhead verification (`w1-road-on` vs `w1-rec-off`, 1440p DLAA, HWRT ON, FG OFF, calibrated roadside + 360° CW/CCW orbit)**:
+  - All 3D (`+18..55s`): **REC ON `36.45 FPS` (`p50=28.7ms`, `gpu=21.6ms`, `cpu=18.7ms`, `gap=4.2ms`)** vs **REC OFF `36.34 FPS` (`p50=28.9ms`, `gpu=21.6ms`, `cpu=19.3ms`, `gap=4.3ms`)** — **net recorder delta `+0.11 FPS / -0.03 ms GPU` (effectively `0%` perturbation)**, producing a crisp 1440p60 hardware HEVC `.mp4` directly with zero post-run `libx265` re-encode.
+
+### 2. Nsight-Driven Wave 1 Fixes (`host/pool.rs`, `host/send.rs`, `texback.rs`, `list.rs`, `host/check.rs`, `host.rs`, `ahead.rs`)
+- **Eliminated 1 Hz `CreateCommittedResource` pool-thrashing storm**:
+  - Updated `keeps_under_pressure_for()` (`>= 24 GiB` hosts keep `SPARE_MOST` while `>= 2 GiB` physical RAM is free and `!critical_commit()`, preserving strict `8 GiB` gate on `< 24 GiB` hosts), added `spare_trim_to_for()` (`64 MiB` warm floor on `>= 24 GiB` non-critical), prioritized `SPARE_SHARED` ahead of `SPARE` in `trim_spare_chunks()`, preserved hot `send::trim()` / `texback::trim_read_backs()` / `thin::trim_backs(256)` working sets on `>= 24 GiB` non-critical hosts.
+- **Coalesced `card_sync`, `cross_copy`, title lists, and `card_check` (`VICTORY_COALESCE_CARD_EXEC`, default on)**:
+  - Under Pure Enhanced Barriers (`enhanced_barriers() && place::narrow_access()`), `card_record()` defers `card_sync` into `CardPlan::sync` and `send_published()` submits `[card_sync, cross_copy, title_lists..., card_check]` in a single `ExecuteCommandLists` without splitting at `check_cut`.
+- **Nsight Systems `nsys02-hwrt-road360-w1` verification (heavy 360° HWRT orbit, 58 DLSS frames + steady logs)**:
+  - `victory-list-0..7` `CreateCommittedResource`: **`4.35/f (10.72 ms/f)` → `0.43/f (0.33 ms/f)` (`-97%`)**; shared memory sawtooth (`1334 ↔ 1462 MB`) stabilized to flat `1394–1398 MB`; `rec_max` spikes dropped `25–238 ms` → `7.8–11.9 ms`.
+  - `victory-send` serial time: **`14.0 ms/f` → `7.6 ms/f` (`-46%`)**; `ExecuteCommandLists` on `victory-send`: `63.2/f` → `39.2/f`; heavy 360° `gpu_gap_ms` dropped `8.2–11.8 ms` → `3.7–4.2 ms` (`84–87%` card busy).
+  - Heavy 360° GPU breakdown (`21.4–24.3 ms/f`): `compute 11.72 ms` (49.3%), `mesh 5.89 ms` (24.8%), `vs_ps 2.40 ms` (10.1%), **`Xfer:CrossSync 1.38 ms` (5.8%, Top-1 single pass)**, `DLSS 0.63 ms`, `Xfer:CardCheck 0.60 ms`, `HWRT BLAS+TLAS 0.83 ms`, `Xfer:CardSyncUp 0.33 ms`.
+- **Fixed `victory-ahead` WDDM lock storm uncovered by `nsys02` (`crates/victory-gpu/src/ahead.rs`, `tests/unit/ahead.rs`)**:
+  - `nsys02` revealed `victory-ahead` firing `4.10/f` `CreateCommittedResource` calls (`11.38 ms/f` CPU, spikes up to `19.03 ms`) while refilling steady-state pools one buffer at a time and polling `video_memory()` every iteration.
+  - Added low/high hysteresis (`refill_needed`: wait until `< target/4` = `256` before refilling slowly to `512`), `12 ms` steady-state refill pacing, `1 s` DXGI `video_memory()` caching, and non-title CCD isolation via `keep_low_priority_off_title`.
+
+### 3. Low-Risk Source Fixes (`host.rs`, `gameinput.rs`)
+- **DXGI budget-jump log throttling & query reuse (`crates/victory-gpu/src/host.rs`, `tests/unit/host/spare.rs`)**:
+  - Added lock-free atomic 5 s cooldown (`budget_change_should_log`) for `>= 256 MiB` budget jumps (logs immediately on first jump, coalesces count during cooldown) and reused the already-queried `DXGI_QUERY_VIDEO_MEMORY_INFO` structs via `log_video_memory_groups`, eliminating duplicate `QueryVideoMemoryInfo` kernel calls.
+- **Xbox XInput + native MNK coexistence (`crates/victory-hle/src/modules/gameinput.rs`, `tests/unit/modules/gameinput.rs`)**:
+  - Fixed `if dualsense_only || mnk` blocking XInput controllers under `VICTORY_MNK=1` with native mouse enabled; unified `Host::xinput()` and `Host::pad()` onto `skip_xinput(controls, mnk_enabled, native_mouse)` so XInput controllers coexist seamlessly with native mouse & keyboard while preserving legacy non-native MNK and explicit `DualSense`/`Keyboard`-only exclusions.
+
+### 4. Verification
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` + `--all-features`: **PASS**.
+- Unit tests (`host::recorder` `6/6`, `host::spare` `7/7`, `ahead::` `9/9`, `gameinput::tests::skip_xinput` `1/1`): **PASS**.
+- `cargo xtask policy --staged`: **PASS**.
+
+
 
 
 

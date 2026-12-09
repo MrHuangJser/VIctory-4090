@@ -1547,7 +1547,7 @@ impl Host {
                 composer: None,
                 single: None,
                 hud: hud::Hud::new(),
-                recorder: recorder::GpuRecorder::new(&self.fence),
+                recorder: recorder::GpuRecorder::new(&self.device, &self.fence),
                 tearing,
                 presents_tearing: tearing,
                 present_refused: false,

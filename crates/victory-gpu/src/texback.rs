@@ -256,8 +256,13 @@ fn give_read_back(raw: RawReadBack) {
     }
 }
 
-/// Frees all idle read-back buffers when host memory is pressured.
+/// Frees idle read-back buffers only under critical commit or on `< 24 GiB`
+/// hosts; on `>= 24 GiB` hosts the tiny (~1 MiB) hot pool stays warm so
+/// steady-state sweeps do not force per-second `CreateCommittedResource` calls.
 pub(crate) fn trim_read_backs() {
+    if !crate::residency::critical_commit() && !crate::residency::small_host_ram() {
+        return;
+    }
     let freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
     drop(freed);
 }

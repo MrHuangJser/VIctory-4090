@@ -672,6 +672,80 @@ pub(crate) fn hold_on_fast_cores(hold: bool) {
     }
 }
 
+/// The logical-processor bitmask covering the non-title worker CCD (e.g.
+/// `0x00fff000` on a 7900X3D) when dual-CCD placement is active, or `None` on
+/// uniform / unplaced CPUs. Used to keep background helper threads and child
+/// processes (such as `ffmpeg` during GPU recording) strictly off the title's
+/// V-Cache cores without pinning them to a single physical core.
+pub(crate) fn off_frames_affinity_mask() -> Option<usize> {
+    if let Some((_, mask)) = OFF_TITLE_SETS.get()
+        && *mask != 0
+    {
+        return Some(*mask);
+    }
+    let (_, rest) = placed()?;
+    let sets = cpu_sets();
+    let mask = sets
+        .iter()
+        .filter(|s| rest.contains(&s.0) && u32::from(s.2) < usize::BITS)
+        .fold(0usize, |m, s| m | (1usize << s.2));
+    (mask != 0).then_some(mask)
+}
+
+/// Keeps a low-priority background thread (such as `victory-record`) across
+/// the whole non-title worker CCD at `THREAD_PRIORITY_BELOW_NORMAL` so it
+/// never steals CCD0 V-Cache cycles from the title or `victory-submit`, while
+/// letting the Windows scheduler pick whichever worker-CCD core is least busy.
+pub(crate) fn keep_low_priority_off_title(what: &str) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadAffinityMask, SetThreadPriority, SetThreadSelectedCpuSets,
+        THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: lowering only our own background thread's priority.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    if let Some((workers, mask)) = OFF_TITLE_SETS.get() {
+        // SAFETY: our own thread and valid worker-CCD CPU set IDs / mask.
+        unsafe {
+            let _ = SetThreadSelectedCpuSets(GetCurrentThread(), workers.as_ptr(), workers.len() as u32);
+            if *mask != 0 {
+                let _ = SetThreadAffinityMask(GetCurrentThread(), *mask);
+            }
+        }
+        tracing::debug!(what, mask = %format!("{mask:#x}"), "low-priority worker isolated to non-title CCD");
+        return;
+    }
+    if let Some((_, rest)) = placed() {
+        // SAFETY: our own thread and valid non-title CPU set IDs.
+        let _ = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) };
+        if let Some(mask) = off_frames_affinity_mask() {
+            // SAFETY: our own thread and valid non-title bitmask.
+            let _ = unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
+        }
+    }
+}
+
+/// Constrains a spawned child process (by Win32 `HANDLE`, e.g. `ffmpeg.exe`)
+/// to the non-title worker CCD bitmask when dual-CCD isolation is active.
+pub(crate) fn pin_child_process_off_title(process_handle: *mut std::ffi::c_void, what: &str) {
+    use windows_sys::Win32::System::Threading::SetProcessAffinityMask;
+    let Some(mask) = off_frames_affinity_mask() else {
+        return;
+    };
+    if process_handle.is_null() {
+        return;
+    }
+    // SAFETY: `process_handle` is a live Win32 process handle owned by the caller
+    // and `mask` is a valid non-zero group-0 logical-processor affinity mask.
+    let ok = unsafe { SetProcessAffinityMask(process_handle, mask) } != 0;
+    if ok {
+        tracing::info!(what, mask = %format!("{mask:#x}"), "child process isolated to non-title CCD");
+    } else {
+        tracing::warn!(what, mask = %format!("{mask:#x}"), error = %std::io::Error::last_os_error(), "could not isolate child process to non-title CCD");
+    }
+}
+
 /// The logical processors [`keep_off_the_frames_cores`] puts a thread on: the other half where
 /// the process was placed, else all of them.
 pub(crate) fn off_the_frames_cores() -> usize {

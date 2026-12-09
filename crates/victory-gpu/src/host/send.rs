@@ -127,11 +127,20 @@ fn kept() -> u64 {
     }
 }
 
-/// Under host memory pressure the spares go down to a hot floor, all gone
-/// when commit is critical (as the copy sources' spares are, `spare_trim_to`
-/// in `host.rs`). The sweep calls this with the others.
+/// Under host memory pressure the spares go down to a warm floor (preserving
+/// steady-state send buffers on `>= 24 GiB` hosts when non-critical so
+/// `victory-send` does not thrash `CreateCommittedResource` at 1 Hz), and all
+/// go only when commit is critical. The sweep calls this with the others.
 pub(super) fn trim() {
-    let floor = if crate::residency::critical_commit() { 0 } else { 16 << 20 };
+    let floor = if crate::residency::critical_commit() {
+        0
+    } else if super::keeps_under_pressure() {
+        kept()
+    } else if crate::residency::small_host_ram() {
+        16 << 20
+    } else {
+        64 << 20
+    };
     let mut evicted = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());

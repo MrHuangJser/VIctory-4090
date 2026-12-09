@@ -803,9 +803,27 @@ impl CardPlan {
     }
 }
 
+/// Whether `card_sync`, title lists, and `card_check` are coalesced into a
+/// single `ExecuteCommandLists` call under Pure Enhanced Barriers
+/// (`VICTORY_COALESCE_CARD_EXEC`, default on via `toggled!`).
+///
+/// Nsight Systems `nsys01` measured 63.2 `ExecuteCommandLists`/frame with 8 of
+/// the top 12 GPU idle gaps (2.16–5.82 ms) and 3.40 ms/f of micro-gaps sitting
+/// on split `card_sync` / `card_check` submission boundaries.
+pub(super) fn coalesce_card_exec() -> bool {
+    crate::toggled!("VICTORY_COALESCE_CARD_EXEC")
+}
+
 /// What a submission does for copies in the card's memory.
 pub(super) struct CardPlan {
     pub(super) ranges: Vec<CardRange>,
+    /// Optional deferred `card_sync` list prepended to `send_published`'s
+    /// submission batch so `[card_sync, cross_copy, title_lists..., card_check]`
+    /// run in a single `ExecuteCommandLists` under Pure Enhanced Barriers.
+    pub(super) sync: Option<ID3D12CommandList>,
+    /// Standalone WBI list sequence of `sync`, if `VICTORY_WBI_TRACE=1`.
+    #[cfg(feature = "diagnostics")]
+    pub(super) sync_wbi: u32,
     /// The compare, run after the submission's lists.
     pub(super) check: Option<ID3D12CommandList>,
     /// Standalone WBI list sequence of `check`, if `VICTORY_WBI_TRACE=1`.
@@ -1584,6 +1602,18 @@ impl Host {
         // Whether this plan is counted out yet (`take_card_jobs`).
         let mut out_counted = prepared.out_counted;
         let mut fallback_uploads = Vec::new();
+        let mut deferred_sync: Option<ID3D12CommandList> = None;
+        #[cfg(feature = "diagnostics")]
+        let mut deferred_sync_wbi: u32 = 0;
+        #[cfg(feature = "diagnostics")]
+        let force_sync_exec = wbi_sync_list();
+        #[cfg(not(feature = "diagnostics"))]
+        let force_sync_exec = false;
+        let defer_sync = order.is_none()
+            && !force_sync_exec
+            && coalesce_card_exec()
+            && self.enhanced_barriers()
+            && place::narrow_access();
         if !dirty.is_empty() {
             let sync = CARD_WORK
                 .lock()
@@ -1880,15 +1910,24 @@ impl Host {
                         let own_bytes = own.as_ref().map_or(0, send::Own::used_bytes);
                         format!("dirty={} own_bytes={own_bytes}", dirty.len())
                     });
-                    #[cfg(feature = "diagnostics")]
-                    let sync_exec = {
-                        wbi::check_removed(&self.device, "before_card_sync");
-                        wbi::note_exec(0, wbi_tok.0, "card_sync".to_owned())
-                    };
                     step = "list.cast";
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                    #[cfg(feature = "diagnostics")]
-                    wbi::check_sync_point(&self.device, &self.queue, "card_sync", Some(sync_exec));
+                    let sync_cl: ID3D12CommandList = list.cast()?;
+                    if defer_sync {
+                        deferred_sync = Some(sync_cl);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            deferred_sync_wbi = wbi_tok.0;
+                        }
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        let sync_exec = {
+                            wbi::check_removed(&self.device, "before_card_sync");
+                            wbi::note_exec(0, wbi_tok.0, "card_sync".to_owned())
+                        };
+                        self.queue.ExecuteCommandLists(&[Some(sync_cl)]);
+                        #[cfg(feature = "diagnostics")]
+                        wbi::check_sync_point(&self.device, &self.queue, "card_sync", Some(sync_exec));
+                    }
                     Ok(())
                 })()
             };
@@ -1906,6 +1945,9 @@ impl Host {
         drop(order);
         let mut plan = CardPlan {
             ranges: prepared.ranges,
+            sync: deferred_sync,
+            #[cfg(feature = "diagnostics")]
+            sync_wbi: deferred_sync_wbi,
             check: None,
             #[cfg(feature = "diagnostics")]
             check_wbi: 0,

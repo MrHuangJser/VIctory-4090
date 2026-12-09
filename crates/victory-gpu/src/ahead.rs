@@ -182,14 +182,28 @@ impl RetryGate {
     }
 }
 
-fn fill() {
-    crate::cores::keep_off_the_frames_cores("victory-ahead");
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-        // SAFETY: this thread's own priority.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+/// Hysteresis gate for [`fill`] once the initial preload burst has completed.
+///
+/// During initial load (`!steady`), refills eagerly up to `target`. Once in
+/// steady-state gameplay (`steady`), waits until the pool drops below a low
+/// watermark (`target / 4`, min `64`) before refilling slowly back to `target / 2`
+/// so `victory-ahead` does not hammer `CreateCommittedResource` and contend on
+/// the global WDDM driver lock every frame (`nsys02` measured 4.1 calls/f,
+/// 11.38 ms/f CPU, 19.03 ms spikes).
+fn refill_needed(steady: bool, was_refilling: bool, current: usize, target: usize) -> bool {
+    if !steady {
+        return current < target;
     }
+    if target == 0 {
+        return false;
+    }
+    let low = (target / 4).max(64).min(target);
+    let high = (target / 2).max(low).min(target);
+    if was_refilling { current < high } else { current < low }
+}
+
+fn fill() {
+    crate::cores::keep_low_priority_off_title("victory-ahead");
     // (The first buffer may be asked for while the host is still being set up.)
     let mut waited = 0;
     let host = loop {
@@ -209,6 +223,10 @@ fn fill() {
     let mut ram_high = false;
     let mut card_high = false;
     let mut sampled = None::<std::time::Instant>;
+    let mut card_room_cached = true;
+    let mut card_room_at = None::<std::time::Instant>;
+    let mut refilling_shared = false;
+    let mut refilling_card = false;
     let mut shared_retry = RetryGate::default();
     let mut card_retry = RetryGate::default();
     loop {
@@ -240,12 +258,17 @@ fn fill() {
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
-        let card_room = card_wanted
-            && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
-        let (more_shared, more_card) = (
-            shared < want && !ram_high,
-            card < want && card_room && !ram_high && !card_high,
-        );
+        // Cache the DXGI video memory query for 1 s instead of polling the kernel on every buffer.
+        if card_wanted && card_room_at.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+            card_room_cached = host
+                .video_memory()
+                .is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
+            card_room_at = Some(std::time::Instant::now());
+        }
+        let card_room = card_wanted && card_room_cached;
+        refilling_shared = refill_needed(said, refilling_shared, shared, want) && !ram_high;
+        refilling_card = refill_needed(said, refilling_card, card, want) && card_room && !ram_high && !card_high;
+        let (more_shared, more_card) = (refilling_shared, refilling_card);
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
                 said = true;
@@ -262,7 +285,7 @@ fn fill() {
                 );
                 want = first().min(KEPT);
             }
-            std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
+            std::thread::sleep(std::time::Duration::from_millis(if said { 100 } else { 50 }));
             continue;
         }
         // Under host memory pressure the store fills no further: what is made
@@ -294,6 +317,10 @@ fn fill() {
             // Work is wanted, but every eligible lane is cooling down.
             // Sleep instead of polling memory budgets and locks in a spin.
             std::thread::sleep(Duration::from_millis(10));
+        } else if said {
+            // Steady-state refill: pace committed resource creation so it never
+            // monopolises the global WDDM driver lock during active frames.
+            std::thread::sleep(Duration::from_millis(12));
         }
         if adaptive {
             // Back off if allocation fails rather than repeatedly hammering the driver.

@@ -154,3 +154,45 @@ fn a_small_first_chunk_takes_a_kept_4_mib_one() {
     assert_eq!(take_kept(&mut spare, SCRATCH_CHUNK, true, any), Some((2, SCRATCH_CHUNK)));
     assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true, any), None);
 }
+
+#[test]
+fn pressure_trim_thresholds_avoid_thrashing_on_32gib_while_protecting_small_hosts() {
+    use super::{
+        SPARE_FLOOR, SPARE_FLOOR_WARM, SPARE_MOST, keeps_under_pressure_for, spare_trim_to_for,
+    };
+    const GIB: u64 = 1 << 30;
+    // 32+ GiB hosts keep full SPARE_MOST while >= 2 GiB physical RAM is free and commit is non-critical.
+    assert!(keeps_under_pressure_for(false, 2 * GIB, false));
+    assert!(keeps_under_pressure_for(false, 4 * GIB, false));
+    assert!(!keeps_under_pressure_for(false, GIB, false));
+    assert!(!keeps_under_pressure_for(false, 10 * GIB, true));
+    // < 24 GiB hosts keep the strict 8 GiB gate.
+    assert!(!keeps_under_pressure_for(true, 4 * GIB, false));
+    assert!(keeps_under_pressure_for(true, 8 * GIB, false));
+
+    // Trim targets: critical -> 0; keeps -> SPARE_MOST; low non-critical -> 64 MiB (32G+) or 16 MiB (16G).
+    assert_eq!(spare_trim_to_for(true, true, false), 0);
+    assert_eq!(spare_trim_to_for(true, false, false), SPARE_MOST);
+    assert_eq!(spare_trim_to_for(false, false, false), SPARE_FLOOR_WARM);
+    assert_eq!(spare_trim_to_for(false, false, true), SPARE_FLOOR);
+}
+
+#[test]
+fn dxgi_budget_log_throttle_logs_immediately_then_coalesces_within_cooldown() {
+    use std::sync::atomic::AtomicU64;
+    use super::{BUDGET_LOG_COOLDOWN_MS, BUDGET_LOG_NEVER, budget_change_should_log};
+
+    let last = AtomicU64::new(BUDGET_LOG_NEVER);
+    let suppressed = AtomicU64::new(0);
+
+    // First jump logs immediately even at t = 0 ms, with 0 suppressed.
+    assert_eq!(budget_change_should_log(&last, &suppressed, 0, BUDGET_LOG_COOLDOWN_MS), Some(0));
+    // Jumps inside the 5s cooldown are suppressed and counted.
+    assert_eq!(budget_change_should_log(&last, &suppressed, 1_000, BUDGET_LOG_COOLDOWN_MS), None);
+    assert_eq!(budget_change_should_log(&last, &suppressed, 4_999, BUDGET_LOG_COOLDOWN_MS), None);
+    // At t = 5000 ms the cooldown expires, logging once and reporting the 2 suppressed jumps.
+    assert_eq!(budget_change_should_log(&last, &suppressed, 5_000, BUDGET_LOG_COOLDOWN_MS), Some(2));
+    // Counter was reset; next immediate jump is suppressed again.
+    assert_eq!(budget_change_should_log(&last, &suppressed, 5_001, BUDGET_LOG_COOLDOWN_MS), None);
+    assert_eq!(budget_change_should_log(&last, &suppressed, 10_000, BUDGET_LOG_COOLDOWN_MS), Some(1));
+}

@@ -1070,3 +1070,22 @@ fn padtape_live_parses_commands_auto_neutralizes_and_advances_on_done() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(windows)]
+#[test]
+fn skip_xinput_allows_xbox_pad_coexistence_under_native_mnk() {
+    // Native mouse & keyboard (VICTORY_MNK=1, default VICTORY_NATIVE_MOUSE=1): XInput stays active.
+    assert!(!skip_xinput(Controls::Auto, true, true));
+    assert!(!skip_xinput(Controls::Gamepad, true, true));
+    // Legacy non-native MNK emulator (VICTORY_MNK=1, VICTORY_NATIVE_MOUSE=0): XInput skipped.
+    assert!(skip_xinput(Controls::Auto, true, false));
+    assert!(skip_xinput(Controls::Gamepad, true, false));
+    // MNK disabled: XInput active in Auto/Gamepad regardless of native_mouse flag.
+    assert!(!skip_xinput(Controls::Auto, false, false));
+    assert!(!skip_xinput(Controls::Auto, false, true));
+    // Explicit DualSense-only or Keyboard-only always skips XInput.
+    assert!(skip_xinput(Controls::DualSense, false, true));
+    assert!(skip_xinput(Controls::DualSense, true, true));
+    assert!(skip_xinput(Controls::Keyboard, false, true));
+    assert!(skip_xinput(Controls::Keyboard, true, true));
+}

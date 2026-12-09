@@ -441,7 +441,11 @@ pub(crate) fn trim_idle(now: u64) {
     if !retired.is_empty() {
         crate::host::drop_async(retired);
     }
-    let backs_keep = if crate::residency::limited_host_ram() { 96 } else { 256 };
+    let backs_keep = if crate::residency::critical_commit() || crate::residency::small_host_ram() {
+        96
+    } else {
+        256
+    };
     thin::trim_backs(backs_keep);
 }
 

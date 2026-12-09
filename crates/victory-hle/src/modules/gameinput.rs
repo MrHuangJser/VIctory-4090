@@ -1242,6 +1242,18 @@ pub(super) enum Controls {
     DualSense,
 }
 
+/// Whether XInput polling should be skipped for the active control mode.
+///
+/// XInput is suppressed only for explicit `DualSense`-only or `Keyboard`-only
+/// modes, or when the legacy non-native MNK emulator (`mnk && !native_mouse`)
+/// owns slot 0. Under native mouse & keyboard (`VICTORY_MNK=1` with default
+/// `VICTORY_NATIVE_MOUSE=1`), Xbox XInput pads stay enabled so controller and
+/// keyboard/mouse coexist seamlessly.
+#[cfg(windows)]
+pub(super) fn skip_xinput(controls: Controls, mnk_enabled: bool, native_mouse: bool) -> bool {
+    matches!(controls, Controls::DualSense | Controls::Keyboard) || (mnk_enabled && !native_mouse)
+}
+
 #[cfg(windows)]
 pub(super) fn controls() -> Controls {
     static MODE: LazyLock<Controls> = LazyLock::new(|| match std::env::var("VICTORY_CONTROLS").as_deref() {
@@ -2830,7 +2842,7 @@ mod host {
 
     impl Host {
         fn xinput(&mut self, slot: usize) -> Option<PadState> {
-            if !super::native_mouse_enabled() && super::mnk::enabled() {
+            if super::skip_xinput(controls(), super::mnk::enabled(), super::native_mouse_enabled()) {
                 return None;
             }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
@@ -2976,10 +2988,9 @@ mod host {
             // 1 too. The F1 menu's DualSense source: both, no XInput.
             if slot == 0 {
                 use super::playstation::Mode;
-                // Mouse and keyboard owns the gameplay slot: no XInput pad there.
-                let mnk = super::mnk::enabled();
                 let dualsense_only = controls() == Controls::DualSense;
-                let xinput = if dualsense_only || mnk { [None; PADS] } else { std::array::from_fn(|slot| self.xinput(slot)) };
+                let skip = super::skip_xinput(controls(), super::mnk::enabled(), super::native_mouse_enabled());
+                let xinput = if skip { [None; PADS] } else { std::array::from_fn(|slot| self.xinput(slot)) };
                 let sony = if dualsense_only { Mode::Both } else { super::playstation::mode() };
                 let generic = super::generic::enabled();
                 let hid_mode = if sony == Mode::Off && generic { Mode::Auto } else { sony };

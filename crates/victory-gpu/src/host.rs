@@ -2526,12 +2526,15 @@ pub use pool::trim_spare_chunks;
 pub(crate) use pool::{drop_spare_chunks, name};
 #[cfg(feature = "diagnostics")]
 use pool::{gpu_times, timing};
+#[cfg(test)]
+use pool::spare_trim_to;
 #[allow(unused_imports)]
 use pool::{
-    Budget, Chunk, Counted, SCRATCH_CHUNK, SCRATCH_FIRST, SPARE, SPARE_FLOOR, SPARE_MOST, SPARE_SHARED, SPARE_TRIMMED,
-    Scratch, Spare, UPLOAD_RETRIED, UPLOAD_SPARE, close_lean, free_all_spares, give_chunks,
-    give_chunks_to, give_uploads, keeps_under_pressure, make_or_free_and_retry, name_it,
-    scratch_shared, scratch_wb, spare_trim_to, spare_what_fits, take_chunk, take_chunk_kind,
+    Budget, Chunk, Counted, SCRATCH_CHUNK, SCRATCH_FIRST, SPARE, SPARE_FLOOR, SPARE_FLOOR_WARM,
+    SPARE_MOST, SPARE_SHARED, SPARE_TRIMMED, Scratch, Spare, UPLOAD_RETRIED, UPLOAD_SPARE,
+    close_lean, free_all_spares, give_chunks, give_chunks_to, give_uploads, keeps_under_pressure,
+    keeps_under_pressure_for, make_or_free_and_retry, name_it, scratch_shared, scratch_wb,
+    spare_trim_to_for, spare_what_fits, take_chunk, take_chunk_kind,
     take_kept, take_spare_wb, take_upload, trim_spare_uploads, upload_pool_most,
 };
 
@@ -2545,7 +2548,7 @@ pub(crate) use check::{CARD_MULTI_SLOTS, piece_hash};
 #[allow(unused_imports)]
 use check::{
     CARD_PASSES, CARD_SHARED, CARD_WORK, CardPlan, CardRange, CardShared, CardWork, PreparedCheck,
-    card_compare_multi, card_pass, rehash_runs, take_card_jobs,
+    card_compare_multi, card_pass, coalesce_card_exec, rehash_runs, take_card_jobs,
 };
 
 
@@ -7839,7 +7842,7 @@ impl Host {
                 take.own = pending.wait();
             }
         }
-        let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
+        let mut card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
         let mut cross_cl: Option<ID3D12CommandList> = None;
         if let Some(flight) = prelude_flight {
             cross_cl = flight.finish(
@@ -7874,9 +7877,13 @@ impl Host {
                 cross_cl = cross::record_into(self, &job.ops, job.uploads, job.slot);
             }
         }
+        // Under Pure Enhanced Barriers, `card_check` emits explicit buffer barriers
+        // (`ALL_SHADING | COPY -> COMPUTE_SHADING`), so splitting `ExecuteCommandLists`
+        // at `check_cut` is redundant and only adds kernel/scheduler gaps.
+        let coalesce_exec = coalesce_card_exec() && self.enhanced_barriers() && place::narrow_access();
         let mut check_cut: Option<usize> = None;
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            if !h.lists.is_empty() {
+            if !h.lists.is_empty() && !coalesce_exec {
                 check_cut = Some(h.lists.len());
             }
             h.lists.push(Some(check));
@@ -7893,6 +7900,19 @@ impl Host {
             if wbi_trace_on() {
                 h.list_tags.insert(0, "cross_copy".to_owned());
                 h.list_seqs.insert(0, 0);
+                h.list_ops.insert(0, None);
+            }
+            h.firsts.iter_mut().for_each(|first| *first += 1);
+            if let Some(c) = &mut check_cut {
+                *c += 1;
+            }
+        }
+        if let Some(sync_cl) = card.as_mut().and_then(|c| c.sync.take()) {
+            h.lists.insert(0, Some(sync_cl));
+            #[cfg(feature = "diagnostics")]
+            if wbi_trace_on() {
+                h.list_tags.insert(0, "card_sync".to_owned());
+                h.list_seqs.insert(0, card.as_ref().map_or(0, |c| c.sync_wbi));
                 h.list_ops.insert(0, None);
             }
             h.firsts.iter_mut().for_each(|first| *first += 1);
@@ -8915,9 +8935,10 @@ impl Host {
         if let Some(t) = t_placed {
             SUBMIT_PROF[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+        let coalesce_exec = coalesce_card_exec() && self.enhanced_barriers() && place::narrow_access();
         let mut check_cut: Option<usize> = None;
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            if !lists.is_empty() {
+            if !lists.is_empty() && !coalesce_exec {
                 check_cut = Some(lists.len());
             }
             lists.push(Some(check));
@@ -13708,7 +13729,65 @@ impl Host {
         }
         if PRESSED.load(Ordering::Relaxed) { PRESSED_MS } else { every }
     }
+}
 
+/// Sentinel timestamp indicating no DXGI budget change has been logged yet.
+const BUDGET_LOG_NEVER: u64 = u64::MAX;
+/// Cooldown window (5 seconds) for `>= 256 MiB` DXGI VRAM budget jump logs.
+const BUDGET_LOG_COOLDOWN_MS: u64 = 5_000;
+
+/// Atomic 5-second cooldown gate for `>= 256 MiB` DXGI budget jump logging.
+///
+/// Logs immediately on the first budget jump (`prev == BUDGET_LOG_NEVER`) and
+/// whenever at least `cooldown_ms` have elapsed since the previous log,
+/// returning `Some(suppressed_count)` with the number of jumps coalesced during
+/// the cooldown window. Returns `None` while inside the cooldown window after
+/// incrementing `suppressed`.
+fn budget_change_should_log(
+    last_logged_ms: &std::sync::atomic::AtomicU64,
+    suppressed: &std::sync::atomic::AtomicU64,
+    now_ms: u64,
+    cooldown_ms: u64,
+) -> Option<u64> {
+    loop {
+        let prev = last_logged_ms.load(Ordering::Acquire);
+        let allowed = prev == BUDGET_LOG_NEVER || now_ms.saturating_sub(prev) >= cooldown_ms;
+        if !allowed {
+            suppressed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if last_logged_ms
+            .compare_exchange_weak(prev, now_ms, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Some(suppressed.swap(0, Ordering::AcqRel));
+        }
+    }
+}
+
+/// Formats and logs already-queried DXGI local + shared video memory groups
+/// without issuing another `QueryVideoMemoryInfo` kernel call.
+fn log_video_memory_groups(when: &str, own: [u64; 4], shared: [u64; 4]) {
+    tracing::info!(
+        "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+        when,
+        own[0] >> 20,
+        own[1] >> 20,
+        own[2] >> 20,
+        own[3] >> 20,
+        shared[0] >> 20,
+        shared[1] >> 20,
+        shared[2] >> 20,
+        shared[3] >> 20
+    );
+}
+
+#[inline]
+fn video_memory_group_array(m: &DXGI_QUERY_VIDEO_MEMORY_INFO) -> [u64; 4] {
+    [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
+}
+
+impl Host {
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -13723,24 +13802,46 @@ impl Host {
                 .ok()?;
         }
         // The card's budget moved by 256 MB or more since the last look:
-        // said at once, with what was in use at the last look, so the log
-        // has the moment. (It fell from 11,242 MB to some 10,300 MB with
-        // the first world frame in runs 179 to 185, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
+        // logged immediately on the first jump, then throttled with a 5-second
+        // atomic cooldown (coalescing intermediate jumps) and reusing the
+        // `QueryVideoMemoryInfo` snapshots we just read to avoid duplicate
+        // kernel calls.
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+        static LAST_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(BUDGET_LOG_NEVER);
+        static SUPPRESSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
-        if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
-            tracing::info!(
-                "the system changed the budget of the card's memory from {} MB to {} MB (frame {}); at the last look {} MB of the card's and {} MB of the PC's shared memory were in use",
-                last[0] >> 20,
-                own.Budget >> 20,
-                crate::frame::current(),
-                last[1] >> 20,
-                last[2] >> 20
+        if last[0] != 0
+            && last[0].abs_diff(own.Budget) >= (256u64 << 20)
+            && let Some(suppressed) =
+                budget_change_should_log(&LAST_LOG_MS, &SUPPRESSED, now_ms(), BUDGET_LOG_COOLDOWN_MS)
+        {
+            if suppressed > 0 {
+                tracing::info!(
+                    suppressed,
+                    "the system changed the budget of the card's memory from {} MB to {} MB (frame {}, {} earlier jumps suppressed in 5s cooldown); at the last look {} MB of the card's and {} MB of the PC's shared memory were in use",
+                    last[0] >> 20,
+                    own.Budget >> 20,
+                    crate::frame::current(),
+                    suppressed,
+                    last[1] >> 20,
+                    last[2] >> 20
+                );
+            } else {
+                tracing::info!(
+                    "the system changed the budget of the card's memory from {} MB to {} MB (frame {}); at the last look {} MB of the card's and {} MB of the PC's shared memory were in use",
+                    last[0] >> 20,
+                    own.Budget >> 20,
+                    crate::frame::current(),
+                    last[1] >> 20,
+                    last[2] >> 20
+                );
+            }
+            log_video_memory_groups(
+                "right after that change",
+                video_memory_group_array(&own),
+                video_memory_group_array(&shared),
             );
-            self.log_video_memory("right after that change");
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
@@ -13764,10 +13865,7 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
-        let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
-            [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
-        };
-        Some([all(&own), all(&shared)])
+        Some([video_memory_group_array(&own), video_memory_group_array(&shared)])
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
@@ -13775,18 +13873,7 @@ impl Host {
         let Some([own, shared]) = self.video_memory_groups() else {
             return;
         };
-        tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
-            when,
-            own[0] >> 20,
-            own[1] >> 20,
-            own[2] >> 20,
-            own[3] >> 20,
-            shared[0] >> 20,
-            shared[1] >> 20,
-            shared[2] >> 20,
-            shared[3] >> 20
-        );
+        log_video_memory_groups(when, own, shared);
     }
 
     /// A buffer to fetch `total` bytes into: the usual size (16 MiB steps)

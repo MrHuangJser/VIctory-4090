@@ -590,14 +590,23 @@ pub(super) fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
 /// Under memory pressure: the kept copy sources down to [`SPARE_MOST`] of
 /// each kind, the ones given last kept, while plenty of the PC's memory is
 /// free ([`keeps_under_pressure`]); else down to a hot floor, all of them
-/// gone only when commit is critical ([`spare_trim_to`]).
+/// gone only when commit is critical ([`spare_trim_to_for`]).
 pub(super) fn trim_spare_uploads() {
-    let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
+    let most = spare_trim_to_for(
+        keeps_under_pressure(),
+        crate::residency::critical_commit(),
+        crate::residency::small_host_ram(),
+    );
     for spare in &UPLOAD_SPARE {
         let freed = lock_recover(spare).trim_to(most);
         drop(freed); // Release D3D12 objects outside the lock.
     }
 }
+
+/// Hot floor kept on `>= 24 GiB` hosts even when physical free RAM dips below
+/// the full [`SPARE_MOST`] threshold (non-critical commit), preventing 8-thread
+/// list recording from thrashing `CreateCommittedResource` at 1 Hz.
+pub(super) const SPARE_FLOOR_WARM: u64 = 64 << 20;
 
 /// The bytes spares of copy sources are trimmed to. With plenty of the PC's
 /// memory free ([`keeps_under_pressure`]) the usual [`SPARE_MOST`]; with
@@ -606,6 +615,7 @@ pub(super) fn trim_spare_uploads() {
 /// free), and wiping the spares whole at 1 Hz made each second's first
 /// copies wait for fresh allocations (#1520). Every input is a parameter,
 /// so a test can replay it.
+#[cfg(test)]
 pub(super) fn spare_trim_to(keeps: bool, critical: bool) -> u64 {
     if keeps {
         SPARE_MOST
@@ -616,17 +626,46 @@ pub(super) fn spare_trim_to(keeps: bool, critical: bool) -> u64 {
     }
 }
 
-/// Whether spares are kept, down to [`SPARE_MOST`], under memory pressure:
-/// with 8 GiB or more of the PC's memory free. The pressure is then the
-/// commit limit's, not the memory's: with 64 GB and a system-managed page
-/// file the commit headroom stays under 4 GiB while the title runs, with
-/// 20 GB of memory free, and the spares freed every second were made again
-/// at once (RTX 4090: 12,925 chunks, 13.5 GB and 7.7 s of waits in a
-/// 5-minute session). With memory short they all go, as before: on a
-/// 16 GB PC keeping them cost some 40 ms a frame of waits for flights
-/// (PR #57).
+/// Host-RAM-aware spare trim ceiling: matches [`spare_trim_to`] on small
+/// (`< 24 GiB`) hosts and under critical commit, while retaining a warm
+/// [`SPARE_FLOOR_WARM`] (64 MiB) floor on `>= 24 GiB` hosts when non-critical
+/// so 8 concurrent recording threads do not stall on WDDM `CreateCommittedResource`
+/// locks every sweep cadence (Nsight Systems `nsys01` measured 518 calls / 10.72 ms/f).
+pub(super) fn spare_trim_to_for(keeps: bool, critical: bool, small_ram: bool) -> u64 {
+    if critical {
+        0
+    } else if keeps {
+        SPARE_MOST
+    } else if small_ram {
+        SPARE_FLOOR
+    } else {
+        SPARE_FLOOR_WARM
+    }
+}
+
+/// Pure threshold logic for [`keeps_under_pressure`].
+///
+/// On `< 24 GiB` hosts (`small_ram == true`), keeps the strict `8 GiB` free
+/// physical RAM gate (PR #57 / issue #1520). On `>= 24 GiB` hosts (32/64 GiB),
+/// retains [`SPARE_MOST`] whenever commit is non-critical and at least `2 GiB`
+/// of physical RAM is free — preventing 32 GiB hosts running a ~20 GiB title
+/// from wiping `SPARE_SHARED`, `UPLOAD_SPARE`, and `UAV_SPARE` to zero every
+/// 0.5–1.0 s sweep.
+pub(super) fn keeps_under_pressure_for(small_ram: bool, physical_free: u64, critical: bool) -> bool {
+    if critical {
+        return false;
+    }
+    let threshold = if small_ram { 8 << 30 } else { 2 << 30 };
+    physical_free >= threshold
+}
+
+/// Whether spares are kept, down to [`SPARE_MOST`], under memory pressure.
 pub(super) fn keeps_under_pressure() -> bool {
-    crate::residency::physical_free() >= 8 << 30
+    keeps_under_pressure_for(
+        crate::residency::small_host_ram(),
+        crate::residency::physical_free(),
+        crate::residency::critical_commit(),
+    )
 }
 
 /// [`trim_spare_chunks`] for a hard flush (F7).
@@ -635,13 +674,18 @@ pub(crate) fn drop_spare_chunks() {
 }
 
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
-/// to [`spare_trim_to`]'s line, over both pools).
+/// to [`spare_trim_to_for`]'s line, over both pools, prioritising the hotter
+/// `SPARE_SHARED` pool used by `VICTORY_SCRATCH_SHARED=1`).
 /// Returns the bytes freed; zero if the pools were already empty.
 pub fn trim_spare_chunks() -> u64 {
     uav_pool::trim_uav_spare_pressure();
-    let mut left = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
+    let mut left = spare_trim_to_for(
+        keeps_under_pressure(),
+        crate::residency::critical_commit(),
+        crate::residency::small_host_ram(),
+    );
     let mut freed: Vec<(Chunk, u64)> = Vec::new();
-    for pool in [&SPARE, &SPARE_SHARED] {
+    for pool in [&SPARE_SHARED, &SPARE] {
         let mut spare = lock_recover(pool);
         if left == 0 {
             spare.bytes = 0;
