@@ -2941,5 +2941,30 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
 - Full-clip motion-compensated flicker scan (`1,889` unique frames, `85.07 MB` HEVC): **`canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 0`** (`0` dropouts).
 - `cardmeter` confirmed host transport GPU time is now compressed to **`1.3 ms/f`** (`0.8 ms` sync + `0.5 ms` compare), leaving **`19.0–20.1 ms` title GPU shaders (93.5%)** and **`4.2–5.5 ms` `gpu_gap_ms` (CCD1 `bind_tables 91.4 thread-ms/f`)** as the sole remaining barriers to `45–60 FPS`.
 
+---
+
+## 2026-12-09 (Phase 2 Decomposition: Split `descriptor/host.rs` into 4 Submodules + Wave 4D Offline Shader CT)
+
+### 1. Pure Refactor (`crates/victory-gpu/src/descriptor/host.rs` `11,546 → 5,435` lines, `-52.9%`, zero shader-cache impact)
+- Split the largest remaining `victory-gpu` monolith (`descriptor/host.rs`) cleanly into 4 focused submodules under `crates/victory-gpu/src/descriptor/host/` with zero behaviour change:
+  - `spans.rs` (`518` lines): `Spans`, `Rule`, `RemapQueue`, `STALE`, `PAGE_WRITES`, `page_written`, `remapped*`.
+  - `texture_queue.rs` (`1,335` lines): `TextureQueue`, `DueBuckets`, `QueueMarks`, `QueueBatch`, `QueueFlusher`, `TextureRecheck`, `Told`, `Due`, `SERVED`, `TABLED_WRITES`.
+  - `translate.rs` (`2,357` lines): `srv_desc`, `uav_desc`, `buffer_srv*`, `buffer_uav*`, `fits`, `twin_uav`, `SharedSrvCache`, `make_twinned*`, `null_for`, `Kin`, `Copied`.
+  - `list_views.rs` (`1,960` lines): `ListViews`, `ListView`, `PendingTableCopies`, `FreshTableBatch`, `TableBatchContext`, `FreshTableSession`, `LIST_COLD_KIND`.
+- Verification: `cargo clippy -p victory-gpu --all-targets --locked -- -D warnings` (default + `--all-features`) **PASS**, `cargo test -p victory-gpu --lib --locked descriptor::` **113 passed, 0 failed** (`0.97s`), `cargo xtask policy --staged` **PASS**.
+
+### 2. Offline GPU Pie Chart (`nsys02`) & Wave 4D Shader CT Findings
+- Stage-level RTX 4090 D GPU breakdown (`54` steady frames in `nsys02`, pre-Wave-2 `Xfer`):
+  - `Compute ([compute])`: **`11.667 ms/f`** (`1,524` calls/f — `55%` of total GPU work).
+  - `Mesh+Pixel ([mesh, pixel])`: **`5.901 ms/f`** (`2,275` calls/f — `28%`).
+  - `Vertex+Pixel ([vertex, pixel])`: **`2.403 ms/f`** (`429` calls/f — `11%`).
+  - `nv.ngx.dlss` (1440p DLAA): `0.630 ms/f`; `HWRT:BLAS + TLAS`: `0.825 ms/f`; `Xfer`: already cut to `~1.3 ms/f` in Wave 2/3A.
+- Audited the `26,117` latest preloaded DXIL shaders (`62` HWRT `tlas_srvs > 0`, `2,763` CS, `8,765` MS, `12,396` PS) and identified 4 high-confidence 100%-sound Wave 4D compiler targets:
+  1. **`rayquery.rs` `allocateRayQuery` handle bloat & N-way `MergedQuery` dispatch**: primary HWRT lighting/trace compute shaders emit up to **`36` separate `dx.op.allocateRayQuery` handles in `entry`** across only `2–3` distinct `const_ray_flags` values (`0x200`/`0x280`), AND `emit_rq_attr_load` emits an N-way branch/check chain (up to 12 branches × multiple attribute loads -> `38,360` basic blocks across Top-20 HWRT shaders!). Exact IR-CFG liveness graph-coloring pooling collapses `36 → 2–3` handles and deduplicates `MergedQuery` attribute dispatch by pooled `slot_id` (`12-way → 1–2-way`).
+  2. **`rayquery.rs` single-call `Proceed()` for provably opaque-only queries**: omit spurious `while (Proceed()) {}` self-loops when `callback.is_none() && dyn_ray_flags.is_none() && (const_ray_flags & SKIP_PROCEDURAL) != 0 && (const_ray_flags & (FORCE_OPAQUE | CULL_NON_OPAQUE)) != 0`.
+  3. **`opt.rs::clear_uniform_handle_flags` SIMT uniformity upgrade + post-clear GVN**: current `uniform_cf` poisons every `phi` in the shader after any divergent early-out (`if (tid >= N) return;`), leaving `960` HWRT + `715` CS `nonUniform=true` handles behind; upgrading to exact Join-Divergence + Temporal-Divergence uniformity analysis (plus re-running `merge()` on cleared flags) eliminates false waterfall loops soundly.
+  4. **`lower.rs::uav_barrier_sites` backward reachability completion**: complete the documented post-barrier global access check so trailing `s_barrier`s after final UAV writes downgrade from `AllMemoryBarrierWithGroupSync` (`MEMBAR.GL`) to `GroupMemoryBarrierWithGroupSync` (`MEMBAR.CTA`).
+
+
 
 
