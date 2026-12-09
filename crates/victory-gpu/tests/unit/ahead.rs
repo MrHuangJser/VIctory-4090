@@ -40,3 +40,18 @@ fn steady_state_refill_uses_low_high_hysteresis() {
     assert!(refill_needed(true, true, 511, 1024));
     assert!(!refill_needed(true, true, 512, 1024));
 }
+
+#[test]
+fn steady_transition_engages_after_world_load_elapsed_even_when_pool_drained() {
+    // Still loading (< 45 s) with drained pools: stay in eager preload so initial
+    // 3D world entry gets the full 4,096-buffer warm pool (logo frames must not trip this).
+    assert!(!should_enter_steady(false, 94, 94, 4096, true, true, 1));
+    assert!(!should_enter_steady(false, 800, 800, 4096, true, true, 30));
+    // Reached initial preload target early: transition to steady.
+    assert!(should_enter_steady(false, 4096, 4096, 4096, true, true, 5));
+    // Past 45 s even with drained pools: force steady so `victory-ahead` does not
+    // spam unpaced CreateCommittedResource forever during gameplay.
+    assert!(should_enter_steady(false, 400, 400, 4096, true, true, 45));
+    // Already steady: never re-triggers.
+    assert!(!should_enter_steady(true, 400, 400, 1024, true, true, 120));
+}

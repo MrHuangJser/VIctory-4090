@@ -202,6 +202,29 @@ fn refill_needed(steady: bool, was_refilling: bool, current: usize, target: usiz
     if was_refilling { current < high } else { current < low }
 }
 
+/// Decides when [`fill`] transitions from eager initial preload (`!steady`)
+/// into low-watermark hysteretic steady-state refill (`steady`).
+///
+/// Relying solely on `shared >= want && card >= want` (4,096 each) failed to
+/// trip during world gameplay whenever scene load drained the pool faster than
+/// `victory-ahead` could refill it, causing `3.2/f` unpaced
+/// `CreateCommittedResource` calls (up to `8.8 ms` WDDM lock stalls) in
+/// `nsys03-cross64`. Using elapsed seconds (`>= 45 s`, well past logo/world
+/// load, rather than frame count which Logo screens pass in 0.0 s) preserves
+/// full 4,096-buffer preload for world entry while guaranteeing steady-state
+/// hysteresis during gameplay.
+fn should_enter_steady(
+    said: bool,
+    shared: usize,
+    card: usize,
+    want: usize,
+    card_room: bool,
+    card_wanted: bool,
+    elapsed_secs: u64,
+) -> bool {
+    !said && ((shared >= want && (card >= want || !card_room) && card_wanted) || elapsed_secs >= 45)
+}
+
 fn fill() {
     crate::cores::keep_low_priority_off_title("victory-ahead");
     // (The first buffer may be asked for while the host is still being set up.)
@@ -266,25 +289,26 @@ fn fill() {
             card_room_at = Some(std::time::Instant::now());
         }
         let card_room = card_wanted && card_room_cached;
+        let elapsed_secs = began.elapsed().as_secs();
+        if should_enter_steady(said, shared, card, want, card_room, card_wanted, elapsed_secs) {
+            said = true;
+            tracing::info!(
+                "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \
+                 the first title buffer got its copy on the card; taken meanwhile {} and {}; from now on {} are kept",
+                first(),
+                shared,
+                card,
+                began.elapsed().as_secs_f64(),
+                TAKEN[0].load(Ordering::Relaxed),
+                TAKEN[1].load(Ordering::Relaxed),
+                first().min(KEPT)
+            );
+            want = first().min(KEPT);
+        }
         refilling_shared = refill_needed(said, refilling_shared, shared, want) && !ram_high;
         refilling_card = refill_needed(said, refilling_card, card, want) && card_room && !ram_high && !card_high;
         let (more_shared, more_card) = (refilling_shared, refilling_card);
         if !more_shared && !more_card {
-            if !said && shared >= want && (card >= want || !card_room) && card_wanted {
-                said = true;
-                tracing::info!(
-                    "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \
-                     the first title buffer got its copy on the card; taken meanwhile {} and {}; from now on {} are kept",
-                    first(),
-                    shared,
-                    card,
-                    began.elapsed().as_secs_f64(),
-                    TAKEN[0].load(Ordering::Relaxed),
-                    TAKEN[1].load(Ordering::Relaxed),
-                    first().min(KEPT)
-                );
-                want = first().min(KEPT);
-            }
             std::thread::sleep(std::time::Duration::from_millis(if said { 100 } else { 50 }));
             continue;
         }

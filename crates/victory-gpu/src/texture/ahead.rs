@@ -126,6 +126,7 @@ static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()
 /// Those on their way, keyed by host copy serial ([`HostTexture::serial`]) for `O(1)` lookup/removal.
 static ON_THEIR_WAY: LazyLock<Mutex<HashMap<u64, Arc<Job>>>> = LazyLock::new(Default::default);
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static DRAINING: AtomicUsize = AtomicUsize::new(0);
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
 /// Since the start: uploads, bytes, microseconds from the asking until the
@@ -201,6 +202,15 @@ pub(crate) fn drain() -> usize {
     if IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return 0;
     }
+    struct DrainGuard;
+    impl Drop for DrainGuard {
+        fn drop(&mut self) {
+            DRAINING.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+    DRAINING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let _guard = DrainGuard;
+    QUEUE.1.notify_all();
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = way.len();
     let started = std::time::Instant::now();
@@ -220,6 +230,15 @@ pub(crate) fn listed(copy: &HostTexture) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
+    struct DrainGuard;
+    impl Drop for DrainGuard {
+        fn drop(&mut self) {
+            DRAINING.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+    DRAINING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let _guard = DrainGuard;
+    QUEUE.1.notify_all();
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     while way.contains_key(&copy.serial) && started.elapsed().as_millis() < 1000 {
@@ -253,7 +272,7 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                 std::thread::Builder::new()
                     .name(format!("uploads ahead {n}"))
                     .spawn(move || {
-                        crate::cores::keep_off_the_frames_cores("uploads ahead");
+                        crate::cores::keep_low_priority_off_title("uploads ahead");
                         worker.work()
                     })
                     .ok()?;
@@ -303,6 +322,40 @@ impl Worker {
                 {
                     bytes += job.staging.read as u64;
                     jobs.push(job);
+                }
+                // During steady gameplay, coalesce trickling single-texture
+                // arrivals over a 2 ms window so the 4 copy workers do not
+                // fire ~21 tiny ExecuteCommandLists/frame (`nsys03-cross64`
+                // measured 2.66 ms/f CPU, 13.69 ms WDDM spikes). Skip whenever
+                // loading (`now_ms < 45_000`) or a waiter (`drain`/`listed`) is active.
+                if jobs.len() < BATCH.1
+                    && bytes < BATCH.0
+                    && DRAINING.load(std::sync::atomic::Ordering::Acquire) == 0
+                    && crate::host::now_ms() >= 45_000
+                {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+                    while jobs.len() < BATCH.1
+                        && bytes < BATCH.0
+                        && DRAINING.load(std::sync::atomic::Ordering::Acquire) == 0
+                    {
+                        while bytes < BATCH.0 && jobs.len() < BATCH.1
+                            && let Some(job) = queue.pop_front()
+                        {
+                            bytes += job.staging.read as u64;
+                            jobs.push(job);
+                        }
+                        if jobs.len() >= BATCH.1 || bytes >= BATCH.0 {
+                            break;
+                        }
+                        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                            break;
+                        };
+                        let (q, timed_out) = QUEUE.1.wait_timeout(queue, rem).unwrap_or_else(|e| e.into_inner());
+                        queue = q;
+                        if timed_out.timed_out() {
+                            break;
+                        }
+                    }
                 }
             }
             value += 1;

@@ -3038,6 +3038,28 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
   - `STEADY`: **`33.28 -> 35.80 FPS (+2.52 FPS)`**, `ft_p95`: **`53.89 -> 45.10 ms (-8.79 ms)`**, `gpu_gap_ms`: **`6.94 -> 4.22 ms`** (live HUD reaching `36.3–39.8 FPS`, `GAP 3.3 ms`, `88%` GPU busy); `flushed deferred` cut to `4` load-time events (`0` in steady gameplay).
   - Full-clip motion-compensated flicker scan (`1,795` unique frames, `86.17 MB` HEVC): **`canopy_max = 4.27`, `ge10 = 0`, `1f = 0`, `2f = 0`**; parent visual inspection of `storyboard` + `HUD` confirmed crisp character vest decals, camo, skin, storefronts, and calibrated roadside 360° orbit with zero defects.
 
+---
+
+## 2026-12-09 (Step 3 Nsight Top-22 Shader Census + Wave 5C: WDDM `ahead` Gate Fix, Copy-Queue Batching & Compact 325 MB Pipeline Library)
+
+### 1. Offline DXIL Census of `nsys03-cross64` Top-22 GPU Shaders
+- Extracted all `22/22` Top-17 GPU shader containers (`Compute 11.87 ms`, `Mesh+PS 5.67 ms`, `VS+PS 2.54 ms`, `Top-10 = 22.7%`, `Top-50 = 48.9%`, `Top-200 = 77.4%` of `20.08 ms` title shaders) from `known-shaders.bin` to off-repo scratch and ran `VICTORY_HOST_MAX_WAVE=32 VICTORY_HW_RT=1 VICTORY_SHADER_CENSUS=<off-repo>` (temp dir deleted immediately afterwards).
+- **Finding**: Outside `2` Wave64-on-Wave32 folded compute shaders (`be6ce5d8` `0.516 ms` 4.06x, `b8f3f797` `0.214 ms` 8.3x — even a hypothetical 2x speedup on both saves only `~0.35 ms/f`), the remaining top Compute/Mesh/Pixel shaders already emit near-native **`1.2x–1.6x`** DXIL (e.g., #1 `48426bae` `0.840 ms`: `83 -> 107` insts, `0` barriers, `0` wave_ops; #2 `456f02b5` `0.694 ms`: `261 -> 399` insts; #4 `915ed81e` `0.502 ms`: `3,286 -> 4,930` insts). Avoided risky `FMAD`/`BINOP_FAST` flags (documented NVIDIA `FFMA` NaN contractions) and speculative DXIL rewrites.
+
+### 2. Per-Thread `nsys03-cross64` `DX12_API` Audit & Wave 5C Fixes (`ahead.rs`, `texture/ahead.rs`, `tests/unit/ahead.rs`)
+- **Findings**:
+  1. `victory-ahead` still fired `3.20/f CreateCommittedResource` (`2.544 ms/f` CPU, `8.80 ms` spikes) during gameplay because `said` required both `shared >= 4096` and `card >= 4096` simultaneously (never reached after world-load consumption), leaving it stuck in unpaced `!steady` mode.
+  2. `uploads ahead 0..3` ran at `NORMAL` priority (`keep_off_the_frames_cores`) and fired `21.0/f ExecuteCommandLists` (`2.66 ms/f` CPU, `13.69 ms` WDDM spikes) on trickling single textures.
+  3. `host-pipelines.bin` had bloated to `740.89 MB` (`+541 MB` commit / `+533 MB` VRAM vs `344 MB`); rebuilding strictly from the `5,330` active early pipelines compressed it to **`325.15 MB`** in `6 s`.
+- **Changes**:
+  - `crates/victory-gpu/src/ahead.rs`: extracted `should_enter_steady(..., elapsed_secs)` transitioning to hysteretic steady-state refill unconditionally once `elapsed_secs >= 45` (preserving full `4,096`-buffer preload across logo/world load — caught and corrected an earlier `frame >= 60` draft that tripped at `0.0 s` during fast logo frames) + unit test `steady_transition_engages_after_world_load_elapsed_even_when_pool_drained`.
+  - `crates/victory-gpu/src/texture/ahead.rs`: lowered copy workers to `keep_low_priority_off_title("uploads ahead")` (`BELOW_NORMAL` on CCD1) and added a `2 ms` steady-state (`now_ms >= 45_000`) batch-coalescing window with immediate `DRAINING` wake-up for `drain()` / `listed()`.
+- **Verification (`w5c-clean-on` with compact `325.15 MB` library, Async NV12 HEVC Recording ON)**:
+  - Heavy 360° `ORBIT18` `gpu_gap_ms`: **`4.47 ms (w2) -> 4.44 ms (w5b2) -> 3.49 ms (w5c)`** (all-time low); `STEADY` `gpu_gap_ms`: `3.82 ms`; `thin_ms`: **`116.3 ms`** (all-time low).
+  - Memory restored cleanly: `committed` `28,921 -> 28,380 MB (-541 MB)`, `vram` `17,131 -> 16,598 MB (-533 MB)`, `shared` `1,360 MB`.
+  - Full-clip motion-compensated flicker scan (`1,826` unique frames across `48.32 s`, `37.79 FPS` avg, peak `40.7 FPS`, `84.11 MB` HEVC): **`canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 0`**.
+
+
 
 
 
