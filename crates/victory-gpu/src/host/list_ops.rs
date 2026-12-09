@@ -1712,14 +1712,17 @@ impl HostList {
             hi: usize,
         }
         thread_local! {
-            static DEFER_REFRESH_TLS: [std::cell::Cell<RefreshCacheEntry>; 256] =
-                const { [const { std::cell::Cell::new(RefreshCacheEntry { list: 0, epoch: 0, shadow: 0, lo: 0, hi: 0 }) }; 256] };
+            static DEFER_REFRESH_TLS: [std::cell::Cell<RefreshCacheEntry>; 512] =
+                const { [const { std::cell::Cell::new(RefreshCacheEntry { list: 0, epoch: 0, shadow: 0, lo: 0, hi: 0 }) }; 512] };
         }
         let ptr = std::sync::Arc::as_ptr(shadow) as usize;
         let end = address.saturating_add(len);
         let list_ptr = std::ptr::from_ref(self) as usize;
         let rgen = self.refresh_gen.load(Ordering::Acquire);
-        let slot = ((ptr >> 6) ^ (ptr >> 14)) & 255;
+        // Hash both shadow pointer and 64 KiB block so distinct offsets inside a
+        // giant ring buffer / 64 MiB loose window never thrash the same TLS slot.
+        let block = address >> 16;
+        let slot = ((ptr >> 6) ^ (ptr >> 14) ^ block ^ (block >> 9)) & 511;
         let tls_hit = DEFER_REFRESH_TLS.with(|arr| {
             let e = arr[slot].get();
             e.list == list_ptr && e.epoch == rgen && e.shadow == ptr && address >= e.lo && end <= e.hi

@@ -77,17 +77,19 @@ pub(super) struct CrossOp {
     pub(super) hi: usize,
 }
 
-/// One mapped transient upload slice (backed by a persistent 32 MiB Write-Back
-/// L0 [`RingSlab`] in [`CROSS_RING`], or a standalone buffer for >32 MiB spikes).
-/// Dropping it automatically releases its ring reservation after the GPU fence
-/// completes (`CrossWork::drop`), avoiding per-frame `CreateCommittedResource`
-/// stalls and commit fragmentation.
+/// One mapped transient upload slice (backed by a persistent 32 MiB Resizable
+/// BAR `GPU_UPLOAD` VRAM or Write-Back L0 [`RingSlab`] in [`CROSS_RING`], or a
+/// standalone SysRAM buffer for >32 MiB spikes). Dropping it automatically
+/// releases its ring reservation after the GPU fence completes
+/// (`CrossWork::drop`), avoiding per-frame `CreateCommittedResource` stalls and
+/// commit fragmentation.
 pub(super) struct PooledUpload {
     buffer: ID3D12Resource,
     ptr: *mut u8,
     base_offset: usize,
     #[allow(dead_code)]
     cap: usize,
+    on_card: bool,
     ring_ticket: Option<(usize, u64)>,
 }
 
@@ -183,10 +185,75 @@ unsafe impl Send for CrossWork {}
 
 static CROSS_WORK: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
 
-/// Persistent 32 MiB Write-Back L0 ring slabs servicing transient non-carded
-/// pre-uploads with zero per-frame `CreateCommittedResource` calls.
+/// Persistent 32 MiB ring slabs (Resizable BAR `GPU_UPLOAD` VRAM when
+/// available and within budget, falling back to Write-Back L0 SysRAM)
+/// servicing transient non-carded pre-uploads with zero per-frame
+/// `CreateCommittedResource` calls and zero PCIe GPU-read stalls on
+/// `Xfer:CrossSync`.
 const RING_SLAB_BYTES: usize = 32 << 20;
 const MAX_RING_SLABS: usize = 4;
+const BAR_CROSS_POOL_MOST: u64 = (MAX_RING_SLABS as u64) * (RING_SLAB_BYTES as u64);
+static BAR_CROSS_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether [`CROSS_RING`] prefers Resizable BAR `D3D12_HEAP_TYPE_GPU_UPLOAD`
+/// VRAM slabs (`VICTORY_CROSS_BAR=0` disables; on by default in production so
+/// `Xfer:CrossSync` reads pre-uploads at full GDDR6X bandwidth instead of
+/// stalling the graphics queue across PCIe).
+fn cross_bar_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_CROSS_BAR") {
+        Some(v) => v != "0",
+        None => !cfg!(test) || crate::residency::shared_is_small(),
+    })
+}
+
+fn cross_bar_room(host: &Host, alloc: u64) -> bool {
+    if !host.mapped_card_memory() {
+        return false;
+    }
+    if BAR_CROSS_BYTES.load(Ordering::Relaxed).saturating_add(alloc) > BAR_CROSS_POOL_MOST {
+        return false;
+    }
+    host.video_memory()
+        .is_none_or(|[budget, used, ..]| budget == 0 || u128::from(used + alloc) * 100 < u128::from(budget) * 82)
+}
+
+/// How many completely idle slabs of a given backing (`on_card` BAR VRAM vs
+/// SysRAM) [`trim`] keeps warm to prevent repeated 32 MiB allocation churn
+/// when concurrent in-flight submissions transiently span two slabs.
+fn slab_keep_target(on_card: bool, critical_commit: bool, vram_tight: bool, small_shared: bool) -> usize {
+    if on_card {
+        if vram_tight { 0 } else { 2 }
+    } else if critical_commit {
+        0
+    } else if small_shared {
+        1
+    } else {
+        2
+    }
+}
+
+/// Samples whether local VRAM usage is tight (`>= 85%`), throttled to once per
+/// second so per-flight `send::give_back -> cross::trim` never spams DXGI
+/// `QueryVideoMemoryInfo` kernel calls.
+fn vram_tight_cached() -> bool {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = super::now_ms();
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) >= 1000
+        && LAST_MS
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let tight = crate::host::host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 85);
+        TIGHT.store(tight, Ordering::Relaxed);
+        return tight;
+    }
+    TIGHT.load(Ordering::Relaxed)
+}
 
 struct RingState {
     cap: usize,
@@ -259,6 +326,15 @@ struct RingSlab {
     ptr: *mut u8,
     state: RingState,
     is_wb: bool,
+    on_card: bool,
+}
+
+impl Drop for RingSlab {
+    fn drop(&mut self) {
+        if self.on_card {
+            BAR_CROSS_BYTES.fetch_sub(self.state.cap as u64, Ordering::Relaxed);
+        }
+    }
 }
 
 // SAFETY: `ID3D12Resource` is free-threaded COM and `ptr` is permanently mapped
@@ -277,7 +353,7 @@ fn release_ring_slice(slab_idx: usize, ticket: u64) {
 
 /// Fine-grained `nc_copy` breakdown (`VICTORY_PROF_REFRESH=1`):
 /// 0: take_pooled_upload ns, 1: copy_mapped ns, 2: commit_dirty_runs ns,
-/// 3: slab/fallback allocations, 4: last upload is_wb (0/1).
+/// 3: slab/fallback allocations, 4: last upload backing (0=WC SysRAM, 1=WB SysRAM, 2=BAR VRAM).
 static NC_COPY_PROF: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 pub(super) fn nc_copy_prof_take() -> [u64; 5] {
@@ -299,7 +375,8 @@ fn take_pooled_upload(host: &Host, need: usize) -> Option<PooledUpload> {
                     && let Some((off, ticket)) = slab.state.try_alloc(aligned)
                 {
                     if crate::watch::prof_refresh() {
-                        NC_COPY_PROF[4].store(u64::from(slab.is_wb), Ordering::Relaxed);
+                        let mode = if slab.on_card { 2 } else { u64::from(slab.is_wb) };
+                        NC_COPY_PROF[4].store(mode, Ordering::Relaxed);
                     }
                     // SAFETY: `off + aligned <= slab.state.cap`, within persistent mapping.
                     let ptr = unsafe { slab.ptr.add(off) };
@@ -308,29 +385,46 @@ fn take_pooled_upload(host: &Host, need: usize) -> Option<PooledUpload> {
                         ptr,
                         base_offset: off,
                         cap: aligned,
+                        on_card: slab.on_card,
                         ring_ticket: Some((slab_idx, ticket)),
                     });
                 }
             }
         }
-        // No existing slab has room: allocate a new persistent 32 MiB WB L0 slab
-        // (up to `MAX_RING_SLABS`) outside the lock, then install and claim.
+        // No existing slab has room: allocate a new persistent 32 MiB slab
+        // (BAR `GPU_UPLOAD` VRAM first when in budget, else WB L0 SysRAM, up
+        // to `MAX_RING_SLABS`) outside the lock, then install and claim.
         let can_add = {
             let ring = CROSS_RING.lock().unwrap_or_else(|e| e.into_inner());
             ring.iter().filter(|s| s.is_some()).count() < MAX_RING_SLABS
         };
-        if can_add
-            && let Some((buffer, ptr, is_wb)) = host.upload_buffer_maybe_wb(RING_SLAB_BYTES as u64, true)
-        {
+        let made_slab = if can_add {
+            if cross_bar_on()
+                && cross_bar_room(host, RING_SLAB_BYTES as u64)
+                && let Some((buffer, ptr)) = host.mapped_card_buffer_local(RING_SLAB_BYTES as u64, false)
+            {
+                BAR_CROSS_BYTES.fetch_add(RING_SLAB_BYTES as u64, Ordering::Relaxed);
+                name(&buffer, || "cross-shadow pre-upload ring (BAR 32 MiB)".into());
+                Some((buffer, ptr, false, true))
+            } else {
+                host.upload_buffer_maybe_wb(RING_SLAB_BYTES as u64, true)
+                    .map(|(buffer, ptr, is_wb)| (buffer, ptr, is_wb, false))
+            }
+        } else {
+            None
+        };
+        if let Some((buffer, ptr, is_wb, on_card)) = made_slab {
             if crate::watch::prof_refresh() {
                 NC_COPY_PROF[3].fetch_add(1, Ordering::Relaxed);
-                NC_COPY_PROF[4].store(u64::from(is_wb), Ordering::Relaxed);
+                let mode = if on_card { 2 } else { u64::from(is_wb) };
+                NC_COPY_PROF[4].store(mode, Ordering::Relaxed);
             }
             let mut slab = RingSlab {
                 buffer,
                 ptr,
                 state: RingState::new(RING_SLAB_BYTES),
                 is_wb,
+                on_card,
             };
             let (off, ticket) = slab.state.try_alloc(aligned)?;
             let slice_buf = slab.buffer.clone();
@@ -352,6 +446,7 @@ fn take_pooled_upload(host: &Host, need: usize) -> Option<PooledUpload> {
                 ptr: slice_ptr,
                 base_offset: off,
                 cap: aligned,
+                on_card,
                 ring_ticket: Some((slab_idx, ticket)),
             });
         }
@@ -367,6 +462,7 @@ fn take_pooled_upload(host: &Host, need: usize) -> Option<PooledUpload> {
         ptr,
         base_offset: 0,
         cap,
+        on_card: false,
         ring_ticket: None,
     })
 }
@@ -375,21 +471,37 @@ fn return_pooled_uploads(uploads: Vec<PooledUpload>) {
     drop(uploads);
 }
 
-/// Drops completely idle surplus ring slabs under host commit pressure.
+/// Drops completely idle surplus ring slabs under host commit or VRAM pressure
+/// while keeping the hot 2-slab working set warm to avoid per-flight allocation
+/// churn.
 pub(super) fn trim() {
-    let keep = usize::from(!crate::residency::critical_commit());
+    let critical = crate::residency::critical_commit();
+    let small_shared = crate::residency::shared_is_small();
+    let vram_tight = if BAR_CROSS_BYTES.load(Ordering::Relaxed) > 0 {
+        vram_tight_cached()
+    } else {
+        false
+    };
+    let keep_bar = slab_keep_target(true, critical, vram_tight, small_shared);
+    let keep_sys = slab_keep_target(false, critical, vram_tight, small_shared);
     let mut evicted = Vec::new();
     {
         let mut ring = CROSS_RING.lock().unwrap_or_else(|e| e.into_inner());
-        let mut live_slabs = 0usize;
+        let mut kept_bar = 0usize;
+        let mut kept_sys = 0usize;
         for slot in ring.iter_mut() {
             if let Some(slab) = slot {
+                let (kept, limit) = if slab.on_card {
+                    (&mut kept_bar, keep_bar)
+                } else {
+                    (&mut kept_sys, keep_sys)
+                };
                 if !slab.state.live.is_empty() {
-                    live_slabs += 1;
-                } else if live_slabs >= keep {
+                    *kept += 1;
+                } else if *kept >= limit {
                     evicted.push(slot.take());
                 } else {
-                    live_slabs += 1;
+                    *kept += 1;
                 }
             }
         }
@@ -398,7 +510,7 @@ pub(super) fn trim() {
 }
 
 /// Since the last frame-rate line:
-/// `[0]` GPU copy ops, `[1]` bytes copied, `[2]` submissions with cross_copy,
+/// `[0]` GPU copy ops, `[1]` total bytes copied (`uploads + ops`), `[2]` submissions with cross_copy,
 /// `[3]` fallback waits, `[4]` non-carded fence waits, `[5]` carded reader rehashes,
 /// `[6]` non-carded GPU pre-uploads avoiding CPU fence waits,
 /// `[7]` non-`Back` (`WriteEvent::Other`) overlap waits,
@@ -407,8 +519,9 @@ pub(super) fn trim() {
 /// `[10]` same-list cross-shadow RAW overlaps (`Step::GpuWrite(A)` then `Step::Refresh(B)`),
 /// `[11]` intra-submission splits performed by `cut_for_intra_raw`,
 /// `[12]` inline same-list cross-shadow GPU copy ops recorded,
-/// `[13]` inline same-list cross-shadow GPU copy bytes recorded.
-static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// `[13]` inline same-list cross-shadow GPU copy bytes recorded,
+/// `[14]` non-carded GPU pre-upload bytes copied in `cross_copy`.
+static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
 pub(super) fn note_fallback_wait() {
     STATS[3].fetch_add(1, Ordering::Relaxed);
@@ -1912,6 +2025,7 @@ pub(super) fn stage_noncarded_conflicts(
                 }
             }
             let base_ptr = upload.ptr as usize;
+            let upload_on_card = upload.on_card;
             let mut tasks: Vec<(usize, usize)> = Vec::new();
             if total_upload_bytes >= (64 << 10) && chunks.len() >= 2 {
                 // Pack small 4 KiB runs into >= 32 KiB worker tasks to cut
@@ -1947,7 +2061,11 @@ pub(super) fn stage_noncarded_conflicts(
                             for &(a, dst_off, len) in &chunks_ref[c_lo..c_hi] {
                                 // SAFETY: disjoint non-overlapping slices inside `upload.ptr`.
                                 let dst_ptr = unsafe { (base_ptr as *mut u8).add(dst_off) };
-                                crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                                if upload_on_card {
+                                    crate::host::copy_mapped_wc(dst_ptr, a as *const u8, len);
+                                } else {
+                                    crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                                }
                             }
                             if let Some(t) = tc {
                                 NC_COPY_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1975,7 +2093,11 @@ pub(super) fn stage_noncarded_conflicts(
                     // SAFETY: `upload.ptr` spans `upload.cap >= total_upload_bytes`,
                     // and `dst_off + len <= total_upload_bytes`.
                     let dst_ptr = unsafe { (base_ptr as *mut u8).add(dst_off) };
-                    crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                    if upload_on_card {
+                        crate::host::copy_mapped_wc(dst_ptr, a as *const u8, len);
+                    } else {
+                        crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                    }
                 }
                 if let Some(t) = tc {
                     NC_COPY_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2069,7 +2191,11 @@ pub(super) fn stage_deferred_preuploads(
                     // SAFETY: `upload.ptr` spans `upload.cap >= total_bytes`,
                     // and `off + len <= total_bytes`.
                     let dst_ptr = unsafe { upload.ptr.add(off) };
-                    crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                    if upload.on_card {
+                        crate::host::copy_mapped_wc(dst_ptr, a as *const u8, len);
+                    } else {
+                        crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                    }
                     runs.push((a, b, off));
                     off += len;
                 }
@@ -2283,6 +2409,7 @@ pub(super) fn record_into(
     };
     let (allocator, list) = &prelude;
     let mut bytes_copied = 0u64;
+    let mut pre_upload_bytes = 0u64;
     let mut rehashed = 0u64;
     // Resource pointer -> `(resource_ref, current_state)` via index into
     // `uploads` or `ops` so we can transition every touched buffer back to `COMMON`.
@@ -2434,6 +2561,7 @@ pub(super) fn record_into(
                                     len,
                                 );
                                 bytes_copied += len;
+                                pre_upload_bytes += len;
                             }
                         }
                     }
@@ -2626,6 +2754,7 @@ pub(super) fn record_into(
                                     len,
                                 );
                                 bytes_copied += len;
+                                pre_upload_bytes += len;
                             }
                         }
                     }
@@ -2774,6 +2903,7 @@ pub(super) fn record_into(
     STATS[1].fetch_add(bytes_copied, Ordering::Relaxed);
     STATS[2].fetch_add(1, Ordering::Relaxed);
     STATS[5].fetch_add(rehashed, Ordering::Relaxed);
+    STATS[14].fetch_add(pre_upload_bytes, Ordering::Relaxed);
     Some(cl)
 }
 
@@ -2798,16 +2928,18 @@ pub(super) fn give_back(work: CrossWork) {
 }
 
 pub(super) fn log(frames: f64) {
-    let s: [u64; 14] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
+    let s: [u64; 15] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
     if s.iter().all(|&n| n == 0) {
         return;
     }
     tracing::info!(
-        "cross-shadow GPU syncs per frame (VICTORY_CROSS_SHADOW_SYNC=1): {:.2} ops ({:.1} KB) in {:.2} submissions; \
+        "cross-shadow GPU syncs per frame (VICTORY_CROSS_SHADOW_SYNC=1): {:.2} ops ({:.1} KB total, {:.1} KB pre-up, BAR {} MB) in {:.2} submissions; \
          {:.2} fallback waits ({:.2} other), {:.2} non-carded fence waits, {:.2} pre-uploads, {:.2} reader rehashes, \
          {:.2} join_cross_raw, {:.2} intra_cuts, {:.2} intra_part_raw, {:.2} same_list_raw ({:.2} synced, {:.1} KB)",
         s[0] as f64 / frames,
         s[1] as f64 / 1024.0 / frames,
+        s[14] as f64 / 1024.0 / frames,
+        BAR_CROSS_BYTES.load(Ordering::Relaxed) >> 20,
         s[2] as f64 / frames,
         s[3] as f64 / frames,
         s[7] as f64 / frames,

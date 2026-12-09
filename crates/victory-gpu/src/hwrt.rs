@@ -888,7 +888,7 @@ impl HwRtManager {
         let need = size.max(256).next_multiple_of(256);
         let num_descs = geoms.len() as u32;
         if !force_new {
-            let map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&console_va)
                 && existing.size >= need
                 && existing.allow_update == allow_update
@@ -896,12 +896,12 @@ impl HwRtManager {
                 && existing.update_scratch == update_scratch
                 && existing.num_descs == num_descs
                 && geom_keys_match(&existing.geom_keys, geoms)
-                && existing.can_reuse_in_place()
+                && let Some(lease) = AsLease::try_acquire_exclusive(existing)
             {
                 existing.compact_seq.store(0, Ordering::Release);
                 existing.compact_sub.store(0, Ordering::Release);
                 existing.stamp();
-                return Some(AsLease::acquire(existing.clone()));
+                return Some(lease);
             }
         }
         self.alloc_fresh_blas(
@@ -934,7 +934,7 @@ impl HwRtManager {
     ) -> Option<AsLease> {
         let need = size.max(256).next_multiple_of(256);
         if !force_new {
-            let map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&console_va)
                 && existing.size >= need
                 && existing.allow_update == allow_update
@@ -942,12 +942,12 @@ impl HwRtManager {
                 && existing.update_scratch == update_scratch
                 && existing.num_descs == num_descs
                 && existing.geom_keys == geom_keys
-                && existing.can_reuse_in_place()
+                && let Some(lease) = AsLease::try_acquire_exclusive(existing)
             {
                 existing.compact_seq.store(0, Ordering::Release);
                 existing.compact_sub.store(0, Ordering::Release);
                 existing.stamp();
-                return Some(AsLease::acquire(existing.clone()));
+                return Some(lease);
             }
         }
         self.alloc_fresh_blas(
@@ -2412,7 +2412,7 @@ impl HwRtManager {
                     None,
                 }
                 let plan = {
-                    let map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+                    let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(src_entry) = map.get(&pb.source_va)
                         && src_entry.kind == AsKind::Blas
                         && (src_entry.submitted.load(Ordering::Acquire)
@@ -2425,9 +2425,10 @@ impl HwRtManager {
                     {
                         let uf = src_entry.base_flags | PERFORM_UPDATE;
                         let us = src_entry.update_scratch;
-                        if pb.dest_va == pb.source_va && src_entry.can_reuse_in_place() {
-                            let a = src_entry.clone();
-                            RefitPlan::Ready(a.clone(), AsLease::acquire(a), uf, us)
+                        if pb.dest_va == pb.source_va
+                            && let Some(lease) = AsLease::try_acquire_exclusive(src_entry)
+                        {
+                            RefitPlan::Ready(src_entry.clone(), lease, uf, us)
                         } else if let Some(dst_entry) = map.get(&pb.dest_va)
                             && dst_entry.kind == AsKind::Blas
                             && dst_entry.gpu_va != src_entry.gpu_va
@@ -2436,14 +2437,9 @@ impl HwRtManager {
                             && dst_entry.base_flags == src_entry.base_flags
                             && dst_entry.update_scratch == src_entry.update_scratch
                             && dst_entry.geom_keys == src_entry.geom_keys
-                            && dst_entry.can_reuse_in_place()
+                            && let Some(lease) = AsLease::try_acquire_exclusive(dst_entry)
                         {
-                            RefitPlan::Ready(
-                                src_entry.clone(),
-                                AsLease::acquire(dst_entry.clone()),
-                                uf,
-                                us,
-                            )
+                            RefitPlan::Ready(src_entry.clone(), lease, uf, us)
                         } else {
                             RefitPlan::AllocDest(src_entry.clone())
                         }

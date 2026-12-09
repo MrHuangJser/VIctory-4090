@@ -258,3 +258,21 @@ fn cross_buf_state_transitions_preserve_flush_and_war_semantics() {
         ),
     );
 }
+
+#[test]
+fn slab_keep_target_preserves_hot_bar_and_sysram_slabs_under_policy() {
+    // BAR VRAM slabs stay warm (2 slabs) even under host commit pressure,
+    // and only drop to 0 when local VRAM usage becomes tight.
+    assert_eq!(slab_keep_target(true, false, false, false), 2);
+    assert_eq!(slab_keep_target(true, true, false, false), 2);
+    assert_eq!(slab_keep_target(true, false, true, false), 0);
+    assert_eq!(slab_keep_target(true, true, true, true), 0);
+
+    // SysRAM slabs keep 2 warm on roomy hosts, 1 on small shared-budget hosts,
+    // and release to 0 under critical host commit regardless of VRAM pressure.
+    assert_eq!(slab_keep_target(false, false, false, false), 2);
+    assert_eq!(slab_keep_target(false, false, true, false), 2);
+    assert_eq!(slab_keep_target(false, false, false, true), 1);
+    assert_eq!(slab_keep_target(false, true, false, false), 0);
+    assert_eq!(slab_keep_target(false, true, false, true), 0);
+}

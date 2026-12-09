@@ -207,12 +207,6 @@ impl HostAs {
     pub(super) fn stamp(&self) {
         self.seen_ms.fetch_max(now_ms(), Ordering::Relaxed);
     }
-
-    /// Whether a recording thread may reuse this buffer in place (caller must
-    /// hold the exclusive write lock on its owning map).
-    pub(super) fn can_reuse_in_place(&self) -> bool {
-        !self.shared_copy.load(Ordering::Acquire) && self.recording_use.load(Ordering::Acquire) == 0
-    }
 }
 
 /// RAII lease marking a `HostAs` as actively being recorded into by one worker
@@ -223,6 +217,24 @@ impl AsLease {
     pub(super) fn acquire(entry: Arc<HostAs>) -> Self {
         entry.recording_use.fetch_add(1, Ordering::AcqRel);
         Self(entry)
+    }
+
+    /// Atomically claims exclusive in-place recording ownership under a shared
+    /// `as_map.read()` lock without taking the global `as_map.write()` mutex.
+    pub(super) fn try_acquire_exclusive(entry: &Arc<HostAs>) -> Option<Self> {
+        if entry.shared_copy.load(Ordering::Acquire) {
+            return None;
+        }
+        entry
+            .recording_use
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        let lease = Self(entry.clone());
+        if entry.shared_copy.load(Ordering::Acquire) {
+            drop(lease);
+            return None;
+        }
+        Some(lease)
     }
 }
 

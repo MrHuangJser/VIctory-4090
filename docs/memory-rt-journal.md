@@ -2903,3 +2903,29 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
 - `cargo clippy --workspace --all-targets --locked -- -D warnings` + `--all-features`: **PASS**.
 - `cargo xtask policy --staged`: **PASS**.
 
+---
+
+## 2026-12-09 (Wave 2: ReBAR `Xfer:CrossSync` Ring, `DEFER_REFRESH_TLS` & HWRT Read-Lock CAS)
+
+### 1. Changes Implemented
+- **ReBAR `GPU_UPLOAD` Ring for `Xfer:CrossSync` (`crates/victory-gpu/src/host/cross.rs`, `tests/unit/host/cross.rs`)**:
+  - Migrated persistent 32 MiB `CROSS_RING` slabs to Resizable BAR `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM (`VICTORY_CROSS_BAR`, default on; gated at `< 82%` DXGI VRAM budget and `128 MiB` pool cap, falling back cleanly to Write-Back L0 SysRAM).
+  - Routed CPU staging writes on BAR slabs through fault-safe AVX2 streaming stores (`copy_mapped_wc`, `vmovntdq` + `sfence`) while keeping `copy_mapped` on SysRAM fallback.
+  - Fixed per-flight `send::give_back -> cross::trim()` thrashing by introducing `slab_keep_target()` (keeping 2 warm slabs under non-tight conditions and throttling VRAM tightness checks to 1 s) and split `pre-up` KB + `BAR MB` into `cross::log()`.
+- **CCD1 Recording & HWRT Lock Contention Cuts (`crates/victory-gpu/src/host/list_ops.rs`, `crates/victory-gpu/src/hwrt.rs`, `crates/victory-gpu/src/hwrt/arena.rs`)**:
+  - Expanded `DEFER_REFRESH_TLS` from 256 to 512 slots and mixed the 64 KiB block (`address >> 16`) into the slot hash to stop thrashing across large dynamic rings / 64 MiB loose windows.
+  - Added lock-free `AsLease::try_acquire_exclusive()` (with post-CAS `shared_copy` double-check) and downgraded all 3 BLAS reuse/refit hot paths in `hwrt.rs` from exclusive `as_map.write()` to shared `as_map.read()`.
+
+### 2. Controlled Live Benchmark & Visual QA (`w2-crossbar-on` vs `w1-road-on`, 1440p DLAA, HWRT ON, FG OFF, Async NV12 HEVC Recording ON)
+- **Heavy roadside 360° CW+CCW orbit (last 18 s)**:
+  - `gpu_busy_ms`: **`22.16 ms → 20.91 ms (-1.25 ms)`** (`Xfer` card-side total down to `~1.4 ms`, `BAR 64 MB` steady, `10.5–14.1 MB/f` pre-uploads served at GDDR6X speed).
+  - `FPS`: **`35.75 → 37.22 FPS (+1.47 FPS / +4.1%)`**; `ft_p50_ms`: `29.5 → 28.1 ms`; `cpu_submit_ms`: `19.64 → 18.59 ms`; `refreshes_ms`: `8.56 → 8.15 ms`; `cpu_back_ms`: `10.20 → 9.64 ms`.
+- **Full 35 s roadside trajectory**: `37.51 FPS` avg (1st half `39.9 FPS`, peak `42.8 FPS`, `p50=28.4 ms`, `gpu=20.94 ms`, `vram=15.2 GB`, `shared=1.4 GB`).
+- **Full-clip motion-compensated flicker scan (`1,869` unique frames, `85.06 MB` 1440p60 HEVC)**: `0` real dropouts confirmed (`peak1` at `t=14.62s` verified as seamless 8-frame spawn transition; storyboard confirmed exact roadside aim + jump-walk to fire hydrant + smooth CW/CCW 360° orbit).
+
+### 3. Verification
+- `cargo test -p victory-gpu --lib -- host::cross:: hwrt::` (with SDK `dxcompiler.dll`): **33 passed, 0 failed** (including `slab_keep_target_preserves_hot_bar_and_sysram_slabs_under_policy`).
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` + `--all-features`: **PASS**.
+- `cargo xtask policy --staged`: **PASS**.
+
+
