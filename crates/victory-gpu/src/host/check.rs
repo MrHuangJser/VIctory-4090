@@ -333,7 +333,7 @@ ByteAddressBuffer now : register(t0);
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
 groupshared uint4 parts[128];
-pub(super) static const uint4 K_MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+static const uint4 K_MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
 uint4 mix_hash(uint4 h, uint4 v) {
     h = (h ^ v) * K_MUL;
     return h.yzwx ^ (h >> 15);
@@ -435,7 +435,7 @@ ByteAddressBuffer jobs : register(t1);
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
 groupshared uint4 parts[128];
-pub(super) static const uint4 K_MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+static const uint4 K_MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
 uint4 mix_hash(uint4 h, uint4 v) {
     h = (h ^ v) * K_MUL;
     return h.yzwx ^ (h >> 15);
@@ -571,7 +571,7 @@ RWByteAddressBuffer hashes9 : register(u9);
 RWByteAddressBuffer hashes10 : register(u10);
 RWByteAddressBuffer hashes11 : register(u11);
 groupshared uint4 parts[128];
-pub(super) static const uint4 K_MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+static const uint4 K_MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
 uint4 mix_hash(uint4 h, uint4 v) {
     h = (h ^ v) * K_MUL;
     return h.yzwx ^ (h >> 15);
@@ -2071,5 +2071,8 @@ impl Host {
             work.check_jobs_taken = 0;
         }
     }
-
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/host/check.rs"]
+mod tests;

@@ -2928,4 +2928,18 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
 - `cargo clippy --workspace --all-targets --locked -- -D warnings` + `--all-features`: **PASS**.
 - `cargo xtask policy --staged`: **PASS**.
 
+---
+
+## 2026-12-09 (Wave 3A: Fix SM 6.0 `CARD_COMPARE*` HLSL Regression & Baseline Transport Floor Audit)
+
+### 1. Root Cause & Fix (`crates/victory-gpu/src/host/check.rs`, `tests/unit/host/check.rs`)
+- **Bug**: Module extraction had accidentally prefixed `pub(super)` onto `static const uint4 K_MUL` inside all three SM 6.0 wave-shuffle HLSL strings (`CARD_COMPARE_SM6`, `CARD_COMPARE_BATCH_SM6`, `CARD_COMPARE_MULTI_SM6`), causing DXC compilation failures at startup (`error: unknown type name 'pub'`) and silently falling back to SM 5.1 (~`388–411` compare dispatches/frame).
+- **Fix**: Removed the stray `pub(super)` inside all three HLSL strings and audited all raw string literals workspace-wide (`0` remaining hits). Added regression unit test `host::check::tests::card_compare_hlsl_variants_compile_cleanly` verifying all 5 FXC/DXC variants.
+
+### 2. Verification (`w3a-sm6check`, 1440p DLAA, HWRT ON, FG OFF, Async NV12 HEVC Recording ON)
+- Startup DXC warnings eliminated (`0` HLSL errors); hash passes dropped **`86 → 18 (-79%)`** and compare passes dropped **`388 → 42 (-89%)`**.
+- Full-clip motion-compensated flicker scan (`1,889` unique frames, `85.07 MB` HEVC): **`canopy_max = 0.0`, `ge10 = 0`, `1f = 0`, `2f = 0`** (`0` dropouts).
+- `cardmeter` confirmed host transport GPU time is now compressed to **`1.3 ms/f`** (`0.8 ms` sync + `0.5 ms` compare), leaving **`19.0–20.1 ms` title GPU shaders (93.5%)** and **`4.2–5.5 ms` `gpu_gap_ms` (CCD1 `bind_tables 91.4 thread-ms/f`)** as the sole remaining barriers to `45–60 FPS`.
+
+
 
