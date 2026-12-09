@@ -3070,6 +3070,17 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
   - `crates/victory-gpu/src/shadow/exact.rs` (`1,155` lines): `ExactSlabPool`, `ExactPool`, `ExactStore`, `LooseSpare`, `exact`/`exact_suballoc`, loose-window recycling.
 - **Verification**: dual-feature workspace Clippy (`-D warnings`) **PASS**, `cargo test -p victory-gpu --lib --locked -- shadow::` **83 passed, 0 failed (`0.74s`)**, `cargo xtask policy --staged` **PASS**.
 
+---
+
+## 2026-12-09 (Phase 3 Decomposition: Split `draw.rs` into 3 Submodules)
+
+- **Pure Refactor (`crates/victory-gpu/src/draw.rs` `9,595 → 5,452` lines, `-43.2%`, zero behaviour change, zero shader-cache impact)**:
+  - `crates/victory-gpu/src/draw/heap_textures.rs` (`1,054` lines): `ParallelHeapRef`, `FreshSlotOutcome`, and batched/async `run_heap_textures` streaming engine.
+  - `crates/victory-gpu/src/draw/bind.rs` (`2,215` lines): root-argument binding, table translation, and graphics/compute/mesh/indirect recording (`impl State`).
+  - `crates/victory-gpu/src/draw/table_cache.rs` (`878` lines): `host_signature`, `Few`, `ReadyReader`, `ReadyMode`, `FreshTable`, `RecordHash`, and `view_kind`.
+- **Verification**: dual-feature workspace Clippy (`-D warnings`) **PASS**, `cargo test -p victory-gpu --lib --locked -- draw::` **21 passed, 0 failed (`0.30s`)**, `cargo xtask policy --staged` **PASS**.
+
+
 
 
 
