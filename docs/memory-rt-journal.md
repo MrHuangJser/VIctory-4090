@@ -3080,6 +3080,28 @@ A real-rig run from the user's opening save (`2560x1440`, `DLSS DLAA`, `HWRT ON`
   - `crates/victory-gpu/src/draw/table_cache.rs` (`878` lines): `host_signature`, `Few`, `ReadyReader`, `ReadyMode`, `FreshTable`, `RecordHash`, and `view_kind`.
 - **Verification**: dual-feature workspace Clippy (`-D warnings`) **PASS**, `cargo test -p victory-gpu --lib --locked -- draw::` **21 passed, 0 failed (`0.30s`)**, `cargo xtask policy --staged` **PASS**.
 
+---
+
+## 2026-12-09 (Final Same-Binary Record A/B, Two-Run Dual Visual QA Sign-Off & Full CI Verification — `b5510ecd`)
+
+### 1. Same-Binary Recording Overhead A/B & Continuous Two-Run Dual Sign-Off (`2560x1440 DLAA 100%`, `HWRT ON`, `FG OFF`, `325.15 MB` Compact Library)
+| Run | `VICTORY_GPU_RECORD` | `ALL_3D` FPS (`p50`) | `STEADY` FPS (`med / p50 / p95`) | `ORBIT18` FPS (`med / p50 / p95`) | `gpu_busy` | `gpu_gap` (`STEADY / ORBIT18`) | `thin_ms` | Full-Clip Scan & Dual Visual QA |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **`final-signoff-1`** | **ON (Async NV12 HEVC 1440p60)** | `35.34` (`28.97 ms`) | `35.68` (`36.05 / 29.53 / 45.05`) | `35.77` (`35.80 / 29.43 / 44.81`) | `21.88 ms` | `4.42 / 4.08 ms` | `115.6 ms` | **`1,853` unique (`37.17 FPS`), `0` confirmed flicker — PASS** (`peak1` `t=13.1s` verified 8-frame static canopy/awning post-cut residual; `peak2` `t=24.2s` jump arm swing) |
+| **`final-signoff-2`** | **ON (Async NV12 HEVC 1440p60)** | `36.27` (`28.17 ms`) | **`37.43` (`38.20 / 28.05 / 42.25`)** | **`37.83` (`38.80 / 27.32 / 41.13`)** | **`21.19 ms`** | **`3.67 / 3.43 ms`** | **`113.2 ms`** | **`1,843` unique (`37.69 FPS`), `canopy_max = 0.0`, `ge10 = 0`, `0` peaks — PASS** |
+| **REC ON Mean (2 Runs)** | **ON** | **`35.81` (`28.57 ms`)** | **`36.56` (`37.13 / 28.79 / 43.65`)** | **`36.80` (`37.30 / 28.38 / 42.97`)** | **`21.54 ms`** | **`4.05 / 3.76 ms`** | **`114.4 ms`** | **`3,696` unique frames total, `0` dropouts — Dual Sign-Off PASS** |
+| **`final-rec-off`** | **OFF (`-NoRecord`)** | `33.30` (`30.23 ms`) | `34.13` (`34.50 / 30.64 / 53.64`) | `33.11` (`34.55 / 31.32 / 53.83`) | `21.42 ms` | `6.63 / 6.15 ms` | `121.5 ms` | Same binary (`b5510ecd`); `gpu_busy` delta `+0.12 ms` (~`0%` recorder overhead) |
+
+- **Dual Visual QA Sign-Off (Parent `read_file` + Persistent `flash` Visual QA Subagent)**:
+  - Both `final-signoff-1` and `final-signoff-2` verified complete calibrated trajectory (marina → storefront stand → right turn facing main road → jump-walk to fire hydrant → full CW 360° → full CCW 360°), crisp character vest decals / camo / skin / storefronts / foliage / HWRT reflections & shadows, and `0` real flicker dropouts across **`3,696` unique rendered frames** (HUD live steady: `37.2–37.3 FPS`, peak `40.6–42.8 FPS`, `GPU 23.1–23.9 ms`, `GAP 3.0–3.7 ms`, `86–89%` GPU busy, `CPU 16.6–17.3 ms`, `VRAM 15.3–15.6 / 22.8 GiB`, `RAM 27.2–28.1 GiB`).
+- **Hardware Ceiling Note (1440p Native DLAA 100% + Full HWRT + FG OFF)**:
+  - With host `gpu_gap_ms` compressed from `8.2–11.8 ms` down to **`3.43 ms`**, `thin_ms` down to **`113.2 ms`**, host `Xfer` down to `~1.3 ms`, and top-20 title shaders already within `1.2x–1.6x` of native DXIL (`19.5–21.5 ms` pure RTX 4090 D title shading at 1440p native DLAA + HWRT), native DLAA+HWRT+FG-OFF sits near its physical ceiling (`~37–41 FPS`, peaks `42.8 FPS`); enabling DLSS Quality (`67%`) or DLSS 2X Frame Generation yields `60–75+ FPS`.
+
+### 2. Test Hygiene Fix & Final CI Gates
+- **`crates/victory-gpu/tests/unit/texback.rs`**: updated `recycle_reuses_immediately_while_drop_retires_and_footprints_cache` to explicitly clear `READBACK_POOL` and assert `!kept.iter().any(|b| b.buffer.as_raw() == ptr1)` so `>= 24 GiB` hot-pool retention in `trim_read_backs()` and concurrent GPU tests never cause false failures (`976 passed, 0 failed` in `victory-gpu`).
+- Pruned `27` obsolete off-repo experiment `.mp4` captures, retaining `final-signoff-1.mp4` (`86.55 MB`) and `final-signoff-2.mp4` (`84.72 MB`) for manual inspection.
+
+
 
 
 

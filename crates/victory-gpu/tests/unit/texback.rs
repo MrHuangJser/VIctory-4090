@@ -84,7 +84,8 @@ fn recycle_reuses_immediately_while_drop_retires_and_footprints_cache() {
         return;
     };
     let _mode = PoolModeGuard::set(true);
-    trim_read_backs();
+    let cleared = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    drop(cleared);
 
     let rb = host.read_back(80).expect("4 KiB bucket read-back");
     assert_eq!(rb.capacity(), 4096);
@@ -99,9 +100,14 @@ fn recycle_reuses_immediately_while_drop_retires_and_footprints_cache() {
     // Dropping without `recycle()` routes through `host::retire` rather than immediately
     // re-entering the pool while `bury_lag` holds retired GPU objects.
     drop(rb2);
-    let pooled_now = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).bytes;
+    let ptr1_in_pool = READBACK_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .kept
+        .iter()
+        .any(|b| b.buffer.as_raw() == ptr1);
     if std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse::<u64>().ok()) != Some(0) {
-        assert_eq!(pooled_now, 0, "unrecycled Drop must retire rather than race in-flight GPU work");
+        assert!(!ptr1_in_pool, "unrecycled Drop must retire rather than race in-flight GPU work");
     }
 
     // `footprints_of` returns the exact same `Arc<Footprints>` on subsequent calls.
