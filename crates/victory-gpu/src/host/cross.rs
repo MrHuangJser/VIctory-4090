@@ -68,6 +68,14 @@ pub(super) fn same_list_sync_on() -> bool {
     crate::toggled!("VICTORY_SAME_LIST_SYNC")
 }
 
+/// Whether intra-submission and join-boundary cross-shadow RAW hazards are
+/// satisfied by splicing a mid-submission `cross_copy` command list instead of
+/// splitting into a separate `Host::submit` (`VICTORY_CROSS_SPLICE=0` disables;
+/// on by default).
+pub(super) fn splice_on() -> bool {
+    crate::toggled!("VICTORY_CROSS_SPLICE")
+}
+
 /// Whether small (`< 256 KiB`) non-carded conflict scan/copy batches in
 /// `stage_noncarded_conflicts` run inline on `victory-submit` instead of waking
 /// `victory-wide` across CCDs (`VICTORY_CROSS_SMALL_INLINE=0` disables).
@@ -615,8 +623,10 @@ pub(super) fn trim() {
 /// `[11]` intra-submission splits performed by `cut_for_intra_raw`,
 /// `[12]` inline same-list cross-shadow GPU copy ops recorded,
 /// `[13]` inline same-list cross-shadow GPU copy bytes recorded,
-/// `[14]` non-carded GPU pre-upload bytes copied in `cross_copy`.
-static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// `[14]` non-carded GPU pre-upload bytes copied in `cross_copy`,
+/// `[15]` intra-submission cuts avoided by `VICTORY_CROSS_SPLICE`,
+/// `[16]` mid-submission `mid_cross` batches planned.
+static STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 
 pub(super) fn note_fallback_wait() {
     STATS[3].fetch_add(1, Ordering::Relaxed);
@@ -638,128 +648,428 @@ pub(super) fn note_join_cross_raw() {
 /// `runs[cut]` refreshes a shadow overlapping an earlier list's write through
 /// a *different* shadow (`Step::GpuWrite(writer)` with `!Arc::ptr_eq(writer, reader)`)
 /// or through a non-shadow write (`deferred.writes`/`backs`/`texture_backs`/placed copy).
-/// Splitting the submission at `cut` lets `cross::plan` GPU-copy `writer -> reader`
-/// without waiting for the CPU relay.
+///
+/// When [`splice_on`] is enabled, shadow-to-shadow RAW overlaps where the reader
+/// is not `in_place`, has no pending flight writes, and is not itself GPU-written
+/// anywhere in `runs` are left unsliced and satisfied by [`plan_mid_cross`]
+/// splicing a mid-submission `cross_copy` command list right before `cut`.
+/// Visits a single `Deferred` without ever holding more than one `HostList`
+/// mutex simultaneously (so duplicate list pointers in `runs` can never
+/// self-deadlock).
+trait DeferredItem {
+    fn with_deferred<R>(&self, f: impl FnOnce(&Deferred) -> R) -> R;
+}
+
+impl DeferredItem for &HostList {
+    #[inline]
+    fn with_deferred<R>(&self, f: impl FnOnce(&Deferred) -> R) -> R {
+        let def = self.deferred();
+        f(&def)
+    }
+}
+
+#[cfg(test)]
+impl DeferredItem for &Deferred {
+    #[inline]
+    fn with_deferred<R>(&self, f: impl FnOnce(&Deferred) -> R) -> R {
+        f(self)
+    }
+}
+
 pub(super) fn cut_for_intra_raw(runs: &[&HostList]) -> Option<usize> {
     if !on() || runs.len() < 2 {
         return None;
     }
+    cut_for_intra_raw_items(runs, splice_on())
+}
+
+#[cfg(test)]
+fn cut_for_intra_raw_defs(defs: &[&Deferred], splice: bool) -> Option<usize> {
+    cut_for_intra_raw_items(defs, splice)
+}
+
+fn cut_for_intra_raw_items<T: DeferredItem>(items: &[T], splice: bool) -> Option<usize> {
+    if items.len() < 2 {
+        return None;
+    }
+    // When splicing is on, collect every GPU-written `(ptr, lo, hi)` range
+    // across `items` (locking one list at a time) so we preserve the exact
+    // fallback cut whenever a reader's 64 KiB piece is also written in the
+    // same submission, without falsely cutting disjoint offsets of a shared
+    // 64–174 MiB buffer heap.
+    let mut all_written_ranges: Vec<(usize, usize, usize)> = Vec::new();
+    if splice {
+        for item in items {
+            item.with_deferred(|def| {
+                if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
+                    for &(w_ptr, lo, hi) in &summary.gpu_write_ranges {
+                        if w_ptr != 0 && lo < hi {
+                            all_written_ranges.push((w_ptr, lo, hi));
+                        }
+                    }
+                } else {
+                    for step in &def.copies {
+                        if let Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) = step
+                            && *len > 0
+                        {
+                            let (s_start, s_len) = shadow.span();
+                            let lo = (*at).max(s_start as usize);
+                            let hi = at.saturating_add(*len).min((s_start + s_len) as usize);
+                            if lo < hi {
+                                all_written_ranges.push((Arc::as_ptr(shadow) as usize, lo, hi));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
     let mut written: Vec<(usize, usize, usize)> = Vec::new();
     let mut min_w = usize::MAX;
     let mut max_w = 0usize;
-    for (idx, list) in runs.iter().enumerate() {
-        let def = list.deferred();
-        if idx > 0 && !written.is_empty() {
-            let coming_hit = def.coming_bundle.as_ref().is_some_and(|(_, cb)| {
-                cb.spans.iter().any(|(shadow, from, to, _)| {
-                    if *to <= min_w || *from >= max_w {
+    let mut spliced_any = false;
+    for (idx, item) in items.iter().enumerate() {
+        let cut_here = item.with_deferred(|def| {
+            if idx > 0 && !written.is_empty() {
+                let must_cut_span = |shadow: &Arc<Shadow>, from: usize, to: usize, spliced_any: &mut bool| -> bool {
+                    if to <= min_w || from >= max_w {
                         return false;
                     }
                     let (r_start, r_len) = shadow.span();
-                    let lo = (*from).max(r_start as usize);
-                    let hi = (*to).min((r_start + r_len) as usize);
+                    let lo = from.max(r_start as usize);
+                    let hi = to.min((r_start + r_len) as usize);
                     if lo >= hi {
                         return false;
                     }
                     let r_ptr = Arc::as_ptr(shadow) as usize;
-                    written.iter().any(|&(w_ptr, a, b)| (w_ptr == 0 || w_ptr != r_ptr) && a < hi && b > lo)
-                })
-            });
-            let hit = coming_hit
-                || if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
-                let (sb_min, sb_max) = summary.span_bounds;
-                sb_max > min_w
-                    && sb_min < max_w
-                    && summary.spans.iter().any(|(shadow, from, to, ..)| {
-                        if *to <= min_w || *from >= max_w {
-                            return false;
+                    let mut shadow_hit = false;
+                    for &(w_ptr, a, b) in &written {
+                        if a < hi && b > lo {
+                            if w_ptr == 0 {
+                                return true;
+                            }
+                            if w_ptr != r_ptr {
+                                shadow_hit = true;
+                            }
                         }
-                        let (r_start, r_len) = shadow.span();
-                        let lo = (*from).max(r_start as usize);
-                        let hi = (*to).min((r_start + r_len) as usize);
-                        if lo >= hi {
-                            return false;
-                        }
-                        let r_ptr = Arc::as_ptr(shadow) as usize;
-                        written.iter().any(|&(w_ptr, a, b)| (w_ptr == 0 || w_ptr != r_ptr) && a < hi && b > lo)
-                    })
-            } else {
-                def.copies.iter().any(|step| match step {
-                    Step::Refresh(shadow, at, len) if *len > 0 => {
-                        let (r_start, r_len) = shadow.span();
-                        let lo = (*at).max(r_start as usize);
-                        let hi = at.saturating_add(*len).min((r_start + r_len) as usize);
-                        if lo >= hi || hi <= min_w || lo >= max_w {
-                            return false;
-                        }
-                        let r_ptr = Arc::as_ptr(shadow) as usize;
-                        written.iter().any(|&(w_ptr, a, b)| (w_ptr == 0 || w_ptr != r_ptr) && a < hi && b > lo)
                     }
-                    _ => false,
-                })
-            };
-            if hit {
-                STATS[11].fetch_add(1, Ordering::Relaxed);
-                return Some(idx);
+                    if !shadow_hit {
+                        return false;
+                    }
+                    let (check_lo, check_hi) = if shadow.carded() {
+                        let start = r_start as usize;
+                        let rel_lo = lo.saturating_sub(start) / PIECE * PIECE;
+                        let rel_hi = hi.saturating_sub(start).next_multiple_of(PIECE);
+                        (start.saturating_add(rel_lo), start.saturating_add(rel_hi))
+                    } else {
+                        (lo, hi)
+                    };
+                    if !splice
+                        || shadow.in_place()
+                        || shadow.writes_pending_in(lo, hi)
+                        || all_written_ranges
+                            .iter()
+                            .any(|&(ptr, a, b)| ptr == r_ptr && a < check_hi && b > check_lo)
+                    {
+                        return true;
+                    }
+                    *spliced_any = true;
+                    false
+                };
+                let coming_hit = def.coming_bundle.as_ref().is_some_and(|(_, cb)| {
+                    cb.spans
+                        .iter()
+                        .any(|(shadow, from, to, _)| must_cut_span(shadow, *from, *to, &mut spliced_any))
+                });
+                let hit = coming_hit
+                    || if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
+                        let (sb_min, sb_max) = summary.span_bounds;
+                        sb_max > min_w
+                            && sb_min < max_w
+                            && summary
+                                .spans
+                                .iter()
+                                .any(|(shadow, from, to, ..)| must_cut_span(shadow, *from, *to, &mut spliced_any))
+                    } else {
+                        def.copies.iter().any(|step| match step {
+                            Step::Refresh(shadow, at, len) if *len > 0 => {
+                                must_cut_span(shadow, *at, at.saturating_add(*len), &mut spliced_any)
+                            }
+                            _ => false,
+                        })
+                    };
+                if hit {
+                    return true;
+                }
             }
-        }
-        // Record this list's writes for subsequent lists, coalescing
-        // overlapping ranges of the same writer to keep `written` compact.
-        let mut push_w = |w_ptr: usize, lo: usize, hi: usize| {
-            if lo >= hi {
-                return;
-            }
-            min_w = min_w.min(lo);
-            max_w = max_w.max(hi);
-            for entry in &mut written {
-                if entry.0 == w_ptr && entry.1 <= hi && lo <= entry.2 {
-                    entry.1 = entry.1.min(lo);
-                    entry.2 = entry.2.max(hi);
+            // Record this list's writes for subsequent lists, coalescing
+            // overlapping ranges of the same writer to keep `written` compact.
+            let mut push_w = |w_ptr: usize, lo: usize, hi: usize| {
+                if lo >= hi {
                     return;
                 }
-            }
-            written.push((w_ptr, lo, hi));
-        };
-        for &(at, _, bytes) in &def.writes {
-            if bytes > 0 {
-                push_w(0, at, at.saturating_add(bytes));
-            }
-        }
-        for &(_, at, [row, rows, pitch]) in &def.backs {
-            let len = rows.saturating_sub(1) * pitch + row;
-            if len > 0 {
-                push_w(0, at, at.saturating_add(len));
-            }
-        }
-        for tb in &def.texture_backs {
-            let (lo, hi) = tb.range();
-            push_w(0, lo, hi);
-        }
-        if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
-            for &(w_ptr, lo, hi) in &summary.gpu_write_ranges {
-                push_w(w_ptr, lo, hi);
-            }
-            for &(lo, hi) in &summary.placed_write_ranges {
-                push_w(0, lo, hi);
-            }
-        } else {
-            for step in &def.copies {
-                match step {
-                    Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) if *len > 0 => {
-                        let (s_start, s_len) = shadow.span();
-                        let lo = (*at).max(s_start as usize);
-                        let hi = at.saturating_add(*len).min((s_start + s_len) as usize);
-                        push_w(Arc::as_ptr(shadow) as usize, lo, hi);
+                min_w = min_w.min(lo);
+                max_w = max_w.max(hi);
+                for entry in &mut written {
+                    if entry.0 == w_ptr && entry.1 <= hi && lo <= entry.2 {
+                        entry.1 = entry.1.min(lo);
+                        entry.2 = entry.2.max(hi);
+                        return;
                     }
-                    Step::Placed(p) if p.len > 0 => {
-                        push_w(0, p.dst, p.dst.saturating_add(p.len));
-                    }
-                    _ => {}
+                }
+                written.push((w_ptr, lo, hi));
+            };
+            for &(at, _, bytes) in &def.writes {
+                if bytes > 0 {
+                    push_w(0, at, at.saturating_add(bytes));
                 }
             }
+            for &(_, at, [row, rows, pitch]) in &def.backs {
+                let len = rows.saturating_sub(1) * pitch + row;
+                if len > 0 {
+                    push_w(0, at, at.saturating_add(len));
+                }
+            }
+            for tb in &def.texture_backs {
+                let (lo, hi) = tb.range();
+                push_w(0, lo, hi);
+            }
+            if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
+                if splice && !summary.gpu_write_ranges.is_empty() {
+                    // Check `shadow.in_place()` so an `in_place` writer forces
+                    // `w_ptr == 0` -> fallback cut (matching `plan_mid_cross`).
+                    for step in &def.copies {
+                        if let Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) = step
+                            && *len > 0
+                        {
+                            let (s_start, s_len) = shadow.span();
+                            let lo = (*at).max(s_start as usize);
+                            let hi = at.saturating_add(*len).min((s_start + s_len) as usize);
+                            let w_ptr = if shadow.in_place() { 0 } else { Arc::as_ptr(shadow) as usize };
+                            push_w(w_ptr, lo, hi);
+                        }
+                    }
+                } else {
+                    for &(w_ptr, lo, hi) in &summary.gpu_write_ranges {
+                        push_w(w_ptr, lo, hi);
+                    }
+                }
+                for &(lo, hi) in &summary.placed_write_ranges {
+                    push_w(0, lo, hi);
+                }
+            } else {
+                for step in &def.copies {
+                    match step {
+                        Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) if *len > 0 => {
+                            let (s_start, s_len) = shadow.span();
+                            let lo = (*at).max(s_start as usize);
+                            let hi = at.saturating_add(*len).min((s_start + s_len) as usize);
+                            let w_ptr = if splice && shadow.in_place() {
+                                0
+                            } else {
+                                Arc::as_ptr(shadow) as usize
+                            };
+                            push_w(w_ptr, lo, hi);
+                        }
+                        Step::Placed(p) if p.len > 0 => {
+                            push_w(0, p.dst, p.dst.saturating_add(p.len));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        });
+        if cut_here {
+            STATS[11].fetch_add(1, Ordering::Relaxed);
+            return Some(idx);
         }
     }
+    if spliced_any {
+        STATS[15].fetch_add(1, Ordering::Relaxed);
+    }
     None
+}
+
+/// Plans mid-submission cross-shadow GPU copy batches `(before_run_idx, ops)`
+/// for intra-submission RAW hazards left unsliced by [`cut_for_intra_raw`] or
+/// joined across `join_cross_raw` by `flight::joinable`.
+///
+/// Returned entries are strictly sorted in ascending `before_run_idx` order;
+/// callers splice them into `lists` in reverse (descending) order so earlier
+/// `firsts` indices stay valid.
+pub(super) fn plan_mid_cross(runs: &[&HostList]) -> Vec<(usize, Vec<CrossOp>)> {
+    if !on() || !splice_on() || runs.len() < 2 {
+        return Vec::new();
+    }
+    plan_mid_cross_items(runs)
+}
+
+#[cfg(test)]
+fn plan_mid_cross_defs(defs: &[&Deferred]) -> Vec<(usize, Vec<CrossOp>)> {
+    plan_mid_cross_items(defs)
+}
+
+fn plan_mid_cross_items<T: DeferredItem>(items: &[T]) -> Vec<(usize, Vec<CrossOp>)> {
+    if items.len() < 2 {
+        return Vec::new();
+    }
+    let mut writer_shadows: Vec<Arc<Shadow>> = Vec::new();
+    let mut writer_map: std::collections::HashMap<usize, usize, std::hash::BuildHasherDefault<AddressHash>> =
+        std::collections::HashMap::with_capacity_and_hasher(16, Default::default());
+    let mut events: Vec<(WriteEvent<usize>, usize, usize)> = Vec::new();
+    let mut latest: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
+    let mut dirty_events = false;
+    // `(r_ptr, w_ptr, lo, hi)` spans already copied by an earlier `mid_cross`
+    // batch with no intervening write to `[lo, hi)`.
+    let mut synced: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut out: Vec<(usize, Vec<CrossOp>)> = Vec::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        item.with_deferred(|def| {
+            if idx > 0 && !events.is_empty() {
+                if dirty_events {
+                    latest = resolve_latest_writers(&events);
+                    dirty_events = false;
+                }
+                if !latest.is_empty() {
+                    let latest_min = latest[0].0;
+                    let latest_max = latest[latest.len() - 1].1;
+                    let mut ops: Vec<CrossOp> = Vec::new();
+                    let mut check_reader = |reader: &Arc<Shadow>, r_from: usize, r_to: usize| {
+                        if r_from >= r_to || r_to <= latest_min || r_from >= latest_max || reader.in_place() {
+                            return;
+                        }
+                        let p = latest.partition_point(|s| s.1 <= r_from);
+                        if p == latest.len() || latest[p].0 >= r_to {
+                            return;
+                        }
+                        let r_ptr = Arc::as_ptr(reader) as usize;
+                        if latest[p].2 == r_ptr && (p + 1 == latest.len() || latest[p + 1].0 >= r_to) {
+                            return;
+                        }
+                        let (r_start, r_size) = reader.span();
+                        let from = r_from.max(r_start as usize);
+                        let to = r_to.min((r_start + r_size) as usize);
+                        if from >= to || to <= latest_min || from >= latest_max {
+                            return;
+                        }
+                        for (writer_opt, lo, hi) in query_latest_writers(&latest[p..], r_ptr, from, to) {
+                            let Some(&w_idx) = writer_opt else {
+                                continue;
+                            };
+                            let writer = &writer_shadows[w_idx];
+                            if writer.in_place() {
+                                continue;
+                            }
+                            let (w_start, w_size) = writer.span();
+                            let lo = lo.max(w_start as usize);
+                            let hi = hi.min((w_start + w_size) as usize);
+                            if lo >= hi {
+                                continue;
+                            }
+                            let w_ptr = Arc::as_ptr(writer) as usize;
+                            if synced
+                                .iter()
+                                .any(|&(sr, sw, sa, sb)| sr == r_ptr && sw == w_ptr && sa <= lo && hi <= sb)
+                            {
+                                continue;
+                            }
+                            // Coalesce overlapping/adjacent ops for the same `(reader, writer)`.
+                            if let Some(prev) = ops.iter_mut().find(|op| {
+                                Arc::ptr_eq(&op.reader, reader)
+                                    && Arc::ptr_eq(&op.writer, writer)
+                                    && op.lo <= hi
+                                    && lo <= op.hi
+                            }) {
+                                prev.lo = prev.lo.min(lo);
+                                prev.hi = prev.hi.max(hi);
+                            } else {
+                                ops.push(CrossOp {
+                                    reader: reader.clone(),
+                                    writer: writer.clone(),
+                                    lo,
+                                    hi,
+                                });
+                            }
+                        }
+                    };
+                    if let Some((_, cb)) = &def.coming_bundle {
+                        for (shadow, from, to, _) in &cb.spans {
+                            check_reader(shadow, *from, *to);
+                        }
+                    }
+                    if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
+                        let (sb_min, sb_max) = summary.span_bounds;
+                        if sb_max > latest_min && sb_min < latest_max {
+                            for (shadow, from, to, ..) in &summary.spans {
+                                check_reader(shadow, *from, *to);
+                            }
+                        }
+                    } else {
+                        for step in &def.copies {
+                            if let Step::Refresh(shadow, at, len) = step
+                                && *len > 0
+                            {
+                                check_reader(shadow, *at, at.saturating_add(*len));
+                            }
+                        }
+                    }
+                    if !ops.is_empty() {
+                        for op in &ops {
+                            let r_ptr = Arc::as_ptr(&op.reader) as usize;
+                            let w_ptr = Arc::as_ptr(&op.writer) as usize;
+                            synced.push((r_ptr, w_ptr, op.lo, op.hi));
+                        }
+                        out.push((idx, ops));
+                    }
+                }
+            }
+            // Record this list's GPU writes for subsequent lists and invalidate any
+            // cached `synced` ranges that overlap them.
+            let mut record_write = |shadow: &Arc<Shadow>, at: usize, len: usize| {
+                if len == 0 || shadow.in_place() {
+                    return;
+                }
+                let (s_start, s_len) = shadow.span();
+                let lo = at.max(s_start as usize);
+                let hi = at.saturating_add(len).min((s_start + s_len) as usize);
+                if lo >= hi {
+                    return;
+                }
+                let ptr = Arc::as_ptr(shadow) as usize;
+                let w_idx = *writer_map.entry(ptr).or_insert_with(|| {
+                    let i = writer_shadows.len();
+                    writer_shadows.push(shadow.clone());
+                    i
+                });
+                events.push((WriteEvent::Back(ptr, w_idx), lo, hi));
+                dirty_events = true;
+                if !synced.is_empty() {
+                    synced.retain(|&(_, _, sa, sb)| sb <= lo || sa >= hi);
+                }
+            };
+            if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
+                if !summary.gpu_write_ranges.is_empty() {
+                    for step in &def.copies {
+                        if let Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) = step {
+                            record_write(shadow, *at, *len);
+                        }
+                    }
+                }
+            } else {
+                for step in &def.copies {
+                    if let Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) = step {
+                        record_write(shadow, *at, *len);
+                    }
+                }
+            }
+        });
+    }
+    if !out.is_empty() {
+        STATS[16].fetch_add(out.len() as u64, Ordering::Relaxed);
+    }
+    out
 }
 
 /// Checks whether a single submitted batch still contains cross-list or
@@ -1637,6 +1947,7 @@ pub(super) fn collect_noncarded_reads(
     declared: &[Declared],
     picked_written: &[(Arc<Shadow>, usize, usize)],
     ops: &[CrossOp],
+    mid_ops: &[(usize, Vec<CrossOp>)],
     uploads: &[PreUpload],
 ) -> Arc<Vec<(usize, usize, usize, bool)>> {
     if !on() {
@@ -1650,7 +1961,11 @@ pub(super) fn collect_noncarded_reads(
     thread_local! {
         static SPAN_TO_OUT_TLS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let has_extras = !declared.is_empty() || !picked_written.is_empty() || !ops.is_empty() || !uploads.is_empty();
+    let has_extras = !declared.is_empty()
+        || !picked_written.is_empty()
+        || !ops.is_empty()
+        || !mid_ops.is_empty()
+        || !uploads.is_empty();
     let mut span_to_out = if has_extras {
         let mut v = SPAN_TO_OUT_TLS.with_borrow_mut(std::mem::take);
         v.clear();
@@ -1715,6 +2030,12 @@ pub(super) fn collect_noncarded_reads(
         for op in ops {
             add_extra(&op.reader, op.lo, op.hi, true);
             add_extra(&op.writer, op.lo, op.hi, false);
+        }
+        for (_, mops) in mid_ops {
+            for op in mops {
+                add_extra(&op.reader, op.lo, op.hi, true);
+                add_extra(&op.writer, op.lo, op.hi, false);
+            }
         }
         for u in uploads {
             for (dst, runs) in &u.items {
@@ -2678,14 +2999,38 @@ pub(super) fn record_into(
                             D3D12_BARRIER_ACCESS_COPY_SOURCE,
                         ));
                     }
+                    // Also emit WAR barriers on unique readers so mid-submission
+                    // `mid_cross` copies never overwrite a buffer while an earlier
+                    // list in the same ExecuteCommandLists is still reading it
+                    // (`ACCESS_COMMON` is required with non-`SYNC_NONE` `SyncBefore`).
+                    if !overflow {
+                        for op in ops {
+                            let raw = op.reader.buffer.as_raw() as usize;
+                            if seen_w.contains(&raw) {
+                                continue;
+                            }
+                            if seen_w.len() >= MAX_WRITER_BARRIERS {
+                                overflow = true;
+                                break;
+                            }
+                            seen_w.push(raw);
+                            w_bars.push(place::borrowed_buf_barrier(
+                                &op.reader.buffer,
+                                place::BUF_SYNC_ALL,
+                                D3D12_BARRIER_SYNC_COPY,
+                                D3D12_BARRIER_ACCESS_COMMON,
+                                D3D12_BARRIER_ACCESS_COPY_DEST,
+                            ));
+                        }
+                    }
                     if !overflow && !w_bars.is_empty() {
                         place::emit_buf_barriers(list7, &w_bars);
                     } else {
                         let g = [D3D12_GLOBAL_BARRIER {
-                            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                            SyncBefore: place::BUF_SYNC_ALL,
                             SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
                         }];
                         crate::barstat::enhanced(1, 0, 0);
                         list7.Barrier(&[D3D12_BARRIER_GROUP {
@@ -3138,14 +3483,14 @@ pub(super) fn give_back(work: CrossWork) {
 }
 
 pub(super) fn log(frames: f64) {
-    let s: [u64; 15] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
+    let s: [u64; 17] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
     if s.iter().all(|&n| n == 0) {
         return;
     }
     tracing::info!(
         "cross-shadow GPU syncs per frame (VICTORY_CROSS_SHADOW_SYNC=1): {:.2} ops ({:.1} KB total, {:.1} KB pre-up, BAR {} MB) in {:.2} submissions; \
          {:.2} fallback waits ({:.2} other), {:.2} non-carded fence waits, {:.2} pre-uploads, {:.2} reader rehashes, \
-         {:.2} join_cross_raw, {:.2} intra_cuts, {:.2} intra_part_raw, {:.2} same_list_raw ({:.2} synced, {:.1} KB)",
+         {:.2} join_cross_raw, {:.2} intra_cuts ({:.2} spliced, {:.2} mid_batches), {:.2} intra_part_raw, {:.2} same_list_raw ({:.2} synced, {:.1} KB)",
         s[0] as f64 / frames,
         s[1] as f64 / 1024.0 / frames,
         s[14] as f64 / 1024.0 / frames,
@@ -3158,6 +3503,8 @@ pub(super) fn log(frames: f64) {
         s[5] as f64 / frames,
         s[8] as f64 / frames,
         s[11] as f64 / frames,
+        s[15] as f64 / frames,
+        s[16] as f64 / frames,
         s[9] as f64 / frames,
         s[10] as f64 / frames,
         s[12] as f64 / frames,

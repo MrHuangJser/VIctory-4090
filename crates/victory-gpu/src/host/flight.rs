@@ -42,6 +42,8 @@ pub(super) struct Sent {
     pub(super) own: Option<card_steps::Taken>,
     /// Cross-shadow GPU-to-GPU synchronisation work owned until landing.
     pub(super) cross: Option<cross::CrossWork>,
+    /// Mid-submission spliced cross-shadow GPU copies owned until landing.
+    pub(super) mid_cross: Vec<cross::CrossWork>,
     /// Pooled prelude command lists recorded off-line by `victory-send`, owned
     /// until this flight's GPU fence completes and recycled into [`PRELUDES`].
     pub(super) preludes: Option<PreludeWork>,
@@ -814,6 +816,9 @@ pub(super) struct Handoff {
     pub(super) cross_uploads: Vec<cross::PreUpload>,
     /// Ownership slot populated by `victory-send` when recording `cross_ops`.
     pub(super) cross_slot: Option<cross::CrossSlot>,
+    /// Mid-submission spliced cross-shadow batches `(before_run_idx, ops, slot)`
+    /// recorded by `victory-send` and inserted before `h.firsts[before_run_idx]`.
+    pub(super) mid_cross: Vec<(usize, Vec<cross::CrossOp>, cross::CrossSlot)>,
     pub(super) take: Option<CardTake>,
     pub(super) flown: bool,
     pub(super) heaps: crate::descriptor::SyncedHeaps,
@@ -979,6 +984,7 @@ pub(crate) fn publish_present(run: impl FnOnce() + Send + 'static) {
             back: Vec::new(),
             own: None,
             cross: None,
+            mid_cross: Vec::new(),
             preludes: None,
             noncarded_reads: cross::empty_noncarded_reads(),
             back_copy_ranges: Vec::new(),
@@ -1232,6 +1238,8 @@ pub(super) struct Flight {
     pub(super) own: Option<card_steps::Taken>,
     /// Cross-shadow GPU-to-GPU synchronisation work owned until landing.
     pub(super) cross: Option<cross::CrossWork>,
+    /// Mid-submission spliced cross-shadow GPU copies owned until landing.
+    pub(super) mid_cross: Vec<cross::CrossWork>,
     /// Pooled preludes recorded off-line by `victory-send`, owned until landing.
     pub(super) preludes: Option<PreludeWork>,
     /// Single-sided (non-carded) host buffers read or written on the GPU by
@@ -1884,6 +1892,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
     if (!decl.is_empty() || !other_joined.is_empty()) && cross::on() {
+        let splice = cross::splice_on();
         let (mut decl_min, mut decl_max) = (usize::MAX, 0usize);
         for (_, ranges) in &decl {
             for &(a, b) in ranges {
@@ -1891,7 +1900,38 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
                 decl_max = decl_max.max(b);
             }
         }
+        // Pre-collect GPU-written `(ptr, lo, hi)` ranges in `next` BEFORE
+        // iterating `next` with `list.deferred()` held (locking one list at a
+        // time avoids self-deadlock, and 64 KiB-aligned range checking avoids
+        // falsely blocking joins on disjoint sub-allocations of shared heaps).
+        let mut next_written_ranges: Vec<(usize, usize, usize)> = Vec::new();
+        if splice && !decl.is_empty() {
+            for l in next {
+                let d = l.deferred();
+                if let Some(s) = d.summary.as_ref().filter(|s| s.copies_len == d.copies.len()) {
+                    for &(w_ptr, lo, hi) in &s.gpu_write_ranges {
+                        if w_ptr != 0 && lo < hi {
+                            next_written_ranges.push((w_ptr, lo, hi));
+                        }
+                    }
+                } else {
+                    for step in &d.copies {
+                        if let Step::GpuWrite(sh, at, len) | Step::GpuWriteResident(sh, at, len) = step
+                            && *len > 0
+                        {
+                            let (s_start, s_len) = sh.span();
+                            let lo = (*at).max(s_start as usize);
+                            let hi = at.saturating_add(*len).min((s_start + s_len) as usize);
+                            if lo < hi {
+                                next_written_ranges.push((std::sync::Arc::as_ptr(sh) as usize, lo, hi));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let cross_conflict = |reader: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize| -> bool {
+            const PIECE: usize = 64 << 10;
             let (r_start, r_size) = reader.span();
             let lo = from.max(r_start as usize);
             let hi = to.min((r_start + r_size) as usize);
@@ -1902,9 +1942,39 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
                 return true;
             }
             if lo < decl_max && hi > decl_min {
+                let mut shadow_hit = false;
+                let mut writer_in_place = false;
                 for (writer, ranges) in &decl {
                     if !std::sync::Arc::ptr_eq(writer, reader)
                         && ranges.iter().any(|&(a, b)| a < hi && b > lo)
+                    {
+                        shadow_hit = true;
+                        if writer.in_place() {
+                            writer_in_place = true;
+                        }
+                    }
+                }
+                if shadow_hit {
+                    let (check_lo, check_hi) = if reader.carded() {
+                        let start = r_start as usize;
+                        let rel_lo = lo.saturating_sub(start) / PIECE * PIECE;
+                        let rel_hi = hi.saturating_sub(start).next_multiple_of(PIECE);
+                        (start.saturating_add(rel_lo), start.saturating_add(rel_hi))
+                    } else {
+                        (lo, hi)
+                    };
+                    let r_ptr = std::sync::Arc::as_ptr(reader) as usize;
+                    if !splice
+                        || writer_in_place
+                        || reader.in_place()
+                        || reader.writes_pending_in(lo, hi)
+                        || decl.iter().any(|(w, ranges)| {
+                            std::sync::Arc::ptr_eq(w, reader)
+                                && ranges.iter().any(|&(a, b)| a < check_hi && b > check_lo)
+                        })
+                        || next_written_ranges
+                            .iter()
+                            .any(|&(ptr, a, b)| ptr == r_ptr && a < check_hi && b > check_lo)
                     {
                         return true;
                     }

@@ -3757,6 +3757,57 @@ fn cold_ww_splits_partial_spans_breaks_ahead_gap_and_publishes_all_cold_ahead() 
     unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
 }
 
+#[test]
+fn cold_ww_skipped_non_promotable_blocks_enter_cooldown_and_never_starve_higher_blocks() {
+    let _one = crate::watch::one_view_test();
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+    if !cold_ww_guard_on() {
+        return;
+    }
+    const BLOCKS: usize = 3;
+    const BYTES: usize = BLOCKS * PAGE;
+    // Reserve 3 blocks (192 KiB) with MEM_WRITE_WATCH; commit only 4 KiB of block 0
+    // (partial 4 KiB edge!) and commit all of blocks 1..3.
+    // SAFETY: private MEM_WRITE_WATCH reservation freed before returning.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    // SAFETY: committing 4 KiB of block 0 and all 128 KiB of blocks 1..3 inside our reservation.
+    assert!(!unsafe { VirtualAlloc(base as *const _, KERNEL_PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+    assert!(!unsafe { VirtualAlloc((base + PAGE) as *const _, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+
+    let first = base / PAGE;
+    for b in first..(first + BLOCKS) {
+        cold_ww_reset_streak_and_cooldown(b);
+    }
+
+    ask_once(&[(base, base + BYTES)]);
+    for _ in 0..COLD_STREAK {
+        ask_once(&[(base, base + BYTES)]);
+    }
+    ask_once_end();
+
+    assert!(
+        !COLD_WW_PROTECTED.has_acquire(first),
+        "partially-committed block 0 must not be marked COLD_WW_PROTECTED"
+    );
+    assert!(
+        cold_ww_in_cooldown(first, cold_ww_cur_frame()),
+        "skipped partial block 0 must enter cooldown so it cannot starve higher blocks"
+    );
+    assert!(
+        COLD_WW_PROTECTED.all(first + 1, first + BLOCKS),
+        "higher-VA committed blocks 1..3 must still promote cleanly"
+    );
+
+    title_memory_freed(base, BYTES);
+    // SAFETY: releasing our own VirtualAlloc reservation.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
 /// Pre-screen micro-benchmark for Wave 18 Step 2A (`COLD_WW_PROTECTED`):
 /// models the `PID 30636` `wcdemand` workload (128 MiB `MEM_WRITE_WATCH` region:
 /// 124 MiB cold + 4 MiB hot, 64 spans/ask) comparing `ask_once` without vs with

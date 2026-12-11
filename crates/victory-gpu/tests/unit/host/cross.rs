@@ -594,3 +594,193 @@ fn perf_screen_wave15_r2_async_cross_copy_overlap() {
     );
     assert!(om < bm, "async cross copy must overlap submit work faster than sync");
 }
+
+#[test]
+fn mid_cross_splice_plans_multi_boundary_dedups_and_falls_back_on_written_reader() {
+    let base = 0x2_0000_0000usize;
+    let len = 256 << 10;
+    let mut buf_w = vec![0u8; len];
+    let mut buf_r = vec![0u8; len];
+    let writer = Shadow::unbacked(base as u64, buf_w.as_mut_ptr(), len as u64, true);
+    let reader = Shadow::unbacked(base as u64, buf_r.as_mut_ptr(), len as u64, false);
+
+    // 1. L0 writes `writer[0..64K]`; L1 reads `reader[0..64K]`; L2 re-reads `reader[0..64K]`
+    //    (must dedup!); L3 writes `writer[0..64K]` again (invalidates cache); L4 reads `reader[0..64K]`
+    //    (must emit a second mid_cross before L4!).
+    let mut l0 = Deferred::default();
+    l0.copies.push(Step::GpuWrite(writer.clone(), base, 64 << 10));
+    l0.build_summary();
+
+    let mut l1 = Deferred::default();
+    l1.copies.push(Step::Refresh(reader.clone(), base, 64 << 10));
+    l1.build_summary();
+
+    let mut l2 = Deferred::default();
+    l2.copies.push(Step::Refresh(reader.clone(), base, 64 << 10));
+    l2.build_summary();
+
+    let mut l3 = Deferred::default();
+    l3.copies.push(Step::GpuWriteResident(writer.clone(), base, 64 << 10));
+    l3.build_summary();
+
+    let mut l4 = Deferred::default();
+    l4.copies.push(Step::Refresh(reader.clone(), base, 64 << 10));
+    l4.build_summary();
+
+    let defs = [&l0, &l1, &l2, &l3, &l4];
+    // With splice OFF, cuts at index 1; with splice ON, returns None (no split).
+    assert_eq!(cut_for_intra_raw_defs(&defs, false), Some(1));
+    assert_eq!(cut_for_intra_raw_defs(&defs, true), None);
+
+    let plan = plan_mid_cross_defs(&defs);
+    assert_eq!(plan.len(), 2, "must plan mid_cross before L1 and L4 (deduping L2)");
+    assert_eq!(plan[0].0, 1);
+    assert_eq!(plan[0].1.len(), 1);
+    assert!(Arc::ptr_eq(&plan[0].1[0].writer, &writer));
+    assert!(Arc::ptr_eq(&plan[0].1[0].reader, &reader));
+    assert_eq!((plan[0].1[0].lo, plan[0].1[0].hi), (base, base + (64 << 10)));
+    assert_eq!(plan[1].0, 4);
+    assert_eq!(plan[1].1.len(), 1);
+    assert_eq!((plan[1].1[0].lo, plan[1].1[0].hi), (base, base + (64 << 10)));
+
+    // 2. Fallback soundness: if `reader` ALSO has a `Step::GpuWrite` anywhere in the
+    //    submission, `cut_for_intra_raw_defs` MUST still return `Some(1)` even with splice ON.
+    let mut l2_writes_reader = Deferred::default();
+    l2_writes_reader.copies.push(Step::GpuWrite(reader.clone(), base, 64 << 10));
+    l2_writes_reader.build_summary();
+    assert_eq!(cut_for_intra_raw_defs(&[&l0, &l1, &l2_writes_reader], true), Some(1));
+
+    // 3. Fallback soundness: non-shadow `def.writes` overlapping `reader` MUST still cut.
+    let mut l0_nonshadow = Deferred::default();
+    l0_nonshadow.writes.push((base, crate::queue::Written::Value(0), 64 << 10));
+    assert_eq!(cut_for_intra_raw_defs(&[&l0_nonshadow, &l1], true), Some(1));
+}
+
+#[test]
+fn mid_cross_descending_splice_keeps_lists_firsts_and_check_cut_aligned() {
+    // 4 runs: run 0 at [0], run 1 at [1..3], run 2 at [3], run 3 at [4], plus `card_check` at [5].
+    let mut lists = vec!["r0", "r1a", "r1b", "r2", "r3", "card_check"];
+    let mut firsts = vec![0usize, 1, 3, 4];
+    let mut check_cut = Some(5usize);
+
+    // Splice mid_cross before run 1 and run 3 (in descending order, matching `prepare_published`).
+    for (before_run_idx, tag) in [(1usize, "mid_before_r1"), (3usize, "mid_before_r3")].into_iter().rev() {
+        let pos = firsts[before_run_idx];
+        lists.insert(pos, tag);
+        for f in &mut firsts[before_run_idx..] {
+            *f += 1;
+        }
+        if let Some(c) = &mut check_cut
+            && *c >= pos
+        {
+            *c += 1;
+        }
+    }
+    // Then prepend index-0 `cross_copy` and `card_sync`.
+    for tag in ["cross_copy", "card_sync"] {
+        lists.insert(0, tag);
+        firsts.iter_mut().for_each(|f| *f += 1);
+        if let Some(c) = &mut check_cut {
+            *c += 1;
+        }
+    }
+
+    assert_eq!(
+        lists,
+        vec![
+            "card_sync",
+            "cross_copy",
+            "r0",
+            "mid_before_r1",
+            "r1a",
+            "r1b",
+            "r2",
+            "mid_before_r3",
+            "r3",
+            "card_check",
+        ]
+    );
+    assert_eq!(firsts, vec![2, 4, 6, 8]);
+    assert_eq!(lists[firsts[0]], "r0");
+    assert_eq!(lists[firsts[1]], "r1a");
+    assert_eq!(lists[firsts[2]], "r2");
+    assert_eq!(lists[firsts[3]], "r3");
+    assert_eq!(check_cut, Some(9));
+    assert_eq!(lists[check_cut.unwrap()], "card_check");
+}
+
+#[test]
+fn enhanced_cross_reader_war_and_overflow_barriers_record_and_close_ok() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !place::enhanced_barriers(host) {
+        return;
+    }
+    let Some((allocator, list)) = host.make_prelude() else {
+        return;
+    };
+    let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+        return;
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: 4096,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut writer: Option<ID3D12Resource> = None;
+    let mut reader: Option<ID3D12Resource> = None;
+    // SAFETY: valid D3D12 device and buffer descriptors.
+    unsafe {
+        host.device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut writer)
+            .expect("create writer buffer");
+        host.device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut reader)
+            .expect("create reader buffer");
+        let writer = writer.unwrap();
+        let reader = reader.unwrap();
+        allocator.Reset().expect("reset allocator");
+        list.Reset(&allocator, None).expect("reset list");
+        let bars = [
+            place::borrowed_buf_barrier(
+                &writer,
+                D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            ),
+            place::borrowed_buf_barrier(
+                &reader,
+                place::BUF_SYNC_ALL,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_COMMON,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+            ),
+        ];
+        place::emit_buf_barriers(&list7, &bars);
+        let g = [D3D12_GLOBAL_BARRIER {
+            SyncBefore: place::BUF_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        }];
+        list7.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr() },
+        }]);
+        list.Close().expect("enhanced cross barriers must record and Close() without E_INVALIDARG");
+    }
+}

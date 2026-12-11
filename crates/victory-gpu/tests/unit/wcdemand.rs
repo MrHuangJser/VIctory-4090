@@ -159,7 +159,7 @@ fn cold_ww_interoperates_with_4kib_alloc_decommit_and_mixed_block_fault() {
     // SAFETY: committing block 1 inside our own WC reservation.
     assert!(!unsafe { VirtualAlloc(b1 as *const _, BLOCK64, MEM_COMMIT, PAGE_READWRITE) }.is_null());
     crate::watch::ask_once(&[(b1, b1 + BLOCK64)]);
-    for _ in 0..64 {
+    for _ in 0..usize::from(crate::watch::COLD_STREAK) {
         crate::watch::ask_once(&[(b1, b1 + BLOCK64)]);
     }
     crate::watch::ask_once_end();
@@ -198,6 +198,71 @@ fn cold_ww_interoperates_with_4kib_alloc_decommit_and_mixed_block_fault() {
     freeing(fake_alloc, base);
     freeing(fake_alloc, base + BLOCK64 / 2);
     freeing(fake_alloc, b1 + BLOCK64 / 2);
+    crate::watch::title_memory_freed(base, SIZE);
+    reset_state();
+    // SAFETY: our private test allocation.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
+#[test]
+fn cold_ww_promotes_whole_wc_reserve_blocks_and_reopens_on_read_or_alloc() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = crate::watch::one_view_test();
+    reset_state();
+
+    if !crate::watch::cold_ww_guard_on() {
+        return;
+    }
+
+    const BLOCK64: usize = crate::watch::PAGE;
+    const RESERVE_BLOCKS: usize = 16; // >= 1 MiB threshold for direct MEM_RESERVE promotion
+    const SIZE: usize = (1 + RESERVE_BLOCKS) * BLOCK64;
+    // SAFETY: private MEM_WRITE_WATCH reservation freed before returning.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+
+    let fake_alloc = 0xCAFE_BEEFusize;
+    ALLOCATOR.store(fake_alloc, Relaxed);
+    reserved(base, SIZE, PAGE_READWRITE);
+    assert!(is_wc_range(base, base + SIZE));
+
+    let query_state = |at: usize| -> u32 {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our own reservation.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        assert_ne!(n, 0);
+        info.State
+    };
+
+    // Keep blocks 1..17 completely MEM_RESERVE; run COLD_STREAK clean ask_once rounds across the full reservation.
+    crate::watch::ask_once(&[(base, base + SIZE)]);
+    for _ in 0..usize::from(crate::watch::COLD_STREAK) {
+        crate::watch::ask_once(&[(base, base + SIZE)]);
+    }
+    crate::watch::ask_once_end();
+
+    // Whole-64 KiB MEM_RESERVE blocks must stay MEM_RESERVE (zero commit/VP!) while promoted.
+    let b1 = base + BLOCK64;
+    let b2 = base + 2 * BLOCK64;
+    assert_eq!(query_state(b1), MEM_RESERVE, "promoted WC reserve block 1 must stay MEM_RESERVE");
+    assert_eq!(query_state(b2), MEM_RESERVE, "promoted WC reserve block 2 must stay MEM_RESERVE");
+
+    // A READ fault (what == 0) into promoted MEM_RESERVE block 1 must clear COLD_WW_PROTECTED
+    // via `open_cold_ww_range` BEFORE committing the 4 KiB page cleanly as zero.
+    // SAFETY: inside our WC reservation; VEH clears COLD_WW_PROTECTED and commits page.
+    let v = unsafe { (b1 as *const u32).read_volatile() };
+    assert_eq!(v, 0);
+    assert_eq!(query_state(b1), MEM_COMMIT);
+
+    // `wcdemand::allocated` into promoted MEM_RESERVE block 2 must clear COLD_WW_PROTECTED
+    // and commit cleanly so subsequent writes are visible to GetWriteWatch.
+    allocated(fake_alloc, b2, PAGE);
+    assert_eq!(query_state(b2), MEM_COMMIT);
+    // SAFETY: committed above.
+    unsafe { (b2 as *mut u32).write_volatile(0x1357_2468) };
+    assert_eq!(unsafe { (b2 as *const u32).read_volatile() }, 0x1357_2468);
+
+    freeing(fake_alloc, b2);
     crate::watch::title_memory_freed(base, SIZE);
     reset_state();
     // SAFETY: our private test allocation.

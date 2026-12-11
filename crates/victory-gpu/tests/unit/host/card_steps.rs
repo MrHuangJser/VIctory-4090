@@ -395,6 +395,7 @@ fn flight_texture_back_ranges_refuse_stale_shadow_holder() {
         back: vec![(shadow.clone(), vec![(start, start + 4096)])],
         own: None,
         cross: None,
+        mid_cross: Vec::new(),
         preludes: None,
         noncarded_reads: std::sync::Arc::new(Vec::new()),
         back_copy_ranges: Vec::new(),

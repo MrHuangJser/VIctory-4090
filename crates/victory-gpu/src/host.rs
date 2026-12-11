@@ -5394,6 +5394,9 @@ impl Host {
                             if let Some(cross) = flight.cross {
                                 cross::give_back(cross);
                             }
+                            for cross in flight.mid_cross {
+                                cross::give_back(cross);
+                            }
                             if let Some(preludes) = flight.preludes {
                                 give_back_preludes(preludes);
                             }
@@ -5576,6 +5579,9 @@ impl Host {
                         self.card_done(card);
                     }
                     if let Some(cross) = flight.cross {
+                        cross::give_back(cross);
+                    }
+                    for cross in flight.mid_cross {
                         cross::give_back(cross);
                     }
                     if let Some(preludes) = flight.preludes {
@@ -5933,6 +5939,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 cross: sent.cross,
+                mid_cross: sent.mid_cross,
                 preludes: sent.preludes,
                 noncarded_reads: sent.noncarded_reads,
                 back_copy_ranges: sent.back_copy_ranges,
@@ -6028,6 +6035,7 @@ impl Host {
                 back: Vec::new(),
                 own: None,
                 cross: None,
+                mid_cross: Vec::new(),
                 preludes: None,
                 noncarded_reads: cross::empty_noncarded_reads(),
                 back_copy_ranges: Vec::new(),
@@ -6068,6 +6076,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 cross: sent.cross,
+                mid_cross: sent.mid_cross,
                 preludes: sent.preludes,
                 noncarded_reads: sent.noncarded_reads,
                 back_copy_ranges: sent.back_copy_ranges,
@@ -6197,6 +6206,29 @@ impl Host {
                 h.list_tags.push("card_check".to_owned());
                 h.list_seqs.push(card.as_ref().map_or(0, |c| c.check_wbi));
                 h.list_ops.push(None);
+            }
+        }
+        // Splice mid-submission cross-shadow GPU copy lists in descending
+        // `before_run_idx` order so earlier `h.firsts` indices stay valid,
+        // BEFORE index-0 `cross_cl` and `card_sync` shift all indices by +1.
+        for (before_run_idx, ops, slot) in h.mid_cross.drain(..).rev() {
+            if let Some(cl) = cross::record_into(self, &ops, Vec::new(), slot) {
+                let pos = h.firsts[before_run_idx];
+                h.lists.insert(pos, Some(cl));
+                #[cfg(feature = "diagnostics")]
+                if wbi_trace_on() {
+                    h.list_tags.insert(pos, "mid_cross".to_owned());
+                    h.list_seqs.insert(pos, 0);
+                    h.list_ops.insert(pos, None);
+                }
+                for first in &mut h.firsts[before_run_idx..] {
+                    *first += 1;
+                }
+                if let Some(c) = &mut check_cut
+                    && *c >= pos
+                {
+                    *c += 1;
+                }
             }
         }
         if let Some(cl) = cross_cl {
@@ -6506,6 +6538,9 @@ impl Host {
                             self.card_done(card);
                         }
                         if let Some(cross) = flight.cross {
+                            cross::give_back(cross);
+                        }
+                        for cross in flight.mid_cross {
                             cross::give_back(cross);
                         }
                         if let Some(preludes) = flight.preludes {
@@ -7323,11 +7358,60 @@ impl Host {
             }
         }
         let t_xprep = prof_sub.then(std::time::Instant::now);
+        let mid_cross_plan = if cross::on() && cross::splice_on() {
+            cross::plan_mid_cross(runs)
+        } else {
+            Vec::new()
+        };
         let noncarded_reads = if late {
-            cross::collect_noncarded_reads(&batch, &declared, &picked.written, &cross_plan.ops, &cross_plan.uploads)
+            cross::collect_noncarded_reads(
+                &batch,
+                &declared,
+                &picked.written,
+                &cross_plan.ops,
+                &mid_cross_plan,
+                &cross_plan.uploads,
+            )
         } else {
             cross::empty_noncarded_reads()
         };
+        let mut mid_cross_works: Vec<cross::CrossWork> = Vec::new();
+        let mut mid_cross_handoff: Vec<(usize, Vec<cross::CrossOp>, cross::CrossSlot)> = Vec::new();
+        if !mid_cross_plan.is_empty() {
+            if publish {
+                mid_cross_works.reserve(mid_cross_plan.len());
+                mid_cross_handoff.reserve(mid_cross_plan.len());
+                for (before_run_idx, ops) in mid_cross_plan {
+                    if let Some((work, slot)) = cross::prepare(&ops, &[]) {
+                        mid_cross_works.push(work);
+                        mid_cross_handoff.push((before_run_idx, ops, slot));
+                    }
+                }
+            } else {
+                mid_cross_works.reserve(mid_cross_plan.len());
+                for (before_run_idx, ops) in mid_cross_plan.into_iter().rev() {
+                    if let Some((cl, work)) = cross::record(self, &ops, Vec::new()) {
+                        let pos = firsts[before_run_idx];
+                        lists.insert(pos, Some(cl));
+                        #[cfg(feature = "diagnostics")]
+                        if wbi_trace_on() {
+                            list_tags.insert(pos, "mid_cross".to_owned());
+                            list_seqs.insert(pos, 0);
+                            list_ops.insert(pos, None);
+                        }
+                        for first in &mut firsts[before_run_idx..] {
+                            *first += 1;
+                        }
+                        if let Some(c) = &mut check_cut
+                            && *c >= pos
+                        {
+                            *c += 1;
+                        }
+                        mid_cross_works.push(work);
+                    }
+                }
+            }
+        }
         let mut cross_work: Option<cross::CrossWork> = None;
         let mut cross_slot: Option<cross::CrossSlot> = None;
         if cross_plan.has_gpu_work() {
@@ -7407,6 +7491,7 @@ impl Host {
                 cross_ops: cross_plan.ops,
                 cross_uploads: cross_plan.uploads,
                 cross_slot,
+                mid_cross: mid_cross_handoff,
                 take,
                 flown,
                 heaps: heaps_synced,
@@ -7425,6 +7510,7 @@ impl Host {
                 back,
                 own,
                 cross: cross_work,
+                mid_cross: mid_cross_works,
                 preludes: prelude_work,
                 noncarded_reads,
                 back_copy_ranges,
@@ -7581,6 +7667,7 @@ impl Host {
                 back,
                 own,
                 cross: cross_work,
+                mid_cross: mid_cross_works,
                 preludes: prelude_work,
                 noncarded_reads,
                 back_copy_ranges,
@@ -7802,6 +7889,9 @@ impl Host {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         }
         if let Some(work) = cross_work {
+            cross::give_back(work);
+        }
+        for work in mid_cross_works {
             cross::give_back(work);
         }
         batch.give_back();

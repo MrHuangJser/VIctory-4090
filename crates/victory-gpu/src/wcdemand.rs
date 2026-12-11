@@ -105,6 +105,15 @@ fn in_range(at: usize) -> bool {
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
+/// Whether `[start, end)` lies entirely inside the active demand-committed WC
+/// reservation. Used by `watch::promote_cold_ww` to promote whole-64 KiB
+/// `MEM_RESERVE` runs directly into `COLD_WW_PROTECTED` with zero `VirtualProtect`.
+#[inline]
+pub(crate) fn is_wc_range(start: usize, end: usize) -> bool {
+    let base = RANGE[0].load(Relaxed);
+    base != 0 && start >= base && end <= RANGE[1].load(Relaxed)
+}
+
 fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -191,6 +200,10 @@ pub(crate) fn fault(what: usize, at: usize, code: usize) -> bool {
     }
     if what == 1 && crate::watch::handle_cold_ww_fault(at) {
         return true;
+    }
+    if what == 0 {
+        let block = at / crate::watch::PAGE;
+        crate::watch::open_cold_ww_range(block, block + 1, true);
     }
     let page = at & !(PAGE - 1);
     // SAFETY: a page inside the WC heap reservation. No lock is taken: if a

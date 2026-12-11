@@ -3450,6 +3450,32 @@ Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-vis
   - **Pipeline**: `ask_watch`: `13.42 -> 5.23 / 6.21 ms` (**`-7.70 ms / -57%`**); `cpu_submit`: `28.98 -> 20.02 / 20.83 ms` (**`-8.55 ms`**, Sprint `17.10 ms` now GPU-bound); `gpu_gap_behind`: `13.29 -> 4.86 / 7.70 ms`; `VRAM peak = 16.44–16.59 GB`, `RAM Commit = 28.27–28.42 GB`, `0` errors, `0` HWRT remap misses.
 - **Visual QA (2/2 consecutive full-speed runs: `19560` + `9248` = `3,055` unique frames)**: **`0` confirmed defects**.
 
+---
+
+## 2026-12-11 (Wave 18 Full — Step 2A-polish & Step 2B `VICTORY_CROSS_SPLICE`): Record `ask_watch` (`4.56 ms`), Zero `>=50ms` Spikes in CCW/Sprint, & Low-VRAM Cliff Audit
+
+### 1. Root Cause & Fixes (`crates/victory-gpu/src/{watch.rs,wcdemand.rs,host.rs,host/cross.rs,host/flight.rs}`)
+- **Step 2A-polish (`watch.rs`, `wcdemand.rs`)**:
+  - Eliminated promotion starvation on multi-megabyte cold spans and added whole-64 KiB `wcdemand` `MEM_RESERVE` direct promotion with uncapped Dekker handshake.
+  - Initial run (`PID 28688`) exposed promotion churn (`COLD_STREAK = 64`) and `ahead_gap` fragmentation from sub-MiB `MEM_RESERVE` holes (`26.80 FPS`, `gpu_gap_outside 6.34 ms`). Tightened `COLD_STREAK = 240`, capped promotions to `<= 4 MiB/ask` and `<= 16 MiB/frame` via atomic `COLD_WW_FRAME_BUDGET`, and restricted direct `is_wc_reserve` promotion to `>= 16` contiguous blocks (`>= 1 MiB`), completely eliminating the churn.
+- **Step 2B (`VICTORY_CROSS_SPLICE`, default ON via `toggled!`, `host/cross.rs`, `host/flight.rs`, `host.rs`)**:
+  - Splices mid-submission `cross_copy` barriers/copies between disjoint-shadow RAW pairs instead of breaking `ExecuteCommandLists` batches (`join_cross_raw -> 0.00`), preserving `in_place` exclusions and using valid D3D12 Enhanced Barrier `D3D12_BARRIER_ACCESS_COMMON` with `SyncBefore = place::BUF_SYNC_ALL` (verified via real host D3D12 unit test).
+  - Upgraded `all_written_shadows` / `next_written_shadows` / `decl` overlap checks in `cross.rs` (`cut_for_intra_raw_items`) and `flight.rs` (`joinable`) from whole `Arc<Shadow>` pointer equality to 64 KiB-aligned `(ptr, lo, hi)` range overlap so disjoint offsets on large 64–174 MiB shared heaps no longer force false `intra_cuts`.
+
+### 2. Matched `5.0x` Ocean Beach A/B & 2-Run Zero-Flicker Sign-Off (Native 1440p, `dlss=off`, HWRT ON, Visible Desktop)
+- **Wave 18 Full Tightened (`PID 30432`, even under `21.07 GB` reduced DXGI VRAM budget) vs `28688` (`21.26 GB`) & W17C (`19440`, `23.38 GB`)**:
+  - **ALL BEACH Avg / p50 FPS**: `27.24 -> 35.85 FPS` (**`+8.61 FPS / +31.6%`** vs W17C; **`+9.05 FPS`** vs `28688` under identical `21.1 GB` budget); p50 `38.58 FPS`; `Settle 44.3 / CW 31.0 / CCW 36.2 / Sprint 36.6 FPS`.
+  - **Pacing & 1% Low (New Records)**: `CCW 1% Low = 21.32 FPS` (`max 46.98 ms`), `Sprint 1% Low = 21.15 FPS` (`max 47.28 ms`), **`0` `>=50 ms` frames and `0` `saw50` across both CCW and Sprint**.
+  - **Pipeline**: `ask_watch = 4.56 ms` (**all-time record**, `-8.86 ms` vs W17C, `first.wait 11.0 -> 2.04 ms`, `-81%`); `cpu_submit = 19.96 ms` (`18.6 ms` Sprint — now GPU-bound `< gpu_busy 19.9 ms`); `cpu_back = 7.46 ms` (`-1.76 ms`); `gpu_gap_outside` restored `6.34 -> 1.81 ms`; `CARDMETER title/up/cmp = 17.66 / 0.58 / 0.51 ms`; `0` errors, `0` HWRT remap misses.
+- **Visual QA (2/2 consecutive runs: `28688` + `30432` = `2,865` unique frames)**: **`0` confirmed defects**.
+- **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `cargo test --locked -p victory-gpu --lib -- --test-threads=1` (`1,079 passed, 0 failed`), `cargo xtask policy --staged` pass.
+
+### 3. Next Targets Identified (Wave 19 Roadmap)
+1. **Low-VRAM (`12–16 GB` & 2–4 GB budget swing) Resilience**: Forensic audit of `30432` (`85.5%` VRAM) exposed 5 cliffs — notably `resource::let_go_idle` + `slot_evict` holding the global `TEXTURES` mutex for `28.1–75.0 ms` scanning `13,758` textures (`13,747` bindless-pinned, `0` evicted), uncached `Host::video_memory()` DXGI kernel calls, `pool::spares()` `85%` / `<14 GiB` hard cliff, 8 divergent non-hysteretic thresholds, and `0 MB` `SetVideoMemoryReservation`.
+2. **Warp/Streaming 3s Dip (`heap_textures` Burst)**: `t=60..64s` warp dip (`24.5–29.2 FPS`) traced to `heap_textures` index pass (`1,123 ms` in 5s, single-threaded foreground `catchup_active` hashing/recheck) + `+807 MB` buffer refreshes + `408` first-bind PSO compiles.
+3. **Steady-State GPU Optimization (`gpu_busy 19.9 -> <= 16.5 ms`)**: Required to push GPU-bound Beach CCW/Sprint from `36 FPS` to sustained `40+ FPS` / `30+ 1% Low` with zero visual loss.
+
+
 
 
 

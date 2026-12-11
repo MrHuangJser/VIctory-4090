@@ -256,17 +256,27 @@ fn joinable_blocks_cross_shadow_raw_and_allows_same_shadow() {
     next_same.defer_refresh(&writer, (base + 512) as usize, 512);
     assert!(super::joinable(std::iter::once(&ahead), &[&next_same]));
 
-    // Different shadow reading an overlapping span must split so `cross::plan` GPU-copies writer -> reader.
+    // Different shadow reading an overlapping span: with `VICTORY_CROSS_SPLICE`
+    // default ON, spliceable shadow-to-shadow RAW joins (handled by `plan_mid_cross`);
+    // if `other_reader` is ALSO GPU-written on an overlapping range in `next`, it must split.
     let next_cross = host.new_list().unwrap();
     next_cross.defer_refresh(&other_reader, (base + 512) as usize, 512);
-    assert!(!super::joinable(std::iter::once(&ahead), &[&next_cross]));
+    assert_eq!(
+        super::joinable(std::iter::once(&ahead), &[&next_cross]),
+        super::cross::splice_on()
+    );
+
+    let next_cross_written = host.new_list().unwrap();
+    next_cross_written.defer_refresh(&other_reader, (base + 512) as usize, 512);
+    next_cross_written.defer_gpu_write(&other_reader, (base + 512) as usize, 512);
+    assert!(!super::joinable(std::iter::once(&ahead), &[&next_cross_written]));
 
     // Different shadow reading a disjoint span still joins.
     let next_disjoint = host.new_list().unwrap();
     next_disjoint.defer_refresh(&disjoint_reader, (base + 4096) as usize, 512);
     assert!(super::joinable(std::iter::once(&ahead), &[&next_disjoint]));
 
-    for list in [&ahead, &next_same, &next_cross, &next_disjoint] {
+    for list in [&ahead, &next_same, &next_cross, &next_cross_written, &next_disjoint] {
         list.close();
         list.reset();
     }
@@ -288,12 +298,22 @@ fn cut_for_intra_raw_splits_at_first_cross_shadow_reader() {
     let l1 = host.new_list().unwrap();
     l1.defer_refresh(&writer, (base + 512) as usize, 512); // same shadow: ok
     let l2 = host.new_list().unwrap();
-    l2.defer_refresh(&other, (base + 512) as usize, 512); // different shadow: must split at 2
+    l2.defer_refresh(&other, (base + 512) as usize, 512); // different shadow: spliced when on, else cut at 2
+    let l3 = host.new_list().unwrap();
+    l3.defer_gpu_write(&other, (base + 512) as usize, 512); // overlapping write on reader: always cut at 2
 
     assert_eq!(super::cross::cut_for_intra_raw(&[&l0, &l1]), None);
-    assert_eq!(super::cross::cut_for_intra_raw(&[&l0, &l1, &l2]), Some(2));
+    if super::cross::splice_on() {
+        assert_eq!(super::cross::cut_for_intra_raw(&[&l0, &l1, &l2]), None);
+        let mid = super::cross::plan_mid_cross(&[&l0, &l1, &l2]);
+        assert_eq!(mid.len(), 1);
+        assert_eq!(mid[0].0, 2);
+    } else {
+        assert_eq!(super::cross::cut_for_intra_raw(&[&l0, &l1, &l2]), Some(2));
+    }
+    assert_eq!(super::cross::cut_for_intra_raw(&[&l0, &l1, &l2, &l3]), Some(2));
 
-    for list in [&l0, &l1, &l2] {
+    for list in [&l0, &l1, &l2, &l3] {
         list.close();
         list.reset();
     }

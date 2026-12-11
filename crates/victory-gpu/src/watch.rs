@@ -4661,9 +4661,11 @@ static COLD_WW_LOCK: [Mutex<()>; GUARD_SHARDS] = [const { Mutex::new(()) }; GUAR
 /// zero collisions within any contiguous 4 GiB VA window).
 const COLD_WW_TABLE_LEN: usize = 65_536;
 const COLD_WW_TABLE_MASK: usize = COLD_WW_TABLE_LEN - 1;
-const COLD_STREAK: u8 = 64;
-const COLD_PROMOTE_BUDGET_BLOCKS: usize = 256; // 16 MiB cap per ask_once
+pub(crate) const COLD_STREAK: u8 = 240;
+const COLD_PROMOTE_PER_ASK_BLOCKS: usize = 64; // 4 MiB max per ask_once
+const COLD_PROMOTE_PER_FRAME_BLOCKS: usize = 256; // 16 MiB max per frame
 const COLD_PROMOTE_CHUNK_BLOCKS: usize = 64; // 4 MiB max per VirtualProtect (<= 2 shards)
+const COLD_WC_RESERVE_MIN_BLOCKS: usize = 16; // >= 1 MiB contiguous MEM_RESERVE to avoid fragmenting ahead_gap
 const COLD_COOLDOWN_FIRST: u32 = 180;
 const COLD_COOLDOWN_REPEAT: u32 = 600;
 const COLD_COOLDOWN_FRAME_MASK: u32 = (1 << 30) - 1;
@@ -4673,6 +4675,35 @@ static COLD_WW_STREAK: [std::sync::atomic::AtomicU8; COLD_WW_TABLE_LEN] =
     [const { std::sync::atomic::AtomicU8::new(0) }; COLD_WW_TABLE_LEN];
 static COLD_WW_COOLDOWN: [std::sync::atomic::AtomicU32; COLD_WW_TABLE_LEN] =
     [const { std::sync::atomic::AtomicU32::new(0) }; COLD_WW_TABLE_LEN];
+/// Per-frame promotion budget packed as `(cur_frame << 16) | blocks_promoted`.
+static COLD_WW_FRAME_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn cold_ww_frame_remaining(cur_frame: u32) -> usize {
+    let packed = COLD_WW_FRAME_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+    if (packed >> 16) as u32 == cur_frame {
+        COLD_PROMOTE_PER_FRAME_BLOCKS.saturating_sub((packed & 0xFFFF) as usize)
+    } else {
+        COLD_PROMOTE_PER_FRAME_BLOCKS
+    }
+}
+
+#[inline]
+fn cold_ww_frame_consume(cur_frame: u32, blocks: usize) {
+    let frame_hi = (cur_frame as u64) << 16;
+    let _ = COLD_WW_FRAME_BUDGET.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |packed| {
+            let used = if (packed >> 16) as u32 == cur_frame {
+                ((packed & 0xFFFF) as usize).saturating_add(blocks).min(0xFFFF)
+            } else {
+                blocks.min(0xFFFF)
+            };
+            Some(frame_hi | (used as u64))
+        },
+    );
+}
 
 static COLD_WW_LIVE_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static COLD_WW_SKIP_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4755,7 +4786,9 @@ fn split_cold_ww_range(
 /// left holes inside a 64 KiB block. Returns whether `probe_4k_page` (if given)
 /// was committed and reopened to `PAGE_READWRITE`.
 fn reopen_cold_ww_vp(first_block: usize, last_block: usize, probe_4k_page: Option<usize>) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{
+        MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
     let mut old = 0u32;
     let base = first_block * BLOCK;
     let len = (last_block - first_block) * BLOCK;
@@ -4763,6 +4796,16 @@ fn reopen_cold_ww_vp(first_block: usize, last_block: usize, probe_4k_page: Optio
     // write-watch reservation; failure falls back cleanly to 4 KiB pages.
     if unsafe { VirtualProtect(base as *const _, len, PAGE_READWRITE, &mut old) } != 0 {
         return true;
+    }
+    // Fast skip when the entire range is a promoted whole-64 KiB `MEM_RESERVE` hole.
+    // SAFETY: plain out struct filled by `VirtualQuery`.
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: querying our own write-watch reservation.
+    if unsafe { VirtualQuery(base as *const _, &mut mbi, size_of_val(&mbi)) } != 0
+        && mbi.State == MEM_RESERVE
+        && (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize) >= base + len
+    {
+        return false;
     }
     let mut probe_ok = false;
     let mut page = base;
@@ -4826,8 +4869,9 @@ pub(crate) fn open_cold_ww_range(first_block: usize, last_block: usize, set_cool
         return;
     }
     let cur_frame = if set_cooldown { cold_ww_cur_frame() } else { 0 };
-    if set_cooldown && cold_ww_guard_on() && last_block - first_block <= 512 {
-        for b in first_block..last_block {
+    if set_cooldown && cold_ww_guard_on() {
+        let cap = (last_block - first_block).min(COLD_WW_TABLE_LEN);
+        for b in first_block..(first_block + cap) {
             cold_ww_stamp_cooldown(b, cur_frame);
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
@@ -4915,7 +4959,7 @@ fn forget_cold_ww_range(first_block: usize, last_block: usize, reopen_vp: bool) 
 /// is still held and before `note_global_page` / `advance_journal_committed`.
 fn promote_cold_ww(runs: &[(usize, usize, usize, usize)], written: &mut Vec<(usize, u16)>) {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+        MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
     let cur_frame = cold_ww_cur_frame();
 
@@ -4928,9 +4972,9 @@ fn promote_cold_ww(runs: &[(usize, usize, usize, usize)], written: &mut Vec<(usi
     }
 
     // Pass 1: update streaks on queried blocks inside confirmed `WATCHED_REGIONS`
-    // and collect up to `COLD_PROMOTE_BUDGET_BLOCKS` contiguous candidate runs.
+    // and collect up to `min(4 MiB/ask, remaining 16 MiB/frame)` candidate runs.
     let mut candidates: Vec<(usize, usize)> = Vec::new();
-    let mut budget_left = COLD_PROMOTE_BUDGET_BLOCKS;
+    let mut budget_left = COLD_PROMOTE_PER_ASK_BLOCKS.min(cold_ww_frame_remaining(cur_frame));
     {
         let regions = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner());
         if regions.is_empty() {
@@ -5001,18 +5045,37 @@ fn promote_cold_ww(runs: &[(usize, usize, usize, usize)], written: &mut Vec<(usi
                 break;
             }
             let reg_end_addr = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
-            if mbi.State != MEM_COMMIT || mbi.Protect != PAGE_READWRITE {
-                let next_block = reg_end_addr.div_ceil(BLOCK).max(c_lo + 1);
-                c_lo = next_block.min(c_hi);
+            let is_wc_reserve = mbi.State == MEM_RESERVE;
+            if !is_wc_reserve && (mbi.State != MEM_COMMIT || mbi.Protect != PAGE_READWRITE) {
+                let next_block = reg_end_addr.div_ceil(BLOCK).max(c_lo + 1).min(c_hi);
+                for b in c_lo..next_block {
+                    cold_ww_stamp_cooldown(b, cur_frame);
+                }
+                c_lo = next_block;
                 continue;
             }
             let sub_hi = c_hi.min(reg_end_addr / BLOCK);
             if sub_hi <= c_lo {
-                // Tail block is only partially committed (e.g. `wcdemand` 4 KiB edge); skip it.
+                // Tail block is only partially committed/reserved (e.g. `wcdemand` 4 KiB edge);
+                // stamp cooldown so it stops filling the promotion budget on every `ask_once`.
+                cold_ww_stamp_cooldown(c_lo, cur_frame);
                 c_lo += 1;
                 continue;
             }
+            if is_wc_reserve
+                && (sub_hi - c_lo < COLD_WC_RESERVE_MIN_BLOCKS
+                    || !crate::wcdemand::is_wc_range(c_lo * BLOCK, sub_hi * BLOCK))
+            {
+                for b in c_lo..sub_hi {
+                    cold_ww_stamp_cooldown(b, cur_frame);
+                }
+                c_lo = sub_hi;
+                continue;
+            }
             if range_left_alone(c_lo, sub_hi) {
+                for b in c_lo..sub_hi {
+                    cold_ww_stamp_cooldown(b, cur_frame);
+                }
                 c_lo = sub_hi;
                 continue;
             }
@@ -5038,7 +5101,7 @@ fn promote_cold_ww(runs: &[(usize, usize, usize, usize)], written: &mut Vec<(usi
                 && !COLD_WW_PROTECTED.any(c_lo, sub_hi);
             if eligible {
                 COLD_WW_PROTECTED.set_range(c_lo, sub_hi);
-                // Dekker handshake with `open_cold_ww_range` (`wcdemand::allocated`/`freeing`).
+                // Dekker handshake with `open_cold_ww_range` (`wcdemand::allocated`/`freeing`/`fault`).
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 for b in c_lo..sub_hi {
                     if cold_ww_in_cooldown(b, cur_frame) {
@@ -5051,6 +5114,36 @@ fn promote_cold_ww(runs: &[(usize, usize, usize, usize)], written: &mut Vec<(usi
                 }
             }
             if !eligible {
+                for b in c_lo..sub_hi {
+                    cold_ww_stamp_cooldown(b, cur_frame);
+                }
+                c_lo = sub_hi;
+                continue;
+            }
+
+            if is_wc_reserve {
+                // Whole-64 KiB `MEM_RESERVE` run inside `wcdemand`: re-check via
+                // `VirtualQuery` AFTER setting `COLD_WW_PROTECTED` to guard against
+                // a concurrent `wcdemand::fault` that committed a 4 KiB page before
+                // our `set_range`. Zero `VirtualProtect` and zero `GetWriteWatch` drain.
+                // SAFETY: plain out struct filled by `VirtualQuery`.
+                let mut mbi2: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: re-verifying our `wcdemand` reservation under `COLD_WW_LOCK`.
+                let still_reserve = unsafe { VirtualQuery((c_lo * BLOCK) as *const _, &mut mbi2, size_of_val(&mbi2)) } != 0
+                    && mbi2.State == MEM_RESERVE
+                    && (mbi2.BaseAddress as usize).saturating_add(mbi2.RegionSize) >= sub_hi * BLOCK;
+                if !still_reserve {
+                    COLD_WW_PROTECTED.clear_all(c_lo, sub_hi);
+                    for b in c_lo..sub_hi {
+                        cold_ww_stamp_cooldown(b, cur_frame);
+                    }
+                    c_lo = sub_hi;
+                    continue;
+                }
+                let count = (sub_hi - c_lo) as u64;
+                cold_ww_frame_consume(cur_frame, sub_hi - c_lo);
+                COLD_WW_LIVE_BLOCKS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                COLD_WW_PROMOTE_BLOCKS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
                 c_lo = sub_hi;
                 continue;
             }
@@ -5089,6 +5182,7 @@ fn promote_cold_ww(runs: &[(usize, usize, usize, usize)], written: &mut Vec<(usi
             }
 
             let count = (sub_hi - c_lo) as u64;
+            cold_ww_frame_consume(cur_frame, sub_hi - c_lo);
             COLD_WW_LIVE_BLOCKS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
             COLD_WW_PROMOTE_BLOCKS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
             c_lo = sub_hi;
