@@ -2997,13 +2997,22 @@ impl Shadow {
         }
     }
 
+    /// Opt-in switch for speculative `LearnedPieces` narrowing (`VICTORY_LEARNED_PIECES=1`,
+    /// default OFF in production because first-time writes into a previously untouched
+    /// 64 KiB piece inside a whole-heap UAV can cause a 1-frame A-B-A foliage dropout
+    /// before the flight's `CardPlan` lands and marks the piece).
+    #[inline]
+    fn learned_pieces_on() -> bool {
+        lazy_back() && (cfg!(test) || crate::asked_for!("VICTORY_LEARNED_PIECES"))
+    }
+
     /// Appends effective pending GPU-write intervals overlapping `[from, to)`
-    /// into `out`, narrowed by `LearnedPieces` when `lazy_back()` is active and
-    /// warmed up. Shared by BOTH `merge_under_writes_shared` and `update_ranges`
+    /// into `out`, narrowed by `LearnedPieces` when `learned_pieces_on()` is active
+    /// and warmed up. Shared by BOTH `merge_under_writes_shared` and `update_ranges`
     /// so their busy/gap partition of `[from, to)` is 100% exact (zero dropped
     /// CPU writes).
     fn push_effective_pending(&self, from: usize, to: usize, out: &mut Vec<(usize, usize)>) {
-        let learned = if lazy_back() {
+        let learned = if Self::learned_pieces_on() {
             self.gpu_written_pieces.as_ref().filter(|l| l.is_ready())
         } else {
             None
@@ -3031,7 +3040,7 @@ impl Shadow {
         if !overlaps {
             return false;
         }
-        if lazy_back()
+        if Self::learned_pieces_on()
             && let Some(learned) = &self.gpu_written_pieces
             && learned.is_ready()
         {

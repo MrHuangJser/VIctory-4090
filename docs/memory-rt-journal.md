@@ -3390,6 +3390,27 @@ Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-vis
 ### 4. Current Verified State
 - Repository cleanly restored to `e553666d` (Wave 15, 2/2 consecutive full-speed zero-defect runs `14620` + `7752` = `2,278` unique frames, `0` defects, `34.07 FPS` avg / `35.42` SPIN / `32.74` DRIVE / `40.00` peak at native 1440p `dlss=off` HWRT ON strict IEEE `0xbc`).
 
+---
+
+## 2026-12-11 (Phase 2): 1-Frame Foliage Dropout Root Cause (`LearnedPieces` & `VICTORY_ASYNC_CROSS_COPY`) & Multi-Scenario Verification
+
+### 1. Root Cause & Soundness Fix (`shadow.rs`, `host/flight.rs`)
+- **Symptom**: On the stationary safehouse cutscene (`PID 25228`, `2,215` unique frames), full-clip A-B-A scanning caught a 1-frame scene-wide foliage/vegetation disappearance at `t = 19.53 s` (`u = 665`) while buildings, characters, water, and boats remained intact. Causal bisect (`PID 31320`, `1,942` unique frames) confirmed `0` dropouts when disabling `LearnedPieces` and `VICTORY_ASYNC_CROSS_COPY`.
+- **Two races fixed**:
+  1. `crates/victory-gpu/src/shadow.rs`: `LearnedPieces` locked its learned bitmap after 4 flights; when a vegetation-cull compute shader first wrote a new `64 KiB` piece while flight `S1` was in-flight, `S2` treated that piece as a free non-pending gap and uploaded stale CPU zeroes over `S1`'s GPU output for 1 frame before `CardPlan` landed. Gated `LearnedPieces` behind `asked_for!("VICTORY_LEARNED_PIECES")` (default **OFF**).
+  2. `crates/victory-gpu/src/host/flight.rs`: `VICTORY_ASYNC_CROSS_COPY` delayed `copy_mapped_wc` reads from live title virtual addresses by `7–10 ms` onto `victory-take` while CCD0 title threads could overwrite transient cull/instance rings. Flipped `async_cross_copy_on()` to `asked_for!("VICTORY_ASYNC_CROSS_COPY")` (default **OFF**).
+- **Combined CPU overhead**: only `~0.2–0.4 ms/frame` on `victory-submit`; `VICTORY_LAZY_BACK=1`, `GPU_RESIDENT_MAP`, and `VICTORY_WC_NO_BACK_MIN_KB=64` remain active.
+
+### 2. Dual-Run Zero-Flicker Sign-Off & Multi-Scenario Verification
+- **Safehouse cutscene 2-run consecutive sign-off (`8860` + `6012` = `3,955` unique frames, native 1440p `dlss=off`, HWRT ON, strict IEEE `0xbc`, 60 fps NVENC + HUD ON)**:
+  - **Run 1 (`PID 8860`, `1,919` unique frames)**: **`0` confirmed tree/foliage dropouts**; final `14.6 s` (`640` frames) held `42.2–44.5 FPS`, `0` frames `>= 50 ms`, `gpu_gap = 1.8 ms`.
+  - **Run 2 (`PID 6012`, `2,036` unique frames)**: **`0` confirmed tree/foliage dropouts**; quiet windows held `44.0–44.3 FPS`, `0` frames `>= 50 ms`, `gpu_gap = 0.8–1.1 ms`.
+  - **Stall forensics**: periodic `~650 ms` outside-submit stalls observed in isolated non-visible desktop sessions (`8860`/`6012`) disappeared completely when launching on the real interactive `WinSta0\Default` desktop (`PID 31060`: `0` `>= 100 ms` stalls across `90.7 s` / `3,467` frames; `PID 516`: `0` `>= 100 ms` stalls across `90 s` / `3,847` post-warp frames).
+- **Multi-scenario stress validation (native 1440p, `dlss=off`, HWRT ON, visible desktop, 60 fps NVENC + HUD ON)**:
+  - **Noon high-foliage wilderness (`PID 31060`, `3,912` unique frames)**: **`39.48 FPS`** avg (`p50 = 41.27 FPS`, 360° pan `42.81 FPS`), `gpu_busy = 21.68 ms`, `cpu_submit = 18.60 ms`, `VRAM peak = 16.54 GB`, HWRT `live_as = 5,046` (`885 MB`, `0` remap misses), **`0` visual/flicker defects**.
+  - **Downtown noon high-load (`PID 20504` / `PID 516`, `3,769` / `4,176` unique frames)**: **`0` visual/flicker defects**, `0` errors, `0` HWRT remap misses (`live_as = 5,181` / `506 MB`, `VRAM peak = 17.29 GB`), highlighting `cpu_submit` (`20.0–22.0 ms`, `refreshes = 7.7–8.0 ms`, `cpu_back = 8.2–9.1 ms`) as the primary heavy-city optimization target.
+
+
 
 
 

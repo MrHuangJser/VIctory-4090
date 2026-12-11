@@ -242,10 +242,12 @@ pub(super) fn start_async_send_take(
     AsyncSendTake { result }
 }
 
-/// Whether `stage_noncarded_conflicts` offloads `CROSS_RING` BAR WC copies onto
-/// `victory-take` (`VICTORY_ASYNC_CROSS_COPY=0` disables; on by default).
+/// Opt-in (`VICTORY_ASYNC_CROSS_COPY=1`, default off): whether
+/// `stage_noncarded_conflicts` offloads `CROSS_RING` BAR WC copies onto
+/// `victory-take`. Kept opt-in after safehouse cutscene bisect (`#515`/`#519`)
+/// flagged a delayed live title-VA read race while title CPU threads run ahead.
 pub(super) fn async_cross_copy_on() -> bool {
-    crate::toggled!("VICTORY_ASYNC_CROSS_COPY")
+    crate::asked_for!("VICTORY_ASYNC_CROSS_COPY")
 }
 
 static CROSS_COPY_PUBLISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
