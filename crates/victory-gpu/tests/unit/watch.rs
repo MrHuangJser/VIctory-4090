@@ -3518,3 +3518,81 @@ fn perf_screen_wave15_r4_watch_clean_stripes() {
         delta, bp50 as f64 / op50.max(1) as f64,
     );
 }
+
+#[test]
+fn kernel_watch_lock_serializes_concurrent_write_watch_and_walk_prof_tracks_top5() {
+    let _one = crate::watch::one_view_test();
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+    const THREADS: usize = 4;
+    const PAGES_PER_THREAD: usize = 8;
+    const BYTES: usize = PAGES_PER_THREAD * PAGE;
+
+    let mut allocs = Vec::with_capacity(THREADS);
+    for _ in 0..THREADS {
+        // SAFETY: OS allocates private MEM_WRITE_WATCH pages for this test.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        assert!(!p.is_null(), "VirtualAlloc(MEM_WRITE_WATCH) failed");
+        allocs.push(p as usize);
+    }
+
+    // Drain initial zero-fill dirty state before concurrent rounds.
+    for &base in &allocs {
+        let mut out = Vec::new();
+        assert!(kernel_written_into(base / PAGE, base / PAGE + PAGES_PER_THREAD, &mut out));
+    }
+
+    let barrier = std::sync::Barrier::new(THREADS);
+    std::thread::scope(|s| {
+        for (tid, &base) in allocs.iter().enumerate() {
+            let barrier = &barrier;
+            s.spawn(move || {
+                let first = base / PAGE;
+                let last = first + PAGES_PER_THREAD;
+                let mut out = Vec::new();
+                for round in 0..32usize {
+                    let target_page = (round + tid) % PAGES_PER_THREAD;
+                    // SAFETY: within our committed VirtualAlloc range.
+                    unsafe { *((base + target_page * PAGE + 128) as *mut u64) = (round as u64) ^ (tid as u64) };
+                    barrier.wait();
+                    out.clear();
+                    assert!(kernel_written_into(first, last, &mut out));
+                    assert!(
+                        out.iter().any(|&(p, _)| p == first + target_page),
+                        "thread {tid} round {round}: missed dirty page {}",
+                        first + target_page
+                    );
+                    barrier.wait();
+                }
+            });
+        }
+    });
+
+    for base in allocs {
+        title_memory_freed(base, base + BYTES);
+        // SAFETY: releasing our own VirtualAlloc reservation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    // Verify WalkProf aggregation and top-5 distinct widest span tracking.
+    let mut wp = WalkProf::empty();
+    wp.record(0x1000_0000, 2 << 20, 512, 16, 100, Some((0x1000_0000, 64 << 20)));
+    wp.record(0x1000_0000, 8 << 20, 2048, 32, 200, Some((0x1000_0000, 64 << 20)));
+    wp.record(0x2000_0000, 4 << 20, 1024, 8, 50, Some((0x2000_0000, 32 << 20)));
+    wp.record(0x3000_0000, 16 << 20, 4096, 4, 50, Some((0x2000_0000, 32 << 20)));
+    wp.record(0x4000_0000, 1 << 20, 256, 2, 0, None);
+    wp.record(0x5000_0000, 12 << 20, 3072, 6, 0, None);
+    wp.record(0x6000_0000, 6 << 20, 1536, 10, 0, None);
+    assert_eq!(wp.kok_calls, 7);
+    assert_eq!(wp.walked_bytes, (2 + 8 + 4 + 16 + 1 + 12 + 6) << 20);
+    assert_eq!(wp.walked_kpages, 512 + 2048 + 1024 + 4096 + 256 + 3072 + 1536);
+    assert_eq!(wp.dirty_kpages, 16 + 32 + 8 + 4 + 2 + 6 + 10);
+    assert_eq!(wp.lock_wait_ns, 400);
+    assert_eq!(wp.regions.len(), 2);
+    wp.top5.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    let top_mb: Vec<usize> = wp.top5.iter().map(|e| e.0 >> 20).collect();
+    assert_eq!(top_mb, vec![16, 12, 8, 6, 4]);
+}

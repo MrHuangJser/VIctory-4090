@@ -1082,6 +1082,14 @@ fn refusals<T>(f: impl FnOnce(&mut std::collections::HashSet<(usize, usize)>) ->
     })
 }
 
+/// Serializes `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` across all threads
+/// (`victory-ask` vs `victory-heap-sync`, `texspk`, etc.) so concurrent
+/// callers never collide on Windows' process-wide `WorkingSetMutex` /
+/// `AddressCreationLock` convoy (Wave 18 Rank #3a; Iter 6B measured
+/// `3.95 ms -> 11.07 ms` under concurrent `GetWriteWatch(RESET)`).
+/// Leaf lock: only wraps the OS syscall and is dropped immediately after.
+static KERNEL_WATCH_LOCK: Mutex<()> = Mutex::new(());
+
 /// Appends the pages of `[first, last)` the kernel says were written since it
 /// was last asked directly into `out`, returning `false` if the range is not
 /// write-watched memory of one reservation. The caller holds the range ([`Asking`]).
@@ -1094,14 +1102,19 @@ fn kernel_written_into(first: usize, last: usize, out: &mut Vec<(usize, u16)>) -
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
+        let walked_kpages = count;
         if found.len() < count {
             found.resize(count, 0);
         }
         let mut granularity = 0;
+        let prof = prof_refresh();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(not(feature = "diagnostics"))]
-        let started = prof_refresh().then(std::time::Instant::now);
+        let started = prof.then(std::time::Instant::now);
+        let lock_t = prof.then(std::time::Instant::now);
+        let kernel_guard = KERNEL_WATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_wait_ns = lock_t.map_or(0, |t| t.elapsed().as_nanos() as u64);
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -1113,12 +1126,13 @@ fn kernel_written_into(first: usize, last: usize, out: &mut Vec<(usize, u16)>) -
                 &mut granularity,
             )
         } != 0;
+        drop(kernel_guard);
         #[cfg(feature = "diagnostics")]
         {
             let ns = started.elapsed().as_nanos() as u64;
             tally(10, u64::from(failed));
             tally(11, ns);
-            if prof_refresh() {
+            if prof {
                 if failed { WPROF[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                 else { WPROF[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed); WPROF[5].fetch_add(ns, std::sync::atomic::Ordering::Relaxed); }
             }
@@ -1141,6 +1155,13 @@ fn kernel_written_into(first: usize, last: usize, out: &mut Vec<(usize, u16)>) -
         if !WATCHED_BLOCKS.all(first, last) {
             WATCHED_BLOCKS.set_range(first, last);
             note_watched_region(first, last);
+        }
+        if prof {
+            let region = {
+                let regs = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner());
+                watched_region_of(&regs, first).map(|(lo, hi)| (lo * PAGE, (hi - lo) * PAGE))
+            };
+            record_walk_prof(first * PAGE, (last - first) * PAGE, walked_kpages, count, lock_wait_ns, region);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -1627,6 +1648,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // Keep `GetWriteWatch(..., RESET)` serial on `victory-ask`: calling it from
     // multiple threads concurrently hits Windows' process-wide working-set lock
     // convoy (3.95 ms -> 11.07 ms in Iter 6B).
+    if prof_refresh() {
+        WALK_PROF.lock().unwrap_or_else(|e| e.into_inner()).ask_calls += 1;
+    }
     for &(i, k, ..) in &scratch.runs {
         ask_run_all(&scratch.pieces[i..k], &mut scratch.asked, &mut scratch.written);
     }
@@ -3646,7 +3670,158 @@ static WPROF: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::A
 /// 5: alias blocks sent to VirtualProtect that were recently fault-opened (<100 ms).
 static PCOV_PROF: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Windowed `GetWriteWatch(RESET)` walk/dirty-ratio/top-5 breakdown, strictly
+/// active only when `VICTORY_PROF_REFRESH=1` (zero overhead when off).
+struct WalkProf {
+    ask_calls: u64,
+    kok_calls: u64,
+    walked_bytes: u64,
+    walked_kpages: u64,
+    dirty_kpages: u64,
+    lock_wait_ns: u64,
+    /// Top-5 widest distinct `(len_bytes, start_addr, dirty_kpages, walked_kpages)` spans.
+    top5: [(usize, usize, usize, usize); 5],
+    /// Per-reservation `(region_base, region_len, walked_bytes, dirty_kpages, calls)`.
+    regions: Vec<(usize, usize, u64, u64, u64)>,
+}
+
+impl WalkProf {
+    const fn empty() -> Self {
+        Self {
+            ask_calls: 0,
+            kok_calls: 0,
+            walked_bytes: 0,
+            walked_kpages: 0,
+            dirty_kpages: 0,
+            lock_wait_ns: 0,
+            top5: [(0, 0, 0, 0); 5],
+            regions: Vec::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        start_addr: usize,
+        len_bytes: usize,
+        walked_kpages: usize,
+        dirty_kpages: usize,
+        lock_wait_ns: u64,
+        region: Option<(usize, usize)>,
+    ) {
+        self.kok_calls += 1;
+        self.walked_bytes += len_bytes as u64;
+        self.walked_kpages += walked_kpages as u64;
+        self.dirty_kpages += dirty_kpages as u64;
+        self.lock_wait_ns += lock_wait_ns;
+
+        if let Some((r_base, r_len)) = region {
+            if let Some(entry) = self.regions.iter_mut().find(|r| r.0 == r_base) {
+                entry.1 = entry.1.max(r_len);
+                entry.2 += len_bytes as u64;
+                entry.3 += dirty_kpages as u64;
+                entry.4 += 1;
+            } else if self.regions.len() < 16 {
+                self.regions.push((r_base, r_len, len_bytes as u64, dirty_kpages as u64, 1));
+            }
+        }
+
+        if let Some(slot) = self.top5.iter_mut().find(|e| e.0 > 0 && e.1 == start_addr) {
+            if len_bytes >= slot.0 {
+                *slot = (len_bytes, start_addr, dirty_kpages, walked_kpages);
+            }
+        } else if let Some(min_slot) = self.top5.iter_mut().min_by_key(|e| e.0)
+            && len_bytes > min_slot.0
+        {
+            *min_slot = (len_bytes, start_addr, dirty_kpages, walked_kpages);
+        }
+    }
+}
+
+static WALK_PROF: Mutex<WalkProf> = Mutex::new(WalkProf::empty());
+
+fn record_walk_prof(
+    start_addr: usize,
+    len_bytes: usize,
+    walked_kpages: usize,
+    dirty_kpages: usize,
+    lock_wait_ns: u64,
+    region: Option<(usize, usize)>,
+) {
+    WALK_PROF.lock().unwrap_or_else(|e| e.into_inner()).record(
+        start_addr,
+        len_bytes,
+        walked_kpages,
+        dirty_kpages,
+        lock_wait_ns,
+        region,
+    );
+}
+
+fn log_walk_prof_window() {
+    let mut wp = std::mem::replace(
+        &mut *WALK_PROF.lock().unwrap_or_else(|e| e.into_inner()),
+        WalkProf::empty(),
+    );
+    if wp.kok_calls == 0 {
+        return;
+    }
+    let dirty_pct = if wp.walked_kpages > 0 {
+        100.0 * wp.dirty_kpages as f64 / wp.walked_kpages as f64
+    } else {
+        0.0
+    };
+    let mb_per_ask = if wp.ask_calls > 0 {
+        (wp.walked_bytes as f64 / 1048576.0) / wp.ask_calls as f64
+    } else {
+        0.0
+    };
+    wp.regions.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+    let reg_str: String = wp
+        .regions
+        .iter()
+        .take(5)
+        .map(|&(base, rlen, wbytes, dk, calls)| {
+            format!(
+                "{:#x}({:.0}MB):{:.0}MB/{}d/{}c",
+                base,
+                rlen as f64 / 1048576.0,
+                wbytes as f64 / 1048576.0,
+                dk,
+                calls,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    wp.top5.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    let top_str: String = wp
+        .top5
+        .iter()
+        .filter(|e| e.0 > 0)
+        .map(|&(len, start, dk, wk)| {
+            let pct = if wk > 0 { 100.0 * dk as f64 / wk as f64 } else { 0.0 };
+            format!("{:#x}+{:.1}MB({:.1}%d)", start, len as f64 / 1048576.0, pct)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::info!(
+        "ask_walk_prof: ask={} kok={} walked={:.1}MB ({:.1}MB/ask) dirty={}/{} ({:.2}%) lock_wait={:.2}ms | regions=[{}] | top5=[{}]",
+        wp.ask_calls,
+        wp.kok_calls,
+        wp.walked_bytes as f64 / 1048576.0,
+        mb_per_ask,
+        wp.dirty_kpages,
+        wp.walked_kpages,
+        dirty_pct,
+        wp.lock_wait_ns as f64 / 1e6,
+        reg_str,
+        top_str,
+    );
+}
+
 pub(crate) fn wprof_take() -> [u64; 14] {
+    if prof_refresh() {
+        log_walk_prof_window();
+    }
     std::array::from_fn(|i| WPROF[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
