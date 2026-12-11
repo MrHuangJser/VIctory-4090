@@ -585,7 +585,7 @@ macro_rules! numbers {
 impl GraphicsState {
     /// The state as bytes.
     fn put(&self, out: &mut Vec<u8>) {
-        out.push(u8::from(self.depth_bounds) | (u8::from(self.depth_16_to_24) << 1));
+        out.push(u8::from(self.depth_bounds));
         for f in [self.rasterizer.DepthBiasClamp, self.rasterizer.SlopeScaledDepthBias] {
             out.extend(f.to_le_bytes());
         }
@@ -627,9 +627,8 @@ impl GraphicsState {
 
     fn get(bytes: &[u8]) -> Option<GraphicsState> {
         let mut g = GraphicsState::default();
-        let (&flags, mut rest) = bytes.split_first()?;
-        g.depth_bounds = (flags & 1) != 0;
-        g.depth_16_to_24 = (flags & 2) != 0;
+        let (&bounds, mut rest) = bytes.split_first()?;
+        g.depth_bounds = bounds != 0;
         let mut next = || {
             let (head, after) = rest.split_first_chunk::<4>()?;
             rest = after;
