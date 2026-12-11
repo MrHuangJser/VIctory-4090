@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn a_state_comes_back_as_it_was() {
-    let mut g = GraphicsState { sample_mask: 7, depth_bounds: true, ..Default::default() };
+    let mut g = GraphicsState { sample_mask: 7, depth_bounds: true, depth_16_to_24: true, ..Default::default() };
     g.rasterizer.DepthBias = -3;
     g.rasterizer.SlopeScaledDepthBias = 1.25;
     g.blend.RenderTarget[3].RenderTargetWriteMask = 5;

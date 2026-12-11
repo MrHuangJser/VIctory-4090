@@ -26,6 +26,10 @@ pub(crate) struct GraphicsState {
     pub(super) rasterizer: D3D12_RASTERIZER_DESC,
     pub(super) depth: D3D12_DEPTH_STENCIL_DESC,
     pub(super) depth_bounds: bool,
+    /// True when the title requested Xbox `D16_UNORM_S8_UINT` (118), which
+    /// `pc_format` substitutes with `D24_UNORM_S8_UINT` (45); requires scaling
+    /// `rasterizer.DepthBias` by `256` (`2^8`) for identical UNORM depth bias.
+    pub(super) depth_16_to_24: bool,
     /// Input elements, their names pointing into `names`.
     pub(super) inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
     pub(super) names: Vec<CString>,
@@ -55,6 +59,7 @@ impl Clone for GraphicsState {
             rasterizer: self.rasterizer,
             depth: self.depth,
             depth_bounds: self.depth_bounds,
+            depth_16_to_24: self.depth_16_to_24,
             inputs,
             names,
             strip_cut: self.strip_cut,
@@ -108,6 +113,7 @@ impl Default for GraphicsState {
                 ..Default::default()
             },
             depth_bounds: false,
+            depth_16_to_24: false,
             inputs: Vec::new(),
             names: Vec::new(),
             strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
@@ -200,6 +206,65 @@ impl GraphicsState {
         self.targets.NumRenderTargets == 0 && self.depth_format != DXGI_FORMAT_UNKNOWN
     }
 
+    /// Default `D16_UNORM` shadow-map constant `DepthBias` ULP floor and
+    /// `SlopeScaledDepthBias`/`DepthBiasClamp` multiplier.
+    ///
+    /// Xbox RDNA2 (`PA_SU_POLY_OFFSET`) vs NVIDIA Ada `D16_UNORM` (`r = 1/65535`)
+    /// quad-setup `MaxDepthSlope` rounding under-biases grazing-angle (`2–7°`)
+    /// spotlight/headlight shadow maps (`DepthBias=0`, `SlopeScaledDepthBias=0.45..2.27`,
+    /// `DepthBiasClamp=0.00056..0.00375`), causing scrolling parallel shadow-acne
+    /// stripes on flat asphalt (reproduced identically at both `HW_RT=1` `PID 24812`
+    /// and `HW_RT=0` `PID 20144`; 100% eliminated with zero peter-panning at
+    /// `BIAS=2`, `SLOPE=2.0` in `PID 13460`). Overridable via
+    /// `VICTORY_SHADOW_D16_BIAS=0` / `VICTORY_SHADOW_D16_SLOPE=1.0`.
+    pub(super) const DEFAULT_SHADOW_D16_BIAS: i32 = 2;
+    pub(super) const DEFAULT_SHADOW_D16_SLOPE: f32 = 2.0;
+
+    /// Host rasterizer state, scaling constant `DepthBias` by `256` (`2^8`)
+    /// when Xbox `D16_UNORM_S8_UINT` (`118`) was substituted with PC
+    /// `D24_UNORM_S8_UINT` (`45`) so UNORM shadow-map depth bias stays exact,
+    /// and applying `VICTORY_SHADOW_D16_BIAS` (default `2`) /
+    /// `VICTORY_SHADOW_D16_SLOPE` (default `2.0`) strictly to sloped `D16_UNORM`
+    /// depth-only shadow-map PSOs.
+    pub(super) fn host_rasterizer(&self) -> D3D12_RASTERIZER_DESC {
+        static D16_BIAS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        static D16_SLOPE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let bias = *D16_BIAS.get_or_init(|| {
+            std::env::var("VICTORY_SHADOW_D16_BIAS")
+                .ok()
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .unwrap_or(Self::DEFAULT_SHADOW_D16_BIAS)
+        });
+        let slope = *D16_SLOPE.get_or_init(|| {
+            std::env::var("VICTORY_SHADOW_D16_SLOPE")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .unwrap_or(Self::DEFAULT_SHADOW_D16_SLOPE)
+        });
+        self.host_rasterizer_with(bias, slope)
+    }
+
+    pub(super) fn host_rasterizer_with(&self, d16_bias: i32, d16_slope: f32) -> D3D12_RASTERIZER_DESC {
+        let mut r = self.rasterizer;
+        if self.depth_16_to_24 && r.DepthBias != 0 {
+            r.DepthBias = r.DepthBias.saturating_mul(256);
+        }
+        if self.depth_only()
+            && self.depth_format == DXGI_FORMAT_D16_UNORM
+            && r.SlopeScaledDepthBias > 0.0
+        {
+            if d16_bias != 0 {
+                r.DepthBias = r.DepthBias.saturating_add(d16_bias);
+            }
+            if d16_slope.is_finite() && d16_slope > 0.0 && d16_slope != 1.0 {
+                r.SlopeScaledDepthBias *= d16_slope;
+                r.DepthBiasClamp *= d16_slope;
+            }
+        }
+        r
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///
@@ -274,6 +339,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
+                    self.depth_16_to_24 = f == 118;
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
@@ -301,11 +367,16 @@ impl GraphicsState {
         } else {
             ""
         };
+        let d16 = if self.depth_16_to_24 {
+            " d16-to-24"
+        } else {
+            ""
+        };
         format!(
-            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
+            "{:?} {} {:?} {:?}{bounds}{d16} {inputs:?} {} {} {:?} {} {:?}",
             self.blend,
             self.sample_mask,
-            self.rasterizer,
+            self.host_rasterizer(),
             self.depth,
             self.strip_cut.0,
             self.topology.0,
@@ -1015,6 +1086,25 @@ impl HostPipeline {
             false
         };
         let state = g.describe();
+        if g.depth_only() && crate::asked_for!("VICTORY_LOG_SHADOW_PSO") {
+            let hr = g.host_rasterizer();
+            let raw_dsv_fmt = if g.depth_16_to_24 { 118 } else { g.depth_format.0 };
+            tracing::info!(
+                ?shaders,
+                mesh = mesh.is_some(),
+                raw_dsv_fmt,
+                host_dsv_fmt = g.depth_format.0,
+                depth_16_to_24 = g.depth_16_to_24,
+                raw_depth_bias = g.rasterizer.DepthBias,
+                host_depth_bias = hr.DepthBias,
+                slope_scaled_depth_bias = hr.SlopeScaledDepthBias,
+                depth_bias_clamp = hr.DepthBiasClamp,
+                cull = hr.CullMode.0,
+                depth_clip = hr.DepthClipEnable.as_bool(),
+                depth_func = g.depth.DepthFunc.0,
+                "shadow/depth-only PSO rasterizer state"
+            );
+        }
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
@@ -1184,7 +1274,7 @@ impl HostPipeline {
             }),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: g.sample_mask,
-            RasterizerState: g.rasterizer,
+            RasterizerState: g.host_rasterizer(),
             DepthStencilState: g.depth,
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
                 pInputElementDescs: g.inputs.as_ptr(),
@@ -1286,7 +1376,7 @@ impl HostPipeline {
                         GS: r_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| bc(gs)),
                         BlendState: host_blend(&g.blend, &g.targets),
                         SampleMask: g.sample_mask,
-                        RasterizerState: g.rasterizer,
+                        RasterizerState: g.host_rasterizer(),
                         DepthStencilState: g.depth,
                         InputLayout: D3D12_INPUT_LAYOUT_DESC {
                             pInputElementDescs: g.inputs.as_ptr(),
@@ -1528,7 +1618,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.host_rasterizer()),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1547,7 +1637,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.host_rasterizer()),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),

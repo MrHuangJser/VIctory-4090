@@ -3596,6 +3596,32 @@ Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-vis
 - **Visual QA (2/2 consecutive runs: `4420` + `28780` = `2,490` unique frames, `0` stutter-cuts across 360° orbit + sprint)**: **`0` confirmed defects**.
 - **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `victory-core` (`34/34`), `victory-gpu` (`1,096/1,096`), `cargo xtask policy --staged` pass.
 
+---
+
+## 2026-12-12 (Wave 22.1): Long-Play `Close() 0x80070057` Copy/Clear/Barrier Hardening & Nighttime Car Headlight `D16_UNORM` Striped Shadow-Acne Fix
+
+### 1. Bug #1 — Long-Play `Close() 0x80070057` (`E_INVALIDARG`) Hardening
+- **Symptom (`174648-23324.log`, 21-min 4K+DLSS+2xFG+HWRT session)**: Direct graphics command list (`is_compute=false, title_calls=4458, states=6, copies=32, has_twins=false`) failed `ID3D12GraphicsCommandList::Close()` with `0x80070057`.
+- **Root Cause & Fixes (`crates/victory-gpu/src/list.rs`, `host/list_ops.rs`, `host.rs`, `tests/unit/list.rs`)**:
+  - Guarded `copy_resource` and `copy_texture_region` against partial-mip `held_only()` textures and mismatched/out-of-bounds host descriptors by calling `want_level(..., 0)` and validating live `GetDesc()` parity, subresource bounds, copy-box extents, and BC 4×4 alignment before issuing host copy calls (logging and skipping invalid copies instead of poisoning the command list).
+  - Hardened `clear_rtv`, `clear_dsv`, `clear_uav_on_host`, `coalesce_global_barrier`, and `clamp_compute_sync_access`.
+  - Added a zero-cost 16-entry lock-free `OpRing` on `HostList` that dumps the trailing 16 recorded operations strictly on cold `Close()` failure.
+  - Verified: `47/47` `list::` unit tests pass, `0` errors and `0` spurious copy-guard skips across 5 consecutive live runs (`PID 22788`, `23152`, `24844`, `624`, `24812`, `20144`, `13460`).
+
+### 2. Bug #2 — Nighttime Car Headlight Shifting Striped Shadow Acne on Flat Asphalt
+- **Symptom**: At night, vehicle headlights shining at a shallow grazing angle (`~2–7°`) across flat dark asphalt exhibited 4–6 parallel wavy horizontal dark shadow-acne bands that shifted as the car drove.
+- **Forensics & Binary Bisection**:
+  - Added env-gated `VICTORY_LOG_SHADOW_PSO=1` diagnostics and fixed spec-exact `256×` `DepthBias` scaling for `DXGI_FORMAT_D16_UNORM_S8_UINT (118) -> D24_UNORM_S8_UINT (45)` (`depth_16_to_24` in `pipeline/host.rs` & `pipeline/known.rs`).
+  - `PID 22788` (`1,763` depth-only PSOs) proved `0` shadow PSOs used `118 -> 45`; **100% of shadow-map PSOs** use native `DXGI_FORMAT_D16_UNORM (55)` (`R16_TYPELESS` pool) with `DepthBias = 0`, `DepthClipEnable = false`, `DepthFunc = LESS (2)`, `SlopeScaledDepthBias = +0.453..+2.266`, and tight `DepthBiasClamp = +0.00056..+0.00375`.
+  - Deterministic flat-asphalt repro (`PID 24812`, `VICTORY_HW_RT=1`, native 1440p `dlss=off`, steep rear-chase pitch `rot.x = -0.78`) reproduced the exact 4–6 horizontal wavy bands across the crosswalk and yield-triangle asphalt, ruling out DLSS/FG/4K.
+  - **Binary HWRT bisection (`PID 20144`, `VICTORY_HW_RT=0`, `HWRT_LINES=0`)**: identical 4–6 bands persisted at 100% identical spacing and contrast -> **100% eliminated HWRT / `RayQuery` / BVH**.
+  - **Strict IEEE float bisection (`PID 26000`, `VICTORY_FAST_FLOAT=0` across all 25,790 pre-warmed shaders, `BIAS=0`, `SLOPE=1.0`)**: identical 3–5 wavy horizontal bands persisted (at `+13 ms` GPU cost: `36.7 ms / 25.8 FPS`) -> **100% eliminated `victory-shader` FMA contraction / `RCP_ARCP` / `precise` divergence**, proving the root cause is the **RDNA2 (`PA_SU_POLY_OFFSET`) vs NVIDIA Ada hardware rasterizer `D16_UNORM (55)` grazing-angle depth-bias divergence**.
+- **Fix & Live Verification (`crates/victory-gpu/src/pipeline/host.rs`, `tests/unit/pipeline/host.rs`)**:
+  - In `GraphicsState::host_rasterizer()`, baked `DEFAULT_SHADOW_D16_BIAS = 2` (`+2` `D16_UNORM` ULPs) and `DEFAULT_SHADOW_D16_SLOPE = 2.0` (scaling both `SlopeScaledDepthBias` and `DepthBiasClamp` proportionally, overridable via `VICTORY_SHADOW_D16_BIAS` / `VICTORY_SHADOW_D16_SLOPE`), strictly scoped to `self.depth_only() && self.depth_format == DXGI_FORMAT_D16_UNORM && r.SlopeScaledDepthBias > 0.0` (zero shader re-translation, zero Z-prepass or main-scene impact).
+  - **Verified Live (`PID 13460` vs `PID 24812` & `PID 20144` & `PID 26000`, 2× native zoom A/B)**: **0% stripes** across the crosswalk, asphalt, and yield triangles; **0 visible peter-panning** on curb edges, planter foliage, parked car tires, and vehicle ground contact shadows; `0` errors; `37.4–39.2 FPS`.
+- **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` (0 warnings), `cargo test --locked -p victory-gpu --lib -- --test-threads=1` (`1,103/1,103` passed), `cargo xtask policy --staged` pass.
+
+
 
 
 

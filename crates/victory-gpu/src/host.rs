@@ -1972,6 +1972,9 @@ pub(crate) struct HostList {
     /// is currently open on `self.list` and must be closed before the next bind
     /// or `Close()`.
     marker_open: std::sync::atomic::AtomicBool,
+    /// Lock-free 16-entry ring buffer of recent host D3D12 commands for cold
+    /// `Close()` failure diagnostics (zero allocs, ~1 ns per recorded op).
+    op_ring: list_ops::OpRing,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -5039,6 +5042,7 @@ impl Host {
                 meter: AtomicU32::new(meter),
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 marker_open: std::sync::atomic::AtomicBool::new(false),
+                op_ring: list_ops::OpRing::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -9027,7 +9031,7 @@ impl Host {
     }
 }
 
-mod list_ops;
+pub(crate) mod list_ops;
 use list_ops::{PreludePlan, RELAY_PROF, SUBMIT_PROF};
 
 /// The numbers of [`HostList::epoch`].

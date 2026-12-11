@@ -2262,3 +2262,156 @@ fn buffer_barrier_sanitizer_strips_texture_sync_and_widens_incompatible_duplicat
     );
     assert_eq!(widened, (0x80 | 0x200, 0x80, 0, 0));
 }
+
+#[cfg(windows)]
+#[test]
+fn copy_resource_compatible_rejects_partial_mip_or_dim_mismatch() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+    let make = |w: u64, h: u32, mips: u16, slices: u16, dim: D3D12_RESOURCE_DIMENSION| {
+        D3D12_RESOURCE_DESC {
+            Dimension: dim,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: slices,
+            MipLevels: mips,
+            Format: DXGI_FORMAT(71), // BC1_UNORM
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        }
+    };
+
+    let full = make(1024, 1024, 11, 1, D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+    let same = make(1024, 1024, 11, 1, D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+    let partial_mip = make(512, 512, 10, 1, D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+    let diff_slices = make(1024, 1024, 11, 6, D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+    let diff_dim = make(1024, 1024, 11, 1, D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+
+    assert!(copy_resource_compatible(&full, &same));
+    assert!(!copy_resource_compatible(&full, &partial_mip));
+    assert!(!copy_resource_compatible(&full, &diff_slices));
+    assert!(!copy_resource_compatible(&full, &diff_dim));
+}
+
+#[cfg(windows)]
+#[test]
+fn copy_texture_region_valid_rejects_oob_subresource_box_and_unaligned_bc() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+    let bc_tex = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 4, // 64, 32, 16, 8
+        Format: DXGI_FORMAT(77), // BC3_UNORM
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let box_valid = D3D12_BOX { left: 0, top: 0, front: 0, right: 16, bottom: 16, back: 1 };
+    let box_oob = D3D12_BOX { left: 0, top: 0, front: 0, right: 32, bottom: 16, back: 1 };
+    let box_empty = D3D12_BOX { left: 8, top: 0, front: 0, right: 8, bottom: 16, back: 1 };
+    let box_unaligned = D3D12_BOX { left: 2, top: 0, front: 0, right: 18, bottom: 16, back: 1 };
+
+    // Valid copy into mip 2 (16x16) at (0, 0, 0)
+    assert!(copy_texture_region_valid(
+        &bc_tex, 0, 2, 0, 0, 0, Some(&bc_tex), 0, 2, Some(box_valid),
+    ));
+    // OOB subresource index (only 4 mips * 1 slice = 4 subresources)
+    assert!(!copy_texture_region_valid(
+        &bc_tex, 0, 4, 0, 0, 0, Some(&bc_tex), 0, 0, Some(box_valid),
+    ));
+    // OOB box width (32 > mip 2 width 16)
+    assert!(!copy_texture_region_valid(
+        &bc_tex, 0, 2, 0, 0, 0, Some(&bc_tex), 0, 0, Some(box_oob),
+    ));
+    // Empty box (left == right)
+    assert!(!copy_texture_region_valid(
+        &bc_tex, 0, 0, 0, 0, 0, Some(&bc_tex), 0, 0, Some(box_empty),
+    ));
+    // Unaligned BC destination coordinate (x = 2)
+    assert!(!copy_texture_region_valid(
+        &bc_tex, 0, 0, 2, 0, 0, Some(&bc_tex), 0, 0, Some(box_valid),
+    ));
+    // Unaligned BC box left (left = 2)
+    assert!(!copy_texture_region_valid(
+        &bc_tex, 0, 0, 0, 0, 0, Some(&bc_tex), 0, 0, Some(box_unaligned),
+    ));
+    // Valid 4x4 BC copy into 1x1 tail mip (effective extent aligns up to 4x4)
+    let bc_tail = D3D12_RESOURCE_DESC { MipLevels: 7, ..bc_tex }; // mip 6 is 1x1
+    let box_4x4 = D3D12_BOX { left: 0, top: 0, front: 0, right: 4, bottom: 4, back: 1 };
+    assert!(copy_texture_region_valid(
+        &bc_tail, 0, 6, 0, 0, 0, None, COPY_KIND_FOOTPRINT, 0, Some(box_4x4),
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn clamp_compute_sync_access_forces_no_access_when_sync_is_none() {
+    const NO_ACCESS: u32 = 0x8000_0000;
+    const SYNC_CS: u32 = 0x80;
+    const UAV: u32 = 0x10;
+
+    let (sb, sa, ab, aa) = clamp_compute_sync_access(0, SYNC_CS, 0, UAV);
+    assert_eq!(sb, 0);
+    assert_eq!(ab, NO_ACCESS, "SYNC_NONE must be paired with NO_ACCESS");
+    assert_eq!(sa, SYNC_CS);
+    assert_eq!(aa, UAV);
+
+    let (sb2, sa2, ab2, aa2) = clamp_compute_sync_access(SYNC_CS, 0, UAV, 0);
+    assert_eq!(sb2, SYNC_CS);
+    assert_eq!(ab2, UAV);
+    assert_eq!(sa2, 0);
+    assert_eq!(aa2, NO_ACCESS, "SYNC_NONE must be paired with NO_ACCESS");
+}
+
+#[cfg(windows)]
+#[test]
+fn validate_clear_rects_filters_empty_and_skips_all_invalid() {
+    use windows::Win32::Foundation::RECT;
+
+    assert!(matches!(validate_clear_rects(None), ClearRects::Full));
+    assert!(matches!(validate_clear_rects(Some(&[])), ClearRects::Full));
+
+    let good = [RECT { left: 0, top: 0, right: 16, bottom: 16 }];
+    assert!(matches!(validate_clear_rects(Some(&good)), ClearRects::Slice(s) if s.len() == 1));
+
+    let bad = [
+        RECT { left: 10, top: 0, right: 10, bottom: 16 },
+        RECT { left: 0, top: 20, right: 16, bottom: 10 },
+    ];
+    assert!(matches!(validate_clear_rects(Some(&bad)), ClearRects::Skip));
+
+    let mixed = [bad[0], good[0], bad[1]];
+    match validate_clear_rects(Some(&mixed)) {
+        ClearRects::Filtered(v) => assert_eq!(v.len(), 1),
+        _ => panic!("expected Filtered with 1 valid rect"),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn op_ring_records_last_16_entries_in_order_and_resets_cleanly() {
+    use crate::host::list_ops::{OpRing, OP_BARRIER, OP_COPY_TEX_REG};
+
+    let ring = OpRing::new();
+    assert!(ring.dump().is_empty());
+    assert_eq!(ring.format_dump(), "<none>");
+
+    for i in 0..20u64 {
+        let tag = if i % 2 == 0 { OP_COPY_TEX_REG } else { OP_BARRIER };
+        ring.record(tag, i + 100, i + 200);
+    }
+    let dumped = ring.dump();
+    assert_eq!(dumped.len(), 16);
+    assert_eq!(dumped[0], (OP_COPY_TEX_REG, 104, 204));
+    assert_eq!(dumped[15], (OP_BARRIER, 119, 219));
+    assert!(ring.format_dump().contains("CopyTexReg(0x68,0xcc)"));
+
+    ring.reset();
+    assert!(ring.dump().is_empty());
+    ring.record(OP_COPY_TEX_REG, 1, 2);
+    assert_eq!(ring.dump(), vec![(OP_COPY_TEX_REG, 1, 2)]);
+}

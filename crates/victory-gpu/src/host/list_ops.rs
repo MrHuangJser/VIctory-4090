@@ -1,9 +1,93 @@
 //! `HostList` recording, barrier-transition, prelude-building, indirect/batch
 //! finalisation, and submission-close operations extracted from `host.rs`.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::*;
+
+/// Compact operation tags for [`OpRing`] (zero-alloc cold `Close()` crash trail).
+pub(crate) const OP_COPY_TEX_REG: u8 = 1;
+pub(crate) const OP_COPY_RES: u8 = 2;
+pub(crate) const OP_COPY_BUF: u8 = 3;
+pub(crate) const OP_BARRIER: u8 = 4;
+pub(crate) const OP_RB: u8 = 5;
+pub(crate) const OP_CLEAR_RTV: u8 = 6;
+pub(crate) const OP_CLEAR_DSV: u8 = 7;
+pub(crate) const OP_CLEAR_UAV: u8 = 8;
+
+/// Lock-free 16-entry ring buffer of the most recent D3D12 commands recorded
+/// into a [`HostList`]. Zero heap allocations and ~1 ns (`Relaxed` atomics) on
+/// the hot path; formatted only on the cold `HostList::close()` failure path.
+pub(crate) struct OpRing {
+    entries: [[AtomicU64; 2]; 16],
+    cursor: AtomicUsize,
+}
+
+impl OpRing {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 16],
+            cursor: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record(&self, tag: u8, a: u64, b: u64) {
+        let idx = self.cursor.fetch_add(1, Ordering::Relaxed) & 15;
+        let packed = (u64::from(tag) << 56) | (a & 0x00ff_ffff_ffff_ffff);
+        self.entries[idx][0].store(packed, Ordering::Relaxed);
+        self.entries[idx][1].store(b, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn reset(&self) {
+        self.cursor.store(0, Ordering::Relaxed);
+    }
+
+    /// Returns up to the last 16 recorded `(tag, a, b)` entries in chronological order.
+    pub(crate) fn dump(&self) -> Vec<(u8, u64, u64)> {
+        let total = self.cursor.load(Ordering::Relaxed);
+        let count = total.min(16);
+        let start = total.saturating_sub(count);
+        let mut out = Vec::with_capacity(count);
+        for i in start..total {
+            let slot = &self.entries[i & 15];
+            let p = slot[0].load(Ordering::Relaxed);
+            let b = slot[1].load(Ordering::Relaxed);
+            let tag = (p >> 56) as u8;
+            let a = p & 0x00ff_ffff_ffff_ffff;
+            out.push((tag, a, b));
+        }
+        out
+    }
+
+    pub(crate) fn format_dump(&self) -> String {
+        let entries = self.dump();
+        if entries.is_empty() {
+            return String::from("<none>");
+        }
+        let mut s = String::new();
+        for (i, (tag, a, b)) in entries.iter().enumerate() {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            let name = match *tag {
+                OP_COPY_TEX_REG => "CopyTexReg",
+                OP_COPY_RES => "CopyRes",
+                OP_COPY_BUF => "CopyBuf",
+                OP_BARRIER => "Barrier",
+                OP_RB => "RB",
+                OP_CLEAR_RTV => "ClearRTV",
+                OP_CLEAR_DSV => "ClearDSV",
+                OP_CLEAR_UAV => "ClearUAV",
+                _ => "Op",
+            };
+            use std::fmt::Write;
+            let _ = write!(s, "{name}({a:#x},{b:#x})");
+        }
+        s
+    }
+}
 
 /// Whether `HostList::take_coming` waits at submission (`execute_parts_inner` /
 /// `submit`) instead of blocking `HostList::close` on a `victory-list-*` worker
@@ -26,6 +110,13 @@ fn coalesce_shadow_refresh_on() -> bool {
 }
 
 impl HostList {
+    /// Records a lightweight operation tag and two payload words into the
+    /// per-list 16-entry ring buffer for cold `Close()` failure diagnostics.
+    #[inline]
+    pub(crate) fn record_op(&self, tag: u8, a: u64, b: u64) {
+        self.op_ring.record(tag, a, b);
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     pub(super) fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -204,6 +295,7 @@ impl HostList {
                 (d.copies.len(), d.texture_backs.len())
             };
             let debug_msg = host().and_then(|h| h.log_messages());
+            let recent_ops = self.op_ring.format_dump();
             tracing::error!(
                 is_compute = self.is_compute,
                 title_calls = self.title_calls(),
@@ -211,6 +303,7 @@ impl HostList {
                 copies = copies_n,
                 texture_backs = texture_backs_n,
                 has_twins = self.has_twins.load(Ordering::Relaxed),
+                recent_ops = %recent_ops,
                 debug = ?debug_msg,
                 "host command list Close() failure context"
             );
@@ -423,6 +516,7 @@ impl HostList {
         }
         self.recycle_read_backs();
         self.deferred().clear();
+        self.op_ring.reset();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if self.has_twins.swap(false, Ordering::Relaxed) {
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();

@@ -1743,3 +1743,131 @@ fn root_signature_flags_deny_absent_stages_and_respect_mesh_tier() {
         }
     }
 }
+
+#[test]
+fn d16_s8_substitution_scales_depth_bias_256x_regardless_of_subobject_order() {
+    let make_rast_sub = |bias: i32| -> Vec<u8> {
+        let mut r = D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_BACK,
+            DepthBias: bias,
+            SlopeScaledDepthBias: -1.5,
+            DepthBiasClamp: 0.0,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        };
+        let mut buf = vec![0u8; 4 + std::mem::size_of::<D3D12_RASTERIZER_DESC>()];
+        buf[0..4].copy_from_slice(&10u32.to_le_bytes());
+        // SAFETY: `r` is a POD `repr(C)` struct of `size_of::<D3D12_RASTERIZER_DESC>()` bytes.
+        let raw = unsafe {
+            std::slice::from_raw_parts(
+                (&mut r as *mut D3D12_RASTERIZER_DESC).cast::<u8>(),
+                std::mem::size_of::<D3D12_RASTERIZER_DESC>(),
+            )
+        };
+        buf[4..].copy_from_slice(raw);
+        buf
+    };
+    let make_dsv_sub = |fmt: u32| -> [u8; 8] {
+        let mut buf = [0u8; 8];
+        buf[0..4].copy_from_slice(&16u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&fmt.to_le_bytes());
+        buf
+    };
+
+    // Order A: subobject 10 (rasterizer) before subobject 16 (D16_UNORM_S8_UINT = 118).
+    let rast_a = make_rast_sub(-50);
+    let dsv_118 = make_dsv_sub(118);
+    let mut g_a = GraphicsState::default();
+    // SAFETY: both buffers hold valid whole subobjects (10 and 16).
+    unsafe {
+        g_a.read(10, rast_a.as_ptr());
+        g_a.read(16, dsv_118.as_ptr());
+    }
+    assert!(g_a.depth_16_to_24);
+    assert_eq!(g_a.depth_format.0, 45);
+    assert_eq!(g_a.rasterizer.DepthBias, -50);
+    assert_eq!(g_a.host_rasterizer().DepthBias, -50 * 256);
+
+    // Order B: subobject 16 (118) before subobject 10 (rasterizer).
+    let rast_b = make_rast_sub(12);
+    let mut g_b = GraphicsState::default();
+    // SAFETY: both buffers hold valid whole subobjects (16 and 10).
+    unsafe {
+        g_b.read(16, dsv_118.as_ptr());
+        g_b.read(10, rast_b.as_ptr());
+    }
+    assert!(g_b.depth_16_to_24);
+    assert_eq!(g_b.host_rasterizer().DepthBias, 12 * 256);
+
+    // Native D24_UNORM_S8_UINT (45), D16_UNORM (55), and D32_FLOAT (40) do NOT scale.
+    for fmt in [45u32, 55, 40] {
+        let dsv = make_dsv_sub(fmt);
+        let mut g = GraphicsState::default();
+        // SAFETY: valid whole subobjects (10 and 16).
+        unsafe {
+            g.read(10, rast_a.as_ptr());
+            g.read(16, dsv.as_ptr());
+        }
+        assert!(!g.depth_16_to_24);
+        assert_eq!(g.host_rasterizer().DepthBias, -50);
+        if fmt == 45 {
+            assert_ne!(g.describe(), g_a.describe());
+        }
+    }
+}
+
+#[test]
+fn d16_shadow_bias_and_slope_override_scopes_strictly_to_sloped_d16_depth_only_psos() {
+    let mut shadow = GraphicsState::default();
+    shadow.targets.NumRenderTargets = 0;
+    shadow.depth_format = DXGI_FORMAT_D16_UNORM;
+    shadow.rasterizer.DepthBias = 0;
+    shadow.rasterizer.SlopeScaledDepthBias = 1.132_812_5;
+    shadow.rasterizer.DepthBiasClamp = 0.0015;
+
+    // Verify baked production defaults (BIAS=2, SLOPE=2.0) and neutral override (0, 1.0).
+    assert_eq!(GraphicsState::DEFAULT_SHADOW_D16_BIAS, 2);
+    assert_eq!(GraphicsState::DEFAULT_SHADOW_D16_SLOPE, 2.0);
+    let boosted = shadow.host_rasterizer_with(
+        GraphicsState::DEFAULT_SHADOW_D16_BIAS,
+        GraphicsState::DEFAULT_SHADOW_D16_SLOPE,
+    );
+    assert_eq!(boosted.DepthBias, 2);
+    assert!((boosted.SlopeScaledDepthBias - 2.265_625).abs() < 1e-6);
+    assert!((boosted.DepthBiasClamp - 0.003).abs() < 1e-6);
+    let neutral = shadow.host_rasterizer_with(0, 1.0);
+    assert_eq!(neutral.DepthBias, 0);
+    assert_eq!(neutral.SlopeScaledDepthBias, shadow.rasterizer.SlopeScaledDepthBias);
+    assert_eq!(neutral.DepthBiasClamp, shadow.rasterizer.DepthBiasClamp);
+
+    // Invalid slope multipliers (0, negative, NaN, inf) are ignored; bias still applies.
+    for bad in [0.0f32, -2.0, f32::NAN, f32::INFINITY] {
+        let r = shadow.host_rasterizer_with(3, bad);
+        assert_eq!(r.DepthBias, 3);
+        assert_eq!(r.SlopeScaledDepthBias, shadow.rasterizer.SlopeScaledDepthBias);
+        assert_eq!(r.DepthBiasClamp, shadow.rasterizer.DepthBiasClamp);
+    }
+
+    // Z-prepass (slope == 0.0) on D16_UNORM is untouched.
+    let mut zpre = shadow.clone();
+    zpre.rasterizer.SlopeScaledDepthBias = 0.0;
+    let r_zpre = zpre.host_rasterizer_with(2, 2.0);
+    assert_eq!(r_zpre.DepthBias, 0);
+    assert_eq!(r_zpre.SlopeScaledDepthBias, 0.0);
+    assert_eq!(r_zpre.DepthBiasClamp, 0.0015);
+
+    // Main-scene D32_FLOAT_S8X24_UINT depth-only PSO is untouched.
+    let mut main_d32 = shadow.clone();
+    main_d32.depth_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    let r_d32 = main_d32.host_rasterizer_with(2, 2.0);
+    assert_eq!(r_d32.DepthBias, 0);
+    assert_eq!(r_d32.SlopeScaledDepthBias, shadow.rasterizer.SlopeScaledDepthBias);
+
+    // Colour-target PSO with D16_UNORM is untouched.
+    let mut color = shadow.clone();
+    color.targets.NumRenderTargets = 1;
+    let r_color = color.host_rasterizer_with(2, 2.0);
+    assert_eq!(r_color.DepthBias, 0);
+    assert_eq!(r_color.SlopeScaledDepthBias, shadow.rasterizer.SlopeScaledDepthBias);
+}
