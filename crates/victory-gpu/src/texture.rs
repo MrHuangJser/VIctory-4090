@@ -1752,6 +1752,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         .unwrap_or(0);
     let buffer = match shared_zeros(host, most) {
         Some(buffer) => {
+            list.keep(&buffer);
             // Each subresource reads the same zeros from the start.
             for footprint in &mut footprints {
                 footprint.Offset = 0;
@@ -1792,9 +1793,9 @@ fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
     if size > 256 << 20 {
         return None;
     }
-    static ZEROS: Mutex<(Option<(ID3D12Resource, u64)>, Vec<ID3D12Resource>)> = Mutex::new((None, Vec::new()));
+    static ZEROS: Mutex<Option<(ID3D12Resource, u64)>> = Mutex::new(None);
     let mut zeros = ZEROS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((buffer, len)) = &zeros.0
+    if let Some((buffer, len)) = &*zeros
         && *len >= size
     {
         return Some(buffer.clone());
@@ -1833,10 +1834,14 @@ fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
         }
     };
     crate::host::name(&buffer, || format!("zeros {len:#x}"));
-    if let Some((outgrown, _)) = zeros.0.take() {
-        zeros.1.push(outgrown);
+    crate::hostmem::committed(crate::hostmem::Pool::Upload, &heap, &buffer);
+    let outgrown = zeros.replace((buffer.clone(), len)).map(|(b, _)| b);
+    drop(zeros);
+    if let Some(outgrown) = outgrown {
+        // Retire after in-flight GPU work finishes instead of leaking outgrown
+        // power-of-two zero buffers (124–252 MiB VRAM) for the entire process.
+        crate::host::retire_resource(outgrown);
     }
-    zeros.0 = Some((buffer.clone(), len));
     Some(buffer)
 }
 
@@ -1883,7 +1888,9 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 host.device
                     .GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
             }
-            let made = shared_zeros(host, bytes).or_else(|| {
+            let made = shared_zeros(host, bytes)
+                .inspect(|b| list.keep(b))
+                .or_else(|| {
                 let (buffer, data) = list.upload(host, bytes)?;
                 // SAFETY: a mapped buffer of `bytes` bytes, just made.
                 unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };

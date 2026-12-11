@@ -3621,6 +3621,46 @@ Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-vis
   - **Verified Live (`PID 13460` vs `PID 24812` & `PID 20144` & `PID 26000`, 2× native zoom A/B)**: **0% stripes** across the crosswalk, asphalt, and yield triangles; **0 visible peter-panning** on curb edges, planter foliage, parked car tires, and vehicle ground contact shadows; `0` errors; `37.4–39.2 FPS`.
 - **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` (0 warnings), `cargo test --locked -p victory-gpu --lib -- --test-threads=1` (`1,103/1,103` passed), `cargo xtask policy --staged` pass.
 
+---
+
+## 2026-12-12 (Wave 23): Long-Play VRAM Surgery (Shadow Revert + Exact-Fit `4M/6M` `BAR_HEAPS`, 3-Tier `Streamed`, 3-Class `8M` `HWRT` Defrag, & Track D Lazy Depth Twins / `DEAD_RT` / Lossless Idle-RT `Evict`)
+
+### 1. Shadow Revert & 32-Minute Long-Play Forensics
+- Reverted the 4 `D16_UNORM` shadow bias files from `625a19aa` in `35f4d6f2` per user request, keeping 100% of the `0x80070057` crash fix (which passed a 32-minute 4K+DLSS+2xFG+HWRT session `194414-17072.log` with **`0` errors**).
+- Forensic analysis of the 32-minute session exposed why late-game VRAM climbed to `21.2 / 22.0 GB` (97%, `749` `no_room` events), spilling `4,522 MB` of active title buffers into PC Shared RAM (`5.5 GB` shared / `38.6 GB` commit) and tripling `gpu_busy` (`20.4 -> 66.8 ms`, `40.9 -> 14.4 FPS`):
+  1. **Track A (`BAR_HEAPS` `4,080–4,608 MB`)**: `HostHeap::kept` / `buffer_sweep` / `ListViews` bindless descriptor refs pinned `~1` `4/6 MiB` window per `12 MiB` heap (`309` sparse blocks = `3,079 MB` dead slack), and PC-spilled active buffers had no BAR re-promotion path.
+  2. **Track B (`Streamed` `4,307 MB`, `1,427 MB` free holes)**: `16 MiB` blocks mixed `64–512 KiB` partial-mip churn with `1–8 MiB` textures, and `VICTORY_SLOT_EVICT` evicted `0 MB` because `evictable_slots` blocked bindless slots even when their backing title memory was `wholly_unmapped`, and discarded unslotted idle textures.
+  3. **Track C (`HWRT` `1,687 MB` vs `883 MB` live)**: `BLAS_ARENA` mixed 2-frame ephemeral pre-compaction builds with permanent `ALLOW_UPDATE` and uncompacted static BLASes in `16 MiB` chunks (`~514 MiB` Swiss-cheese holes).
+  4. **Track D (`texObj + untrk` `+1.75 GB` monotonic climb)**: `shared_zeros` leaked outgrown power-of-two buffers permanently in `ZEROS.1` (`124–252 MiB`), `has_twin()` eagerly allocated `316/316` depth twins including `~280` never-UAV-written `D16` shadow maps (`297 MB` raw), `DEAD_RT` sweep (`resource.rs:3398`) was dead code (`!fills && placed` always false), and closed mode-switch RTs (Pause Menu `+448 MB`, Submenu `+95 MB`, Cutscene `+497 MB`) stayed `Priority::Critical` forever.
+
+### 2. Fixes Landed & `<1s` Pre-Flight Simulation Proof
+- **Track A (`shadow/bar_pool.rs`, `shadow.rs`, `tests/unit/{pool,shadow/window_tests}.rs`)**:
+  - Replaced `12 MiB` `BAR_HEAPS` with **Exact-Fit `4 MiB` / `6 MiB` `BarHeapBlock`s** (`0.0%` survivor-pinning waste on `4 MiB` and `6 MiB` windows even with `100%` unmovable `HostHeap::kept` refs!) plus a `40 MiB` (`4×4M + 4×6M`) warm `CachedBarSlot` pool for zero-`Map` reuse, immediate excess empty-heap return, and safe `promote_pc_spilled_to_bar()` re-promotion.
+  - `[SIM-3]` (`0.32s`): `BAR_HEAPS` trough **`4,152 -> 2,254 MB` (`-1,898 MB`, waste `47.5% -> 3.3%`)**, peak **`5,808 -> 5,402 MB` (`-406 MB`)** — beating even an ideal omniscient 2-class `12 MiB` oracle!
+- **Track B (`pool.rs`, `descriptor.rs`, `resource.rs`, `tests/unit/{pool,resource}.rs`)**:
+  - Added 3-tier size-class texture pools (`SMALL 4 MiB <= 64 KiB`, `MED_TEXTURES 8 MiB <= 512 KiB`, `TEXTURES 16 MiB > 512 KiB`) + byte-paced reclaim (`64/128 MiB/sweep`) + safe `wholly_unmapped` bindless slot reclamation and direct unslotted `references == 1` idle texture eviction in `slot_evict`.
+  - `[SIM-1]`: **`-22.7%` vs Wave 22 / `-32.4%` vs Baseline**.
+- **Track C (`hwrt/arena.rs`, `hwrt.rs`, `tests/unit/hwrt.rs`)**:
+  - Split into 3 lifetime-segregated **`8 MiB`** arenas (`Staging`, `Update`, `Compact`), promoted uncompacted static BLASes out of `Staging` via `COPY_MODE_CLONE`, and added throttled zero-stall sparse-chunk evacuation (`<= 24` BLASes / `<= 2 MiB`/frame via `COPY_MODE_CLONE` + native DXR 1.1 out-of-place `PERFORM_UPDATE` refits).
+  - `[SIM-HWRT]` (`0.73s`): `2,128 -> 1,632 MiB` (**`-496 MiB`**, holes **`514 -> 18 MiB`**, **`-96.5%`**), verified `0` errors under `VICTORY_D3D12_DEBUG=1`.
+- **Track D (`texture.rs`, `host/buffers.rs`, `hostmem.rs`, `resource.rs`, `residency.rs`, `host/list_ops.rs`, `list.rs`, `tests/unit/{hostmem,texture,resource}.rs`)**:
+  - **P0**: Fixed `shared_zeros` permanent leak (`host::retire_resource(outgrown)` + `list.keep`), tagged `mapped_card_buffer_local`, guarded `u64::MAX` in `hostmem`. Live RTX 4090 Probe `T1` proved `Committed` vs `Placed` RTs are exact `1.00x` and `ID3D12Device::Evict()` frees `100.0%` (`-240/240 MB`) of local VRAM cleanly.
+  - **P1**: True lazy single-plane (`!WITH_STENCIL`) depth twins (`behind = 2`, plus intra-list `depth_touched_in_list` check in `HostList::twin_use` and `list.rs:5263` `depth_and_unordered` + `legal_state` guard against non-UAV depth barriers).
+  - **P2**: Fixed `DEAD_RT` sweep (`!committed(r.data(), 1) || superseded(&newest_targets, at, r.data())`).
+  - **P3**: Lossless idle-RT residency demotion (`Priority::Low` @30s, `ID3D12Device::Evict` @60s when `strong_count == 1 && references == 1 && !shared_alias`, transparent 1-cycle `MakeResident` on re-entry).
+  - `[SIM-RT]` (`0.32s`): `3,584 -> 2,484 MB` (**`-1,100 MB`**, `0` active RTs touched).
+
+### 3. Controlled 4-District Cross-Map `vram-tour` Live A/B (`120s`, 4 × `30s` Warps, Native 1440p HWRT) & 2/2 Zero-Flicker Sign-Off
+- **Baseline (`PID 26972`) vs Wave 23 Run 4 (`PID 21916`) & Run 5 (`PID 24496`)** (matched `0–1%` idle GPU):
+  - **DXGI Card VRAM Z1→Z4**: Baseline climbed `16,655 → 16,845 MB`; Wave 23 **declined** `16,144 → 15,328 MB` (`r4`, **`-1,517 MB`**) and `16,732 → 15,765 MB` (`r5`, **`-1,080 MB`**).
+  - **BAR Heaps / Slack (Z4)**: `5,832 -> 3,988–4,646 MB` (**`-1,186 to -1,844 MB`**); BAR slack `2,723 -> 750–1,050 MB` (**`-1,673 to -1,973 MB`**).
+  - **Track D (`texObj + untrk`, Z4)**: `4,735 -> 3,465–3,480 MB` (**`-1,255 to -1,270 MB`**).
+  - **Track C (`HWRT`)**: `1,520 MB` arena for `1,533–1,535 MB` live (**`0%` arena hole**, `remap_missed = 0`).
+  - **Performance**: `1% Low 26.17 -> 27.25 / 26.34 FPS`, `GPU 17.29 -> 17.32 / 17.14 ms`, `CPU 13.49 -> 13.54 / 13.37 ms`, `Refreshes 5.54 -> 5.13 / 4.96 ms` (**`-0.41 to -0.58 ms` faster**), `0` errors, `0` `no_room`.
+- **Visual QA (2/2 Consecutive Sign-Off: `PID 21916` `4,921` frames + `PID 24496` `5,318` frames = `10,239` unique frames across all 4 districts)**: **`0` confirmed defects**, `0` black textures, instant full-detail warp-in texture streaming.
+- **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --locked`, and `cargo xtask policy --staged` all pass.
+
+
 
 
 

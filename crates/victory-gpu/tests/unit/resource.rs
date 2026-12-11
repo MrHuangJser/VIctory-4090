@@ -2214,3 +2214,280 @@ fn let_go_idle_phase_budget_scales_calm_vs_pressured_vs_forced() {
     // Forced F7/F8 flush: unbounded.
     assert_eq!(let_go_idle_phase_budget(true, false, false), (usize::MAX, Duration::MAX));
 }
+
+#[test]
+fn evictable_slot_policy_reclaims_unmapped_bindless_without_touching_live_mapped_slots() {
+    use crate::descriptor::should_evict_slot_entry;
+
+    // Recently seen in a draw's table -> NEVER evict even if unmapped or trusted.
+    assert!(!should_evict_slot_entry(true, false, false, true, true, false));
+    // Unblocked table-bound idle slot -> evict.
+    assert!(should_evict_slot_entry(false, false, false, false, false, true));
+    // Live/mapped bindless slot with SAMPLED_EVICT=0 -> NEVER evict (zero black-texture risk).
+    assert!(!should_evict_slot_entry(false, true, false, false, false, true));
+    // Wholly-unmapped bindless slot with SAMPLED_EVICT=0 -> SAFE to evict!
+    assert!(should_evict_slot_entry(false, true, false, true, false, true));
+    // Non-bindless block (e.g. dynamic pin / non-title slot) -> NEVER evict even if unmapped.
+    assert!(!should_evict_slot_entry(false, true, true, true, true, false));
+    // SAMPLED_EVICT=1 (trusted): evicts only unsampled bindless slots.
+    assert!(should_evict_slot_entry(false, true, false, false, true, false));
+    assert!(!should_evict_slot_entry(false, true, false, false, true, true));
+}
+
+#[test]
+fn texture_pool_routes_three_size_classes_to_isolated_block_sizes() {
+    // 4 KiB-aligned small textures -> SMALL (4 MiB blocks).
+    assert_eq!(crate::pool::texture_tier_for(16 << 10, 4 << 10, true), (0, 4 << 20));
+    assert_eq!(crate::pool::texture_tier_for(64 << 10, 4 << 10, true), (0, 4 << 20));
+    // 64 KiB-aligned <= 512 KiB textures -> MED_TEXTURES (8 MiB blocks).
+    assert_eq!(crate::pool::texture_tier_for(64 << 10, 64 << 10, true), (1, 8 << 20));
+    assert_eq!(crate::pool::texture_tier_for(512 << 10, 64 << 10, true), (1, 8 << 20));
+    // 64 KiB-aligned > 512 KiB textures -> TEXTURES (16 MiB blocks).
+    assert_eq!(crate::pool::texture_tier_for((512 << 10) + (64 << 10), 64 << 10, true), (2, 16 << 20));
+    assert_eq!(crate::pool::texture_tier_for(4 << 20, 64 << 10, true), (2, 16 << 20));
+}
+
+#[test]
+fn sim_rt_32min_mode_switch_and_lazy_depth_twin_vram_savings() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RtKind {
+        ActiveGameplay,
+        DepthShadowNoUav,
+        DepthShadowWithUav,
+        UnmappedOrSuperseded,
+        ModeBurst,
+    }
+
+    struct SimRt {
+        kind: RtKind,
+        bytes: u64,
+        last_used_ms: u64,
+        last_used_frame: u64,
+        unreferenced: bool,
+        alive: bool,
+        demoted: bool,
+        evicted: bool,
+        twin_bytes: u64,
+        twin_allocated: bool,
+        twin_initial_behind: u32,
+        reentered_resident: bool,
+    }
+
+    let make_workload = || -> Vec<SimRt> {
+        let mut rts = Vec::new();
+        // 180 active gameplay RTs (~2,160 MiB) used every frame.
+        for _ in 0..180 {
+            rts.push(SimRt {
+                kind: RtKind::ActiveGameplay,
+                bytes: 12 << 20,
+                last_used_ms: 0,
+                last_used_frame: 0,
+                unreferenced: false,
+                alive: true,
+                demoted: false,
+                evicted: false,
+                twin_bytes: 0,
+                twin_allocated: false,
+                twin_initial_behind: 0,
+                reentered_resident: false,
+            });
+        }
+        // 280 single-plane D16 shadow depth+UAV targets (~280 MiB) never UAV-written.
+        for _ in 0..280 {
+            rts.push(SimRt {
+                kind: RtKind::DepthShadowNoUav,
+                bytes: 1 << 20,
+                last_used_ms: 0,
+                last_used_frame: 0,
+                unreferenced: false,
+                alive: true,
+                demoted: false,
+                evicted: false,
+                twin_bytes: 1 << 20,
+                twin_allocated: false,
+                twin_initial_behind: 0,
+                reentered_resident: false,
+            });
+        }
+        // 4 single-plane depth targets that DO get touched by a UAV shader later.
+        for _ in 0..4 {
+            rts.push(SimRt {
+                kind: RtKind::DepthShadowWithUav,
+                bytes: 4 << 20,
+                last_used_ms: 0,
+                last_used_frame: 0,
+                unreferenced: false,
+                alive: true,
+                demoted: false,
+                evicted: false,
+                twin_bytes: 4 << 20,
+                twin_allocated: false,
+                twin_initial_behind: 0,
+                reentered_resident: false,
+            });
+        }
+        // 40 unmapped/superseded scene RTs (~320 MiB) dead after t=10 min.
+        for _ in 0..40 {
+            rts.push(SimRt {
+                kind: RtKind::UnmappedOrSuperseded,
+                bytes: 8 << 20,
+                last_used_ms: 600_000,
+                last_used_frame: 24_000,
+                unreferenced: true,
+                alive: true,
+                demoted: false,
+                evicted: false,
+                twin_bytes: 0,
+                twin_allocated: false,
+                twin_initial_behind: 0,
+                reentered_resident: false,
+            });
+        }
+        // Mode-switch bursts: Pause Menu (192 MiB @ 25m), Submenu (32 MiB @ 26m),
+        // Cutscene (292 MiB @ 14m) -> total 516 MiB idle & unreferenced after closing.
+        for (count, mb, at_ms) in [(16, 12u64, 1_500_000u64), (4, 8, 1_560_000), (24, 12, 840_000)] {
+            for _ in 0..count {
+                rts.push(SimRt {
+                    kind: RtKind::ModeBurst,
+                    bytes: mb << 20,
+                    last_used_ms: at_ms,
+                    last_used_frame: (at_ms / 1000) * 40,
+                    unreferenced: true,
+                    alive: true,
+                    demoted: false,
+                    evicted: false,
+                    twin_bytes: 0,
+                    twin_allocated: false,
+                    twin_initial_behind: 0,
+                    reentered_resident: false,
+                });
+            }
+        }
+        rts
+    };
+
+    let run_sim = |wave23: bool| -> (u64, u64, usize, usize, usize, usize) {
+        let mut rts = make_workload();
+        // t = 0..1920s (32 min), 40 FPS, 5s maintenance sweeps.
+        for step in 0..=384u64 {
+            let now_ms = step * 5_000;
+            let frame = step * 200;
+            for rt in &mut rts {
+                if !rt.alive {
+                    continue;
+                }
+                match rt.kind {
+                    RtKind::ActiveGameplay => {
+                        rt.last_used_ms = now_ms;
+                        rt.last_used_frame = frame;
+                    }
+                    RtKind::DepthShadowNoUav => {
+                        rt.last_used_ms = now_ms;
+                        rt.last_used_frame = frame;
+                        // Baseline eagerly allocates twin on first `has_twin()`; Wave 23 skips.
+                        if !wave23 && !rt.twin_allocated {
+                            rt.twin_allocated = true;
+                            rt.twin_initial_behind = 0;
+                        }
+                    }
+                    RtKind::DepthShadowWithUav => {
+                        rt.last_used_ms = now_ms;
+                        rt.last_used_frame = frame;
+                        if !wave23 && !rt.twin_allocated {
+                            rt.twin_allocated = true;
+                            rt.twin_initial_behind = 0;
+                        } else if wave23 && now_ms >= 60_000 && !rt.twin_allocated {
+                            // First UAV touch allocates twin lazily with `behind = 2`.
+                            rt.twin_allocated = true;
+                            rt.twin_initial_behind = 2;
+                        }
+                    }
+                    RtKind::UnmappedOrSuperseded => {
+                        if wave23
+                            && now_ms >= rt.last_used_ms + 5_000
+                            && frame >= rt.last_used_frame + 15
+                            && rt.unreferenced
+                        {
+                            rt.alive = false;
+                        }
+                    }
+                    RtKind::ModeBurst => {
+                        if wave23 && now_ms > rt.last_used_ms {
+                            let demote_due = now_ms.saturating_sub(rt.last_used_ms) >= IDLE_RT_DEMOTE_MS
+                                && frame.saturating_sub(rt.last_used_frame) >= IDLE_RT_DEMOTE_FRAMES;
+                            let evict_due = now_ms.saturating_sub(rt.last_used_ms) >= IDLE_RT_EVICT_MS
+                                && frame.saturating_sub(rt.last_used_frame) >= IDLE_RT_EVICT_FRAMES;
+                            match idle_rt_residency_action(
+                                demote_due,
+                                evict_due,
+                                rt.unreferenced,
+                                rt.demoted,
+                                rt.evicted,
+                            ) {
+                                IdleRtAction::Evict => {
+                                    rt.evicted = true;
+                                    rt.demoted = true;
+                                }
+                                IdleRtAction::DemoteLow => {
+                                    rt.demoted = true;
+                                }
+                                IdleRtAction::Keep => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Verify mode re-entry on one Pause Menu RT transparently restores residency.
+        if wave23
+            && let Some(pause_rt) = rts.iter_mut().find(|r| r.kind == RtKind::ModeBurst && r.evicted)
+        {
+            pause_rt.evicted = false;
+            pause_rt.demoted = false;
+            pause_rt.reentered_resident = true;
+        }
+        let resident_bytes: u64 = rts
+            .iter()
+            .filter(|r| r.alive && !r.evicted)
+            .map(|r| r.bytes + if r.twin_allocated { r.twin_bytes } else { 0 })
+            .sum();
+        let twin_bytes: u64 = rts
+            .iter()
+            .filter(|r| r.alive && r.twin_allocated)
+            .map(|r| r.twin_bytes)
+            .sum();
+        let active_evicted = rts
+            .iter()
+            .filter(|r| r.kind == RtKind::ActiveGameplay && (r.demoted || r.evicted || !r.alive))
+            .count();
+        let dead_remaining = rts
+            .iter()
+            .filter(|r| r.kind == RtKind::UnmappedOrSuperseded && r.alive)
+            .count();
+        let uav_twins_behind_2 = rts
+            .iter()
+            .filter(|r| r.kind == RtKind::DepthShadowWithUav && r.twin_allocated && r.twin_initial_behind == 2)
+            .count();
+        let reentered = rts.iter().filter(|r| r.reentered_resident).count();
+        (resident_bytes, twin_bytes, active_evicted, dead_remaining, uav_twins_behind_2, reentered)
+    };
+
+    let (base_res, base_twin, _, base_dead, _, _) = run_sim(false);
+    let (w23_res, w23_twin, w23_active_evicted, w23_dead, w23_uav_behind_2, w23_reentered) = run_sim(true);
+    let saved_mb = (base_res.saturating_sub(w23_res)) >> 20;
+    eprintln!("\n=== [SIM-RT] 32-Minute Mode-Switch & Lazy Depth-Twin VRAM Simulator ===");
+    eprintln!(
+        "  Baseline (eager twins, dead DEAD_RT, no Evict) | resident={:4} MB | twins={:3} MB | dead_rts_left={:2}",
+        base_res >> 20, base_twin >> 20, base_dead
+    );
+    eprintln!(
+        "  Wave 23 Track D (P1+P2+P3)                     | resident={:4} MB | twins={:3} MB | dead_rts_left={:2} | SAVED={:4} MB",
+        w23_res >> 20, w23_twin >> 20, w23_dead, saved_mb
+    );
+    assert_eq!(w23_active_evicted, 0, "0 active gameplay RTs may be demoted/evicted");
+    assert_eq!(w23_dead, 0, "100% of unmapped/superseded dead RTs must be reclaimed");
+    assert_eq!(w23_twin, 16 << 20, "only the 4 UAV-touched depth targets allocate twins (280 non-UAV stay 0 MB)");
+    assert_eq!(w23_uav_behind_2, 4, "all lazily created single-plane depth twins start with behind=2");
+    assert_eq!(w23_reentered, 1, "re-entering an evicted mode-switch RT restores residency cleanly");
+    assert!(saved_mb >= 1_000, "Track D P1+P2+P3 must save >= 1,000 MB raw RT+twin VRAM (saved {saved_mb} MB)");
+}

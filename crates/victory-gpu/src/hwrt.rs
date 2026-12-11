@@ -733,7 +733,7 @@ impl HwRtManager {
             recording_use: AtomicU32::new(0),
             compact_seq: AtomicU64::new(0),
             compact_sub: AtomicU64::new(0),
-            compact_pool: false,
+            arena_kind: ArenaKind::Staging,
             arena_slot: None,
         }))
     }
@@ -1084,9 +1084,16 @@ impl HwRtManager {
         } else {
             blas_alloc_size(need)
         };
+        let arena_kind = if compact_dest {
+            ArenaKind::Compact
+        } else if allow_update {
+            ArenaKind::Update
+        } else {
+            ArenaKind::Staging
+        };
         let finished = crate::host::submissions().1;
         let (buffer, gpu_va, actual_size, arena_slot) = if use_arena {
-            let arena = if compact_dest { &COMPACT_ARENA } else { &BLAS_ARENA };
+            let arena = BlasArena::arena_for(arena_kind);
             let (chunk_idx, offset, buffer, gpu_va, reused) =
                 BlasArena::alloc(arena, &self.device, alloc_size, finished, 1)?;
             STATS[27].fetch_add(1, Ordering::Relaxed);
@@ -1147,7 +1154,7 @@ impl HwRtManager {
             recording_use: AtomicU32::new(1),
             compact_seq: AtomicU64::new(0),
             compact_sub: AtomicU64::new(0),
-            compact_pool: compact_dest,
+            arena_kind,
             arena_slot,
         });
         if check_on() {
@@ -1228,7 +1235,7 @@ impl HwRtManager {
             recording_use: AtomicU32::new(1),
             compact_seq: AtomicU64::new(0),
             compact_sub: AtomicU64::new(0),
-            compact_pool: false,
+            arena_kind: ArenaKind::Staging,
             arena_slot: None,
         });
         let replaced = {
@@ -1920,6 +1927,7 @@ impl HwRtManager {
         let finished = crate::host::submissions().1;
         let max_spares = usize::from(!pressured);
         let mut trimmed = BlasArena::trim(&BLAS_ARENA, finished, max_spares);
+        trimmed.extend(BlasArena::trim(&UPDATE_ARENA, finished, max_spares));
         trimmed.extend(BlasArena::trim(&COMPACT_ARENA, finished, max_spares));
         if pressured {
             let (keep_build, keep_compact) = if commit_critical {
@@ -2671,7 +2679,15 @@ impl HwRtManager {
                     {
                         let uf = src_entry.base_flags | PERFORM_UPDATE;
                         let us = src_entry.update_scratch;
+                        // If this dynamic BLAS lives in a sparse draining `UPDATE_ARENA`
+                        // chunk, force an out-of-place DXR 1.1 refit into a fuller
+                        // non-draining chunk at zero extra GPU cost.
+                        let src_draining = src_entry.arena_kind == ArenaKind::Update
+                            && src_entry
+                                .arena_slot
+                                .is_some_and(|(c, _)| c == UPDATE_DRAIN_CHUNK.load(Ordering::Relaxed));
                         if pb.dest_va == pb.source_va
+                            && !src_draining
                             && let Some(lease) = AsLease::try_acquire_exclusive(src_entry)
                         {
                             RefitPlan::Ready(src_entry.clone(), lease, uf, us)
@@ -3529,6 +3545,7 @@ impl HwRtManager {
             self.execute_blas_batch(list, &rebuild);
         }
         self.drain_auto_compact(list, &list4);
+        self.defrag_sparse_arenas(list, &list4);
         let started = std::time::Instant::now();
         let want_compaction = b.postbuild.iter().any(|&(_, kind)| kind == 0);
         let mut flags = pc_build_flags(b.flags, want_compaction, true);
@@ -4108,6 +4125,10 @@ impl HwRtManager {
                         DECODED_IB_BYTES.load(Ordering::Relaxed) >> 20,
                     )
                 };
+                let (s_ch, s_free, _) = BlasArena::stats(&BLAS_ARENA);
+                let (u_ch, u_free, _) = BlasArena::stats(&UPDATE_ARENA);
+                let (c_ch, c_free, _) = BlasArena::stats(&COMPACT_ARENA);
+                let arena_free_mb = (s_free + u_free + c_free) >> 20;
                 tracing::info!(
                     tlas_builds = tlas_n,
                     blas_builds = STATS[0].load(Ordering::Relaxed),
@@ -4121,6 +4142,8 @@ impl HwRtManager {
                     blas_pool_hits = STATS[22].load(Ordering::Relaxed),
                     blas_pool_misses = STATS[23].load(Ordering::Relaxed),
                     blas_arenas = STATS[26].load(Ordering::Relaxed),
+                    blas_arenas_s_u_c = format_args!("{s_ch}/{u_ch}/{c_ch}"),
+                    arena_free_mb,
                     blas_arena_allocs = STATS[27].load(Ordering::Relaxed),
                     rehydrates = STATS[3].load(Ordering::Relaxed),
                     copies = STATS[4].load(Ordering::Relaxed),
@@ -4388,7 +4411,7 @@ impl HwRtManager {
         };
         let (_, finished) = crate::host::submissions();
         let next_seq = self.compact_next.load(Ordering::Acquire);
-        let mut ready: Vec<(u64, Arc<HostAs>, u64)> = Vec::new();
+        let mut ready: Vec<(u64, Arc<HostAs>, u64, bool)> = Vec::new();
         {
             let mut q = self.auto_compact_queue.lock().unwrap_or_else(|e| e.into_inner());
             let mut inspected = 0usize;
@@ -4427,7 +4450,16 @@ impl HwRtManager {
                     && existing.size.saturating_sub(compacted.next_multiple_of(256))
                         >= MIN_AUTO_COMPACT_SAVINGS
                 {
-                    ready.push((console_va, existing, compacted));
+                    ready.push((console_va, existing, compacted, true));
+                } else if existing.arena_kind == ArenaKind::Staging
+                    && existing.arena_slot.is_some()
+                    && BlasArena::stats(&BLAS_ARENA).0 >= 2
+                {
+                    // Keep `BLAS_ARENA` (staging) pure ephemeral once >1 chunk
+                    // is live: promote non-shrinking static BLASes to
+                    // `COMPACT_ARENA` via CLONE so extra staging chunks drain.
+                    let sz = existing.size;
+                    ready.push((console_va, existing, sz, false));
                 }
             }
         }
@@ -4437,7 +4469,7 @@ impl HwRtManager {
         let mut published: Vec<(u64, Arc<HostAs>, Arc<HostAs>)> = Vec::with_capacity(ready.len());
         let mut new_bufs: Vec<ID3D12Resource> = Vec::with_capacity(ready.len());
         let mut saved_bytes = 0u64;
-        for (console_va, existing, compacted) in ready {
+        for (console_va, existing, target_size, do_compact) in ready {
             let still_current = self
                 .as_map
                 .read()
@@ -4447,7 +4479,7 @@ impl HwRtManager {
             if !still_current {
                 continue;
             }
-            let compact_need = compacted.next_multiple_of(256);
+            let compact_need = target_size.next_multiple_of(256);
             let new_flags = existing.base_flags & !(ALLOW_COMPACT | ALLOW_UPDATE);
             let Some(new_as) = self.alloc_fresh_blas_inner(
                 console_va,
@@ -4464,13 +4496,19 @@ impl HwRtManager {
             };
             list.keep(&existing.buffer);
             list.keep(&new_as.buffer);
-            // SAFETY: open `list4`, `existing` completed with `ALLOW_COMPACTION`,
-            // `new_as.size >= compacted`, and both buffers are kept alive on `list`.
+            let copy_mode = if do_compact {
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
+            } else {
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
+            };
+            // SAFETY: open `list4`, `existing` completed with `ALLOW_COMPACTION`
+            // (or is a valid live BLAS for CLONE), `new_as.size >= target_size`,
+            // and both buffers are kept alive on `list`.
             unsafe {
                 list4.CopyRaytracingAccelerationStructure(
                     new_as.gpu_va,
                     existing.gpu_va,
-                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                    copy_mode,
                 );
             }
             saved_bytes += existing.size.saturating_sub(new_as.size);
@@ -4511,6 +4549,148 @@ impl HwRtManager {
         STATS[4].fetch_add(n, Ordering::Relaxed);
         STATS[24].fetch_add(n, Ordering::Relaxed);
         STATS[25].fetch_add(saved_bytes, Ordering::Relaxed);
+        list.defer_host(move || {
+            if let Some(mgr) = manager() {
+                mgr.publish_compacted_blas_batch(published.clone());
+            }
+        });
+    }
+
+    /// Incrementally evacuates sparse (`>= 75%` free, `<= 2 MiB` live out of
+    /// `8 MiB`) chunks in `COMPACT_ARENA` and `UPDATE_ARENA` using GPU
+    /// `COPY_MODE_CLONE` (throttled to `<= 24` BLASes / `<= 2 MiB` per frame,
+    /// `< 0.05 ms` GPU cost). Once a draining chunk's survivors swap out via
+    /// [`Self::publish_compacted_blas_batch`] and retire, the empty `8 MiB`
+    /// buffer is returned to DXGI.
+    fn defrag_sparse_arenas(&self, list: &HostList, list4: &ID3D12GraphicsCommandList4) {
+        if !blas_arena_enabled() {
+            return;
+        }
+        const MIN_SPARSE_FREE_BYTES: u64 = BLAS_ARENA_BYTES / 2;
+        const MAX_DEFRAG_PER_FRAME: usize = 24;
+        const MAX_DEFRAG_BYTES_PER_FRAME: u64 = 2 << 20;
+
+        // Always keep `UPDATE_DRAIN_CHUNK` fresh so active `PERFORM_UPDATE`
+        // refits natively relocate out of sparse `UPDATE_ARENA` chunks for free.
+        let update_victim = BlasArena::pick_draining_chunk(&UPDATE_ARENA, MIN_SPARSE_FREE_BYTES);
+        UPDATE_DRAIN_CHUNK.store(update_victim.unwrap_or(usize::MAX), Ordering::Relaxed);
+
+        let compact_victim = BlasArena::pick_draining_chunk(&COMPACT_ARENA, MIN_SPARSE_FREE_BYTES);
+        let (target_kind, victim_chunk) = if let Some(c) = compact_victim {
+            (ArenaKind::Compact, c)
+        } else if let Some(u) = update_victim {
+            (ArenaKind::Update, u)
+        } else {
+            return;
+        };
+
+        // Collect up to `MAX_DEFRAG_PER_FRAME` / `2 MiB` of exclusive, idle,
+        // submitted survivors residing in `victim_chunk`.
+        let mut victims: Vec<(u64, AsLease)> = Vec::new();
+        let mut bytes_queued = 0u64;
+        {
+            let map = self
+                .submitted_blas_map
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            for (&console_va, entry) in map.iter() {
+                if victims.len() >= MAX_DEFRAG_PER_FRAME
+                    || bytes_queued >= MAX_DEFRAG_BYTES_PER_FRAME
+                {
+                    break;
+                }
+                if entry.kind != AsKind::Blas
+                    || entry.arena_kind != target_kind
+                    || !entry.arena_slot.is_some_and(|(c, _)| c == victim_chunk)
+                    || !entry.submitted.load(Ordering::Acquire)
+                    || entry.shared_copy.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                if let Some(lease) = AsLease::try_acquire_exclusive(entry) {
+                    bytes_queued = bytes_queued.saturating_add(entry.size);
+                    victims.push((console_va, lease));
+                }
+            }
+        }
+        if victims.is_empty() {
+            return;
+        }
+
+        let compact_dest = target_kind == ArenaKind::Compact;
+        let mut published: Vec<(u64, Arc<HostAs>, Arc<HostAs>)> = Vec::with_capacity(victims.len());
+        let mut new_bufs: Vec<ID3D12Resource> = Vec::with_capacity(victims.len());
+        for (console_va, existing_lease) in victims {
+            let existing = existing_lease.0.clone();
+            let still_current = self
+                .as_map
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&console_va)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &existing));
+            if !still_current {
+                continue;
+            }
+            let Some(new_as) = self.alloc_fresh_blas_inner(
+                console_va,
+                existing.size,
+                existing.allow_update,
+                existing.base_flags,
+                existing.update_scratch,
+                existing.geom_keys.clone(),
+                existing.num_descs,
+                compact_dest,
+                false,
+            ) else {
+                continue;
+            };
+            list.keep(&existing.buffer);
+            list.keep(&new_as.buffer);
+            // SAFETY: open `list4`, `existing` is submitted and exclusively
+            // leased (`recording_use == 1`), `new_as.size >= existing.size`,
+            // `new_as` is in a non-draining chunk (`dst != src`), and both
+            // buffers are kept alive on `list`.
+            unsafe {
+                list4.CopyRaytracingAccelerationStructure(
+                    new_as.gpu_va,
+                    existing.gpu_va,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+                );
+            }
+            if !new_bufs.iter().any(|b| b.as_raw() == new_as.buffer.as_raw()) {
+                new_bufs.push(new_as.buffer.clone());
+            }
+            published.push((console_va, existing, new_as.0.clone()));
+            drop(existing_lease);
+        }
+        if published.is_empty() {
+            return;
+        }
+        if let Some(list7) = self.enhanced_list7(list) {
+            // SAFETY: all `new_bufs` remain live across `buf_barrier` and `emit_buffer_barriers`.
+            unsafe {
+                let barriers: Vec<D3D12_BUFFER_BARRIER> = new_bufs
+                    .iter()
+                    .map(|buf| {
+                        buf_barrier(
+                            buf,
+                            D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                            SYNC_AS_READ,
+                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                        )
+                    })
+                    .collect();
+                emit_buffer_barriers(&list7, &barriers);
+            }
+        } else {
+            let uav_barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            };
+            // SAFETY: open `list4`.
+            unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        }
         list.defer_host(move || {
             if let Some(mgr) = manager() {
                 mgr.publish_compacted_blas_batch(published.clone());

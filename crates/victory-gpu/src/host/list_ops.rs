@@ -968,6 +968,15 @@ impl HostList {
             return false;
         };
         let side = usize::from(colour);
+        // If a single-plane depth twin was just lazily allocated on its first
+        // UAV use in a list that ALREADY touched `depth`, copy `depth -> twin`
+        // in-list right here (instead of in `plan_prelude` before the depth write).
+        let depth_touched_in_list = colour
+            && self
+                .states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&(std::sync::Arc::as_ptr(&depth) as usize));
         self.has_twins.store(true, Ordering::Relaxed);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
@@ -983,6 +992,7 @@ impl HostList {
         let was = (u.needs, u.behind, u.writing);
         let copy = match u.behind[side] {
             Some(behind) => behind,
+            None if depth_touched_in_list => true,
             None => {
                 u.needs[side] = true;
                 false

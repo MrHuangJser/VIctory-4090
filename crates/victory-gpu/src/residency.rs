@@ -522,6 +522,60 @@ pub(crate) fn set_heap(
     }
 }
 
+/// Evicts one or more committed `ID3D12Resource`s from local VRAM while
+/// preserving 100% of their GPU pixel contents in WDDM backing store.
+/// Callers MUST ensure zero in-flight command lists and zero descriptor slots
+/// reference these resources (`Arc::strong_count == 1 && references == 1`) and
+/// pair every successful `evict_resources` with `make_resident_resources` before
+/// any subsequent GPU use.
+pub(crate) fn evict_resources(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    resources: &[&windows::Win32::Graphics::Direct3D12::ID3D12Resource],
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+    use windows::core::Interface;
+    if resources.is_empty() {
+        return false;
+    }
+    let pageables: Vec<Option<ID3D12Pageable>> = resources
+        .iter()
+        .filter_map(|r| r.cast::<ID3D12Pageable>().ok().map(Some))
+        .collect();
+    if pageables.len() != resources.len() {
+        return false;
+    }
+    // SAFETY: every resource is a live committed `ID3D12Pageable` with zero
+    // in-flight GPU references; D3D12 decrements residency count `1 -> 0`.
+    unsafe { device.Evict(&pageables) }.is_ok()
+}
+
+/// Restores previously evicted committed `ID3D12Resource`s back into local VRAM
+/// (`MakeResident` + `host::mapped` fence) before a command list uses them.
+pub(crate) fn make_resident_resources(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    resources: &[&windows::Win32::Graphics::Direct3D12::ID3D12Resource],
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+    use windows::core::Interface;
+    if resources.is_empty() {
+        return true;
+    }
+    let pageables: Vec<Option<ID3D12Pageable>> = resources
+        .iter()
+        .filter_map(|r| r.cast::<ID3D12Pageable>().ok().map(Some))
+        .collect();
+    if pageables.len() != resources.len() {
+        return false;
+    }
+    // SAFETY: every resource is a live committed `ID3D12Pageable` previously
+    // evicted with `evict_resources`; D3D12 restores residency count `0 -> 1`.
+    if unsafe { device.MakeResident(&pageables) }.is_err() {
+        return false;
+    }
+    let _ = crate::host::mapped(device);
+    true
+}
+
 fn set_pageable(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
     pageable: &windows::Win32::Graphics::Direct3D12::ID3D12Pageable,

@@ -43,3 +43,51 @@ fn fingerprint_slice_matches_direct_fingerprint_and_detects_edits() {
         }
     }
 }
+
+#[test]
+fn shared_zeros_retires_outgrown_buffers_instead_of_leaking() {
+    use windows::core::Interface;
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let before =
+        crate::hostmem::now().pools[crate::hostmem::Pool::Upload as usize][crate::hostmem::Place::Card as usize];
+    let b4 = shared_zeros(host, 4 << 20).expect("4 MiB zeros");
+    let b4_refs_while_active = crate::host::references(&b4);
+    let b16 = shared_zeros(host, 16 << 20).expect("16 MiB zeros");
+    let b32 = shared_zeros(host, 32 << 20).expect("32 MiB zeros");
+    let b32_reuse = shared_zeros(host, 8 << 20).expect("reuses 32 MiB zeros");
+    assert_ne!(b4.as_raw(), b16.as_raw());
+    assert_ne!(b16.as_raw(), b32.as_raw());
+    assert_eq!(b32.as_raw(), b32_reuse.as_raw());
+    drop(b32_reuse);
+    // Outgrown buffers are handed to `host::retire_resource` (not retained in a
+    // permanent Vec): 1 local ref when `bury_lag() == 0`, or 2 (local + RETIRED)
+    // when `bury_lag() > 0`. An earlier test in the same process may already hold
+    // a ref on the initial 4 MiB buffer, so check `b4` didn't grow past its active
+    // count and strictly check freshly allocated `b16`.
+    let max_refs = if crate::host::bury_lag() == 0 { 1 } else { 2 };
+    let max_b4_refs = if crate::host::bury_lag() == 0 {
+        b4_refs_while_active.saturating_sub(1)
+    } else {
+        b4_refs_while_active
+    };
+    assert!(
+        crate::host::references(&b4) <= max_b4_refs,
+        "4 MiB outgrown buffer refs={} > {max_b4_refs}",
+        crate::host::references(&b4)
+    );
+    assert!(
+        crate::host::references(&b16) <= max_refs,
+        "16 MiB outgrown buffer refs={} > {max_refs}",
+        crate::host::references(&b16)
+    );
+    // Active 32 MiB buffer is cached in `ZEROS` (local + static = 2) and tracked in hostmem.
+    assert!(crate::host::references(&b32) >= 2);
+    let after =
+        crate::hostmem::now().pools[crate::hostmem::Pool::Upload as usize][crate::hostmem::Place::Card as usize];
+    assert!(after >= before + (32 << 20), "active 32 MiB zero buffer must be tracked in hostmem");
+    drop(b4);
+    drop(b16);
+    drop(b32);
+}

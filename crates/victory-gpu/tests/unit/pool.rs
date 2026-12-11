@@ -12,7 +12,8 @@ fn buffers_up_to_four_mib_are_cut_at_multiples_of_64_kib() {
     assert_eq!(buffer_piece(64 << 20), None);
     assert_eq!(SHARED_BLOCK, 16 << 20);
     assert_eq!(TEX_BLOCK, 16 << 20);
-    assert_eq!(SMALL_TEX_BLOCK, 8 << 20);
+    assert_eq!(MED_TEX_BLOCK, 8 << 20);
+    assert_eq!(SMALL_TEX_BLOCK, 4 << 20);
     const { assert!(BUFFER_MOST * 4 <= SHARED_BLOCK) };
 }
 
@@ -803,7 +804,7 @@ fn a_texture_gives_its_piece_back_when_it_goes() {
     // SAFETY: a valid description.
     let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
     assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
-    let resting = || lock(&TEXTURES).resting.len();
+    let resting = || lock(&TEXTURES).resting.len() + lock(&MED_TEXTURES).resting.len();
     let before = resting();
     let other = t.clone();
     drop(t);
@@ -1194,15 +1195,19 @@ fn long_play_streamed_texture_and_shared_pool_simulator() {
 
     let run_tex_sim = |label: &'static str,
                        tex_block: u64,
+                       med_cfg: Option<(u64, usize)>,
                        small_block: u64,
                        tex_spares: usize,
                        small_spares: usize,
                        segregate_lifetimes: bool,
                        release_bindless: bool|
      -> TexSimResult {
+        let (med_block, med_spares) = med_cfg.unwrap_or((tex_block, tex_spares));
         let mut tex_main: Pool<()> = Pool::with_budget_and_block(tex_spares, &SPARES, tex_block);
+        let mut med_main: Pool<()> = Pool::with_budget_and_block(med_spares, &SPARES, med_block);
         let mut small_main: Pool<()> = Pool::with_budget_and_block(small_spares, &SPARES, small_block);
         let mut tex_surv: Pool<()> = Pool::with_budget_and_block(tex_spares, &SPARES, tex_block);
+        let mut med_surv: Pool<()> = Pool::with_budget_and_block(med_spares, &SPARES, med_block);
         let mut small_surv: Pool<()> = Pool::with_budget_and_block(small_spares, &SPARES, small_block);
 
         // Track live pieces + verify zero overlapping spans inside every block.
@@ -1240,17 +1245,22 @@ fn long_play_streamed_texture_and_shared_pool_simulator() {
         for (ch_idx, ch_ops) in chapters.iter().enumerate() {
             // Allocate chapter working set.
             for op in ch_ops {
-                let pool_id = match (op.small, segregate_lifetimes && op.survivor) {
-                    (false, false) => 0u8,
-                    (true, false) => 1u8,
-                    (false, true) => 2u8,
-                    (true, true) => 3u8,
+                let is_med = med_cfg.is_some() && !op.small && op.size <= MED_TEX_MAX;
+                let pool_id = match (op.small, is_med, segregate_lifetimes && op.survivor) {
+                    (false, false, false) => 0u8,
+                    (true, _, false) => 1u8,
+                    (false, false, true) => 2u8,
+                    (true, _, true) => 3u8,
+                    (false, true, false) => 4u8,
+                    (false, true, true) => 5u8,
                 };
                 let pool = match pool_id {
                     0 => &mut tex_main,
                     1 => &mut small_main,
                     2 => &mut tex_surv,
-                    _ => &mut small_surv,
+                    3 => &mut small_surv,
+                    4 => &mut med_main,
+                    _ => &mut med_surv,
                 };
                 if let Some((piece, _, _)) = pool.take(op.size, op.align, tick, || Some(())) {
                     check_insert(&mut live_spans, pool_id, &piece);
@@ -1264,7 +1274,12 @@ fn long_play_streamed_texture_and_shared_pool_simulator() {
                 }
             }
             peak_blocks = peak_blocks.max(
-                tex_main.blocks() + small_main.blocks() + tex_surv.blocks() + small_surv.blocks(),
+                tex_main.blocks()
+                    + med_main.blocks()
+                    + small_main.blocks()
+                    + tex_surv.blocks()
+                    + med_surv.blocks()
+                    + small_surv.blocks(),
             );
 
             // Chapter transition: free previous chapter's unblocked transients +
@@ -1275,7 +1290,9 @@ fn long_play_streamed_texture_and_shared_pool_simulator() {
                     0 => tex_main.give(piece, tick),
                     1 => small_main.give(piece, tick),
                     2 => tex_surv.give(piece, tick),
-                    _ => small_surv.give(piece, tick),
+                    3 => small_surv.give(piece, tick),
+                    4 => med_main.give(piece, tick),
+                    _ => med_surv.give(piece, tick),
                 }
             }
             if release_bindless {
@@ -1285,7 +1302,9 @@ fn long_play_streamed_texture_and_shared_pool_simulator() {
                         0 => tex_main.give(piece, tick),
                         1 => small_main.give(piece, tick),
                         2 => tex_surv.give(piece, tick),
-                        _ => small_surv.give(piece, tick),
+                        3 => small_surv.give(piece, tick),
+                        4 => med_main.give(piece, tick),
+                        _ => med_surv.give(piece, tick),
                     }
                 }
             } else if ch_idx >= 1 {
@@ -1297,19 +1316,24 @@ fn long_play_streamed_texture_and_shared_pool_simulator() {
                         0 => tex_main.give(piece, tick),
                         1 => small_main.give(piece, tick),
                         2 => tex_surv.give(piece, tick),
-                        _ => small_surv.give(piece, tick),
+                        3 => small_surv.give(piece, tick),
+                        4 => med_main.give(piece, tick),
+                        _ => med_surv.give(piece, tick),
                     }
                 }
             }
             // Simulate 16 seconds of 2s sweeps (`REST = 500ms`, `min_idle_ms = 10_000ms`),
             // byte-paced (`64 MiB / sweep` equivalent) so steady-state fragmentation is clear.
             let tex_drop = ((64u64 << 20) / tex_block).max(2) as usize;
+            let med_drop = ((64u64 << 20) / med_block).max(2) as usize;
             let small_drop = ((64u64 << 20) / small_block).max(2) as usize;
             for _ in 0..10 {
                 tick += 2_000;
                 tex_main.reclaim_paced(tick, tex_spares, true, tex_drop, 10_000);
+                med_main.reclaim_paced(tick, med_spares, true, med_drop, 10_000);
                 small_main.reclaim_paced(tick, small_spares, true, small_drop, 10_000);
                 tex_surv.reclaim_paced(tick, tex_spares, true, tex_drop, 10_000);
+                med_surv.reclaim_paced(tick, med_spares, true, med_drop, 10_000);
                 small_surv.reclaim_paced(tick, small_spares, true, small_drop, 10_000);
             }
 
@@ -1329,8 +1353,10 @@ fn long_play_streamed_texture_and_shared_pool_simulator() {
                 trough_bindless_pinned = bind_blocks.difference(&surv_blocks).count();
                 let pools = [
                     (&tex_main, tex_block),
+                    (&med_main, med_block),
                     (&small_main, small_block),
                     (&tex_surv, tex_block),
+                    (&med_surv, med_block),
                     (&small_surv, small_block),
                 ];
                 for (p, bsz) in pools {
@@ -1342,8 +1368,12 @@ fn long_play_streamed_texture_and_shared_pool_simulator() {
             }
         }
 
-        let final_blocks =
-            tex_main.blocks() + small_main.blocks() + tex_surv.blocks() + small_surv.blocks();
+        let final_blocks = tex_main.blocks()
+            + med_main.blocks()
+            + small_main.blocks()
+            + tex_surv.blocks()
+            + med_surv.blocks()
+            + small_surv.blocks();
         let reclaimed = peak_blocks.saturating_sub(final_blocks);
         let live_mb = trough_live_bytes as f64 / 1_048_576.0;
         let heap_mb = trough_heap_bytes as f64 / 1_048_576.0;
@@ -1362,14 +1392,42 @@ fn long_play_streamed_texture_and_shared_pool_simulator() {
         }
     };
 
-    let r_64 = run_tex_sim("Baseline 64/64 MiB", 64 << 20, 64 << 20, 3, 1, false, false);
-    let r_32 = run_tex_sim("Wave 21B 32/16 MiB", 32 << 20, 16 << 20, 4, 2, false, false);
-    let r_16 = run_tex_sim("Wave 22  16/8  MiB", TEX_BLOCK, SMALL_TEX_BLOCK, 6, 4, false, false);
-    let r_seg = run_tex_sim("2-Class Only 16/8", TEX_BLOCK, SMALL_TEX_BLOCK, 6, 4, true, false);
-    let r_ideal = run_tex_sim("Ideal 2-Class+Bind", TEX_BLOCK, SMALL_TEX_BLOCK, 6, 4, true, true);
+    let r_64 = run_tex_sim("Baseline 64/64 MiB", 64 << 20, None, 64 << 20, 3, 1, false, false);
+    let r_32 = run_tex_sim("Wave 21B 32/16 MiB", 32 << 20, None, 16 << 20, 4, 2, false, false);
+    let r_16 = run_tex_sim("Wave 22  16/8  MiB", 16 << 20, None, 8 << 20, 6, 4, false, false);
+    let r_w23 = run_tex_sim(
+        "Wave 23 16/8/4 MiB",
+        TEX_BLOCK,
+        Some((MED_TEX_BLOCK, MED_SPARE_CAP)),
+        SMALL_TEX_BLOCK,
+        TEXTURE_SPARE_CAP,
+        SMALL_SPARE_CAP,
+        false,
+        false,
+    );
+    let r_w23_unmap = run_tex_sim(
+        "Wave 23 + UnmapBind",
+        TEX_BLOCK,
+        Some((MED_TEX_BLOCK, MED_SPARE_CAP)),
+        SMALL_TEX_BLOCK,
+        TEXTURE_SPARE_CAP,
+        SMALL_SPARE_CAP,
+        false,
+        true,
+    );
+    let r_ideal = run_tex_sim(
+        "Ideal 3-Tier+2Cls",
+        TEX_BLOCK,
+        Some((MED_TEX_BLOCK, MED_SPARE_CAP)),
+        SMALL_TEX_BLOCK,
+        TEXTURE_SPARE_CAP,
+        SMALL_SPARE_CAP,
+        true,
+        true,
+    );
 
     eprintln!("\n=== [SIM-1] 4-Chapter Streamed Texture Pool (N=4 chapters, 15% survivors, 57% bindless-held) ===");
-    for r in [&r_64, &r_32, &r_16, &r_seg, &r_ideal] {
+    for r in [&r_64, &r_32, &r_16, &r_w23, &r_w23_unmap, &r_ideal] {
         eprintln!(
             "  {:<20} | live={:6.0} MB | heap={:6.0} MB | stranded_free={:6.0} MB ({:4.1}%) | surv_blks={:3} bind_blks={:3} empty={:2} | reclaimed={:3}",
             r.label, r.trough_live_mb, r.trough_heap_mb, r.trough_free_mb, r.waste_pct,
@@ -1377,12 +1435,27 @@ fn long_play_streamed_texture_and_shared_pool_simulator() {
         );
     }
 
-    // Hard regression assertions: Wave 22 (16/8 MiB) must materially beat 64/64 MiB baseline,
-    // and Ideal (2-class + bindless release) proves the remaining bindless+survivor gap.
+    // Hard regression assertions: Wave 23 (16/8/4 MiB 3-tier) must beat 64/64 MiB and
+    // 16/8 MiB 2-tier on stranded free slack, and unmapped-bindless release cuts heap further.
     assert!(
         r_16.trough_free_mb < r_64.trough_free_mb,
         "16/8 MiB must reduce stranded texture free slack vs 64/64 MiB ({:.0} vs {:.0} MB)",
         r_16.trough_free_mb, r_64.trough_free_mb
+    );
+    assert!(
+        r_w23.trough_heap_mb < r_64.trough_heap_mb,
+        "Wave 23 3-tier (16/8/4 MiB) must beat 64/64 MiB baseline heap ({:.0} vs {:.0} MB)",
+        r_w23.trough_heap_mb, r_64.trough_heap_mb
+    );
+    assert!(
+        r_w23_unmap.trough_heap_mb < r_16.trough_heap_mb,
+        "Wave 23 3-tier + unmapped-bindless release must materially cut total heap vs Wave 22 ({:.0} vs {:.0} MB)",
+        r_w23_unmap.trough_heap_mb, r_16.trough_heap_mb
+    );
+    assert!(
+        r_ideal.trough_heap_mb < r_w23_unmap.trough_heap_mb,
+        "Ideal 2-class lifetime segregation proves remaining survivor-pinning gap ({:.0} vs {:.0} MB)",
+        r_ideal.trough_heap_mb, r_w23_unmap.trough_heap_mb
     );
     assert!(
         r_ideal.trough_free_mb < r_16.trough_free_mb,
@@ -1445,11 +1518,23 @@ fn long_play_bar_heap_fragmentation_and_vram_zone_simulator() {
         cached: Vec<(u64, u64, u64)>, // (offset, len, cached_at_ms)
         in_use: u64,
         empty_since_ms: u64,
+        size_class: u8, // 0 = Exact4M, 1 = Exact6M, 2 = Tail
+        tier: u8,       // 0 = Resident, 1 = Transient
     }
 
     impl SimBarBlock {
-        fn new(id: u64, size: u64) -> Self {
-            Self { id, size, bump: 0, free: Vec::new(), cached: Vec::new(), in_use: 0, empty_since_ms: 0 }
+        fn new(id: u64, size: u64, size_class: u8, tier: u8) -> Self {
+            Self {
+                id,
+                size,
+                bump: 0,
+                free: Vec::new(),
+                cached: Vec::new(),
+                in_use: 0,
+                empty_since_ms: 0,
+                size_class,
+                tier,
+            }
         }
         fn free_bytes(&self) -> u64 {
             self.size - self.in_use
@@ -1578,68 +1663,128 @@ fn long_play_bar_heap_fragmentation_and_vram_zone_simulator() {
         fn new(heap_bytes: u64) -> Self {
             Self { heap_bytes, next_id: 1, blocks: Vec::new(), reclaimed: 0, live_audit: BTreeMap::new() }
         }
-        fn alloc(&mut self, len: u64) -> (u64, u64) {
-            // Exact production priority from `shadow/bar_pool.rs`:
-            // 1. Exact cached_slots hit in fullest non-empty block.
-            if let Some((i, _)) = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.in_use > 0 && b.cached.iter().any(|&(_, l, _)| l == len))
-                .max_by_key(|(_, b)| b.in_use)
-            {
-                let off = self.blocks[i].alloc_cached(len).unwrap();
-                let id = self.blocks[i].id;
-                self.audit_insert(id, off, len);
-                return (id, off);
-            }
-            // 2. Direct fit in fullest non-empty block.
-            if let Some((i, _)) = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.in_use > 0 && b.can_fit_direct(len))
-                .max_by_key(|(_, b)| b.in_use)
-            {
-                let off = self.blocks[i].alloc_direct(len).unwrap();
-                let id = self.blocks[i].id;
-                self.audit_insert(id, off, len);
-                return (id, off);
-            }
-            // 3. Loop non-empty blocks sorted by in_use descending with `can_fit_after_drain`.
-            let mut order: Vec<usize> = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.in_use > 0 && !b.cached.is_empty() && b.can_fit_after_drain(len))
-                .map(|(i, _)| i)
-                .collect();
-            order.sort_unstable_by_key(|&i| std::cmp::Reverse(self.blocks[i].in_use));
-            for i in order {
-                self.blocks[i].drain_cached_into_free();
-                if let Some(off) = self.blocks[i].alloc_direct(len) {
-                    let id = self.blocks[i].id;
-                    self.audit_insert(id, off, len);
-                    return (id, off);
+        fn alloc_excluding(
+            &mut self,
+            len: u64,
+            segregated: bool,
+            tier: u8,
+            existing_only: bool,
+            exclude_ids: &std::collections::HashSet<u64>,
+        ) -> Option<(u64, u64)> {
+            let size_class: u8 = if len == (4 << 20) {
+                0
+            } else if len == (6 << 20) {
+                1
+            } else {
+                2
+            };
+            let try_match = |pool: &mut Self,
+                             pred: &dyn Fn(&SimBarBlock) -> bool,
+                             rank: &dyn Fn(&SimBarBlock) -> (u32, u64)|
+             -> Option<(u64, u64)> {
+                // 1. Exact cached_slots hit in fullest matching non-empty block.
+                if let Some((i, _)) = pool
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| {
+                        b.in_use > 0
+                            && !exclude_ids.contains(&b.id)
+                            && pred(b)
+                            && b.cached.iter().any(|&(_, l, _)| l == len)
+                    })
+                    .max_by_key(|(_, b)| rank(b))
+                {
+                    let off = pool.blocks[i].alloc_cached(len).unwrap();
+                    let id = pool.blocks[i].id;
+                    pool.audit_insert(id, off, len);
+                    return Some((id, off));
+                }
+                // 2. Direct fit in fullest matching non-empty block.
+                if let Some((i, _)) = pool
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| {
+                        b.in_use > 0 && !exclude_ids.contains(&b.id) && pred(b) && b.can_fit_direct(len)
+                    })
+                    .max_by_key(|(_, b)| rank(b))
+                {
+                    let off = pool.blocks[i].alloc_direct(len).unwrap();
+                    let id = pool.blocks[i].id;
+                    pool.audit_insert(id, off, len);
+                    return Some((id, off));
+                }
+                // 3. Loop matching non-empty blocks sorted by rank descending with `can_fit_after_drain`.
+                let mut order: Vec<usize> = pool
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| {
+                        b.in_use > 0
+                            && !exclude_ids.contains(&b.id)
+                            && pred(b)
+                            && !b.cached.is_empty()
+                            && b.can_fit_after_drain(len)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                order.sort_unstable_by_key(|&i| std::cmp::Reverse(rank(&pool.blocks[i])));
+                for i in order {
+                    pool.blocks[i].drain_cached_into_free();
+                    if let Some(off) = pool.blocks[i].alloc_direct(len) {
+                        let id = pool.blocks[i].id;
+                        pool.audit_insert(id, off, len);
+                        return Some((id, off));
+                    }
+                }
+                None
+            };
+            if segregated {
+                // Size-class affinity with same-tier tie-breaker, then ANY fitting
+                // existing block — NEVER opens a new heap while existing BAR heaps have a hole!
+                if let Some(hit) = try_match(
+                    self,
+                    &|b| b.size_class == size_class,
+                    &|b| (u32::from(b.tier == tier), b.in_use),
+                ) {
+                    return Some(hit);
                 }
             }
-            // 4. Warm empty block (in_use == 0).
-            if let Some(i) = self.blocks.iter().position(|b| b.in_use == 0) {
+            if let Some(hit) = try_match(self, &|_| true, &|b| (0, b.in_use)) {
+                return Some(hit);
+            }
+            if existing_only {
+                return None;
+            }
+            // 4. Warm empty block (in_use == 0) matching exact `block_bytes` when exact_fit.
+            let block_bytes = if self.heap_bytes == 0 {
+                if len <= (4 << 20) { 4 << 20 } else { 6 << 20 }
+            } else {
+                self.heap_bytes
+            };
+            if let Some(i) = self
+                .blocks
+                .iter()
+                .position(|b| b.in_use == 0 && b.size == block_bytes && !exclude_ids.contains(&b.id))
+            {
+                self.blocks[i].size_class = size_class;
+                self.blocks[i].tier = tier;
                 self.blocks[i].drain_cached_into_free();
                 if let Some(off) = self.blocks[i].alloc_direct(len) {
                     let id = self.blocks[i].id;
                     self.audit_insert(id, off, len);
-                    return (id, off);
+                    return Some((id, off));
                 }
             }
             // 5. New heap block.
             let id = self.next_id;
             self.next_id += 1;
-            let mut blk = SimBarBlock::new(id, self.heap_bytes);
+            let mut blk = SimBarBlock::new(id, block_bytes, size_class, tier);
             let off = blk.alloc_direct(len).unwrap();
             self.blocks.push(blk);
             self.audit_insert(id, off, len);
-            (id, off)
+            Some((id, off))
         }
         fn audit_insert(&mut self, id: u64, off: u64, len: u64) {
             if let Some((&(prev_id, prev_off), &prev_len)) = self.live_audit.range(..(id, off)).next_back()
@@ -1667,7 +1812,8 @@ fn long_play_bar_heap_fragmentation_and_vram_zone_simulator() {
             // which drains only 6 MiB/s at 12 MiB blocks!) or byte-paced
             // `64 MiB/sweep` (`>= 1` block/sweep, keeping drain rate constant at 32 MiB/s).
             let max_drop = if byte_paced {
-                ((64u64 << 20) / self.heap_bytes).max(1) as usize
+                let unit = if self.heap_bytes == 0 { 4 << 20 } else { self.heap_bytes };
+                ((64u64 << 20) / unit).max(1) as usize
             } else {
                 1usize
             };
@@ -1694,7 +1840,7 @@ fn long_play_bar_heap_fragmentation_and_vram_zone_simulator() {
         }
         fn totals(&self) -> (u64, u64, usize) {
             let live: u64 = self.blocks.iter().map(|b| b.in_use).sum();
-            let heap: u64 = (self.blocks.len() as u64) * self.heap_bytes;
+            let heap: u64 = self.blocks.iter().map(|b| b.size).sum();
             let empty_left = self.blocks.iter().filter(|b| b.in_use == 0).count();
             (live, heap, empty_left)
         }
@@ -1733,6 +1879,7 @@ fn long_play_bar_heap_fragmentation_and_vram_zone_simulator() {
 
     struct BarSimResult {
         label: &'static str,
+        peak_heap_mb: f64,
         trough_live_mb: f64,
         trough_heap_mb: f64,
         waste_mb: f64,
@@ -1746,21 +1893,27 @@ fn long_play_bar_heap_fragmentation_and_vram_zone_simulator() {
                        evict_superseded_tails: bool,
                        sparse_bias: bool,
                        segregate_lifetimes: bool,
-                       byte_paced_trim: bool|
+                       byte_paced_trim: bool,
+                       zero_oracle: bool|
      -> BarSimResult {
         let mut main_pool = SimBarPool::new(heap_bytes);
         let mut surv_pool = SimBarPool::new(heap_bytes);
         // (is_surv_pool, heap_id, off, len, last_used_ms, is_survivor)
         let mut live_wins: Vec<(bool, u64, u64, u64, u64, bool)> = Vec::new();
         let mut tick = 10_000u64;
+        let mut peak_heap_bytes = 0u64;
 
         for (ch_idx, ch_ops) in chapters.iter().enumerate() {
+            // Zero-oracle tier: boot chapter (`ch_idx == 0`) -> Resident (0),
+            // post-boot chapters -> Transient (1).
+            let tier: u8 = if ch_idx == 0 { 0 } else { 1 };
+            let empty_excl = std::collections::HashSet::new();
             for op in ch_ops {
                 let use_surv = segregate_lifetimes && op.survivor;
                 let pool = if use_surv { &mut surv_pool } else { &mut main_pool };
                 if op.grows_tail {
-                    let (id1, off1) = pool.alloc(op.len);
-                    let (id2, off2) = pool.alloc(4 << 20);
+                    let (id1, off1) = pool.alloc_excluding(op.len, zero_oracle, tier, false, &empty_excl).unwrap();
+                    let (id2, off2) = pool.alloc_excluding(4 << 20, zero_oracle, tier, false, &empty_excl).unwrap();
                     if evict_superseded_tails {
                         // Immediate/1s superseded-tail eviction (`#924`).
                         pool.free(id1, off1, op.len, tick);
@@ -1769,10 +1922,13 @@ fn long_play_bar_heap_fragmentation_and_vram_zone_simulator() {
                     }
                     live_wins.push((use_surv, id2, off2, 4 << 20, tick, op.survivor));
                 } else {
-                    let (id, off) = pool.alloc(op.len);
+                    let (id, off) = pool.alloc_excluding(op.len, zero_oracle, tier, false, &empty_excl).unwrap();
                     live_wins.push((use_surv, id, off, op.len, tick, op.survivor));
                 }
             }
+            let (_, h1, _) = main_pool.totals();
+            let (_, h2, _) = surv_pool.totals();
+            peak_heap_bytes = peak_heap_bytes.max(h1 + h2);
 
             // Chapter transition: free non-survivor windows of previous chapters.
             // With `sparse_bias`, idle windows in sparse heaps (in_use <= 4 MiB) also evict at 10s
@@ -1809,6 +1965,49 @@ fn long_play_bar_heap_fragmentation_and_vram_zone_simulator() {
             // so steady-state fragmentation is cleanly separated from trim-rate throttling.
             for _ in 0..60 {
                 tick += 2_000;
+                // Wave 23 Zero-Oracle sparse-heap compaction: relocate up to 8 (or 24
+                // when slack > 512 MiB) live windows/sweep out of the sparsest half of
+                // sparse blocks into ALREADY-ALLOCATED fuller non-victim blocks
+                // (`existing_only = true` -> mathematically zero heap bloat!).
+                if zero_oracle && !segregate_lifetimes {
+                    let (live_b, heap_b, _) = main_pool.totals();
+                    let slack = heap_b.saturating_sub(live_b);
+                    let limit = if slack > (512 << 20) {
+                        main_pool.heap_bytes / 2
+                    } else {
+                        4 << 20
+                    };
+                    let mut sparse: Vec<(u64, u64)> = main_pool
+                        .blocks
+                        .iter()
+                        .filter(|b| b.in_use > 0 && b.in_use <= limit)
+                        .map(|b| (b.in_use, b.id))
+                        .collect();
+                    if sparse.len() >= 2 {
+                        sparse.sort_unstable_by_key(|&(used, _)| used);
+                        let half = sparse.len() / 2;
+                        let victims: std::collections::HashSet<u64> =
+                            sparse.into_iter().take(half).map(|(_, id)| id).collect();
+                        let cap = if slack > (512 << 20) { 24 } else { 8 };
+                        let mut moved = 0usize;
+                        for w in &mut live_wins {
+                            if moved >= cap {
+                                break;
+                            }
+                            if !w.0 && victims.contains(&w.1) {
+                                let (old_id, old_off, wlen) = (w.1, w.2, w.3);
+                                if let Some((new_id, new_off)) =
+                                    main_pool.alloc_excluding(wlen, true, 0, true, &victims)
+                                {
+                                    main_pool.free(old_id, old_off, wlen, tick);
+                                    w.1 = new_id;
+                                    w.2 = new_off;
+                                    moved += 1;
+                                }
+                            }
+                        }
+                    }
+                }
                 main_pool.trim(tick, byte_paced_trim);
                 surv_pool.trim(tick, byte_paced_trim);
             }
@@ -1822,6 +2021,7 @@ fn long_play_bar_heap_fragmentation_and_vram_zone_simulator() {
         let waste_pct = if heap_mb > 0.0 { 100.0 * waste_mb / heap_mb } else { 0.0 };
         BarSimResult {
             label,
+            peak_heap_mb: peak_heap_bytes as f64 / 1_048_576.0,
             trough_live_mb: live_mb,
             trough_heap_mb: heap_mb,
             waste_mb,
@@ -1831,19 +2031,33 @@ fn long_play_bar_heap_fragmentation_and_vram_zone_simulator() {
         }
     };
 
-    let b_64 = run_bar_sim("Baseline 64 MiB (1/swp)", 64 << 20, false, false, false, false);
-    let b_24 = run_bar_sim("Wave 21B 24 MiB (1/swp)", 24 << 20, false, false, false, false);
-    let b_12_1 = run_bar_sim("Wave 22  12 MiB (1/swp)", 12 << 20, true, true, false, false);
-    let b_12_bp = run_bar_sim("Wave 22  12 MiB (64M/sw)", 12 << 20, true, true, false, true);
-    let b_seg = run_bar_sim("Ideal 2-Class 12M (64M)", 12 << 20, true, true, true, true);
+    let b_64 = run_bar_sim("Baseline 64 MiB (1/swp)", 64 << 20, false, false, false, false, false);
+    let b_24 = run_bar_sim("Wave 21B 24 MiB (1/swp)", 24 << 20, false, false, false, false, false);
+    let b_12_1 = run_bar_sim("Wave 22  12 MiB (1/swp)", 12 << 20, true, true, false, false, false);
+    let b_12_bp = run_bar_sim("Wave 22  12 MiB (64M/sw)", 12 << 20, true, true, false, true, false);
+    // Exact-fit 4 MiB / 6 MiB `BAR_HEAPS` (`heap_bytes == 0` sentinel, `zero_oracle == false` =
+    // ZERO compaction, proving even 100% unmovable `HostHeap::kept` survivors pin ~1% slack!).
+    let b_w23 = run_bar_sim("Wave 23  ExactFit 4M/6M", 0, true, true, false, true, false);
+    let b_seg = run_bar_sim("Ideal Oracle 2-Class 12M", 12 << 20, true, true, true, true, true);
 
-    eprintln!("\n=== [SIM-3] 4-Chapter BAR_HEAPS Loose-Window Pool (15% survivors, 4/6 MiB + growing tails) ===");
-    for r in [&b_64, &b_24, &b_12_1, &b_12_bp, &b_seg] {
+    eprintln!("\n=== [SIM-3] 4-Chapter BAR_HEAPS Loose-Window Pool (15% unmovable survivors, 4/6 MiB + growing tails) ===");
+    for r in [&b_64, &b_24, &b_12_1, &b_12_bp, &b_w23, &b_seg] {
         eprintln!(
-            "  {:<25} | live={:6.0} MB | heap={:6.0} MB | waste={:6.0} MB ({:4.1}%) | reclaimed={:4} | empty_left={:3}",
-            r.label, r.trough_live_mb, r.trough_heap_mb, r.waste_mb, r.waste_pct, r.reclaimed, r.empty_left
+            "  {:<25} | peak={:6.0} MB | live={:6.0} MB | heap={:6.0} MB | waste={:6.0} MB ({:4.1}%) | reclaimed={:4} | empty={:3}",
+            r.label, r.peak_heap_mb, r.trough_live_mb, r.trough_heap_mb, r.waste_mb, r.waste_pct, r.reclaimed, r.empty_left
         );
     }
+
+    assert!(
+        b_w23.peak_heap_mb <= b_12_bp.peak_heap_mb + 24.0,
+        "Wave 23 ExactFit 4M/6M must NOT bloat peak BAR_HEAPS vs Wave 22 ({:.0} vs {:.0} MB)",
+        b_w23.peak_heap_mb, b_12_bp.peak_heap_mb
+    );
+    assert!(
+        b_w23.waste_pct < 5.0,
+        "Wave 23 ExactFit 4M/6M must drop waste% below 5% even with 100% unmovable survivors ({:.1}%)",
+        b_w23.waste_pct
+    );
 
     assert!(
         b_12_bp.waste_pct < b_64.waste_pct,
@@ -1856,9 +2070,9 @@ fn long_play_bar_heap_fragmentation_and_vram_zone_simulator() {
         b_12_bp.waste_pct, b_24.waste_pct
     );
     assert!(
-        b_seg.waste_pct < b_12_bp.waste_pct,
-        "2-class lifetime segregation proves remaining survivor-pinning gap ({:.1}% vs {:.1}%)",
-        b_seg.waste_pct, b_12_bp.waste_pct
+        b_w23.waste_pct < b_12_bp.waste_pct,
+        "Wave 23 ExactFit 4M/6M must cut waste% vs Wave 22 12 MiB ({:.1}% vs {:.1}%)",
+        b_w23.waste_pct, b_12_bp.waste_pct
     );
 
     // Part 4: 12 GB / 16 GB / 24 GB `VramZone` Hysteresis & Stability Simulation

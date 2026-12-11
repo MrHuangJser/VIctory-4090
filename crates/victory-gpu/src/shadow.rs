@@ -2191,7 +2191,7 @@ fn loose_window_idle_ms(
             idle_ms
         }
     } else if shared_high {
-        idle_ms.min(5_000)
+        idle_ms.min(2_500)
     } else {
         idle_ms
     }
@@ -2249,18 +2249,16 @@ pub(crate) fn let_go_idle() {
         crate::host::MemoryZone::Green => snapshot_pool_cap_bytes(),
     };
     trim_snapshot_pool(snap_cap);
-    if active_pressure {
-        if card_pressured {
-            trim_loose_spares();
-        }
-        if CardCpu::file_enabled() {
-            let cap = if zone == crate::host::MemoryZone::Red {
-                512 << 20
-            } else {
-                1536 << 20
-            };
-            file_cpu::trim_to(cap);
-        }
+    if card_pressured || shared_high {
+        trim_loose_spares();
+    }
+    if active_pressure && CardCpu::file_enabled() {
+        let cap = if zone == crate::host::MemoryZone::Red {
+            512 << 20
+        } else {
+            1536 << 20
+        };
+        file_cpu::trim_to(cap);
     }
     let gone: Vec<Arc<Shadow>> = {
         let card_ms = card_windows_idle_ms();
@@ -2435,6 +2433,10 @@ pub(crate) fn let_go_idle() {
     };
     card_late_windows();
     if !gone.is_empty() {
+        // Record evicted `(start, len)` keys so any window that re-faults after
+        // eviction is classified as `BarTier::Resident` on re-creation.
+        let evicted_keys: Vec<(u64, u64)> = gone.iter().map(|s| (s.start, s.len)).collect();
+        bar_pool::note_evicted_window_keys(&evicted_keys);
         // Every window in `gone` passed `Arc::strong_count(s) == 1` and
         // `references(&s.buffer) == 1` under `LOOSE.write()`, so no thread-local
         // `ListViews` entry can reference it; avoid wiping all worker `ListViews`.
@@ -2444,8 +2446,10 @@ pub(crate) fn let_go_idle() {
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
-        recycle_loose_windows(gone, card_pressured);
+        recycle_loose_windows(gone, card_pressured || shared_high);
     }
+    bar_pool::promote_pc_spilled_to_bar();
+    bar_pool::compact_sparse_bar_heaps();
 }
 
 /// Host copies alive and the bytes of title memory they copy (counters only:
@@ -8200,7 +8204,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data, bar_slot)) = window_mapped_for(len) {
+    if let Some((buffer, data, bar_slot)) = window_mapped_for(start, len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };

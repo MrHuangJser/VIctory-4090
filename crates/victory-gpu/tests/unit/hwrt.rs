@@ -2006,13 +2006,13 @@ fn blas_arena_packer_suballocates_packs_tails_and_rolls_over() {
     let mut packer = ArenaPacker::<u64>::new(BLAS_ARENA_BYTES);
     let make = |idx: u64| Some((idx + 1, 0x1_0000_0000 + idx * BLAS_ARENA_BYTES));
 
-    // Fill chunk 0 almost completely: 5 x 3 MiB = 15 MiB used, 1 MiB tail left.
-    for i in 0..5 {
-        let (cidx, off, chunk, va, dropped, _) = packer.alloc_with(3 << 20, 0, 1, make).unwrap();
+    // Fill chunk 0 almost completely: 7 x 1 MiB = 7 MiB used, 1 MiB tail left (in 8 MiB chunk).
+    for i in 0..7 {
+        let (cidx, off, chunk, va, dropped, _) = packer.alloc_with(1 << 20, 0, 1, make).unwrap();
         assert_eq!(cidx, 0);
-        assert_eq!(off, i * (3 << 20));
+        assert_eq!(off, i * (1 << 20));
         assert_eq!(chunk, 1);
-        assert_eq!(va, 0x1_0000_0000 + i * (3 << 20));
+        assert_eq!(va, 0x1_0000_0000 + i * (1 << 20));
         assert!(dropped.is_empty());
     }
     assert_eq!(packer.chunks_created, 1);
@@ -2030,8 +2030,8 @@ fn blas_arena_packer_suballocates_packs_tails_and_rolls_over() {
     // Fullest-chunk-first packs subsequent 512 KiB slices into chunk 0's 1 MiB tail.
     let (c_idx_a, _, c_a, va_a, _, _) = packer.alloc_with(512 << 10, 0, 1, make).unwrap();
     let (c_idx_b, _, c_b, va_b, _, _) = packer.alloc_with(512 << 10, 0, 1, make).unwrap();
-    assert_eq!((c_idx_a, c_a, va_a), (0, 1, 0x1_0000_0000 + (15 << 20)));
-    assert_eq!((c_idx_b, c_b, va_b), (0, 1, 0x1_0000_0000 + (15 << 20) + (512 << 10)));
+    assert_eq!((c_idx_a, c_a, va_a), (0, 1, 0x1_0000_0000 + (7 << 20)));
+    assert_eq!((c_idx_b, c_b, va_b), (0, 1, 0x1_0000_0000 + (7 << 20) + (512 << 10)));
     assert_eq!(packer.chunks_created, 2);
     assert_eq!(packer.chunks[0].as_ref().unwrap().free_bytes, 0);
 }
@@ -2041,29 +2041,29 @@ fn blas_arena_coalesces_holes_and_reclaims_empty_chunks() {
     let mut packer = ArenaPacker::<u64>::new(BLAS_ARENA_BYTES);
     let make = |idx: u64| Some((idx + 1, 0x2_0000_0000 + idx * BLAS_ARENA_BYTES));
 
-    // Allocate 4 x 4 MiB filling chunk 0 completely, plus 1 x 4 MiB in chunk 1.
+    // Allocate 4 x 2 MiB filling chunk 0 completely (8 MiB), plus 1 x 2 MiB in chunk 1.
     let mut a = Vec::new();
     for _ in 0..4 {
-        let (idx, off, _, _, _, _) = packer.alloc_with(4 << 20, 0, 1, make).unwrap();
+        let (idx, off, _, _, _, _) = packer.alloc_with(2 << 20, 0, 1, make).unwrap();
         a.push((idx, off));
     }
-    let (c1, o1, _, _, _, _) = packer.alloc_with(4 << 20, 0, 1, make).unwrap();
+    let (c1, o1, _, _, _, _) = packer.alloc_with(2 << 20, 0, 1, make).unwrap();
     assert_eq!(c1, 1);
     assert_eq!(packer.live_chunks, 2);
 
-    // Free two adjacent 4 MiB slices in chunk 0 (ready at sub 10).
-    packer.free(a[1].0, a[1].1, 4 << 20, 10);
-    packer.free(a[2].0, a[2].1, 4 << 20, 10);
+    // Free two adjacent 2 MiB slices in chunk 0 (ready at sub 10).
+    packer.free(a[1].0, a[1].1, 2 << 20, 10);
+    packer.free(a[2].0, a[2].1, 2 << 20, 10);
     // Before sub 10, the resting slices cannot be reused yet.
     assert_eq!(packer.reclaim_ready(9, 1).1, 0);
-    // At sub 10 they coalesce into one 8 MiB free interval in chunk 0 (fuller than chunk 1!).
-    let (idx, off, _, _, _, reclaimed) = packer.alloc_with(8 << 20, 10, 1, make).unwrap();
-    assert_eq!(reclaimed, 8 << 20);
-    assert_eq!((idx, off), (0, 4 << 20), "adjacent 4 MiB holes must coalesce into an 8 MiB slice");
+    // At sub 10 they coalesce into one 4 MiB free interval in chunk 0 (fuller than chunk 1!).
+    let (idx, off, _, _, _, reclaimed) = packer.alloc_with(4 << 20, 10, 1, make).unwrap();
+    assert_eq!(reclaimed, 4 << 20);
+    assert_eq!((idx, off), (0, 2 << 20), "adjacent 2 MiB holes must coalesce into a 4 MiB slice");
     assert_eq!(packer.live_chunks, 2, "must reuse coalesced hole instead of allocating chunk 2");
 
     // Free the single slice in chunk 1 and trim with max_spares=0 -> chunk 1 releases.
-    packer.free(c1, o1, 4 << 20, 20);
+    packer.free(c1, o1, 2 << 20, 20);
     let (dropped, _) = packer.reclaim_ready(20, 0);
     assert_eq!(dropped, vec![2], "drained chunk 1 must be released back to the host");
     assert_eq!(packer.live_chunks, 1);
@@ -2482,4 +2482,441 @@ fn scoped_blas_barriers_apply_only_to_small_bounded_batches() {
     assert!(!should_use_scoped_blas_barriers(0, 4, true));
     assert!(!should_use_scoped_blas_barriers(4, 0, true));
     assert!(!should_use_scoped_blas_barriers(4, 8, false));
+}
+
+#[test]
+fn arena_packer_pick_draining_chunk_excludes_victim_and_reclaims_after_evacuation() {
+    let chunk_bytes = BLAS_ARENA_BYTES; // 8 MiB
+    let mut packer: ArenaPacker<u64> = ArenaPacker::new(chunk_bytes);
+    let mut next_id = 1u64;
+    let mut alloc = |p: &mut ArenaPacker<u64>, sz: u64, sub: u64| {
+        p.alloc_with(sz, sub, 0, |_| {
+            let id = next_id;
+            next_id += 1;
+            Some((id, id << 24))
+        })
+        .expect("alloc")
+    };
+
+    // Create 3 chunks: chunk 0 has 1 MiB live (7 MiB free), chunks 1 & 2 have 4 MiB live each.
+    let (c0_a, o0_a, ..) = alloc(&mut packer, 1 << 20, 0);
+    let (c0_b, o0_b, ..) = alloc(&mut packer, 7 << 20, 0);
+    let (c1_a, o1_a, ..) = alloc(&mut packer, 4 << 20, 0);
+    let (c1_b, o1_b, ..) = alloc(&mut packer, 4 << 20, 0);
+    let (c2_a, o2_a, ..) = alloc(&mut packer, 4 << 20, 0);
+    let (c2_b, o2_b, ..) = alloc(&mut packer, 4 << 20, 0);
+    assert_eq!((c0_a, c0_b, c1_a, c1_b, c2_a, c2_b), (0, 0, 1, 1, 2, 2));
+
+    // Free 7 MiB from chunk 0 and 4 MiB each from chunks 1 & 2 -> chunk 0 is 87.5% free!
+    packer.free(c0_b, o0_b, 7 << 20, 1);
+    packer.free(c1_b, o1_b, 4 << 20, 1);
+    packer.free(c2_b, o2_b, 4 << 20, 1);
+    let _ = packer.reclaim_ready(1, 0);
+    assert_eq!(packer.live_chunks, 3);
+
+    // Pick victim: must choose chunk 0 (7 MiB free >= 6 MiB threshold, 8 MiB free in chunks 1+2).
+    let victim = packer.pick_draining_chunk((chunk_bytes * 3) / 4);
+    assert_eq!(victim, Some(0));
+
+    // Evacuate the surviving 1 MiB slice from chunk 0: must NOT land back in chunk 0!
+    let (new_c, _new_off, ..) = alloc(&mut packer, 1 << 20, 2);
+    assert_ne!(new_c, 0, "draining chunk must be excluded from new allocations");
+
+    // Free old slice in chunk 0 and reclaim -> chunk 0 drains completely and drops!
+    packer.free(c0_a, o0_a, 1 << 20, 3);
+    let (dropped, _) = packer.reclaim_ready(3, 0);
+    assert_eq!(dropped.len(), 1, "drained victim chunk must be released immediately");
+    assert_eq!(packer.live_chunks, 2);
+    assert!(packer.draining.is_empty());
+    let _ = (o1_a, o2_a);
+}
+
+/// Deterministic 32-minute open-world HWRT BLAS arena fragmentation simulation
+/// modeled on `17072.log` (`live_mb ~880 MB`: ~485 MB static + ~395 MB dynamic
+/// `ALLOW_UPDATE`, 60k ephemeral pre-compaction static builds, 69k district
+/// idle evictions): compares Wave 22 (2-class `16 MiB` mixed `BLAS_ARENA` +
+/// `COMPACT_ARENA`, no defrag) against Wave 23 (3-class `8 MiB` `STAGING` +
+/// `UPDATE` + `COMPACT` + sparse-chunk draining evacuation).
+#[test]
+fn sim_hwrt_32min_open_world_3class_8mb_defrag_vs_2class_16mb() {
+    struct LiveSlice {
+        arena: u8, // 0=staging/mixed, 1=update, 2=compact
+        chunk: usize,
+        off: u64,
+        size: u64,
+        district: usize,
+    }
+
+    // Simple deterministic LCG for repeatable BLAS sizes (16 KiB..1 MiB buckets).
+    let mut rng = 0x5EED_1707_2026_u64;
+    let mut next_size = |lo_kb: u64, hi_kb: u64| -> u64 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let span = (hi_kb - lo_kb).max(1);
+        let kb = lo_kb + ((rng >> 33) % span);
+        blas_arena_size(kb << 10)
+    };
+
+    // Pre-generate 6 districts of open-world driving + eviction events so both
+    // allocators replay the EXACT same workload.
+    struct DistrictWork {
+        static_builds: Vec<(u64, u64, bool)>, // (pre_size, compact_size, shrinks)
+        dynamic_builds: Vec<u64>,
+    }
+    let districts: Vec<DistrictWork> = (0..6)
+        .map(|_| {
+            let static_builds = (0..900usize)
+                .map(|i| {
+                    let pre = next_size(96, 768);
+                    let shrinks = !i.is_multiple_of(5); // ~20% non-shrinking static BLASes
+                    let cmp = if shrinks {
+                        blas_arena_size((pre * 55) / 100)
+                    } else {
+                        pre
+                    };
+                    (pre, cmp, shrinks)
+                })
+                .collect();
+            let dynamic_builds = (0..750).map(|_| next_size(64, 512)).collect();
+            DistrictWork {
+                static_builds,
+                dynamic_builds,
+            }
+        })
+        .collect();
+
+    let alloc_from = |p: &mut ArenaPacker<u64>, sz: u64, sub: u64, id_ctr: &mut u64| -> (usize, u64) {
+        let (c, o, ..) = p
+            .alloc_with(sz, sub, 0, |_| {
+                *id_ctr += 1;
+                Some((*id_ctr, *id_ctr << 24))
+            })
+            .expect("arena alloc");
+        (c, o)
+    };
+
+    // --- Baseline (Wave 22): 2-class 16 MiB (mixed staging+update+non-shrinking static, compact) ---
+    let (base_live_mb, base_arena_mb, base_chunks) = {
+        let mut blas = ArenaPacker::<u64>::new(16 << 20);
+        let mut compact = ArenaPacker::<u64>::new(16 << 20);
+        let mut live: Vec<LiveSlice> = Vec::new();
+        let mut id = 0u64;
+        let mut sub = 1u64;
+        for (d, dw) in districts.iter().enumerate() {
+            // Interleave ephemeral static builds and dynamic ALLOW_UPDATE builds in `blas`.
+            let n = dw.static_builds.len().max(dw.dynamic_builds.len());
+            for i in 0..n {
+                sub += 1;
+                if let Some(&(pre, cmp, shrinks)) = dw.static_builds.get(i) {
+                    let (c, o) = alloc_from(&mut blas, pre, sub, &mut id);
+                    if shrinks {
+                        // Freed 2 frames later after compaction into `compact`.
+                        let (cc, co) = alloc_from(&mut compact, cmp, sub + 2, &mut id);
+                        blas.free(c, o, pre, sub + 2);
+                        live.push(LiveSlice { arena: 2, chunk: cc, off: co, size: cmp, district: d });
+                    } else {
+                        // Non-shrinking static stayed pinned in `blas` forever!
+                        live.push(LiveSlice { arena: 0, chunk: c, off: o, size: pre, district: d });
+                    }
+                }
+                if let Some(&dsz) = dw.dynamic_builds.get(i) {
+                    let (c, o) = alloc_from(&mut blas, dsz, sub, &mut id);
+                    live.push(LiveSlice { arena: 0, chunk: c, off: o, size: dsz, district: d });
+                }
+            }
+            // Driving away from district `d - 2`: evict ~80% of old district's BLASes (keeping 20% distant landmarks).
+            if d >= 2 {
+                let evict_d = d - 2;
+                let mut k = 0usize;
+                live.retain(|s| {
+                    if s.district == evict_d {
+                        k += 1;
+                        if !k.is_multiple_of(5) {
+                            if s.arena == 2 {
+                                compact.free(s.chunk, s.off, s.size, sub + 1);
+                            } else {
+                                blas.free(s.chunk, s.off, s.size, sub + 1);
+                            }
+                            return false;
+                        }
+                    }
+                    true
+                });
+                sub += 4;
+                let _ = blas.reclaim_ready(sub, 0);
+                let _ = compact.reclaim_ready(sub, 0);
+            }
+        }
+        sub += 10;
+        let _ = blas.reclaim_ready(sub, 0);
+        let _ = compact.reclaim_ready(sub, 0);
+        let live_bytes: u64 = live.iter().map(|s| s.size).sum();
+        let chunks = blas.live_chunks + compact.live_chunks;
+        (live_bytes >> 20, (chunks * (16 << 20)) >> 20, chunks)
+    };
+
+    // --- Wave 23: 3-class 8 MiB (pure ephemeral staging + update + compact) + sparse-chunk evacuation ---
+    let (opt_live_mb, opt_arena_mb, opt_chunks) = {
+        let mut staging = ArenaPacker::<u64>::new(BLAS_ARENA_BYTES);
+        let mut update = ArenaPacker::<u64>::new(BLAS_ARENA_BYTES);
+        let mut compact = ArenaPacker::<u64>::new(BLAS_ARENA_BYTES);
+        let mut live: Vec<LiveSlice> = Vec::new();
+        let mut id = 0u64;
+        let mut sub = 1u64;
+        let min_sparse = BLAS_ARENA_BYTES / 2;
+        for (d, dw) in districts.iter().enumerate() {
+            let n = dw.static_builds.len().max(dw.dynamic_builds.len());
+            for i in 0..n {
+                sub += 1;
+                if let Some(&(pre, cmp, shrinks)) = dw.static_builds.get(i) {
+                    let (c, o) = alloc_from(&mut staging, pre, sub, &mut id);
+                    // Both shrinking (COMPACT) and non-shrinking (CLONE) promote out of `staging` into `compact`!
+                    let target_sz = if shrinks { cmp } else { pre };
+                    let (cc, co) = alloc_from(&mut compact, target_sz, sub + 2, &mut id);
+                    staging.free(c, o, pre, sub + 2);
+                    live.push(LiveSlice { arena: 2, chunk: cc, off: co, size: target_sz, district: d });
+                }
+                if let Some(&dsz) = dw.dynamic_builds.get(i) {
+                    let (c, o) = alloc_from(&mut update, dsz, sub, &mut id);
+                    live.push(LiveSlice { arena: 1, chunk: c, off: o, size: dsz, district: d });
+                }
+            }
+            if d >= 2 {
+                let evict_d = d - 2;
+                let mut k = 0usize;
+                live.retain(|s| {
+                    if s.district == evict_d {
+                        k += 1;
+                        if !k.is_multiple_of(5) {
+                            if s.arena == 2 {
+                                compact.free(s.chunk, s.off, s.size, sub + 1);
+                            } else {
+                                update.free(s.chunk, s.off, s.size, sub + 1);
+                            }
+                            return false;
+                        }
+                    }
+                    true
+                });
+                sub += 4;
+                let _ = staging.reclaim_ready(sub, 0);
+                let _ = update.reclaim_ready(sub, 0);
+                let _ = compact.reclaim_ready(sub, 0);
+                // Run incremental sparse-chunk evacuation on `compact` and `update` (up to 48 steps).
+                for _ in 0..48 {
+                    let mut did_any = false;
+                    if let Some(vc) = compact.pick_draining_chunk(min_sparse) {
+                        for s in live.iter_mut().filter(|s| s.arena == 2 && s.chunk == vc) {
+                            let (nc, no) = alloc_from(&mut compact, s.size, sub, &mut id);
+                            compact.free(s.chunk, s.off, s.size, sub + 1);
+                            s.chunk = nc;
+                            s.off = no;
+                        }
+                        sub += 2;
+                        let _ = compact.reclaim_ready(sub, 0);
+                        did_any = true;
+                    }
+                    if let Some(vu) = update.pick_draining_chunk(min_sparse) {
+                        for s in live.iter_mut().filter(|s| s.arena == 1 && s.chunk == vu) {
+                            let (nc, no) = alloc_from(&mut update, s.size, sub, &mut id);
+                            update.free(s.chunk, s.off, s.size, sub + 1);
+                            s.chunk = nc;
+                            s.off = no;
+                        }
+                        sub += 2;
+                        let _ = update.reclaim_ready(sub, 0);
+                        did_any = true;
+                    }
+                    if !did_any {
+                        break;
+                    }
+                }
+            }
+        }
+        sub += 10;
+        let _ = staging.reclaim_ready(sub, 0);
+        let _ = update.reclaim_ready(sub, 0);
+        let _ = compact.reclaim_ready(sub, 0);
+        let live_bytes: u64 = live.iter().map(|s| s.size).sum();
+        let chunks = staging.live_chunks + update.live_chunks + compact.live_chunks;
+        assert_eq!(
+            staging.live_chunks, 0,
+            "pure ephemeral staging arena must drain completely after promotions"
+        );
+        (live_bytes >> 20, (chunks * BLAS_ARENA_BYTES) >> 20, chunks)
+    };
+
+    assert_eq!(base_live_mb, opt_live_mb, "identical live BVH payload");
+    let base_hole_mb = base_arena_mb.saturating_sub(base_live_mb);
+    let opt_hole_mb = opt_arena_mb.saturating_sub(opt_live_mb);
+    let base_frag_pct = (base_hole_mb as f64 / base_arena_mb.max(1) as f64) * 100.0;
+    let opt_frag_pct = (opt_hole_mb as f64 / opt_arena_mb.max(1) as f64) * 100.0;
+    let saved_mb = base_arena_mb.saturating_sub(opt_arena_mb);
+    eprintln!(
+        "[SIM-HWRT] live={opt_live_mb} MiB | Wave22(2-class 16MiB): {base_arena_mb} MiB ({base_chunks}ch, hole={base_hole_mb} MiB, frag={base_frag_pct:.1}%) -> Wave23(3-class 8MiB+defrag): {opt_arena_mb} MiB ({opt_chunks}ch, hole={opt_hole_mb} MiB, frag={opt_frag_pct:.1}%) | SAVED={saved_mb} MiB"
+    );
+    assert!(
+        opt_arena_mb + 128 < base_arena_mb,
+        "Wave 23 3-class 8 MiB + defrag must save >128 MiB vs Wave 22 (saved {saved_mb} MiB)"
+    );
+    assert!(
+        opt_frag_pct < 12.0,
+        "Wave 23 arena fragmentation must stay below 12% (got {opt_frag_pct:.1}%)"
+    );
+}
+
+/// Live-GPU verification (no `dxcompiler.dll` needed): builds two real DXR 1.1
+/// BLASes in `Staging`, clones both into the same `COMPACT_ARENA` chunk via
+/// `COPY_MODE_CLONE`, emits a deduplicated `COPY_AS -> SYNC_AS_READ` Enhanced
+/// Buffer Barrier, closes and executes with zero D3D12 Debug Layer errors.
+#[cfg(windows)]
+#[test]
+fn hwrt_clone_and_defrag_enhanced_barrier_closes_cleanly_under_debug_layer() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(mgr) = manager() else {
+        return;
+    };
+    let verts: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+                VertexFormat: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: 0,
+                VertexCount: 3,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: 0,
+                    StrideInBytes: 12,
+                },
+            },
+        },
+    };
+    let vb = {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: valid upload buffer creation and memcpy of 3 vertices.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r)
+                .expect("vb");
+            let r = r.unwrap();
+            let mut ptr = std::ptr::null_mut();
+            r.Map(0, None, Some(&mut ptr)).expect("map vb");
+            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), ptr.cast::<u8>(), size_of_val(&verts));
+            r.Unmap(0, None);
+            r
+        }
+    };
+    let mut g = geom;
+    // SAFETY: live upload buffer and triangle geometry desc.
+    unsafe { g.Anonymous.Triangles.VertexBuffer.StartAddress = vb.GetGPUVirtualAddress() };
+    let build_flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
+        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
+    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        Flags: build_flags,
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            pGeometryDescs: &g,
+        },
+    };
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: valid DXR prebuild query.
+    unsafe { mgr.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    let need = info.ResultDataMaxSizeInBytes.max(256).next_multiple_of(256);
+
+    let src1 = mgr
+        .alloc_fresh_blas_inner(0xBEEF_1001, need, false, build_flags.0, 0, Vec::new(), 1, false, false)
+        .expect("src1");
+    let src2 = mgr
+        .alloc_fresh_blas_inner(0xBEEF_1002, need, false, build_flags.0, 0, Vec::new(), 1, false, false)
+        .expect("src2");
+    let dst1 = mgr
+        .alloc_fresh_blas_inner(0xBEEF_1001, need, false, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0, 0, Vec::new(), 1, true, false)
+        .expect("dst1");
+    let dst2 = mgr
+        .alloc_fresh_blas_inner(0xBEEF_1002, need, false, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0, 0, Vec::new(), 1, true, false)
+        .expect("dst2");
+    assert_eq!(dst1.buffer.as_raw(), dst2.buffer.as_raw(), "both destinations should share one COMPACT_ARENA chunk");
+
+    let list = host.new_list().expect("list");
+    let scratch = mgr.ensure_scratch(&list, info.ScratchDataSizeInBytes.max(256)).expect("scratch");
+    let list4: ID3D12GraphicsCommandList4 = list.list.cast().expect("list4");
+    list.keep(&vb);
+    list.keep(&src1.buffer);
+    list.keep(&src2.buffer);
+    list.keep(&dst1.buffer);
+    list.keep(&dst2.buffer);
+    // SAFETY: open list4, valid AS/scratch/VB resources kept alive on `list`.
+    unsafe {
+        let scratch_va = scratch.GetGPUVirtualAddress();
+        for src in [&src1, &src2] {
+            list4.BuildRaytracingAccelerationStructure(
+                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: src.gpu_va,
+                    Inputs: inputs,
+                    SourceAccelerationStructureData: 0,
+                    ScratchAccelerationStructureData: scratch_va,
+                },
+                None,
+            );
+            let uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+            list4.ResourceBarrier(&[uav]);
+        }
+        list4.CopyRaytracingAccelerationStructure(
+            dst1.gpu_va,
+            src1.gpu_va,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+        );
+        list4.CopyRaytracingAccelerationStructure(
+            dst2.gpu_va,
+            src2.gpu_va,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+        );
+    }
+    let mut new_bufs = Vec::new();
+    for b in [&dst1.buffer, &dst2.buffer] {
+        if !new_bufs.iter().any(|x: &ID3D12Resource| x.as_raw() == b.as_raw()) {
+            new_bufs.push(b.clone());
+        }
+    }
+    assert_eq!(new_bufs.len(), 1, "must deduplicate shared arena buffer barrier");
+    if let Some(list7) = mgr.enhanced_list7(&list) {
+        // SAFETY: deduplicated live buffer barrier.
+        unsafe {
+            let barriers: Vec<_> = new_bufs
+                .iter()
+                .map(|buf| {
+                    buf_barrier(
+                        buf,
+                        D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                        SYNC_AS_READ,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                    )
+                })
+                .collect();
+            emit_buffer_barriers(&list7, &barriers);
+        }
+    }
+    list.close();
+    host.execute(&[&list]);
+    assert_eq!(host.log_messages(), None, "D3D12 Debug Layer error on CLONE + deduplicated Enhanced Barrier");
 }

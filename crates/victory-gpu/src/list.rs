@@ -5233,7 +5233,9 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                     }
                     let target = crate::resource::twin_resource(b.resource)
                         .or_else(|| crate::resource::host_resource(b.resource));
-                    if let Some(tex) = target {
+                    if let Some(tex) = target
+                        && crate::host::legal_state(tex, 0x8) == 0x8
+                    {
                         let raw = tex.as_raw().cast_const().cast();
                         if !legacy_uavs.iter().any(|h| h.first == raw) {
                             list.keep_resource(tex);
@@ -5261,6 +5263,7 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                     const NO_ACCESS: u32 = 0x8000_0000;
                     if crate::resource::is_aliased(b.resource)
                         || crate::resource::has_twin(b.resource)
+                        || crate::resource::depth_and_unordered(b.resource)
                         || crate::resource::host_copy(b.resource).is_none()
                     {
                         if enhanced {
@@ -5323,6 +5326,7 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                         // UAV barrier so untracked bindless UAV writes stay ordered.
                         if (b.access_before & UAV_ACCESS) != 0
                             && let Some(tex) = crate::resource::host_resource(b.resource)
+                            && crate::host::legal_state(tex, 0x8) == 0x8
                         {
                             let raw = tex.as_raw().cast_const().cast();
                             if !legacy_uavs.iter().any(|h| h.first == raw) {

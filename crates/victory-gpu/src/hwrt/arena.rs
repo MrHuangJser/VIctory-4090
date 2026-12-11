@@ -13,6 +13,18 @@ pub(super) enum AsKind {
     Tlas,
 }
 
+/// Lifetime-segregated BLAS suballocation arena class:
+/// - `Staging`: ephemeral pre-compaction static builds (`!allow_update && !compact_dest`);
+///   drains within ~2 frames as `drain_auto_compact` compacts or promotes survivors.
+/// - `Update`: long-lived dynamic `ALLOW_UPDATE` BLASes (never compacted).
+/// - `Compact`: permanent compacted/promoted static BLASes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ArenaKind {
+    Staging,
+    Update,
+    Compact,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum GeomKey {
     Triangles {
@@ -191,15 +203,14 @@ pub(super) struct HostAs {
     /// Host submission number of the command list that emitted the `compact_seq`
     /// readback copy (`0` until submitted; safe to read once `finished >= compact_sub`).
     pub(super) compact_sub: AtomicU64,
-    /// True when this BLAS slice came from the compacted-BLAS arena/pool so drop
-    /// returns it to [`COMPACT_POOL`] instead of [`BLAS_POOL`] (keeps temporary
-    /// build arenas and permanent compacted arenas lifetime-separated and
-    /// guarantees `src.buffer != dst.buffer` during hardware compaction).
-    pub(super) compact_pool: bool,
+    /// Which lifetime-segregated arena/pool owns this BLAS slice so drop
+    /// returns it to the matching arena/pool without cross-contaminating
+    /// ephemeral pre-compaction builds with long-lived dynamic or static BLASes.
+    pub(super) arena_kind: ArenaKind,
     /// When `Some((chunk_idx, offset))`, this BLAS slice was suballocated from
-    /// [`BLAS_ARENA`] (or [`COMPACT_ARENA`] when `compact_pool` is true) and
-    /// returns directly to that chunk's coalescing free-list on drop so freed
-    /// holes are reused and completely drained 16 MiB arenas are released.
+    /// [`BlasArena::arena_for(self.arena_kind)`] and returns directly to that
+    /// chunk's coalescing free-list on drop so freed holes are reused and
+    /// completely drained arenas are released.
     pub(super) arena_slot: Option<(usize, u64)>,
 }
 
@@ -464,10 +475,10 @@ pub(super) const COMPACT_POOL_MAX_BYTES: u64 = 64 << 20;
 /// released from [`BLAS_POOL`] / [`COMPACT_POOL`] (~3 frames of submissions).
 pub(super) const BLAS_POOL_REUSE_LAG: u64 = 64;
 
-/// Size of each shared D3D12 `DEFAULT` buffer used to suballocate BLASes (16 MiB).
-/// Collapses ~3,000 committed WDDM kernel allocations into ~20-35 arena allocations
-/// while keeping per-chunk reclamation granular when evicted regions drain.
-pub(super) const BLAS_ARENA_BYTES: u64 = 16 << 20;
+/// Size of each shared D3D12 `DEFAULT` buffer used to suballocate BLASes (8 MiB).
+/// Collapses ~3,000 committed WDDM kernel allocations into ~100 arena allocations
+/// while halving worst-case per-chunk stranded tail compared to 16 MiB chunks.
+pub(super) const BLAS_ARENA_BYTES: u64 = 8 << 20;
 /// Minimum suballocated BLAS slice size (4 KiB: 16x smaller than committed 64 KiB
 /// granularity while remaining 256-byte DXR-aligned and keeping bucket count bounded).
 pub(super) const BLAS_ARENA_MIN_ITEM: u64 = 4 << 10;
@@ -533,6 +544,9 @@ pub(super) struct ArenaChunk<T> {
 /// open-world BLAS churn never strands Swiss-cheese holes across 16 MiB arenas.
 pub(super) struct ArenaPacker<T> {
     pub(super) chunks: Vec<Option<ArenaChunk<T>>>,
+    /// Chunks currently being evacuated by sparse-chunk defragmentation:
+    /// excluded from `alloc_existing` so new slices never re-pin them.
+    pub(super) draining: HashSet<usize>,
     /// `(ready_sub, chunk_idx, offset, len)` awaiting GPU completion.
     pub(super) resting: VecDeque<(u64, usize, u64, u64)>,
     pub(super) last_ready_sub: u64,
@@ -543,9 +557,10 @@ pub(super) struct ArenaPacker<T> {
 }
 
 impl<T: Clone> ArenaPacker<T> {
-    pub(super) const fn new(chunk_bytes: u64) -> Self {
+    pub(super) fn new(chunk_bytes: u64) -> Self {
         Self {
             chunks: Vec::new(),
+            draining: HashSet::new(),
             resting: VecDeque::new(),
             last_ready_sub: 0,
             resting_bytes: 0,
@@ -587,8 +602,9 @@ impl<T: Clone> ArenaPacker<T> {
         }
         let mut empty_seen = 0usize;
         let mut dropped = Vec::new();
-        for slot in &mut self.chunks {
+        for (idx, slot) in self.chunks.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|c| c.free_bytes == self.chunk_bytes) {
+                self.draining.remove(&idx);
                 empty_seen += 1;
                 if empty_seen > max_spares
                     && let Some(chunk) = slot.take()
@@ -599,6 +615,54 @@ impl<T: Clone> ArenaPacker<T> {
             }
         }
         (dropped, reclaimed)
+    }
+
+    /// Selects a sparse chunk to evacuate (at least `min_free_bytes` free and
+    /// enough aggregate free space in other non-draining chunks to absorb its
+    /// live bytes without creating a new chunk). Returns an already-draining
+    /// live chunk first so one victim finishes before another starts.
+    pub(super) fn pick_draining_chunk(&mut self, min_free_bytes: u64) -> Option<usize> {
+        self.draining.retain(|&idx| {
+            self.chunks
+                .get(idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|c| c.free_bytes < self.chunk_bytes)
+        });
+        if let Some(&active) = self.draining.iter().min() {
+            return Some(active);
+        }
+        if self.live_chunks < 3 {
+            return None;
+        }
+        let mut total_free = 0u64;
+        let mut best: Option<(u64, usize)> = None;
+        for (idx, slot) in self.chunks.iter().enumerate() {
+            let Some(c) = slot.as_ref() else { continue };
+            total_free = total_free.saturating_add(c.free_bytes);
+            if c.free_bytes >= min_free_bytes && c.free_bytes < self.chunk_bytes {
+                let better = best.is_none_or(|(bf, bi)| c.free_bytes > bf || (c.free_bytes == bf && idx < bi));
+                if better {
+                    best = Some((c.free_bytes, idx));
+                }
+            }
+        }
+        let (victim_free, victim_idx) = best?;
+        let victim_live = self.chunk_bytes.saturating_sub(victim_free);
+        let other_free = total_free.saturating_sub(victim_free);
+        if other_free < victim_live {
+            return None;
+        }
+        self.draining.insert(victim_idx);
+        Some(victim_idx)
+    }
+
+    /// Returns `(live_chunks, total_free_bytes, draining_chunks)` for telemetry.
+    pub(super) fn stats(&self) -> (u64, u64, u64) {
+        let mut free_bytes = 0u64;
+        for c in self.chunks.iter().flatten() {
+            free_bytes = free_bytes.saturating_add(c.free_bytes);
+        }
+        (self.live_chunks, free_bytes, self.draining.len() as u64)
     }
 
     /// Attempts to suballocate `size` bytes from the fullest existing live
@@ -619,6 +683,9 @@ impl<T: Clone> ArenaPacker<T> {
             .iter()
             .enumerate()
             .filter_map(|(idx, slot)| {
+                if self.draining.contains(&idx) {
+                    return None;
+                }
                 let c = slot.as_ref()?;
                 if c.free_bytes < size {
                     return None;
@@ -657,6 +724,7 @@ impl<T: Clone> ArenaPacker<T> {
         };
         let idx = if let Some(pos) = self.chunks.iter().position(Option::is_none) {
             self.chunks[pos] = Some(chunk);
+            self.draining.remove(&pos);
             pos
         } else {
             let pos = self.chunks.len();
@@ -709,11 +777,35 @@ pub(super) struct BlasArena {
 unsafe impl Send for BlasArena {}
 
 impl BlasArena {
-    pub(super) const fn new(label: &'static str) -> Self {
+    pub(super) fn new(label: &'static str) -> Self {
         Self {
             label,
             packer: ArenaPacker::new(BLAS_ARENA_BYTES),
         }
+    }
+
+    pub(super) fn arena_for(kind: ArenaKind) -> &'static Mutex<Self> {
+        match kind {
+            ArenaKind::Staging => &BLAS_ARENA,
+            ArenaKind::Update => &UPDATE_ARENA,
+            ArenaKind::Compact => &COMPACT_ARENA,
+        }
+    }
+
+    pub(super) fn pick_draining_chunk(arena: &Mutex<Self>, min_free_bytes: u64) -> Option<usize> {
+        arena
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .packer
+            .pick_draining_chunk(min_free_bytes)
+    }
+
+    pub(super) fn stats(arena: &Mutex<Self>) -> (u64, u64, u64) {
+        arena
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .packer
+            .stats()
     }
 
     /// Allocates `size` bytes from `arena`, dropping the mutex across
@@ -807,8 +899,17 @@ impl BlasArena {
     }
 }
 
-pub(super) static BLAS_ARENA: Mutex<BlasArena> = Mutex::new(BlasArena::new("blas"));
-pub(super) static COMPACT_ARENA: Mutex<BlasArena> = Mutex::new(BlasArena::new("compact"));
+pub(super) static BLAS_ARENA: std::sync::LazyLock<Mutex<BlasArena>> =
+    std::sync::LazyLock::new(|| Mutex::new(BlasArena::new("staging")));
+pub(super) static UPDATE_ARENA: std::sync::LazyLock<Mutex<BlasArena>> =
+    std::sync::LazyLock::new(|| Mutex::new(BlasArena::new("update")));
+pub(super) static COMPACT_ARENA: std::sync::LazyLock<Mutex<BlasArena>> =
+    std::sync::LazyLock::new(|| Mutex::new(BlasArena::new("compact")));
+/// Currently draining `UPDATE_ARENA` chunk index (`usize::MAX` when none).
+/// Checked with a single `Relaxed` atomic load on the hot `PERFORM_UPDATE`
+/// refit path so refits natively evacuate draining chunks out-of-place.
+pub(super) static UPDATE_DRAIN_CHUNK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
 
 pub(super) struct PooledBlas {
     pub(super) ready_sub: u64,
@@ -973,7 +1074,7 @@ impl Drop for HostAs {
             let ready_sub = started
                 .saturating_add(crate::queue::queued())
                 .saturating_add(lag);
-            let arena = if self.compact_pool { &COMPACT_ARENA } else { &BLAS_ARENA };
+            let arena = BlasArena::arena_for(self.arena_kind);
             BlasArena::free(arena, chunk_idx, offset, self.size, ready_sub);
             return;
         }
@@ -990,7 +1091,7 @@ impl Drop for HostAs {
                 gpu_va: self.gpu_va,
                 from_arena: false,
             };
-            let evicted = if self.compact_pool {
+            let evicted = if self.arena_kind == ArenaKind::Compact {
                 COMPACT_POOL
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

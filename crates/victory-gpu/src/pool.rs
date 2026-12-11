@@ -31,12 +31,19 @@ const BLOCK: u64 = 64 << 20;
 /// (`4 MiB`) while cutting L0 system-RAM commit amplification 4× vs `64 MiB` on
 /// PC spill).
 const SHARED_BLOCK: u64 = 16 << 20;
-/// Bytes of a standard streamed-texture block (`16 MiB` pools all textures
-/// `<= 8 MiB` while reclaiming empty blocks 4× finer than `64 MiB`).
+/// Bytes of a large (`> 512 KiB`, 64 KiB-aligned) streamed-texture block
+/// (`16 MiB` holds `2..16` multi-MB mip textures with zero `64–512 KiB`
+/// survivor/mip-churn contamination).
 const TEX_BLOCK: u64 = 16 << 20;
-/// Bytes of a small (4 KiB-aligned) streamed-texture block (`8 MiB` reclaims
-/// empty small-texture blocks 8× finer than `64 MiB`).
-const SMALL_TEX_BLOCK: u64 = 8 << 20;
+/// Upper byte bound (`512 KiB`) for the medium 64 KiB-aligned texture pool
+/// (`MED_TEXTURES`), isolating `64–512 KiB` decals/detail maps and `held_only()`
+/// partial-mip churn from `1–8 MiB` world textures.
+const MED_TEX_MAX: u64 = 512 << 10;
+/// Bytes of a medium (`<= 512 KiB`, 64 KiB-aligned) streamed-texture block.
+const MED_TEX_BLOCK: u64 = 8 << 20;
+/// Bytes of a small (4 KiB-aligned, `<= 64 KiB`) streamed-texture block (`4 MiB`
+/// halves per-survivor pinning amplification vs `8 MiB` on the 88% small class).
+const SMALL_TEX_BLOCK: u64 = 4 << 20;
 /// Device-local UAV buffer pool block size (16 MiB) and max pooled item size (4 MiB).
 const BUF_BLOCK: u64 = 16 << 20;
 const BUF_MAX_ITEM: u64 = 4 << 20;
@@ -49,9 +56,12 @@ const SPARE_KEPT: usize = 64;
 /// Default Green-zone cap on empty 16 MiB blocks kept in `TEXTURES` (96 MiB)
 /// when `VICTORY_SPARE_BLOCKS` is unset.
 const TEXTURE_SPARE_CAP: usize = 6;
-/// Default Green-zone cap on empty 8 MiB blocks kept in `SMALL` (32 MiB)
+/// Default Green-zone cap on empty 8 MiB blocks kept in `MED_TEXTURES` (32 MiB)
 /// when `VICTORY_SPARE_BLOCKS` is unset.
-const SMALL_SPARE_CAP: usize = 4;
+const MED_SPARE_CAP: usize = 4;
+/// Default Green-zone cap on empty 4 MiB blocks kept in `SMALL` (24 MiB)
+/// when `VICTORY_SPARE_BLOCKS` is unset.
+const SMALL_SPARE_CAP: usize = 6;
 /// The same of blocks of staging buffers, which are the PC's memory. Keep
 /// this cache to 128 MiB of host RAM while idle;
 /// host-memory pressure reduces it further to one block or none.
@@ -101,24 +111,36 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         tick,
         upload_recycle_cap(crate::residency::physical_free(), host_low, critical),
     );
-    let (max_drop, min_idle_ms) = if critical || zone == crate::host::VramZone::Red {
-        (4usize, 2_000u64)
+    let (drop_bytes, max_drop, min_idle_ms) = if critical || zone == crate::host::VramZone::Red {
+        (128u64 << 20, 4usize, 2_000u64)
     } else {
-        (2usize, 10_000u64)
+        (64u64 << 20, 2usize, 10_000u64)
     };
     // A full pool can become idle while another subsystem needs the VRAM.
-    // Rate-limit block destruction to avoid synchronous `CreateHeap`/WDDM storms
-    // under tight or dipping VRAM budgets.
+    // Rate-limit block destruction by bytes (`64 MiB/sweep` Green, `128 MiB/sweep`
+    // Red/critical) so smaller `8 MiB`/`4 MiB` blocks drain at the same byte rate
+    // without causing synchronous `CreateHeap`/WDDM storms.
+    let med_limit = if explicit_spare {
+        texture_limit
+    } else {
+        texture_limit.min(MED_SPARE_CAP)
+    };
     let small_limit = if explicit_spare {
         texture_limit
     } else {
         texture_limit.min(SMALL_SPARE_CAP)
     };
+    let tex_drop = (drop_bytes / TEX_BLOCK).max(max_drop as u64) as usize;
+    let med_drop = (drop_bytes / MED_TEX_BLOCK).max(max_drop as u64) as usize;
+    let small_drop = (drop_bytes / SMALL_TEX_BLOCK).max(max_drop as u64) as usize;
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim_paced(tick, texture_limit, true, max_drop, min_idle_ms);
+        pool.reclaim_paced(tick, texture_limit, true, tex_drop, min_idle_ms);
+    }
+    if let Ok(mut pool) = MED_TEXTURES.try_lock() {
+        pool.reclaim_paced(tick, med_limit, true, med_drop, min_idle_ms);
     }
     if let Ok(mut pool) = SMALL.try_lock() {
-        pool.reclaim_paced(tick, small_limit, true, max_drop, min_idle_ms);
+        pool.reclaim_paced(tick, small_limit, true, small_drop, min_idle_ms);
     }
     refresh_hud_texture_stats();
     if let Ok(mut pool) = LOCAL_UAVS.try_lock() {
@@ -723,6 +745,11 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> =
     Mutex::new(Pool::with_budget_and_block(SPARE_KEPT, &SPARES, TEX_BLOCK));
+/// Dedicated 8 MiB blocks for medium (`<= 512 KiB`, 64 KiB-aligned) textures
+/// so small decals and `held_only()` partial-mip churn never pin `16 MiB`
+/// multi-MB world-texture blocks.
+static MED_TEXTURES: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::with_budget_and_block(SPARE_KEPT, &SPARES, MED_TEX_BLOCK));
 /// Blocks of their own for the textures placed at multiples of 4 KiB
 /// ([`small_placement`], [`small_apart`]).
 static SMALL: Mutex<Pool<ID3D12Heap>> =
@@ -738,9 +765,37 @@ static SMALL: Mutex<Pool<ID3D12Heap>> =
 /// textures side by side at 4 KiB, eight of a kind and one of each, and all
 /// The pool a texture of `alignment` is cut from, and whether it is the
 /// one of small textures.
+#[cfg(test)]
 fn pool_for(alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, bool) {
     let small = apart && alignment < 64 << 10;
     (if small { &SMALL } else { &TEXTURES }, small)
+}
+
+/// 3-tier size-class routing for streamed textures:
+/// - `SMALL` (`4 MiB` blocks): 4 KiB-aligned small textures (`<= 64 KiB`).
+/// - `MED_TEXTURES` (`8 MiB` blocks): 64 KiB-aligned medium textures (`<= 512 KiB`).
+/// - `TEXTURES` (`16 MiB` blocks): large (`> 512 KiB`, `1–8 MiB`) mip textures.
+fn texture_pool_for(size: u64, alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, u64) {
+    if apart && alignment < (64 << 10) {
+        (&SMALL, SMALL_TEX_BLOCK)
+    } else if size <= MED_TEX_MAX {
+        (&MED_TEXTURES, MED_TEX_BLOCK)
+    } else {
+        (&TEXTURES, TEX_BLOCK)
+    }
+}
+
+/// Pure tier classifier (`0 = SMALL`, `1 = MED`, `2 = LARGE`) and block size
+/// for unit tests verifying 3-tier size-class isolation.
+#[cfg(test)]
+pub(crate) fn texture_tier_for(size: u64, alignment: u64, apart: bool) -> (u8, u64) {
+    if apart && alignment < (64 << 10) {
+        (0, SMALL_TEX_BLOCK)
+    } else if size <= MED_TEX_MAX {
+        (1, MED_TEX_BLOCK)
+    } else {
+        (2, TEX_BLOCK)
+    }
 }
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES));
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
@@ -907,14 +962,14 @@ fn take_from_with_growth<B: Clone + 'static>(
 
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
-/// Cached `(total_heap_bytes, free_bytes)` across `&TEXTURES` + `&SMALL`,
-/// refreshed once per second in [`room`] so HUD sampling takes zero locks.
+/// Cached `(total_heap_bytes, free_bytes)` across `&TEXTURES` + `&MED_TEXTURES`
+/// + `&SMALL`, refreshed once per second in [`room`] so HUD sampling takes zero locks.
 static HUD_TEX_POOL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn refresh_hud_texture_stats() {
     let mut total = 0u64;
     let mut free = 0u64;
-    for p in [&TEXTURES, &SMALL] {
+    for p in [&TEXTURES, &MED_TEXTURES, &SMALL] {
         if let Ok(guard) = p.try_lock() {
             let count = guard.blocks.iter().flatten().count() as u64;
             total = total.saturating_add(count * guard.block_size);
@@ -939,30 +994,33 @@ pub(crate) fn hud_texture_bytes() -> (u64, u64, u64) {
 /// Free bytes available for placement in existing texture blocks.
 /// Returned pieces begin contributing when reclaim makes their ranges reusable.
 pub(crate) fn texture_room() -> u64 {
-    lock(&TEXTURES).free_bytes + lock(&SMALL).free_bytes
+    lock(&TEXTURES).free_bytes + lock(&MED_TEXTURES).free_bytes + lock(&SMALL).free_bytes
 }
 
-/// The widest free range of the texture blocks now (both pools): a texture no
+/// The widest free range of the texture blocks now (all 3 tiers): a texture no
 /// wider is placed without a new block. Unlike [`texture_room`], pieces that
 /// rest are not in it, nor is free space split into ranges too small to use.
 pub(crate) fn texture_widest_free() -> u64 {
     let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
-    widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
+    widest(&lock(&TEXTURES))
+        .max(widest(&lock(&MED_TEXTURES)))
+        .max(widest(&lock(&SMALL)))
 }
 
-/// Sample the standard and small texture pools separately under their own locks.
+/// Sample the large, medium, and small texture pools separately under their own locks.
 /// A returned piece stays in its heap while resting. Free ranges can be fragmented.
 /// These are logical heap bytes, independent of driver residency and process commit.
 pub(crate) fn report_texture_owners() {
     let normal = lock(&TEXTURES).census();
+    let med = lock(&MED_TEXTURES).census();
     let small = lock(&SMALL).census();
-    let blocks = normal.blocks + small.blocks;
-    let heap_bytes = normal.blocks * TEX_BLOCK + small.blocks * SMALL_TEX_BLOCK;
-    let free_bytes = normal.free + small.free;
-    let resting_bytes = normal.resting + small.resting;
+    let blocks = normal.blocks + med.blocks + small.blocks;
+    let heap_bytes = normal.blocks * TEX_BLOCK + med.blocks * MED_TEX_BLOCK + small.blocks * SMALL_TEX_BLOCK;
+    let free_bytes = normal.free + med.free + small.free;
+    let resting_bytes = normal.resting + med.resting + small.resting;
     tracing::info!(blocks, heap_bytes, occupied_bytes = heap_bytes - free_bytes - resting_bytes,
-        free_bytes, resting_bytes, largest_free_bytes = normal.largest.max(small.largest),
-        empty_blocks = normal.empty + small.empty, "texture heap ownership");
+        free_bytes, resting_bytes, largest_free_bytes = normal.largest.max(med.largest).max(small.largest),
+        empty_blocks = normal.empty + med.empty + small.empty, "texture heap ownership");
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -970,6 +1028,7 @@ pub(crate) fn report_texture_owners() {
 pub(crate) fn memory() -> [u64; 2] {
     [
         (lock(&TEXTURES).blocks() as u64 * (TEX_BLOCK >> 20))
+            + (lock(&MED_TEXTURES).blocks() as u64 * (MED_TEX_BLOCK >> 20))
             + (lock(&SMALL).blocks() as u64 * (SMALL_TEX_BLOCK >> 20)),
         lock(&STAGING).blocks() as u64 * (BLOCK >> 20),
     ]
@@ -1165,7 +1224,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            if std::ptr::eq(gone.to, &TEXTURES) || std::ptr::eq(gone.to, &SMALL) {
+            if std::ptr::eq(gone.to, &TEXTURES)
+                || std::ptr::eq(gone.to, &MED_TEXTURES)
+                || std::ptr::eq(gone.to, &SMALL)
+            {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
                 counted(gone.piece, gone.small, false);
             }
@@ -1507,8 +1569,7 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    let (pool, is_small) = pool_for(info.Alignment.max(1), true);
-    let block_bytes = if is_small { SMALL_TEX_BLOCK } else { TEX_BLOCK };
+    let (pool, block_bytes) = texture_pool_for(info.SizeInBytes, info.Alignment.max(1), true);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
         let desc = D3D12_HEAP_DESC {

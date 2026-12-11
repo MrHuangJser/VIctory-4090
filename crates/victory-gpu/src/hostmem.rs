@@ -141,8 +141,29 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     } else {
         let Some(host) = crate::host::host_made() else { return };
         // SAFETY: `host.device` is a live D3D12 device and `desc` is valid.
-        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+        let mut info = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+        if info.SizeInBytes == u64::MAX && desc.Alignment != 0 {
+            let mut aligned0 = desc;
+            aligned0.Alignment = 0;
+            // SAFETY: `host.device` is a live D3D12 device and `aligned0` is valid.
+            info = unsafe { host.device.GetResourceAllocationInfo(0, &[aligned0]) };
+        }
         if info.SizeInBytes == u64::MAX {
+            static ALLOC_INFO_FAILED: AtomicU64 = AtomicU64::new(0);
+            if ALLOC_INFO_FAILED.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(
+                    ?pool,
+                    dim = desc.Dimension.0,
+                    w = desc.Width,
+                    h = desc.Height,
+                    depth = desc.DepthOrArraySize,
+                    mips = desc.MipLevels,
+                    fmt = desc.Format.0,
+                    align = desc.Alignment,
+                    flags = desc.Flags.0,
+                    "hostmem: GetResourceAllocationInfo returned u64::MAX (skipping tag)"
+                );
+            }
             return;
         }
         info.SizeInBytes

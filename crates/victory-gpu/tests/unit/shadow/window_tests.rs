@@ -425,7 +425,7 @@ fn card_window_evict_policy_protects_vram_windows_from_soft_host_red_zone() {
     assert_eq!(card_window_evict_policy(MemoryZone::Red, 1_500, 0, false), (15_000, false));
     assert_eq!(card_window_evict_policy(MemoryZone::Green, 300_000, 0, false), (60_000, false));
     assert_eq!(card_window_evict_policy(MemoryZone::Red, 1_500, 20_000, false), (20_000, false));
-    assert_eq!(super::bar_pool::BAR_HEAP_BYTES, 12 << 20);
+    assert_eq!(super::bar_pool::BAR_HEAP_BYTES, 4 << 20);
     assert_eq!(super::bar_pool::BAR_SPARE_HEAPS_MAX, 4);
     assert_eq!(super::bar_pool::BAR_TRIM_BYTES_PER_SWEEP, 64 << 20);
 
@@ -467,8 +467,8 @@ fn loose_window_idle_ms_tightens_sparse_bar_heaps_and_pc_spill() {
     assert_eq!(loose_window_idle_ms(false, true, true, false, false, 3_000, 60_000, true, false), 3_000);
     // BAR-mapped window in a well-packed heap keeps normal idle_ms even when sparse_bias is active.
     assert_eq!(loose_window_idle_ms(false, true, false, false, false, 300_000, 60_000, true, true), 300_000);
-    // PC-spilled loose window tightens to 5s when DXGI shared > 2 GiB, otherwise keeps idle_ms.
-    assert_eq!(loose_window_idle_ms(false, false, false, false, false, 300_000, 60_000, false, true), 5_000);
+    // PC-spilled loose window tightens to 2.5s when DXGI shared > 2 GiB, otherwise keeps idle_ms.
+    assert_eq!(loose_window_idle_ms(false, false, false, false, false, 300_000, 60_000, false, true), 2_500);
     assert_eq!(loose_window_idle_ms(false, false, false, false, false, 1_500, 15_000, false, true), 1_500);
     assert_eq!(loose_window_idle_ms(false, false, false, false, false, 300_000, 60_000, false, false), 300_000);
 }
@@ -490,4 +490,165 @@ fn superseded_tail_keys_selects_only_strictly_shorter_same_end_tails() {
         superseded_tail_keys(keys, base, 6 * MIB),
         vec![(base + 2 * MIB, 4 * MIB), (base + 4 * MIB, 2 * MIB)]
     );
+}
+
+#[test]
+fn bar_size_class_and_zero_oracle_tier_classification() {
+    use super::bar_pool::{
+        BAR_BOOT_FRAMES, BAR_HEAP_BYTES, BAR_HEAP_LARGE_BYTES, BarSizeClass, BarTier,
+        EvictedWindowHistory, bar_heap_bytes_for,
+    };
+    const MIB: u64 = 1 << 20;
+
+    // Exact-fit heap sizing: <= 4 MiB -> 4 MiB heap (0% waste on 4M), >4..6 MiB -> 6 MiB heap (0% waste on 6M).
+    assert_eq!(bar_heap_bytes_for(0), None);
+    assert_eq!(bar_heap_bytes_for(256 << 10), Some(BAR_HEAP_BYTES));
+    assert_eq!(bar_heap_bytes_for(4 * MIB), Some(BAR_HEAP_BYTES));
+    assert_eq!(bar_heap_bytes_for(5 * MIB), Some(BAR_HEAP_LARGE_BYTES));
+    assert_eq!(bar_heap_bytes_for(6 * MIB), Some(BAR_HEAP_LARGE_BYTES));
+    assert_eq!(bar_heap_bytes_for(8 * MIB), None);
+
+    // Size-class buckets stay cleanly separated.
+    assert_eq!(BarSizeClass::for_size(4 * MIB), BarSizeClass::Exact4M);
+    assert_eq!(BarSizeClass::for_size(6 * MIB), BarSizeClass::Exact6M);
+    assert_eq!(BarSizeClass::for_size(256 << 10), BarSizeClass::Tail);
+    assert_eq!(BarSizeClass::for_size(3 * MIB), BarSizeClass::Tail);
+    assert_eq!(BarSizeClass::for_size(5 * MIB), BarSizeClass::Tail);
+
+    // Zero-oracle history: boot frames -> Resident; post-boot fresh -> Transient;
+    // previously evicted then re-faulted -> Resident; FIFO cap drops oldest.
+    let mut hist = EvictedWindowHistory::new(2);
+    assert_eq!(hist.classify(0x1000, 4 * MIB, 0), BarTier::Resident);
+    assert_eq!(hist.classify(0x1000, 4 * MIB, BAR_BOOT_FRAMES - 1), BarTier::Resident);
+    assert_eq!(hist.classify(0x1000, 4 * MIB, BAR_BOOT_FRAMES), BarTier::Transient);
+
+    hist.record((0x1000, 4 * MIB));
+    assert_eq!(hist.classify(0x1000, 4 * MIB, BAR_BOOT_FRAMES + 100), BarTier::Resident);
+    hist.record((0x2000, 6 * MIB));
+    hist.record((0x3000, 4 * MIB)); // evicts (0x1000, 4M) from cap=2 FIFO
+    assert_eq!(hist.classify(0x1000, 4 * MIB, BAR_BOOT_FRAMES + 200), BarTier::Transient);
+    assert_eq!(hist.classify(0x2000, 6 * MIB, BAR_BOOT_FRAMES + 200), BarTier::Resident);
+    assert_eq!(hist.classify(0x3000, 4 * MIB, BAR_BOOT_FRAMES + 200), BarTier::Resident);
+}
+
+#[test]
+fn pc_spill_to_bar_promotion_eligibility_and_safety_gate() {
+    use super::bar_pool::{
+        PROMOTE_MAX_BYTES, PROMOTE_MAX_IDLE_FRAMES, PROMOTE_MIN_FRAMES, pc_spill_promotable,
+    };
+    const MIB: u64 = 1 << 20;
+
+    // Hot, unreferenced, read-only PC-spilled window is eligible for BAR promotion.
+    assert!(pc_spill_promotable(
+        true,
+        false,
+        false,
+        false,
+        false,
+        4 * MIB,
+        PROMOTE_MIN_FRAMES,
+        0,
+        1,
+        1
+    ));
+    assert!(pc_spill_promotable(
+        true,
+        false,
+        false,
+        false,
+        false,
+        6 * MIB,
+        PROMOTE_MIN_FRAMES + 10,
+        PROMOTE_MAX_IDLE_FRAMES,
+        1,
+        1
+    ));
+
+    // Rejects any unsafe or non-spilled case:
+    assert!(!pc_spill_promotable(false, false, false, false, false, 4 * MIB, 10, 0, 1, 1)); // not window
+    assert!(!pc_spill_promotable(true, true, false, false, false, 4 * MIB, 10, 0, 1, 1));   // already BAR
+    assert!(!pc_spill_promotable(true, false, true, false, false, 4 * MIB, 10, 0, 1, 1));   // already card
+    assert!(!pc_spill_promotable(true, false, false, true, false, 4 * MIB, 10, 0, 1, 1));   // placed
+    assert!(!pc_spill_promotable(true, false, false, false, true, 4 * MIB, 10, 0, 1, 1));   // GPU-written!
+    assert!(!pc_spill_promotable(true, false, false, false, false, 0, 10, 0, 1, 1));        // 0 bytes
+    assert!(!pc_spill_promotable(true, false, false, false, false, PROMOTE_MAX_BYTES + MIB, 10, 0, 1, 1)); // >12M
+    assert!(!pc_spill_promotable(true, false, false, false, false, 4 * MIB, PROMOTE_MIN_FRAMES - 1, 0, 1, 1)); // cold
+    assert!(!pc_spill_promotable(true, false, false, false, false, 4 * MIB, 10, PROMOTE_MAX_IDLE_FRAMES + 1, 1, 1)); // stale
+    assert!(!pc_spill_promotable(true, false, false, false, false, 4 * MIB, 10, 0, 2, 1));  // Arc held
+    assert!(!pc_spill_promotable(true, false, false, false, false, 4 * MIB, 10, 0, 1, 2));  // D3D12 ref held!
+}
+
+#[test]
+fn bar_sparse_compaction_safety_gate_rejects_written_in_flight_or_recent_windows() {
+    use super::bar_pool::{BAR_HEAP_BYTES, COMPACT_MIN_IDLE_FRAMES, bar_compact_eligible};
+    const MIB: u64 = 1 << 20;
+
+    // Eligible: BAR-mapped, read-only, in victim 4 MiB tail heap, >= 4 idle frames, unreferenced.
+    assert!(bar_compact_eligible(
+        true,
+        true,
+        false,
+        false,
+        false,
+        true,
+        2 * MIB,
+        COMPACT_MIN_IDLE_FRAMES,
+        1,
+        1
+    ));
+    assert!(bar_compact_eligible(
+        true,
+        true,
+        false,
+        false,
+        false,
+        true,
+        3 * MIB,
+        100,
+        1,
+        1
+    ));
+
+    // Rejects any unsafe or non-victim case:
+    assert!(!bar_compact_eligible(false, true, false, false, false, true, 2 * MIB, 10, 1, 1));  // not window
+    assert!(!bar_compact_eligible(true, false, false, false, false, true, 2 * MIB, 10, 1, 1));  // not BAR-mapped
+    assert!(!bar_compact_eligible(true, true, true, false, false, true, 2 * MIB, 10, 1, 1));    // has card
+    assert!(!bar_compact_eligible(true, true, false, true, false, true, 2 * MIB, 10, 1, 1));    // placed
+    assert!(!bar_compact_eligible(true, true, false, false, true, true, 2 * MIB, 10, 1, 1));    // GPU-written!
+    assert!(!bar_compact_eligible(true, true, false, false, false, false, 2 * MIB, 10, 1, 1));  // not in victim
+    assert!(!bar_compact_eligible(true, true, false, false, false, true, 0, 10, 1, 1));         // 0 bytes
+    assert!(!bar_compact_eligible(true, true, false, false, false, true, BAR_HEAP_BYTES + MIB, 10, 1, 1));
+    assert!(!bar_compact_eligible(true, true, false, false, false, true, 2 * MIB, COMPACT_MIN_IDLE_FRAMES - 1, 1, 1)); // too recent
+    assert!(!bar_compact_eligible(true, true, false, false, false, true, 2 * MIB, 10, 2, 1));   // Arc held
+    assert!(!bar_compact_eligible(true, true, false, false, false, true, 2 * MIB, 10, 1, 2));   // D3D12 ref held!
+}
+
+#[test]
+fn select_drainable_bar_blocks_skips_partial_and_prioritizes_single_window_heaps() {
+    use super::bar_pool::select_drainable_bar_blocks;
+
+    // Heap 10: 2 total windows, only 1 movable -> MUST BE SKIPPED (cannot empty heap).
+    // Heap 20: 2 total windows, 2 movable -> drainable (priority 2).
+    // Heap 30: 1 total window, 1 movable -> drainable (priority 1, picked FIRST!).
+    // Heap 40: 1 total window, 1 movable -> drainable (priority 1, picked SECOND!).
+    let groups = vec![
+        (10u64, 2usize, vec!["h10_w1"]),
+        (20u64, 2usize, vec!["h20_w1", "h20_w2"]),
+        (30u64, 1usize, vec!["h30_w1"]),
+        (40u64, 1usize, vec!["h40_w1"]),
+    ];
+    let (picked, drainable) = select_drainable_bar_blocks(groups, 3);
+    assert_eq!(drainable, 3);
+    // Max move = 3: picks heap 30 (1) + heap 40 (1) = 2; heap 20 (2) would exceed 3 so whole-block stops cleanly.
+    assert_eq!(picked, vec!["h30_w1", "h40_w1"]);
+
+    // With max_move = 4, picks heap 30 (1), heap 40 (1), AND whole heap 20 (2).
+    let groups2 = vec![
+        (10u64, 2usize, vec!["h10_w1"]),
+        (20u64, 2usize, vec!["h20_w1", "h20_w2"]),
+        (30u64, 1usize, vec!["h30_w1"]),
+        (40u64, 1usize, vec!["h40_w1"]),
+    ];
+    let (picked2, _) = select_drainable_bar_blocks(groups2, 4);
+    assert_eq!(picked2, vec!["h30_w1", "h40_w1", "h20_w1", "h20_w2"]);
 }

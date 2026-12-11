@@ -621,7 +621,11 @@ impl Host {
             crate::book::made(b, || "a mapped card buffer (local)".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let b = buffer?;
+                crate::hostmem::committed(crate::hostmem::Pool::Copies, &heap, &b);
+                Some((b, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no local buffer in card memory the CPU maps");
                 None
