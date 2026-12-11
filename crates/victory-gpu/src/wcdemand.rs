@@ -130,6 +130,7 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
     let mut live = live();
     live.insert(at, len);
+    crate::watch::open_cold_ww_range(from / crate::watch::PAGE, to.div_ceil(crate::watch::PAGE), true);
     let started = std::time::Instant::now();
     // SAFETY: pages inside the WC heap's reservation; committing an already-
     // committed edge page is a no-op and preserves its bytes and write-watch state.
@@ -166,6 +167,7 @@ pub fn freeing(allocator: usize, at: usize) {
     let (from, to) = exclusive_decommit_span(at, len, below, above);
     COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
     if from < to {
+        crate::watch::open_cold_ww_range(from / crate::watch::PAGE, to.div_ceil(crate::watch::PAGE), true);
         let started = std::time::Instant::now();
         // SAFETY: whole pages within our WC reservation that no live allocation
         // covers; the title allocator has not released `[at, at + len)` yet so
@@ -186,6 +188,9 @@ pub fn freeing(allocator: usize, at: usize) {
 pub(crate) fn fault(what: usize, at: usize, code: usize) -> bool {
     if what > 1 || !in_range(at) {
         return false;
+    }
+    if what == 1 && crate::watch::handle_cold_ww_fault(at) {
+        return true;
     }
     let page = at & !(PAGE - 1);
     // SAFETY: a page inside the WC heap reservation. No lock is taken: if a

@@ -1225,7 +1225,7 @@ fn note_watched_region(first: usize, last: usize) {
         return;
     }
     let base = info.AllocationBase as usize;
-    let end = allocation_end(base, last * PAGE);
+    let end = allocation_end(base, (last - 1) * PAGE);
     let (r_lo, r_hi) = (base / PAGE, end.div_ceil(PAGE));
     if r_lo >= r_hi {
         return;
@@ -1563,6 +1563,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // sorting 3,000 interleaved spans first is 3.35x SLOWER (`28.1us` vs `8.4us`,
     // `-234.5%`) because `Acquire` bitmap probes cost ~2ns on x86-64 TSO while
     // `sort_unstable` over 3,000 spans swamps the savings.
+    let cold_ww = cold_ww_guard_on();
+    let prof = prof_refresh();
     {
         let has_owned = HAS_OWNED.load(std::sync::atomic::Ordering::Acquire);
         let owned_guard = has_owned.then(|| OWNED.read().unwrap_or_else(|e| e.into_inner()));
@@ -1586,92 +1588,135 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             if PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last) {
                 continue;
             }
+            if cold_ww {
+                if COLD_WW_PROTECTED.all(first, last) {
+                    scratch.asked.push((first, last));
+                    if prof {
+                        COLD_WW_SKIP_BLOCKS.fetch_add((last - first) as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                if COLD_WW_PROTECTED.any(first, last) {
+                    let skipped = split_cold_ww_range(first, last, &mut scratch.asked, &mut scratch.pieces);
+                    if prof && skipped > 0 {
+                        COLD_WW_SKIP_BLOCKS.fetch_add(skipped as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    continue;
+                }
+            }
             scratch.pieces.push((first, last));
         }
     }
-    if scratch.pieces.is_empty() {
+    if scratch.pieces.is_empty() && scratch.asked.is_empty() {
         ASK_TLS.with_borrow_mut(|slot| *slot = scratch);
         return;
     }
-    scratch.pieces.sort_unstable();
-    scratch.pieces.dedup();
-    let gap = ahead_gap();
-    {
-        let regions = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner());
-        let mut i = 0;
-        while i < scratch.pieces.len() {
-            let first = scratch.pieces[i].0;
-            let mut last = scratch.pieces[i].1;
-            let first_region = watched_region_of(&regions, first);
-            let mut k = i + 1;
-            while k < scratch.pieces.len() {
-                let (next_first, next_last) = scratch.pieces[k];
-                if next_first > last + gap || last.max(next_last) - first > AHEAD_MAX {
-                    break;
-                }
-                if next_first > last && (PROTECTED.any(last, next_first) || VIEW_BLOCKS.any(last, next_first)) {
-                    break;
-                }
-                let same_region = match first_region {
-                    Some(r1) => {
-                        if next_last <= r1.1 {
-                            true
-                        } else {
-                            watched_region_of(&regions, next_first).is_some_and(|r2| r1 == r2)
-                        }
-                    }
-                    None => match watched_region_of(&regions, next_first) {
-                        Some(r2) => first >= r2.0,
-                        None => true,
-                    },
-                };
-                if !same_region {
-                    break;
-                }
-                last = last.max(next_last);
-                k += 1;
-            }
-            scratch.runs.push((i, k, first, last));
-            i = k;
-        }
-    }
-    for &(.., first, last) in &scratch.runs {
-        if let Some(prev) = scratch.hold_ranges.last_mut()
-            && first <= prev.1
+    if !scratch.pieces.is_empty() {
+        scratch.pieces.sort_unstable();
+        scratch.pieces.dedup();
+        let gap = ahead_gap();
         {
-            prev.1 = prev.1.max(last);
-        } else {
-            scratch.hold_ranges.push((first, last));
+            let regions = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < scratch.pieces.len() {
+                let first = scratch.pieces[i].0;
+                let mut last = scratch.pieces[i].1;
+                let first_region = watched_region_of(&regions, first);
+                let mut k = i + 1;
+                while k < scratch.pieces.len() {
+                    let (next_first, next_last) = scratch.pieces[k];
+                    if next_first > last + gap || last.max(next_last) - first > AHEAD_MAX {
+                        break;
+                    }
+                    if next_first > last
+                        && (PROTECTED.any(last, next_first)
+                            || VIEW_BLOCKS.any(last, next_first)
+                            || (cold_ww && COLD_WW_PROTECTED.any(last, next_first)))
+                    {
+                        break;
+                    }
+                    let same_region = match first_region {
+                        Some(r1) => {
+                            if next_last <= r1.1 {
+                                true
+                            } else {
+                                watched_region_of(&regions, next_first).is_some_and(|r2| r1 == r2)
+                            }
+                        }
+                        None => match watched_region_of(&regions, next_first) {
+                            Some(r2) => first >= r2.0,
+                            None => true,
+                        },
+                    };
+                    if !same_region {
+                        break;
+                    }
+                    last = last.max(next_last);
+                    k += 1;
+                }
+                scratch.runs.push((i, k, first, last));
+                i = k;
+            }
         }
-    }
-    let _held = Askings::hold_or_all(std::mem::take(&mut scratch.hold_ranges));
-    // Keep `GetWriteWatch(..., RESET)` serial on `victory-ask`: calling it from
-    // multiple threads concurrently hits Windows' process-wide working-set lock
-    // convoy (3.95 ms -> 11.07 ms in Iter 6B).
-    if prof_refresh() {
-        WALK_PROF.lock().unwrap_or_else(|e| e.into_inner()).ask_calls += 1;
-    }
-    for &(i, k, ..) in &scratch.runs {
-        ask_run_all(&scratch.pieces[i..k], &mut scratch.asked, &mut scratch.written);
-    }
-    let ahead = merged(std::mem::take(&mut scratch.asked));
-    note_hot(&scratch.written);
-    let jw_t = prof_refresh().then(std::time::Instant::now);
-    let now = next_asking();
-    for &(page, parts) in &scratch.written {
-        note_global_page(page, parts, now);
-    }
-    advance_journal_committed(now);
-    {
-        let mut j = journal_mut();
-        j.ahead_asked = now;
-        AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
-        j.kept = !ahead.is_empty();
-        KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
-        j.ahead = ahead;
-    }
-    if let Some(t) = jw_t {
-        WPROF[8].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        for &(.., first, last) in &scratch.runs {
+            if let Some(prev) = scratch.hold_ranges.last_mut()
+                && first <= prev.1
+            {
+                prev.1 = prev.1.max(last);
+            } else {
+                scratch.hold_ranges.push((first, last));
+            }
+        }
+        let _held = Askings::hold_or_all(std::mem::take(&mut scratch.hold_ranges));
+        // Keep `GetWriteWatch(..., RESET)` serial on `victory-ask`: calling it from
+        // multiple threads concurrently hits Windows' process-wide working-set lock
+        // convoy (3.95 ms -> 11.07 ms in Iter 6B).
+        if prof {
+            WALK_PROF.lock().unwrap_or_else(|e| e.into_inner()).ask_calls += 1;
+        }
+        for &(i, k, ..) in &scratch.runs {
+            ask_run_all(&scratch.pieces[i..k], &mut scratch.asked, &mut scratch.written);
+        }
+        if cold_ww {
+            promote_cold_ww(&scratch.runs, &mut scratch.written);
+        }
+        let ahead = merged(std::mem::take(&mut scratch.asked));
+        note_hot(&scratch.written);
+        let jw_t = prof.then(std::time::Instant::now);
+        let now = next_asking();
+        for &(page, parts) in &scratch.written {
+            note_global_page(page, parts, now);
+        }
+        advance_journal_committed(now);
+        {
+            let mut j = journal_mut();
+            j.ahead_asked = now;
+            AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
+            j.kept = !ahead.is_empty();
+            KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+            j.ahead = ahead;
+        }
+        if let Some(t) = jw_t {
+            WPROF[8].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    } else {
+        if prof {
+            WALK_PROF.lock().unwrap_or_else(|e| e.into_inner()).ask_calls += 1;
+        }
+        let ahead = merged(std::mem::take(&mut scratch.asked));
+        let jw_t = prof.then(std::time::Instant::now);
+        let now = next_asking();
+        {
+            let mut j = journal_mut();
+            j.ahead_asked = now;
+            AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
+            j.kept = !ahead.is_empty();
+            KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+            j.ahead = ahead;
+        }
+        if let Some(t) = jw_t {
+            WPROF[8].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     ASK_TLS.with_borrow_mut(|slot| *slot = scratch);
 }
@@ -2260,6 +2305,48 @@ pub(crate) fn ensure_asked(start: usize, end: usize, guarded: bool) -> Option<(u
         }
     }
     let refused = guarded && (PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last));
+    if !refused && cold_ww_guard_on() {
+        if COLD_WW_PROTECTED.all(first, last) {
+            if prof_refresh() {
+                COLD_WW_SKIP_BLOCKS.fetch_add((last - first) as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Some((next_asking(), false));
+        }
+        if COLD_WW_PROTECTED.any(first, last) {
+            let mut non_cold = Vec::new();
+            let mut cold_dummy = Vec::new();
+            let skipped = split_cold_ww_range(first, last, &mut cold_dummy, &mut non_cold);
+            if prof_refresh() && skipped > 0 {
+                COLD_WW_SKIP_BLOCKS.fetch_add(skipped as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            let mut pages = Vec::new();
+            let mut ok = true;
+            for (lo, hi) in non_cold {
+                if !kernel_written_into(lo, hi, &mut pages) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                if pages.is_empty() {
+                    return Some((next_asking(), false));
+                }
+                let now = {
+                    let jw_t = prof_refresh().then(std::time::Instant::now);
+                    let now = next_asking();
+                    for &(page, parts) in &pages {
+                        note_global_page(page, parts, now);
+                    }
+                    advance_journal_committed(now);
+                    if let Some(t) = jw_t {
+                        WPROF[8].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    now
+                };
+                return Some((now, false));
+            }
+        }
+    }
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => pages,
         None => {
@@ -3762,7 +3849,11 @@ fn log_walk_prof_window() {
         &mut *WALK_PROF.lock().unwrap_or_else(|e| e.into_inner()),
         WalkProf::empty(),
     );
-    if wp.kok_calls == 0 {
+    let cold_live = COLD_WW_LIVE_BLOCKS.load(std::sync::atomic::Ordering::Relaxed);
+    let cold_skip = COLD_WW_SKIP_BLOCKS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let cold_prom = COLD_WW_PROMOTE_BLOCKS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let cold_faults = COLD_WW_FAULTS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if wp.kok_calls == 0 && cold_skip == 0 {
         return;
     }
     let dirty_pct = if wp.walked_kpages > 0 {
@@ -3804,7 +3895,7 @@ fn log_walk_prof_window() {
         .collect::<Vec<_>>()
         .join(", ");
     tracing::info!(
-        "ask_walk_prof: ask={} kok={} walked={:.1}MB ({:.1}MB/ask) dirty={}/{} ({:.2}%) lock_wait={:.2}ms | regions=[{}] | top5=[{}]",
+        "ask_walk_prof: ask={} kok={} walked={:.1}MB ({:.1}MB/ask) dirty={}/{} ({:.2}%) lock_wait={:.2}ms | cold(live={:.1}MB skip={:.1}MB prom={:.1}MB faults={}) | regions=[{}] | top5=[{}]",
         wp.ask_calls,
         wp.kok_calls,
         wp.walked_bytes as f64 / 1048576.0,
@@ -3813,6 +3904,10 @@ fn log_walk_prof_window() {
         wp.walked_kpages,
         dirty_pct,
         wp.lock_wait_ns as f64 / 1e6,
+        (cold_live * PAGE as u64) as f64 / 1048576.0,
+        (cold_skip * PAGE as u64) as f64 / 1048576.0,
+        (cold_prom * PAGE as u64) as f64 / 1048576.0,
+        cold_faults,
         reg_str,
         top_str,
     );
@@ -4539,14 +4634,478 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// queuing a texture-remap invalidation yet so batched callers (`crate::land`)
 /// can flush all spans under a single `REMAPPED` lock via
 /// [`crate::descriptor::host::remapped_ranges`].
+/// `VICTORY_COLD_WW_GUARD` (default ON via `toggled!`): promotes persistently
+/// clean `MEM_WRITE_WATCH` 64 KiB blocks (`COLD_STREAK = 64` consecutive clean
+/// askings) to `PAGE_READONLY` under a dedicated bitmap (`COLD_WW_PROTECTED`)
+/// and sharded locks (`COLD_WW_LOCK`), so `ask_once` / `ensure_asked` skip
+/// walking dead-cold megabytes (`99.66%` clean in `PID 30636` `ask_walk_prof`).
+///
+/// Race-free promotion order:
+/// 1. `VirtualQuery` ensures the entire sub-run is `MEM_COMMIT && PAGE_READWRITE`.
+/// 2. Acquire `GUARD_VP_GATE.read()` + ascending `COLD_WW_LOCK` shards.
+/// 3. Set `COLD_WW_PROTECTED` + `SeqCst` fence + re-verify cooldown/ineligibility.
+/// 4. `VirtualProtect(..., PAGE_READONLY)` (abort & restore if `old != PAGE_READWRITE`).
+/// 5. Immediately drain pre-RO dirty pages via `kernel_written_into` under
+///    `KERNEL_WATCH_LOCK` into `scratch.written` before releasing locks.
+pub(crate) fn cold_ww_guard_on() -> bool {
+    crate::toggled!("VICTORY_COLD_WW_GUARD")
+}
+
+/// Dedicated 64 KiB block bitmap for cold `MEM_WRITE_WATCH` blocks currently
+/// protected `PAGE_READONLY`. NEVER shares state with `PROTECTED`/`VIEW_BLOCKS`/`GUARDS`.
+static COLD_WW_PROTECTED: Bits = Bits::new();
+/// Per-shard mutexes (256 shards, 4 MiB stripes) serialising promotion,
+/// VEH reopen, and explicit open of cold write-watch blocks.
+static COLD_WW_LOCK: [Mutex<()>; GUARD_SHARDS] = [const { Mutex::new(()) }; GUARD_SHARDS];
+/// Direct-mapped L2-resident consecutive-clean streak per 64 KiB block (`64 KiB`,
+/// zero collisions within any contiguous 4 GiB VA window).
+const COLD_WW_TABLE_LEN: usize = 65_536;
+const COLD_WW_TABLE_MASK: usize = COLD_WW_TABLE_LEN - 1;
+const COLD_STREAK: u8 = 64;
+const COLD_PROMOTE_BUDGET_BLOCKS: usize = 256; // 16 MiB cap per ask_once
+const COLD_PROMOTE_CHUNK_BLOCKS: usize = 64; // 4 MiB max per VirtualProtect (<= 2 shards)
+const COLD_COOLDOWN_FIRST: u32 = 180;
+const COLD_COOLDOWN_REPEAT: u32 = 600;
+const COLD_COOLDOWN_FRAME_MASK: u32 = (1 << 30) - 1;
+const COLD_COOLDOWN_TIER_SHIFT: u32 = 30;
+
+static COLD_WW_STREAK: [std::sync::atomic::AtomicU8; COLD_WW_TABLE_LEN] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; COLD_WW_TABLE_LEN];
+static COLD_WW_COOLDOWN: [std::sync::atomic::AtomicU32; COLD_WW_TABLE_LEN] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; COLD_WW_TABLE_LEN];
+
+static COLD_WW_LIVE_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COLD_WW_SKIP_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COLD_WW_PROMOTE_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COLD_WW_FAULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn cold_ww_cur_frame() -> u32 {
+    (crate::frames_begun() as u32) & COLD_COOLDOWN_FRAME_MASK
+}
+
+#[inline]
+fn cold_ww_in_cooldown(block: usize, cur_frame: u32) -> bool {
+    let packed = COLD_WW_COOLDOWN[block & COLD_WW_TABLE_MASK].load(std::sync::atomic::Ordering::Acquire);
+    let until = packed & COLD_COOLDOWN_FRAME_MASK;
+    until != 0 && cur_frame < until
+}
+
+#[inline]
+fn cold_ww_stamp_cooldown(block: usize, cur_frame: u32) {
+    let idx = block & COLD_WW_TABLE_MASK;
+    COLD_WW_STREAK[idx].store(0, std::sync::atomic::Ordering::Relaxed);
+    let prev = COLD_WW_COOLDOWN[idx].load(std::sync::atomic::Ordering::Relaxed);
+    let prev_tier = prev >> COLD_COOLDOWN_TIER_SHIFT;
+    let delta = if prev_tier == 0 { COLD_COOLDOWN_FIRST } else { COLD_COOLDOWN_REPEAT };
+    let next_tier = (prev_tier + 1).min(3);
+    let until = cur_frame.saturating_add(delta).min(COLD_COOLDOWN_FRAME_MASK).max(1);
+    COLD_WW_COOLDOWN[idx].store(
+        (next_tier << COLD_COOLDOWN_TIER_SHIFT) | until,
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+#[inline]
+fn cold_ww_reset_streak_and_cooldown(block: usize) {
+    let idx = block & COLD_WW_TABLE_MASK;
+    COLD_WW_STREAK[idx].store(0, std::sync::atomic::Ordering::Relaxed);
+    COLD_WW_COOLDOWN[idx].store(0, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+fn range_left_alone(first: usize, last: usize) -> bool {
+    if !HAS_LEFT_ALONE.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let la = LEFT_ALONE.read().unwrap_or_else(|e| e.into_inner());
+    la.0.iter().chain(&la.1).any(|&(a, b)| a < last && first < b)
+}
+
+/// Splits `[first, last)` into maximal cold (`COLD_WW_PROTECTED`) sub-runs pushed
+/// to `cold_out` and non-cold sub-runs pushed to `hot_out`. Returns the number of
+/// cold 64 KiB blocks skipped.
+fn split_cold_ww_range(
+    first: usize,
+    last: usize,
+    cold_out: &mut Vec<(usize, usize)>,
+    hot_out: &mut Vec<(usize, usize)>,
+) -> usize {
+    let mut skipped = 0usize;
+    let mut cur = first;
+    while cur < last {
+        let is_cold = COLD_WW_PROTECTED.has_acquire(cur);
+        let run_start = cur;
+        cur += 1;
+        while cur < last && COLD_WW_PROTECTED.has_acquire(cur) == is_cold {
+            cur += 1;
+        }
+        if is_cold {
+            cold_out.push((run_start, cur));
+            skipped += cur - run_start;
+        } else {
+            hot_out.push((run_start, cur));
+        }
+    }
+    skipped
+}
+
+/// Reopens `[first_block, last_block)` to `PAGE_READWRITE`, falling back to
+/// per-4 KiB-page `VirtualProtect` if a concurrent `wcdemand` 4 KiB decommit
+/// left holes inside a 64 KiB block. Returns whether `probe_4k_page` (if given)
+/// was committed and reopened to `PAGE_READWRITE`.
+fn reopen_cold_ww_vp(first_block: usize, last_block: usize, probe_4k_page: Option<usize>) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let mut old = 0u32;
+    let base = first_block * BLOCK;
+    let len = (last_block - first_block) * BLOCK;
+    // SAFETY: valid committed range inside a previously `PAGE_READONLY`-promoted
+    // write-watch reservation; failure falls back cleanly to 4 KiB pages.
+    if unsafe { VirtualProtect(base as *const _, len, PAGE_READWRITE, &mut old) } != 0 {
+        return true;
+    }
+    let mut probe_ok = false;
+    let mut page = base;
+    let end = base + len;
+    while page < end {
+        let mut sub_old = 0u32;
+        // SAFETY: per-4 KiB-page fallback when `wcdemand` decommitted part of a 64 KiB block.
+        let ok = unsafe { VirtualProtect(page as *const _, KERNEL_PAGE, PAGE_READWRITE, &mut sub_old) } != 0;
+        if probe_4k_page == Some(page) {
+            probe_ok = ok;
+        }
+        page += KERNEL_PAGE;
+    }
+    probe_ok
+}
+
+/// VEH write-fault handler for `COLD_WW_PROTECTED` blocks.
+///
+/// Called on `what == WRITE (1)` at the TOP of BOTH `wcdemand::fault` AND
+/// `watch::on_write` (before `wcdemand::fault`), making VEH registration order
+/// irrelevant. Never allocates on the heap and never takes `GUARD_VP_GATE` or
+/// `GUARDS` locks. Returns `true` if the faulting 4 KiB page is now writable
+/// (`EXCEPTION_CONTINUE_EXECUTION`), or `false` if it was uncommitted (so
+/// `wcdemand::fault` commits the 4 KiB page cleanly).
+pub(crate) fn handle_cold_ww_fault(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
+    };
+    let block = at / BLOCK;
+    if !COLD_WW_PROTECTED.has_acquire(block) {
+        return false;
+    }
+    let shard = guard_shard(block);
+    let _g = COLD_WW_LOCK[shard].lock().unwrap_or_else(|e| e.into_inner());
+    let fault_page = at & !(KERNEL_PAGE - 1);
+    if !COLD_WW_PROTECTED.has_acquire(block) {
+        // Another thread just reopened this block while we were entering VEH.
+        // Confirm the faulting 4 KiB page is now committed + writable; if it was
+        // uncommitted, return `false` so `wcdemand::fault` commits it.
+        // SAFETY: plain out struct filled by `VirtualQuery`.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: querying the faulting address inside our process.
+        let n = unsafe { VirtualQuery(fault_page as *const _, &mut mbi, size_of_val(&mbi)) };
+        return n != 0 && mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_READWRITE) != 0;
+    }
+    let cur_frame = cold_ww_cur_frame();
+    let page_committed = reopen_cold_ww_vp(block, block + 1, Some(fault_page));
+    COLD_WW_PROTECTED.clear(block);
+    COLD_WW_LIVE_BLOCKS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    cold_ww_stamp_cooldown(block, cur_frame);
+    COLD_WW_FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    page_committed
+}
+
+/// Explicitly reopens any `COLD_WW_PROTECTED` blocks in `[first_block, last_block)`
+/// back to `PAGE_READWRITE` before kernel/relay writes or `wcdemand` commit/decommit.
+/// Uses a Dekker `SeqCst` handshake with `promote_cold_ww` when `set_cooldown` is
+/// true so a concurrent promotion can never protect a block being allocated/freed.
+pub(crate) fn open_cold_ww_range(first_block: usize, last_block: usize, set_cooldown: bool) {
+    if first_block >= last_block {
+        return;
+    }
+    let cur_frame = if set_cooldown { cold_ww_cur_frame() } else { 0 };
+    if set_cooldown && cold_ww_guard_on() && last_block - first_block <= 512 {
+        for b in first_block..last_block {
+            cold_ww_stamp_cooldown(b, cur_frame);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    if !COLD_WW_PROTECTED.any(first_block, last_block) {
+        return;
+    }
+    let mut cur = first_block;
+    while cur < last_block {
+        let stripe_end = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last_block);
+        if COLD_WW_PROTECTED.any(cur, stripe_end) {
+            let shard = guard_shard(cur);
+            let _g = COLD_WW_LOCK[shard].lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = cur;
+            while b < stripe_end {
+                if !COLD_WW_PROTECTED.has_acquire(b) {
+                    b += 1;
+                    continue;
+                }
+                let run_lo = b;
+                b += 1;
+                while b < stripe_end && COLD_WW_PROTECTED.has_acquire(b) {
+                    b += 1;
+                }
+                let _ = reopen_cold_ww_vp(run_lo, b, None);
+                COLD_WW_PROTECTED.clear_all(run_lo, b);
+                COLD_WW_LIVE_BLOCKS.fetch_sub((b - run_lo) as u64, std::sync::atomic::Ordering::Relaxed);
+                for x in run_lo..b {
+                    if set_cooldown {
+                        cold_ww_stamp_cooldown(x, cur_frame);
+                    } else {
+                        cold_ww_reset_streak_and_cooldown(x);
+                    }
+                }
+            }
+        }
+        cur = stripe_end;
+    }
+}
+
+/// Clears `COLD_WW_PROTECTED` bits and streak/cooldown state for a range that is
+/// being unmapped or released (without `VirtualProtect` when `reopen_vp == false`).
+fn forget_cold_ww_range(first_block: usize, last_block: usize, reopen_vp: bool) {
+    if first_block >= last_block {
+        return;
+    }
+    if reopen_vp {
+        open_cold_ww_range(first_block, last_block, false);
+        return;
+    }
+    if !COLD_WW_PROTECTED.any(first_block, last_block) {
+        if last_block - first_block <= 512 {
+            for b in first_block..last_block {
+                cold_ww_reset_streak_and_cooldown(b);
+            }
+        }
+        return;
+    }
+    let mut cur = first_block;
+    while cur < last_block {
+        let stripe_end = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last_block);
+        if COLD_WW_PROTECTED.any(cur, stripe_end) {
+            let shard = guard_shard(cur);
+            let _g = COLD_WW_LOCK[shard].lock().unwrap_or_else(|e| e.into_inner());
+            let mut cleared = 0u64;
+            for b in cur..stripe_end {
+                if COLD_WW_PROTECTED.has_acquire(b) {
+                    COLD_WW_PROTECTED.clear(b);
+                    cleared += 1;
+                }
+                cold_ww_reset_streak_and_cooldown(b);
+            }
+            if cleared > 0 {
+                COLD_WW_LIVE_BLOCKS.fetch_sub(cleared, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        cur = stripe_end;
+    }
+}
+
+/// Updates clean streaks for queried `runs` and promotes up to
+/// `COLD_PROMOTE_BUDGET_BLOCKS` (16 MiB) of persistently clean `MEM_WRITE_WATCH`
+/// blocks to `PAGE_READONLY` with an immediate post-VP `GetWriteWatch(RESET)`
+/// drain into `written`. Must be called inside `ask_once` while `_held: Askings`
+/// is still held and before `note_global_page` / `advance_journal_committed`.
+fn promote_cold_ww(runs: &[(usize, usize, usize, usize)], written: &mut Vec<(usize, u16)>) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
+    let cur_frame = cold_ww_cur_frame();
+
+    // Collect sorted written 64 KiB page indices and reset their streaks immediately.
+    let mut dirty_pages: Vec<usize> = written.iter().map(|&(p, _)| p).collect();
+    dirty_pages.sort_unstable();
+    dirty_pages.dedup();
+    for &p in &dirty_pages {
+        COLD_WW_STREAK[p & COLD_WW_TABLE_MASK].store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    // Pass 1: update streaks on queried blocks inside confirmed `WATCHED_REGIONS`
+    // and collect up to `COLD_PROMOTE_BUDGET_BLOCKS` contiguous candidate runs.
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    let mut budget_left = COLD_PROMOTE_BUDGET_BLOCKS;
+    {
+        let regions = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner());
+        if regions.is_empty() {
+            return;
+        }
+        for &(.., run_first, run_last) in runs {
+            if run_first >= run_last {
+                continue;
+            }
+            let Some(reg) = watched_region_of(&regions, run_first) else {
+                continue;
+            };
+            let hi = run_last.min(reg.1);
+            let mut di = dirty_pages.partition_point(|&p| p < run_first);
+            let mut b = run_first;
+            while b < hi {
+                if di < dirty_pages.len() && dirty_pages[di] == b {
+                    di += 1;
+                    b += 1;
+                    continue;
+                }
+                if !WATCHED_BLOCKS.has_acquire(b)
+                    || COLD_WW_PROTECTED.has_acquire(b)
+                    || PROTECTED.has_acquire(b)
+                    || VIEW_BLOCKS.has_acquire(b)
+                    || GPU_RESIDENT_BITS.has_acquire(b)
+                    || cold_ww_in_cooldown(b, cur_frame)
+                {
+                    COLD_WW_STREAK[b & COLD_WW_TABLE_MASK].store(0, std::sync::atomic::Ordering::Relaxed);
+                    b += 1;
+                    continue;
+                }
+                let idx = b & COLD_WW_TABLE_MASK;
+                let prev = COLD_WW_STREAK[idx].load(std::sync::atomic::Ordering::Relaxed);
+                let next = prev.saturating_add(1).min(COLD_STREAK);
+                COLD_WW_STREAK[idx].store(next, std::sync::atomic::Ordering::Relaxed);
+                if next >= COLD_STREAK && budget_left > 0 {
+                    if let Some(last_cand) = candidates.last_mut()
+                        && last_cand.1 == b
+                        && last_cand.1 - last_cand.0 < COLD_PROMOTE_CHUNK_BLOCKS
+                    {
+                        last_cand.1 = b + 1;
+                    } else {
+                        candidates.push((b, b + 1));
+                    }
+                    budget_left -= 1;
+                }
+                b += 1;
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return;
+    }
+    install();
+
+    // Pass 2: promote each candidate chunk (`<= 4 MiB`, `<= 2` shards) with
+    // `VirtualQuery` commit/RW check -> `COLD_WW_LOCK` -> `VirtualProtect(RO)`
+    // -> immediate `GetWriteWatch(RESET)` drain into `written`.
+    for (mut c_lo, c_hi) in candidates {
+        while c_lo < c_hi {
+            // SAFETY: plain out struct filled by `VirtualQuery`.
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: querying a block inside a confirmed `WATCHED_REGIONS` reservation.
+            let n = unsafe { VirtualQuery((c_lo * BLOCK) as *const _, &mut mbi, size_of_val(&mbi)) };
+            if n == 0 {
+                break;
+            }
+            let reg_end_addr = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+            if mbi.State != MEM_COMMIT || mbi.Protect != PAGE_READWRITE {
+                let next_block = reg_end_addr.div_ceil(BLOCK).max(c_lo + 1);
+                c_lo = next_block.min(c_hi);
+                continue;
+            }
+            let sub_hi = c_hi.min(reg_end_addr / BLOCK);
+            if sub_hi <= c_lo {
+                // Tail block is only partially committed (e.g. `wcdemand` 4 KiB edge); skip it.
+                c_lo += 1;
+                continue;
+            }
+            if range_left_alone(c_lo, sub_hi) {
+                c_lo = sub_hi;
+                continue;
+            }
+            let _vp_gate = GUARD_VP_GATE.read().unwrap_or_else(|e| e.into_inner());
+            let s0 = guard_shard(c_lo);
+            let s1 = guard_shard(sub_hi - 1);
+            let (_g0, _g1) = if s0 == s1 {
+                (COLD_WW_LOCK[s0].lock().unwrap_or_else(|e| e.into_inner()), None)
+            } else if s0 < s1 {
+                let g0 = COLD_WW_LOCK[s0].lock().unwrap_or_else(|e| e.into_inner());
+                let g1 = COLD_WW_LOCK[s1].lock().unwrap_or_else(|e| e.into_inner());
+                (g0, Some(g1))
+            } else {
+                let g1 = COLD_WW_LOCK[s1].lock().unwrap_or_else(|e| e.into_inner());
+                let g0 = COLD_WW_LOCK[s0].lock().unwrap_or_else(|e| e.into_inner());
+                (g0, Some(g1))
+            };
+
+            let mut eligible = !range_left_alone(c_lo, sub_hi)
+                && !PROTECTED.any(c_lo, sub_hi)
+                && !VIEW_BLOCKS.any(c_lo, sub_hi)
+                && !GPU_RESIDENT_BITS.any(c_lo, sub_hi)
+                && !COLD_WW_PROTECTED.any(c_lo, sub_hi);
+            if eligible {
+                COLD_WW_PROTECTED.set_range(c_lo, sub_hi);
+                // Dekker handshake with `open_cold_ww_range` (`wcdemand::allocated`/`freeing`).
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                for b in c_lo..sub_hi {
+                    if cold_ww_in_cooldown(b, cur_frame) {
+                        eligible = false;
+                        break;
+                    }
+                }
+                if !eligible {
+                    COLD_WW_PROTECTED.clear_all(c_lo, sub_hi);
+                }
+            }
+            if !eligible {
+                c_lo = sub_hi;
+                continue;
+            }
+
+            let mut old = 0u32;
+            let base = c_lo * BLOCK;
+            let len = (sub_hi - c_lo) * BLOCK;
+            // SAFETY: `[base, base + len)` was verified `MEM_COMMIT && PAGE_READWRITE`
+            // and is covered by `GUARD_VP_GATE.read()` + `COLD_WW_LOCK`.
+            let vp_ok = unsafe { VirtualProtect(base as *const _, len, PAGE_READONLY, &mut old) } != 0;
+            if !vp_ok || old != PAGE_READWRITE {
+                if vp_ok && old != PAGE_READWRITE {
+                    let mut restore_old = 0u32;
+                    // SAFETY: restoring previous protection immediately after unexpected `old`.
+                    unsafe { VirtualProtect(base as *const _, len, old, &mut restore_old) };
+                }
+                COLD_WW_PROTECTED.clear_all(c_lo, sub_hi);
+                for b in c_lo..sub_hi {
+                    cold_ww_stamp_cooldown(b, cur_frame);
+                }
+                c_lo = sub_hi;
+                continue;
+            }
+
+            // Immediately drain any writes that occurred between the initial
+            // `GetWriteWatch(RESET)` and `VirtualProtect(PAGE_READONLY)` so no
+            // dirty page can ever be lost across the RW -> RO transition.
+            if !kernel_written_into(c_lo, sub_hi, written) {
+                let _ = reopen_cold_ww_vp(c_lo, sub_hi, None);
+                COLD_WW_PROTECTED.clear_all(c_lo, sub_hi);
+                for b in c_lo..sub_hi {
+                    cold_ww_stamp_cooldown(b, cur_frame);
+                }
+                c_lo = sub_hi;
+                continue;
+            }
+
+            let count = (sub_hi - c_lo) as u64;
+            COLD_WW_LIVE_BLOCKS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            COLD_WW_PROMOTE_BLOCKS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            c_lo = sub_hi;
+        }
+    }
+}
+
 pub(crate) fn open_landing(at: usize, len: usize) {
+    let first = at / BLOCK;
     let last = at.saturating_add(len).div_ceil(BLOCK);
-    if PROTECTED.any(at / BLOCK, last) || PENDING_PROTECT.any(at / BLOCK, last) {
+    open_cold_ww_range(first, last, true);
+    if PROTECTED.any(first, last) || PENDING_PROTECT.any(first, last) {
         let opened = open_range(at, at.saturating_add(len), true);
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);
-            crate::faultbook::note(crate::faultbook::What::Ours, at / BLOCK, last, opened as u64);
+            crate::faultbook::note(crate::faultbook::What::Ours, first, last, opened as u64);
         }
         let _ = opened;
     }
@@ -7152,13 +7711,15 @@ fn unguard_set(set: &mut GuardSet, blocks: &[usize]) {
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
+    let first = at / BLOCK;
     let last = at.saturating_add(len).div_ceil(BLOCK);
-    if PROTECTED.any(at / BLOCK, last) || PENDING_PROTECT.any(at / BLOCK, last) {
+    open_cold_ww_range(first, last, true);
+    if PROTECTED.any(first, last) || PENDING_PROTECT.any(first, last) {
         let opened = open_range(at, at.saturating_add(len), true);
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);
-            crate::faultbook::note(crate::faultbook::What::Ours, at / BLOCK, last, opened as u64);
+            crate::faultbook::note(crate::faultbook::What::Ours, first, last, opened as u64);
         }
         let _ = opened;
     }
@@ -7187,6 +7748,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         la.0.push((first, last));
         HAS_LEFT_ALONE.store(true, std::sync::atomic::Ordering::Release);
         drop(la);
+        open_cold_ww_range(first, last, true);
     }
     open_range(at, at.saturating_add(len), true);
     if len != 0 {
@@ -7736,6 +8298,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     forget_watched_regions(first, last);
     forget_gpu_resident_range(first, last);
     let _vp_gate = GUARD_VP_GATE.write().unwrap_or_else(|e| e.into_inner());
+    forget_cold_ww_range(first, last, false);
     let mut cur = first;
     while cur < last {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
@@ -7787,6 +8350,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         WATCHED_BLOCKS.clear_all(first, end);
         forget_watched_regions(first, end);
         forget_gpu_resident_range(first, end);
+        forget_cold_ww_range(first, end, true);
         let mut cur = first;
         let mut any_protected = false;
         while cur < end {
@@ -7815,12 +8379,13 @@ pub fn title_memory_freed(at: usize, len: usize) {
         }
         return;
     } else {
-        if WATCHED_BLOCKS.any(first, first + 1) {
+        if WATCHED_BLOCKS.any(first, first + 1) || COLD_WW_PROTECTED.any(first, first + 1) {
             let alloc_end = allocation_end(at, at);
             if alloc_end > at {
                 let d_end = alloc_end.div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
                 WATCHED_BLOCKS.clear_all(first, d_end);
                 forget_watched_regions(first, d_end);
+                forget_cold_ww_range(first, d_end, true);
             }
         }
         let mut noted: Option<usize> = None;
@@ -8442,6 +9007,17 @@ pub(crate) fn install() {
                 Some(soft) => (soft.fault)(r.ExceptionInformation[1], r.ExceptionAddress as usize),
                 None => materialize(r.ExceptionInformation[1], 1),
             }
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Cold `MEM_WRITE_WATCH` block (`VICTORY_COLD_WW_GUARD`): reopen
+        // `PAGE_READONLY` BEFORE `wcdemand::fault` so VEH registration order
+        // never lets `wcdemand::fault` commit over a cold-guarded block without
+        // clearing `COLD_WW_PROTECTED`.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && r.ExceptionInformation[0] == WRITE
+            && handle_cold_ww_fault(r.ExceptionInformation[1])
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }

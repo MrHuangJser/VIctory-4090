@@ -3596,3 +3596,266 @@ fn kernel_watch_lock_serializes_concurrent_write_watch_and_walk_prof_tracks_top5
     let top_mb: Vec<usize> = wp.top5.iter().map(|e| e.0 >> 20).collect();
     assert_eq!(top_mb, vec![16, 12, 8, 6, 4]);
 }
+
+#[test]
+fn cold_ww_promotion_drains_pre_ro_writes_and_veh_reopens_on_post_ro_write() {
+    let _one = crate::watch::one_view_test();
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+    if !cold_ww_guard_on() {
+        return;
+    }
+    const BLOCKS: usize = 4;
+    const BYTES: usize = BLOCKS * PAGE;
+    // SAFETY: private MEM_WRITE_WATCH allocation freed before returning.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    let first = base / PAGE;
+    let last = first + BLOCKS;
+    for b in first..last {
+        cold_ww_reset_streak_and_cooldown(b);
+    }
+
+    // Drain initial zero-fill dirty state, then run COLD_STREAK clean askings.
+    ask_once(&[(base, base + BYTES)]);
+    for _ in 0..COLD_STREAK {
+        ask_once(&[(base, base + BYTES)]);
+    }
+    ask_once_end();
+    assert!(
+        COLD_WW_PROTECTED.all(first, last),
+        "all 4 clean MEM_WRITE_WATCH blocks should promote after COLD_STREAK clean asks"
+    );
+
+    // CPU reads on PAGE_READONLY succeed at native speed with 0 faults.
+    // SAFETY: committed memory inside our allocation.
+    let read_back = unsafe { (base as *const u64).read_volatile() };
+    assert_eq!(read_back, 0);
+    assert!(COLD_WW_PROTECTED.all(first, last), "reads must not clear COLD_WW_PROTECTED");
+
+    // Pre-RO race-drain check: reopen block 0, set streak = COLD_STREAK - 1,
+    // write a dirty byte, and call promote_cold_ww directly with empty `written`.
+    // The post-VP GetWriteWatch(RESET) drain MUST capture the dirty page!
+    open_cold_ww_range(first, first + 1, false);
+    assert!(!COLD_WW_PROTECTED.has_acquire(first));
+    COLD_WW_STREAK[first & COLD_WW_TABLE_MASK].store(COLD_STREAK - 1, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: block 0 was just reopened to PAGE_READWRITE.
+    unsafe { *((base + 64) as *mut u64) = 0xDEAD_BEEF };
+    let mut drained = Vec::new();
+    promote_cold_ww(&[(0, 1, first, first + 1)], &mut drained);
+    assert!(COLD_WW_PROTECTED.has_acquire(first), "block 0 should be promoted");
+    assert!(
+        drained.iter().any(|&(p, _)| p == first),
+        "pre-RO dirty write must be drained into `written` by post-VP GetWriteWatch(RESET)"
+    );
+
+    // Post-RO write triggers VEH (`handle_cold_ww_fault`): reopens RW, clears bit,
+    // stamps cooldown, and the next `ask_once` sees the dirty page in WRITTEN_EPOCHS.
+    let epoch_before = next_asking();
+    let faults_before = COLD_WW_FAULTS.load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: VEH reopens COLD_WW_PROTECTED block 1 to PAGE_READWRITE cleanly.
+    unsafe { *((base + PAGE + 256) as *mut u64) = 0xCAFE_1234 };
+    assert!(!COLD_WW_PROTECTED.has_acquire(first + 1), "VEH must clear COLD_WW_PROTECTED on write");
+    assert!(
+        COLD_WW_FAULTS.load(std::sync::atomic::Ordering::Relaxed) > faults_before,
+        "cold fault counter must increment"
+    );
+    assert!(
+        cold_ww_in_cooldown(first + 1, cold_ww_cur_frame()),
+        "faulted block must enter cooldown"
+    );
+    ask_once(&[(base, base + BYTES)]);
+    ask_once_end();
+    assert!(
+        WRITTEN_EPOCHS.any_after(first + 1, first + 2, epoch_before),
+        "next ask_once must observe the post-RO write in WRITTEN_EPOCHS"
+    );
+    // Remaining untouched blocks stay cold; block 1 stays out of cold during cooldown.
+    assert!(COLD_WW_PROTECTED.has_acquire(first));
+    assert!(!COLD_WW_PROTECTED.has_acquire(first + 1));
+    assert!(COLD_WW_PROTECTED.all(first + 2, last));
+
+    title_memory_freed(base, BYTES);
+    assert!(!COLD_WW_PROTECTED.any(first, last), "title_memory_freed must clear COLD_WW_PROTECTED");
+    // SAFETY: releasing our own VirtualAlloc reservation.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
+#[test]
+fn cold_ww_splits_partial_spans_breaks_ahead_gap_and_publishes_all_cold_ahead() {
+    let _one = crate::watch::one_view_test();
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+    if !cold_ww_guard_on() {
+        return;
+    }
+    const BLOCKS: usize = 6;
+    const BYTES: usize = BLOCKS * PAGE;
+    // SAFETY: private MEM_WRITE_WATCH allocation freed before returning.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    let first = base / PAGE;
+    let last = first + BLOCKS;
+    for b in first..last {
+        cold_ww_reset_streak_and_cooldown(b);
+    }
+
+    // Promote only middle blocks 2..4 to COLD_WW_PROTECTED while keeping 0..2 and 4..6 hot.
+    ask_once(&[(base, base + BYTES)]);
+    for _ in 0..COLD_STREAK {
+        // Touch blocks 0, 1, 4, 5 every round so only 2..4 stay clean.
+        for &b in &[0usize, 1, 4, 5] {
+            // SAFETY: hot blocks remain PAGE_READWRITE.
+            unsafe { *((base + b * PAGE + 16) as *mut u64) = 1 };
+        }
+        ask_once(&[(base, base + BYTES)]);
+    }
+    ask_once_end();
+    assert!(!COLD_WW_PROTECTED.any(first, first + 2));
+    assert!(COLD_WW_PROTECTED.all(first + 2, first + 4));
+    assert!(!COLD_WW_PROTECTED.any(first + 4, last));
+
+    // 1. Partial span [0..6): splits into hot [0..2), cold [2..4), hot [4..6) and publishes full [0..6) in j.ahead.
+    ask_once(&[(base, base + BYTES)]);
+    assert!(KEPT.load(std::sync::atomic::Ordering::Acquire));
+    {
+        let j = journal();
+        assert!(ahead_contains(&j.ahead, first, last), "merged j.ahead must cover full split span");
+    }
+    ask_once_end();
+
+    // 2. All-cold submission [2..4): must STILL publish j.ahead + KEPT = true!
+    ask_once(&[(base + 2 * PAGE, base + 4 * PAGE)]);
+    assert!(KEPT.load(std::sync::atomic::Ordering::Acquire), "all-cold ask_once must set KEPT");
+    {
+        let j = journal();
+        assert!(ahead_contains(&j.ahead, first + 2, first + 4), "all-cold ask_once must publish j.ahead");
+    }
+    ask_once_end();
+
+    // 3. `ensure_asked` on all-cold and partial-cold ranges.
+    let (ep_cold, via_guard) = ensure_asked(base + 2 * PAGE, base + 4 * PAGE, true).expect("all-cold ensure_asked");
+    assert!(!via_guard);
+    assert!(ep_cold > 0);
+    // Write to hot block 0, then call ensure_asked across [0..4) (mixed hot + cold).
+    // SAFETY: block 0 is hot PAGE_READWRITE.
+    unsafe { *((base + 32) as *mut u64) = 0x55AA };
+    let (ep_mix, via_guard_mix) = ensure_asked(base, base + 4 * PAGE, true).expect("mixed ensure_asked");
+    assert!(!via_guard_mix);
+    assert!(WRITTEN_EPOCHS.any_after(first, first + 1, ep_cold), "mixed ensure_asked must report hot write");
+    assert!(ep_mix > ep_cold);
+    assert!(COLD_WW_PROTECTED.all(first + 2, first + 4), "cold blocks must stay protected");
+
+    title_memory_freed(base, BYTES);
+    // SAFETY: releasing our own VirtualAlloc reservation.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
+/// Pre-screen micro-benchmark for Wave 18 Step 2A (`COLD_WW_PROTECTED`):
+/// models the `PID 30636` `wcdemand` workload (128 MiB `MEM_WRITE_WATCH` region:
+/// 124 MiB cold + 4 MiB hot, 64 spans/ask) comparing `ask_once` without vs with
+/// `COLD_WW_PROTECTED`.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave18_cold_ww_ask_once() {
+    let _one = crate::watch::one_view_test();
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+    const TOTAL_BLOCKS: usize = 2048; // 128 MiB
+    const HOT_BLOCKS: usize = 64; // 4 MiB hot, 124 MiB cold
+    const BYTES: usize = TOTAL_BLOCKS * PAGE;
+    // SAFETY: private MEM_WRITE_WATCH allocation freed before returning.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    let first = base / PAGE;
+    let last = first + TOTAL_BLOCKS;
+    for b in first..last {
+        cold_ww_reset_streak_and_cooldown(b);
+    }
+
+    // Build 64 realistic spans covering the 128 MiB region (2 MiB each).
+    let spans: Vec<(usize, usize)> = (0..64)
+        .map(|i| (base + i * 32 * PAGE, base + (i + 1) * 32 * PAGE))
+        .collect();
+
+    // Baseline: drain initial dirty state, keep blocks unpromoted (reset streak each iter).
+    ask_once(&spans);
+    ask_once_end();
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 25;
+    let mut base_samples = Vec::with_capacity(SAMPLES);
+    for iter in 0..(WARMUP + SAMPLES) {
+        // Keep streak < COLD_STREAK so baseline walks the full 128 MiB via GetWriteWatch.
+        for b in first..last {
+            COLD_WW_STREAK[b & COLD_WW_TABLE_MASK].store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Dirty 4 pages in the hot 4 MiB region.
+        for h in 0..4usize {
+            // SAFETY: committed hot blocks.
+            unsafe { *((base + h * PAGE + 64) as *mut u64) = iter as u64 };
+        }
+        let t0 = std::time::Instant::now();
+        ask_once(std::hint::black_box(&spans));
+        ask_once_end();
+        let ns = t0.elapsed().as_nanos() as u64;
+        if iter >= WARMUP {
+            base_samples.push(ns);
+        }
+    }
+
+    // Candidate: promote the 124 MiB cold tail via normal `ask_once` streak accumulation.
+    for b in (first + HOT_BLOCKS)..last {
+        COLD_WW_STREAK[b & COLD_WW_TABLE_MASK].store(COLD_STREAK - 1, std::sync::atomic::Ordering::Relaxed);
+    }
+    for round in 0..16usize {
+        for h in 0..HOT_BLOCKS {
+            // SAFETY: committed hot blocks.
+            unsafe { *((base + h * PAGE + 64) as *mut u64) = round as u64 };
+        }
+        ask_once(&spans);
+        ask_once_end();
+        if COLD_WW_PROTECTED.all(first + HOT_BLOCKS, last) {
+            break;
+        }
+    }
+    assert!(COLD_WW_PROTECTED.all(first + HOT_BLOCKS, last), "124 MiB cold tail must be promoted");
+    assert!(!COLD_WW_PROTECTED.any(first, first + HOT_BLOCKS), "4 MiB hot head must stay RW");
+
+    let mut opt_samples = Vec::with_capacity(SAMPLES);
+    for iter in 0..(WARMUP + SAMPLES) {
+        for h in 0..4usize {
+            // SAFETY: committed hot blocks.
+            unsafe { *((base + h * PAGE + 64) as *mut u64) = (1000 + iter) as u64 };
+        }
+        let t0 = std::time::Instant::now();
+        ask_once(std::hint::black_box(&spans));
+        ask_once_end();
+        let ns = t0.elapsed().as_nanos() as u64;
+        if iter >= WARMUP {
+            opt_samples.push(ns);
+        }
+    }
+
+    title_memory_freed(base, BYTES);
+    // SAFETY: releasing our own VirtualAlloc reservation.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+
+    let (bp50, bp95, biqr) = perf_screen_stats(&mut base_samples);
+    let (op50, op95, oiqr) = perf_screen_stats(&mut opt_samples);
+    let delta = (1.0 - (op50 as f64 / bp50 as f64)) * 100.0;
+    println!(
+        "[perf-screen] wave18_cold_ww_ask_once (128 MiB MEM_WRITE_WATCH: 124 MiB cold + 4 MiB hot):\n  baseline(full walk)  : p50={:.1}us p95={:.1}us iqr={:.1}us\n  cand_2A (COLD_WW_RO) : p50={:.1}us p95={:.1}us iqr={:.1}us | delta={:+.1}% ({:.1}x)",
+        bp50 as f64 / 1e3, bp95 as f64 / 1e3, biqr as f64 / 1e3,
+        op50 as f64 / 1e3, op95 as f64 / 1e3, oiqr as f64 / 1e3,
+        delta, bp50 as f64 / op50.max(1) as f64,
+    );
+}

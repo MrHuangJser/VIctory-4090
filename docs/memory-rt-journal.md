@@ -3429,6 +3429,28 @@ Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-vis
   - **Pipeline**: `cpu_submit`: `23.28 -> 20.20 ms` (**`-3.08 ms`**, `30..70s`: `17.6–20.1 ms` — now below `gpu_busy = 21.86 ms`); `ask_watch`: `7.17 -> 5.43 ms` (`-1.74 ms`); `refreshes`: `9.94 -> 8.16 ms` (`-1.78 ms`); `gpu_gap`: `10.61 -> 7.62 ms` (`-2.99 ms`); `CARDMETER cmp`: `0.80 -> 0.53 ms` (`-34%`); `non-carded fence waits`: `0.01/f`, `gpu_wait_ms`: `0.04 ms`, `0` errors, `0` HWRT remap misses.
 - **Visual QA (3-for-3 consecutive full-speed runs: `16200` + `26040` + `27812` = `11,662` unique frames)**: **`0` confirmed defects**, `0` seawall shadow strobing (`23844`'s `67/174` flips `amp=48.5` completely eliminated under even heavier `1.7 GB` BVH / `10,925` AS load).
 
+---
+
+## 2026-12-11 (Wave 18 Steps 1 & 2A): `KERNEL_WATCH_LOCK` & Cold `MEM_WRITE_WATCH` Guarding (`COLD_WW_PROTECTED`)
+
+### 1. Root Cause & Fixes (`crates/victory-gpu/src/watch.rs`, `wcdemand.rs`)
+- **Bottleneck exposed by `5.0x` crowded beach benchmark (`PID 19440`, `27.24 FPS` avg vs `gpu_busy = 19.02 ms`)**: `ask_watch` scaled linearly with NPC density (`5.43 -> 11.33 -> 13.42 ms/f`, `46%` of `cpu_submit = 28.98 ms`), leaving the RTX 4090 D `45%` idle (`gpu_gap_behind = 13.29 ms`).
+- **Diagnostic proof (`PID 30636`, `ask_walk_prof`)**: `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` walked `43.5–57.9 GB/s` (`1.6–1.7 GB/f`, `446–472` syscalls/f = `7.4–10.4 ms/f`) with only **`0.31–0.35%` dirty pages (`99.67%` dead-cold)** — `98.5%` inside the `2,199 MB` `wcdemand` reservation (top 4 widest spans `93–116 MB` = `0.0%` dirty).
+- **Step 1 (`e7964a6c`, `KERNEL_WATCH_LOCK`)**: Serialized `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` in `watch::kernel_written_into` behind a leaf `Mutex<()>` to eliminate concurrent `victory-ask` vs `victory-heap-sync` Windows `WorkingSetMutex` convoys (`PID 20016` vs `19440`: `+1.87 FPS`, `ask_watch -1.67 ms`, `cpu_back -1.47 ms`; 2/2 zero-flicker sign-off `20016` + `30636` = `2,405` unique frames).
+- **Step 2A (`VICTORY_COLD_WW_GUARD`, default ON via `toggled!`)**:
+  - Dedicated `COLD_WW_PROTECTED: Bits` + 256-shard `COLD_WW_LOCK` + L2-resident `COLD_WW_STREAK` (`COLD_STREAK = 64`) / `COLD_WW_COOLDOWN` (`180 -> 600` frames).
+  - Race-free promotion in `ask_once` (`<= 16 MiB/ask`, `<= 4 MiB` chunks): `VirtualQuery` (`MEM_COMMIT && PAGE_READWRITE`) -> `COLD_WW_PROTECTED.set_range` + `SeqCst` Dekker handshake -> `VirtualProtect(PAGE_READONLY)` -> immediate `GetWriteWatch(RESET)` under `KERNEL_WATCH_LOCK` draining pre-RO dirty pages into `scratch.written`.
+  - VEH `handle_cold_ww_fault` (with 4 KiB fallback for `wcdemand` partial holes) called before `wcdemand::fault` in both `watch::on_write` and `wcdemand::fault`; `ask_once` / `ensure_asked` split cold sub-runs and prevent `ahead_gap` from bridging across cold blocks; lifecycle hooks in `open_landing`, `writing`, `kernel_writing`, `title_memory_{unmapping,freed}`, and `wcdemand::{allocated,freeing}`.
+  - Pre-screen (`perf_screen_wave18_cold_ww_ask_once`, 128 MiB: 124 MiB cold + 4 MiB hot): `p50 31.1 us -> 4.4 us` (**`+85.9% / 7.1x`**); `watch::` + `wcdemand::` `77/77` unit tests passed, `0` clippy warnings.
+
+### 2. Matched `5.0x` Ocean Beach A/B & 2-Run Zero-Flicker Sign-Off (Native 1440p, `dlss=off`, HWRT ON, Visible Desktop)
+- **Run 1 (`PID 19560`) & Run 2 (`PID 9248`) vs Wave 17C Baseline (`PID 19440`)**:
+  - **ALL BEACH Avg FPS**: `27.24 -> 36.79` (R1, **`+9.55 FPS / +35.1%`**) / `33.16` (R2), **2-run avg `34.98 FPS (+7.74 FPS / +28.4%)`**; p50 `29.21 -> 39.76` (R1, `CCW 41.0 / Sprint 42.3`) / `35.76` (R2).
+  - **Pacing**: `p95 ft`: `58.62 -> 39.19 ms` (`-19.43 ms` in R1); `|d|p95`: `33.28 -> 16.80 ms` (`-50%` jitter); `>=50 ms`: `46 -> 7` (`-85%`); `1% Low` CW `13.3 -> 17.2–18.6`, CCW `17.2 -> 19.6–20.3`, Sprint `12.5 -> 18.3` (R2).
+  - **Pipeline**: `ask_watch`: `13.42 -> 5.23 / 6.21 ms` (**`-7.70 ms / -57%`**); `cpu_submit`: `28.98 -> 20.02 / 20.83 ms` (**`-8.55 ms`**, Sprint `17.10 ms` now GPU-bound); `gpu_gap_behind`: `13.29 -> 4.86 / 7.70 ms`; `VRAM peak = 16.44–16.59 GB`, `RAM Commit = 28.27–28.42 GB`, `0` errors, `0` HWRT remap misses.
+- **Visual QA (2/2 consecutive full-speed runs: `19560` + `9248` = `3,055` unique frames)**: **`0` confirmed defects**.
+
+
 
 
 

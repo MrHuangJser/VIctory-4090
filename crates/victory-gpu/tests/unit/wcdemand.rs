@@ -112,3 +112,94 @@ fn alloc_free_decommits_preserves_write_watch_and_fault_commits_reads() {
     // SAFETY: our private test allocation.
     unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
 }
+
+#[test]
+fn cold_ww_interoperates_with_4kib_alloc_decommit_and_mixed_block_fault() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = crate::watch::one_view_test();
+    reset_state();
+
+    if !crate::watch::cold_ww_guard_on() {
+        return;
+    }
+
+    const BLOCK64: usize = crate::watch::PAGE;
+    const SIZE: usize = 2 * BLOCK64; // 128 KiB (2 x 64 KiB blocks)
+    // SAFETY: private MEM_WRITE_WATCH reservation freed before returning.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+
+    let fake_alloc = 0xBEEF_CAFEusize;
+    ALLOCATOR.store(fake_alloc, Relaxed);
+    reserved(base, SIZE, PAGE_READWRITE);
+
+    let query_mbi = |at: usize| -> MEMORY_BASIC_INFORMATION {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our own reservation.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        assert_ne!(n, 0);
+        info
+    };
+
+    // Commit two 32 KiB allocations covering the entire 64 KiB block 0.
+    allocated(fake_alloc, base, BLOCK64 / 2);
+    allocated(fake_alloc, base + BLOCK64 / 2, BLOCK64 / 2);
+    assert_eq!(query_mbi(base).State, MEM_COMMIT);
+    assert_eq!(query_mbi(base + BLOCK64 / 2).State, MEM_COMMIT);
+
+    // Promote block 0 to COLD_WW_PROTECTED via clean ask_once rounds (note: block 0
+    // is in cooldown right after `allocated`, so explicitly open & clear cooldown via
+    // title_memory_freed-equivalent isn't needed if we clear cooldown with open_cold_ww_range(false)
+    // before running clean asks; actually open_cold_ww_range(false) only clears when protected.
+    // Let's run clean asks on block 1 which has no cooldown after direct commit, OR test
+    // freeing/faulting on block 0 after promotion!).
+    // Direct-commit block 1 (bypassing cooldown) so we can promote it cleanly to PAGE_READONLY,
+    // then register two 32 KiB live allocations inside block 1 to test `wcdemand::freeing` + `fault`.
+    let b1 = base + BLOCK64;
+    // SAFETY: committing block 1 inside our own WC reservation.
+    assert!(!unsafe { VirtualAlloc(b1 as *const _, BLOCK64, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+    crate::watch::ask_once(&[(b1, b1 + BLOCK64)]);
+    for _ in 0..64 {
+        crate::watch::ask_once(&[(b1, b1 + BLOCK64)]);
+    }
+    crate::watch::ask_once_end();
+    assert_eq!(
+        query_mbi(b1).Protect & windows_sys::Win32::System::Memory::PAGE_READONLY,
+        windows_sys::Win32::System::Memory::PAGE_READONLY,
+        "block 1 must be promoted to PAGE_READONLY"
+    );
+
+    // Part A: `wcdemand::freeing` of the first 32 KiB sub-allocation inside cold block 1
+    // MUST reopen block 1 to PAGE_READWRITE before `VirtualFree(MEM_DECOMMIT)` so the
+    // surviving second 32 KiB sibling stays writable and `COLD_WW_PROTECTED` is cleared.
+    {
+        let mut l = live();
+        l.insert(b1, BLOCK64 / 2);
+        l.insert(b1 + BLOCK64 / 2, BLOCK64 / 2);
+    }
+    freeing(fake_alloc, b1);
+    assert_eq!(query_mbi(b1).State, MEM_RESERVE, "freed first half must be decommitted");
+    assert_eq!(query_mbi(b1 + BLOCK64 / 2).State, MEM_COMMIT, "surviving half must stay committed");
+    assert_eq!(
+        query_mbi(b1 + BLOCK64 / 2).Protect & PAGE_READWRITE,
+        PAGE_READWRITE,
+        "surviving sibling must be reopened to PAGE_READWRITE"
+    );
+
+    // Part B: Write fault into the decommitted first 4 KiB page of block 1 (`b1`)
+    // goes through `wcdemand::fault` (which checks `handle_cold_ww_fault` first, sees
+    // it's not cold-protected or uncommitted, and commits the 4 KiB page cleanly).
+    // SAFETY: inside our WC reservation; VEH commits the 4 KiB page on write fault.
+    unsafe { (b1 as *mut u32).write_volatile(0xA5A5_5A5A) };
+    assert_eq!(query_mbi(b1).State, MEM_COMMIT);
+    // SAFETY: just committed above.
+    assert_eq!(unsafe { (b1 as *const u32).read_volatile() }, 0xA5A5_5A5A);
+
+    freeing(fake_alloc, base);
+    freeing(fake_alloc, base + BLOCK64 / 2);
+    freeing(fake_alloc, b1 + BLOCK64 / 2);
+    crate::watch::title_memory_freed(base, SIZE);
+    reset_state();
+    // SAFETY: our private test allocation.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
