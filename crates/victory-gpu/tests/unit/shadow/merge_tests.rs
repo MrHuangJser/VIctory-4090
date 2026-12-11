@@ -1211,3 +1211,82 @@ fn perf_screen_wave11_r1_learned_pieces_and_resident_map() {
         m_ns[SAMPLES * 95 / 100],
     );
 }
+
+#[test]
+fn write_combined_coalesces_adjacent_intervals_splits_freed_holes_and_clips_subranges() {
+    use super::{is_write_combined, split_wc_subranges, title_memory_write_combined, write_combined_freed};
+    const K64: usize = 64 << 10;
+    // Use a high, unique VA range so concurrent tests never collide.
+    let base = 0x5500_0000_0000usize;
+    // Register two adjacent 128 KiB WC allocations in reverse order -> must coalesce into 256 KiB.
+    title_memory_write_combined(base + 2 * K64, 2 * K64);
+    title_memory_write_combined(base, 2 * K64);
+    assert!(
+        is_write_combined(base as u64, (4 * K64) as u64),
+        "LOOSE window spanning two adjacent WC allocations must be recognised as write-combined"
+    );
+
+    // Mixed buffer `[base - 64K, base + 5*64K)` splits into non-WC head/tail + 256K WC middle.
+    let (non_wc, wc) = split_wc_subranges((base - K64) as u64, (6 * K64) as u64, K64 as u64)
+        .expect("must detect 256 KiB WC sub-range");
+    assert_eq!(wc, vec![(base as u64, (base + 4 * K64) as u64)]);
+    assert_eq!(
+        non_wc,
+        vec![
+            ((base - K64) as u64, base as u64),
+            ((base + 4 * K64) as u64, (base + 5 * K64) as u64),
+        ]
+    );
+
+    // Freeing a middle 64 KiB hole splits `[0, 4*64K)` into `[0, 64K)` and `[2*64K, 4*64K)`.
+    write_combined_freed(base + K64, K64);
+    assert!(is_write_combined(base as u64, K64 as u64));
+    assert!(!is_write_combined((base + K64) as u64, K64 as u64));
+    assert!(is_write_combined((base + 2 * K64) as u64, (2 * K64) as u64));
+    assert!(!is_write_combined(base as u64, (4 * K64) as u64));
+
+    // With `min_wc = 128 KiB`, only the `[2*64K, 4*64K)` piece qualifies as WC.
+    let (non_wc2, wc2) = split_wc_subranges(base as u64, (4 * K64) as u64, (2 * K64) as u64)
+        .expect("must detect 128 KiB WC tail");
+    assert_eq!(wc2, vec![((base + 2 * K64) as u64, (base + 4 * K64) as u64)]);
+    assert_eq!(non_wc2, vec![(base as u64, (base + 2 * K64) as u64)]);
+
+    // Cleanup.
+    write_combined_freed(base, 4 * K64);
+    assert!(!is_write_combined(base as u64, K64 as u64));
+    assert!(split_wc_subranges(base as u64, (4 * K64) as u64, K64 as u64).is_none());
+}
+
+#[test]
+fn gpu_resident_invalidate_runs_batches_multiple_holes_under_single_lock() {
+    use super::{gpu_resident_for_each_overlapping, gpu_resident_invalidate_range, gpu_resident_invalidate_runs, gpu_resident_record};
+    let mut mem = vec![0u8; 8 * 4096];
+    let mut host = vec![0u8; 8 * 4096];
+    let base = mem.as_mut_ptr() as usize;
+    let sh = super::Shadow::unbacked(base as u64, host.as_mut_ptr(), (8 * 4096) as u64, false);
+    gpu_resident_record(&sh, base, base + 8 * 4096);
+
+    // Punch two holes `[1..2)` and `[4..6)` in one batched call (unsorted input).
+    gpu_resident_invalidate_runs(base, base + 8 * 4096, |out| {
+        out.push((base + 4 * 4096, base + 5 * 4096));
+        out.push((base + 5 * 4096, base + 6 * 4096));
+        out.push((base + 4096, base + 2 * 4096));
+    });
+    let mut remaining = Vec::new();
+    gpu_resident_for_each_overlapping(base, base + 8 * 4096, |_, lo, hi| {
+        remaining.push((lo - base, hi - base));
+    });
+    assert_eq!(remaining, vec![(0, 4096), (2 * 4096, 4 * 4096), (6 * 4096, 8 * 4096)]);
+
+    // Non-overlapping range does not disturb remaining entries.
+    gpu_resident_invalidate_runs(base + 4096, base + 2 * 4096, |out| {
+        out.push((base + 4096, base + 2 * 4096));
+    });
+    let mut after = Vec::new();
+    gpu_resident_for_each_overlapping(base, base + 8 * 4096, |_, lo, hi| {
+        after.push((lo - base, hi - base));
+    });
+    assert_eq!(after, remaining);
+
+    gpu_resident_invalidate_range(base, base + 8 * 4096);
+}

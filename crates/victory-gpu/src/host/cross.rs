@@ -745,7 +745,7 @@ pub(super) fn cut_for_intra_raw(runs: &[&HostList]) -> Option<usize> {
         } else {
             for step in &def.copies {
                 match step {
-                    Step::GpuWrite(shadow, at, len) if *len > 0 => {
+                    Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) if *len > 0 => {
                         let (s_start, s_len) = shadow.span();
                         let lo = (*at).max(s_start as usize);
                         let hi = at.saturating_add(*len).min((s_start + s_len) as usize);
@@ -816,7 +816,7 @@ pub(super) fn check_intra_raw(runs: &[&HostList]) {
             .summary
             .as_ref()
             .filter(|s| s.copies_len == def.copies.len())
-            .is_none_or(|s| !s.gpu_writes.is_empty());
+            .is_none_or(|s| !s.gpu_writes.is_empty() || !s.gpu_write_ranges.is_empty());
         if !has_writes {
             continue;
         }
@@ -825,7 +825,7 @@ pub(super) fn check_intra_raw(runs: &[&HostList]) {
         let mut l_max = 0usize;
         for step in &def.copies {
             match step {
-                Step::GpuWrite(shadow, at, len) if *len > 0 => {
+                Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) if *len > 0 => {
                     let (s_start, s_len) = shadow.span();
                     let lo = (*at).max(s_start as usize);
                     let hi = at.saturating_add(*len).min((s_start + s_len) as usize);

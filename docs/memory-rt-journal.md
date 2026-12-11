@@ -3410,6 +3410,26 @@ Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-vis
   - **Noon high-foliage wilderness (`PID 31060`, `3,912` unique frames)**: **`39.48 FPS`** avg (`p50 = 41.27 FPS`, 360° pan `42.81 FPS`), `gpu_busy = 21.68 ms`, `cpu_submit = 18.60 ms`, `VRAM peak = 16.54 GB`, HWRT `live_as = 5,046` (`885 MB`, `0` remap misses), **`0` visual/flicker defects**.
   - **Downtown noon high-load (`PID 20504` / `PID 516`, `3,769` / `4,176` unique frames)**: **`0` visual/flicker defects**, `0` errors, `0` HWRT remap misses (`live_as = 5,181` / `506 MB`, `VRAM peak = 17.29 GB`), highlighting `cpu_submit` (`20.0–22.0 ms`, `refreshes = 7.7–8.0 ms`, `cpu_back = 8.2–9.1 ms`) as the primary heavy-city optimization target.
 
+---
+
+## 2026-12-11 (Wave 17C): P0 Seawall Cast-Shadow Strobe Fix (`Step::GpuWriteResident`), `VICTORY_ASK_FIRST` Overlap Fix & `WRITE_COMBINED` Interval Coalescing
+
+### 1. Root Cause & Fixes (`crates/victory-gpu`)
+- **P0 15–20 Hz Seawall Cast-Shadow Strobe (`shadow.rs`, `host.rs`, `host/list_ops.rs`, `host/refresh.rs`, `host/cross.rs`, `host/card_steps.rs`, `host/flight.rs`, `host/upcheck.rs`)**:
+  - **Root cause**: `Shadow::gpu_writes` / `Shadow::shader_writes` took an early `return;` for `>= 64 KiB` `WC_NO_BACK` buffers, calling `gpu_resident_record` out-of-order on parallel `victory-list-*` translation workers instead of `Host::submit` commit order (allowing queued future-frame writers in `queue::behind` to clobber `GPU_RESIDENT_MAP` while `cross::plan` read stale/unexecuted bytes and suppressed `refresh_front`), while omitting `batch_writes` (`VICTORY_INDIRECT_BATCH=3`) and `DeferredSummary::gpu_write_ranges`.
+  - **Fix**: Introduced `Step::GpuWriteResident` (tracked in `DeferredSummary::gpu_write_ranges` for `flight::joinable` / `cross::cut_for_intra_raw` / `check_intra_raw`, excluded from `CardPlan` / `card_check` / `relay_card_back` / `summary.gpu_writes` / `batch.pre_front_written`), moved `gpu_resident_record` strictly into `Host::submit` after `cross::plan`, and added lock-free `GPU_RESIDENT_BOUNDS` + single-lock batched `gpu_resident_invalidate_runs` across `merge_under_writes_shared`, `commit_dirty_runs`, `copy_stale`, `copy_stale_lockfree`, `Shadow::copy`, `placed_copy`, and `Step::Copy`.
+- **Rank 1 (`host.rs`)**: Added `collect_deferred_ask_ranges` to inline-scan unsummarized `own.list()` `def.copies` instead of discarding all 160 title lists' `DeferredSummary` structs, restoring full parallel `VICTORY_ASK_FIRST=1` overlap (`ask_watch: 7.17 -> 5.43 ms`).
+- **Rank 3 (`shadow.rs`)**: Coalesced adjacent/overlapping sorted `WRITE_COMBINED` intervals in `title_memory_write_combined`, added hole-splitting `write_combined_freed` with O(log N) `is_write_combined`, and clipped `>= 64 KiB` WC sub-ranges in `shader_writes` (`WC_NO_BACK: +2.21 GB/f`, `CARDMETER cmp: -34%`).
+- **Unit tests (`tests/unit/`)**: Added `collect_deferred_ask_ranges_scans_unsummarized_list_inline_without_dropping_summaries`, `gpu_write_resident_records_in_gpu_write_ranges_without_setting_summary_gpu_writes`, `write_combined_coalesces_adjacent_intervals_splits_freed_holes_and_clips_subranges`, `gpu_resident_invalidate_runs_batches_multiple_holes_under_single_lock`, and updated `write_combined_regions`.
+
+### 2. Matched A/B & 3-for-3 Zero-Flicker Sign-Off (Native 1440p, `dlss=off`, HWRT ON, Strict IEEE `0xbc`, Visible Desktop)
+- **Matched Downtown 4-Star Gunfight (`vid 30..90s`, Pre-W17 `PID 23844` -> Wave 17C `PID 27812`)**:
+  - **Avg FPS**: `30.04 -> 32.42 FPS` (**`+2.38 FPS / +7.9%`**, `30..70s`: `33.4–35.2 FPS`); **p50 FPS**: `32.48 -> 35.28 FPS` (`-2.44 ms`).
+  - **Pacing**: `p95 ft`: `51.49 -> 43.29 ms` (`-8.20 ms`); `>=50 ms` frames: `119 -> 30` (`-75%`); **`saw50/28`: `106 -> 30` (`-72%`)**.
+  - **Pipeline**: `cpu_submit`: `23.28 -> 20.20 ms` (**`-3.08 ms`**, `30..70s`: `17.6–20.1 ms` — now below `gpu_busy = 21.86 ms`); `ask_watch`: `7.17 -> 5.43 ms` (`-1.74 ms`); `refreshes`: `9.94 -> 8.16 ms` (`-1.78 ms`); `gpu_gap`: `10.61 -> 7.62 ms` (`-2.99 ms`); `CARDMETER cmp`: `0.80 -> 0.53 ms` (`-34%`); `non-carded fence waits`: `0.01/f`, `gpu_wait_ms`: `0.04 ms`, `0` errors, `0` HWRT remap misses.
+- **Visual QA (3-for-3 consecutive full-speed runs: `16200` + `26040` + `27812` = `11,662` unique frames)**: **`0` confirmed defects**, `0` seawall shadow strobing (`23844`'s `67/174` flips `amp=48.5` completely eliminated under even heavier `1.7 GB` BVH / `10,925` AS load).
+
+
 
 
 

@@ -2075,6 +2075,35 @@ impl HostList {
         }
     }
 
+    /// Shaders of the list write `[address, address + len)` into a write-combined
+    /// buffer whose bytes stay GPU-resident (`VICTORY_WC_NO_BACK`): preserves
+    /// `batch_writes`, `refreshed_last` invalidation, and `DeferredSummary::gpu_write_ranges`
+    /// visibility for `joinable` / `cut_for_intra_raw`, while recording into
+    /// `GPU_RESIDENT_MAP` strictly in `Host::submit` commit order (excluded from
+    /// `CardPlan` / `card_check` / DMA readback).
+    pub(crate) fn defer_gpu_write_resident(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        let mut deferred = self.deferred();
+        if let Some(log) = &mut deferred.batch_writes {
+            log.note(address as u64, len as u64);
+            if len > 0 {
+                self.batch_write_state.store(2, Ordering::Relaxed);
+            }
+        }
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        if deferred.refreshed_last.remove(&ptr).is_some() {
+            self.bump_refresh_gen();
+        }
+        let key = (ptr, address, len);
+        if deferred.gpu_written.insert(key) || !declare_once() {
+            deferred.copies.push(Step::GpuWriteResident(shadow.clone(), address, len));
+        }
+    }
+
     /// A batched clamp was recorded: what shaders are declared to write
     /// from here on is noted for [`HostList::batch_written`]
     /// (`VICTORY_INDIRECT_BATCH=3`).
@@ -2981,6 +3010,9 @@ impl HostList {
                     // What the card holds there may be another value although
                     // ours did not change.
                     crate::shadow::send_copied(dst, len);
+                    if crate::shadow::has_gpu_resident() {
+                        crate::shadow::gpu_resident_invalidate_range(dst, dst.saturating_add(len));
+                    }
                     HUD_XFER_UP_NS.fetch_add(copy_only.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     (started, len)
                 }
@@ -3073,6 +3105,10 @@ impl HostList {
                     }
                     return;
                 }
+                Step::GpuWriteResident(shadow, address, len) => {
+                    batch.note_gpu_write_resident(shadow, *address, *len);
+                    return;
+                }
                 Step::Texture(staging) => {
                     if batch.staging_due(staging) {
                         batch.due.push(staging.clone());
@@ -3111,7 +3147,12 @@ impl HostList {
             let split = (*at).min(def.copies.len());
             let has_pre_write = def.copies[..split]
                 .iter()
-                .any(|s| matches!(s, Step::Copy(..) | Step::Placed(_) | Step::Run(_) | Step::GpuWrite(..)));
+                .any(|s| {
+                    matches!(
+                        s,
+                        Step::Copy(..) | Step::Placed(_) | Step::Run(_) | Step::GpuWrite(..) | Step::GpuWriteResident(..)
+                    )
+                });
             has_pre_write.then_some((split, cb))
         });
         if let Some((split, cb)) = coming_split {

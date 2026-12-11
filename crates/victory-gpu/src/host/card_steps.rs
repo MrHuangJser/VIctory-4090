@@ -857,7 +857,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
             }
             Step::Run(_) => Does::Run,
             Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
-            Step::GpuWrite(..) | Step::Host(..) => return,
+            Step::GpuWrite(..) | Step::GpuWriteResident(..) | Step::Host(..) => return,
         });
         steps.push((list_idx, i as u32));
     };
@@ -1751,7 +1751,7 @@ impl Host {
                             early_refusal = Some("a step of ours runs");
                             return false;
                         }
-                        Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
+                        Step::Refresh(..) | Step::GpuWrite(..) | Step::GpuWriteResident(..) | Step::Host(..) => {}
                     }
                     true
                 };

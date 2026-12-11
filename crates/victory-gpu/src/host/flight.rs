@@ -1650,7 +1650,7 @@ pub(super) fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: 
                         return Some(WHY_READ);
                     }
                 },
-                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
+                Step::Refresh(..) | Step::GpuWrite(..) | Step::GpuWriteResident(..) | Step::Host(..) => {}
             }
         }
     }

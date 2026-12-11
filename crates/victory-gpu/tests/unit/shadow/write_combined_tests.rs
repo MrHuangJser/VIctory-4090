@@ -32,8 +32,21 @@ fn write_combined_regions() {
     );
     write_combined_freed(base + 0x10_0000, 0x1000);
     assert!(
+        !is_write_combined((base + 0x10_0000) as u64, 0x1000),
+        "decommitted sub-range must no longer be write-combined"
+    );
+    assert!(
+        !is_write_combined(base as u64, 0x20_0000),
+        "range spanning decommitted hole must no longer be write-combined"
+    );
+    assert!(
+        is_write_combined(base as u64, 0x1000),
+        "remaining live prefix stays write-combined after hole split"
+    );
+    write_combined_freed(base, 0x100_0000);
+    assert!(
         !is_write_combined(base as u64, 0x1000),
-        "part of it decommitted"
+        "whole region released"
     );
     let other = base + 0x1000_0000;
     title_memory_write_combined(other, 0x10_0000);

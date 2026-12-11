@@ -1913,3 +1913,101 @@ fn perf_screen_wave15_r3_ask_first_l1_dedup() {
         bm / om
     );
 }
+
+#[test]
+fn collect_deferred_ask_ranges_scans_unsummarized_list_inline_without_dropping_summaries() {
+    use super::{Deferred, Step, collect_deferred_ask_ranges};
+
+    // Real write-watched memory region so `shadow.asked_ahead()` is true.
+    let len = 256 << 10;
+    let watched_base = title(len, false);
+    let watched_data = memory(len);
+    let watched_shadow = Shadow::unbacked(watched_base as u64, watched_data, len as u64, false);
+    watched_shadow.update(watched_base, 0x1000);
+    assert!(watched_shadow.asked_ahead(), "watched shadow must report asked_ahead()");
+
+    // Unwatched shadow must NOT produce ask ranges.
+    let unwatched_base = memory(len) as usize;
+    let unwatched_data = memory(len);
+    let unwatched_shadow = Shadow::unbacked(unwatched_base as u64, unwatched_data, len as u64, false);
+    assert!(!unwatched_shadow.asked_ahead(), "unwatched shadow must not report asked_ahead()");
+
+    // 1. Unsummarized list (like `own.list()` prepended by `card_steps`):
+    //    `summary == None`, contains watched, duplicate-page, zero-len, and unwatched refreshes.
+    let mut own_def = Deferred::default();
+    own_def.copies.push(Step::Refresh(watched_shadow.clone(), watched_base, 0x1000));
+    own_def.copies.push(Step::Refresh(watched_shadow.clone(), watched_base + 0x2000, 0x1000)); // same 64K page -> deduped
+    own_def.copies.push(Step::Refresh(watched_shadow.clone(), watched_base + 0x10000, 0)); // zero-len -> skipped
+    own_def.copies.push(Step::Refresh(unwatched_shadow.clone(), unwatched_base, 0x4000)); // unwatched -> skipped
+    own_def.copies.push(Step::Refresh(watched_shadow.clone(), watched_base + 0x20000, 0x4000));
+    assert!(own_def.summary.is_none());
+
+    // 2. Summarized title list following `own_def`:
+    let mut title_def = Deferred::default();
+    title_def.copies.push(Step::Refresh(watched_shadow.clone(), watched_base + 0x20000, 0x4000)); // overlaps own_def page -> deduped
+    title_def.copies.push(Step::Refresh(watched_shadow.clone(), watched_base + 0x30000, 0x8000));
+    title_def.build_summary();
+    assert!(title_def.summary.is_some());
+
+    // 3. Stale summary (`copies_len` mismatch after appending another step) falls back inline.
+    let mut stale_def = Deferred::default();
+    stale_def.copies.push(Step::Refresh(watched_shadow.clone(), watched_base + 0x30000, 0x8000));
+    stale_def.build_summary();
+    stale_def.copies.push(Step::Refresh(watched_shadow.clone(), watched_base + 0x38000, 0x8000)); // same page 3 -> deduped
+    let extra_base = watched_base + 0x10000;
+    stale_def.copies.push(Step::Refresh(watched_shadow.clone(), extra_base, 0x2000)); // page 1
+
+    let mut ranges = Vec::new();
+    let mut tags = [(usize::MAX, 0usize); 256];
+    let mut last_cb = 0usize;
+    collect_deferred_ask_ranges(&own_def, &mut last_cb, &mut ranges, &mut tags);
+    collect_deferred_ask_ranges(&title_def, &mut last_cb, &mut ranges, &mut tags);
+    collect_deferred_ask_ranges(&stale_def, &mut last_cb, &mut ranges, &mut tags);
+
+    // `own_def` (unsummarized) emits page 0 and page 2 (deduping the second page-0 step);
+    // `title_def` (summarized) coalesces its two steps on `watched_shadow` into one bounding
+    // span `(page 2..3)` in `summary.ask_ranges`; `stale_def` (stale summary) falls back to
+    // inline scanning and emits page 3 (deduping its second page-3 step) and page 1.
+    assert_eq!(
+        ranges,
+        vec![
+            (watched_base, watched_base + 0x1000),
+            (watched_base + 0x20000, watched_base + 0x24000),
+            (watched_base + 0x20000, watched_base + 0x38000),
+            (watched_base + 0x30000, watched_base + 0x38000),
+            (extra_base, extra_base + 0x2000),
+        ]
+    );
+}
+
+#[test]
+fn gpu_write_resident_records_in_gpu_write_ranges_without_setting_summary_gpu_writes() {
+    use super::{Deferred, Step};
+    let mut mem = vec![0u8; 2 * PAGE];
+    let mut host = vec![0u8; 2 * PAGE];
+    let base = mem.as_mut_ptr() as usize;
+    let sh = Shadow::unbacked(base as u64, host.as_mut_ptr(), (2 * PAGE) as u64, false);
+    let key = Arc::as_ptr(&sh) as usize;
+
+    let mut def = Deferred::default();
+    def.copies.push(Step::Refresh(sh.clone(), base, PAGE));
+    def.copies.push(Step::GpuWriteResident(sh.clone(), base + PAGE, PAGE));
+    def.build_summary();
+
+    let summary = def.summary.as_ref().expect("summary must be built");
+    assert!(
+        summary.gpu_writes.is_empty(),
+        "Step::GpuWriteResident must NOT populate summary.gpu_writes (which triggers false cross_noncarded fence waits)"
+    );
+    assert_eq!(
+        summary.gpu_write_ranges,
+        vec![(key, base + PAGE, base + 2 * PAGE)],
+        "Step::GpuWriteResident must still populate summary.gpu_write_ranges for joinable/cut_for_intra_raw"
+    );
+    assert_eq!(
+        summary.spans[0].5 & 1,
+        0,
+        "Step::GpuWriteResident must NOT set spans flag bit 1 (written)"
+    );
+    assert_eq!(summary.non_refresh, vec![1u32]);
+}

@@ -183,6 +183,10 @@ pub(super) struct Batch {
     pub(super) gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     pub(super) declared: Vec<Declared>,
     pub(super) declared_at: ByCopy<usize>,
+    /// Write-combined GPU-resident writes (`Step::GpuWriteResident`) collected
+    /// during `run_deferred` and committed into `GPU_RESIDENT_MAP` strictly in
+    /// `Host::submit` order (after `cross::plan` resolves prior writers).
+    pub(super) resident_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 thread_local! {
@@ -564,6 +568,7 @@ impl Batch {
         self.gpu_writes_seen.clear();
         self.declared.clear();
         self.declared_at.clear();
+        self.resident_writes.clear();
         SPARE_BATCH.set(Some(self));
     }
 
@@ -584,6 +589,26 @@ impl Batch {
         self.declared_at.clear();
         self.gpu_writes_seen.clear();
         std::mem::take(&mut self.declared)
+    }
+
+    pub(super) fn note_gpu_write_resident(
+        &mut self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        if len == 0 {
+            return;
+        }
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if !self.gpu_writes_seen.insert((key, address, len)) {
+            return;
+        }
+        self.resident_writes.push((shadow.clone(), address, address.saturating_add(len)));
+    }
+
+    pub(super) fn take_resident_writes(&mut self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+        std::mem::take(&mut self.resident_writes)
     }
 
     #[inline(always)]
@@ -675,7 +700,16 @@ impl Batch {
                 let split = (*at).min(def.copies.len());
                 let has_pre_write = def.copies[..split]
                     .iter()
-                    .any(|s| matches!(s, Step::Copy(..) | Step::Placed(_) | Step::Run(_) | Step::GpuWrite(..)));
+                    .any(|s| {
+                        matches!(
+                            s,
+                            Step::Copy(..)
+                                | Step::Placed(_)
+                                | Step::Run(_)
+                                | Step::GpuWrite(..)
+                                | Step::GpuWriteResident(..)
+                        )
+                    });
                 has_pre_write.then_some((split, cb.clone()))
             });
             if let Some((split, cb)) = coming_split {
@@ -729,6 +763,12 @@ impl Batch {
                             this.front_given[span_idx] = 1;
                         }
                         if *len > 0 {
+                            this.gpu_write_ranges.push((key, *at, at.saturating_add(*len)));
+                        }
+                    }
+                    Step::GpuWriteResident(shadow, at, len) => {
+                        if *len > 0 {
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
                             this.gpu_write_ranges.push((key, *at, at.saturating_add(*len)));
                         }
                     }
@@ -1001,6 +1041,12 @@ impl Batch {
                             self.gpu_write_ranges.push((key, *at, at.saturating_add(*len)));
                         }
                     }
+                    Step::GpuWriteResident(shadow, at, len) => {
+                        if *len > 0 {
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            self.gpu_write_ranges.push((key, *at, at.saturating_add(*len)));
+                        }
+                    }
                     &Step::Copy(dst, _, len) if len > 0 => {
                         if !front_stop_all {
                             let end = dst.saturating_add(len);
@@ -1043,6 +1089,7 @@ impl Batch {
     /// runs at index 0 ahead of all title lists, its `Step::Refresh` steps
     /// also widen `self.front_spans` directly while keeping `pre_front_ready`
     /// valid unless `own` itself writes or uploads textures.
+    #[allow(dead_code)]
     pub(super) fn add_copy_spans_of(&mut self, list: &HostList, extra_ranges: &mut Vec<(usize, usize)>) {
         let mut last = (0, 0);
         for step in &list.deferred().copies {
@@ -1107,6 +1154,12 @@ impl Batch {
                             self.front_given[span_idx] = 1;
                             self.front_post_refresh[span_idx] = true;
                         }
+                    }
+                }
+                Step::GpuWriteResident(shadow, at, len) => {
+                    if *len > 0 {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        self.gpu_write_ranges.push((key, *at, at.saturating_add(*len)));
                     }
                 }
                 Step::Texture(..) | Step::Placed(..) | Step::Copy(..) | Step::Run(..) => {
@@ -1450,7 +1503,7 @@ impl Batch {
                                 }
                             }
                         }
-                        Step::GpuWrite(shadow, ..) => {
+                        Step::GpuWrite(shadow, ..) | Step::GpuWriteResident(shadow, ..) => {
                             let copy = std::sync::Arc::as_ptr(shadow) as usize;
                             let i = *self.front_at.entry(copy).or_insert_with(|| {
                                 self.fallback_front_spans.push((copy, usize::MAX, 0));
@@ -1870,7 +1923,7 @@ impl Batch {
                         copies.entry(key).or_insert_with(|| shadow.clone());
                         Touch::Refresh(key, *at, *at + *len)
                     }
-                    Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
+                    Step::GpuWrite(shadow, ..) | Step::GpuWriteResident(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
                     Step::Copy(..) if taken(list, i) => Touch::Nothing,
                     Step::Copy(..) | Step::Run(_) | Step::Placed(_) => break 'steps,
                     _ => Touch::Nothing,

@@ -605,34 +605,126 @@ static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 /// The title asked for `[at, at + len)` write-combined: its CPU writes the
 /// memory and does not read it (reads of such memory are uncached on the
 /// console, the GDK's read-back memory is cacheable).
+///
+/// Kept sorted and merged as disjoint `[start, end)` intervals so `LOOSE`
+/// windows spanning adjacent write-combined allocations are recognised as
+/// write-combined in O(log N) (`#610` Rank 3).
 pub fn title_memory_write_combined(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    let (mut lo, mut hi) = (at as u64, (at as u64).saturating_add(len as u64));
+    if lo >= hi {
+        return;
+    }
     let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.push((at as u64, (at + len) as u64));
+    let first = all.partition_point(|&(_, b)| b < lo);
+    let mut last = first;
+    while last < all.len() && all[last].0 <= hi {
+        lo = lo.min(all[last].0);
+        hi = hi.max(all[last].1);
+        last += 1;
+    }
+    all.splice(first..last, [(lo, hi)]);
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
 /// write-combined regions in it are forgotten.
 pub(crate) fn write_combined_freed(at: usize, len: usize) {
-    let (at, end) = (at as u64, at.saturating_add(len) as u64);
     let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.retain(|&(from, to)| {
-        if len == 0 {
-            from != at
-        } else {
-            to <= at || from >= end
+    let at = at as u64;
+    if len == 0 {
+        all.retain(|&(from, to)| !(from <= at && at < to));
+        return;
+    }
+    let end = at.saturating_add(len as u64);
+    let first = all.partition_point(|&(_, b)| b <= at);
+    if first >= all.len() || all[first].0 >= end {
+        return;
+    }
+    let mut last = first;
+    let mut replacement = Vec::new();
+    while last < all.len() && all[last].0 < end {
+        let (a, b) = all[last];
+        if a < at {
+            replacement.push((a, at));
         }
-    });
+        if b > end {
+            replacement.push((end, b));
+        }
+        last += 1;
+    }
+    all.splice(first..last, replacement);
 }
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
-/// (in one region the title asked for so: regions are hundreds of MB to GB).
+/// (after coalescing adjacent/overlapping write-combined allocations).
 fn is_write_combined(start: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let end = start.saturating_add(len);
     let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
-    all.iter()
-        .any(|&(from, to)| from <= start && start + len <= to)
+    let i = all.partition_point(|&(_, b)| b <= start);
+    all.get(i).is_some_and(|&(from, to)| from <= start && end <= to)
+}
+
+/// Splits `[start, start + len)` into `(non_wc, wc)` sub-ranges where every
+/// `(a, b)` in `wc` lies inside `WRITE_COMBINED` and has `b - a >= min_wc`.
+/// Returns `None` when no `>= min_wc` write-combined sub-range overlaps
+/// (zero-allocation fast path).
+pub(crate) fn split_wc_subranges(start: u64, len: u64, min_wc: u64) -> Option<(Vec<(u64, u64)>, Vec<(u64, u64)>)> {
+    let end = start.saturating_add(len);
+    if len == 0 || len < min_wc {
+        return None;
+    }
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    let mut i = all.partition_point(|&(_, b)| b <= start);
+    if all.get(i).is_none_or(|&(a, _)| a >= end) {
+        return None;
+    }
+    let mut has_qualifying = false;
+    let mut scan = i;
+    while let Some(&(a, b)) = all.get(scan) {
+        if a >= end {
+            break;
+        }
+        let ov_lo = a.max(start);
+        let ov_hi = b.min(end);
+        if ov_hi.saturating_sub(ov_lo) >= min_wc {
+            has_qualifying = true;
+            break;
+        }
+        scan += 1;
+    }
+    if !has_qualifying {
+        return None;
+    }
+    let mut non_wc = Vec::new();
+    let mut wc = Vec::new();
+    let mut cursor = start;
+    while let Some(&(a, b)) = all.get(i) {
+        if a >= end {
+            break;
+        }
+        let ov_lo = a.max(cursor);
+        let ov_hi = b.min(end);
+        if ov_hi.saturating_sub(ov_lo) >= min_wc {
+            if ov_lo > cursor {
+                non_wc.push((cursor, ov_lo));
+            }
+            wc.push((ov_lo, ov_hi));
+            cursor = ov_hi;
+        }
+        if cursor >= end {
+            break;
+        }
+        i += 1;
+    }
+    if cursor < end {
+        non_wc.push((cursor, end));
+    }
+    Some((non_wc, wc))
 }
 
 /// Title memory the title asked for with read-only GPU page protection
@@ -863,7 +955,27 @@ struct ResidentEntry {
 }
 
 static GPU_RESIDENT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static GPU_RESIDENT_BOUNDS: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
 static GPU_RESIDENT_MAP: RwLock<Vec<ResidentEntry>> = RwLock::new(Vec::new());
+
+#[inline]
+fn update_gpu_resident_meta(map: &[ResidentEntry]) {
+    let (lo, hi) = match (map.first(), map.last()) {
+        (Some(f), Some(l)) => (f.lo, l.hi),
+        _ => (usize::MAX, 0),
+    };
+    GPU_RESIDENT_BOUNDS[0].store(lo, Ordering::Release);
+    GPU_RESIDENT_BOUNDS[1].store(hi, Ordering::Release);
+    GPU_RESIDENT_COUNT.store(map.len(), Ordering::Release);
+}
+
+#[inline]
+fn gpu_resident_may_overlap(lo: usize, hi: usize) -> bool {
+    lo < hi
+        && has_gpu_resident()
+        && hi > GPU_RESIDENT_BOUNDS[0].load(Ordering::Acquire)
+        && lo < GPU_RESIDENT_BOUNDS[1].load(Ordering::Acquire)
+}
 
 /// Fast lock-free check: `true` iff at least one range is tracked in `GPU_RESIDENT_MAP`.
 #[inline]
@@ -932,15 +1044,21 @@ pub(crate) fn gpu_resident_record(writer: &Arc<Shadow>, lo: usize, hi: usize) {
     if !inserted {
         next.push(ResidentEntry { lo: new_lo, hi: new_hi, writer: weak, writer_id });
     }
-    let len = next.len();
     *map = next;
-    GPU_RESIDENT_COUNT.store(len, Ordering::Release);
+    update_gpu_resident_meta(&map);
 }
 
 /// Removes/clips any `GPU_RESIDENT_MAP` entries overlapping `[lo, hi)`.
 pub(crate) fn gpu_resident_invalidate_range(lo: usize, hi: usize) {
-    if lo >= hi || !has_gpu_resident() {
+    if !gpu_resident_may_overlap(lo, hi) {
         return;
+    }
+    {
+        let map = GPU_RESIDENT_MAP.read().unwrap_or_else(|e| e.into_inner());
+        let p = map.partition_point(|e| e.hi <= lo);
+        if p == map.len() || map[p].lo >= hi {
+            return;
+        }
     }
     let mut map = GPU_RESIDENT_MAP.write().unwrap_or_else(|e| e.into_inner());
     let p = map.partition_point(|e| e.hi <= lo);
@@ -973,9 +1091,99 @@ pub(crate) fn gpu_resident_invalidate_range(lo: usize, hi: usize) {
             });
         }
     }
-    let len = next.len();
     *map = next;
-    GPU_RESIDENT_COUNT.store(len, Ordering::Release);
+    update_gpu_resident_meta(&map);
+}
+
+/// Batch-invalidates all `GPU_RESIDENT_MAP` entries overlapping any sorted,
+/// non-overlapping `(lo, hi)` run yielded by `build_runs` inside bounding
+/// envelope `[bound_lo, bound_hi)`. Uses a lock-free bounds check + shared
+/// read-lock overlap test so non-overlapping refreshes/merges never acquire
+/// the exclusive write lock, and overlapping batches take `write()` once.
+pub(crate) fn gpu_resident_invalidate_runs(
+    bound_lo: usize,
+    bound_hi: usize,
+    build_runs: impl FnOnce(&mut Vec<(usize, usize)>),
+) {
+    if !gpu_resident_may_overlap(bound_lo, bound_hi) {
+        return;
+    }
+    {
+        let map = GPU_RESIDENT_MAP.read().unwrap_or_else(|e| e.into_inner());
+        let p = map.partition_point(|e| e.hi <= bound_lo);
+        if p == map.len() || map[p].lo >= bound_hi {
+            return;
+        }
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    build_runs(&mut runs);
+    runs.retain(|&(a, b)| a < b);
+    if runs.is_empty() {
+        return;
+    }
+    if runs.len() > 1 {
+        runs.sort_unstable_by_key(|&(a, _)| a);
+        let mut w = 0usize;
+        for r in 1..runs.len() {
+            let (a, b) = runs[r];
+            if a <= runs[w].1 {
+                runs[w].1 = runs[w].1.max(b);
+            } else {
+                w += 1;
+                runs[w] = (a, b);
+            }
+        }
+        runs.truncate(w + 1);
+    }
+    let min_lo = runs[0].0;
+    let max_hi = runs[runs.len() - 1].1;
+    let mut map = GPU_RESIDENT_MAP.write().unwrap_or_else(|e| e.into_inner());
+    let p = map.partition_point(|e| e.hi <= min_lo);
+    if p == map.len() || map[p].lo >= max_hi {
+        return;
+    }
+    let mut next: Vec<ResidentEntry> = Vec::with_capacity(map.len() + runs.len());
+    let mut ri = 0usize;
+    for entry in map.drain(..) {
+        if entry.writer.strong_count() == 0 {
+            continue;
+        }
+        while ri < runs.len() && runs[ri].1 <= entry.lo {
+            ri += 1;
+        }
+        if ri >= runs.len() || runs[ri].0 >= entry.hi {
+            next.push(entry);
+            continue;
+        }
+        let mut cur = entry.lo;
+        let mut rj = ri;
+        while rj < runs.len() && runs[rj].0 < entry.hi {
+            let (r_lo, r_hi) = runs[rj];
+            if r_lo > cur {
+                next.push(ResidentEntry {
+                    lo: cur,
+                    hi: r_lo,
+                    writer: entry.writer.clone(),
+                    writer_id: entry.writer_id,
+                });
+            }
+            cur = cur.max(r_hi);
+            if cur >= entry.hi {
+                break;
+            }
+            rj += 1;
+        }
+        if cur < entry.hi {
+            next.push(ResidentEntry {
+                lo: cur,
+                hi: entry.hi,
+                writer: entry.writer,
+                writer_id: entry.writer_id,
+            });
+        }
+    }
+    *map = next;
+    update_gpu_resident_meta(&map);
 }
 
 /// Visits every live `GPU_RESIDENT_MAP` interval overlapping `[min, max)` with
@@ -2536,7 +2744,7 @@ impl Shadow {
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len, Ordering::Relaxed);
-            gpu_resident_record(self, address as usize, (address + len) as usize);
+            list.defer_gpu_write_resident(self, address as usize, len as usize);
             list.note_committed_write(self, address as usize, len as usize);
             return;
         }
@@ -2564,10 +2772,34 @@ impl Shadow {
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len, Ordering::Relaxed);
-            gpu_resident_record(self, address as usize, (address + len) as usize);
+            list.defer_gpu_write_resident(self, address as usize, len as usize);
             list.note_pending_write(self, address as usize, len as usize);
             return;
         }
+        let can_split_wc = self.card.is_some() && wc_no_back();
+        let min_wc = if can_split_wc { wc_no_back_min() } else { u64::MAX };
+        let emit_range = |a: u64, b: u64| {
+            if can_split_wc
+                && let Some((non_wc, wc)) = split_wc_subranges(a, b - a, min_wc)
+            {
+                for (wa, wb) in wc {
+                    WC_LEFT.fetch_add(wb - wa, Ordering::Relaxed);
+                    list.defer_gpu_write_resident(self, wa as usize, (wb - wa) as usize);
+                    list.note_pending_write(self, wa as usize, (wb - wa) as usize);
+                }
+                for (na, nb) in non_wc {
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::wide_write(na, nb - na, pipeline);
+                    list.defer_gpu_write(self, na as usize, (nb - na) as usize);
+                    list.note_pending_write(self, na as usize, (nb - na) as usize);
+                }
+            } else {
+                #[cfg(feature = "diagnostics")]
+                crate::host::wide_write(a, b - a, pipeline);
+                list.defer_gpu_write(self, a as usize, (b - a) as usize);
+                list.note_pending_write(self, a as usize, (b - a) as usize);
+            }
+        };
         if crate::toggled!("VICTORY_GPU_RO_SKIP")
             && let Some(ranges) = writable_subranges(address, len)
         {
@@ -2591,19 +2823,13 @@ impl Shadow {
             if !ranges.is_empty() {
                 self.written.store(true, Ordering::Relaxed);
                 for (a, b) in ranges {
-                    #[cfg(feature = "diagnostics")]
-                    crate::host::wide_write(a, b - a, pipeline);
-                    list.defer_gpu_write(self, a as usize, (b - a) as usize);
-                    list.note_pending_write(self, a as usize, (b - a) as usize);
+                    emit_range(a, b);
                 }
             }
             return;
         }
         self.written.store(true, Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
-        crate::host::wide_write(address, len, pipeline);
-        list.defer_gpu_write(self, address as usize, len as usize);
-        list.note_pending_write(self, address as usize, len as usize);
+        emit_range(address, address + len);
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -3397,6 +3623,23 @@ impl Shadow {
                     TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
                 }
             }
+            if total_runs > 0 && has_gpu_resident() {
+                gpu_resident_invalidate_runs(a, e, |out| {
+                    out.reserve(total_runs);
+                    for (i, entry) in done.iter().enumerate() {
+                        let PageMerge::Merged(runs, _) = entry else {
+                            continue;
+                        };
+                        if runs.is_empty() {
+                            continue;
+                        }
+                        let lo = (stale[i].0 * PAGE).max(a);
+                        for &(r, m) in runs.as_slice() {
+                            out.push((lo + r as usize, lo + r as usize + m as usize));
+                        }
+                    }
+                });
+            }
             drop(before);
             drop(merging);
             let mut pages_read = 0u64;
@@ -3819,6 +4062,16 @@ impl Shadow {
     pub(crate) fn commit_dirty_runs(&self, plan: &DirtyRuns) {
         if plan.stamp.is_empty() && plan.ranged_gaps.is_empty() {
             return;
+        }
+        if !plan.runs.is_empty() && has_gpu_resident() {
+            let (mut min_lo, mut max_hi) = (usize::MAX, 0usize);
+            for &(r_lo, r_hi) in &plan.runs {
+                min_lo = min_lo.min(r_lo);
+                max_hi = max_hi.max(r_hi);
+            }
+            gpu_resident_invalidate_runs(min_lo, max_hi, |out| {
+                out.extend_from_slice(&plan.runs);
+            });
         }
         let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
         for &(idx, now) in &plan.stamp {
@@ -4277,6 +4530,9 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self.copy(from, to);
+        if has_gpu_resident() {
+            gpu_resident_invalidate_range(from, to);
+        }
         if let Some(t) = t_nw {
             REF_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             REF_PROF[4].fetch_add(1, Ordering::Relaxed);
@@ -4414,7 +4670,12 @@ impl Shadow {
                 REF_PROF[11].fetch_add(b as u64, Ordering::Relaxed);
             }
             if b > 0 && has_gpu_resident() {
-                gpu_resident_invalidate_range(from, to);
+                gpu_resident_invalidate_runs(from, to, |out| {
+                    out.reserve(runs.len());
+                    for &(r_lo, r_hi, _) in &runs {
+                        out.push((r_lo, r_hi));
+                    }
+                });
             }
             b
         };
@@ -4522,7 +4783,12 @@ impl Shadow {
                 REF_PROF[11].fetch_add(b as u64, Ordering::Relaxed);
             }
             if b > 0 && has_gpu_resident() {
-                gpu_resident_invalidate_range(from, to);
+                gpu_resident_invalidate_runs(from, to, |out| {
+                    out.reserve(runs.len());
+                    for &(r_lo, r_hi, _) in &runs {
+                        out.push((r_lo, r_hi));
+                    }
+                });
             }
             b
         };
@@ -5479,6 +5745,9 @@ impl Shadow {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.ptr_at(from), bytes.len()) };
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             snapshot.write_existing(from, bytes);
+        }
+        if has_gpu_resident() {
+            gpu_resident_invalidate_range(self.start as usize + from, self.start as usize + to);
         }
     }
 
