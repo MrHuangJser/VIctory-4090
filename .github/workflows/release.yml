@@ -2,7 +2,8 @@ name: Release
 
 on:
   push:
-    branches: [main-4090]
+    tags:
+      - '*'
   workflow_dispatch:
     inputs:
       ref:
@@ -54,13 +55,16 @@ jobs:
           $fullSha = (git rev-parse HEAD).Trim()
           $dateUtc = [DateTime]::UtcNow.ToString('yyyyMMdd')
           $customTag = "${{ github.event.inputs.tag }}".Trim()
-          $baseTag = if ($customTag) { $customTag } else { "build-$dateUtc-$shortSha" }
+          $pushTag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".Trim() } else { "" }
+          $baseTag = if ($customTag) { $customTag } elseif ($pushTag) { $pushTag } else { "build-$dateUtc-$shortSha" }
           $tag = $baseTag
 
-          # Avoid tag collision if workflow_dispatch is re-run on the same commit/day.
-          $existingTag = git tag -l $tag
-          if ($existingTag) {
-            $tag = "$baseTag-r$env:GITHUB_RUN_NUMBER"
+          # Avoid tag collision only for auto-generated tags (tag pushes and explicit custom tags own their tag).
+          if (-not $pushTag -and -not $customTag) {
+            $existingTag = git tag -l $tag
+            if ($existingTag) {
+              $tag = "$baseTag-r$env:GITHUB_RUN_NUMBER"
+            }
           }
 
           $stageDir = Join-Path $env:RUNNER_TEMP "victory-release-stage"
