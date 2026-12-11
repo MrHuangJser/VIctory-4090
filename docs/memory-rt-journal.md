@@ -3504,6 +3504,30 @@ Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-vis
 ### 3. Wave 19C GPU X-Ray (`PID 9144`) Findings & Next Step
 - Built-in X-Ray (`VICTORY_CARD_METER_PIPELINES=1`, `BARRIER_STATS=1`, `QUEUE_CENSUS=1`, `HW_RT_WHY=1`) proved: HWRT BVH build = only `0.40–0.80 ms/f` (`0` software-BVH fallback rays), host `up+cmp` = only `0.6 ms/f`, while **100% of texture barriers (`1,771/f`: `528–547` legacy UAV + `701–719` transitions + `770` prelude/state transitions) still hit legacy `ResourceBarrier()` (`enhanced texture = 0`)** plus `3/4` duplicate global UAV stalls/f and **`8.0` Async Compute (`compute 1..4`) submissions/f** serialized on `DIRECT`. Next: Wave 19C (Pure Enhanced Texture Barriers + duplicate global UAV dedup + 5-line `COMPUTE_LISTS_US` probe).
 
+---
+
+## 2026-12-11 (Wave 20-Pre + Wave 20A Opt-In Async Compute + Launcher Skip Intro & Entitlements)
+
+### 1. Wave 19C Post-Mortem (Reverted)
+- Full-matrix `VICTORY_D3D12_DEBUG=1` Enhanced Texture Barriers (`PID 25136`) passed visual QA (`0` flicker) but yielded **`~0.0 ms` net GPU win** on Ada Lovelace (`CARDMETER title 18.42 vs 18.46 ms`) while regressing live cadence (`27.44 FPS`, `79` stutter-cuts, `ask_watch 4.7 -> 8.3 ms`). Cleanly reverted (`git checkout -- crates/victory-gpu/`).
+- Key diagnostic gain retained: `compute_ms = 2.48–2.96 ms/f` across title `compute 1..4` lists.
+
+### 2. Root Cause & Fixes Landed
+- **Wave 20-Pre (`crates/victory-gpu/src/resource.rs`)**:
+  - Forensic audit of post-`83dcd55a` runs (`18376`/`30384`/`25136`) caught `let_go_idle()` sharing one `2 ms / 8,192`-entry budget across `STREAMED` + `MAIN`, starving `MAIN` eviction (`+800–1,000 MB` texture bloat -> `NO ROOM` -> `2,176–2,688` PSOs evicted mid-gameplay).
+  - Split `STREAMED`, `MAIN`, and `DEAD_RT` onto separate per-phase budgets (`4 ms / 16,384` entries when `Green && !over_line`; uncapped entries / `12 ms` across `512`-entry lock-sliced chunks when `over_line || non_green`), restoring `no_room = 0`, `0` PSO evictions, and `3.66 GB` VRAM headroom (`PID 32168`).
+- **Wave 20A (`VICTORY_ASYNC_COMPUTE`, opt-in via `asked_for!`, default OFF)**:
+  - Dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue, `compute_fence`, monotonic `d2c_fence`, separate `COMPUTE_IDLE`/`COMPUTE_PRELUDES` pools, `COMPUTE_STATE_MASK` / `BUF_SYNC_COMPUTE_*` / `clamp_compute_sync_access`, `card_check` on `compute_queue`, dual-fence `relay_worker`, `compute_sent: AtomicU64` circular-deadlock guard, `Lane::take` cross-queue `Signal` split, and `CARDMETER` per-queue `overlap_ms` / `wall_ms` + `ASYNC_COMPUTE_WAITS` telemetry.
+  - Verified with `VICTORY_D3D12_DEBUG=1` Gate #0 (`0` Debug Layer messages) and 2/2 consecutive zero-flicker live sign-off (`PID 24836` + `PID 33264` = `2,593` unique frames, `0` defects). Kept opt-in (default OFF) because genuine RAW/WAR texture dependencies (`5.5 tex waits/f`) and `Job::Value` memory waits cap overlap at `~0.4–0.5 ms` (`~0` net GPU win after bridge overhead).
+- **GUI Launcher & HLE Quality-of-Life (`victory-core`, `victory-hle`, `apps/victory`)**:
+  - **Skip Intro Movies (`skip_intro: bool`, default `true`)**: bilingual GUI checkbox (`ID_SKIP_INTRO`), emits `VICTORY_SKIP_BINK=1` + passes `-- -skipToIIS` via `victory launch` and `launch_game_detached` (`-9.0 to -13.2s` faster startup).
+  - **Add-On Entitlements (`VICTORY_OWNED` in `xstore.rs` + GUI `ID_ULTIMATE_EDITION` / `ID_VICE_CITY_PACK`, default `false`)**: case-insensitive durable licence check for `9PN4LLBR8RCH` (Ultimate Edition) and `9PLVSSH8849X` (Vice City Pack).
+
+### 3. Verification vs Official Baseline `PID 30432` (`ccd558b5` / tag `0.0.1`)
+- **Wave 20-Pre Control (`PID 32168`, `VICTORY_ASYNC_COMPUTE=0`, `skip_intro=true`)**: `CARDMETER title = 18.12 ms` (`-0.34 ms` vs `30432`'s `18.46 ms`), `gpu_busy = 19.19 ms` (`-0.39 ms`), `refreshes = 8.40 ms` (`-0.10 ms`), `no_room = 0`, `0` PSO evictions, `3.66 GB` VRAM headroom, `heap_tex` post-warp `804 vs 1,123 ms` (`-28%`), `0` errors, `1,399` unique frames **`0` visual defects**.
+- **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `victory-core` (`34/34`), `victory-hle` `xstore` (`10/10`), `victory-gpu` (`1,087/1,087`), `cargo xtask policy --staged` pass.
+
+
 
 
 

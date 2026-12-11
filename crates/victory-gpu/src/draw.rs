@@ -2547,15 +2547,15 @@ impl State {
         self.host_scissors.clear();
         self.host_viewports_set = false;
         self.host_scissors_set = false;
-        if self.blend.take().is_some_and(|b| b != [0.0; 4]) {
+        if self.blend.take().is_some_and(|b| b != [0.0; 4]) && !list.is_compute {
             crate::draw::blend_factor(list, Some(&[0.0; 4]));
         }
         self.host_blend_set = false;
-        if self.stencil.take().is_some_and(|s| s != 0) {
+        if self.stencil.take().is_some_and(|s| s != 0) && !list.is_compute {
             crate::draw::stencil_ref(list, 0);
         }
         self.host_stencil_set = false;
-        if self.depth_bounds.take().is_some_and(|b| b != [0.0, 1.0]) {
+        if self.depth_bounds.take().is_some_and(|b| b != [0.0, 1.0]) && !list.is_compute {
             crate::draw::depth_bounds(list, 0.0, 1.0);
         }
         self.host_depth_bounds_set = false;
@@ -3525,7 +3525,7 @@ impl State {
         // kind (`crate::mesh_rest`); one the rest pipeline took the place of
         // is bound again, with its root signature (and the topology, which a
         // rest draw sets).
-        if !p.mesh && list.is_mesh_bound() {
+        if !p.mesh && !list.is_compute && list.is_mesh_bound() {
             crate::list::flush_state_barriers(list);
             list.leave_mesh();
         }
@@ -5187,7 +5187,7 @@ impl State {
                 self.uav_synced.clear();
             }
         }
-        let sync_before = if self.gfx_dirty {
+        let sync_before = if !list.is_compute && self.gfx_dirty {
             D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY
         } else {
             D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY
@@ -5376,7 +5376,9 @@ impl State {
         // The copies and clamp passes below are recorded past no mesh
         // pipeline (`crate::mesh_rest`; an execution's own one is bound
         // again by its bind).
-        list.leave_mesh();
+        if !list.is_compute {
+            list.leave_mesh();
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
@@ -5491,6 +5493,8 @@ impl State {
                     let mut unsynced: [&ID3D12Resource; 2] = [&args.buffer; 2];
                     let (n, sync_before) = if records > 0 {
                         self.unsynced_for_clamp(list, &candidates[..cand_len], &mut unsynced)
+                    } else if list.is_compute {
+                        (0, D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY)
                     } else {
                         (0, D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY)
                     };

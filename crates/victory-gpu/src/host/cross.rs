@@ -1432,8 +1432,24 @@ pub(super) fn record_same_list_sync(
             }
         };
         let exact_acc = super::place::narrow_access();
-        let sync_all = if exact_acc { super::place::BUF_SYNC_ALL } else { D3D12_BARRIER_SYNC_ALL };
-        let sync_writers = if exact_acc { super::place::BUF_SYNC_WRITERS } else { D3D12_BARRIER_SYNC_ALL };
+        let sync_all = if exact_acc {
+            if list.is_compute {
+                super::place::BUF_SYNC_COMPUTE_ALL
+            } else {
+                super::place::BUF_SYNC_ALL
+            }
+        } else {
+            D3D12_BARRIER_SYNC_ALL
+        };
+        let sync_writers = if exact_acc {
+            if list.is_compute {
+                super::place::BUF_SYNC_COMPUTE_WRITERS
+            } else {
+                super::place::BUF_SYNC_WRITERS
+            }
+        } else {
+            D3D12_BARRIER_SYNC_ALL
+        };
         let mut pre: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(unique_writers.len() + 1);
         for &w_res in &unique_writers {
             pre.push(make_barrier(

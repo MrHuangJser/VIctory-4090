@@ -465,6 +465,9 @@ enum Command {
         /// Path to a launcher TOML file (defaults to `victory-launcher.toml`).
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Extra arguments for the title, after `--` (merged with config `title_args`).
+        #[arg(last = true)]
+        title_args: Vec<String>,
     },
     /// Fetch NVIDIA's DLSS and frame generation files from NVIDIA's GitHub
     /// (about 70 MB) into `nvidia-sdk`.
@@ -602,8 +605,8 @@ fn main() -> Result<()> {
     #[cfg(all(windows, feature = "diagnostics"))]
     if std::env::var_os("VICTORY_AUDIO_CAPTURE").is_some() {
         #[cfg(windows)]
-    if let Command::Launch { config } = cli.command {
-        return launch_from_config(config);
+    if let Command::Launch { config, title_args } = cli.command {
+        return launch_from_config(config, title_args);
     }
     victory_core::logging::init("info");
         if victory_hle::modules::audio::capture::child() {
@@ -611,8 +614,8 @@ fn main() -> Result<()> {
         }
     }
     #[cfg(windows)]
-    if let Command::Launch { config } = cli.command {
-        return launch_from_config(config);
+    if let Command::Launch { config, title_args } = cli.command {
+        return launch_from_config(config, title_args);
     }
     victory_core::logging::init("info");
     match cli.command {
@@ -799,7 +802,7 @@ fn main() -> Result<()> {
 }
 
 #[cfg(windows)]
-fn launch_from_config(config: Option<PathBuf>) -> Result<()> {
+fn launch_from_config(config: Option<PathBuf>, extra_title_args: Vec<String>) -> Result<()> {
     let path = match config {
         Some(p) => p,
         None => victory_core::LauncherConfig::default_path()?,
@@ -866,6 +869,13 @@ fn launch_from_config(config: Option<PathBuf>) -> Result<()> {
         unsafe { std::env::set_var(k, v) };
     }
 
+    let mut title_args = cfg.title_args();
+    for arg in extra_title_args {
+        if !title_args.contains(&arg) {
+            title_args.push(arg);
+        }
+    }
+    victory_hle::runtime::set_title_args(title_args);
     victory_core::logging::init("info");
     play::keep_ram();
     play::load_mfg_if_requested();

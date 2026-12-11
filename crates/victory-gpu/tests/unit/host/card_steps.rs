@@ -389,6 +389,7 @@ fn flight_texture_back_ranges_refuse_stale_shadow_holder() {
     let items = [Late::Run(Flight {
         number: 1,
         fence: 1,
+        compute_fence: 0,
         lists: Vec::new(),
         order: Vec::new(),
         card: None,

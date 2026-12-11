@@ -800,7 +800,7 @@ fn uav_barrier(list: &HostList, before: bool) {
     if let Some(list7) = list.enhanced_list7() {
         let global = D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            SyncAfter: if before {
+            SyncAfter: if before || list.is_compute {
                 D3D12_BARRIER_SYNC_COMPUTE_SHADING
             } else {
                 D3D12_BARRIER_SYNC_ALL_SHADING

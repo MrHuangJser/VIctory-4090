@@ -826,6 +826,10 @@ pub(super) struct CardPlan {
     pub(super) sync_wbi: u32,
     /// The compare, run after the submission's lists.
     pub(super) check: Option<ID3D12CommandList>,
+    /// Whether `check` was recorded on a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+    /// allocator/list (`VICTORY_ASYNC_COMPUTE=1`), so `card_done` returns it to
+    /// `COMPUTE_PRELUDES` rather than the `DIRECT` `CARD_WORK.check` pool.
+    pub(super) check_is_compute: bool,
     /// Standalone WBI list sequence of `check`, if `VICTORY_WBI_TRACE=1`.
     #[cfg(feature = "diagnostics")]
     pub(super) check_wbi: u32,
@@ -880,6 +884,7 @@ pub(super) struct CheckJob {
     pub(super) at_start: u32,
     pub(super) at_end: u32,
     pub(super) range_count: usize,
+    pub(super) is_compute: bool,
 }
 
 // SAFETY: `Prelude` and `CheckEntry` hold free-threaded COM objects uniquely owned by this job.
@@ -905,6 +910,7 @@ pub(super) fn record_check_job(job: CheckJob) -> CheckDone {
         at_start,
         at_end,
         range_count,
+        is_compute,
     } = job;
     let Some(shared) = CARD_SHARED.get() else {
         return CheckDone {
@@ -948,12 +954,17 @@ pub(super) fn record_check_job(job: CheckJob) -> CheckDone {
                 None
             };
             if let Some(ref list7) = enhanced_list7 {
+                let src_shading = if is_compute {
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                } else {
+                    D3D12_BARRIER_SYNC_ALL_SHADING
+                };
                 if let Some((ref shadow_bufs, ref before_bufs)) = barrier_bufs {
                     let mut bars: Vec<D3D12_BUFFER_BARRIER> =
                         Vec::with_capacity(shadow_bufs.len() + before_bufs.len() + 1);
                     for buf in shadow_bufs {
                         bars.push(D3D12_BUFFER_BARRIER {
-                            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                            SyncBefore: src_shading | D3D12_BARRIER_SYNC_COPY,
                             SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                             AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
                                 | D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -999,7 +1010,7 @@ pub(super) fn record_check_job(job: CheckJob) -> CheckDone {
                     }]);
                 } else {
                     let g = [D3D12_GLOBAL_BARRIER {
-                        SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                        SyncBefore: src_shading | D3D12_BARRIER_SYNC_COPY,
                         SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                         AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
                         AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
@@ -1292,6 +1303,7 @@ impl Host {
         looked: &[crate::picked::Range],
         synced: &[(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)],
         flown: bool,
+        is_compute: bool,
     ) -> Option<PreparedCheck> {
         use std::sync::Arc;
         let shared = CARD_SHARED.get()?;
@@ -1440,12 +1452,18 @@ impl Host {
                     }
                 }
             }
-            any_compared.then(|| (work.check.pop(), at_start, at))
+            any_compared.then(|| (if is_compute { None } else { work.check.pop() }, at_start, at))
         };
         let barrier_bufs = (!barrier_overflow && !barrier_shadows.is_empty())
             .then_some((barrier_shadows, barrier_befores));
         let flight = check_setup.map(|(cached_check, at_start, at_end)| {
-            let Some(check) = cached_check.or_else(|| self.make_prelude()) else {
+            let Some(check) = cached_check.or_else(|| {
+                if is_compute {
+                    self.take_compute_prelude()
+                } else {
+                    self.make_prelude()
+                }
+            }) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             begin_record_check(CheckJob {
@@ -1457,6 +1475,7 @@ impl Host {
                 at_start,
                 at_end,
                 range_count: ranges.len(),
+                is_compute,
             })
         });
         Some(PreparedCheck {
@@ -1477,18 +1496,24 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    pub(super) fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    pub(super) fn card_before(
+        &self,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        flown: bool,
+        is_compute: bool,
+    ) -> Option<CardPlan> {
         #[cfg(feature = "diagnostics")]
         wbi::probe(&self.device, "card_before_enter");
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-        let take = self.card_take(declared, picked, order.as_deref_mut(), Some(flown), false, None)?;
+        let take = self.card_take(declared, picked, order.as_deref_mut(), Some(flown), false, None, is_compute)?;
         #[cfg(feature = "diagnostics")]
         wbi::probe_detail(&self.device, "card_take_after", || {
             format!("dirty={} decl={} own={}", take.dirty.len(), take.declared.len(), take.own.is_some())
         });
-        self.card_record(take, order, flown)
+        self.card_record(take, order, flown, is_compute)
     }
 
     /// [`Host::card_before`]'s first half: what changed on the copies' CPU
@@ -1497,6 +1522,7 @@ impl Host {
     /// declared for the first time get the buffers of their hashes.
     /// When `early_check` is `Some(flown)`, `victory-check` begins recording
     /// `card_check` before `send::take` so check recording overlaps upload copy.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn card_take(
         &self,
         declared: &[Declared],
@@ -1505,6 +1531,7 @@ impl Host {
         early_check: Option<bool>,
         defer_send_take: bool,
         placed_for_take: Option<&mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>>,
+        is_compute: bool,
     ) -> Option<CardTake> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
@@ -1552,7 +1579,8 @@ impl Host {
         // Launch post-submission `card_check` recording on `victory-check`
         // before `send::take` so check command-list recording overlaps the
         // parallel BAR/upload copy and `card_sync` recording.
-        let prepared_check = early_check.and_then(|flown| self.prepare_card_check(&declared, &looked, &dirty, flown));
+        let prepared_check =
+            early_check.and_then(|flown| self.prepare_card_check(&declared, &looked, &dirty, flown, is_compute));
         let (own, pending_send_take) = if defer_send_take && !dirty.is_empty() && async_send_take() {
             let placed = placed_for_take.map(std::mem::take).unwrap_or_default();
             (None, Some(start_async_send_take(dirty.clone(), placed)))
@@ -1583,7 +1611,13 @@ impl Host {
     /// [`Host::card_before`]'s second half: the list that sends what was
     /// taken goes to the queue (`order`, if held, is let go once it is
     /// there), and the compare of the declared ranges is recorded.
-    pub(super) fn card_record(&self, take: CardTake, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool) -> Option<CardPlan> {
+    pub(super) fn card_record(
+        &self,
+        take: CardTake,
+        order: Option<std::sync::MutexGuard<'_, u64>>,
+        flown: bool,
+        is_compute: bool,
+    ) -> Option<CardPlan> {
         use std::sync::Arc;
         let CardTake {
             declared,
@@ -1598,7 +1632,7 @@ impl Host {
         let shared = CARD_SHARED.get()?;
         let prepared = match prepared_check {
             Some(p) => p,
-            None => self.prepare_card_check(&declared, &looked, &dirty, flown)?,
+            None => self.prepare_card_check(&declared, &looked, &dirty, flown, is_compute)?,
         };
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
@@ -1956,6 +1990,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             sync_wbi: deferred_sync_wbi,
             check: None,
+            check_is_compute: is_compute,
             #[cfg(feature = "diagnostics")]
             check_wbi: 0,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
@@ -2067,7 +2102,18 @@ impl Host {
             return;
         };
         for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+            if check {
+                if plan.check_is_compute {
+                    let mut pool = COMPUTE_PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+                    if pool.len() < 64 {
+                        pool.push(list);
+                    }
+                } else {
+                    work.check.push(list);
+                }
+            } else {
+                work.sync.push(list);
+            }
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results

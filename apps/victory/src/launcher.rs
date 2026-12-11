@@ -364,6 +364,9 @@ const ID_CONTROLS: u16 = 213;
 const ID_MNK: u16 = 214;
 const ID_IME_EN: u16 = 215;
 const ID_MOUSE_CAP: u16 = 216;
+const ID_SKIP_INTRO: u16 = 217;
+const ID_ULTIMATE_EDITION: u16 = 218;
+const ID_VICE_CITY_PACK: u16 = 219;
 
 // Page 1: Graphics / DLSS / FrameGen / Ray Tracing
 const ID_RES_PRESET: u16 = 301;
@@ -1243,6 +1246,9 @@ impl LauncherState {
         set_combo_idx(get_ctrl(h, ID_ADAPTER), adapter_idx);
 
         set_checked(get_ctrl(h, ID_FULLSCREEN), self.cfg.fullscreen);
+        set_checked(get_ctrl(h, ID_SKIP_INTRO), self.cfg.skip_intro);
+        set_checked(get_ctrl(h, ID_ULTIMATE_EDITION), self.cfg.ultimate_edition);
+        set_checked(get_ctrl(h, ID_VICE_CITY_PACK), self.cfg.vice_city_pack);
         let ctrl_idx = CONTROLS_OPTS
             .iter()
             .position(|(v, _, _)| v.eq_ignore_ascii_case(&self.cfg.controls))
@@ -1557,6 +1563,9 @@ impl LauncherState {
         let a_idx = get_combo_idx(get_ctrl(h, ID_ADAPTER)).min(self.adapters.len().saturating_sub(1));
         self.cfg.adapter = self.adapters.get(a_idx).map(|(v, _)| v.clone()).unwrap_or_default();
         self.cfg.fullscreen = get_checked(get_ctrl(h, ID_FULLSCREEN));
+        self.cfg.skip_intro = get_checked(get_ctrl(h, ID_SKIP_INTRO));
+        self.cfg.ultimate_edition = get_checked(get_ctrl(h, ID_ULTIMATE_EDITION));
+        self.cfg.vice_city_pack = get_checked(get_ctrl(h, ID_VICE_CITY_PACK));
         self.cfg.controls = CONTROLS_OPTS[get_combo_idx(get_ctrl(h, ID_CONTROLS)).min(CONTROLS_OPTS.len() - 1)].0.to_owned();
         self.cfg.mnk = get_checked(get_ctrl(h, ID_MNK));
         self.cfg.ime_english = get_checked(get_ctrl(h, ID_IME_EN));
@@ -1957,6 +1966,10 @@ fn launch_game_detached(hwnd: HWND, config_path: &Path, program_dir: &Path, cfg:
         .arg("--console")
         .arg(console_arg)
         .arg("--execute");
+    let title_args = cfg.title_args();
+    if !title_args.is_empty() {
+        cmd.arg("--").args(&title_args);
+    }
     // Strip any inherited stale VICTORY_* keys before injecting exact GUI config.
     for (k, _) in std::env::vars_os() {
         if let Some(name) = k.to_str()
@@ -3149,6 +3162,45 @@ fn build_controls(st: &mut LauncherState) {
         390,
         24,
         ID_FULLSCREEN,
+        f,
+    ));
+    p0.push(mk(
+        "BUTTON",
+        "跳过开场动画 (-skipToIIS / VICTORY_SKIP_BINK=1)",
+        "Skip Intro Movies (-skipToIIS / VICTORY_SKIP_BINK=1)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        468,
+        396,
+        24,
+        ID_SKIP_INTRO,
+        f,
+    ));
+    p0.push(mk(
+        "BUTTON",
+        "终极版 (Ultimate Edition · 9PN4LLBR8RCH)",
+        "Ultimate Edition (9PN4LLBR8RCH)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        502,
+        396,
+        24,
+        ID_ULTIMATE_EDITION,
+        f,
+    ));
+    p0.push(mk(
+        "BUTTON",
+        "罪恶城内容包 (Vice City Pack · 9PLVSSH8849X)",
+        "Vice City Pack (9PLVSSH8849X)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        44,
+        536,
+        396,
+        24,
+        ID_VICE_CITY_PACK,
         f,
     ));
 

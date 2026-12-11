@@ -3081,14 +3081,19 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    // Lock-slice bounds: release `TEXTURES` every `SWEEP_CHUNK` entries and
-    // cap unforced sweeps to `SWEEP_SLICE_BUDGET` / `MAX_SWEEP_ENTRIES` so
-    // `Resource::new`/`Drop` and `heap_textures` never stall behind a full
-    // 100k+ table scan. Retired `Arc<HostTexture>`s are always dropped outside
+    // Lock-slice bounds: release `TEXTURES` every `SWEEP_CHUNK` entries so
+    // `Resource::new`/`Drop` and `heap_textures` wait <0.3 ms per chunk.
+    // `STREAMED`, `MAIN`, and `DEAD_RT` each get their own budget so a heavy
+    // streamed-out pass can never starve `MAIN` eviction (fixes the 83dcd55a
+    // +800-1000 MB texture-copy bloat into `NO ROOM` / `VramZone::Red` PSO
+    // eviction). Retired `Arc<HostTexture>`s are always dropped outside
     // `TEXTURES`.
     const SWEEP_CHUNK: usize = 512;
-    const MAX_SWEEP_ENTRIES: usize = 8192;
-    const SWEEP_SLICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+    const CALM_PHASE_ENTRIES: usize = 16_384;
+    const CALM_PHASE_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+    let over_line = most != u64::MAX || unmapped_only;
+    let non_green = crate::host::current_vram_zone() != crate::host::VramZone::Green;
+    let (main_max_entries, main_budget) = let_go_idle_phase_budget(flush != 0, over_line, non_green);
     let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
     let began = std::time::Instant::now();
     // First, whatever the card's use: copies of placed textures the title
@@ -3097,12 +3102,14 @@ pub(crate) fn let_go_idle() {
     // age alone they stayed (census run f-h1: 2.0 GB of them on average,
     // 4.4 GB at most, three quarters held by nothing and idle 30 s and more,
     // while the sweep let go older copies still mapped and 9,224 of those were
-    // made and uploaded again). Cursor-resumed in 512-entry lock chunks.
+    // made and uploaded again). Cursor-resumed in 512-entry lock chunks with
+    // its own 4 ms / 16,384-entry budget.
     {
         static STREAMED_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let streamed_start = std::time::Instant::now();
         let mut cursor = STREAMED_CURSOR.load(Relaxed);
         let mut looked = 0usize;
-        while looked < MAX_SWEEP_ENTRIES && (flush != 0 || began.elapsed() < SWEEP_SLICE_BUDGET) {
+        while looked < CALM_PHASE_ENTRIES && (flush != 0 || streamed_start.elapsed() < CALM_PHASE_BUDGET) {
             let mut chunk_count = 0usize;
             let mut next = 0usize;
             {
@@ -3266,14 +3273,17 @@ pub(crate) fn let_go_idle() {
         }
     };
     static MAIN_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    // With a limit, gather a cursor-resumed slice in 512-entry lock chunks,
+    // With a limit, gather a cursor-resumed slice in 512-entry lock chunks
+    // (uncapped entries / up to 12 ms total when over_line or non-Green),
     // sort longest-idle first outside the lock, and evict in 512-entry chunks
     // re-verifying `all.contains(&at)` before dereferencing `at`.
+    let main_start = std::time::Instant::now();
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
-        let mut cursor = MAIN_CURSOR.load(Relaxed);
+        let gather_budget = main_budget / 2;
+        let mut cursor = if flush != 0 { 0 } else { MAIN_CURSOR.load(Relaxed) };
         let mut looked = 0usize;
-        while looked < MAX_SWEEP_ENTRIES && (looked == 0 || flush != 0 || began.elapsed() < SWEEP_SLICE_BUDGET) {
+        while looked < main_max_entries && (looked == 0 || flush != 0 || main_start.elapsed() < gather_budget) {
             let mut chunk_count = 0usize;
             let mut next = 0usize;
             {
@@ -3295,14 +3305,16 @@ pub(crate) fn let_go_idle() {
             }
             looked += chunk_count;
             cursor = if chunk_count == SWEEP_CHUNK { next } else { 0 };
-            MAIN_CURSOR.store(cursor, Relaxed);
+            if flush == 0 {
+                MAIN_CURSOR.store(cursor, Relaxed);
+            }
             if chunk_count < SWEEP_CHUNK {
                 break;
             }
         }
         by_age.sort_unstable();
         for chunk in by_age.chunks(SWEEP_CHUNK) {
-            if bytes >= most || (flush == 0 && began.elapsed() >= SWEEP_SLICE_BUDGET) {
+            if bytes >= most || (flush == 0 && main_start.elapsed() >= main_budget) {
                 break;
             }
             {
@@ -3324,10 +3336,9 @@ pub(crate) fn let_go_idle() {
             }
         }
     } else {
-        let max_entries = if flush != 0 { usize::MAX } else { MAX_SWEEP_ENTRIES };
         let mut cursor = if flush != 0 { 0 } else { MAIN_CURSOR.load(Relaxed) };
         let mut looked = 0usize;
-        while looked < max_entries && (looked == 0 || flush != 0 || began.elapsed() < SWEEP_SLICE_BUDGET) {
+        while looked < main_max_entries && (looked == 0 || flush != 0 || main_start.elapsed() < main_budget) {
             let mut chunk_count = 0usize;
             let mut next = 0usize;
             {
@@ -3356,19 +3367,22 @@ pub(crate) fn let_go_idle() {
     // Every 5 s, also reclaim placed render targets / UAVs whose title memory
     // has been unmapped and which have been idle and unreferenced for 5 s
     // (lowered from 30 s so repeated save reloads reclaim dead RTs promptly).
-    // Cursor-resumed in 512-entry lock chunks within the 2 ms sweep budget.
+    // Cursor-resumed in 512-entry lock chunks with its own 4 ms / 16,384-entry
+    // budget (uncapped entries / 12 ms under pressure).
     static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static DEAD_RT_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let now_ms = crate::host::now_ms();
     let dead_rt_cursor = DEAD_RT_CURSOR.load(Relaxed);
     let next_rt = NEXT_DEAD_RT_SWEEP.load(Relaxed);
-    if (dead_rt_cursor != 0 || now_ms >= next_rt) && (flush != 0 || began.elapsed() < SWEEP_SLICE_BUDGET) {
+    if dead_rt_cursor != 0 || now_ms >= next_rt {
+        let dead_rt_start = std::time::Instant::now();
+        let (dead_max_entries, dead_budget) = let_go_idle_phase_budget(flush != 0, over_line, non_green);
         let mut cursor = dead_rt_cursor;
         let mut looked = 0usize;
         let mut dead_rts = 0u64;
         let mut dead_bytes = 0u64;
         let mut dead_to_retire = Vec::new();
-        while looked < MAX_SWEEP_ENTRIES && (flush != 0 || began.elapsed() < SWEEP_SLICE_BUDGET) {
+        while looked < dead_max_entries && (flush != 0 || dead_rt_start.elapsed() < dead_budget) {
             let mut chunk_count = 0usize;
             let mut next = 0usize;
             {
@@ -3874,6 +3888,24 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
     }
     (n, bytes)
+}
+
+/// Per-phase `(max_entries, time_budget)` for [`let_go_idle`] passes.
+///
+/// Calm (`Green && !over_line`) sweeps cap each pass at `16,384` entries / `4 ms`
+/// (each pass gets its own clock so `STREAMED` never starves `MAIN`). Under
+/// VRAM pressure (`over_line` or `VramZone != Green`), entries are uncapped and
+/// the pass gets up to `12 ms` across 512-entry lock chunks so eviction stays
+/// ahead of streaming and never trips `NO ROOM` / `VramZone::Red` PSO eviction.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn let_go_idle_phase_budget(forced: bool, over_line: bool, non_green: bool) -> (usize, std::time::Duration) {
+    if forced {
+        (usize::MAX, std::time::Duration::MAX)
+    } else if over_line || non_green {
+        (usize::MAX, std::time::Duration::from_millis(12))
+    } else {
+        (16_384, std::time::Duration::from_millis(4))
+    }
 }
 
 /// Compute the next `(backoff_step, next_retry_ms)` for [`slot_evict`].

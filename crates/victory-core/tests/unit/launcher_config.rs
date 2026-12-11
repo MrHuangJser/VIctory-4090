@@ -290,3 +290,79 @@ fn record_video_and_live_dlss_fg_standby_env_behaviour() {
     assert_eq!(live_env.get("VICTORY_FRAMEGEN").map(String::as_str), Some("1"));
     assert_eq!(live_env.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("0"));
 }
+
+#[test]
+fn skip_intro_defaults_true_round_trips_and_emits_bink_and_title_args() {
+    let mut cfg = LauncherConfig::default();
+    assert!(cfg.skip_intro);
+    assert_eq!(cfg.title_args(), vec!["-skipToIIS".to_owned()]);
+    let env = cfg.build_launch_env(None, None, None);
+    assert_eq!(env.get("VICTORY_SKIP_BINK").map(String::as_str), Some("1"));
+
+    // Legacy TOML omitting `skip_intro` defaults to true.
+    let legacy: LauncherConfig = toml::from_str("console = \"series-x\"\n").unwrap();
+    assert!(legacy.skip_intro);
+
+    // Explicit `custom_env` override beats GUI `skip_intro`.
+    cfg.custom_env.push(EnvOverride {
+        enabled: true,
+        key: "VICTORY_SKIP_BINK".to_owned(),
+        value: "0".to_owned(),
+    });
+    let overridden = cfg.build_launch_env(None, None, None);
+    assert_eq!(overridden.get("VICTORY_SKIP_BINK").map(String::as_str), Some("0"));
+    cfg.custom_env.clear();
+
+    // Disabling `skip_intro` round-trips cleanly and clears both env and title_args.
+    cfg.skip_intro = false;
+    let text = toml::to_string_pretty(&cfg).unwrap();
+    assert!(text.contains("skip_intro = false"));
+    let parsed: LauncherConfig = toml::from_str(&text).unwrap();
+    assert!(!parsed.skip_intro);
+    assert!(parsed.title_args().is_empty());
+    let off_env = parsed.build_launch_env(None, None, None);
+    assert_eq!(off_env.get("VICTORY_SKIP_BINK"), None);
+}
+
+#[test]
+fn dlc_entitlement_toggles_round_trip_and_emit_victory_owned() {
+    let mut cfg = LauncherConfig::default();
+    assert!(!cfg.ultimate_edition);
+    assert!(!cfg.vice_city_pack);
+    assert_eq!(cfg.build_launch_env(None, None, None).get("VICTORY_OWNED"), None);
+
+    cfg.ultimate_edition = true;
+    assert_eq!(
+        cfg.build_launch_env(None, None, None).get("VICTORY_OWNED").map(String::as_str),
+        Some("9PN4LLBR8RCH")
+    );
+
+    cfg.ultimate_edition = false;
+    cfg.vice_city_pack = true;
+    assert_eq!(
+        cfg.build_launch_env(None, None, None).get("VICTORY_OWNED").map(String::as_str),
+        Some("9PLVSSH8849X")
+    );
+
+    cfg.ultimate_edition = true;
+    cfg.vice_city_pack = true;
+    let text = toml::to_string_pretty(&cfg).unwrap();
+    let parsed: LauncherConfig = toml::from_str(&text).unwrap();
+    assert!(parsed.ultimate_edition);
+    assert!(parsed.vice_city_pack);
+    assert_eq!(
+        parsed.build_launch_env(None, None, None).get("VICTORY_OWNED").map(String::as_str),
+        Some("9PN4LLBR8RCH,9PLVSSH8849X")
+    );
+
+    // Explicit `custom_env` override wins over GUI toggles.
+    cfg.custom_env.push(EnvOverride {
+        enabled: true,
+        key: "VICTORY_OWNED".to_owned(),
+        value: "9CUSTOMID0000".to_owned(),
+    });
+    assert_eq!(
+        cfg.build_launch_env(None, None, None).get("VICTORY_OWNED").map(String::as_str),
+        Some("9CUSTOMID0000")
+    );
+}

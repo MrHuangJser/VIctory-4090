@@ -381,8 +381,13 @@ impl HostList {
         if left_open {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
             if self.meter.load(Ordering::Relaxed) == u32::MAX {
+                let kind = if self.is_compute {
+                    crate::cardmeter::Kind::ComputeLists
+                } else {
+                    crate::cardmeter::Kind::Lists
+                };
                 self.meter
-                    .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+                    .store(crate::cardmeter::begin(&self.list, kind).raw(), Ordering::Relaxed);
             }
             return;
         }
@@ -469,7 +474,8 @@ impl HostList {
             let old_alloc = {
                 let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
                 let (allocator, made) = &mut *allocator;
-                let old_alloc = allocator_refresh_with(allocator, made, peak_hit, &ALLOCATOR_TRIMS[0]);
+                let old_alloc =
+                    allocator_refresh_typed(allocator, made, peak_hit, &ALLOCATOR_TRIMS[0], self.is_compute);
                 // SAFETY: the list is not executing; a fresh allocator is new
                 // and empty.
                 if old_alloc.is_none() && let Err(e) = unsafe { allocator.Reset() } {
@@ -492,8 +498,13 @@ impl HostList {
         // before (the commands of that reset are still in it); any other has
         // lost the timestamp it was begun with.
         if !left_open || self.meter.load(Ordering::Relaxed) == u32::MAX {
+            let kind = if self.is_compute {
+                crate::cardmeter::Kind::ComputeLists
+            } else {
+                crate::cardmeter::Kind::Lists
+            };
             self.meter
-                .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+                .store(crate::cardmeter::begin(&self.list, kind).raw(), Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -618,6 +629,9 @@ impl HostList {
     /// If a mesh pipeline is bound, the rest pipeline in its place
     /// ([`crate::mesh_rest`]): before anything else is recorded.
     pub(crate) fn leave_mesh(&self) {
+        if self.is_compute {
+            return;
+        }
         if !self.mesh_bound.load(Ordering::Relaxed) || !self.mesh_bound.swap(false, Ordering::Relaxed) {
             return;
         }
@@ -660,6 +674,11 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
+        let wanted = if self.is_compute {
+            compute_legal_state(wanted)
+        } else {
+            wanted
+        };
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -686,6 +705,11 @@ impl HostList {
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         crate::list::flush_state_barriers(self);
         let wanted = legal_for(copy.flags(), wanted);
+        let wanted = if self.is_compute {
+            compute_legal_state(wanted)
+        } else {
+            wanted
+        };
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -724,6 +748,11 @@ impl HostList {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         for &(copy, raw_wanted) in items {
             let wanted = legal_for(copy.flags(), raw_wanted);
+            let wanted = if self.is_compute {
+                compute_legal_state(wanted)
+            } else {
+                wanted
+            };
             let key = std::sync::Arc::as_ptr(copy) as usize;
             let before = match states.entry(key) {
                 std::collections::hash_map::Entry::Vacant(v) => {
@@ -949,8 +978,17 @@ impl HostList {
                 // Not copied again if the list copied since the last write
                 // and only the depth plane's pass is left.
                 let copy = u.behind[0] == Some(true);
-                u.behind[0] = Some(false);
-                u.late = false;
+                // On a `COMPUTE` list (`self.is_compute`), `pass_plane` cannot run
+                // (it records a graphics `OMSetRenderTargets`/`DrawInstanced` pass);
+                // leave `u.behind[0] = Some(true)` when `plane.is_some()` so the
+                // next `DIRECT` prelude runs `record_plane_pass` after `compute_fence`.
+                if self.is_compute && u.twin.plane.is_some() {
+                    u.behind[0] = Some(true);
+                    u.late = false;
+                } else {
+                    u.behind[0] = Some(false);
+                    u.late = false;
+                }
                 (u.depth.clone(), u.twin.clone(), copy)
             })
             .collect();
@@ -959,7 +997,9 @@ impl HostList {
             if *copy {
                 self.twin_copy(depth, twin, false);
             }
-            self.pass_plane(depth, twin);
+            if !self.is_compute {
+                self.pass_plane(depth, twin);
+            }
             self.settle(depth, SHADER_RESOURCE);
         }
         !written.is_empty()
@@ -2688,12 +2728,19 @@ impl HostList {
             return;
         };
         if legacy_read {
-            // SAFETY: an open list and a live buffer left in `GENERIC_READ`
+            let read_state = if self.is_compute {
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    | D3D12_RESOURCE_STATE_COPY_SOURCE
+            } else {
+                D3D12_RESOURCE_STATE_GENERIC_READ
+            };
+            // SAFETY: an open list and a live buffer left in `read_state`
             // by legacy `place_constant` transitions in this recording.
             unsafe {
                 crate::barstat::rb(
                     &self.list,
-                    &[transition(&buf, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COMMON)],
+                    &[transition(&buf, read_state, D3D12_RESOURCE_STATE_COMMON)],
                 );
             }
         }

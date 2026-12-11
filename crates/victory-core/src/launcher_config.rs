@@ -224,6 +224,12 @@ pub struct LauncherConfig {
     pub console: String,
     pub adapter: String,
     pub fullscreen: bool,
+    #[serde(default = "default_true")]
+    pub skip_intro: bool,
+    #[serde(default)]
+    pub ultimate_edition: bool,
+    #[serde(default)]
+    pub vice_city_pack: bool,
     pub controls: String,
     pub mnk: bool,
     pub ime_english: bool,
@@ -271,6 +277,9 @@ impl Default for LauncherConfig {
             console: default_console(),
             adapter: String::new(),
             fullscreen: false,
+            skip_intro: true,
+            ultimate_edition: false,
+            vice_city_pack: false,
             controls: String::new(),
             mnk: true,
             ime_english: true,
@@ -419,6 +428,18 @@ impl LauncherConfig {
         self.console.trim().eq_ignore_ascii_case("series-s")
     }
 
+    /// Command-line arguments forwarded to the title executable (after `--`).
+    ///
+    /// When `skip_intro` is enabled, passes `-skipToIIS` so the title skips
+    /// startup logo/intro sequences (paired with `VICTORY_SKIP_BINK=1`).
+    pub fn title_args(&self) -> Vec<String> {
+        if self.skip_intro {
+            vec!["-skipToIIS".to_owned()]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Resolves the effective DLSS mode string (`"off"`, `"dlaa"`, `"quality"`, ...)
     /// and whether DLSS was automatically enabled to feed depth/motion vectors into
     /// Frame Generation on Series X.
@@ -535,6 +556,19 @@ impl LauncherConfig {
         }
         if self.fullscreen {
             set("VICTORY_FULLSCREEN", "1");
+        }
+        if self.skip_intro {
+            set("VICTORY_SKIP_BINK", "1");
+        }
+        let mut owned = Vec::new();
+        if self.ultimate_edition {
+            owned.push("9PN4LLBR8RCH");
+        }
+        if self.vice_city_pack {
+            owned.push("9PLVSSH8849X");
+        }
+        if !owned.is_empty() {
+            set("VICTORY_OWNED", &owned.join(","));
         }
         if !self.controls.trim().is_empty() {
             set("VICTORY_CONTROLS", self.controls.trim());

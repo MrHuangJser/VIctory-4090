@@ -163,18 +163,52 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+fn parse_owned_ids(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn owned_ids() -> &'static [String] {
+    static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OWNED.get_or_init(|| {
+        let ids = std::env::var("VICTORY_OWNED")
+            .ok()
+            .map(|v| parse_owned_ids(&v))
+            .unwrap_or_default();
+        if !ids.is_empty() {
+            tracing::info!(owned = ?ids, "store: add-ons the user owns (VICTORY_OWNED)");
+        }
+        ids
+    })
+}
+
+fn is_durable_owned(ids: &[String], store_id: &str) -> bool {
+    !store_id.is_empty() && ids.iter().any(|o| o.eq_ignore_ascii_case(store_id))
+}
+
+/// Durable add-on licence check: honours store IDs listed in `VICTORY_OWNED`
+/// (comma-separated, case-insensitive) and logs each distinct queried ID once.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = is_durable_owned(owned_ids(), &id);
+    static ASKED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let first = ASKED
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_ascii_uppercase());
+    if first {
+        tracing::info!(store_id = %id, owned, "store: durable licence asked");
+    }
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)

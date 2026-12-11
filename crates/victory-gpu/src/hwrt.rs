@@ -2544,13 +2544,18 @@ impl HwRtManager {
                     // preserves every Sync/Access bit on the exact VB/IB/AS buffers
                     // while allowing unrelated pixel/lighting draws to overlap on Ada SMs.
                     // SAFETY: all `input_bufs` and `as_bufs` are live and kept on `list`.
+                    let shading = if list.is_compute {
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                    } else {
+                        D3D12_BARRIER_SYNC_ALL_SHADING
+                    };
                     unsafe {
                         let mut barriers: Vec<D3D12_BUFFER_BARRIER> =
                             Vec::with_capacity(input_bufs.len() + as_bufs.len());
                         for buf in input_bufs.iter() {
                             barriers.push(buf_barrier(
                                 buf,
-                                D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                                shading | D3D12_BARRIER_SYNC_COPY,
                                 D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
                                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
                                     | D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -2574,12 +2579,17 @@ impl HwRtManager {
                     // Stage-scoped global barrier: sync prior shading/copy/AS writes
                     // only into `BUILD_RAYTRACING_ACCELERATION_STRUCTURE` without
                     // stalling graphics/pixel pipelines.
+                    let shading = if list.is_compute {
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                    } else {
+                        D3D12_BARRIER_SYNC_ALL_SHADING
+                    };
                     // SAFETY: open list.
                     unsafe {
                         emit_global_barrier(
                             &list7,
                             D3D12_GLOBAL_BARRIER {
-                                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING
+                                SyncBefore: shading
                                     | D3D12_BARRIER_SYNC_COPY
                                     | D3D12_BARRIER_SYNC_RAYTRACING
                                     | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
@@ -3736,9 +3746,14 @@ impl HwRtManager {
                         // transitioned back to `COMPUTE_SHADING/UAV` after the prior TLAS build).
                         // Use `ACCESS_COMMON` (not `UAV | COPY_DEST`, which combines two write bits
                         // illegally on a `D3D12_BUFFER_BARRIER`).
+                        let shading = if list.is_compute {
+                            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                        } else {
+                            D3D12_BARRIER_SYNC_ALL_SHADING
+                        };
                         let src_ready = buf_barrier(
                             &src_shadow.buffer,
-                            D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                            shading | D3D12_BARRIER_SYNC_COPY,
                             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                             D3D12_BARRIER_ACCESS_COMMON,
                             D3D12_BARRIER_ACCESS_SHADER_RESOURCE,

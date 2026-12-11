@@ -45,6 +45,9 @@ pub(crate) enum Kind {
     /// Inside one of those: from where a pipeline is bound to where the
     /// next one is, or the list ends ([`begin_named`]).
     Pipeline = 3,
+    /// Guest compute command lists running on the host `COMPUTE` queue
+    /// (`VICTORY_ASYNC_COMPUTE=1`).
+    ComputeLists = 4,
 }
 
 impl Kind {
@@ -53,15 +56,17 @@ impl Kind {
             0 => Kind::Sync,
             1 => Kind::Check,
             2 => Kind::Lists,
+            4 => Kind::ComputeLists,
             _ => Kind::Pipeline,
         }
     }
 }
 
 /// Since the last frame-rate line: microseconds and lists of ours that bring
-/// the card's copies up to date (sync), of ours that compare (check), and of
-/// every other host list.
-static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// the card's copies up to date (sync), of ours that compare (check), of
+/// every other host list (direct), of async compute lists, plus overlap/wall
+/// union microseconds across direct and compute queues.
+static TOTALS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// Never-reset cumulative microseconds spent on the GPU inside our transfer/sync
 /// lists (`Kind::Sync` + `Kind::Check`) for the 2 Hz HUD.
@@ -99,8 +104,10 @@ struct QueryResources {
     back: ID3D12Resource,
     /// The read-back buffer's bytes, mapped for good.
     mapped: usize,
-    /// Ticks a second of the queue's clock.
+    /// Ticks a second of the direct queue's clock.
     frequency: u64,
+    /// Ticks a second of the compute queue's clock (falls back to `frequency`).
+    compute_frequency: u64,
     /// Epoch for lock-free millisecond timestamps per slot.
     epoch: std::time::Instant,
     /// Per-slot lock-free metadata ring indexed by `seq % PAIRS`.
@@ -204,6 +211,10 @@ fn make() -> Option<QueryResources> {
         if mapped.is_null() || frequency == 0 {
             return None;
         }
+        let compute_frequency = match host.compute_timestamp_frequency() {
+            0 => frequency,
+            f => f,
+        };
         tracing::info!(
             "the card's time is measured by kind of list, a timestamp where each list begins and ends (VICTORY_CARD_METER=0: not)"
         );
@@ -219,6 +230,7 @@ fn make() -> Option<QueryResources> {
             back,
             mapped: mapped as usize,
             frequency,
+            compute_frequency,
             epoch: std::time::Instant::now(),
             slots,
         })
@@ -232,22 +244,42 @@ pub(crate) fn line(frames: f64) -> Option<f64> {
     if !on() {
         return None;
     }
-    let [sync_us, syncs, check_us, checks, lists_us, lists] = [0, 1, 2, 3, 4, 5].map(|i| TOTALS[i].swap(0, Relaxed));
+    let [sync_us, syncs, check_us, checks, lists_us, lists, compute_us, compute_lists, overlap_us, wall_us] =
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|i| TOTALS[i].swap(0, Relaxed));
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let lists_ms = ms(lists_us);
     let sync_ms = ms(sync_us);
     let check_ms = ms(check_us);
-    tracing::info!(
-        "the card's time per frame by kind of list (card meter, read a second after the frames): {:.1} ms in the title's \
-         {:.0} lists and our present copies, {:.1} ms in {:.0} of our lists that bring the card's copies up to date, \
-         {:.1} ms in {:.0} of our compare lists",
-        lists_ms,
-        lists as f64 / frames,
-        sync_ms,
-        syncs as f64 / frames,
-        check_ms,
-        checks as f64 / frames
-    );
+    if compute_lists > 0 {
+        tracing::info!(
+            "the card's time per frame by kind of list (card meter, read a second after the frames): {:.1} ms in the title's \
+             {:.0} lists and our present copies, {:.1} ms in {:.0} of our lists that bring the card's copies up to date, \
+             {:.1} ms in {:.0} of our compare lists, {:.2} ms in {:.1} async compute lists (overlap {:.2} ms, wall {:.2} ms)",
+            lists_ms,
+            lists as f64 / frames,
+            sync_ms,
+            syncs as f64 / frames,
+            check_ms,
+            checks as f64 / frames,
+            ms(compute_us),
+            compute_lists as f64 / frames,
+            ms(overlap_us),
+            ms(wall_us)
+        );
+        return Some(ms(wall_us));
+    } else {
+        tracing::info!(
+            "the card's time per frame by kind of list (card meter, read a second after the frames): {:.1} ms in the title's \
+             {:.0} lists and our present copies, {:.1} ms in {:.0} of our lists that bring the card's copies up to date, \
+             {:.1} ms in {:.0} of our compare lists",
+            lists_ms,
+            lists as f64 / frames,
+            sync_ms,
+            syncs as f64 / frames,
+            check_ms,
+            checks as f64 / frames
+        );
+    }
     Some(lists_ms + sync_ms + check_ms)
 }
 
@@ -397,6 +429,11 @@ pub(crate) fn collect() {
         let mut checks = 0u64;
         let mut lists_us = 0u64;
         let mut lists = 0u64;
+        let mut compute_us = 0u64;
+        let mut compute_lists = 0u64;
+        let mut direct_spans: Vec<(u64, u64)> = Vec::new();
+        let mut compute_spans: Vec<(u64, u64)> = Vec::new();
+        let same_clock = res.compute_frequency == res.frequency;
         while read_seq != write_seq {
             let pair = read_seq % PAIRS;
             let slot = &res.slots[pair as usize];
@@ -419,23 +456,44 @@ pub(crate) fn collect() {
             if std::mem::replace(&mut m.seen[pair as usize], (begin, end)) == (begin, end) {
                 continue;
             }
-            let us = micros(begin, end, res.frequency);
+            let freq = if matches!(kind, Kind::ComputeLists) {
+                res.compute_frequency
+            } else {
+                res.frequency
+            };
+            let us = micros(begin, end, freq);
             match kind {
                 Kind::Sync => {
                     sync_us += us;
                     syncs += 1;
+                    if same_clock && end > begin {
+                        direct_spans.push((begin, end));
+                    }
                 }
                 Kind::Check => {
                     check_us += us;
                     checks += 1;
+                    if same_clock && end > begin {
+                        direct_spans.push((begin, end));
+                    }
                 }
                 Kind::Lists => {
                     lists_us += us;
                     lists += 1;
+                    if same_clock && end > begin {
+                        direct_spans.push((begin, end));
+                    }
                     if collect_names && let Some(name) = m.names.remove(&pair) {
                         let e = m.by_name.entry(name).or_insert((0, 0));
                         e.0 += 1;
                         e.1 += us;
+                    }
+                }
+                Kind::ComputeLists => {
+                    compute_us += us;
+                    compute_lists += 1;
+                    if same_clock && end > begin {
+                        compute_spans.push((begin, end));
                     }
                 }
                 Kind::Pipeline => {
@@ -461,6 +519,19 @@ pub(crate) fn collect() {
         if lists > 0 {
             TOTALS[4].fetch_add(lists_us, Relaxed);
             TOTALS[5].fetch_add(lists, Relaxed);
+        }
+        if compute_lists > 0 {
+            TOTALS[6].fetch_add(compute_us, Relaxed);
+            TOTALS[7].fetch_add(compute_lists, Relaxed);
+            if same_clock && !compute_spans.is_empty() {
+                let d_ticks = union_ticks(&mut direct_spans);
+                let c_ticks = union_ticks(&mut compute_spans);
+                direct_spans.extend_from_slice(&compute_spans);
+                let w_ticks = union_ticks(&mut direct_spans);
+                let ov_ticks = d_ticks.saturating_add(c_ticks).saturating_sub(w_ticks);
+                TOTALS[8].fetch_add(micros(0, ov_ticks, res.frequency), Relaxed);
+                TOTALS[9].fetch_add(micros(0, w_ticks, res.frequency), Relaxed);
+            }
         }
         if collect_names {
             m.frames += 1;
@@ -503,6 +574,26 @@ pub(crate) fn collect() {
             }
         }
     });
+}
+
+/// Total covered tick duration of a set of `[begin, end]` timestamp intervals.
+fn union_ticks(spans: &mut [(u64, u64)]) -> u64 {
+    if spans.is_empty() {
+        return 0;
+    }
+    spans.sort_unstable_by_key(|&(b, _)| b);
+    let mut total = 0u64;
+    let (mut cur_b, mut cur_e) = spans[0];
+    for &(b, e) in &spans[1..] {
+        if b <= cur_e {
+            cur_e = cur_e.max(e);
+        } else {
+            total = total.saturating_add(cur_e.saturating_sub(cur_b));
+            cur_b = b;
+            cur_e = e;
+        }
+    }
+    total.saturating_add(cur_e.saturating_sub(cur_b))
 }
 
 #[cfg(test)]

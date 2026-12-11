@@ -355,3 +355,15 @@ fn a_store_id_without_a_package_is_an_invalid_argument() {
         E_INVALIDARG
     );
 }
+
+#[test]
+fn victory_owned_parses_trimmed_case_insensitive_store_ids() {
+    let ids = parse_owned_ids(" 9pn4llbr8rch , , 9PLVSSH8849X ");
+    assert_eq!(ids, vec!["9PN4LLBR8RCH".to_owned(), "9PLVSSH8849X".to_owned()]);
+    assert!(is_durable_owned(&ids, "9PN4LLBR8RCH"));
+    assert!(is_durable_owned(&ids, "9pn4llbr8rch"));
+    assert!(is_durable_owned(&ids, "9plvssh8849x"));
+    assert!(!is_durable_owned(&ids, "9OTHER000000"));
+    assert!(!is_durable_owned(&ids, ""));
+    assert!(parse_owned_ids(" , ").is_empty());
+}

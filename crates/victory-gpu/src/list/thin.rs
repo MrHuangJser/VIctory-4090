@@ -1661,7 +1661,8 @@ fn coalesce_recordings_with(items: Vec<(Arc<Recording>, bool)>, policy: Coalesce
             } else {
                 a.tiny && m.tiny
             };
-            let can_merge = a.lists < policy.max_merged_lists
+            let can_merge = a.rec.kind == rec.kind
+                && a.lists < policy.max_merged_lists
                 && a.cost + m.cost <= effective_max_merged
                 && a.words + m.words <= policy.max_merged_words
                 && (remaining > policy.parallel_floor || below_floor_ok);

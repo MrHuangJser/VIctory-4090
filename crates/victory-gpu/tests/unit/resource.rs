@@ -2201,3 +2201,16 @@ fn slot_evict_next_backoff_ramps_5s_10s_15s_on_zero_evictions_and_resets() {
     // Forced F7/F8 flush resets immediately.
     assert_eq!(slot_evict_next_backoff(true, false, 0, 2, 50_000), (0, 0));
 }
+
+#[test]
+fn let_go_idle_phase_budget_scales_calm_vs_pressured_vs_forced() {
+    use std::time::Duration;
+    // Calm Green & under line: bounded to 16,384 entries / 4 ms per phase.
+    assert_eq!(let_go_idle_phase_budget(false, false, false), (16_384, Duration::from_millis(4)));
+    // Over line or Yellow/Red zone: uncapped entries, 12 ms across 512-entry chunks.
+    assert_eq!(let_go_idle_phase_budget(false, true, false), (usize::MAX, Duration::from_millis(12)));
+    assert_eq!(let_go_idle_phase_budget(false, false, true), (usize::MAX, Duration::from_millis(12)));
+    assert_eq!(let_go_idle_phase_budget(false, true, true), (usize::MAX, Duration::from_millis(12)));
+    // Forced F7/F8 flush: unbounded.
+    assert_eq!(let_go_idle_phase_budget(true, false, false), (usize::MAX, Duration::MAX));
+}

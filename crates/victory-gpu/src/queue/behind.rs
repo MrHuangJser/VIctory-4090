@@ -121,6 +121,13 @@ pub(super) trait Work: Send {
     fn gpu_has_backlog() -> bool {
         false
     }
+    /// Whether `self` (e.g. a `Signal`) unblocks `other` (e.g. a `Wait` on another
+    /// queue), so the join loop should break right after taking `self` to let the
+    /// other queue launch in parallel.
+    fn wakes_other(&self, _other: &Self) -> bool {
+        false
+    }
+
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -705,6 +712,10 @@ impl<W: Work> Lane<W> {
             }
             let Entry { number, queue, what, mark: theirs } = next;
             let waits = what.ask().is_some() && what.raises();
+            let stop_after = {
+                let state = self.lock();
+                state.items.iter().any(|e| e.queue != entry.queue && what.wakes_other(&e.what))
+            };
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
@@ -712,6 +723,9 @@ impl<W: Work> Lane<W> {
                     if waits {
                         let later = W::mark_later();
                         self.lock().raise(queue, later);
+                    }
+                    if stop_after {
+                        break;
                     }
                 }
                 Err(what) => {
@@ -816,7 +830,7 @@ enum Job {
     /// The queue waits for the fence to reach the value. The line holds a
     /// reference to the fence (the title may release it meanwhile), and drops
     /// it when the wait is passed or the job is thrown away.
-    Wait(crate::fence::FenceRef, u64),
+    Wait(crate::fence::FenceRef, u64, bool),
     /// A part of a submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
@@ -855,7 +869,7 @@ impl Work for Job {
 
     fn ask(&self) -> Option<Ask> {
         match self {
-            Job::Wait(fence, value) => Some(Ask::Wait(fence.clone(), *value)),
+            Job::Wait(fence, value, _) => Some(Ask::Wait(fence.clone(), *value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             _ => None,
@@ -1001,7 +1015,11 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            Ask::Wait(fence, value) => crate::fence::completed(fence.as_this()) >= *value,
+            Ask::Wait(fence, value) => {
+                crate::fence::completed(fence.as_this()) >= *value
+                    || (crate::host::async_compute_enabled()
+                        && crate::host::late_signal_queued(fence.as_this(), *value))
+            }
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -1013,6 +1031,16 @@ impl Work for Job {
 
     fn runs(&self) -> bool {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
+    }
+
+    fn wakes_other(&self, other: &Self) -> bool {
+        if !crate::host::async_compute_enabled() {
+            return false;
+        }
+        matches!(
+            (self, other),
+            (Job::Signal(sf, sv), Job::Wait(wf, wv, _)) if sf.as_this() == wf.as_this() && *sv >= *wv
+        )
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
@@ -1036,7 +1064,7 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            Job::Wait(fence, value) => {
+            Job::Wait(fence, value, _) => {
                 let value = *value;
                 if crate::fence::completed(fence.as_this()) < value
                     && !signals.iter().any(|(f, v)| f.as_this() == fence.as_this() && *v >= value)
@@ -1048,6 +1076,13 @@ impl Work for Job {
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
+                if crate::host::async_compute_enabled() {
+                    let self_compute = hosts().next().is_some_and(|h| h.is_compute);
+                    let next_compute = runs.first().is_some_and(|h| h.is_compute);
+                    if self_compute != next_compute {
+                        return Err(next);
+                    }
+                }
                 if count >= most || lists.1.len() + runs.len() > most_lists {
                     crate::host::JOIN_STOP[5].fetch_add(1, Relaxed);
                     return Err(next);
@@ -1061,7 +1096,7 @@ impl Work for Job {
                 return Err(next);
             }
         }
-        let taken = std::mem::replace(self, Job::Wait(crate::fence::FenceRef::none(), 0));
+        let taken = std::mem::replace(self, Job::Wait(crate::fence::FenceRef::none(), 0, false));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
             Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
             Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
@@ -1104,7 +1139,15 @@ impl Work for Job {
         }
         match self {
             // (A folded one is unfolded, never done.)
-            Job::Wait(..) | Job::Lists(..) | Job::Value(..) => {}
+            Job::Lists(..) | Job::Value(..) => {}
+            Job::Wait(fence, value, waiting_is_compute) => {
+                if !waiting_is_compute
+                    && crate::host::async_compute_enabled()
+                    && crate::fence::completed(fence.as_this()) < value
+                {
+                    crate::host::note_cross_queue_wait(fence.as_this(), value);
+                }
+            }
             Job::Run(_queue, lists, order) => {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(_queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
@@ -1491,7 +1534,14 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
     let always = crate::fence::completed(fence) < value;
-    LANE.push_behind(this as usize, always, Job::Wait(crate::fence::FenceRef::retain(fence), value), || {});
+    // SAFETY: `this` is one of our `super::Queue` objects.
+    let waiting_is_compute = !this.is_null() && unsafe { (*this.cast::<super::Queue>()).kind == 2 };
+    LANE.push_behind(
+        this as usize,
+        always,
+        Job::Wait(crate::fence::FenceRef::retain(fence), value, waiting_is_compute),
+        || {},
+    );
 }
 
 /// A present on queue `this` of `texture`, in the state the lists recorded so

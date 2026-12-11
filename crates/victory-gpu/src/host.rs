@@ -77,6 +77,56 @@ pub(crate) struct Host {
     /// With [`relay_copy`]: the card's copy queue and the list for it, made
     /// once ([`Host::relay_copying`]); `None` inside if they could not be.
     relay_copying: OnceLock<Option<(Prelude, ID3D12CommandQueue)>>,
+    /// Dedicated host `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (`VICTORY_ASYNC_COMPUTE=1`).
+    pub(crate) compute_queue: Option<ID3D12CommandQueue>,
+    /// Fence signalled after each `compute_queue` submission (`VICTORY_ASYNC_COMPUTE=1`).
+    pub(crate) compute_fence: Option<ID3D12Fence>,
+    /// Dedicated `DIRECT -> COMPUTE` handoff fence so `self.fence` stays strictly
+    /// monotonic even when a compute submission has a trailing `card_check` on `DIRECT`.
+    d2c_fence: Option<ID3D12Fence>,
+    d2c_val: std::sync::atomic::AtomicU64,
+    /// Last value signalled on `compute_fence`, behind `self.submitted`.
+    compute_submitted: Mutex<u64>,
+    /// Last `compute_fence` value whose `compute_queue.Signal` has actually been
+    /// submitted to `compute_queue` (on `victory-send` or non-published `submit`).
+    /// `wait_compute_on_direct_for_present` MUST read this (never `compute_submitted`)
+    /// so a Present popped from `SENDS` ahead of a newer compute `Handoff` never
+    /// emits `self.queue.Wait(cf, future_c_val)` and deadlocks `d2c_fence`!
+    compute_sent: std::sync::atomic::AtomicU64,
+    /// In-flight async compute submissions tracked for selective `DIRECT` waits
+    /// (`self.queue.Wait(&compute_fence, v)` only on real texture/buffer overlap).
+    active_compute: Mutex<Vec<ActiveComputeFlight>>,
+    /// Pending `compute_fence` value requested by a cross-queue `Job::Wait` in
+    /// `queue::behind`, consumed by the next `DIRECT` submission.
+    pending_direct_wait_compute: std::sync::atomic::AtomicU64,
+}
+
+/// Resource footprint of an in-flight `compute_queue` submission used to emit
+/// `self.queue.Wait(&compute_fence, fence)` only when a subsequent `DIRECT`
+/// submission genuinely overlaps it.
+struct ActiveComputeFlight {
+    fence: u64,
+    written_textures: Vec<usize>,
+    read_textures: Vec<usize>,
+}
+
+/// Bitmask of legacy `D3D12_RESOURCE_STATES` valid on a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// command list (`UNORDERED_ACCESS | NON_PIXEL_SHADER_RESOURCE | COPY_DEST | COPY_SOURCE`).
+pub(crate) const COMPUTE_STATE_MASK: u32 = 0x8 | 0x40 | 0x400 | 0x800;
+
+/// Clamps a legacy `D3D12_RESOURCE_STATES` bitmask to states legal on a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`0xC0 -> 0x40`, `0x0 -> 0x0`).
+#[inline]
+pub(crate) fn compute_legal_state(state: u32) -> u32 {
+    state & COMPUTE_STATE_MASK
+}
+
+/// Whether real host Async Compute (`D3D12_COMMAND_LIST_TYPE_COMPUTE`,
+/// `VICTORY_ASYNC_COMPUTE=1`) is enabled and backed by a live host compute queue.
+#[inline]
+pub(crate) fn async_compute_enabled() -> bool {
+    crate::asked_for!("VICTORY_ASYNC_COMPUTE")
+        && host().is_some_and(|h| h.compute_queue.is_some() && h.compute_fence.is_some())
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1686,7 +1736,29 @@ fn create() -> anyhow::Result<Host> {
         }
         let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
         let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
-        tracing::info!("host D3D12 device ready");
+        let (compute_queue, compute_fence, d2c_fence) = {
+            let cq = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })
+                .ok();
+            let cf = cq
+                .as_ref()
+                .and_then(|_| device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok());
+            let d2c = cf
+                .as_ref()
+                .and_then(|_| device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok());
+            if cq.is_some() && cf.is_some() && d2c.is_some() {
+                (cq, cf, d2c)
+            } else {
+                (None, None, None)
+            }
+        };
+        tracing::info!(
+            async_compute = compute_queue.is_some() && crate::asked_for!("VICTORY_ASYNC_COMPUTE"),
+            "host D3D12 device ready"
+        );
         crate::upload::reserve_early();
         Ok(Host {
             device,
@@ -1708,6 +1780,14 @@ fn create() -> anyhow::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             relay_copying: OnceLock::new(),
+            compute_queue,
+            compute_fence,
+            d2c_fence,
+            d2c_val: std::sync::atomic::AtomicU64::new(0),
+            compute_submitted: Mutex::new(0),
+            compute_sent: std::sync::atomic::AtomicU64::new(0),
+            active_compute: Mutex::new(Vec::new()),
+            pending_direct_wait_compute: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -1764,6 +1844,9 @@ pub(crate) struct HostList {
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Whether this host list was created as `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+    /// (`VICTORY_ASYNC_COMPUTE=1`).
+    pub(crate) is_compute: bool,
     /// Cached `ID3D12GraphicsCommandList6` for zero-QI `DispatchMesh`.
     list6: Option<ID3D12GraphicsCommandList6>,
     /// Cached `ID3D12GraphicsCommandList7` when D3D12 Enhanced Barriers are supported.
@@ -1920,6 +2003,279 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// (Each with when its allocator was made, for [`allocator_trim`].)
 static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
 
+/// Dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` prelude/epilogue pool for
+/// `VICTORY_ASYNC_COMPUTE=1` (strictly separate from `DIRECT` `PRELUDES`).
+static COMPUTE_PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+/// In-flight compute prelude/epilogue allocators retired once `compute_fence >= c_val`.
+static COMPUTE_PRELUDE_RETIRE: Mutex<Vec<(u64, Vec<Prelude>)>> = Mutex::new(Vec::new());
+/// In-flight `DIRECT -> COMMON` bridge preludes retired once `host.fence >= d_val`.
+static DIRECT_BRIDGE_RETIRE: Mutex<Vec<(u64, Prelude)>> = Mutex::new(Vec::new());
+
+/// Returns whether a title `Signal(fence, >= value)` is already queued on an
+/// in-flight GPU submission in `LINE` (letting `queue::behind::Ask::Wait` turn
+/// cross-queue waits into GPU-side `queue.Wait` without stalling the CPU thread).
+pub(crate) fn late_signal_queued(fence: crate::object::This, value: u64) -> bool {
+    let line = line();
+    line.line.iter().any(|item| matches!(item, Late::Signal(f, v) if f.as_this() == fence && *v >= value))
+}
+
+/// Per-frame Async Compute wait diagnostics (`[direct_subs, waited_fence, waited_tex, waited_present]`).
+static ASYNC_COMPUTE_WAITS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Records a pending GPU-side `direct_queue.Wait(&compute_fence, producer_cf)`
+/// ONLY when the `Late::Run` immediately preceding the matching `Late::Signal`
+/// is an async compute flight (`compute_fence > 0`). Never takes the max over
+/// earlier unrelated compute flights sitting ahead of a Direct producer in `LINE`!
+pub(crate) fn note_cross_queue_wait(fence: crate::object::This, value: u64) {
+    let Some(host) = host() else {
+        return;
+    };
+    let producer_cf = {
+        let line = line();
+        let mut last_cf = 0u64;
+        let mut found = 0u64;
+        for item in &line.line {
+            match item {
+                Late::Run(flight) => {
+                    last_cf = flight.compute_fence;
+                }
+                Late::Signal(f, v) if f.as_this() == fence && *v >= value => {
+                    found = last_cf;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        found
+    };
+    if producer_cf > 0 {
+        host.pending_direct_wait_compute.fetch_max(producer_cf, Ordering::AcqRel);
+    }
+}
+
+impl Host {
+    /// Reclaims completed compute prelude/epilogue and direct bridge allocators.
+    fn reclaim_async_compute_preludes(&self) {
+        if let Some(cf) = self.compute_fence.as_ref() {
+            // SAFETY: plain fence query.
+            let done = unsafe { cf.GetCompletedValue() };
+            let mut retired = COMPUTE_PRELUDE_RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            let mut back = Vec::new();
+            while i < retired.len() {
+                if retired[i].0 <= done {
+                    back.extend(retired.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+            drop(retired);
+            if !back.is_empty() {
+                let mut pool = COMPUTE_PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+                for p in back {
+                    if pool.len() < 64 {
+                        pool.push(p);
+                    }
+                }
+            }
+        }
+        // SAFETY: plain fence query.
+        let d_done = unsafe { self.fence.GetCompletedValue() };
+        let mut d_retired = DIRECT_BRIDGE_RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        let mut d_back = Vec::new();
+        while i < d_retired.len() {
+            if d_retired[i].0 <= d_done {
+                d_back.push(d_retired.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        drop(d_retired);
+        if !d_back.is_empty() {
+            let mut pool = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+            let now = now_ms();
+            for p in d_back {
+                if pool.len() < PRELUDES_KEPT {
+                    pool.push((p, now));
+                } else {
+                    PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn take_compute_prelude(&self) -> Option<Prelude> {
+        if let Some(p) = COMPUTE_PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(p);
+        }
+        // SAFETY: plain D3D12 compute allocator + list creation.
+        unsafe {
+            let allocator: ID3D12CommandAllocator =
+                self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).ok()?;
+            let list: ID3D12GraphicsCommandList =
+                self.device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)
+                    .ok()?;
+            list.Close().ok()?;
+            Some((allocator, list))
+        }
+    }
+
+    /// Records a standalone `COMPUTE` command list emitting `barriers`.
+    fn record_compute_barriers(
+        &self,
+        barriers: &[D3D12_RESOURCE_BARRIER],
+        keep: &mut Vec<Prelude>,
+    ) -> Option<ID3D12CommandList> {
+        if barriers.is_empty() {
+            return None;
+        }
+        let (allocator, list) = self.take_compute_prelude()?;
+        // SAFETY: fresh/completed compute allocator & list; textures kept alive by `runs`.
+        let ok = unsafe {
+            allocator.Reset().is_ok()
+                && list.Reset(&allocator, None).is_ok()
+                && {
+                    crate::barstat::rb(&list, barriers);
+                    list.Close().is_ok()
+                }
+        };
+        if !ok {
+            return None;
+        }
+        let cl = list.cast::<ID3D12CommandList>().ok()?;
+        keep.push((allocator, list));
+        Some(cl)
+    }
+
+    /// Records a standalone `DIRECT` bridge command list transitioning textures
+    /// to `COMMON (0x0)` before `compute_queue` consumes them.
+    fn record_direct_bridge_barriers(
+        &self,
+        barriers: &[D3D12_RESOURCE_BARRIER],
+    ) -> Option<(ID3D12CommandList, Prelude)> {
+        if barriers.is_empty() {
+            return None;
+        }
+        let (allocator, list) = PRELUDES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .map(|(p, _)| p)
+            .or_else(|| self.make_prelude())?;
+        // SAFETY: fresh/completed direct allocator & list; textures kept alive by `runs`.
+        let ok = unsafe {
+            allocator.Reset().is_ok()
+                && list.Reset(&allocator, None).is_ok()
+                && {
+                    crate::barstat::rb(&list, barriers);
+                    list.Close().is_ok()
+                }
+        };
+        if !ok {
+            return None;
+        }
+        let cl = list.cast::<ID3D12CommandList>().ok()?;
+        Some((cl, (allocator, list)))
+    }
+
+    /// Computes the minimum `compute_fence` value a `DIRECT` submission must
+    /// wait on before executing on `self.queue` (`0` = zero conflict -> true overlap!).
+    ///
+    /// Relies on the title's own cross-queue `Job::Wait` (`pending_direct_wait_compute`)
+    /// for buffer dependencies (avoiding false-positive stalls on 64–174 MiB shared
+    /// buffer heaps!) and checks ONLY exact `HostTexture` layout hazards (`ptr`).
+    fn compute_wait_needed(
+        &self,
+        runs: &[&HostList],
+    ) -> u64 {
+        ASYNC_COMPUTE_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        let fence_need = self.pending_direct_wait_compute.swap(0, Ordering::AcqRel);
+        let Some(cf) = self.compute_fence.as_ref() else {
+            return 0;
+        };
+        // SAFETY: plain fence query.
+        let done = unsafe { cf.GetCompletedValue() };
+        let mut need = if fence_need > done { fence_need } else { 0 };
+        if need > 0 {
+            ASYNC_COMPUTE_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        let mut active = self.active_compute.lock().unwrap_or_else(|e| e.into_inner());
+        active.retain(|f| f.fence > done);
+        if active.is_empty() {
+            return need;
+        }
+        // Check exact `HostTexture` layout hazards only (cross-queue `COMMON`
+        // transition cannot race an in-flight compute texture transition).
+        const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x400 | 0x1000;
+        let mut dir_tex: Vec<(usize, bool)> = Vec::new();
+        for run in runs {
+            let states = run.states.lock().unwrap_or_else(|e| e.into_inner());
+            for (&ptr, &(first, last, _)) in states.iter() {
+                let writes = (first & WRITE_STATES) != 0 || (last & WRITE_STATES) != 0;
+                dir_tex.push((ptr, writes));
+            }
+        }
+        let mut tex_waited = false;
+        for f in active.iter() {
+            if f.fence <= need {
+                continue;
+            }
+            for &(ptr, writes) in &dir_tex {
+                if f.written_textures.contains(&ptr) || (writes && f.read_textures.contains(&ptr)) {
+                    need = f.fence;
+                    tex_waited = true;
+                    break;
+                }
+            }
+        }
+        if tex_waited {
+            ASYNC_COMPUTE_WAITS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        if need > done { need } else { 0 }
+    }
+
+    /// Emits a GPU-side `self.queue.Wait(&compute_fence, latest_sent)` before
+    /// Present if any already-submitted async compute flight is still running.
+    /// Reads `compute_sent` (NOT `compute_submitted`) so `victory-send` never
+    /// waits on a future compute `Handoff` still sitting behind this Present in `SENDS`.
+    fn wait_compute_on_direct_for_present(&self) {
+        let (Some(cf), Some(_)) = (self.compute_fence.as_ref(), self.compute_queue.as_ref()) else {
+            return;
+        };
+        let latest = self.compute_sent.load(Ordering::Acquire);
+        if latest == 0 {
+            return;
+        }
+        // SAFETY: plain fence query + GPU-side queue wait.
+        unsafe {
+            if cf.GetCompletedValue() < latest {
+                ASYNC_COMPUTE_WAITS[3].fetch_add(1, Ordering::Relaxed);
+                let _ = self.queue.Wait(cf, latest);
+            }
+        }
+    }
+
+    /// Waits CPU-side for all submitted `compute_queue` work to finish.
+    fn wait_compute_idle(&self) {
+        let Some(cf) = self.compute_fence.as_ref() else {
+            return;
+        };
+        let latest = *self.compute_submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if latest == 0 {
+            return;
+        }
+        // SAFETY: `self.event` is serialized under `self.submitted`.
+        unsafe {
+            if cf.GetCompletedValue() < latest {
+                wait_host_fence(cf, latest, self.event, "compute_idle");
+            }
+        }
+    }
+}
+
 impl Drop for HostList {
     fn drop(&mut self) {
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
@@ -1956,6 +2312,16 @@ fn fresh_open_line(frames: f64) {
         tracing::info!(
             "new host lists for the title's lists left open per frame: {open:.1}, \
              {kept:.1} resets of the title found them so and had nothing to undo, {closed:.2} closed after all"
+        );
+    }
+    let [dir_subs, w_fence, w_tex, w_pres] = [0, 1, 2, 3].map(|i| ASYNC_COMPUTE_WAITS[i].swap(0, Ordering::Relaxed));
+    if dir_subs > 0 {
+        tracing::info!(
+            "async compute direct waits per frame: {:.1} direct subs, {:.1} fence waits, {:.1} tex waits, {:.1} present waits",
+            dir_subs as f64 / frames,
+            w_fence as f64 / frames,
+            w_tex as f64 / frames,
+            w_pres as f64 / frames,
         );
     }
 }
@@ -2103,6 +2469,16 @@ fn allocator_refresh_with(
     force_peak: bool,
     count: &std::sync::atomic::AtomicU64,
 ) -> Option<ID3D12CommandAllocator> {
+    allocator_refresh_typed(allocator, made, force_peak, count, false)
+}
+
+fn allocator_refresh_typed(
+    allocator: &mut ID3D12CommandAllocator,
+    made: &mut u64,
+    force_peak: bool,
+    count: &std::sync::atomic::AtomicU64,
+    is_compute: bool,
+) -> Option<ID3D12CommandAllocator> {
     let now = now_ms();
     if force_peak {
         static PEAK_ENABLED: OnceLock<bool> = OnceLock::new();
@@ -2119,9 +2495,14 @@ fn allocator_refresh_with(
         }
     }
     let host = host()?;
+    let list_type = if is_compute {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    };
     // SAFETY: plain object creation.
     let fresh: windows::core::Result<ID3D12CommandAllocator> =
-        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        unsafe { host.device.CreateCommandAllocator(list_type) };
     match fresh {
         Ok(fresh) => {
             let old = std::mem::replace(allocator, fresh);
@@ -3588,6 +3969,7 @@ static RELAY_IDLE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// `completed`: everything ahead of the first flight it has not run. A
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
+#[cfg_attr(not(test), allow(dead_code))]
 fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
@@ -4491,7 +4873,7 @@ impl Host {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let list = self.make_list_typed(false);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -4502,6 +4884,28 @@ impl Host {
             use crate::copystat::{C, add};
             add(C::HostLists, 1);
             add(C::HostListNs, started.elapsed().as_nanos() as u64);
+        }
+        list
+    }
+
+    /// A new `D3D12_COMMAND_LIST_TYPE_COMPUTE` list, open for recording
+    /// (`VICTORY_ASYNC_COMPUTE=1`).
+    pub(crate) fn new_compute_list(&self) -> Option<HostList> {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let before = private_bytes();
+        let list = self.make_list_typed(true).ok();
+        if list.is_some() {
+            LISTS[0].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            LISTS[2].fetch_add(private_bytes().wrapping_sub(before), Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::HostLists, 1);
+                add(C::HostListNs, started.elapsed().as_nanos() as u64);
+            }
         }
         list
     }
@@ -4538,15 +4942,20 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
+    fn make_list_typed(&self, is_compute: bool) -> windows::core::Result<HostList> {
+        let list_type = if is_compute {
+            D3D12_COMMAND_LIST_TYPE_COMPUTE
+        } else {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        };
         // SAFETY: plain object creation.
         unsafe {
             let allocator: ID3D12CommandAllocator = self
                 .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                .CreateCommandAllocator(list_type)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                list_type,
                 &allocator,
                 None,
             )?;
@@ -4575,7 +4984,12 @@ impl Host {
                 );
             }
             // The list is open and empty: its run is timed from here.
-            let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
+            let meter_kind = if is_compute {
+                crate::cardmeter::Kind::ComputeLists
+            } else {
+                crate::cardmeter::Kind::Lists
+            };
+            let meter = crate::cardmeter::begin(&list, meter_kind).raw();
             #[cfg(feature = "diagnostics")]
             let wbi_list = AtomicU32::new(wbi::alloc_and_begin_list(&list));
             let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
@@ -4586,6 +5000,7 @@ impl Host {
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
+                is_compute,
                 list6,
                 list7,
                 deferred: Mutex::default(),
@@ -5894,10 +6309,16 @@ impl Host {
         let t_cut = prof_go.then(std::time::Instant::now);
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            let res = match (card_steps::cut_for(&runs), cross::cut_for_intra_raw(&runs)) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let mixed_compute = async_compute_enabled()
+                .then(|| {
+                    let first = runs.first()?.is_compute;
+                    runs.iter().position(|r| r.is_compute != first)
+                })
+                .flatten();
+            let res = [card_steps::cut_for(&runs), cross::cut_for_intra_raw(&runs), mixed_compute]
+                .into_iter()
+                .flatten()
+                .min();
             if let Some(t) = t_cut {
                 JOB_GAP_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -5939,6 +6360,7 @@ impl Host {
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
+                compute_fence: sent.compute_fence,
                 lists,
                 order,
                 card: sent.card,
@@ -5998,6 +6420,7 @@ impl Host {
             // Fast path on `victory-send`: `(number, fence)` and its `Late::Run`
             // entry were already reserved under `self.submitted` in exact FIFO
             // order before `SendItem::Present` was pushed onto `SENDS`.
+            self.wait_compute_on_direct_for_present();
             // SAFETY: `list` is closed and owned by the presenter's `ahead` ring;
             // `victory-send` executes all `SENDS` items in strict monotonic fence order.
             let signalled = unsafe {
@@ -6017,6 +6440,7 @@ impl Host {
         *submitted += 1;
         let fence = *submitted;
         let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        self.wait_compute_on_direct_for_present();
         // SAFETY: `list` is a closed command list owned by the presenter's
         // `ahead` ring; `self.fence` is serialized under `self.submitted`.
         let signalled = unsafe {
@@ -6035,6 +6459,7 @@ impl Host {
             items.push(Late::Run(Flight {
                 number,
                 fence,
+                compute_fence: 0,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: None,
@@ -6076,6 +6501,7 @@ impl Host {
             items.push(Late::Run(Flight {
                 number,
                 fence: *target,
+                compute_fence: sent.compute_fence,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
@@ -6156,13 +6582,13 @@ impl Host {
         if let Some(take) = h.take.as_mut() {
             if take.prepared_check.is_none() {
                 take.prepared_check =
-                    self.prepare_card_check(&take.declared, &take.looked, &take.dirty, h.flown);
+                    self.prepare_card_check(&take.declared, &take.looked, &take.dirty, h.flown, h.is_compute);
             }
             if let Some(pending) = take.pending_send_take.take() {
                 take.own = pending.wait();
             }
         }
-        let mut card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
+        let mut card = h.take.take().and_then(|take| self.card_record(take, None, h.flown, h.is_compute));
         let mut cross_cl: Option<ID3D12CommandList> = None;
         if let Some(flight) = prelude_flight {
             cross_cl = flight.finish(
@@ -6203,15 +6629,22 @@ impl Host {
         let coalesce_exec = coalesce_card_exec() && self.enhanced_barriers() && place::narrow_access();
         let mut check_cut: Option<usize> = None;
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            if !h.lists.is_empty() && !coalesce_exec {
-                check_cut = Some(h.lists.len());
-            }
-            h.lists.push(Some(check));
-            #[cfg(feature = "diagnostics")]
-            if wbi_trace_on() {
-                h.list_tags.push("card_check".to_owned());
-                h.list_seqs.push(card.as_ref().map_or(0, |c| c.check_wbi));
-                h.list_ops.push(None);
+            if h.is_compute {
+                // Compute-typed `card_check` runs directly on `compute_queue`
+                // behind `h.compute_lists` before `cq.Signal(cf, h.compute_fence)`,
+                // preserving full `DIRECT`/`COMPUTE` GPU overlap with zero race!
+                h.compute_lists.push(Some(check));
+            } else {
+                if !h.lists.is_empty() && !coalesce_exec {
+                    check_cut = Some(h.lists.len());
+                }
+                h.lists.push(Some(check));
+                #[cfg(feature = "diagnostics")]
+                if wbi_trace_on() {
+                    h.list_tags.push("card_check".to_owned());
+                    h.list_seqs.push(card.as_ref().map_or(0, |c| c.check_wbi));
+                    h.list_ops.push(None);
+                }
             }
         }
         // Splice mid-submission cross-shadow GPU copy lists in descending
@@ -6334,61 +6767,93 @@ impl Host {
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
-            #[cfg(feature = "diagnostics")]
-            let batch_exec = if wbi_trace_on() && !wbi_sync_list() {
-                wbi::before_submit(&self.device, "send_published", h.number, &h.list_tags);
-                wbi::note_exec_batch(h.number, &h.list_seqs, &h.list_tags)
+            if h.is_compute
+                && let (Some(cq), Some(cf), Some(d2c_fence)) = (
+                    self.compute_queue.as_ref(),
+                    self.compute_fence.as_ref(),
+                    self.d2c_fence.as_ref(),
+                )
+            {
+                let pre_end = check_cut.unwrap_or(h.lists.len()).min(h.lists.len());
+                if pre_end > 0 {
+                    self.queue.ExecuteCommandLists(&h.lists[..pre_end]);
+                }
+                let d2c = self.d2c_val.fetch_add(1, Ordering::AcqRel) + 1;
+                let _ = self.queue.Signal(d2c_fence, d2c);
+                let _ = cq.Wait(d2c_fence, d2c);
+                if !h.compute_lists.is_empty() {
+                    cq.ExecuteCommandLists(&h.compute_lists);
+                }
+                let _ = cq.Signal(cf, h.compute_fence);
+                self.compute_sent.fetch_max(h.compute_fence, Ordering::Release);
+                if pre_end < h.lists.len() {
+                    let _ = self.queue.Wait(cf, h.compute_fence);
+                    self.queue.ExecuteCommandLists(&h.lists[pre_end..]);
+                }
+                self.queue.Signal(&self.fence, h.fence)
             } else {
-                0
-            };
-            let mut from = 0;
-            for to in cuts.into_iter().chain([h.lists.len()]) {
-                if from >= to {
-                    continue;
+                let wait_c = h.direct_wait_compute.min(self.compute_sent.load(Ordering::Acquire));
+                if wait_c > 0
+                    && let Some(cf) = self.compute_fence.as_ref()
+                {
+                    let _ = self.queue.Wait(cf, wait_c);
                 }
                 #[cfg(feature = "diagnostics")]
-                if wbi_sync_list() {
-                    let total = h.lists.len();
-                    for i in from..to {
-                        let tag = h.list_tags.get(i).map_or("?", String::as_str);
-                        let lseq = h.list_seqs.get(i).copied().unwrap_or(0);
-                        let ops = h.list_ops.get(i).and_then(|o| o.as_deref());
-                        wbi::before_list(&self.device, "send_published", i, total, tag, &h.list_tags);
-                        let exec_seq = wbi::note_exec(h.number, lseq, tag.to_owned());
-                        self.queue.ExecuteCommandLists(&h.lists[i..i + 1]);
-                        wbi::after_list(
-                            &self.device,
-                            &self.queue,
-                            exec_seq,
-                            "send_published",
-                            i,
-                            total,
-                            tag,
-                            &h.list_tags,
-                            ops,
-                        );
-                    }
+                let batch_exec = if wbi_trace_on() && !wbi_sync_list() {
+                    wbi::before_submit(&self.device, "send_published", h.number, &h.list_tags);
+                    wbi::note_exec_batch(h.number, &h.list_seqs, &h.list_tags)
                 } else {
+                    0
+                };
+                let mut from = 0;
+                for to in cuts.into_iter().chain([h.lists.len()]) {
+                    if from >= to {
+                        continue;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    if wbi_sync_list() {
+                        let total = h.lists.len();
+                        for i in from..to {
+                            let tag = h.list_tags.get(i).map_or("?", String::as_str);
+                            let lseq = h.list_seqs.get(i).copied().unwrap_or(0);
+                            let ops = h.list_ops.get(i).and_then(|o| o.as_deref());
+                            wbi::before_list(&self.device, "send_published", i, total, tag, &h.list_tags);
+                            let exec_seq = wbi::note_exec(h.number, lseq, tag.to_owned());
+                            self.queue.ExecuteCommandLists(&h.lists[i..i + 1]);
+                            wbi::after_list(
+                                &self.device,
+                                &self.queue,
+                                exec_seq,
+                                "send_published",
+                                i,
+                                total,
+                                tag,
+                                &h.list_tags,
+                                ops,
+                            );
+                        }
+                    } else {
+                        self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
                     self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                    from = to;
                 }
-                #[cfg(not(feature = "diagnostics"))]
-                self.queue.ExecuteCommandLists(&h.lists[from..to]);
-                from = to;
+                #[cfg(feature = "diagnostics")]
+                if wbi_trace_on() && !wbi_sync_list() {
+                    wbi::after_submit(
+                        &self.device,
+                        &self.queue,
+                        batch_exec,
+                        "send_published",
+                        h.number,
+                        &h.list_tags,
+                        &h.list_seqs,
+                        &h.list_ops,
+                    );
+                }
+                self.queue.Signal(&self.fence, h.fence)
             }
-            #[cfg(feature = "diagnostics")]
-            if wbi_trace_on() && !wbi_sync_list() {
-                wbi::after_submit(
-                    &self.device,
-                    &self.queue,
-                    batch_exec,
-                    "send_published",
-                    h.number,
-                    &h.list_tags,
-                    &h.list_seqs,
-                    &h.list_ops,
-                );
-            }
-            self.queue.Signal(&self.fence, h.fence)
         };
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp, false);
@@ -6474,6 +6939,7 @@ impl Host {
                         Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
                     }
                 }
+                self.wait_compute_idle();
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -7132,40 +7598,187 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         wbi::probe(&self.device, "submit_after_refresh_front");
         next("submit: the lists' steps");
+        let guest_start = usize::from(own.is_some());
+        let guest_runs = &runs[guest_start..];
+        let is_compute_sub = async_compute_enabled()
+            && !guest_runs.is_empty()
+            && guest_runs.iter().all(|r| r.is_compute);
+        let mut compute_lists: Vec<Option<ID3D12CommandList>> = Vec::new();
+        let mut compute_pre_keep: Vec<Prelude> = Vec::new();
+        let mut compute_bridge_prelude: Option<Prelude> = None;
+        let mut compute_written_tex: Vec<usize> = Vec::new();
+        let mut compute_read_tex: Vec<usize> = Vec::new();
         let mut prelude_jobs: Vec<(usize, usize, PreludePlan)> = Vec::new();
-        for (n, list) in runs.iter().enumerate() {
-            let own_bits = own.as_ref().and_then(|own| own.bits_for(list));
-            list.run_deferred(&mut batch, &air, |i| {
-                own_bits
-                    .and_then(|bits| bits.get(i / 64))
-                    .is_some_and(|&w| (w >> (i % 64)) & 1 != 0)
-            });
-            firsts.push(lists.len());
-            // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
-            let uploads = list.prelude_uploads(&mut batch);
-            if let Some(plan) = list.plan_prelude(uploads) {
-                let slot = lists.len();
-                lists.push(None);
+        if is_compute_sub {
+            self.reclaim_async_compute_preludes();
+            // If `own` (`card_steps`) is attached, run it on `DIRECT` before `d2c_fence`.
+            if let Some(own_list) = own.as_ref().map(|o| o.list()) {
+                own_list.run_deferred(&mut batch, &air, |_| false);
+                firsts.push(lists.len());
+                let uploads = own_list.prelude_uploads(&mut batch);
+                if let Some(plan) = own_list.plan_prelude(uploads) {
+                    let slot = lists.len();
+                    lists.push(None);
+                    #[cfg(feature = "diagnostics")]
+                    if wbi_trace_on() {
+                        let wl = own_list.wbi_list.load(Ordering::Acquire);
+                        list_tags.push(format!("prelude(L{wl},own=true)"));
+                        list_seqs.push(0);
+                        list_ops.push(None);
+                    }
+                    prelude_jobs.push((slot, 0, plan));
+                }
+                lists.push(own_list.list.cast().ok());
+                #[cfg(feature = "diagnostics")]
+                if wbi_trace_on() {
+                    let wl = own_list.wbi_list.load(Ordering::Acquire);
+                    let np = own_list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).len();
+                    list_tags.push(format!("title(L{wl},own=true,pipes={np})"));
+                    list_seqs.push(wl);
+                    let ops = wbi_sync_on().then(|| own_list.wbi_ops.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                    list_ops.push(ops);
+                }
+            }
+            let mut bridge_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+            let mut bridge_seen: Vec<usize> = Vec::new();
+            let mut compute_tex_state: std::collections::HashMap<
+                usize,
+                (u32, std::sync::Arc<crate::resource::HostTexture>),
+            > = std::collections::HashMap::new();
+            for (rel_idx, list) in guest_runs.iter().enumerate() {
+                let n = guest_start + rel_idx;
+                let own_bits = own.as_ref().and_then(|own| own.bits_for(list));
+                list.run_deferred(&mut batch, &air, |i| {
+                    own_bits
+                        .and_then(|bits| bits.get(i / 64))
+                        .is_some_and(|&w| (w >> (i % 64)) & 1 != 0)
+                });
+                firsts.push(lists.len());
+                // Record any texture prelude uploads or depth-twin syncs on `DIRECT`
+                // before `d2c_fence` so compute never reads un-uploaded textures or
+                // stale depth twins (and `u.twin.behind` propagates cleanly).
+                let uploads = list.prelude_uploads(&mut batch);
+                if (!uploads.is_empty() || list.has_twins.load(Ordering::Relaxed))
+                    && let Some(plan) = list.plan_prelude(uploads)
+                {
+                    // `plan_prelude` transitions textures to `first` and pre-stores
+                    // `last` assuming `list` runs directly on `DIRECT`; restore
+                    // `first` so `bridge_barriers` transitions the exact post-prelude
+                    // GPU state (`first -> COMMON`) before `d2c_fence`.
+                    let states = list.states.lock().unwrap_or_else(|e| e.into_inner());
+                    for (&ptr, &(raw_first, _, ref copy)) in states.iter() {
+                        copy.state.store(raw_first, Ordering::Relaxed);
+                        bridge_seen.retain(|&p| p != ptr);
+                    }
+                    drop(states);
+                    let slot = lists.len();
+                    lists.push(None);
+                    #[cfg(feature = "diagnostics")]
+                    if wbi_trace_on() {
+                        let wl = list.wbi_list.load(Ordering::Acquire);
+                        list_tags.push(format!("compute_pre_direct(L{wl})"));
+                        list_seqs.push(0);
+                        list_ops.push(None);
+                    }
+                    prelude_jobs.push((slot, n, plan));
+                }
+                let mut pre_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                {
+                    let states = list.states.lock().unwrap_or_else(|e| e.into_inner());
+                    for (&ptr, &(raw_first, raw_last, ref copy)) in states.iter() {
+                        let first = compute_legal_state(raw_first);
+                        let last = compute_legal_state(raw_last);
+                        if !compute_read_tex.contains(&ptr) {
+                            compute_read_tex.push(ptr);
+                        }
+                        if ((first | last) & (0x8 | 0x400)) != 0 && !compute_written_tex.contains(&ptr) {
+                            compute_written_tex.push(ptr);
+                        }
+                        if !bridge_seen.contains(&ptr) {
+                            bridge_seen.push(ptr);
+                            let real = copy.state.swap(0, Ordering::AcqRel);
+                            if real != 0 {
+                                bridge_barriers.push(transition(
+                                    &copy.texture,
+                                    D3D12_RESOURCE_STATES(real as i32),
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                ));
+                            }
+                        }
+                        let cur = compute_tex_state.get(&ptr).map_or(0u32, |&(s, _)| s);
+                        if cur != first {
+                            pre_barriers.push(transition(
+                                &copy.texture,
+                                D3D12_RESOURCE_STATES(cur as i32),
+                                D3D12_RESOURCE_STATES(first as i32),
+                            ));
+                        }
+                        compute_tex_state.insert(ptr, (last, copy.clone()));
+                    }
+                }
+                if let Some(cl) = self.record_compute_barriers(&pre_barriers, &mut compute_pre_keep) {
+                    compute_lists.push(Some(cl));
+                }
+                compute_lists.push(list.list.cast().ok());
+            }
+            if let Some((cl, prel)) = self.record_direct_bridge_barriers(&bridge_barriers) {
+                lists.push(Some(cl));
+                #[cfg(feature = "diagnostics")]
+                if wbi_trace_on() {
+                    list_tags.push("compute_bridge_direct".to_owned());
+                    list_seqs.push(0);
+                    list_ops.push(None);
+                }
+                compute_bridge_prelude = Some(prel);
+            }
+            let mut epi_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+            for (_, (end_state, copy)) in compute_tex_state {
+                if end_state != 0 {
+                    epi_barriers.push(transition(
+                        &copy.texture,
+                        D3D12_RESOURCE_STATES(end_state as i32),
+                        D3D12_RESOURCE_STATE_COMMON,
+                    ));
+                }
+            }
+            if let Some(cl) = self.record_compute_barriers(&epi_barriers, &mut compute_pre_keep) {
+                compute_lists.push(Some(cl));
+            }
+        } else {
+            for (n, list) in runs.iter().enumerate() {
+                let own_bits = own.as_ref().and_then(|own| own.bits_for(list));
+                list.run_deferred(&mut batch, &air, |i| {
+                    own_bits
+                        .and_then(|bits| bits.get(i / 64))
+                        .is_some_and(|&w| (w >> (i % 64)) & 1 != 0)
+                });
+                firsts.push(lists.len());
+                // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
+                let uploads = list.prelude_uploads(&mut batch);
+                if let Some(plan) = list.plan_prelude(uploads) {
+                    let slot = lists.len();
+                    lists.push(None);
+                    #[cfg(feature = "diagnostics")]
+                    if wbi_trace_on() {
+                        let wl = list.wbi_list.load(Ordering::Acquire);
+                        let is_own = own.is_some() && n == 0;
+                        list_tags.push(format!("prelude(L{wl},own={is_own})"));
+                        list_seqs.push(0);
+                        list_ops.push(None);
+                    }
+                    prelude_jobs.push((slot, n, plan));
+                }
+                lists.push(list.list.cast().ok());
                 #[cfg(feature = "diagnostics")]
                 if wbi_trace_on() {
                     let wl = list.wbi_list.load(Ordering::Acquire);
                     let is_own = own.is_some() && n == 0;
-                    list_tags.push(format!("prelude(L{wl},own={is_own})"));
-                    list_seqs.push(0);
-                    list_ops.push(None);
+                    let np = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).len();
+                    list_tags.push(format!("title(L{wl},own={is_own},pipes={np})"));
+                    list_seqs.push(wl);
+                    let ops = wbi_sync_on().then(|| list.wbi_ops.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                    list_ops.push(ops);
                 }
-                prelude_jobs.push((slot, n, plan));
-            }
-            lists.push(list.list.cast().ok());
-            #[cfg(feature = "diagnostics")]
-            if wbi_trace_on() {
-                let wl = list.wbi_list.load(Ordering::Acquire);
-                let is_own = own.is_some() && n == 0;
-                let np = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).len();
-                list_tags.push(format!("title(L{wl},own={is_own},pipes={np})"));
-                list_seqs.push(wl);
-                let ops = wbi_sync_on().then(|| list.wbi_ops.lock().unwrap_or_else(|e| e.into_inner()).clone());
-                list_ops.push(ops);
             }
         }
         // When `publish` is true (`VICTORY_SUBMIT_SPLIT=1`), hand planned
@@ -7324,10 +7937,11 @@ impl Host {
                     None,
                     true,
                     Some(&mut batch.placed),
+                    is_compute_sub,
                 ),
             )
         } else {
-            (self.card_before(&declared, &picked, flown), None)
+            (self.card_before(&declared, &picked, flown, is_compute_sub), None)
         };
         if let Some(t) = t_ctake {
             SUBMIT_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -7352,15 +7966,19 @@ impl Host {
         let coalesce_exec = coalesce_card_exec() && self.enhanced_barriers() && place::narrow_access();
         let mut check_cut: Option<usize> = None;
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            if !lists.is_empty() && !coalesce_exec {
-                check_cut = Some(lists.len());
-            }
-            lists.push(Some(check));
-            #[cfg(feature = "diagnostics")]
-            if wbi_trace_on() {
-                list_tags.push("card_check".to_owned());
-                list_seqs.push(card.as_ref().map_or(0, |c| c.check_wbi));
-                list_ops.push(None);
+            if is_compute_sub {
+                compute_lists.push(Some(check));
+            } else {
+                if !lists.is_empty() && !coalesce_exec {
+                    check_cut = Some(lists.len());
+                }
+                lists.push(Some(check));
+                #[cfg(feature = "diagnostics")]
+                if wbi_trace_on() {
+                    list_tags.push("card_check".to_owned());
+                    list_seqs.push(card.as_ref().map_or(0, |c| c.check_wbi));
+                    list_ops.push(None);
+                }
             }
         }
         let t_xprep = prof_sub.then(std::time::Instant::now);
@@ -7460,11 +8078,39 @@ impl Host {
             SUBMIT_PROF[7].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         split.part(4);
+        let (compute_fence_val, direct_wait_compute) = if is_compute_sub {
+            let mut cs = self.compute_submitted.lock().unwrap_or_else(|e| e.into_inner());
+            *cs += 1;
+            let cf_val = *cs;
+            drop(cs);
+            self.active_compute.lock().unwrap_or_else(|e| e.into_inner()).push(ActiveComputeFlight {
+                fence: cf_val,
+                written_textures: compute_written_tex,
+                read_textures: compute_read_tex,
+            });
+            if !compute_pre_keep.is_empty() {
+                COMPUTE_PRELUDE_RETIRE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((cf_val, compute_pre_keep));
+            }
+            (cf_val, 0u64)
+        } else if async_compute_enabled() {
+            (0u64, self.compute_wait_needed(runs))
+        } else {
+            (0u64, 0u64)
+        };
         if publish {
             let t_pub = prof_sub.then(std::time::Instant::now);
             // Its fence value now, under the lock: what is sent later, by
             // any thread, signals a higher one.
             *submitted += 1;
+            if let Some(prel) = compute_bridge_prelude.take() {
+                DIRECT_BRIDGE_RETIRE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((*submitted, prel));
+            }
             let back = crate::picked::with(declared, &picked.written);
             let mut back_copy_ranges = Vec::new();
             let mut texture_back_ranges = Vec::new();
@@ -7489,6 +8135,10 @@ impl Host {
             let handoff = Handoff {
                 number: this_submission,
                 fence: *submitted,
+                is_compute: is_compute_sub,
+                compute_fence: compute_fence_val,
+                direct_wait_compute,
+                compute_lists,
                 lists,
                 firsts,
                 parts,
@@ -7512,6 +8162,7 @@ impl Host {
             };
             let sent = Sent {
                 number: this_submission,
+                compute_fence: compute_fence_val,
                 card: None,
                 back,
                 own,
@@ -7569,6 +8220,12 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
+            if let Some(prel) = compute_bridge_prelude.take() {
+                DIRECT_BRIDGE_RETIRE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((*submitted, prel));
+            }
             let mut cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             if let Some(c) = check_cut
                 && c > 0
@@ -7580,61 +8237,93 @@ impl Host {
             cuts.dedup();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
-                #[cfg(feature = "diagnostics")]
-                let batch_exec = if wbi_trace_on() && !wbi_sync_list() {
-                    wbi::before_submit(&self.device, "submit", this_submission, &list_tags);
-                    wbi::note_exec_batch(this_submission, &list_seqs, &list_tags)
+                if is_compute_sub
+                    && let (Some(cq), Some(cf), Some(d2c_fence)) = (
+                        self.compute_queue.as_ref(),
+                        self.compute_fence.as_ref(),
+                        self.d2c_fence.as_ref(),
+                    )
+                {
+                    let pre_end = check_cut.unwrap_or(lists.len()).min(lists.len());
+                    if pre_end > 0 {
+                        self.queue.ExecuteCommandLists(&lists[..pre_end]);
+                    }
+                    let d2c = self.d2c_val.fetch_add(1, Ordering::AcqRel) + 1;
+                    let _ = self.queue.Signal(d2c_fence, d2c);
+                    let _ = cq.Wait(d2c_fence, d2c);
+                    if !compute_lists.is_empty() {
+                        cq.ExecuteCommandLists(&compute_lists);
+                    }
+                    let _ = cq.Signal(cf, compute_fence_val);
+                    self.compute_sent.fetch_max(compute_fence_val, Ordering::Release);
+                    if pre_end < lists.len() {
+                        let _ = self.queue.Wait(cf, compute_fence_val);
+                        self.queue.ExecuteCommandLists(&lists[pre_end..]);
+                    }
+                    self.queue.Signal(&self.fence, *submitted)
                 } else {
-                    0
-                };
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    if from >= to {
-                        continue;
+                    let wait_c = direct_wait_compute.min(self.compute_sent.load(Ordering::Acquire));
+                    if wait_c > 0
+                        && let Some(cf) = self.compute_fence.as_ref()
+                    {
+                        let _ = self.queue.Wait(cf, wait_c);
                     }
                     #[cfg(feature = "diagnostics")]
-                    if wbi_sync_list() {
-                        let total = lists.len();
-                        for i in from..to {
-                            let tag = list_tags.get(i).map_or("?", String::as_str);
-                            let lseq = list_seqs.get(i).copied().unwrap_or(0);
-                            let ops = list_ops.get(i).and_then(|o| o.as_deref());
-                            wbi::before_list(&self.device, "submit", i, total, tag, &list_tags);
-                            let exec_seq = wbi::note_exec(this_submission, lseq, tag.to_owned());
-                            self.queue.ExecuteCommandLists(&lists[i..i + 1]);
-                            wbi::after_list(
-                                &self.device,
-                                &self.queue,
-                                exec_seq,
-                                "submit",
-                                i,
-                                total,
-                                tag,
-                                &list_tags,
-                                ops,
-                            );
-                        }
+                    let batch_exec = if wbi_trace_on() && !wbi_sync_list() {
+                        wbi::before_submit(&self.device, "submit", this_submission, &list_tags);
+                        wbi::note_exec_batch(this_submission, &list_seqs, &list_tags)
                     } else {
+                        0
+                    };
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        if from >= to {
+                            continue;
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        if wbi_sync_list() {
+                            let total = lists.len();
+                            for i in from..to {
+                                let tag = list_tags.get(i).map_or("?", String::as_str);
+                                let lseq = list_seqs.get(i).copied().unwrap_or(0);
+                                let ops = list_ops.get(i).and_then(|o| o.as_deref());
+                                wbi::before_list(&self.device, "submit", i, total, tag, &list_tags);
+                                let exec_seq = wbi::note_exec(this_submission, lseq, tag.to_owned());
+                                self.queue.ExecuteCommandLists(&lists[i..i + 1]);
+                                wbi::after_list(
+                                    &self.device,
+                                    &self.queue,
+                                    exec_seq,
+                                    "submit",
+                                    i,
+                                    total,
+                                    tag,
+                                    &list_tags,
+                                    ops,
+                                );
+                            }
+                        } else {
+                            self.queue.ExecuteCommandLists(&lists[from..to]);
+                        }
+                        #[cfg(not(feature = "diagnostics"))]
                         self.queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
                     }
-                    #[cfg(not(feature = "diagnostics"))]
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                    #[cfg(feature = "diagnostics")]
+                    if wbi_trace_on() && !wbi_sync_list() {
+                        wbi::after_submit(
+                            &self.device,
+                            &self.queue,
+                            batch_exec,
+                            "submit",
+                            this_submission,
+                            &list_tags,
+                            &list_seqs,
+                            &list_ops,
+                        );
+                    }
+                    self.queue.Signal(&self.fence, *submitted)
                 }
-                #[cfg(feature = "diagnostics")]
-                if wbi_trace_on() && !wbi_sync_list() {
-                    wbi::after_submit(
-                        &self.device,
-                        &self.queue,
-                        batch_exec,
-                        "submit",
-                        this_submission,
-                        &list_tags,
-                        &list_seqs,
-                        &list_ops,
-                    );
-                }
-                self.queue.Signal(&self.fence, *submitted)
             };
             #[cfg(feature = "diagnostics")]
             wbi::probe_detail(&self.device, "submit_after_signal", || format!("S{this_submission}"));
@@ -7669,6 +8358,7 @@ impl Host {
             crate::copystat::submission_ends(lock);
             let sent = Sent {
                 number: this_submission,
+                compute_fence: compute_fence_val,
                 card,
                 back,
                 own,
@@ -7684,6 +8374,55 @@ impl Host {
             batch.give_back();
             working(was_working);
             return Some((submitted, sent));
+        }
+        // Synchronous (`!late`) async-compute submission path.
+        if is_compute_sub
+            && let (Some(cq), Some(cf), Some(d2c_fence)) = (
+                self.compute_queue.as_ref(),
+                self.compute_fence.as_ref(),
+                self.d2c_fence.as_ref(),
+            )
+        {
+            *submitted += 1;
+            if let Some(prel) = compute_bridge_prelude.take() {
+                DIRECT_BRIDGE_RETIRE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((*submitted, prel));
+            }
+            let pre_end = check_cut.unwrap_or(lists.len()).min(lists.len());
+            // SAFETY: closed lists; fences and event are serialized under `submitted`.
+            unsafe {
+                if pre_end > 0 {
+                    self.queue.ExecuteCommandLists(&lists[..pre_end]);
+                }
+                let d2c = self.d2c_val.fetch_add(1, Ordering::AcqRel) + 1;
+                let _ = self.queue.Signal(d2c_fence, d2c);
+                let _ = cq.Wait(d2c_fence, d2c);
+                if !compute_lists.is_empty() {
+                    cq.ExecuteCommandLists(&compute_lists);
+                }
+                let _ = cq.Signal(cf, compute_fence_val);
+                self.compute_sent.fetch_max(compute_fence_val, Ordering::Release);
+                if pre_end < lists.len() {
+                    let _ = self.queue.Wait(cf, compute_fence_val);
+                    self.queue.ExecuteCommandLists(&lists[pre_end..]);
+                }
+                let _ = self.queue.Signal(&self.fence, *submitted);
+                wait_host_fence(cf, compute_fence_val, self.event, "sync_compute");
+                wait_host_fence(&self.fence, *submitted, self.event, "sync_compute_direct");
+            }
+            self.card_sent();
+            batch.give_back();
+            working(was_working);
+            submitting(0, 0);
+            return None;
+        }
+        if direct_wait_compute > 0
+            && let Some(cf) = self.compute_fence.as_ref()
+        {
+            // SAFETY: GPU-side queue wait before synchronous direct execution.
+            let _ = unsafe { self.queue.Wait(cf, direct_wait_compute) };
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -8079,6 +8818,16 @@ impl Host {
     pub(crate) fn timestamp_frequency(&self) -> u64 {
         // SAFETY: a plain query.
         unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(0)
+    }
+
+    /// Ticks a second of the host `COMPUTE` queue's timestamps; 0 if unavailable
+    /// (`crate::cardmeter`).
+    pub(crate) fn compute_timestamp_frequency(&self) -> u64 {
+        let Some(cq) = self.compute_queue.as_ref() else {
+            return 0;
+        };
+        // SAFETY: a plain query.
+        unsafe { cq.GetTimestampFrequency() }.unwrap_or(0)
     }
 
     /// Moves the debug layer's messages into our log; returns the first

@@ -217,6 +217,22 @@ pub(crate) const BUF_SYNC_WRITERS: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
         | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
 );
 
+/// Compute-queue-safe equivalents of [`BUF_SYNC_ALL`] and [`BUF_SYNC_WRITERS`]
+/// (strips `ALL_SHADING` and `INDEX_INPUT`, which are illegal on
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE`).
+pub(crate) const BUF_SYNC_COMPUTE_ALL: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        | D3D12_BARRIER_SYNC_COPY.0
+        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0,
+);
+pub(crate) const BUF_SYNC_COMPUTE_WRITERS: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        | D3D12_BARRIER_SYNC_COPY.0
+        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
+);
+
 /// Whether the host D3D12 device supports Enhanced Barriers (`Options12`).
 pub(crate) fn enhanced_barriers(host: &Host) -> bool {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
@@ -558,8 +574,16 @@ impl HostList {
         // `ACCESS_COMMON` for the multi-use buffer side (combining multiple
         // write bits on a single `D3D12_BUFFER_BARRIER` is invalid per D3D12).
         let exact_acc = narrow_access();
-        let pre_sync = if exact_acc { BUF_SYNC_ALL } else { D3D12_BARRIER_SYNC_ALL };
-        let pre_src_sync = if exact_acc { BUF_SYNC_WRITERS } else { D3D12_BARRIER_SYNC_ALL };
+        let pre_sync = if exact_acc {
+            if self.is_compute { BUF_SYNC_COMPUTE_ALL } else { BUF_SYNC_ALL }
+        } else {
+            D3D12_BARRIER_SYNC_ALL
+        };
+        let pre_src_sync = if exact_acc {
+            if self.is_compute { BUF_SYNC_COMPUTE_WRITERS } else { BUF_SYNC_WRITERS }
+        } else {
+            D3D12_BARRIER_SYNC_ALL
+        };
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
         if narrow {
@@ -779,16 +803,23 @@ impl HostList {
             if let Some((unused_buf, unused_cap)) = unused {
                 self.deferred().retired_uavs.push((unused_buf, unused_cap));
             }
+            let cbv_read_state = if self.is_compute {
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    | D3D12_RESOURCE_STATE_COPY_SOURCE
+            } else {
+                D3D12_RESOURCE_STATE_GENERIC_READ
+            };
             if let Some((old_buf, old_cap, _, old_legacy)) = old {
                 if old_legacy {
                     // SAFETY: `self.list` is open and `old_buf` was left in
-                    // `GENERIC_READ` by legacy transitions in this recording.
+                    // `cbv_read_state` by legacy transitions in this recording.
                     unsafe {
                         crate::barstat::rb(
                             &self.list,
                             &[transition(
                                 &old_buf,
-                                D3D12_RESOURCE_STATE_GENERIC_READ,
+                                cbv_read_state,
                                 D3D12_RESOURCE_STATE_COMMON,
                             )],
                         );
@@ -798,6 +829,18 @@ impl HostList {
             }
         }
         let (cbv_buf, at, was_used) = cbv_slot?;
+        let cbv_shading = if self.is_compute {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+        } else {
+            D3D12_BARRIER_SYNC_ALL_SHADING
+        };
+        let cbv_read_state = if self.is_compute {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_COPY_SOURCE
+        } else {
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        };
         // SAFETY: `self.list` is open; `cbv_buf` is kept alive in `Deferred`
         // until reset, `from` is a live host copy covering `[src, end)`, and
         // `at..at + len` fits in `cbv_buf`.
@@ -806,7 +849,7 @@ impl HostList {
                 let mut pre = Vec::with_capacity(2);
                 pre.push(buf_barrier(
                     &from.buffer,
-                    D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                    cbv_shading | D3D12_BARRIER_SYNC_COPY,
                     D3D12_BARRIER_SYNC_COPY,
                     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
                     D3D12_BARRIER_ACCESS_COPY_SOURCE,
@@ -814,7 +857,7 @@ impl HostList {
                 if was_used {
                     pre.push(buf_barrier(
                         &cbv_buf,
-                        D3D12_BARRIER_SYNC_ALL_SHADING,
+                        cbv_shading,
                         D3D12_BARRIER_SYNC_COPY,
                         D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
                         D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -826,7 +869,7 @@ impl HostList {
                     if was_used {
                         crate::barstat::rb(&self.list, &[transition(
                             &cbv_buf,
-                            D3D12_RESOURCE_STATE_GENERIC_READ,
+                            cbv_read_state,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )]);
                     }
@@ -838,14 +881,14 @@ impl HostList {
                         buf_barrier(
                             &cbv_buf,
                             D3D12_BARRIER_SYNC_COPY,
-                            D3D12_BARRIER_SYNC_ALL_SHADING,
+                            cbv_shading,
                             D3D12_BARRIER_ACCESS_COPY_DEST,
                             D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
                         ),
                         buf_barrier(
                             &from.buffer,
                             D3D12_BARRIER_SYNC_COPY,
-                            D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                            cbv_shading | D3D12_BARRIER_SYNC_COPY,
                             D3D12_BARRIER_ACCESS_COPY_SOURCE,
                             D3D12_BARRIER_ACCESS_COMMON,
                         ),
@@ -856,7 +899,7 @@ impl HostList {
                     crate::barstat::rb(&self.list, &[transition(
                         &cbv_buf,
                         D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        cbv_read_state,
                     )]);
                     if let Some((_, _, _, legacy)) = self.deferred().placed_cbv.as_mut() {
                         *legacy = true;
@@ -866,7 +909,7 @@ impl HostList {
                 if was_used {
                     crate::barstat::rb(&self.list, &[transition(
                         &cbv_buf,
-                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        cbv_read_state,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
                 }
@@ -875,7 +918,7 @@ impl HostList {
                 crate::barstat::rb(&self.list, &[transition(
                     &cbv_buf,
                     D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    cbv_read_state,
                 )]);
             }
             let gpu = cbv_buf.GetGPUVirtualAddress() + at;
@@ -895,7 +938,11 @@ impl HostList {
         STATS[3].fetch_add(1, Ordering::Relaxed);
         let narrow = narrow_place() && enhanced_barriers(host);
         let exact_acc = narrow_access();
-        let src_sync = if exact_acc { BUF_SYNC_WRITERS } else { D3D12_BARRIER_SYNC_ALL };
+        let src_sync = if exact_acc {
+            if self.is_compute { BUF_SYNC_COMPUTE_WRITERS } else { BUF_SYNC_WRITERS }
+        } else {
+            D3D12_BARRIER_SYNC_ALL
+        };
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
             if narrow {

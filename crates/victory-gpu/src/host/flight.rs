@@ -36,6 +36,8 @@ pub(super) type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, u
 pub(super) struct Sent {
     /// Its number among the submissions started.
     pub(super) number: u64,
+    /// Compute-queue fence value signalled behind async compute work (`0` when direct-only).
+    pub(super) compute_fence: u64,
     pub(super) card: Option<CardPlan>,
     pub(super) back: Vec<Declared>,
     /// What was taken off it to be done on the card.
@@ -800,6 +802,17 @@ pub(super) struct Handoff {
     /// Its number among the submissions started, and its fence value.
     pub(super) number: u64,
     pub(super) fence: u64,
+    /// True when this submission runs its guest command lists on the dedicated
+    /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (`VICTORY_ASYNC_COMPUTE=1`).
+    pub(super) is_compute: bool,
+    /// Compute-queue fence value signalled after `compute_lists` (`0` when direct-only).
+    pub(super) compute_fence: u64,
+    /// Compute-queue fence value `host.queue` must `Wait()` on before running
+    /// this Direct handoff (`0` when no in-flight compute overlap exists).
+    pub(super) direct_wait_compute: u64,
+    /// Compute-queue command lists executed on `host.compute_queue` after
+    /// `host.queue.Signal(&host.fence, h.fence)` -> `compute_queue.Wait`.
+    pub(super) compute_lists: Vec<Option<ID3D12CommandList>>,
     pub(super) lists: Vec<Option<ID3D12CommandList>>,
     /// Where each run's lists begin in `lists`, and the runs at which
     /// another part begins.
@@ -978,6 +991,7 @@ pub(crate) fn publish_present(run: impl FnOnce() + Send + 'static) {
         items.push(Late::Run(Flight {
             number,
             fence,
+            compute_fence: 0,
             lists: Vec::new(),
             order: Vec::new(),
             card: None,
@@ -1230,6 +1244,8 @@ pub(super) struct Flight {
     pub(super) number: u64,
     /// The value signalled on the host's fence behind it.
     pub(super) fence: u64,
+    /// The value signalled on `host.compute_fence` behind it (`0` when direct-only).
+    pub(super) compute_fence: u64,
     pub(super) lists: Vec<crate::list::Detached>,
     pub(super) order: Vec<usize>,
     pub(super) card: Option<CardPlan>,
@@ -2558,20 +2574,33 @@ pub(super) fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<u64>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some(flight.fence),
-                        _ => None,
-                    })
-                    .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
+                let completed_compute = host
+                    .compute_fence
+                    .as_ref()
+                    // SAFETY: a plain query on the host's compute fence.
+                    .map(|cf| unsafe { cf.GetCompletedValue() })
+                    .unwrap_or(u64::MAX);
+                let mut n = line.line.len();
+                let mut wait_on: Option<(bool, u64)> = None;
+                for (i, item) in line.line.iter().enumerate() {
+                    if let Late::Run(flight) = item {
+                        if flight.fence > completed {
+                            n = i;
+                            wait_on = Some((false, flight.fence));
+                            break;
+                        }
+                        if flight.compute_fence > 0 && flight.compute_fence > completed_compute {
+                            n = i;
+                            wait_on = Some((true, flight.compute_fence));
+                            break;
+                        }
+                    }
+                }
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or(0));
+                    break Err(wait_on.unwrap_or((false, 0)));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -2591,12 +2620,19 @@ pub(super) fn relay_worker() {
         };
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
-            Err(target) => {
+            Err((is_compute, target)) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                // SAFETY: the host's fence and this thread's event.
-                unsafe { wait_host_fence(&host.fence, target, event, "relay") };
+                if is_compute
+                    && let Some(cf) = host.compute_fence.as_ref()
+                {
+                    // SAFETY: the host's compute fence and this thread's event.
+                    unsafe { wait_host_fence(cf, target, event, "relay-compute") };
+                } else {
+                    // SAFETY: the host's fence and this thread's event.
+                    unsafe { wait_host_fence(&host.fence, target, event, "relay") };
+                }
                 let fence_us = waiting.elapsed().as_micros() as u64;
                 RELAY_STATS[2].fetch_add(fence_us, Ordering::Relaxed);
                 if fence_us >= 5_000 && relay_timing() {

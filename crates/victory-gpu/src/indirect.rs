@@ -514,10 +514,33 @@ fn clamp_into(
     } else {
         1
     };
-    let (unsynced_sources, source_sync_before) = enhanced_sync.unwrap_or((
-        &default_candidates[..default_len],
-        D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
-    ));
+    let default_sync = if list.is_compute {
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY
+    } else {
+        D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY
+    };
+    let (unsynced_sources, raw_sync_before) =
+        enhanced_sync.unwrap_or((&default_candidates[..default_len], default_sync));
+    let source_sync_before = if list.is_compute {
+        let mut s = raw_sync_before.0 & !(D3D12_BARRIER_SYNC_ALL_SHADING.0
+            | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+            | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+            | D3D12_BARRIER_SYNC_DRAW.0
+            | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+            | D3D12_BARRIER_SYNC_RENDER_TARGET.0
+            | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
+            | D3D12_BARRIER_SYNC_RESOLVE.0);
+        if (raw_sync_before.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0) != 0 {
+            s |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
+        }
+        if s == 0 {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+        } else {
+            D3D12_BARRIER_SYNC(s)
+        }
+    } else {
+        raw_sync_before
+    };
     let enhanced = list.enhanced_list7().map(|list7| {
         (
             list7,
@@ -867,13 +890,18 @@ pub(crate) fn open_batch(
     recent: &[(u64, ID3D12Resource)],
     wait: bool,
 ) -> Option<(batch::Table, ID3D12Resource)> {
+    let sync = if list.is_compute {
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY
+    } else {
+        D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY
+    };
     open_batch_synced(list, source, recent, wait, |bufs, out| {
         if !wait {
-            return (0, D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY);
+            return (0, sync);
         }
         let n = bufs.len().min(out.len());
         out[..n].copy_from_slice(&bufs[..n]);
-        (n, D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY)
+        (n, sync)
     })
 }
 
@@ -925,8 +953,28 @@ where
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     if let Some(list7) = list.enhanced_list7() {
         let mut unsynced: [&ID3D12Resource; batch::SOURCES] = [source.1; batch::SOURCES];
-        let (unsynced_n, source_sync_before) =
+        let (unsynced_n, raw_sync_before) =
             filter_unsynced(&source_bufs[..source_buf_n], &mut unsynced);
+        let source_sync_before = if list.is_compute {
+            let mut s = raw_sync_before.0 & !(D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+                | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+                | D3D12_BARRIER_SYNC_DRAW.0
+                | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+                | D3D12_BARRIER_SYNC_RENDER_TARGET.0
+                | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
+                | D3D12_BARRIER_SYNC_RESOLVE.0);
+            if (raw_sync_before.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0) != 0 {
+                s |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
+            }
+            if s == 0 {
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING
+            } else {
+                D3D12_BARRIER_SYNC(s)
+            }
+        } else {
+            raw_sync_before
+        };
         batch::record_enhanced(
             c,
             &list.list,

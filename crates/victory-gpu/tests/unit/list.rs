@@ -1489,7 +1489,7 @@ fn pipeline_sync_enhanced_barrier_scopes_compute_and_falls_back_on_rtv_or_clear_
     use windows::Win32::Graphics::Direct3D12::*;
 
     // Compute-only: narrow COMPUTE_SHADING / UAV -> BUF_SYNC_ALL / non-COMMON read+UAV.
-    let cs = pipeline_sync_enhanced_barrier(0, false, false).expect("compute-only enhanced barrier");
+    let cs = pipeline_sync_enhanced_barrier(0, false, false, false).expect("compute-only enhanced barrier");
     assert_eq!(cs.SyncBefore, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     assert_eq!(cs.AccessBefore, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
     assert_ne!(cs.AccessAfter, D3D12_BARRIER_ACCESS_COMMON);
@@ -1497,16 +1497,16 @@ fn pipeline_sync_enhanced_barrier_scopes_compute_and_falls_back_on_rtv_or_clear_
     assert!(access_compatible_with_sync(cs.AccessAfter.0 as u32, cs.SyncAfter.0 as u32));
 
     // Graphics/copy without RTV/DSV flush or ClearUAV: ALL_SHADING|COPY|BUILD_AS -> BUF_SYNC_ALL COMMON.
-    let gfx = pipeline_sync_enhanced_barrier(0, true, false).expect("gfx enhanced barrier");
+    let gfx = pipeline_sync_enhanced_barrier(0, true, false, false).expect("gfx enhanced barrier");
     assert_eq!(gfx.AccessBefore, D3D12_BARRIER_ACCESS_COMMON);
     assert_eq!(gfx.AccessAfter, D3D12_BARRIER_ACCESS_COMMON);
     assert!(access_compatible_with_sync(gfx.AccessBefore.0 as u32, gfx.SyncBefore.0 as u32));
     assert!(access_compatible_with_sync(gfx.AccessAfter.0 as u32, gfx.SyncAfter.0 as u32));
 
     // RTV/DSV flush bits (0x3F) or ClearUAV MUST fall back to legacy UAV_BARRIER (`None`).
-    assert!(pipeline_sync_enhanced_barrier(0x1, false, false).is_none());
-    assert!(pipeline_sync_enhanced_barrier(0x20, true, false).is_none());
-    assert!(pipeline_sync_enhanced_barrier(0, false, true).is_none());
+    assert!(pipeline_sync_enhanced_barrier(0x1, false, false, false).is_none());
+    assert!(pipeline_sync_enhanced_barrier(0x20, true, false, false).is_none());
+    assert!(pipeline_sync_enhanced_barrier(0, false, true, false).is_none());
 
     // Validate both barriers on a real D3D12 ID3D12GraphicsCommandList7 when a host GPU is present.
     if let Some(host) = crate::host::host() {
@@ -1642,7 +1642,7 @@ fn perf_screen_wave9_enhanced_sync_and_no_access() {
         AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
     };
-    let opt_sync = pipeline_sync_enhanced_barrier(0, false, false).expect("compute sync");
+    let opt_sync = pipeline_sync_enhanced_barrier(0, false, false, false).expect("compute sync");
     let opt_exec = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_PIXEL_SHADING,
         SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
@@ -2025,4 +2025,217 @@ fn perf_screen_wave14_no_empty_global_uav_50() {
         p95 / 1e3,
         iqr / 1e3,
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn clamp_compute_sync_access_strips_direct_only_bits() {
+    // Direct-only sync bits: DRAW (0x2), INDEX_INPUT (0x4), VS (0x8), PS (0x10),
+    // DS (0x20), RT (0x40), RESOLVE (0x400), ALL_SHADING (0x1000), NON_PIXEL (0x2000).
+    // Direct-only access bits: VB (0x1), IB (0x4), RTV (0x8), DSV (0x60), SO (0x100),
+    // RESOLVE (0x3000), SHADING_RATE (0x10000).
+    let (sb, sa, ab, aa) = clamp_compute_sync_access(
+        0x1000 | 0x4 | 0x200, // ALL_SHADING | INDEX_INPUT | COPY
+        0x40 | 0x10,          // RENDER_TARGET | PIXEL_SHADING (all Direct-only)
+        0x1 | 0x10 | 0x80,    // VERTEX_BUFFER | UAV | SRV
+        0x8 | 0x80,           // RENDER_TARGET | SRV
+    );
+    // ALL_SHADING -> COMPUTE_SHADING (0x80), INDEX_INPUT stripped, COPY kept.
+    assert_eq!(sb, 0x80 | 0x200);
+    // All-Direct sync falls back to SYNC_ALL (0x1).
+    assert_eq!(sa, 0x1);
+    // VERTEX_BUFFER stripped; COPY has no matching access in ab so access falls back to COMMON (0).
+    assert_eq!(ab, 0);
+    // RENDER_TARGET stripped; SRV (0x80) is legal with SYNC_ALL (0x1).
+    assert_eq!(aa, 0x80);
+
+    // Pure compute-legal UAV -> SRV stays exact.
+    let (sb2, sa2, ab2, aa2) = clamp_compute_sync_access(0x80, 0x80, 0x10, 0x80);
+    assert_eq!((sb2, sa2, ab2, aa2), (0x80, 0x80, 0x10, 0x80));
+
+    // `pipeline_sync_enhanced_barrier(..., is_compute = true)` emits zero Direct-only bits.
+    let g = pipeline_sync_enhanced_barrier(0, false, false, true).expect("compute global barrier");
+    let direct_only_sync: i32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x1000 | 0x2000;
+    let direct_only_acc: i32 = 0x1 | 0x4 | 0x8 | 0x20 | 0x40 | 0x100 | 0x1000 | 0x2000 | 0x10000;
+    assert_eq!(g.SyncBefore.0 & direct_only_sync, 0);
+    assert_eq!(g.SyncAfter.0 & direct_only_sync, 0);
+    assert_eq!(g.AccessBefore.0 & direct_only_acc, 0);
+    assert_eq!(g.AccessAfter.0 & direct_only_acc, 0);
+}
+
+/// Wave 20A Mandatory Gate #0: real-device D3D12 verification (run with
+/// `VICTORY_D3D12_DEBUG=1 --features diagnostics`) exercising the full
+/// cross-queue async-compute texture bridge and compute-list Enhanced Barriers:
+/// `DIRECT(COMMON -> RTV -> COMMON) -> Signal -> COMPUTE Wait ->
+///  COMPUTE(COMMON -> UAV -> UAV + clamped Enhanced Global -> COMMON) -> Signal ->
+///  DIRECT Wait -> DIRECT(COMMON -> SRV -> COMMON)`
+/// with zero D3D12 Debug Layer validation errors.
+#[cfg(windows)]
+#[test]
+fn async_compute_cross_queue_bridge_and_compute_barriers_ok() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::core::Interface;
+
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let compute_queue: ID3D12CommandQueue = if let Some(q) = host.compute_queue.as_ref() {
+        q.clone()
+    } else {
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: valid device and compute queue descriptor.
+        match unsafe { host.device.CreateCommandQueue(&qdesc) } {
+            Ok(q) => q,
+            Err(_) => return,
+        }
+    };
+    let Some(compute_hl) = host.new_compute_list() else {
+        return;
+    };
+    assert!(compute_hl.is_compute, "new_compute_list must set is_compute = true");
+
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let mut tex: Option<ID3D12Resource> = None;
+    // SAFETY: valid device and texture descriptor.
+    unsafe {
+        host.device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
+            .expect("CreateCommittedResource(RTV|UAV) must succeed");
+    }
+    let tex = tex.unwrap();
+
+    // SAFETY: plain fence and auto-reset Win32 event.
+    let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+
+    // 1. DIRECT: COMMON -> RTV -> COMMON, then Signal(1).
+    let d_before = host.new_list().expect("d_before");
+    let b_to_rtv = crate::host::transition(&tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    let b_to_common = crate::host::transition(&tex, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+    // SAFETY: open Direct list and live texture.
+    unsafe {
+        crate::barstat::rb(&d_before.list, &[b_to_rtv]);
+        crate::barstat::rb(&d_before.list, &[b_to_common]);
+    }
+    d_before.close();
+    let cl_d1: ID3D12CommandList = d_before.list.cast().unwrap();
+    // SAFETY: closed Direct command list on host.queue.
+    unsafe {
+        host.queue().ExecuteCommandLists(&[Some(cl_d1)]);
+        host.queue().Signal(&fence, 1).unwrap();
+    }
+
+    // 2. COMPUTE: Wait(1), COMMON -> UAV -> UAV + clamped Enhanced Global -> COMMON, Signal(2).
+    let c_to_uav = crate::host::transition(&tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let c_uav = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed handle inside ManuallyDrop for synchronous RB call.
+                pResource: std::mem::ManuallyDrop::new(Some(unsafe { std::mem::transmute_copy(&tex) })),
+            }),
+        },
+    };
+    let c_to_common = crate::host::transition(&tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    // SAFETY: open Compute list and live texture.
+    unsafe {
+        crate::barstat::rb(&compute_hl.list, &[c_to_uav]);
+        crate::barstat::rb(&compute_hl.list, &[c_uav]);
+        if let Some(list7) = compute_hl.enhanced_list7() {
+            let g1 = pipeline_sync_enhanced_barrier(0, false, false, true).unwrap();
+            let (sb, sa, ab, aa) = clamp_compute_sync_access(
+                0x1000 | 0x4, // ALL_SHADING | INDEX_INPUT
+                0x40 | 0x80,  // RENDER_TARGET | COMPUTE_SHADING
+                0x1 | 0x10,   // VERTEX_BUFFER | UAV
+                0x8 | 0x80,   // RENDER_TARGET | SRV
+            );
+            let g2 = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+                AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+                AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+            };
+            let globals = [g1, g2];
+            let group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: globals.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: globals.as_ptr(),
+                },
+            }];
+            list7.Barrier(&group);
+        }
+        crate::barstat::rb(&compute_hl.list, &[c_to_common]);
+    }
+    compute_hl.close();
+    let cl_c: ID3D12CommandList = compute_hl.list.cast().unwrap();
+    // SAFETY: closed Compute command list on compute_queue.
+    unsafe {
+        compute_queue.Wait(&fence, 1).unwrap();
+        compute_queue.ExecuteCommandLists(&[Some(cl_c)]);
+        compute_queue.Signal(&fence, 2).unwrap();
+    }
+
+    // 3. DIRECT: Wait(2), COMMON -> SRV -> COMMON, Signal(3), wait on CPU.
+    let d_after = host.new_list().expect("d_after");
+    let b_to_srv = crate::host::transition(
+        &tex,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    let b_back_common = crate::host::transition(
+        &tex,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    // SAFETY: open Direct list and live texture.
+    unsafe {
+        crate::barstat::rb(&d_after.list, &[b_to_srv]);
+        crate::barstat::rb(&d_after.list, &[b_back_common]);
+    }
+    d_after.close();
+    let cl_d2: ID3D12CommandList = d_after.list.cast().unwrap();
+    // SAFETY: closed Direct command list on host.queue, then fence wait.
+    unsafe {
+        host.queue().Wait(&fence, 2).unwrap();
+        host.queue().ExecuteCommandLists(&[Some(cl_d2)]);
+        host.queue().Signal(&fence, 3).unwrap();
+        if fence.GetCompletedValue() < 3 {
+            fence.SetEventOnCompletion(3, event).unwrap();
+            WaitForSingleObject(event, 10_000);
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+    }
+
+    assert_eq!(
+        host.log_messages(),
+        None,
+        "D3D12 validation errors in Wave 20A Gate #0 async compute cross-queue bridge test"
+    );
+    d_before.reset();
+    compute_hl.reset();
+    d_after.reset();
 }
