@@ -2439,6 +2439,24 @@ pub(crate) fn nothing_new_with(
     WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
 }
 
+/// Fast-path [`nothing_new_with`] when the caller has already verified
+/// lock-free coverage via [`is_covered_by_ahead_lockfree`] (skipping
+/// duplicate `published()`/`ahead_contains()`/`owned()` probes).
+#[inline]
+pub(crate) fn nothing_new_covered(
+    start: usize,
+    end: usize,
+    base: usize,
+    copied_at: &[std::sync::atomic::AtomicU64],
+    ranged: u64,
+) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+        return false;
+    };
+    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
+}
+
 /// Zero-allocation single-range lock-free [`nothing_new_with`]: skips [`JOURNAL`]
 /// entirely when `published(start, end)` is true, otherwise borrows `j.ahead`
 /// without cloning.
@@ -4661,11 +4679,13 @@ static COLD_WW_LOCK: [Mutex<()>; GUARD_SHARDS] = [const { Mutex::new(()) }; GUAR
 /// zero collisions within any contiguous 4 GiB VA window).
 const COLD_WW_TABLE_LEN: usize = 65_536;
 const COLD_WW_TABLE_MASK: usize = COLD_WW_TABLE_LEN - 1;
-pub(crate) const COLD_STREAK: u8 = 240;
-const COLD_PROMOTE_PER_ASK_BLOCKS: usize = 64; // 4 MiB max per ask_once
-const COLD_PROMOTE_PER_FRAME_BLOCKS: usize = 256; // 16 MiB max per frame
-const COLD_PROMOTE_CHUNK_BLOCKS: usize = 64; // 4 MiB max per VirtualProtect (<= 2 shards)
+pub(crate) const COLD_STREAK: u8 = 120;
+const COLD_STREAK_RESERVE: u8 = 32; // fast 0-VP promotion for uncommitted wcdemand MEM_RESERVE runs
+const COLD_PROMOTE_PER_ASK_BLOCKS: usize = 64; // 4 MiB max VirtualProtect per ask_once
+const COLD_PROMOTE_PER_FRAME_BLOCKS: usize = 256; // 16 MiB max VirtualProtect per frame
+const COLD_PROMOTE_CHUNK_BLOCKS: usize = 64; // 4 MiB max per chunk (<= 2 shards)
 const COLD_WC_RESERVE_MIN_BLOCKS: usize = 16; // >= 1 MiB contiguous MEM_RESERVE to avoid fragmenting ahead_gap
+const COLD_COOLDOWN_EXPLICIT: u32 = 30; // flat non-escalating ~1s cooldown for explicit opens / wcdemand alloc-free
 const COLD_COOLDOWN_FIRST: u32 = 180;
 const COLD_COOLDOWN_REPEAT: u32 = 600;
 const COLD_COOLDOWN_FRAME_MASK: u32 = (1 << 30) - 1;
@@ -4720,6 +4740,18 @@ fn cold_ww_in_cooldown(block: usize, cur_frame: u32) -> bool {
     let packed = COLD_WW_COOLDOWN[block & COLD_WW_TABLE_MASK].load(std::sync::atomic::Ordering::Acquire);
     let until = packed & COLD_COOLDOWN_FRAME_MASK;
     until != 0 && cur_frame < until
+}
+
+/// Flat non-escalating cooldown for explicit opens (`wcdemand::allocated`/`freeing`,
+/// `open_landing`, `writing`, `kernel_writing`): prevents reused `wcdemand` VAs from
+/// escalating `backoff_tier` to 600 frames (~17s) while keeping the `SeqCst` Dekker
+/// handshake 100% intact.
+#[inline]
+fn cold_ww_stamp_explicit_cooldown(block: usize, cur_frame: u32) {
+    let idx = block & COLD_WW_TABLE_MASK;
+    COLD_WW_STREAK[idx].store(0, std::sync::atomic::Ordering::Relaxed);
+    let until = cur_frame.saturating_add(COLD_COOLDOWN_EXPLICIT).min(COLD_COOLDOWN_FRAME_MASK).max(1);
+    COLD_WW_COOLDOWN[idx].store(until, std::sync::atomic::Ordering::Release);
 }
 
 #[inline]
@@ -4872,7 +4904,7 @@ pub(crate) fn open_cold_ww_range(first_block: usize, last_block: usize, set_cool
     if set_cooldown && cold_ww_guard_on() {
         let cap = (last_block - first_block).min(COLD_WW_TABLE_LEN);
         for b in first_block..(first_block + cap) {
-            cold_ww_stamp_cooldown(b, cur_frame);
+            cold_ww_stamp_explicit_cooldown(b, cur_frame);
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
@@ -4901,7 +4933,7 @@ pub(crate) fn open_cold_ww_range(first_block: usize, last_block: usize, set_cool
                 COLD_WW_LIVE_BLOCKS.fetch_sub((b - run_lo) as u64, std::sync::atomic::Ordering::Relaxed);
                 for x in run_lo..b {
                     if set_cooldown {
-                        cold_ww_stamp_cooldown(x, cur_frame);
+                        cold_ww_stamp_explicit_cooldown(x, cur_frame);
                     } else {
                         cold_ww_reset_streak_and_cooldown(x);
                     }
@@ -4971,9 +5003,14 @@ fn promote_cold_ww(runs: &[(usize, usize, usize, usize)], written: &mut Vec<(usi
         COLD_WW_STREAK[p & COLD_WW_TABLE_MASK].store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    // Pass 1: update streaks on queried blocks inside confirmed `WATCHED_REGIONS`
-    // and collect up to `min(4 MiB/ask, remaining 16 MiB/frame)` candidate runs.
+    // Pass 1: update streaks on queried blocks inside confirmed `WATCHED_REGIONS`.
+    // - `candidates`: committed `PAGE_READWRITE` promotion candidates (`next >= COLD_STREAK`),
+    //   strictly capped at `min(4 MiB/ask, remaining 16 MiB/frame)` to avoid VP/TLB churn.
+    // - `reserve_candidates`: one-shot probe at `next == COLD_STREAK_RESERVE` inside `wcdemand`,
+    //   exempt from the VP budget so whole `>= 1 MiB` uncommitted `MEM_RESERVE` runs promote
+    //   immediately with zero `VirtualProtect` syscalls even after `skip_intro=true`.
     let mut candidates: Vec<(usize, usize)> = Vec::new();
+    let mut reserve_candidates: Vec<(usize, usize)> = Vec::new();
     let mut budget_left = COLD_PROMOTE_PER_ASK_BLOCKS.min(cold_ww_frame_remaining(cur_frame));
     {
         let regions = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner());
@@ -4988,6 +5025,7 @@ fn promote_cold_ww(runs: &[(usize, usize, usize, usize)], written: &mut Vec<(usi
                 continue;
             };
             let hi = run_last.min(reg.1);
+            let run_in_wc = crate::wcdemand::is_wc_range(run_first * BLOCK, hi * BLOCK);
             let mut di = dirty_pages.partition_point(|&p| p < run_first);
             let mut b = run_first;
             while b < hi {
@@ -5011,7 +5049,16 @@ fn promote_cold_ww(runs: &[(usize, usize, usize, usize)], written: &mut Vec<(usi
                 let prev = COLD_WW_STREAK[idx].load(std::sync::atomic::Ordering::Relaxed);
                 let next = prev.saturating_add(1).min(COLD_STREAK);
                 COLD_WW_STREAK[idx].store(next, std::sync::atomic::Ordering::Relaxed);
-                if next >= COLD_STREAK && budget_left > 0 {
+                if run_in_wc && next == COLD_STREAK_RESERVE {
+                    if let Some(last_rc) = reserve_candidates.last_mut()
+                        && last_rc.1 == b
+                        && last_rc.1 - last_rc.0 < COLD_PROMOTE_CHUNK_BLOCKS
+                    {
+                        last_rc.1 = b + 1;
+                    } else {
+                        reserve_candidates.push((b, b + 1));
+                    }
+                } else if next >= COLD_STREAK && budget_left > 0 {
                     if let Some(last_cand) = candidates.last_mut()
                         && last_cand.1 == b
                         && last_cand.1 - last_cand.0 < COLD_PROMOTE_CHUNK_BLOCKS
@@ -5027,10 +5074,99 @@ fn promote_cold_ww(runs: &[(usize, usize, usize, usize)], written: &mut Vec<(usi
         }
     }
 
-    if candidates.is_empty() {
+    if candidates.is_empty() && reserve_candidates.is_empty() {
         return;
     }
     install();
+
+    // Pass 1.5: fast 0-VP promotion for `>= 1 MiB` uncommitted `wcdemand` `MEM_RESERVE` runs.
+    // Committed `MEM_COMMIT` blocks encountered here are left untouched so their streak
+    // continues naturally from `COLD_STREAK_RESERVE` -> `COLD_STREAK` with zero extra `VirtualQuery`.
+    for (mut c_lo, c_hi) in reserve_candidates {
+        while c_lo < c_hi {
+            // SAFETY: plain out struct filled by `VirtualQuery`.
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: querying a block inside a confirmed `wcdemand` reservation.
+            let n = unsafe { VirtualQuery((c_lo * BLOCK) as *const _, &mut mbi, size_of_val(&mbi)) };
+            if n == 0 {
+                break;
+            }
+            let reg_end_addr = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+            if mbi.State != MEM_RESERVE {
+                c_lo = reg_end_addr.div_ceil(BLOCK).max(c_lo + 1).min(c_hi);
+                continue;
+            }
+            let sub_hi = c_hi.min(reg_end_addr / BLOCK);
+            if sub_hi <= c_lo {
+                cold_ww_stamp_cooldown(c_lo, cur_frame);
+                c_lo += 1;
+                continue;
+            }
+            if sub_hi - c_lo < COLD_WC_RESERVE_MIN_BLOCKS
+                || !crate::wcdemand::is_wc_range(c_lo * BLOCK, sub_hi * BLOCK)
+                || range_left_alone(c_lo, sub_hi)
+            {
+                for b in c_lo..sub_hi {
+                    cold_ww_stamp_cooldown(b, cur_frame);
+                }
+                c_lo = sub_hi;
+                continue;
+            }
+            let _vp_gate = GUARD_VP_GATE.read().unwrap_or_else(|e| e.into_inner());
+            let s0 = guard_shard(c_lo);
+            let s1 = guard_shard(sub_hi - 1);
+            let (_g0, _g1) = if s0 == s1 {
+                (COLD_WW_LOCK[s0].lock().unwrap_or_else(|e| e.into_inner()), None)
+            } else if s0 < s1 {
+                let g0 = COLD_WW_LOCK[s0].lock().unwrap_or_else(|e| e.into_inner());
+                let g1 = COLD_WW_LOCK[s1].lock().unwrap_or_else(|e| e.into_inner());
+                (g0, Some(g1))
+            } else {
+                let g1 = COLD_WW_LOCK[s1].lock().unwrap_or_else(|e| e.into_inner());
+                let g0 = COLD_WW_LOCK[s0].lock().unwrap_or_else(|e| e.into_inner());
+                (g0, Some(g1))
+            };
+            let mut eligible = !range_left_alone(c_lo, sub_hi)
+                && !PROTECTED.any(c_lo, sub_hi)
+                && !VIEW_BLOCKS.any(c_lo, sub_hi)
+                && !GPU_RESIDENT_BITS.any(c_lo, sub_hi)
+                && !COLD_WW_PROTECTED.any(c_lo, sub_hi);
+            if eligible {
+                COLD_WW_PROTECTED.set_range(c_lo, sub_hi);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                for b in c_lo..sub_hi {
+                    if cold_ww_in_cooldown(b, cur_frame) {
+                        eligible = false;
+                        break;
+                    }
+                }
+                if !eligible {
+                    COLD_WW_PROTECTED.clear_all(c_lo, sub_hi);
+                }
+            }
+            if !eligible {
+                c_lo = sub_hi;
+                continue;
+            }
+            // SAFETY: plain out struct filled by `VirtualQuery`.
+            let mut mbi2: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: post-set `VirtualQuery` re-check under `COLD_WW_LOCK`.
+            let still_reserve = unsafe { VirtualQuery((c_lo * BLOCK) as *const _, &mut mbi2, size_of_val(&mbi2)) } != 0
+                && mbi2.State == MEM_RESERVE
+                && (mbi2.BaseAddress as usize).saturating_add(mbi2.RegionSize) >= sub_hi * BLOCK;
+            if !still_reserve {
+                COLD_WW_PROTECTED.clear_all(c_lo, sub_hi);
+                for b in c_lo..sub_hi {
+                    cold_ww_stamp_cooldown(b, cur_frame);
+                }
+            } else {
+                let count = (sub_hi - c_lo) as u64;
+                COLD_WW_LIVE_BLOCKS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                COLD_WW_PROMOTE_BLOCKS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            }
+            c_lo = sub_hi;
+        }
+    }
 
     // Pass 2: promote each candidate chunk (`<= 4 MiB`, `<= 2` shards) with
     // `VirtualQuery` commit/RW check -> `COLD_WW_LOCK` -> `VirtualProtect(RO)`
@@ -5141,7 +5277,6 @@ fn promote_cold_ww(runs: &[(usize, usize, usize, usize)], written: &mut Vec<(usi
                     continue;
                 }
                 let count = (sub_hi - c_lo) as u64;
-                cold_ww_frame_consume(cur_frame, sub_hi - c_lo);
                 COLD_WW_LIVE_BLOCKS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
                 COLD_WW_PROMOTE_BLOCKS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
                 c_lo = sub_hi;

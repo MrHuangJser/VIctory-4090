@@ -7371,7 +7371,7 @@ impl Host {
                 batch.copy_spans(runs, &parts);
                 let Batch { spans, ranges, pre_front_due, .. } = &mut batch;
                 ranges.clear();
-                ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+                ranges.extend(spans.iter().filter(|s| s.shadow().asked_ahead()).map(|s| (s.from, s.to)));
                 ranges.extend(pre_front_due.iter().filter(|t| t.asks_watch()).filter_map(|t| {
                     let (at, len) = t.memory();
                     (len > 0).then(|| (at, at.saturating_add(len)))

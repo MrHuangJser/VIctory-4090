@@ -87,6 +87,99 @@ impl SpansL1 {
     }
 }
 
+/// `SpanSlot::flags`: shadow was written by a GPU op or overlapping title
+/// copy/placed write before later refreshes (blocks hoisting later refreshes
+/// into `refresh_front`).
+pub(super) const SPAN_GIVEN: u8 = 1 << 0;
+/// `SpanSlot::flags`: shadow has a `Step::Refresh` after a write/run that
+/// blocked hoisting to `refresh_front` (so `run_deferred` may refresh it).
+pub(super) const SPAN_POST_REFRESH: u8 = 1 << 1;
+
+/// Cache-line-packed (48 B) per-shadow span entry in [`Batch::spans`], fusing
+/// the former 5 parallel `Vec`s (`spans`, `pre_front_spans`, `ahead_spans`,
+/// `front_given`, `front_post_refresh`) and borrowing `*const Shadow` without
+/// atomic `Arc` clone/drop RMWs (~40K/frame eliminated).
+#[derive(Clone, Copy)]
+pub(super) struct SpanSlot {
+    shadow: std::ptr::NonNull<crate::shadow::Shadow>,
+    pub(super) from: usize,
+    pub(super) to: usize,
+    /// Pre-scanned `refresh_front` `(from, to)` span (`(usize::MAX, 0)` when
+    /// unused or invalidated); doubles as `ahead_spans` once `ahead_active` is set.
+    pub(super) pre_from: usize,
+    pub(super) pre_to: usize,
+    pub(super) flags: u8,
+}
+
+// SAFETY: `SpanSlot` borrows an `Arc<Shadow>` owned by `runs: &[&HostList]`
+// (including `own`) for the duration of `Host::submit`; `Batch::give_back` and
+// `Batch::copy_spans` clear `Batch::spans` before `runs` is dropped. `Shadow`
+// itself is `Send + Sync`.
+unsafe impl Send for SpanSlot {}
+unsafe impl Sync for SpanSlot {}
+
+impl SpanSlot {
+    #[inline(always)]
+    pub(super) fn new(
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        from: usize,
+        to: usize,
+        flags: u8,
+    ) -> Self {
+        let ptr = std::sync::Arc::as_ptr(shadow).cast_mut();
+        // SAFETY: `Arc::as_ptr` is always non-null.
+        let shadow = unsafe { std::ptr::NonNull::new_unchecked(ptr) };
+        Self {
+            shadow,
+            from,
+            to,
+            pre_from: usize::MAX,
+            pre_to: 0,
+            flags,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(super) fn with_pre(
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        from: usize,
+        to: usize,
+        pre_from: usize,
+        pre_to: usize,
+        flags: u8,
+    ) -> Self {
+        let mut s = Self::new(shadow, from, to, flags);
+        s.pre_from = pre_from;
+        s.pre_to = pre_to;
+        s
+    }
+
+    #[inline(always)]
+    pub(super) fn shadow(&self) -> &crate::shadow::Shadow {
+        // SAFETY: borrowed `Arc<Shadow>` remains live in `runs` across `Host::submit`.
+        unsafe { self.shadow.as_ref() }
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(super) fn key(&self) -> usize {
+        self.shadow.as_ptr() as usize
+    }
+
+    #[inline]
+    pub(super) fn clone_arc(&self) -> std::sync::Arc<crate::shadow::Shadow> {
+        let ptr = self.shadow.as_ptr();
+        // SAFETY: `ptr` came from `Arc::as_ptr` on a live `Arc<Shadow>` owned
+        // by `runs`; incrementing the strong count first produces an independent
+        // owned `Arc<Shadow>` without invalidating the borrowed pointer.
+        unsafe {
+            std::sync::Arc::increment_strong_count(ptr);
+            std::sync::Arc::from_raw(ptr)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Batch {
     pub(super) refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
@@ -108,10 +201,9 @@ pub(super) struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     pub(super) ahead: ByCopy<(usize, usize)>,
-    /// Flat per-`spans` index table of `(from, to)` refreshed by `refresh_front`
-    /// (`(usize::MAX, 0)` when unset or invalidated), avoiding 15K+ `ahead`
-    /// HashMap insertions per frame.
-    pub(super) ahead_spans: Vec<(usize, usize)>,
+    /// True once `refresh_front` has published `spans[i].pre_from..pre_to` as
+    /// the active `ahead` lookup table (zero swap/clear).
+    pub(super) ahead_active: bool,
     /// 1-entry cache of the last `(shadow_key, from, to)` hit in `ahead`.
     pub(super) last_ahead: (usize, usize, usize),
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
@@ -122,10 +214,10 @@ pub(super) struct Batch {
     /// True once `run_deferred` has executed any `GpuWrite`, `Copy`, `Placed`,
     /// or `Run` step that can invalidate `ahead`.
     pub(super) post_write: bool,
-    /// Per copy the submission refreshes, the span of all its refreshes, in
-    /// the order the copies first come ([`Batch::copy_spans`]); where each
-    /// copy (by address) is in it.
-    pub(super) spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Per copy the submission refreshes, fused span + `refresh_front` state
+    /// in the order copies first come ([`Batch::copy_spans`]); where each copy
+    /// (by address) is in it.
+    pub(super) spans: Vec<SpanSlot>,
     pub(super) spans_at: ByCopy<usize>,
     spans_l1: SpansL1,
     seen_coming_bundles: Vec<usize>,
@@ -150,15 +242,11 @@ pub(super) struct Batch {
     pub(super) touches: Vec<Touch>,
     pub(super) front_at: ByCopy<usize>,
     pub(super) fallback_front_spans: Vec<(usize, usize, usize)>,
-    /// Parallel to `spans`: pre-scanned `refresh_front` `(from, to)` spans
-    /// (`(usize::MAX, 0)` when unused), swapped into `ahead_spans` in O(1).
-    pub(super) pre_front_spans: Vec<(usize, usize)>,
+    /// Fallback per-entry `given` flags used ONLY when `!pre_front_ready`.
+    pub(super) fallback_front_given: Vec<u8>,
     pub(super) front_work: Vec<(usize, usize, usize)>,
-    pub(super) front_given: Vec<u32>,
-    /// True per `spans` entry iff any `Step::Refresh` of that shadow occurs
-    /// after a write/run that blocks hoisting to `refresh_front` (so
-    /// `run_deferred` may refresh it after `refresh_front`).
-    pub(super) front_post_refresh: Vec<bool>,
+    /// Reusable large-span (`>= 128 KiB`) partition scratch for `refresh_front`.
+    front_large: Vec<(usize, usize, usize)>,
     /// Title-memory write ranges `(dst, end)` from `Step::Copy`/`Step::Placed`
     /// collected during `copy_spans` before any `Step::Run`.
     pub(super) front_title_writes: Vec<(usize, usize)>,
@@ -533,11 +621,14 @@ impl Batch {
         self.placed.clear();
         self.fills.clear();
         self.ahead.clear();
-        self.ahead_spans.clear();
+        self.ahead_active = false;
         self.ahead_snap.clear();
         self.last_ahead = (0, 0, 0);
         self.front = false;
         self.post_write = false;
+        // SAFETY: `self.spans` holds borrowed `NonNull<Shadow>` entries valid
+        // only while `runs` is alive; clearing before returning to `SPARE_BATCH`
+        // guarantees no dangling pointer ever survives `Host::submit`.
         self.spans.clear();
         self.spans_at.clear();
         self.spans_l1.clear();
@@ -551,10 +642,9 @@ impl Batch {
         self.touches.clear();
         self.front_at.clear();
         self.fallback_front_spans.clear();
-        self.pre_front_spans.clear();
+        self.fallback_front_given.clear();
         self.front_work.clear();
-        self.front_given.clear();
-        self.front_post_refresh.clear();
+        self.front_large.clear();
         self.front_title_writes.clear();
         self.deferred_preupload.clear();
         self.has_placed = false;
@@ -636,15 +726,14 @@ impl Batch {
                 if shadow.writes_pending() {
                     self.pending_spans.push(idx as u32);
                 }
-                self.spans.push((shadow.clone(), from, to));
-                self.pre_front_spans.push((usize::MAX, 0));
-                let given = if self.pre_front_written.is_empty() {
-                    0
+                let given_flag = if !self.pre_front_written.is_empty()
+                    && self.pre_front_written.contains_key(&key)
+                {
+                    SPAN_GIVEN
                 } else {
-                    self.pre_front_written.get(&key).copied().unwrap_or(0)
+                    0
                 };
-                self.front_given.push(given);
-                self.front_post_refresh.push(false);
+                self.spans.push(SpanSlot::new(shadow, from, to, given_flag));
                 idx
             }
         };
@@ -664,16 +753,14 @@ impl Batch {
         self.spans_at.clear();
         self.spans_l1.clear();
         self.seen_coming_bundles.clear();
-        self.ahead_spans.clear();
+        self.ahead_active = false;
         self.noncarded_spans.clear();
         self.noncarded_bloom.clear();
         self.pending_spans.clear();
         self.spans_min = usize::MAX;
         self.spans_max = 0;
         self.fallback_front_spans.clear();
-        self.pre_front_spans.clear();
-        self.front_given.clear();
-        self.front_post_refresh.clear();
+        self.fallback_front_given.clear();
         self.front_title_writes.clear();
         self.pre_front_written.clear();
         self.pre_front_due.clear();
@@ -698,6 +785,22 @@ impl Batch {
             let mut def = list.deferred();
             let coming_split = def.coming_bundle.as_ref().and_then(|(at, cb)| {
                 let split = (*at).min(def.copies.len());
+                if split == 0 {
+                    return None;
+                }
+                let copies_len = def.copies.len();
+                // O(1) fast-skip: when the list's summary covers all copies and
+                // records zero writes/placed/runs, `copies[..split]` cannot
+                // contain a pre-write barrier.
+                if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == copies_len)
+                    && summary.gpu_writes.is_empty()
+                    && summary.gpu_write_ranges.is_empty()
+                    && summary.title_writes.is_empty()
+                    && !summary.has_placed
+                    && !summary.has_run
+                {
+                    return None;
+                }
                 let has_pre_write = def.copies[..split]
                     .iter()
                     .any(|s| {
@@ -736,31 +839,29 @@ impl Batch {
                         };
                         st.0 = (key, at);
                         let span = &mut this.spans[at];
-                        (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                        (span.from, span.to) = (span.from.min(from), span.to.max(to));
                         if from < to {
                             this.spans_min = this.spans_min.min(from);
                             this.spans_max = this.spans_max.max(to);
                         }
-                        if !st.1 && this.front_given[at] == 0 {
+                        if !st.1 && (span.flags & SPAN_GIVEN) == 0 {
                             if to > st.2
                                 && from < st.3
                                 && this.front_title_writes.iter().any(|&(a, b)| a < to && b > from)
                             {
-                                this.front_given[at] = 1;
-                                this.front_post_refresh[at] = true;
+                                span.flags |= SPAN_GIVEN | SPAN_POST_REFRESH;
                             } else {
-                                let fspan = &mut this.pre_front_spans[at];
-                                (fspan.0, fspan.1) = (fspan.0.min(from), fspan.1.max(to));
+                                (span.pre_from, span.pre_to) = (span.pre_from.min(from), span.pre_to.max(to));
                             }
                         } else {
-                            this.front_post_refresh[at] = true;
+                            span.flags |= SPAN_POST_REFRESH;
                         }
                     }
                     Step::GpuWrite(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         this.pre_front_written.insert(key, 1);
                         if let Some(span_idx) = this.spans_l1.get(key).or_else(|| this.spans_at.get(&key).copied()) {
-                            this.front_given[span_idx] = 1;
+                            this.spans[span_idx].flags |= SPAN_GIVEN;
                         }
                         if *len > 0 {
                             this.gpu_write_ranges.push((key, *at, at.saturating_add(*len)));
@@ -824,24 +925,22 @@ impl Batch {
                     };
                     b_last = (key, at);
                     let span = &mut self.spans[at];
-                    (span.1, span.2) = (span.1.min(*from), span.2.max(*to));
+                    (span.from, span.to) = (span.from.min(*from), span.to.max(*to));
                     if *from < *to {
                         self.spans_min = self.spans_min.min(*from);
                         self.spans_max = self.spans_max.max(*to);
                     }
-                    if !stop_now && self.front_given[at] == 0 {
+                    if !stop_now && (span.flags & SPAN_GIVEN) == 0 {
                         if *to > tw_min
                             && *from < tw_max
                             && self.front_title_writes.iter().any(|&(a, b)| a < *to && b > *from)
                         {
-                            self.front_given[at] = 1;
-                            self.front_post_refresh[at] = true;
+                            span.flags |= SPAN_GIVEN | SPAN_POST_REFRESH;
                         } else {
-                            let fspan = &mut self.pre_front_spans[at];
-                            (fspan.0, fspan.1) = (fspan.0.min(*from), fspan.1.max(*to));
+                            (span.pre_from, span.pre_to) = (span.pre_from.min(*from), span.pre_to.max(*to));
                         }
                     } else {
-                        self.front_post_refresh[at] = true;
+                        span.flags |= SPAN_POST_REFRESH;
                     }
                 }
                 st.0 = b_last;
@@ -877,13 +976,12 @@ impl Batch {
                             };
                             last = (key, at);
                             let span = &mut self.spans[at];
-                            (span.1, span.2) = (span.1.min(*from), span.2.max(*to));
+                            (span.from, span.to) = (span.from.min(*from), span.to.max(*to));
+                            (span.pre_from, span.pre_to) = (span.pre_from.min(*from), span.pre_to.max(*to));
                             if *from < *to {
                                 self.spans_min = self.spans_min.min(*from);
                                 self.spans_max = self.spans_max.max(*to);
                             }
-                            let fspan = &mut self.pre_front_spans[at];
-                            (fspan.0, fspan.1) = (fspan.0.min(*from), fspan.1.max(*to));
                         }
                     } else {
                         for (shadow, from, to, flags) in &cb.spans {
@@ -898,24 +996,22 @@ impl Batch {
                             };
                             last = (key, at);
                             let span = &mut self.spans[at];
-                            (span.1, span.2) = (span.1.min(*from), span.2.max(*to));
+                            (span.from, span.to) = (span.from.min(*from), span.to.max(*to));
                             if *from < *to {
                                 self.spans_min = self.spans_min.min(*from);
                                 self.spans_max = self.spans_max.max(*to);
                             }
-                            if !front_stop_all && self.front_given[at] == 0 {
+                            if !front_stop_all && (span.flags & SPAN_GIVEN) == 0 {
                                 if *to > front_tw_min
                                     && *from < front_tw_max
                                     && self.front_title_writes.iter().any(|&(a, b)| a < *to && b > *from)
                                 {
-                                    self.front_given[at] = 1;
-                                    self.front_post_refresh[at] = true;
+                                    span.flags |= SPAN_GIVEN | SPAN_POST_REFRESH;
                                 } else {
-                                    let fspan = &mut self.pre_front_spans[at];
-                                    (fspan.0, fspan.1) = (fspan.0.min(*from), fspan.1.max(*to));
+                                    (span.pre_from, span.pre_to) = (span.pre_from.min(*from), span.pre_to.max(*to));
                                 }
                             } else {
-                                self.front_post_refresh[at] = true;
+                                span.flags |= SPAN_POST_REFRESH;
                             }
                         }
                     }
@@ -923,46 +1019,81 @@ impl Batch {
             }
             let copies_len = def.copies.len();
             if let Some(summary) = def.summary.as_mut().filter(|s| s.copies_len == copies_len) {
-                for (shadow, all_from, all_to, pre_from, pre_to, flags) in &mut summary.spans {
-                    if (*flags & 24) == 0 && shadow.asked_ahead() && *all_from < *all_to {
-                        *flags |= 8;
-                        summary.ask_ranges.push((*all_from, *all_to));
-                        self.extra_ask_ranges.push((*all_from, *all_to));
-                    }
-                    let key = std::sync::Arc::as_ptr(shadow) as usize;
-                    let at = if last.0 == key && key != 0 {
-                        last.1
-                    } else {
-                        self.ensure_span(shadow, key, *all_from, *all_to, Some((*flags & 4) != 0))
-                    };
-                    last = (key, at);
-                    let span = &mut self.spans[at];
-                    (span.1, span.2) = (span.1.min(*all_from), span.2.max(*all_to));
-                    if *all_from < *all_to {
-                        self.spans_min = self.spans_min.min(*all_from);
-                        self.spans_max = self.spans_max.max(*all_to);
-                    }
-                    if (*flags & 2) != 0 {
-                        self.front_post_refresh[at] = true;
-                    }
-                    if !front_stop_all && self.front_given[at] == 0 {
-                        if *pre_from < *pre_to {
-                            if *pre_to > front_tw_min
-                                && *pre_from < front_tw_max
-                                && self.front_title_writes.iter().any(|&(a, b)| a < *pre_to && b > *pre_from)
-                            {
-                                self.front_given[at] = 1;
-                                self.front_post_refresh[at] = true;
-                            } else {
-                                let fspan = &mut self.pre_front_spans[at];
-                                (fspan.0, fspan.1) = (fspan.0.min(*pre_from), fspan.1.max(*pre_to));
+                if !front_stop_all && self.front_title_writes.is_empty() && self.pre_front_written.is_empty() {
+                    for (shadow, all_from, all_to, pre_from, pre_to, flags) in &mut summary.spans {
+                        if (*flags & 24) == 0 && shadow.asked_ahead() && *all_from < *all_to {
+                            *flags |= 8;
+                            summary.ask_ranges.push((*all_from, *all_to));
+                            self.extra_ask_ranges.push((*all_from, *all_to));
+                        }
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let at = if last.0 == key && key != 0 {
+                            last.1
+                        } else {
+                            self.ensure_span(shadow, key, *all_from, *all_to, Some((*flags & 4) != 0))
+                        };
+                        last = (key, at);
+                        let span = &mut self.spans[at];
+                        (span.from, span.to) = (span.from.min(*all_from), span.to.max(*all_to));
+                        if *all_from < *all_to {
+                            self.spans_min = self.spans_min.min(*all_from);
+                            self.spans_max = self.spans_max.max(*all_to);
+                        }
+                        if (*flags & 2) != 0 {
+                            span.flags |= SPAN_POST_REFRESH;
+                        }
+                        if (span.flags & SPAN_GIVEN) == 0 {
+                            if *pre_from < *pre_to {
+                                (span.pre_from, span.pre_to) = (span.pre_from.min(*pre_from), span.pre_to.max(*pre_to));
                             }
+                            if (*flags & 1) != 0 {
+                                span.flags |= SPAN_GIVEN;
+                            }
+                        } else {
+                            span.flags |= SPAN_POST_REFRESH;
                         }
-                        if (*flags & 1) != 0 {
-                            self.front_given[at] = 1;
+                    }
+                } else {
+                    for (shadow, all_from, all_to, pre_from, pre_to, flags) in &mut summary.spans {
+                        if (*flags & 24) == 0 && shadow.asked_ahead() && *all_from < *all_to {
+                            *flags |= 8;
+                            summary.ask_ranges.push((*all_from, *all_to));
+                            self.extra_ask_ranges.push((*all_from, *all_to));
                         }
-                    } else {
-                        self.front_post_refresh[at] = true;
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let at = if last.0 == key && key != 0 {
+                            last.1
+                        } else {
+                            self.ensure_span(shadow, key, *all_from, *all_to, Some((*flags & 4) != 0))
+                        };
+                        last = (key, at);
+                        let span = &mut self.spans[at];
+                        (span.from, span.to) = (span.from.min(*all_from), span.to.max(*all_to));
+                        if *all_from < *all_to {
+                            self.spans_min = self.spans_min.min(*all_from);
+                            self.spans_max = self.spans_max.max(*all_to);
+                        }
+                        if (*flags & 2) != 0 {
+                            span.flags |= SPAN_POST_REFRESH;
+                        }
+                        if !front_stop_all && (span.flags & SPAN_GIVEN) == 0 {
+                            if *pre_from < *pre_to {
+                                if *pre_to > front_tw_min
+                                    && *pre_from < front_tw_max
+                                    && self.front_title_writes.iter().any(|&(a, b)| a < *pre_to && b > *pre_from)
+                                {
+                                    span.flags |= SPAN_GIVEN | SPAN_POST_REFRESH;
+                                } else {
+                                    (span.pre_from, span.pre_to) =
+                                        (span.pre_from.min(*pre_from), span.pre_to.max(*pre_to));
+                                }
+                            }
+                            if (*flags & 1) != 0 {
+                                span.flags |= SPAN_GIVEN;
+                            }
+                        } else {
+                            span.flags |= SPAN_POST_REFRESH;
+                        }
                     }
                 }
                 if collect_textures && !front_stop_all {
@@ -978,7 +1109,7 @@ impl Batch {
                 for &key in &summary.gpu_writes {
                     self.pre_front_written.insert(key, 1);
                     if let Some(at) = self.spans_l1.get(key).or_else(|| self.spans_at.get(&key).copied()) {
-                        self.front_given[at] = 1;
+                        self.spans[at].flags |= SPAN_GIVEN;
                     }
                 }
                 if !summary.gpu_write_ranges.is_empty() {
@@ -1012,30 +1143,28 @@ impl Batch {
                         };
                         last = (key, at);
                         let span = &mut self.spans[at];
-                        (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                        (span.from, span.to) = (span.from.min(from), span.to.max(to));
                         if from < to {
                             self.spans_min = self.spans_min.min(from);
                             self.spans_max = self.spans_max.max(to);
                         }
-                        if !front_stop_all && self.front_given[at] == 0 {
+                        if !front_stop_all && (span.flags & SPAN_GIVEN) == 0 {
                             if !self.front_title_writes.is_empty()
                                 && self.front_title_writes.iter().any(|&(a, b)| a < to && b > from)
                             {
-                                self.front_given[at] = 1;
-                                self.front_post_refresh[at] = true;
+                                span.flags |= SPAN_GIVEN | SPAN_POST_REFRESH;
                             } else {
-                                let fspan = &mut self.pre_front_spans[at];
-                                (fspan.0, fspan.1) = (fspan.0.min(from), fspan.1.max(to));
+                                (span.pre_from, span.pre_to) = (span.pre_from.min(from), span.pre_to.max(to));
                             }
                         } else {
-                            self.front_post_refresh[at] = true;
+                            span.flags |= SPAN_POST_REFRESH;
                         }
                     }
                     Step::GpuWrite(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         self.pre_front_written.insert(key, 1);
                         if let Some(span_idx) = self.spans_l1.get(key).or_else(|| self.spans_at.get(&key).copied()) {
-                            self.front_given[span_idx] = 1;
+                            self.spans[span_idx].flags |= SPAN_GIVEN;
                         }
                         if *len > 0 {
                             self.gpu_write_ranges.push((key, *at, at.saturating_add(*len)));
@@ -1099,17 +1228,17 @@ impl Batch {
                     let key = std::sync::Arc::as_ptr(shadow) as usize;
                     let (at, added_or_widened) = if last.0 == key && key != 0 {
                         let span = &mut self.spans[last.1];
-                        let old = (span.1, span.2);
-                        (span.1, span.2) = (span.1.min(from), span.2.max(to));
-                        (last.1, (span.1, span.2) != old)
+                        let old = (span.from, span.to);
+                        (span.from, span.to) = (span.from.min(from), span.to.max(to));
+                        (last.1, (span.from, span.to) != old)
                     } else {
                         match self.spans_at.entry(key) {
                             std::collections::hash_map::Entry::Occupied(at) => {
                                 let idx = *at.get();
                                 let span = &mut self.spans[idx];
-                                let old = (span.1, span.2);
-                                (span.1, span.2) = (span.1.min(from), span.2.max(to));
-                                (idx, (span.1, span.2) != old)
+                                let old = (span.from, span.to);
+                                (span.from, span.to) = (span.from.min(from), span.to.max(to));
+                                (idx, (span.from, span.to) != old)
                             }
                             std::collections::hash_map::Entry::Vacant(place) => {
                                 let idx = self.spans.len();
@@ -1118,13 +1247,8 @@ impl Batch {
                                     self.noncarded_spans.push((key, idx as u32));
                                     self.noncarded_bloom.insert(key);
                                 }
-                                self.spans.push((shadow.clone(), from, to));
+                                self.spans.push(SpanSlot::new(shadow, from, to, 0));
                                 self.spans_l1.put(key, idx);
-                                if self.pre_front_ready {
-                                    self.pre_front_spans.push((usize::MAX, 0));
-                                    self.front_given.push(0);
-                                    self.front_post_refresh.push(false);
-                                }
                                 (idx, true)
                             }
                         }
@@ -1134,9 +1258,9 @@ impl Batch {
                         self.spans_min = self.spans_min.min(from);
                         self.spans_max = self.spans_max.max(to);
                     }
-                    if self.pre_front_ready && let Some(fspan) = self.pre_front_spans.get_mut(at) {
+                    if self.pre_front_ready && let Some(span) = self.spans.get_mut(at) {
                         // `own` runs at index 0 ahead of every title `GpuWrite`.
-                        (fspan.0, fspan.1) = (fspan.0.min(from), fspan.1.max(to));
+                        (span.pre_from, span.pre_to) = (span.pre_from.min(from), span.pre_to.max(to));
                     }
                     if added_or_widened && shadow.asked_ahead() {
                         extra_ranges.push((from, to));
@@ -1150,9 +1274,10 @@ impl Batch {
                     if self.pre_front_ready {
                         self.pre_front_written.insert(key, 1);
                         if let Some(span_idx) = self.spans_l1.get(key).or_else(|| self.spans_at.get(&key).copied()) {
-                            self.pre_front_spans[span_idx] = (usize::MAX, 0);
-                            self.front_given[span_idx] = 1;
-                            self.front_post_refresh[span_idx] = true;
+                            let span = &mut self.spans[span_idx];
+                            span.pre_from = usize::MAX;
+                            span.pre_to = 0;
+                            span.flags |= SPAN_GIVEN | SPAN_POST_REFRESH;
                         }
                     }
                 }
@@ -1187,15 +1312,19 @@ impl Batch {
                 .iter()
                 .filter_map(|&idx| {
                     let s = &self.spans[idx as usize];
-                    (s.0.writes_pending_in(s.1, s.2) && !s.0.nothing_new_raw(&self.ahead_snap, s.1, s.2 - s.1))
-                        .then(|| s.clone())
+                    let sh = s.shadow();
+                    (sh.writes_pending_in(s.from, s.to) && !sh.nothing_new_raw(&self.ahead_snap, s.from, s.to - s.from))
+                        .then(|| (s.clone_arc(), s.from, s.to))
                 })
                 .collect()
         } else {
             self.spans
                 .iter()
-                .filter(|s| s.0.writes_pending_in(s.1, s.2) && !s.0.nothing_new_raw(&self.ahead_snap, s.1, s.2 - s.1))
-                .cloned()
+                .filter_map(|s| {
+                    let sh = s.shadow();
+                    (sh.writes_pending_in(s.from, s.to) && !sh.nothing_new_raw(&self.ahead_snap, s.from, s.to - s.from))
+                        .then(|| (s.clone_arc(), s.from, s.to))
+                })
                 .collect()
         };
         for &(ref writer, lo, hi) in cross_writers {
@@ -1254,13 +1383,13 @@ impl Batch {
         if self.last_ahead.0 == key && self.last_ahead.1 <= address && end <= self.last_ahead.2 {
             return;
         }
-        if !self.ahead_spans.is_empty()
-            && let Some(&idx) = self.spans_at.get(&key)
-            && let Some(&(from, to)) = self.ahead_spans.get(idx)
-            && from <= address
-            && end <= to
+        if self.ahead_active
+            && let Some(idx) = self.spans_l1.get(key).or_else(|| self.spans_at.get(&key).copied())
+            && let Some(slot) = self.spans.get(idx)
+            && slot.pre_from <= address
+            && end <= slot.pre_to
         {
-            self.last_ahead = (key, from, to);
+            self.last_ahead = (key, slot.pre_from, slot.pre_to);
             return;
         }
         if !self.ahead.is_empty()
@@ -1294,11 +1423,12 @@ impl Batch {
         if self.last_ahead.0 == key {
             self.last_ahead = (0, 0, 0);
         }
-        if !self.ahead_spans.is_empty()
-            && let Some(&idx) = self.spans_at.get(&key)
-            && let Some(slot) = self.ahead_spans.get_mut(idx)
+        if self.ahead_active
+            && let Some(idx) = self.spans_l1.get(key).or_else(|| self.spans_at.get(&key).copied())
+            && let Some(slot) = self.spans.get_mut(idx)
         {
-            *slot = (usize::MAX, 0);
+            slot.pre_from = usize::MAX;
+            slot.pre_to = 0;
         }
         if !self.ahead.is_empty() {
             self.ahead.remove(&key);
@@ -1368,7 +1498,7 @@ impl Batch {
     pub(super) fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
-        self.ahead_spans.clear();
+        self.ahead_active = false;
         self.ahead_snap.clear();
         self.last_ahead = (0, 0, 0);
         self.textures.clear();
@@ -1394,10 +1524,11 @@ impl Batch {
         let hits = |from: usize, to: usize| {
             (from < end && to > dst) || aliases.iter().any(|&(a, b)| from < b && to > a)
         };
-        if !self.ahead_spans.is_empty() {
-            for slot in &mut self.ahead_spans {
-                if slot.0 < slot.1 && hits(slot.0, slot.1) {
-                    *slot = (usize::MAX, 0);
+        if self.ahead_active {
+            for slot in &mut self.spans {
+                if slot.pre_from < slot.pre_to && hits(slot.pre_from, slot.pre_to) {
+                    slot.pre_from = usize::MAX;
+                    slot.pre_to = 0;
                 }
             }
         }
@@ -1417,21 +1548,26 @@ impl Batch {
         if self.spans.is_empty() {
             self.copy_spans(runs, parts);
         }
+        const LARGE: usize = 128 << 10;
         let mut due: Vec<std::sync::Arc<crate::texture::Staging>>;
         let mut spans = std::mem::take(&mut self.front_work);
         spans.clear();
+        let mut large_spans = std::mem::take(&mut self.front_large);
+        large_spans.clear();
+        let mut pre_partitioned = true;
         if self.pre_front_ready {
             self.pre_front_ready = false;
             due = std::mem::take(&mut self.pre_front_due);
-            self.ahead_spans.clear();
-            std::mem::swap(&mut self.ahead_spans, &mut self.pre_front_spans);
-            spans.extend(
-                self.ahead_spans
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.0 < s.1)
-                    .map(|(idx, &(from, to))| (idx, from, to)),
-            );
+            for (idx, slot) in self.spans.iter().enumerate() {
+                if slot.pre_from < slot.pre_to {
+                    if slot.pre_to - slot.pre_from >= LARGE {
+                        large_spans.push((idx, slot.pre_from, slot.pre_to));
+                    } else {
+                        spans.push((idx, slot.pre_from, slot.pre_to));
+                    }
+                }
+            }
+            self.ahead_active = true;
             self.front = true;
             self.post_write = false;
             self.last_ahead = (0, 0, 0);
@@ -1443,7 +1579,7 @@ impl Batch {
             due = Vec::new();
             self.front_at.clear();
             self.fallback_front_spans.clear();
-            self.front_given.clear();
+            self.fallback_front_given.clear();
             let mut last = usize::MAX;
             let mut front_stop_all = false;
             let mut front_title_writes: Vec<(usize, usize)> = Vec::new();
@@ -1461,16 +1597,16 @@ impl Batch {
                         } else {
                             *self.front_at.entry(copy).or_insert_with(|| {
                                 self.fallback_front_spans.push((copy, usize::MAX, 0));
-                                self.front_given.push(0);
+                                self.fallback_front_given.push(0);
                                 self.fallback_front_spans.len() - 1
                             })
                         };
                         last = i;
-                        if !front_stop_all && self.front_given[i] == 0 {
+                        if !front_stop_all && self.fallback_front_given[i] == 0 {
                             if !front_title_writes.is_empty()
                                 && front_title_writes.iter().any(|&(a, b)| a < to && b > from)
                             {
-                                self.front_given[i] = 1;
+                                self.fallback_front_given[i] = 1;
                             } else {
                                 let span = &mut self.fallback_front_spans[i];
                                 (span.1, span.2) = (span.1.min(from), span.2.max(to));
@@ -1487,16 +1623,16 @@ impl Batch {
                             } else {
                                 *self.front_at.entry(copy).or_insert_with(|| {
                                     self.fallback_front_spans.push((copy, usize::MAX, 0));
-                                    self.front_given.push(0);
+                                    self.fallback_front_given.push(0);
                                     self.fallback_front_spans.len() - 1
                                 })
                             };
                             last = i;
-                            if !front_stop_all && self.front_given[i] == 0 {
+                            if !front_stop_all && self.fallback_front_given[i] == 0 {
                                 if !front_title_writes.is_empty()
                                     && front_title_writes.iter().any(|&(a, b)| a < to && b > from)
                                 {
-                                    self.front_given[i] = 1;
+                                    self.fallback_front_given[i] = 1;
                                 } else {
                                     let span = &mut self.fallback_front_spans[i];
                                     (span.1, span.2) = (span.1.min(from), span.2.max(to));
@@ -1507,10 +1643,10 @@ impl Batch {
                             let copy = std::sync::Arc::as_ptr(shadow) as usize;
                             let i = *self.front_at.entry(copy).or_insert_with(|| {
                                 self.fallback_front_spans.push((copy, usize::MAX, 0));
-                                self.front_given.push(0);
+                                self.fallback_front_given.push(0);
                                 self.fallback_front_spans.len() - 1
                             });
-                            self.front_given[i] = 1;
+                            self.fallback_front_given[i] = 1;
                         }
                         &Step::Copy(dst, _, len) if len > 0 => {
                             if !front_stop_all {
@@ -1555,21 +1691,35 @@ impl Batch {
                     }
                 }
             }
-            spans.extend(
-                self.fallback_front_spans
-                    .drain(..)
-                    .filter(|s| s.1 < s.2)
-                    .filter_map(|(key, from, to)| Some((*self.spans_at.get(&key)?, from, to))),
-            );
+            for slot in &mut self.spans {
+                slot.pre_from = usize::MAX;
+                slot.pre_to = 0;
+            }
+            for (key, from, to) in self.fallback_front_spans.drain(..) {
+                if from < to
+                    && let Some(&span_idx) = self.spans_at.get(&key)
+                {
+                    let slot = &mut self.spans[span_idx];
+                    slot.pre_from = from;
+                    slot.pre_to = to;
+                    if to - from >= LARGE {
+                        large_spans.push((span_idx, from, to));
+                    } else {
+                        spans.push((span_idx, from, to));
+                    }
+                }
+            }
+            self.ahead_active = true;
             self.front = true;
             self.post_write = false;
             self.last_ahead = (0, 0, 0);
-            self.ahead_spans.clear();
-            self.ahead_spans.resize(self.spans.len(), (usize::MAX, 0));
-            for &(span_idx, from, to) in &spans {
-                self.ahead_spans[span_idx] = (from, to);
-            }
         }
+        let mut n_small = spans.len();
+        if !large_spans.is_empty() {
+            spans.extend_from_slice(&large_spans);
+            large_spans.clear();
+        }
+        self.front_large = large_spans;
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let _flush = crate::timeline::span("refreshes of copies");
@@ -1591,11 +1741,12 @@ impl Batch {
             let all = spans.len();
             let ahead_snap = &self.ahead_snap;
             let all_spans = &self.spans;
-            spans.retain(|&(idx, from, to)| !all_spans[idx].0.nothing_new_raw(ahead_snap, from, to - from));
+            spans.retain(|&(idx, from, to)| !all_spans[idx].shadow().nothing_new_raw(ahead_snap, from, to - from));
             let skipped = (all - spans.len()) as u64;
             if skipped != 0 {
                 FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
             }
+            pre_partitioned = false;
         }
         if spans.is_empty() && due.is_empty() {
             spans.clear();
@@ -1610,7 +1761,7 @@ impl Batch {
         let ahead = !kept && spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> =
-                spans.iter().filter(|r| self.spans[r.0].0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+                spans.iter().filter(|r| self.spans[r.0].shadow().asked_ahead()).map(|r| (r.1, r.2)).collect();
             FRONT[3].fetch_add(ranges.len() as u64, Ordering::Relaxed);
             if !ranges.is_empty() {
                 crate::watch::ask_ahead(&ranges);
@@ -1624,15 +1775,16 @@ impl Batch {
         if due.len() > 1 {
             largest_first(&mut due, |staging| staging.memory().1);
         }
-        const LARGE: usize = 128 << 10;
-        let mut n_small = spans.len();
-        let mut i = 0;
-        while i < n_small {
-            if spans[i].2 - spans[i].1 >= LARGE {
-                n_small -= 1;
-                spans.swap(i, n_small);
-            } else {
-                i += 1;
+        if !pre_partitioned {
+            n_small = spans.len();
+            let mut i = 0;
+            while i < n_small {
+                if spans[i].2 - spans[i].1 >= LARGE {
+                    n_small -= 1;
+                    spans.swap(i, n_small);
+                } else {
+                    i += 1;
+                }
             }
         }
         if split_giant_spans_enabled() && n_small < spans.len() {
@@ -1648,10 +1800,10 @@ impl Batch {
                     dirty_stripe,
                     fused_sift,
                     |idx| {
-                        let sh = &all_spans[idx].0;
+                        let sh = all_spans[idx].shadow();
                         !sh.asked_ahead() && sh.carded()
                     },
-                    |idx, from, to| all_spans[idx].0.nothing_new_raw(ahead_snap, from, to - from),
+                    |idx, from, to| all_spans[idx].shadow().nothing_new_raw(ahead_snap, from, to - from),
                 );
                 extra += d_extra;
                 if d_clean != 0 {
@@ -1703,7 +1855,7 @@ impl Batch {
             GUARD_RANGES.with_borrow_mut(|gr| {
                 gr.clear();
                 for &(span_idx, from, to) in &spans {
-                    if !all_spans[span_idx].0.asked_ahead() {
+                    if !all_spans[span_idx].shadow().asked_ahead() {
                         gr.push((from, to));
                     }
                 }
@@ -1718,7 +1870,7 @@ impl Batch {
         let steal = refresh_steal_enabled();
         let dirty_chunks = std::sync::Mutex::new(Vec::<(usize, usize, usize)>::new());
         if fused_sift {
-            const CHUNK: usize = 16;
+            const CHUNK: usize = 32;
             let n_due = due.len();
             let small_chunks = n_small.div_ceil(CHUNK);
             crate::shadow::wide_each_scoped(n_large + n_due + small_chunks, 1, &|lo, hi| {
@@ -1728,7 +1880,7 @@ impl Batch {
                 for idx in lo..hi {
                     if idx < n_large {
                         let (span_idx, from, to) = spans[n_small + idx];
-                        let shadow = &all_spans[span_idx].0;
+                        let shadow = all_spans[span_idx].shadow();
                         if shadow.nothing_new_raw(ahead_snap, from, to - from) {
                             noops += 1;
                             continue;
@@ -1780,7 +1932,7 @@ impl Batch {
                         let s_hi = (s_lo + CHUNK).min(n_small);
                         let ti = prof.then(std::time::Instant::now);
                         for &(span_idx, from, to) in &spans[s_lo..s_hi] {
-                            let shadow = &all_spans[span_idx].0;
+                            let shadow = all_spans[span_idx].shadow();
                             if shadow.nothing_new_raw(ahead_snap, from, to - from) {
                                 noops += 1;
                                 continue;
@@ -1820,7 +1972,7 @@ impl Batch {
                         continue;
                     };
                     let (span_idx, from, to) = if s < n_large { spans[n_small + s] } else { spans[s - n_large] };
-                    let shadow = &all_spans[span_idx].0;
+                    let shadow = all_spans[span_idx].shadow();
                     if steal && s < n_large && to - from > STEAL_MIN_SPAN {
                         if !shadow.asked_ahead() && !shadow.unwatched() {
                             let _ = crate::watch::ensure_asked(from, to, true);
@@ -1855,7 +2007,7 @@ impl Batch {
                 crate::shadow::wide_each_scoped(chunks.len(), 1, &|lo, hi| {
                     let _in_wide = crate::shadow::enter_refresh_wide();
                     for &(span_idx, c_from, c_to) in &chunks[lo..hi] {
-                        let shadow = &all_spans[span_idx].0;
+                        let shadow = all_spans[span_idx].shadow();
                         let ti = prof.then(std::time::Instant::now);
                         Self::update_with(ahead_snap, shadow, c_from, c_to);
                         if let Some(t) = ti {

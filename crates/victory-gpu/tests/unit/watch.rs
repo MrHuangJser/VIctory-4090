@@ -3808,6 +3808,29 @@ fn cold_ww_skipped_non_promotable_blocks_enter_cooldown_and_never_starve_higher_
     unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
 }
 
+#[test]
+fn nothing_new_covered_matches_written_epochs_without_ahead_probe() {
+    use std::sync::atomic::AtomicU64;
+    let base_page = 0x2000_0000usize / PAGE;
+    let start = base_page * PAGE;
+    let end = start + 4 * PAGE;
+    let now = next_asking();
+    let copied: Vec<AtomicU64> = (0..4).map(|_| AtomicU64::new(now)).collect();
+
+    // Even with no `ahead` window active, `nothing_new_covered` returns true when
+    // WRITTEN_EPOCHS <= copied_at.
+    assert!(nothing_new_covered(start, end, base_page, &copied, 0));
+
+    // Recording a newer write on page 2 immediately makes `nothing_new_covered` return false.
+    let newer = next_asking();
+    note_global_page(base_page + 2, WHOLE, newer);
+    assert!(!nothing_new_covered(start, end, base_page, &copied, 0));
+    assert!(nothing_new_covered(start, start + 2 * PAGE, base_page, &copied, 0));
+
+    // Once `ranged >= newer`, `nothing_new_covered` returns true again.
+    assert!(nothing_new_covered(start, end, base_page, &copied, newer));
+}
+
 /// Pre-screen micro-benchmark for Wave 18 Step 2A (`COLD_WW_PROTECTED`):
 /// models the `PID 30636` `wcdemand` workload (128 MiB `MEM_WRITE_WATCH` region:
 /// 124 MiB cold + 4 MiB hot, 64 spans/ask) comparing `ask_once` without vs with

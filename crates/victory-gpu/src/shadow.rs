@@ -223,6 +223,11 @@ pub(crate) struct Shadow {
     /// Every slot is 1 MiB VA-aligned, so full shadows and sub-spans prove
     /// unchanged in 1 `AtomicU64` load per covered 1 MiB stripe.
     clean_stripe_epochs: Box<[AtomicU64]>,
+    /// Lock-free SeqLock single-stripe sub-1 MiB clean epoch cache (`#858` 20B-3):
+    /// `[seq, from, to, packed_epoch]`, where `seq` is even when stable and odd
+    /// while a writer is updating (`packed_epoch` uses the same bit-63 tag as
+    /// `clean_stripe_epochs`). Invalidated in `clear_clean_stripes()`.
+    clean_sub: [AtomicU64; 4],
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
@@ -2681,6 +2686,7 @@ impl Shadow {
                 let count = ((end_u - 1) >> 20).saturating_sub(start_u >> 20) + 1;
                 (0..count).map(|_| AtomicU64::new(0)).collect()
             },
+            clean_sub: [const { AtomicU64::new(0) }; 4],
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
             flights: Mutex::default(),
@@ -2885,8 +2891,8 @@ impl Shadow {
             if let Some(learned) = &self.gpu_written_pieces {
                 learned.note_pending_range(range.0, range.1);
             }
-            self.clear_clean_stripes();
             self.has_pending.store(true, Ordering::Release);
+            self.clear_clean_stripes();
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -2911,8 +2917,8 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
-        self.clear_clean_stripes();
         self.has_pending.store(true, Ordering::Release);
+        self.clear_clean_stripes();
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let start = self.start as usize;
@@ -4133,12 +4139,105 @@ impl Shadow {
     /// sub-ranges) and `refresh_front` / `update_ranges` (where clean pages need
     /// no copy in any non-pending gap).
     #[inline]
+    fn clear_clean_sub(&self) {
+        // Fast path: nothing cached and no concurrent writer.
+        if self.clean_sub[3].load(Ordering::Acquire) == 0 && (self.clean_sub[0].load(Ordering::Acquire) & 1) == 0 {
+            return;
+        }
+        loop {
+            let seq = self.clean_sub[0].load(Ordering::Acquire);
+            if (seq & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if self.clean_sub[0]
+                .compare_exchange_weak(seq, seq + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.clean_sub[3].store(0, Ordering::Release);
+                self.clean_sub[0].store(seq + 2, Ordering::Release);
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    fn clean_sub_unchanged(&self, from: usize, to: usize, watched: u8, watch_covered: bool) -> bool {
+        const WATCH_TAG: u64 = 1u64 << 63;
+        const EP48_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+        const ID12_MASK: u64 = 0x0FFF;
+        let s1 = self.clean_sub[0].load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            return false;
+        }
+        let sub_from = self.clean_sub[1].load(Ordering::Relaxed) as usize;
+        let sub_to = self.clean_sub[2].load(Ordering::Relaxed) as usize;
+        let packed = self.clean_sub[3].load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.clean_sub[0].load(Ordering::Relaxed) != s1 {
+            return false;
+        }
+        if packed == 0 || from < sub_from || to > sub_to {
+            return false;
+        }
+        if watched == GUARDED {
+            if (packed & WATCH_TAG) != 0 {
+                return false;
+            }
+            let shard = ((packed >> 48) & 0xFF) as u8;
+            let ep = packed & EP48_MASK;
+            crate::watch::shard_epoch_unchanged(shard, ep)
+        } else {
+            if !watch_covered || (packed & WATCH_TAG) == 0 {
+                return false;
+            }
+            let idx = ((packed >> 48) & ID12_MASK) as u16;
+            let ep = packed & EP48_MASK;
+            crate::watch::watch_stripe_epoch_unchanged(idx, ep)
+        }
+    }
+
+    #[inline]
+    fn commit_clean_sub_if_unchanged(&self, from: usize, to: usize, packed: u64) {
+        const WATCH_TAG: u64 = 1u64 << 63;
+        const EP48_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+        const ID12_MASK: u64 = 0x0FFF;
+        let still_unchanged = if (packed & WATCH_TAG) == 0 {
+            crate::watch::shard_epoch_unchanged(((packed >> 48) & 0xFF) as u8, packed & EP48_MASK)
+        } else {
+            crate::watch::watch_stripe_epoch_unchanged(((packed >> 48) & ID12_MASK) as u16, packed & EP48_MASK)
+        };
+        if !still_unchanged {
+            return;
+        }
+        let seq = self.clean_sub[0].load(Ordering::Acquire);
+        if (seq & 1) != 0 {
+            return;
+        }
+        if self.clean_sub[0]
+            .compare_exchange(seq, seq + 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        // Re-verify `has_pending` after taking the SeqLock so a concurrent
+        // `Shadow::writing` -> `clear_clean_stripes` can never be overwritten.
+        if !self.has_pending.load(Ordering::Acquire) {
+            self.clean_sub[1].store(from as u64, Ordering::Relaxed);
+            self.clean_sub[2].store(to as u64, Ordering::Relaxed);
+            self.clean_sub[3].store(packed, Ordering::Release);
+        }
+        self.clean_sub[0].store(seq + 2, Ordering::Release);
+    }
+
+    #[inline]
     fn clear_clean_stripes(&self) {
         for slot in &self.clean_stripe_epochs {
             if slot.load(Ordering::Relaxed) != 0 {
                 slot.store(0, Ordering::Release);
             }
         }
+        self.clear_clean_sub();
     }
 
     #[inline]
@@ -4307,7 +4406,11 @@ impl Shadow {
         if !matches!(watched, 1 | GUARDED) {
             return false;
         }
-        if watched == GUARDED && self.clean_stripes_unchanged(from, to) {
+        let single_stripe = (from >> 20) == ((to - 1) >> 20);
+        if watched == GUARDED
+            && (self.clean_stripes_unchanged(from, to)
+                || (single_stripe && self.clean_sub_unchanged(from, to, GUARDED, false)))
+        {
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -4320,7 +4423,10 @@ impl Shadow {
         let watch_covered = watch_stripes_on
             && !self.has_pending.load(Ordering::Acquire)
             && crate::watch::is_covered_by_ahead_lockfree(ahead, from, to);
-        if watch_covered && self.watch_clean_stripes_unchanged(from, to) {
+        if watch_covered
+            && (self.watch_clean_stripes_unchanged(from, to)
+                || (single_stripe && self.clean_sub_unchanged(from, to, 1, true)))
+        {
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -4341,7 +4447,32 @@ impl Shadow {
         } else {
             None
         };
-        let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to));
+        let pre_sub: Option<u64> = if single_stripe {
+            const WATCH_TAG: u64 = 1u64 << 63;
+            const EP48_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+            const ID12_MASK: u64 = 0x0FFF;
+            if let Some((_, 0)) = pre_snaps {
+                crate::watch::clean_shard_epoch(from, to).and_then(|(shard, ep)| {
+                    let ep48 = ep & EP48_MASK;
+                    (ep48 != 0).then_some(((shard as u64) << 48) | ep48)
+                })
+            } else if let Some(ref snaps) = pre_watch_snaps
+                && snaps.as_slice().is_empty()
+            {
+                let (idx, ep) = crate::watch::watch_stripe_epoch(from >> 20);
+                let ep48 = ep & EP48_MASK;
+                (ep48 != 0).then_some(WATCH_TAG | (((idx as u64) & ID12_MASK) << 48) | ep48)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let same = if watch_covered {
+            crate::watch::nothing_new_covered(from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to))
+        } else {
+            crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to))
+        };
         if same
             && let Some((snaps, n)) = pre_snaps
             && n > 0
@@ -4355,6 +4486,12 @@ impl Shadow {
             && !self.has_pending.load(Ordering::Acquire)
         {
             self.commit_watch_stripes_if_unchanged(snaps.as_slice());
+        }
+        if same
+            && let Some(packed) = pre_sub
+            && !self.has_pending.load(Ordering::Acquire)
+        {
+            self.commit_clean_sub_if_unchanged(from, to, packed);
         }
         #[cfg(feature = "diagnostics")]
         if same {

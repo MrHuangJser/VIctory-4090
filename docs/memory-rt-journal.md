@@ -3527,6 +3527,28 @@ Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-vis
 - **Wave 20-Pre Control (`PID 32168`, `VICTORY_ASYNC_COMPUTE=0`, `skip_intro=true`)**: `CARDMETER title = 18.12 ms` (`-0.34 ms` vs `30432`'s `18.46 ms`), `gpu_busy = 19.19 ms` (`-0.39 ms`), `refreshes = 8.40 ms` (`-0.10 ms`), `no_room = 0`, `0` PSO evictions, `3.66 GB` VRAM headroom, `heap_tex` post-warp `804 vs 1,123 ms` (`-28%`), `0` errors, `1,399` unique frames **`0` visual defects**.
 - **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `victory-core` (`34/34`), `victory-hle` `xstore` (`10/10`), `victory-gpu` (`1,087/1,087`), `cargo xtask policy --staged` pass.
 
+---
+
+## 2026-12-11 (Wave 20B + `COLD_WW` Fast Reserve Fix): `SpanSlot` 48B Fusion, `clean_sub` SeqLock, & Zero `wcdemand` Cooldown Lock-Out
+
+### 1. Wave 20C Post-Mortem (Reverted)
+- `victory-shader` pure LICM + `RayQuery` handle reuse + barrier pruning (`PID 18048`, `512/512` tests) passed visual QA (`0` defects), but hoisting up to `16` ALU + `8` CBV values into loop preheaders increased Ada Lovelace VGPR register pressure (`CARDMETER title 18.12 -> 18.62 ms`, Sprint `20.43 ms`). Cleanly reverted `crates/victory-shader/` (`PID 30384` immediately recovered `-0.37 ms` GPU to `18.25 ms`, beating baseline `30432`'s `18.46 ms`).
+
+### 2. Root Cause & Fixes Landed (`crates/victory-gpu/src/{host/refresh.rs,host/cross.rs,host.rs,shadow.rs,watch.rs}`)
+- **Wave 20B-1/2 (`host/refresh.rs`, `host/cross.rs`)**:
+  - Fused 5 parallel `Vec`s into a single `<= 48 B` cache-line-packed `SpanSlot` borrowing `NonNull<Shadow>` (eliminating ~40K atomic `Arc` RMWs/frame; micro-bench `perf_screen_copy_spans_l1_cache` **`+39.7%`**).
+  - Added O(1) `coming_split` fast-skip, hoisted `summary.spans` loop invariants, single-pass `small/large` `refresh_front` partition, and `CHUNK 16 -> 32`.
+- **Wave 20B-3 (`shadow.rs`, `watch.rs`)**:
+  - Added 32-byte lock-free SeqLock `clean_sub: [AtomicU64; 4]` on `Shadow` (fixing sub-1 MiB clean span misses with TOCTOU-free `#291` epoch validation and `has_pending` Release ordering before `clear_clean_stripes()`) + `watch::nothing_new_covered()` eliminating duplicate `published()`/`ahead_contains()` probes.
+- **`COLD_WW` Cooldown & Reserve Ramp Fix (`watch.rs`)**:
+  - Separated non-escalating `30`-frame cooldown for `open_cold_ww_range` (`wcdemand::allocated`/`freeing`) from `180 -> 600`-frame VEH write-fault escalation (`handle_cold_ww_fault`), and added one-shot `COLD_STREAK_RESERVE = 32` (`Pass 1.5`) exempting `>= 1 MiB` uncommitted `MEM_RESERVE` runs from the `VirtualProtect` budget (`ask_watch -1.03 ms`: `7.18 -> 6.15 ms` on `skip_intro` runs).
+
+### 3. Verification vs Official Baseline `PID 30432`
+- **A/B (`PID 18048` + `PID 151454-30384`)**: `finding = 2.17–2.26 ms` (record, vs `2.45 ms` baseline), `refreshes = 7.67 ms` (`6.3–6.8 ms` Sprint), `CARDMETER title = 18.25 ms` (`< 18.46 ms` baseline), `no_room = 0`, `0` PSO evictions, `3.24 GB` VRAM headroom, `0` errors.
+- **Visual QA (2/2 consecutive runs: `18048` + `30384` = `2,385` unique frames, `9` scene cuts matching `30432`)**: **`0` confirmed defects**.
+- **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `cargo test --locked -p victory-gpu --lib -- --test-threads=1` (`1,090/1,090` passed), `cargo xtask policy --staged` pass.
+
+
 
 
 

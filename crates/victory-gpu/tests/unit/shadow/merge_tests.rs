@@ -614,7 +614,7 @@ fn clean_stripe_epochs_hits_subspans_and_1mib_stripes_and_invalidates_on_pending
     let mut title = vec![0u8; TWO_MIB];
     let mut host_mem = vec![0u8; TWO_MIB];
     let start = title.as_mut_ptr() as usize;
-    let shadow = Shadow::unbacked(start as u64, host_mem.as_mut_ptr(), TWO_MIB as u64, false);
+    let shadow = Shadow::unbacked(start as u64, host_mem.as_mut_ptr(), TWO_MIB as u64, true);
     let base_stripe = start >> 20;
     let expected_stripes = ((start + TWO_MIB - 1) >> 20) - base_stripe + 1;
     assert_eq!(shadow.clean_stripe_epochs.len(), expected_stripes);
@@ -646,6 +646,68 @@ fn clean_stripe_epochs_hits_subspans_and_1mib_stripes_and_invalidates_on_pending
     assert!(!shadow.watch_clean_stripes_unchanged(stripe0_end, start + TWO_MIB));
     shadow.clear_clean_stripes();
     assert!(!shadow.watch_clean_stripes_unchanged(start, stripe0_end));
+}
+
+#[test]
+fn clean_sub_seqlock_hits_sub_1mib_spans_and_invalidates_on_stripe_bump_and_writing() {
+    use super::{GUARDED, Shadow};
+    use std::sync::atomic::Ordering;
+    const TWO_MIB: usize = 2 << 20;
+    const WATCH_TAG: u64 = 1u64 << 63;
+    const EP48_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+    const ID12_MASK: u64 = 0x0FFF;
+
+    let mut title = vec![0u8; TWO_MIB];
+    let mut host_mem = vec![0u8; TWO_MIB];
+    let start = title.as_mut_ptr() as usize;
+    let shadow = Shadow::unbacked(start as u64, host_mem.as_mut_ptr(), TWO_MIB as u64, true);
+
+    // Pick a sub-1 MiB span strictly inside one 1 MiB VA stripe.
+    let aligned_stripe = ((start >> 20) + 1) << 20;
+    let sub_from = aligned_stripe + (64 << 10);
+    let sub_to = aligned_stripe + (256 << 10);
+    assert!(sub_to <= start + TWO_MIB);
+    assert_eq!(sub_from >> 20, (sub_to - 1) >> 20);
+
+    // 1. MEM_WRITE_WATCH (`watched == 1`) sub-stripe commit, exact/narrow hit, outside miss, tag isolation.
+    let (idx, wep) = crate::watch::watch_stripe_epoch(sub_from >> 20);
+    let packed_w = WATCH_TAG | (((idx as u64) & ID12_MASK) << 48) | (wep & EP48_MASK);
+    shadow.commit_clean_sub_if_unchanged(sub_from, sub_to, packed_w);
+    assert!(shadow.clean_sub_unchanged(sub_from, sub_to, 1, true));
+    assert!(shadow.clean_sub_unchanged(sub_from + (64 << 10), sub_to - (64 << 10), 1, true));
+    assert!(!shadow.clean_sub_unchanged(sub_from - 4096, sub_to, 1, true), "wider range must miss");
+    assert!(!shadow.clean_sub_unchanged(sub_from, sub_to, 1, false), "uncovered watch span must miss");
+    assert!(!shadow.clean_sub_unchanged(sub_from, sub_to, GUARDED, false), "WATCHED tag must not match GUARDED");
+
+    // 2. Shadow::writing (`clear_clean_stripes` -> `clear_clean_sub`) invalidates immediately,
+    // and `commit_clean_sub_if_unchanged` refuses to commit while `has_pending == true`.
+    shadow.writing(sub_from, sub_to - sub_from);
+    assert!(!shadow.clean_sub_unchanged(sub_from, sub_to, 1, true), "Shadow::writing must clear clean_sub");
+    assert!(shadow.has_pending.load(Ordering::Acquire));
+    shadow.commit_clean_sub_if_unchanged(sub_from, sub_to, packed_w);
+    assert!(!shadow.clean_sub_unchanged(sub_from, sub_to, 1, true), "must not commit clean_sub while has_pending");
+
+    // 3. After pending clears, bumping `WATCH_STRIPE_EPOCHS` invalidates `clean_sub` immediately.
+    shadow.has_pending.store(false, Ordering::Release);
+    shadow.commit_clean_sub_if_unchanged(sub_from, sub_to, packed_w);
+    assert!(shadow.clean_sub_unchanged(sub_from, sub_to, 1, true));
+    // Bump the 1 MiB watch stripe epoch via a simulated CPU write in that stripe.
+    let (_, before_ep) = crate::watch::watch_stripe_epoch(sub_from >> 20);
+    crate::watch::landed_direct_range(sub_from, 4096);
+    let (_, after_ep) = crate::watch::watch_stripe_epoch(sub_from >> 20);
+    assert_ne!(before_ep, after_ep, "landed_direct_range must bump watch stripe epoch");
+    assert!(!shadow.clean_sub_unchanged(sub_from, sub_to, 1, true), "stripe epoch bump must invalidate clean_sub");
+
+    // 4. GUARDED sub-stripe round-trip and tag isolation.
+    let ep0 = (1..=64u64).find(|&e| crate::watch::shard_epoch_unchanged(0, e)).unwrap_or(0);
+    if ep0 != 0 {
+        let packed_g = ep0 & EP48_MASK;
+        shadow.commit_clean_sub_if_unchanged(sub_from, sub_to, packed_g);
+        assert!(shadow.clean_sub_unchanged(sub_from, sub_to, GUARDED, false));
+        assert!(!shadow.clean_sub_unchanged(sub_from, sub_to, 1, true), "GUARDED tag must not match WATCHED");
+        shadow.clear_clean_stripes();
+        assert!(!shadow.clean_sub_unchanged(sub_from, sub_to, GUARDED, false));
+    }
 }
 
 #[test]

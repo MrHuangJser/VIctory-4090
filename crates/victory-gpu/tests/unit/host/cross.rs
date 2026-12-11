@@ -317,19 +317,25 @@ fn clearing_pre_front_spans_stops_refresh_front_from_overwriting_staged_shadow()
 
     let mut batch = super::Batch::default();
     batch.pre_front_ready = true;
-    batch.spans.push((shadow.clone(), start, start + 4096));
+    batch.spans.push(super::refresh::SpanSlot::with_pre(
+        &shadow,
+        start,
+        start + 4096,
+        start,
+        start + 4096,
+        0,
+    ));
     batch.spans_at.insert(key, 0);
-    batch.pre_front_spans.push((start, start + 4096));
-    batch.front_given.push(0);
-    batch.front_post_refresh.push(false);
 
-    // Simulate `stage_noncarded_conflicts` claiming index 0 and clearing `pre_front_spans[0]`.
-    assert_eq!(batch.pre_front_spans.first().copied(), Some((start, start + 4096)));
-    batch.pre_front_spans[0] = (usize::MAX, 0);
+    // Simulate `stage_noncarded_conflicts` claiming index 0 and clearing `spans[0].pre_from..pre_to`.
+    assert_eq!((batch.spans[0].pre_from, batch.spans[0].pre_to), (start, start + 4096));
+    batch.spans[0].pre_from = usize::MAX;
+    batch.spans[0].pre_to = 0;
     batch.ahead.insert(key, (start, start + 4096));
 
     batch.refresh_front(&[], &[]);
-    assert_eq!(batch.ahead_spans[0], (usize::MAX, 0));
+    assert!(batch.ahead_active);
+    assert_eq!((batch.spans[0].pre_from, batch.spans[0].pre_to), (usize::MAX, 0));
     assert_eq!(host_mem[0], 0x11, "refresh_front must not overwrite a shadow cleared by cross");
 }
 

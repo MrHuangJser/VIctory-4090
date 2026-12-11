@@ -1591,10 +1591,10 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
     } else {
         let mut lo = usize::MAX;
         let mut hi = 0usize;
-        for &(_, r_from, r_to) in &batch.spans {
-            if r_from < r_to {
-                lo = lo.min(r_from);
-                hi = hi.max(r_to);
+        for slot in &batch.spans {
+            if slot.from < slot.to {
+                lo = lo.min(slot.from);
+                hi = hi.max(slot.to);
             }
         }
         (lo, hi)
@@ -1727,24 +1727,25 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
     // Store compact indices without cloning `Arc<Shadow>` until committing ops/waits.
     let mut candidates = PLAN_CANDS_TLS.with_borrow_mut(std::mem::take);
     candidates.clear();
-    for (span_idx, (reader, r_from, r_to)) in batch.spans.iter().enumerate() {
+    for (span_idx, slot) in batch.spans.iter().enumerate() {
+        let (r_from, r_to) = (slot.from, slot.to);
         // Inline `[r_from, r_to)` is a superset of `[from, to)` after clamping
         // to `reader.span()`, so binary-search `latest` BEFORE dereferencing
-        // `Arc<Shadow>` (eliminating ~95–98% of L3 cache misses in `cross::plan`
+        // `Shadow` (eliminating ~95–98% of L3 cache misses in `cross::plan`
         // and avoiding a redundant binary search inside `query_latest_writers`).
-        if *r_from >= *r_to || *r_to <= latest_min || *r_from >= latest_max {
+        if r_from >= r_to || r_to <= latest_min || r_from >= latest_max {
             continue;
         }
-        let p = latest.partition_point(|s| s.1 <= *r_from);
-        if p == latest.len() || latest[p].0 >= *r_to {
+        let p = latest.partition_point(|s| s.1 <= r_from);
+        if p == latest.len() || latest[p].0 >= r_to {
             continue;
         }
-        let reader_id = Arc::as_ptr(reader) as usize;
-        if latest[p].2 == reader_id && (p + 1 == latest.len() || latest[p + 1].0 >= *r_to) {
+        let reader_id = slot.key();
+        if latest[p].2 == reader_id && (p + 1 == latest.len() || latest[p + 1].0 >= r_to) {
             continue;
         }
-        let (r_start, r_size) = reader.span();
-        let (from, to) = ((*r_from).max(r_start as usize), (*r_to).min((r_start + r_size) as usize));
+        let (r_start, r_size) = slot.shadow().span();
+        let (from, to) = (r_from.max(r_start as usize), r_to.min((r_start + r_size) as usize));
         if from >= to || to <= latest_min || from >= latest_max {
             continue;
         }
@@ -1786,9 +1787,10 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
     let reader_writes = &batch.gpu_write_ranges;
     out.ops.reserve(candidates.len());
     for &(span_idx, writer_idx, lo, hi) in &candidates {
-        let reader = &batch.spans[span_idx].0;
+        let reader_slot = &batch.spans[span_idx];
+        let reader = reader_slot.shadow();
         let writer = &writer_shadows[writer_idx];
-        let r_ptr = Arc::as_ptr(reader) as usize;
+        let r_ptr = reader_slot.key();
         let written_now = if reader_writes.is_empty() {
             false
         } else {
@@ -1819,7 +1821,7 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
                 crate::watch::materialize_gpu_resident_range(lo, hi);
                 if !reader.in_place() && !writer.in_place() {
                     out.ops.push(CrossOp {
-                        reader: reader.clone(),
+                        reader: reader_slot.clone_arc(),
                         writer: writer.clone(),
                         lo,
                         hi,
@@ -1831,7 +1833,7 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
                 out.extra_ask.push((lo, hi));
             }
             out.ops.push(CrossOp {
-                reader: reader.clone(),
+                reader: reader_slot.clone_arc(),
                 writer: writer.clone(),
                 lo,
                 hi,
@@ -1992,10 +1994,10 @@ pub(super) fn collect_noncarded_reads(
     };
     for &(key, span_idx_u32) in &batch.noncarded_spans {
         let span_idx = span_idx_u32 as usize;
-        let (shadow, from, to) = &batch.spans[span_idx];
-        let (start, size) = shadow.span();
-        let lo = (*from).max(start as usize);
-        let hi = (*to).min((start + size) as usize);
+        let slot = &batch.spans[span_idx];
+        let (start, size) = slot.shadow().span();
+        let lo = slot.from.max(start as usize);
+        let hi = slot.to.min((start + size) as usize);
         if lo < hi {
             if has_extras {
                 span_to_out[span_idx] = out.len() as u32;
@@ -2268,8 +2270,9 @@ pub(super) fn stage_noncarded_conflicts(
     }
     let mut dirty_jobs: Vec<DirtyJob> = Vec::new();
     for &(idx, fence, f_lo_raw, f_hi_raw, gpu_written) in &merged {
-        let (dst, r_from, r_to) = (&batch.spans[idx].0, batch.spans[idx].1, batch.spans[idx].2);
-        let key = Arc::as_ptr(dst) as usize;
+        let slot = batch.spans[idx];
+        let (dst, r_from, r_to) = (slot.shadow(), slot.from, slot.to);
+        let key = slot.key();
         let (s_start, s_size) = dst.span();
         let (s_lo, s_hi) = (s_start as usize, (s_start + s_size) as usize);
         let f_lo = (f_lo_raw & !PAGE_MASK).max(s_lo);
@@ -2280,8 +2283,8 @@ pub(super) fn stage_noncarded_conflicts(
             continue;
         }
         let has_gpu_write = batch.pre_front_written.contains_key(&key);
-        let has_post = batch.front_post_refresh.get(idx).copied().unwrap_or(true);
-        let span_matches = batch.pre_front_spans.get(idx).copied() == Some((r_from, r_to));
+        let has_post = (slot.flags & super::refresh::SPAN_POST_REFRESH) != 0;
+        let span_matches = slot.pre_from == r_from && slot.pre_to == r_to;
         let landing_touches =
             !landing_ranges.is_empty() && landing_ranges.iter().any(|&(a, b)| a < ov_hi && b > ov_lo);
         // Ultra-fast skip before touching `alias_writes`: when no `Step::Copy`
@@ -2348,10 +2351,11 @@ pub(super) fn stage_noncarded_conflicts(
         // title memory first and `stage_deferred_preuploads` uploads the final
         // dirty slices on the GPU after `F1` finishes.
         if !has_gpu_write && !batch.front_has_run && !dst.in_place() && u_from < u_to {
-            if batch.pre_front_ready && idx < batch.pre_front_spans.len() {
-                batch.pre_front_spans[idx] = (usize::MAX, 0);
+            if batch.pre_front_ready && idx < batch.spans.len() {
+                batch.spans[idx].pre_from = usize::MAX;
+                batch.spans[idx].pre_to = 0;
             }
-            batch.deferred_preupload.insert(key, (dst.clone(), u_from, u_to, fence));
+            batch.deferred_preupload.insert(key, (slot.clone_arc(), u_from, u_to, fence));
             continue;
         }
 
@@ -2433,7 +2437,7 @@ pub(super) fn stage_noncarded_conflicts(
         let probe = |lo: usize, hi: usize| {
             for i in lo..hi {
                 let job = &jobs_ref[i];
-                let dirty = all_spans[job.idx].0.dirty_free_runs(ahead_snap, job.u_from, job.u_to - job.u_from);
+                let dirty = all_spans[job.idx].shadow().dirty_free_runs(ahead_snap, job.u_from, job.u_to - job.u_from);
                 // SAFETY: each index `i` is written exclusively by this worker.
                 unsafe { slots.write(i, dirty) };
             }
@@ -2453,7 +2457,8 @@ pub(super) fn stage_noncarded_conflicts(
             };
             if job.is_case_a {
                 if dirty.runs.is_empty() {
-                    batch.pre_front_spans[job.idx] = (usize::MAX, 0);
+                    batch.spans[job.idx].pre_from = usize::MAX;
+                    batch.spans[job.idx].pre_to = 0;
                     batch.ahead.insert(job.key, (job.r_from, job.r_to));
                     continue;
                 }
@@ -2465,7 +2470,7 @@ pub(super) fn stage_noncarded_conflicts(
                         r_from: job.r_from,
                         r_to: job.r_to,
                         fence: job.fence,
-                        dst: batch.spans[job.idx].0.clone(),
+                        dst: batch.spans[job.idx].clone_arc(),
                         dirty,
                     });
                 } else {
@@ -2477,13 +2482,14 @@ pub(super) fn stage_noncarded_conflicts(
                 }
             } else if dirty.runs.is_empty() {
                 if job.only_front {
-                    batch.pre_front_spans[job.idx] = (usize::MAX, 0);
+                    batch.spans[job.idx].pre_from = usize::MAX;
+                    batch.spans[job.idx].pre_to = 0;
                     batch.ahead.insert(job.key, (job.r_from, job.r_to));
                 }
             } else {
                 if prof {
                     NC_WAIT_WHY[8].fetch_add(1, Ordering::Relaxed);
-                    NC_WAIT_WHY[10].fetch_max(batch.spans[job.idx].0.span().1 >> 10, Ordering::Relaxed);
+                    NC_WAIT_WHY[10].fetch_max(batch.spans[job.idx].shadow().span().1 >> 10, Ordering::Relaxed);
                     NC_WAIT_WHY[11].fetch_max((dirty.bytes >> 10) as u64, Ordering::Relaxed);
                 }
                 max_host = Some(max_host.map_or(job.fence, |m| m.max(job.fence)));
@@ -2520,7 +2526,8 @@ pub(super) fn stage_noncarded_conflicts(
                         runs.push((a, b, off));
                         off += len;
                     }
-                    batch.pre_front_spans[s.idx] = (usize::MAX, 0);
+                    batch.spans[s.idx].pre_from = usize::MAX;
+                    batch.spans[s.idx].pre_to = 0;
                     batch.ahead.insert(s.key, (s.r_from, s.r_to));
                     items.push((s.dst.clone(), runs));
                     to_commit.push((s.dst, s.dirty));

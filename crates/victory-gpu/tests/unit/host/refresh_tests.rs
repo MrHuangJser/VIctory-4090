@@ -957,10 +957,8 @@ fn perf_screen_refresh_front_88pct_noop() {
         crate::watch::ask_once(&asked);
         batch.spans.clear();
         batch.spans_at.clear();
-        batch.pre_front_spans.clear();
         batch.fallback_front_spans.clear();
-        batch.front_given.clear();
-        batch.front_post_refresh.clear();
+        batch.fallback_front_given.clear();
         batch.pre_front_ready = true;
         batch.pre_front_due.clear();
         batch.ahead_snap.clear();
@@ -969,10 +967,7 @@ fn perf_screen_refresh_front_88pct_noop() {
             let key = Arc::as_ptr(s) as usize;
             let idx = batch.spans.len();
             batch.spans_at.insert(key, idx);
-            batch.spans.push((s.clone(), from, to));
-            batch.pre_front_spans.push((from, to));
-            batch.front_given.push(0);
-            batch.front_post_refresh.push(false);
+            batch.spans.push(super::refresh::SpanSlot::with_pre(s, from, to, from, to, 0));
         };
         push_span(&giant_shadow, giant_title, giant_title + GIANT_LEN);
         for (s, addr, _) in &med_shadows {
@@ -988,9 +983,9 @@ fn perf_screen_refresh_front_88pct_noop() {
         crate::watch::ask_once_end();
 
         // Correctness check: every dirtied shadow reflects `val` byte-exact,
-        // and `ahead_spans` received the O(1)-swapped pre_front spans.
-        assert_eq!(batch.ahead_spans.len(), batch.spans.len());
-        assert_eq!(batch.ahead_spans[0], (giant_title, giant_title + GIANT_LEN));
+        // and `ahead_active` published `spans[i].pre_from..pre_to` in O(1).
+        assert!(batch.ahead_active);
+        assert_eq!((batch.spans[0].pre_from, batch.spans[0].pre_to), (giant_title, giant_title + GIANT_LEN));
         // SAFETY: test-owned host shadow mappings.
         unsafe {
             assert_eq!(*med_shadows[round % MED_COUNT].2, val);
@@ -1621,7 +1616,7 @@ fn pending_spans_tracks_only_writers_and_stale_candidates_matches_full_scan() {
         if sh.writes_pending() {
             batch.pending_spans.push(idx as u32);
         }
-        batch.spans.push((sh.clone(), addr, addr + PAGE));
+        batch.spans.push(super::refresh::SpanSlot::new(&sh, addr, addr + PAGE, 0));
         shadows.push((sh, addr));
     }
     assert_eq!(batch.pending_spans, vec![7, 29, 55]);
@@ -1629,8 +1624,11 @@ fn pending_spans_tracks_only_writers_and_stale_candidates_matches_full_scan() {
     let full: Vec<_> = batch
         .spans
         .iter()
-        .filter(|s| s.0.writes_pending_in(s.1, s.2) && !s.0.nothing_new_raw(&batch.ahead_snap, s.1, s.2 - s.1))
-        .cloned()
+        .filter_map(|s| {
+            let sh = s.shadow();
+            (sh.writes_pending_in(s.from, s.to) && !sh.nothing_new_raw(&batch.ahead_snap, s.from, s.to - s.from))
+                .then(|| (s.clone_arc(), s.from, s.to))
+        })
         .collect();
     assert_eq!(cands.len(), 3);
     assert_eq!(cands.len(), full.len());
@@ -1676,6 +1674,7 @@ fn perf_screen_wave14_r2_pending_spans_and_small_inline() {
     let region = title(PAGE * 64, false);
     let mut batch = Batch::default();
     let mut pending_indices = Vec::with_capacity(N_PENDING);
+    let mut owned_shadows = Vec::with_capacity(N_SPANS);
     for i in 0..N_SPANS {
         let addr = region + (i % 64) * PAGE;
         let dst = memory(4096);
@@ -1684,25 +1683,28 @@ fn perf_screen_wave14_r2_pending_spans_and_small_inline() {
             sh.writing(addr, 4096);
             pending_indices.push(i as u32);
         }
-        batch.spans.push((sh, addr, addr + 4096));
+        batch.spans.push(super::refresh::SpanSlot::new(&sh, addr, addr + 4096, 0));
+        owned_shadows.push(sh);
     }
     batch.pending_spans = pending_indices;
 
     let run_old_scan = || -> usize {
         let mut total = 0usize;
         for _ in 0..SUBS {
-            let any = batch
-                .spans
-                .iter()
-                .any(|s| s.0.writes_pending_in(s.1, s.2) && !s.0.nothing_new_raw(&batch.ahead_snap, s.1, s.2 - s.1));
+            let any = batch.spans.iter().any(|s| {
+                let sh = s.shadow();
+                sh.writes_pending_in(s.from, s.to) && !sh.nothing_new_raw(&batch.ahead_snap, s.from, s.to - s.from)
+            });
             if any {
                 let c: Vec<_> = batch
                     .spans
                     .iter()
-                    .filter(|s| {
-                        s.0.writes_pending_in(s.1, s.2) && !s.0.nothing_new_raw(&batch.ahead_snap, s.1, s.2 - s.1)
+                    .filter_map(|s| {
+                        let sh = s.shadow();
+                        (sh.writes_pending_in(s.from, s.to)
+                            && !sh.nothing_new_raw(&batch.ahead_snap, s.from, s.to - s.from))
+                            .then(|| (s.clone_arc(), s.from, s.to))
                     })
-                    .cloned()
                     .collect();
                 total += c.len();
             }
@@ -2010,4 +2012,44 @@ fn gpu_write_resident_records_in_gpu_write_ranges_without_setting_summary_gpu_wr
         "Step::GpuWriteResident must NOT set spans flag bit 1 (written)"
     );
     assert_eq!(summary.non_refresh, vec![1u32]);
+}
+
+#[test]
+fn span_slot_packs_into_one_cache_line_and_clone_arc_preserves_refcount() {
+    use super::refresh::{SPAN_GIVEN, SPAN_POST_REFRESH, SpanSlot};
+
+    assert!(
+        std::mem::size_of::<SpanSlot>() <= 48,
+        "SpanSlot must stay <= 48 B (1 cache line), got {} B",
+        std::mem::size_of::<SpanSlot>()
+    );
+    let mut title = vec![0u8; 4096];
+    let mut host = vec![0u8; 4096];
+    let start = title.as_mut_ptr() as usize;
+    let sh = Shadow::unbacked(start as u64, host.as_mut_ptr(), 4096, false);
+    let base = Arc::strong_count(&sh);
+
+    // Borrowing into `SpanSlot` performs ZERO atomic `Arc` refcount increments.
+    let slot = SpanSlot::with_pre(&sh, start, start + 4096, start, start + 2048, SPAN_GIVEN | SPAN_POST_REFRESH);
+    assert_eq!(Arc::strong_count(&sh), base);
+    assert_eq!(slot.key(), Arc::as_ptr(&sh) as usize);
+    assert_eq!(slot.shadow().span(), (start as u64, 4096));
+    assert_eq!(slot.flags, SPAN_GIVEN | SPAN_POST_REFRESH);
+
+    // `clone_arc` produces an independent owned `Arc<Shadow>` and drops cleanly.
+    let owned = slot.clone_arc();
+    assert_eq!(Arc::strong_count(&sh), base + 1);
+    assert!(Arc::ptr_eq(&sh, &owned));
+    drop(owned);
+    assert_eq!(Arc::strong_count(&sh), base);
+
+    // `Batch::give_back` clears `spans` before recycling into `SPARE_BATCH`.
+    let mut batch = Batch::default();
+    batch.spans.push(slot);
+    batch.ahead_active = true;
+    batch.give_back();
+    let reused = Batch::reused();
+    assert!(reused.spans.is_empty());
+    assert!(!reused.ahead_active);
+    reused.give_back();
 }
