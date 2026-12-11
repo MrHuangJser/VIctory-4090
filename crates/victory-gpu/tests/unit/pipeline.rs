@@ -366,3 +366,48 @@ fn streams_yield_their_shaders() {
         );
     }
 }
+
+/// Wave 21 Track B: `Shader::release_dxil` drops the in-RAM DXIL bytecode
+/// while preserving all hot metadata, and a subsequent `Shader::dxil_bytes`
+/// transparently reloads identical bytes.
+#[cfg(windows)]
+#[test]
+fn shader_release_dxil_frees_ram_and_reloads_identically() {
+    let code = 0xBF81_0000u32.to_le_bytes();
+    let mut packet = vec![0u8; 0x1c];
+    for axis in 0..3 {
+        packet[0x0c + 2 * axis] = 1;
+    }
+    let hash = [0u8; 0x14];
+    let mut meta = vec![0u8; 0x18 + 32];
+    meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+    let size = meta.len() as u32 - 0x14;
+    meta[4..8].copy_from_slice(&size.to_le_bytes());
+    meta[8..12].copy_from_slice(&1u32.to_le_bytes());
+    meta[20] = 0x40;
+    meta[0x18] = 0x43;
+    let container = fspx_container(&[(0, &packet), (1, &hash), (6, &code), (7, &meta)]);
+    let shader = Shader {
+        stage: "compute",
+        hash: "test-release-dxil".into(),
+        container,
+        ambient: None,
+        mirror: None,
+        masked: false,
+        translated: std::sync::OnceLock::new(),
+        masked_twin: std::sync::OnceLock::new(),
+    };
+    let initial = shader.dxil_bytes().expect("minimal compute shader translates");
+    assert!(!initial.is_empty());
+    let t = shader.translated().expect("translated");
+    assert!(t.host.dxil.is_empty(), "host.dxil moved into Mutex<Option<Vec<u8>>>");
+    assert!(t.dxil.lock().unwrap().is_some(), "dxil resident before release");
+    shader.release_dxil();
+    assert!(t.dxil.lock().unwrap().is_none(), "dxil released from RAM");
+    let reloaded = shader.dxil_bytes().expect("reloads transparently after release");
+    assert_eq!(reloaded, initial);
+    assert!(
+        t.dxil.lock().unwrap().is_none(),
+        "reload must not re-pin dxil back into RAM"
+    );
+}

@@ -25,9 +25,14 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Bytes of a block; pieces of more than half of one are not pooled (with
-/// blocks made ahead, [`ahead`]: of more than one).
+/// Bytes of a staging/upload/shared block; pieces of more than half of one are not pooled.
 const BLOCK: u64 = 64 << 20;
+/// Bytes of a standard streamed-texture block (`Wave 21B-1`: 32 MiB pools all
+/// textures `<= 16 MiB` while reclaiming empty blocks 2× finer than `64 MiB`).
+const TEX_BLOCK: u64 = 32 << 20;
+/// Bytes of a small (4 KiB-aligned) streamed-texture block (`Wave 21B-1`:
+/// 16 MiB reclaims empty small-texture blocks 4× finer than `64 MiB`).
+const SMALL_TEX_BLOCK: u64 = 16 << 20;
 /// Device-local UAV buffer pool block size (16 MiB) and max pooled item size (4 MiB).
 const BUF_BLOCK: u64 = 16 << 20;
 const BUF_MAX_ITEM: u64 = 4 << 20;
@@ -37,6 +42,12 @@ const BUF_SPARE_KEPT: usize = 1;
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
 const SPARE_KEPT: usize = 64;
+/// Default Green-zone cap on empty 32 MiB blocks kept in `TEXTURES` (128 MiB)
+/// when `VICTORY_SPARE_BLOCKS` is unset (`Wave 21B-1`).
+const TEXTURE_SPARE_CAP: usize = 4;
+/// Default Green-zone cap on empty 16 MiB blocks kept in `SMALL` (32 MiB)
+/// when `VICTORY_SPARE_BLOCKS` is unset (`Wave 21B-1`).
+const SMALL_SPARE_CAP: usize = 2;
 /// The same of blocks of staging buffers, which are the PC's memory. Keep
 /// this cache to 128 MiB of host RAM while idle;
 /// host-memory pressure reduces it further to one block or none.
@@ -94,10 +105,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // A full pool can become idle while another subsystem needs the VRAM.
     // Rate-limit block destruction to avoid synchronous `CreateHeap`/WDDM storms
     // under tight or dipping VRAM budgets.
-    for textures in [&TEXTURES, &SMALL] {
-        if let Ok(mut pool) = textures.try_lock() {
-            pool.reclaim_paced(tick, texture_limit, true, max_drop, min_idle_ms);
-        }
+    let small_limit = if explicit_spare {
+        texture_limit
+    } else {
+        texture_limit.min(SMALL_SPARE_CAP)
+    };
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.reclaim_paced(tick, texture_limit, true, max_drop, min_idle_ms);
+    }
+    if let Ok(mut pool) = SMALL.try_lock() {
+        pool.reclaim_paced(tick, small_limit, true, max_drop, min_idle_ms);
     }
     refresh_hud_texture_stats();
     if let Ok(mut pool) = LOCAL_UAVS.try_lock() {
@@ -122,11 +139,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {
     match (memory, ripe_ahead) {
         (Some([budget, ..]), Some(ripe_ahead)) => {
-            // Ripe::now and Pool::rested share SPARES. Keep the ripe target and the
-            // staging ceiling; the upload and shared buffer ceilings are lower still.
+            // Ripe::now and Pool::rested share SPARES. Cap default Green-zone
+            // empty blocks to `TEXTURE_SPARE_CAP` (192 MiB) while still
+            // honoring explicit `VICTORY_RIPE_BLOCKS` (`ripe_ahead`).
+            let cap = (TEXTURE_SPARE_CAP as u64).max(ripe_ahead as u64);
             let scaled = (budget / 32 / BLOCK)
                 .max(ripe_ahead as u64)
                 .max(STAGING_KEPT as u64)
+                .min(cap)
                 .min(SPARE_KEPT as u64);
             limit.min(scaled as usize)
         }
@@ -174,10 +194,17 @@ fn local_uav_budget(memory: Option<[u64; 4]>, critical: bool) -> (usize, u64) {
         return (0, 32 << 20);
     }
     match crate::host::vram_zone_step(crate::host::current_vram_zone(), budget, used) {
-        crate::host::VramZone::Green => (BUF_SPARE_KEPT, 128 << 20),
-        crate::host::VramZone::Yellow => (1, 64 << 20),
-        crate::host::VramZone::Red => (0, 32 << 20),
+        crate::host::VramZone::Green => (BUF_SPARE_KEPT, 32 << 20),
+        crate::host::VramZone::Yellow => (1, 32 << 20),
+        crate::host::VramZone::Red => (0, 16 << 20),
     }
+}
+
+/// Total VRAM bytes currently backed by `LOCAL_UAVS` 16 MiB blocks (`hostmem` Track E).
+pub(crate) fn local_uavs_bytes() -> u64 {
+    LOCAL_UAVS
+        .try_lock()
+        .map_or(0, |p| (p.blocks.len() as u64).saturating_mul(BUF_BLOCK))
 }
 
 /// Minimum available physical RAM (`2 GiB`) required to keep the `8 MiB`
@@ -398,6 +425,7 @@ struct Pool<B> {
 }
 
 impl<B: Clone> Pool<B> {
+    #[cfg(test)]
     const fn new(most: usize) -> Pool<B> {
         Self::with_budget(most, &SPARES)
     }
@@ -689,10 +717,12 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::with_budget_and_block(SPARE_KEPT, &SPARES, TEX_BLOCK));
 /// Blocks of their own for the textures placed at multiples of 4 KiB
 /// ([`small_placement`], [`small_apart`]).
-static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static SMALL: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::with_budget_and_block(SPARE_KEPT, &SPARES, SMALL_TEX_BLOCK));
 
 /// Whether the textures placed at multiples of 4 KiB are cut from blocks of
 /// their own, never beside a texture of 64 KiB multiples
@@ -882,7 +912,7 @@ fn refresh_hud_texture_stats() {
     for p in [&TEXTURES, &SMALL] {
         if let Ok(guard) = p.try_lock() {
             let count = guard.blocks.iter().flatten().count() as u64;
-            total = total.saturating_add(count * BLOCK);
+            total = total.saturating_add(count * guard.block_size);
             free = free.saturating_add(guard.free_bytes);
         }
     }
@@ -922,7 +952,7 @@ pub(crate) fn report_texture_owners() {
     let normal = lock(&TEXTURES).census();
     let small = lock(&SMALL).census();
     let blocks = normal.blocks + small.blocks;
-    let heap_bytes = blocks * BLOCK;
+    let heap_bytes = normal.blocks * TEX_BLOCK + small.blocks * SMALL_TEX_BLOCK;
     let free_bytes = normal.free + small.free;
     let resting_bytes = normal.resting + small.resting;
     tracing::info!(blocks, heap_bytes, occupied_bytes = heap_bytes - free_bytes - resting_bytes,
@@ -1007,7 +1037,7 @@ fn stats() {
          1 MiB ({} MB), {} to 4 MiB ({} MB), {} larger ({} MB); {} of them could lie at multiples of 4 KiB and would hold {} MB where \
          they hold {} MB",
         c.blocks,
-        mb(c.blocks * BLOCK),
+        mb(c.blocks * TEX_BLOCK),
         mb(HELD.load(Ordering::Relaxed)),
         live.iter().map(|l| l[0]).sum::<u64>(),
         mb(c.free),
@@ -1471,11 +1501,12 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    let (pool, _) = pool_for(info.Alignment.max(1), true);
+    let (pool, is_small) = pool_for(info.Alignment.max(1), true);
+    let block_bytes = if is_small { SMALL_TEX_BLOCK } else { TEX_BLOCK };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: block_bytes,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
@@ -1509,7 +1540,7 @@ pub(crate) unsafe fn texture(
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&heap, &made, piece.start, block_bytes);
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();

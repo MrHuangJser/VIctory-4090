@@ -328,6 +328,14 @@ pub(crate) fn second() {
     log_line(groups, passed);
 }
 
+/// Current bytes parked in `host::uav_pool::UAV_SPARE` (`Wave 21 Track E`).
+static UAV_SPARE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn set_uav_spare_bytes(bytes: u64) {
+    UAV_SPARE_BYTES.store(bytes, Ordering::Relaxed);
+}
+
 fn log_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
@@ -372,8 +380,11 @@ fn log_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         ),
         None => String::new(),
     };
+    let [card_b, win_map, bar_heaps, win_card, arena_card] = crate::shadow::copies_card_breakdown();
+    let local_uavs = crate::pool::local_uavs_bytes();
+    let uav_spare = UAV_SPARE_BYTES.load(Ordering::Relaxed);
     tracing::info!(
-        "hostmem{}: card {} MB (streamed free {} MB) [{}]; pc {} MB [{}]; {}{}",
+        "hostmem{}: card {} MB (streamed free {} MB) [{}]; pc {} MB [{}]; {}{}; copies_split(card={} win_map={} bar_heaps={} win_card={} arena={} local_uav={} uav_spare={} MB)",
         if passed { " (OVER BUDGET)" } else { "" },
         mb(card_tracked),
         mb(a.streamed_free),
@@ -382,6 +393,13 @@ fn log_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         fmt_pools(Place::Pc),
         system,
         wc_note,
+        mb(card_b),
+        mb(win_map),
+        mb(bar_heaps),
+        mb(win_card),
+        mb(arena_card),
+        mb(local_uavs),
+        mb(uav_spare),
     );
 }
 

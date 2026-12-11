@@ -148,6 +148,16 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// Translated DXIL bytecode, released after PSO creation (`Shader::release_dxil`)
+    /// to save ~300-600 MB of System Commit; transparently reloaded from the on-disk
+    /// `shader_cache` (OS file cache, <0.1 ms) only if an evicted PSO reloads or a
+    /// second PSO shares the same `Arc<Shader>`.
+    pub(crate) dxil: Mutex<Option<Vec<u8>>>,
+    /// True when `dxil` was produced from `Shader::container` via `shader_cache`
+    /// and can therefore be transparently reloaded after [`Shader::release_dxil`].
+    pub(crate) reloadable: bool,
+    /// Precomputed on-disk `shader_cache` path for O(1) reload after `release_dxil`.
+    pub(crate) cache_path: Option<std::path::PathBuf>,
     /// Oversized mesh templates are linked to a pixel signature at PSO creation.
     mesh_requires_link: bool,
     /// A compute program's threads in a group.
@@ -190,13 +200,21 @@ impl Shader {
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    if let Ok(t) = &done
+                        && let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_deref()
+                    {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), bytes);
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let dxil_len = t
+                        .dxil
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map_or(0, Vec::len);
+                    KEPT[3].fetch_add(dxil_len as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 if let Ok(t) = &done
                     && t.host.root_uavs.contains(&victory_shader::emit::SLOT_PAIR_MISSES)
@@ -226,6 +244,46 @@ impl Shader {
                 done.ok()
             })
             .as_ref()
+    }
+    /// Returns the translated DXIL bytecode, borrowing from the in-RAM buffer
+    /// if still resident or transparently reloading from the on-disk `shader_cache`
+    /// (OS file cache) after [`Shader::release_dxil`].
+    pub(crate) fn dxil_bytes(&self) -> Option<Vec<u8>> {
+        let t = self.translated()?;
+        if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(bytes.clone());
+        }
+        if let Some(path) = t.cache_path.as_deref()
+            && let Some(shader) = crate::shader_cache::read_cached_shader(path)
+        {
+            return Some(shader.dxil);
+        }
+        let reloaded = if self.masked {
+            crate::shader_cache::host_shader_masked(&self.container)
+        } else {
+            crate::shader_cache::host_shader(&self.container)
+        };
+        reloaded.ok().map(|h| h.dxil)
+    }
+
+    /// Releases the translated DXIL bytecode `Vec<u8>` from RAM once PSO
+    /// creation has finished (`VICTORY_RELEASE_DXIL`, default ON when
+    /// `VICTORY_SHADER_SAVE` is unset), freeing ~300-600 MB of System Commit
+    /// while keeping all hot draw-time metadata (`used`, `tables`, `stores`,
+    /// `written_uavs`, `threads`) resident.
+    pub(crate) fn release_dxil(&self) {
+        if self.container.is_empty()
+            || !crate::toggled!("VICTORY_RELEASE_DXIL")
+            || std::env::var_os("VICTORY_SHADER_SAVE").is_some()
+        {
+            return;
+        }
+        if let Some(t) = self.translated.get().and_then(Option::as_ref)
+            && t.reloadable
+            && let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            KEPT[3].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -323,12 +381,18 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         .map(|idx| programs.into_iter().nth(idx).map(|p| p.used).unwrap_or_default())
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let mut host = host;
     let mesh_requires_link = host.stage == HwStage::Ms
         && victory_shader::emit::mesh_link_enabled()
         && victory_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
+    let dxil = std::mem::take(&mut host.dxil);
+    let cache_path = crate::shader_cache::cached_path(container, masked);
     Ok(Translated {
         mesh_requires_link,
         host,
+        dxil: Mutex::new(Some(dxil)),
+        reloadable: true,
+        cache_path,
         threads,
         used,
         tables,

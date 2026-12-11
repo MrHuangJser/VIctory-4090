@@ -334,6 +334,32 @@ pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String>
     shader_variant_as(container, None, true)
 }
 
+/// Returns the on-disk cache path for `(container, masked)` when the shader
+/// cache is initialized, allowing `Shader::dxil_bytes()` to reload DXIL after
+/// `Shader::release_dxil()` without re-hashing `container`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn cached_path(container: &[u8], masked: bool) -> Option<std::path::PathBuf> {
+    let cache = CACHE.get()?;
+    let build_key = variant_key(build(), None, masked);
+    let input = [&build_key[..], container].concat();
+    let converter = Translate {
+        translate: |_: &[u8]| Err(String::new()),
+        produced: Mutex::new(None),
+    };
+    let key = CacheKey::new(&converter, &input);
+    Some(cache.path_for(&key))
+}
+
+/// Reads and decodes a previously cached [`HostShader`] directly from its
+/// on-disk cache path (typically `<0.05 ms` from the OS file cache).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn read_cached_shader(path: &std::path::Path) -> Option<HostShader> {
+    let bytes = std::fs::read(path).ok()?;
+    let shader = decode(&bytes)?;
+    HITS.fetch_add(1, Ordering::Relaxed);
+    Some(shader)
+}
+
 fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostShader, String> {
     shader_variant_as(container, link, false)
 }

@@ -502,13 +502,18 @@ pub(super) fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 pub(super) static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Suballocation of loose `GPU_UPLOAD` BAR windows inside 64 MiB `ID3D12Heap`s
-/// (`VICTORY_BAR_WINDOW_HEAP`, default on via `toggled!`). Eliminates 3-15 ms
-/// per-window `CreateCommittedResource` WDDM stalls on `victory-list` workers
-/// when streaming geometry during gameplay.
-pub(super) const BAR_HEAP_BYTES: u64 = 64 << 20;
+/// Suballocation of loose `GPU_UPLOAD` BAR windows inside 24 MiB `ID3D12Heap`s
+/// (`VICTORY_BAR_WINDOW_HEAP`, default on via `toggled!`). `24 MiB` =
+/// `LCM(4, 6, 8, 12 MiB)` packs both `4 MiB` and `6 MiB` (`WINDOW + reach`)
+/// windows with 0% waste while reclaiming empty heaps 2.67× finer than `64 MiB`.
+pub(super) const BAR_HEAP_BYTES: u64 = 24 << 20;
 pub(super) const BAR_HEAP_ALIGN: u64 = 64 << 10;
-pub(super) const BAR_SPARE_HEAPS_MAX: usize = 3;
+/// Cap prewarmed spare BAR heaps to `2` (48 MiB, async-prewarmed on
+/// `victory-bar-heaps`).
+pub(super) const BAR_SPARE_HEAPS_MAX: usize = 2;
+/// Minimum idle duration (10 s) before a Green-zone empty BAR heap block or
+/// idle `cached_slots` entry is drained/released back to Windows.
+pub(super) const BAR_EMPTY_IDLE_MS: u64 = 10_000;
 
 pub(super) fn bar_window_heap_enabled() -> bool {
     crate::toggled!("VICTORY_BAR_WINDOW_HEAP")
@@ -529,6 +534,7 @@ pub(super) struct CachedBarSlot {
     pub(super) offset: u64,
     pub(super) len: u64,
     pub(super) prezeroed: bool,
+    pub(super) cached_at_ms: u64,
     pub(super) buffer: ID3D12Resource,
     pub(super) data: usize,
 }
@@ -570,6 +576,8 @@ pub(super) struct BarHeapBlock {
     /// instant zero-`Map` reuse.
     pub(super) cached_slots: Vec<CachedBarSlot>,
     pub(super) in_use: u64,
+    /// `host::now_ms()` when `in_use` dropped to `0` (`0` while non-empty).
+    pub(super) empty_since_ms: u64,
 }
 
 impl BarHeapBlock {
@@ -577,32 +585,99 @@ impl BarHeapBlock {
         let pos = self.cached_slots.iter().position(|s| s.len == len)?;
         let slot = self.cached_slots.swap_remove(pos);
         self.in_use += len;
+        self.empty_since_ms = 0;
         Some((slot.offset, !slot.prezeroed, slot.buffer, slot.data as *mut u8))
     }
 
+    pub(super) fn can_fit_direct(&self, len: u64) -> bool {
+        self.bump + len <= self.size || self.free.iter().any(|&(_, flen, _)| flen >= len)
+    }
+
+    /// Pure check: whether coalescing `free` + `cached_slots` + tail bump can
+    /// fit a contiguous span of `len` bytes, without dropping any COM resources.
+    pub(super) fn can_fit_after_drain(&self, len: u64) -> bool {
+        if self.can_fit_direct(len) {
+            return true;
+        }
+        if self.cached_slots.is_empty() || self.free_bytes() < len {
+            return false;
+        }
+        let mut spans: Vec<(u64, u64)> =
+            Vec::with_capacity(self.free.len() + self.cached_slots.len() + 1);
+        for &(o, l, _) in &self.free {
+            spans.push((o, l));
+        }
+        for s in &self.cached_slots {
+            spans.push((s.offset, s.len));
+        }
+        if self.bump < self.size {
+            spans.push((self.bump, self.size - self.bump));
+        }
+        spans.sort_unstable_by_key(|&(o, _)| o);
+        let mut cur_o = 0u64;
+        let mut cur_l = 0u64;
+        for (o, l) in spans {
+            if cur_l > 0 && cur_o + cur_l == o {
+                cur_l += l;
+            } else {
+                cur_o = o;
+                cur_l = l;
+            }
+            if cur_l >= len {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn return_slot_span_to_free(&mut self, offset: u64, len: u64, prezeroed: bool) {
+        let pos = self.free.partition_point(|&(o, _, _)| o < offset);
+        self.free.insert(pos, (offset, len, prezeroed));
+        if pos + 1 < self.free.len() {
+            let (a_o, a_l, a_c) = self.free[pos];
+            let (b_o, b_l, b_c) = self.free[pos + 1];
+            if a_o + a_l == b_o {
+                self.free[pos] = (a_o, a_l + b_l, a_c && b_c);
+                self.free.remove(pos + 1);
+            }
+        }
+        if pos > 0 {
+            let (a_o, a_l, a_c) = self.free[pos - 1];
+            let (b_o, b_l, b_c) = self.free[pos];
+            if a_o + a_l == b_o {
+                self.free[pos - 1] = (a_o, a_l + b_l, a_c && b_c);
+                self.free.remove(pos);
+            }
+        }
+    }
+
     pub(super) fn drain_cached_into_free(&mut self, dropped_res: &mut Vec<ID3D12Resource>) {
-        for slot in self.cached_slots.drain(..) {
+        for slot in std::mem::take(&mut self.cached_slots) {
             // `in_use` was already decremented when the slot was cached; only
             // return its address range to `free` without double-decrementing.
-            let pos = self.free.partition_point(|&(o, _, _)| o < slot.offset);
-            self.free.insert(pos, (slot.offset, slot.len, slot.prezeroed));
-            if pos + 1 < self.free.len() {
-                let (a_o, a_l, a_c) = self.free[pos];
-                let (b_o, b_l, b_c) = self.free[pos + 1];
-                if a_o + a_l == b_o {
-                    self.free[pos] = (a_o, a_l + b_l, a_c && b_c);
-                    self.free.remove(pos + 1);
-                }
-            }
-            if pos > 0 {
-                let (a_o, a_l, a_c) = self.free[pos - 1];
-                let (b_o, b_l, b_c) = self.free[pos];
-                if a_o + a_l == b_o {
-                    self.free[pos - 1] = (a_o, a_l + b_l, a_c && b_c);
-                    self.free.remove(pos);
-                }
-            }
+            self.return_slot_span_to_free(slot.offset, slot.len, slot.prezeroed);
             dropped_res.push(slot.buffer);
+        }
+    }
+
+    /// Drains `cached_slots` idle `>= min_idle_ms` into coalesced `free` spans
+    /// even on partially-full blocks (`in_use > 0`) so dead odd-sized tail
+    /// slots coalesce into reusable `4/6 MiB` runs.
+    pub(super) fn drain_idle_cached(
+        &mut self,
+        now_ms: u64,
+        min_idle_ms: u64,
+        dropped_res: &mut Vec<ID3D12Resource>,
+    ) {
+        let mut i = 0;
+        while i < self.cached_slots.len() {
+            if now_ms.saturating_sub(self.cached_slots[i].cached_at_ms) >= min_idle_ms {
+                let slot = self.cached_slots.swap_remove(i);
+                self.return_slot_span_to_free(slot.offset, slot.len, slot.prezeroed);
+                dropped_res.push(slot.buffer);
+            } else {
+                i += 1;
+            }
         }
     }
     pub(super) fn alloc(&mut self, len: u64) -> Option<(u64, bool)> {
@@ -610,6 +685,7 @@ impl BarHeapBlock {
             let off = self.bump;
             self.bump += len;
             self.in_use += len;
+            self.empty_since_ms = 0;
             return Some((off, false));
         }
         let mut best: Option<(usize, u64)> = None;
@@ -629,6 +705,7 @@ impl BarHeapBlock {
             self.free[idx] = (off + len, flen - len, clean);
         }
         self.in_use += len;
+        self.empty_since_ms = 0;
         Some((off, !clean))
     }
 
@@ -801,6 +878,7 @@ pub(super) fn bar_heap_free(
                     offset,
                     len,
                     prezeroed: clean,
+                    cached_at_ms: crate::host::now_ms().max(1),
                     buffer,
                     data,
                 });
@@ -811,6 +889,9 @@ pub(super) fn bar_heap_free(
                 pool.blocks[pos].free_range(offset, len, clean);
             }
             if pool.blocks[pos].in_use == 0 {
+                if pool.blocks[pos].empty_since_ms == 0 {
+                    pool.blocks[pos].empty_since_ms = crate::host::now_ms().max(1);
+                }
                 let empty_blocks = pool.blocks.iter().filter(|b| b.in_use == 0).count();
                 if empty_blocks > 1 || crate::residency::critical_commit() {
                     let block = pool.blocks.swap_remove(pos);
@@ -829,29 +910,78 @@ pub(super) fn bar_heap_free(
     drop(released_heap);
 }
 
+/// `[CARD_BYTES[0], WINDOW_MAPPED_BYTES, BAR_HEAPS.total_heap_bytes, WINDOW_CARD_BYTES, ARENA_CARD_BYTES]`
+/// for `hostmem::log_line` (`Wave 21 Track E`).
+pub(super) fn copies_card_breakdown() -> [u64; 5] {
+    let bar_heaps = BAR_HEAPS
+        .0
+        .try_lock()
+        .map_or(0, |p| p.total_heap_bytes);
+    [
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
+        bar_heaps,
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+        ARENA_CARD_BYTES.load(Ordering::Relaxed),
+    ]
+}
+
 pub(super) fn trim_bar_heaps(pressured: bool) {
-    if !pressured {
-        return;
-    }
     let mut dropped_res: Vec<ID3D12Resource> = Vec::new();
     let mut dropped: Vec<Arc<SendHeap>> = Vec::new();
     {
         let mut pool = BAR_HEAPS.0.lock().unwrap_or_else(|e| e.into_inner());
-        let spares = std::mem::take(&mut pool.spare_heaps);
-        pool.total_heap_bytes = pool
-            .total_heap_bytes
-            .saturating_sub((spares.len() as u64) * BAR_HEAP_BYTES);
-        BAR_HEAP_STATS[3].fetch_add(spares.len() as u64, Ordering::Relaxed);
-        dropped.extend(spares);
-        let mut i = 0;
-        while i < pool.blocks.len() {
-            if pool.blocks[i].in_use == 0 {
-                let b = pool.blocks.swap_remove(i);
-                pool.total_heap_bytes = pool.total_heap_bytes.saturating_sub(b.size);
-                BAR_HEAP_STATS[3].fetch_add(1, Ordering::Relaxed);
-                dropped_res.extend(b.cached_slots.into_iter().map(|s| s.buffer));
-                dropped.push(b.heap);
-            } else {
+        if pressured {
+            let spares = std::mem::take(&mut pool.spare_heaps);
+            pool.total_heap_bytes = pool
+                .total_heap_bytes
+                .saturating_sub((spares.len() as u64) * BAR_HEAP_BYTES);
+            BAR_HEAP_STATS[3].fetch_add(spares.len() as u64, Ordering::Relaxed);
+            dropped.extend(spares);
+            let mut i = 0;
+            while i < pool.blocks.len() {
+                if pool.blocks[i].in_use == 0 {
+                    let b = pool.blocks.swap_remove(i);
+                    pool.total_heap_bytes = pool.total_heap_bytes.saturating_sub(b.size);
+                    BAR_HEAP_STATS[3].fetch_add(1, Ordering::Relaxed);
+                    dropped_res.extend(b.cached_slots.into_iter().map(|s| s.buffer));
+                    dropped.push(b.heap);
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            // Even in Green (`!card_pressured`), release empty blocks idle >= 10 s
+            // down to 1 warm empty block (at most 1/sweep) and drain idle
+            // `cached_slots` (>= 10 s) on BOTH empty and partially-full blocks
+            // so dead odd-sized tail slots coalesce into reusable 4/6 MiB runs.
+            let now_ms = crate::host::now_ms();
+            let mut empty_blocks = pool.blocks.iter().filter(|b| b.in_use == 0).count();
+            let mut dropped_one = false;
+            let mut i = 0;
+            while i < pool.blocks.len() {
+                let b = &mut pool.blocks[i];
+                if b.in_use == 0 {
+                    if b.empty_since_ms == 0 {
+                        b.empty_since_ms = now_ms.max(1);
+                    }
+                    let idle = now_ms.saturating_sub(b.empty_since_ms) >= BAR_EMPTY_IDLE_MS;
+                    if idle && empty_blocks > 1 && !dropped_one {
+                        let b = pool.blocks.swap_remove(i);
+                        pool.total_heap_bytes = pool.total_heap_bytes.saturating_sub(b.size);
+                        BAR_HEAP_STATS[3].fetch_add(1, Ordering::Relaxed);
+                        dropped_res.extend(b.cached_slots.into_iter().map(|s| s.buffer));
+                        dropped.push(b.heap);
+                        empty_blocks -= 1;
+                        dropped_one = true;
+                        continue;
+                    }
+                    if idle && !b.cached_slots.is_empty() {
+                        b.drain_cached_into_free(&mut dropped_res);
+                    }
+                } else if !b.cached_slots.is_empty() {
+                    b.drain_idle_cached(now_ms, BAR_EMPTY_IDLE_MS, &mut dropped_res);
+                }
                 i += 1;
             }
         }
@@ -911,32 +1041,76 @@ pub(super) fn alloc_bar_window_placed(
         if pool.unsupported {
             return None;
         }
-        // Fast path: reuse an exact-size already-placed & persistently-mapped
-        // unique `ID3D12Resource` with 0 `CreatePlacedResource` and 0 `Map()`.
+        // Priority order (`Wave 21B-1`):
+        // 1. Exact `cached_slots` hit in fullest non-empty block (`in_use > 0`).
+        // 2. `can_fit_direct` in fullest non-empty block (`in_use > 0`).
+        // 3. Loop over non-empty blocks sorted by `in_use` descending where
+        //    `!cached_slots.is_empty() && can_fit_after_drain(alloc_size)` ->
+        //    `drain_cached_into_free` + `alloc` (guaranteed contiguous fit!).
+        // 4. Any warm empty block (`in_use == 0`), then `spare_heaps.pop()`,
+        //    then `CreateHeap(24 MiB)`.
         let mut found = None;
-        for b in &mut pool.blocks {
+        if let Some(best_idx) = pool
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.in_use > 0 && b.cached_slots.iter().any(|s| s.len == alloc_size))
+            .max_by_key(|(_, b)| b.in_use)
+            .map(|(i, _)| i)
+        {
+            let b = &mut pool.blocks[best_idx];
             if let Some((off, needs_zero, buffer, data)) = b.alloc_cached(alloc_size) {
                 found = Some((b.id, b.heap.clone(), off, needs_zero, true, Some((buffer, data))));
-                break;
+            }
+        }
+        if found.is_none()
+            && let Some(best_idx) = pool
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.in_use > 0 && b.can_fit_direct(alloc_size))
+                .max_by_key(|(_, b)| b.in_use)
+                .map(|(i, _)| i)
+        {
+            let b = &mut pool.blocks[best_idx];
+            let was_bump = b.bump + alloc_size <= b.size;
+            if let Some((off, needs_zero)) = b.alloc(alloc_size) {
+                found = Some((b.id, b.heap.clone(), off, needs_zero, !was_bump, None));
             }
         }
         if found.is_none() {
-            for b in &mut pool.blocks {
-                let was_bump = b.bump + alloc_size <= b.size;
+            let mut drain_candidates: Vec<(u64, usize)> = pool
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| {
+                    b.in_use > 0 && !b.cached_slots.is_empty() && b.can_fit_after_drain(alloc_size)
+                })
+                .map(|(i, b)| (b.in_use, i))
+                .collect();
+            drain_candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, idx) in drain_candidates {
+                let b = &mut pool.blocks[idx];
+                b.drain_cached_into_free(&mut evicted_res);
                 if let Some((off, needs_zero)) = b.alloc(alloc_size) {
-                    found = Some((b.id, b.heap.clone(), off, needs_zero, !was_bump, None));
+                    found = Some((b.id, b.heap.clone(), off, needs_zero, true, None));
                     break;
                 }
             }
         }
-        if found.is_none() {
-            for b in &mut pool.blocks {
-                if !b.cached_slots.is_empty() && b.free_bytes() >= alloc_size {
+        if found.is_none()
+            && let Some(empty_idx) = pool.blocks.iter().position(|b| b.in_use == 0)
+        {
+            let b = &mut pool.blocks[empty_idx];
+            if let Some((off, needs_zero, buffer, data)) = b.alloc_cached(alloc_size) {
+                found = Some((b.id, b.heap.clone(), off, needs_zero, true, Some((buffer, data))));
+            } else {
+                if !b.can_fit_direct(alloc_size) && !b.cached_slots.is_empty() {
                     b.drain_cached_into_free(&mut evicted_res);
-                    if let Some((off, needs_zero)) = b.alloc(alloc_size) {
-                        found = Some((b.id, b.heap.clone(), off, needs_zero, true, None));
-                        break;
-                    }
+                }
+                let was_bump = b.bump + alloc_size <= b.size;
+                if let Some((off, needs_zero)) = b.alloc(alloc_size) {
+                    found = Some((b.id, b.heap.clone(), off, needs_zero, !was_bump, None));
                 }
             }
         }
@@ -953,6 +1127,7 @@ pub(super) fn alloc_bar_window_placed(
                 free: Vec::new(),
                 cached_slots: Vec::new(),
                 in_use: alloc_size,
+                empty_since_ms: 0,
             });
             found = Some((id, spare, 0, false, false, None));
         }
@@ -1004,6 +1179,7 @@ pub(super) fn alloc_bar_window_placed(
                 free: Vec::new(),
                 cached_slots: Vec::new(),
                 in_use: alloc_size,
+                empty_since_ms: 0,
             });
             if pool.available_bytes() < 2 * BAR_HEAP_BYTES
                 && !pool.prewarm_in_flight

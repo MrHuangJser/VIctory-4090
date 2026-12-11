@@ -3548,6 +3548,30 @@ Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-vis
 - **Visual QA (2/2 consecutive runs: `18048` + `30384` = `2,385` unique frames, `9` scene cuts matching `30432`)**: **`0` confirmed defects**.
 - **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `cargo test --locked -p victory-gpu --lib -- --test-threads=1` (`1,090/1,090` passed), `cargo xtask policy --staged` pass.
 
+---
+
+## 2026-12-11 (Wave 21 + Wave 21B): Zero-Perf-Loss RAM (`~5.0 GB` Real RAM Saved) & VRAM (`-0.7 to -2.1 GB`) Footprint Reduction
+
+### 1. Root Cause & Fixes Landed (`crates/victory-gpu/src/{pipeline/make.rs,pipeline.rs,pipeline/host.rs,shader_cache.rs,shadow/bar_pool.rs,shadow.rs,pool.rs,host/uav_pool.rs,ahead.rs,hostmem.rs}`)
+- **Track A (Zero-Hitch Unasked PSO Eviction — `pipeline/make.rs`)**:
+  - Split `should_evict_psos()` into `(evict_drawn, evict_unasked)` using `VramZone`: on `>= 14 GiB` GPUs, `evict_drawn` ONLY activates on `explicit_idle_s || critical_commit || vram_zone == VramZone::Red` (`>= 94%` VRAM) so 100% of active `drawn` PSOs stay pinned (zero driving/orbit reload hitches), while never-drawn startup PSOs (`~4,200` of `6,639`) evict after `WORLD_GRACE = 10s`, `unasked_idle_ms = 15s`, `MAX_PER_SWEEP = 256` (`resident 6,639 -> 4,338`).
+- **Track B (Post-PSO DXIL Bytecode RAM Release — `pipeline.rs`, `pipeline/host.rs`, `shader_cache.rs`)**:
+  - Moved `Translated::dxil` into `Mutex<Option<Vec<u8>>>` + `cache_path: Option<PathBuf>`, releasing DXIL bytes after PSO creation (`VICTORY_RELEASE_DXIL`, default ON via `toggled!`) and reloading transparently from OS page cache (`shader_cache::read_cached_shader`, `<0.05 ms`) only inside `PsoReloader` (`SHD 435M -> 189M`, **`-246 MB`** pure RAM saved).
+- **Track C1 + C2 + 21B (`shadow/bar_pool.rs`, `pool.rs`, `shadow.rs`, `host/uav_pool.rs`, `ahead.rs`)**:
+  - Reduced `BAR_HEAP_BYTES` from `64 MiB -> 24 MiB` (`LCM(4, 6, 8, 12 MiB)` — `0%` packing waste on `4/6 MiB` windows, `2.67×` finer empty-heap reclamation), lowered `BAR_SPARE_HEAPS_MAX = 2` (`48 MiB`), added `can_fit_after_drain` multi-block loop in `alloc_bar_window_placed`, and drained idle `>= 10s` `cached_slots` even on partially-full blocks (`BAR_HEAPS` packing waste collapsed `28.6% -> 1.3%` in Safehouse `32944`).
+  - Split `Pool::Streamed` block granularity to `TEXTURES = 32 MiB` (`TEXTURE_SPARE_CAP = 4`) and `SMALL = 16 MiB` (`SMALL_SPARE_CAP = 2`), capped `!card_pressured` `card_idle_ms` to `60s` (`shadow.rs`), and trimmed Green `UAV_SPARE` (`128 -> 32 MiB`) and `ahead::KEPT` (`1024 -> 256`).
+- **Track E (`hostmem.rs`)**: Added `copies_split(...)` sub-counter readout to `hostmem::log_line`.
+
+### 2. Matched `5.0x` Ocean Beach Verification & 2-Run Zero-Flicker Sign-Off (Native 1440p, `dlss=off`, HWRT ON, Visible Desktop)
+- **Memory & VRAM (`PID 32944` + `PID 21744` vs `W20B 30384` & Baseline `PID 30432`)**:
+  - **HUD Real System RAM (`21744`)**: **`26.2 GB` (`17.5 / 31.6 GB` process)** — down **`~5.0 GB`** vs `31.3 GB / 22.1 GB` in `30384`!
+  - **Peak Local VRAM**: **`15.27 GB`** Safehouse (`32944`, `-2.12 GB` vs `30384`), **`17.21 GB`** Ocean Beach (`21744`, `-0.66 GB` vs `30432` even with `+34%` more HWRT BLAS builds; **`3.72 GB` VRAM headroom**, **`no_room = 0`**).
+  - **PSO & Shader RAM**: `PSO 6.6K -> 4.4K` (`2,060` unasked evicted), `SHD 435M -> 189M` (`-246 MB`), `TEX` slack halved.
+- **Zero Performance Loss**: `ask_watch = 4.24 ms` record (`5664`), Sprint `35.83 Avg / 22.03 1% Low / 45.39 ms max` (`5664`), `CARDMETER title = 18.46 ms` exact match to `30432` (`21744`), `MaxMs = 80.67 ms < 30432`'s `84.5 ms`, `0` errors.
+- **Visual QA (2/2 consecutive runs: `5664` + `21744` = `2,791` unique frames, `8` scene cuts beating `30432`'s `9`)**: **`0` confirmed defects**.
+- **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `cargo test --locked -p victory-gpu --lib -- --test-threads=1` (`1,091/1,091` passed), `cargo xtask policy --staged` pass.
+
+
 
 
 

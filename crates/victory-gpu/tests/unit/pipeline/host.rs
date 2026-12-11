@@ -531,7 +531,7 @@ fn synthetic_shader(
         host: victory_shader::emit::HostShader {
             tlas_srvs: Vec::new(),
             stage: hw,
-            dxil,
+            dxil: Vec::new(),
             user_data,
             samplers: Vec::new(),
             static_samplers,
@@ -540,6 +540,9 @@ fn synthetic_shader(
             root_uavs,
             root_indexed_views: Vec::new(),
         },
+        dxil: std::sync::Mutex::new(Some(dxil)),
+        reloadable: false,
+        cache_path: None,
         mesh_requires_link: false,
         threads: (hw == victory_shader::HwStage::Cs).then_some([1, 1, 1]),
         used: Vec::new(),

@@ -419,10 +419,14 @@ fn card_window_evict_policy_protects_vram_windows_from_soft_host_red_zone() {
     use crate::host::MemoryZone;
 
     // When VRAM has room and commit is not critical, host Red zone (1.5 s) must
-    // NOT evict card-local VRAM buffer windows or trigger Red-zone LRU thrash.
+    // NOT evict card-local VRAM buffer windows or trigger Red-zone LRU thrash,
+    // while Green-zone idle is capped at 60 s (instead of 5 min) to free dead
+    // pre-warp windows cleanly.
     assert_eq!(card_window_evict_policy(MemoryZone::Red, 1_500, 0, false), (15_000, false));
-    assert_eq!(card_window_evict_policy(MemoryZone::Green, 300_000, 0, false), (300_000, false));
+    assert_eq!(card_window_evict_policy(MemoryZone::Green, 300_000, 0, false), (60_000, false));
     assert_eq!(card_window_evict_policy(MemoryZone::Red, 1_500, 20_000, false), (20_000, false));
+    assert_eq!(super::bar_pool::BAR_HEAP_BYTES, 24 << 20);
+    assert_eq!(super::bar_pool::BAR_SPARE_HEAPS_MAX, 2);
 
     // Under actual VRAM pressure or critical OS commit, Red-zone eviction activates.
     assert_eq!(card_window_evict_policy(MemoryZone::Red, 1_500, 0, true), (1_500, true));

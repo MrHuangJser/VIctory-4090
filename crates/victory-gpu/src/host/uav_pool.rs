@@ -27,11 +27,12 @@ pub(super) const CARD_BUDGET_BYTES: u64 = crate::ahead::SIZE;
 pub(super) const BATCH_ARGS_BYTES: u64 =
     (BATCHES as u64) * (crate::indirect::batch::JOBS as u64) * (crate::indirect::batch::SLOT as u64);
 
-/// Maximum bytes kept in [`UAV_SPARE`] on >= 32+ GiB hosts.
-const UAV_SPARE_MOST: u64 = 256 << 20;
+/// Maximum bytes kept in [`UAV_SPARE`] on >= 32+ GiB hosts (`Wave 21 Track C2`:
+/// 32 MiB = 2× `UAV_SPARE_WARM_FLOOR`).
+const UAV_SPARE_MOST: u64 = 32 << 20;
 
 /// Maximum bytes kept in [`UAV_SPARE`] when [`crate::residency::limited_host_ram`] is true.
-const UAV_SPARE_LIMITED: u64 = 128 << 20;
+const UAV_SPARE_LIMITED: u64 = 32 << 20;
 
 /// Largest single scratch UAV buffer rounded to a power of two and cached.
 const UAV_SPARE_MAX_ITEM: u64 = 16 << 20;
@@ -108,7 +109,8 @@ pub(super) fn take_uav(host: &Host, size: u64) -> Option<ID3D12Resource> {
     {
         UAV_SPARE_STATS[0].fetch_add(1, Ordering::Relaxed);
         UAV_SPARE_STATS[2].fetch_sub(1, Ordering::Relaxed);
-        UAV_SPARE_STATS[3].fetch_sub(size, Ordering::Relaxed);
+        let prev = UAV_SPARE_STATS[3].fetch_sub(size, Ordering::Relaxed);
+        crate::hostmem::set_uav_spare_bytes(prev.saturating_sub(size));
         return Some(buffer);
     }
     UAV_SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -135,7 +137,8 @@ pub(super) fn give_uavs(buffers: Vec<(ID3D12Resource, u64)>) {
             match rejected {
                 None => {
                     UAV_SPARE_STATS[2].fetch_add(1, Ordering::Relaxed);
-                    UAV_SPARE_STATS[3].fetch_add(size, Ordering::Relaxed);
+                    let prev = UAV_SPARE_STATS[3].fetch_add(size, Ordering::Relaxed);
+                    crate::hostmem::set_uav_spare_bytes(prev.saturating_add(size));
                 }
                 Some(buffer) => freed.push(buffer),
             }
@@ -295,7 +298,8 @@ fn account_trimmed(trimmed: Vec<(ID3D12Resource, u64)>) {
     let count = trimmed.len() as u64;
     let bytes: u64 = trimmed.iter().map(|(_, s)| *s).sum();
     UAV_SPARE_STATS[2].fetch_sub(count, Ordering::Relaxed);
-    UAV_SPARE_STATS[3].fetch_sub(bytes, Ordering::Relaxed);
+    let prev = UAV_SPARE_STATS[3].fetch_sub(bytes, Ordering::Relaxed);
+    crate::hostmem::set_uav_spare_bytes(prev.saturating_sub(bytes));
     UAV_SPARE_STATS[4].fetch_add(bytes, Ordering::Relaxed);
     drop(trimmed);
 }

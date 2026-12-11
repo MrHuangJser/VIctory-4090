@@ -23,8 +23,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 /// The size of the buffers made ahead: what a title buffer of up to 64 KiB is rounded to.
 pub(crate) const SIZE: u64 = 1 << 16;
 
-/// Kept in store once the first lot is made.
-const KEPT: usize = 1024;
+/// Kept in store once the first lot is made (`Wave 21 Track C2`: 256 × 64 KiB =
+/// 16 MiB card + 16 MiB shared vs 128 MiB).
+const KEPT: usize = 256;
 
 /// A buffer the CPU maps, and where.
 struct Shared(ID3D12Resource, usize);

@@ -298,14 +298,15 @@ fn empty_blocks_stay_while_the_card_has_room() {
 #[test]
 fn empty_texture_blocks_scale_only_when_opted_in() {
     for (gib, without_ripe, with_ripe) in [
-        // Without a ripe target: a 32nd of the card, at least STAGING_KEPT (2 since 62c13818).
-        (1u64, 2, 12),
-        (8, 4, 12),
-        (12, 6, 12),
-        (16, 8, 12),
-        (24, 12, 12),
-        (32, 16, 16),
-        (256, SPARE_KEPT, SPARE_KEPT),
+        // Without a ripe target: a 32nd of the card, at least STAGING_KEPT (2),
+        // capped at TEXTURE_SPARE_CAP (3 = 192 MiB) unless ripe_ahead asks higher.
+        (1u64, 2, DEFAULT_RIPE_BLOCKS),
+        (8, TEXTURE_SPARE_CAP, DEFAULT_RIPE_BLOCKS),
+        (12, TEXTURE_SPARE_CAP, DEFAULT_RIPE_BLOCKS),
+        (16, TEXTURE_SPARE_CAP, DEFAULT_RIPE_BLOCKS),
+        (24, TEXTURE_SPARE_CAP, DEFAULT_RIPE_BLOCKS),
+        (32, TEXTURE_SPARE_CAP, DEFAULT_RIPE_BLOCKS),
+        (256, TEXTURE_SPARE_CAP, DEFAULT_RIPE_BLOCKS),
     ] {
         let budget = gib << 30;
         // 75% is Green across all sizes (1..256 GiB); 92% is Yellow/Red.
@@ -821,21 +822,21 @@ fn a_texture_gives_its_piece_back_when_it_goes() {
 
 #[test]
 fn local_uav_budget_gates_on_vram_and_critical_commit_not_soft_host_pressure() {
-    // 24 GiB card at 78% VRAM (~5.3 GiB free -> Green): keeps warm spare block + 128 MiB cap.
+    // 24 GiB card at 78% VRAM (~5.3 GiB free -> Green): keeps warm spare block + 32 MiB cap.
     let vram_24g_ok = Some([24u64 << 30, 18u64 << 30, 0, 0]);
     assert!(vram_has_room(vram_24g_ok));
-    assert_eq!(local_uav_budget(vram_24g_ok, false), (BUF_SPARE_KEPT, 128 << 20));
+    assert_eq!(local_uav_budget(vram_24g_ok, false), (BUF_SPARE_KEPT, 32 << 20));
     // 24 GiB card at 89% (~2.64 GiB free >= 2.4 GiB y_enter -> Green): still warm.
     let vram_24g_89 = Some([24u64 << 30, (24u64 << 30) * 89 / 100, 0, 0]);
     assert!(vram_has_room(vram_24g_89));
-    assert_eq!(local_uav_budget(vram_24g_89, false), (BUF_SPARE_KEPT, 128 << 20));
-    // 24 GiB card at 91% (~2.16 GiB free < 2.4 GiB y_enter -> Yellow): keeps 1 warm spare + 64 MiB cap.
+    assert_eq!(local_uav_budget(vram_24g_89, false), (BUF_SPARE_KEPT, 32 << 20));
+    // 24 GiB card at 91% (~2.16 GiB free < 2.4 GiB y_enter -> Yellow): keeps 1 warm spare + 32 MiB cap.
     let vram_24g_91 = Some([24u64 << 30, (24u64 << 30) * 91 / 100, 0, 0]);
     assert!(!vram_has_room(vram_24g_91));
-    assert_eq!(local_uav_budget(vram_24g_91, false), (1, 64 << 20));
-    // 24 GiB card at 96% (~0.96 GiB free < 1.2 GiB r_enter -> Red): 0 spares, 32 MiB cap.
+    assert_eq!(local_uav_budget(vram_24g_91, false), (1, 32 << 20));
+    // 24 GiB card at 96% (~0.96 GiB free < 1.2 GiB r_enter -> Red): 0 spares, 16 MiB cap.
     let vram_24g_96 = Some([24u64 << 30, (24u64 << 30) * 96 / 100, 0, 0]);
-    assert_eq!(local_uav_budget(vram_24g_96, false), (0, 32 << 20));
+    assert_eq!(local_uav_budget(vram_24g_96, false), (0, 16 << 20));
     // 16 GiB card with 1.0 GiB free (< 1.6 GiB y_enter -> Yellow): not Green.
     let vram_16g_tight = Some([16u64 << 30, (16u64 << 30) - (1024 << 20), 0, 0]);
     assert!(!vram_has_room(vram_16g_tight));

@@ -2141,9 +2141,16 @@ pub(crate) fn card_window_evict_policy(
         let ms = if card_ms > 0 { idle_ms.min(card_ms) } else { idle_ms };
         (ms, zone == crate::host::MemoryZone::Red)
     } else {
-        let ms = if card_ms > 0 { card_ms } else { idle_ms.max(15_000) };
+        let ms = if card_ms > 0 { card_ms } else { idle_ms.clamp(15_000, 60_000) };
         (ms, false)
     }
+}
+
+/// `[CARD_BYTES[0], WINDOW_MAPPED_BYTES, BAR_HEAPS_total, WINDOW_CARD_BYTES, ARENA_CARD_BYTES]`
+/// for `hostmem::log_line` (`Wave 21 Track E`).
+#[cfg(windows)]
+pub(crate) fn copies_card_breakdown() -> [u64; 5] {
+    bar_pool::copies_card_breakdown()
 }
 
 /// The next read of that memory makes a new copy and copies the window

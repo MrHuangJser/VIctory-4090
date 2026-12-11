@@ -873,11 +873,15 @@ impl HostPipeline {
             has_ps,
             host.mesh_shaders(),
         );
+        let stage_dxils: Vec<Vec<u8>> = stages
+            .iter()
+            .map(|(s, _)| s.dxil_bytes().unwrap_or_default())
+            .collect();
         let (root, root_blob) =
             match root_signature_with_flags(&host.device, &params, &samplers, rs_flags) {
             Ok(root) => root,
             Err(e) => {
-                let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
+                let dxils: Vec<&[u8]> = stage_dxils.iter().filter(|b| !b.is_empty()).map(Vec::as_slice).collect();
                 super::refused::failed("root signature", shaders, &e, &dxils);
                 return None;
             }
@@ -893,8 +897,7 @@ impl HostPipeline {
         };
         let _samplers = super::library::with_static_samplers(!samplers.is_empty(), places.as_deref());
         // The library hashes the same live slices the driver compiles, including linked mesh variants.
-        let stage_bytes = |i: usize| stages.get(i).and_then(|(s, _)| s.translated())
-            .map_or(&[][..], |t| t.host.dxil.as_slice());
+        let stage_bytes = |i: usize| stage_dxils.get(i).map_or(&[][..], Vec::as_slice);
         let bytecode = |bytes: &[u8]| if bytes.is_empty() {
             D3D12_SHADER_BYTECODE::default()
         } else {
@@ -919,7 +922,7 @@ impl HostPipeline {
             let (pso, backed) = match made {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
+                    let dxils: Vec<&[u8]> = stage_dxils.iter().filter(|b| !b.is_empty()).map(Vec::as_slice).collect();
                     super::refused::failed("compute", shaders, &e, &dxils);
                     // SAFETY: as above.
                     (super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?, false)
@@ -927,6 +930,12 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            // Wave 21 Track B: DXIL has been handed to the D3D12 driver / pipeline library.
+            // Drop the in-RAM copy; future PSO reloads or shared-shader PSOs transparently
+            // reload from the on-disk shader cache (<0.1ms OS page cache).
+            for (s, _) in &stages {
+                s.release_dxil();
+            }
             let (lib_name, reload): (Option<String>, Option<PsoReloader>) = if backed {
                 let r_root = SendRoot(root.clone());
                 let r_shader = Arc::clone(stages[0].0);
@@ -935,7 +944,7 @@ impl HostPipeline {
                     Some(name),
                     Some(Box::new(move || {
                         let host = crate::host::host()?;
-                        let dxil = r_shader.translated()?.host.dxil.as_slice();
+                        let dxil = r_shader.dxil_bytes()?;
                         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                             // SAFETY: borrowed pointer the description never releases.
                             pRootSignature: unsafe { std::mem::transmute_copy(r_root.get()) },
@@ -1068,13 +1077,16 @@ impl HostPipeline {
             let (pso, backed) = match mesh_pipeline(&host.device, &root, bytecode(ms), bytecode(ps), g, depth_bounds, &name, false) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
+                    let dxils: Vec<&[u8]> = stage_dxils.iter().filter(|b| !b.is_empty()).map(Vec::as_slice).collect();
                     super::refused::failed("mesh", shaders, &e, &dxils);
                     return None;
                 }
             };
             tracing::info!(?shaders, linked, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            for (s, _) in &stages {
+                s.release_dxil();
+            }
             let (lib_name, reload): (Option<String>, Option<PsoReloader>) = if backed {
                 let r_root = SendRoot(root.clone());
                 let r_ms_bytes: Option<Arc<[u8]>> = linked.then(|| Arc::from(ms));
@@ -1089,16 +1101,24 @@ impl HostPipeline {
                     Some(name),
                     Some(Box::new(move || {
                         let host = crate::host::host()?;
+                        let ms_owned;
                         let ms_bytes = match &r_ms_bytes {
                             Some(b) => b.as_ref(),
-                            None => r_ms.as_ref()?.translated()?.host.dxil.as_slice(),
+                            None => {
+                                ms_owned = r_ms.as_ref()?.dxil_bytes()?;
+                                ms_owned.as_slice()
+                            }
                         };
+                        let ps_owned;
                         let ps_bytes = match &r_ps_bytes {
                             Some(b) => b.as_ref(),
-                            None => r_ps
-                                .as_ref()
-                                .and_then(|s| s.translated())
-                                .map_or(&[][..], |t| t.host.dxil.as_slice()),
+                            None => match r_ps.as_ref().and_then(|s| s.dxil_bytes()) {
+                                Some(b) => {
+                                    ps_owned = b;
+                                    ps_owned.as_slice()
+                                }
+                                None => &[][..],
+                            },
                         };
                         let bc = |b: &[u8]| if b.is_empty() {
                             D3D12_SHADER_BYTECODE::default()
@@ -1143,9 +1163,10 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let _ = stages[0].0.translated()?;
+            let vs = stage_bytes(0);
+            let ps = stage_bytes(1);
+            match victory_shader::emit::rect_list_gs(vs, (!ps.is_empty()).then_some(ps)) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
@@ -1224,7 +1245,7 @@ impl HostPipeline {
         let (pso, backed) = match made {
             Ok(pair) => pair,
             Err(e) => {
-                let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
+                let dxils: Vec<&[u8]> = stage_dxils.iter().filter(|b| !b.is_empty()).map(Vec::as_slice).collect();
                 super::refused::failed("graphics", shaders, &e, &dxils);
                 if depth_bounds {
                     return None;
@@ -1235,6 +1256,9 @@ impl HostPipeline {
         };
         tracing::info!(?shaders, "host pipeline");
         crate::host::name(&pso, || format!("{shaders:?}"));
+        for (s, _) in &stages {
+            s.release_dxil();
+        }
         let (lib_name, reload): (Option<String>, Option<PsoReloader>) = if backed {
             let r_root = SendRoot(root.clone());
             let r_vs = Arc::clone(stages[0].0);
@@ -1246,8 +1270,8 @@ impl HostPipeline {
                 Some(pso_name),
                 Some(Box::new(move || {
                     let host = crate::host::host()?;
-                    let vs_bytes = r_vs.translated()?.host.dxil.as_slice();
-                    let ps_bytes = r_ps.as_ref().and_then(|s| s.translated()).map_or(&[][..], |t| t.host.dxil.as_slice());
+                    let vs_bytes = r_vs.dxil_bytes()?;
+                    let ps_bytes = r_ps.as_ref().and_then(|s| s.dxil_bytes()).unwrap_or_default();
                     let bc = |b: &[u8]| if b.is_empty() {
                         D3D12_SHADER_BYTECODE::default()
                     } else {
@@ -1257,8 +1281,8 @@ impl HostPipeline {
                     let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                         // SAFETY: borrowed pointer the description never releases.
                         pRootSignature: unsafe { std::mem::transmute_copy(r_root.get()) },
-                        VS: bc(vs_bytes),
-                        PS: bc(ps_bytes),
+                        VS: bc(&vs_bytes),
+                        PS: bc(&ps_bytes),
                         GS: r_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| bc(gs)),
                         BlendState: host_blend(&g.blend, &g.targets),
                         SampleMask: g.sample_mask,

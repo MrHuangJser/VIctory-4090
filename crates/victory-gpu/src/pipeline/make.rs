@@ -1583,37 +1583,43 @@ pub(super) fn pso_idle_thresholds_ms(zone: crate::host::MemoryZone, base_idle_s:
     }
 }
 
-/// Pure eviction gate: determines whether `evict_idle_psos()` should release
-/// idle disk-backed PSOs this sweep. On `>= 16 GiB`-class GPUs (DXGI budget
-/// `>= 14 GiB`) with free VRAM headroom (`vram_has_room`) and no host commit
-/// exhaustion (`!critical_commit`), skips eviction even in soft `Yellow`/`Red`
-/// physical-RAM zones so driving/360-spin never suffers 60-74 ms PSO reload
-/// hitches while 4-6 GiB of VRAM sits free. Always evicts under real commit or
-/// VRAM exhaustion, or when the user explicitly sets `VICTORY_PSO_IDLE_S`.
+/// Pure eviction gate: returns `(evict_drawn, evict_unasked)` deciding which
+/// idle disk-backed PSOs `evict_idle_psos()` should release this sweep.
+///
+/// On `>= 16 GiB`-class GPUs (DXGI budget `>= 14 GiB`) unless VRAM hits true
+/// `VramZone::Red` (`>= 94%` used) or host commit is exhausted (`critical_commit`),
+/// keeps 100% of `drawn` PSOs pinned (`evict_drawn = false` -> zero 60-74 ms
+/// driving/panning reload hitches even during soft `VramZone::Yellow` 86% dips!),
+/// while ALWAYS allowing `unasked` (never-drawn startup preloaded) PSOs to evict
+/// (`evict_unasked = true`, reclaiming ~4,200 idle startup PSOs = `-1.1 to -1.3 GB`
+/// System Commit and `-115 to -200 MB` VRAM). If a never-seen PSO is later
+/// encountered, `LoadPipeline` reloads it once in ~3 ms and sets `drawn = true`
+/// so it stays pinned thereafter.
 pub(super) fn should_evict_psos(
     zone: crate::host::MemoryZone,
     explicit_idle_s: bool,
     critical_commit: bool,
     vram_budget_bytes: Option<u64>,
-    vram_has_room: bool,
-) -> bool {
+    vram_zone: crate::host::VramZone,
+) -> (bool, bool) {
     const HIGH_VRAM_BUDGET: u64 = 14 << 30;
-    if explicit_idle_s || critical_commit || !vram_has_room {
-        return true;
+    if explicit_idle_s || critical_commit || vram_zone == crate::host::VramZone::Red {
+        return (true, true);
     }
     if vram_budget_bytes.is_some_and(|b| b >= HIGH_VRAM_BUDGET) {
-        return false;
+        return (false, true);
     }
-    zone != crate::host::MemoryZone::Green
+    (zone != crate::host::MemoryZone::Green, true)
 }
 
-/// Releases up to `128` idle disk-backed `ID3D12PipelineState` COM objects per
-/// 1 s host sweep, keeping startup/world-entry preloads warm for the first 20 s
+/// Releases up to `256` idle disk-backed `ID3D12PipelineState` COM objects per
+/// 1 s host sweep, keeping startup/world-entry preloads warm for the first 10 s
 /// of world play. Inspired by `larp`'s disk-backed PSO eviction & drawn-set
 /// residency design.
 pub(crate) fn evict_idle_psos() {
-    const MAX_PER_SWEEP: usize = 128;
-    const WORLD_GRACE: Duration = Duration::from_secs(20);
+    const MAX_PER_SWEEP: usize = 256;
+    const WORLD_GRACE: Duration = Duration::from_secs(10);
+    const UNASKED_HIGH_VRAM_IDLE_MS: u64 = 15_000;
     if !super::host::pso_evict_enabled() {
         return;
     }
@@ -1623,18 +1629,26 @@ pub(crate) fn evict_idle_psos() {
     let (zone, _) = crate::host::ram_watermark();
     let vram = crate::host::host().and_then(|h| h.video_memory());
     let vram_budget = vram.map(|[budget, ..]| budget);
-    let vram_has_room = crate::resource::room(vram);
+    let vram_zone = crate::host::vram_zone(vram);
     let critical = crate::residency::critical_commit();
-    if !should_evict_psos(
+    let (evict_drawn, evict_unasked) = should_evict_psos(
         zone,
         std::env::var_os("VICTORY_PSO_IDLE_S").is_some(),
         critical,
         vram_budget,
-        vram_has_room,
-    ) {
+        vram_zone,
+    );
+    if !evict_drawn && !evict_unasked {
         return;
     }
-    let (drawn_idle_ms, unasked_idle_ms) = pso_idle_thresholds_ms(zone, pso_idle_base_secs());
+    let (mut drawn_idle_ms, mut unasked_idle_ms) = pso_idle_thresholds_ms(zone, pso_idle_base_secs());
+    if !evict_drawn {
+        drawn_idle_ms = u64::MAX;
+        unasked_idle_ms = UNASKED_HIGH_VRAM_IDLE_MS;
+    }
+    if !evict_unasked {
+        unasked_idle_ms = u64::MAX;
+    }
     let now_ms = crate::host::now_ms();
     let mut list = EVICTABLE.lock().unwrap_or_else(|e| e.into_inner());
     if list.is_empty() {

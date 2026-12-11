@@ -720,25 +720,31 @@ fn pso_idle_thresholds_scale_down_under_ram_pressure() {
 }
 
 #[test]
-fn pso_eviction_skips_high_vram_gpus_without_real_pressure() {
+fn pso_eviction_splits_drawn_and_unasked_on_high_vram() {
     use crate::host::MemoryZone::{Green, Red, Yellow};
+    use crate::host::VramZone;
     const GIB: u64 = 1 << 30;
-    // 16-24 GiB GPU (DXGI budget >= 14 GiB) with free VRAM and no commit cliff:
-    // never evict in Green, Yellow, or soft-RAM Red zones.
+    // 16-24 GiB GPU (DXGI budget >= 14 GiB) unless VRAM hits true Red (>=94%)
+    // or host commit is exhausted: keep 100% of drawn PSOs pinned (even during
+    // soft VramZone::Yellow 86% dips!) while allowing never-drawn startup PSOs
+    // to evict cleanly in Green, Yellow, and soft-RAM Red zones.
     for budget in [15 * GIB, 22 * GIB] {
-        assert!(!should_evict_psos(Green, false, false, Some(budget), true));
-        assert!(!should_evict_psos(Yellow, false, false, Some(budget), true));
-        assert!(!should_evict_psos(Red, false, false, Some(budget), true));
-        // Real commit exhaustion OR VRAM full still evicts for OOM safety.
-        assert!(should_evict_psos(Green, false, true, Some(budget), true));
-        assert!(should_evict_psos(Green, false, false, Some(budget), false));
-        // Explicit VICTORY_PSO_IDLE_S override is honored.
-        assert!(should_evict_psos(Green, true, false, Some(budget), true));
+        for vram in [VramZone::Green, VramZone::Yellow] {
+            assert_eq!(should_evict_psos(Green, false, false, Some(budget), vram), (false, true));
+            assert_eq!(should_evict_psos(Yellow, false, false, Some(budget), vram), (false, true));
+            assert_eq!(should_evict_psos(Red, false, false, Some(budget), vram), (false, true));
+        }
+        // Real commit exhaustion OR true VramZone::Red evicts both for OOM safety.
+        assert_eq!(should_evict_psos(Green, false, true, Some(budget), VramZone::Green), (true, true));
+        assert_eq!(should_evict_psos(Green, false, false, Some(budget), VramZone::Red), (true, true));
+        // Explicit VICTORY_PSO_IDLE_S override is honored for both classes.
+        assert_eq!(should_evict_psos(Green, true, false, Some(budget), VramZone::Green), (true, true));
     }
-    // Smaller (< 14 GiB) or unknown GPU keeps existing Green-skip / Yellow-evict behavior.
-    assert!(!should_evict_psos(Green, false, false, Some(10 * GIB), true));
-    assert!(should_evict_psos(Yellow, false, false, Some(10 * GIB), true));
-    assert!(should_evict_psos(Red, false, false, Some(10 * GIB), true));
-    assert!(!should_evict_psos(Green, false, false, None, true));
-    assert!(should_evict_psos(Yellow, false, false, None, true));
+    // Smaller (< 14 GiB) or unknown GPU keeps Green drawn-skip / Yellow+Red full-evict behavior,
+    // while still allowing unasked startup PSOs to evict.
+    assert_eq!(should_evict_psos(Green, false, false, Some(10 * GIB), VramZone::Green), (false, true));
+    assert_eq!(should_evict_psos(Yellow, false, false, Some(10 * GIB), VramZone::Green), (true, true));
+    assert_eq!(should_evict_psos(Red, false, false, Some(10 * GIB), VramZone::Green), (true, true));
+    assert_eq!(should_evict_psos(Green, false, false, None, VramZone::Green), (false, true));
+    assert_eq!(should_evict_psos(Yellow, false, false, None, VramZone::Green), (true, true));
 }
