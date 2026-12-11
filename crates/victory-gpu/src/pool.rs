@@ -55,18 +55,26 @@ static LOCAL_UAV_SPARES: AtomicUsize = AtomicUsize::new(BUF_SPARE_KEPT);
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
+    let zone = crate::host::vram_zone(memory);
     let limit = if host_low { SPARE } else { spares(memory, !pressure) };
     // Scale empty texture blocks with VRAM budget (12 blocks = 768 MiB on 24 GiB
     // instead of keeping 64 empty blocks = 4 GiB of VRAM + Windows commit across
     // save reloads) unless `VICTORY_SPARE_BLOCKS` was explicitly set.
     let explicit_spare = std::env::var_os("VICTORY_SPARE_BLOCKS").is_some();
-    let texture_limit = if explicit_spare {
-        limit
-    } else {
-        texture_spares(memory, limit, Some(ahead()))
+    let critical = crate::residency::critical_commit();
+    let texture_limit = {
+        let base = if explicit_spare {
+            limit
+        } else {
+            texture_spares(memory, limit, Some(ahead()))
+        };
+        if !critical && zone == crate::host::VramZone::Yellow {
+            base.max(1)
+        } else {
+            base
+        }
     };
     SPARES.store(texture_limit, Ordering::Relaxed);
-    let critical = crate::residency::critical_commit();
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
@@ -78,23 +86,29 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         tick,
         upload_recycle_cap(crate::residency::physical_free(), host_low, critical),
     );
+    let (max_drop, min_idle_ms) = if critical || zone == crate::host::VramZone::Red {
+        (4usize, 2_000u64)
+    } else {
+        (2usize, 10_000u64)
+    };
     // A full pool can become idle while another subsystem needs the VRAM.
-    // A busy allocator observes the new limit on its next allocation or tick.
+    // Rate-limit block destruction to avoid synchronous `CreateHeap`/WDDM storms
+    // under tight or dipping VRAM budgets.
     for textures in [&TEXTURES, &SMALL] {
         if let Ok(mut pool) = textures.try_lock() {
-            pool.reclaim(tick, texture_limit, true);
+            pool.reclaim_paced(tick, texture_limit, true, max_drop, min_idle_ms);
         }
     }
     refresh_hud_texture_stats();
     if let Ok(mut pool) = LOCAL_UAVS.try_lock() {
-        pool.reclaim(tick, local_uav_limit, true);
+        pool.reclaim_paced(tick, local_uav_limit, true, max_drop, min_idle_ms);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        pool.reclaim(tick, staging_limit, true);
+        pool.reclaim_paced(tick, staging_limit, true, max_drop, min_idle_ms);
     }
     for buffers in [&UPLOADS, &SHARED] {
         if let Ok(mut pool) = buffers.try_lock() {
-            pool.reclaim(tick, buffers_limit, true);
+            pool.reclaim_paced(tick, buffers_limit, true, max_drop, min_idle_ms);
         }
     }
     if stats_on() {
@@ -132,35 +146,37 @@ fn host_spares(texture_limit: usize, pressure: bool, host_low: bool, critical: b
     }
 }
 
-/// Whether VRAM has comfortable headroom for keeping device-local spare heaps
-/// and UAV buffers warm. On `>= 14 GiB` DXGI budgets (16–24+ GiB cards), allow
-/// up to 90% used provided at least 1.5 GiB remains free; on smaller cards
-/// keep the conservative 85% ceiling.
+/// Whether VRAM is in the `Green` pressure zone with comfortable headroom
+/// for keeping device-local spare heaps and UAV buffers warm.
+#[cfg_attr(not(test), allow(dead_code))]
 fn vram_has_room(memory: Option<[u64; 4]>) -> bool {
     match memory {
         Some([budget, used, ..]) if budget > 0 => {
-            let free = budget.saturating_sub(used);
-            if budget >= (14 << 30) {
-                u128::from(used) * 100 < u128::from(budget) * 90 && free >= (1536 << 20)
-            } else {
-                u128::from(used) * 100 < u128::from(budget) * 85
-            }
+            crate::host::vram_zone_step(crate::host::VramZone::Green, budget, used)
+                == crate::host::VramZone::Green
         }
         _ => false,
     }
 }
 
 /// Idle-block count and spare-buffer byte cap for VRAM-resident `DEFAULT`-heap
-/// UAV pools. Gated on VRAM headroom and Windows commit charge (`!critical`),
-/// NOT soft host `avail_phys` (`residency::pressured()`), so a 32 GiB host with
-/// ample free VRAM does not wipe and recreate `LOCAL_UAVS` heaps every second.
+/// UAV pools. Uses unified [`crate::host::VramZone`] so `Yellow` keeps `>= 1`
+/// warm spare block (preventing `CreateHeap` WDDM stalls) while `Red`/critical
+/// releases to `0`.
 fn local_uav_budget(memory: Option<[u64; 4]>, critical: bool) -> (usize, u64) {
     if critical {
-        (0, 0)
-    } else if vram_has_room(memory) {
-        (BUF_SPARE_KEPT, 128 << 20)
-    } else {
-        (0, 32 << 20)
+        return (0, 0);
+    }
+    let Some([budget, used, ..]) = memory else {
+        return (0, 32 << 20);
+    };
+    if budget == 0 {
+        return (0, 32 << 20);
+    }
+    match crate::host::vram_zone_step(crate::host::current_vram_zone(), budget, used) {
+        crate::host::VramZone::Green => (BUF_SPARE_KEPT, 128 << 20),
+        crate::host::VramZone::Yellow => (1, 64 << 20),
+        crate::host::VramZone::Red => (0, 32 << 20),
     }
 }
 
@@ -184,7 +200,13 @@ fn upload_recycle_cap(physical_free: u64, host_low: bool, critical: bool) -> u64
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => spare_kept(),
+        Some([budget, used, ..]) if keep && budget > 0 => {
+            match crate::host::vram_zone_step(crate::host::current_vram_zone(), budget, used) {
+                crate::host::VramZone::Green => spare_kept(),
+                crate::host::VramZone::Yellow => SPARE,
+                crate::host::VramZone::Red => 0,
+            }
+        }
         _ => SPARE,
     }
 }
@@ -352,6 +374,8 @@ struct Block<B> {
     since: u64,
     /// Bytes of its pieces taken and not free again (resting ones count).
     held: u64,
+    /// Timestamp (ms) when this block became completely empty (`0` while held).
+    empty_since: u64,
 }
 
 struct Pool<B> {
@@ -459,8 +483,11 @@ impl<B: Clone> Pool<B> {
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
-        if found.is_some() {
+        if let Some((i, _)) = found {
             self.free_bytes -= len;
+            if let Some(block) = self.blocks[i].as_mut() {
+                block.empty_since = 0;
+            }
         }
         Some(found)
     }
@@ -479,7 +506,9 @@ impl<B: Clone> Pool<B> {
     /// Adds a block just made and cuts the piece from it.
     fn add_and_cut(&mut self, memory: B, made: u64, len: u64, align: u64) -> Option<(usize, u64)> {
         let i = self.add(memory, made);
-        let start = self.blocks[i].as_mut()?.free.take(len, align)?;
+        let block = self.blocks[i].as_mut()?;
+        let start = block.free.take(len, align)?;
+        block.empty_since = 0;
         self.free_bytes -= len;
         Some((i, start))
     }
@@ -516,7 +545,16 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.block_size), used_to: 0, made, since: crate::host::now_ms(), held: 0 });
+        let now_ts = crate::host::now_ms();
+        self.blocks[i] = Some(Block {
+            memory,
+            free: Ranges::new(self.block_size),
+            used_to: 0,
+            made,
+            since: now_ts,
+            held: 0,
+            empty_since: now_ts.max(1),
+        });
         self.free_bytes += self.block_size;
         i
     }
@@ -532,6 +570,13 @@ impl<B: Clone> Pool<B> {
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        self.reclaim_paced(now, limit, sweep, usize::MAX, 0);
+    }
+
+    /// Reclaims rested pieces and drops excess empty blocks, rate-limited by
+    /// `max_drop` blocks per call and requiring each dropped block to have been
+    /// continuously empty for at least `min_idle_ms`.
+    fn reclaim_paced(&mut self, now: u64, limit: usize, sweep: bool, max_drop: usize, min_idle_ms: u64) {
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -541,7 +586,12 @@ impl<B: Clone> Pool<B> {
                 block.free.give(piece.start, piece.len);
                 self.free_bytes += piece.len;
                 block.held = block.held.saturating_sub(piece.len);
-                any |= block.free.whole(self.block_size);
+                if block.free.whole(self.block_size) {
+                    if block.empty_since == 0 {
+                        block.empty_since = now.max(1);
+                    }
+                    any = true;
+                }
             }
         }
         // (Without a piece given back too, once there is less room.)
@@ -549,14 +599,24 @@ impl<B: Clone> Pool<B> {
         let previous = std::mem::replace(&mut self.spare, most);
         if sweep || any || most < previous {
             let mut spare = 0;
-            for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(self.block_size)) {
+            let mut dropped = 0;
+            for slot in &mut self.blocks {
+                if let Some(b) = slot.as_mut()
+                    && b.free.whole(self.block_size)
+                {
+                    if b.empty_since == 0 {
+                        b.empty_since = now.max(1);
+                    }
                     spare += 1;
-                    if spare > most {
-                        *block = None;
+                    if spare > most
+                        && dropped < max_drop
+                        && (min_idle_ms == 0 || now.saturating_sub(b.empty_since) >= min_idle_ms)
+                    {
+                        *slot = None;
                         self.free_bytes -= self.block_size;
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(self.block_size, Ordering::Relaxed);
+                        dropped += 1;
                     }
                 }
             }

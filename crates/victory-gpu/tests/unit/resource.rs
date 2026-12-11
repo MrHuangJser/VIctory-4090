@@ -2184,3 +2184,20 @@ fn slot_evict_backoff_defers_empty_scans_but_allows_forced_flush() {
     assert!(!slot_evict_backoff_due(false, 10_000, 15_000));
     assert!(slot_evict_backoff_due(true, 10_000, 15_000));
 }
+
+#[test]
+fn slot_evict_next_backoff_ramps_5s_10s_15s_on_zero_evictions_and_resets() {
+    // Unforced, under budget, 0 evicted -> ramps 5s -> 10s -> 15s -> 15s cap
+    // regardless of how many bindless-pinned slots were kept.
+    assert_eq!(slot_evict_next_backoff(false, false, 0, 0, 10_000), (1, 15_000));
+    assert_eq!(slot_evict_next_backoff(false, false, 0, 1, 20_000), (2, 30_000));
+    assert_eq!(slot_evict_next_backoff(false, false, 0, 2, 30_000), (3, 45_000));
+    assert_eq!(slot_evict_next_backoff(false, false, 0, 3, 50_000), (3, 65_000));
+
+    // Any actual eviction resets immediately.
+    assert_eq!(slot_evict_next_backoff(false, false, 1, 3, 50_000), (0, 0));
+    // Over-budget pressure resets immediately.
+    assert_eq!(slot_evict_next_backoff(false, true, 0, 3, 50_000), (0, 0));
+    // Forced F7/F8 flush resets immediately.
+    assert_eq!(slot_evict_next_backoff(true, false, 0, 2, 50_000), (0, 0));
+}

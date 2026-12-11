@@ -853,17 +853,17 @@ impl Due {
         }
         let Due { mut again, mut away, mut fresh, checked } = self;
         // During a scene-load or high-speed driving streaming burst
-        // (`fresh.len() >= 32`), or whenever a large backlog of speculative
+        // (`fresh.len() >= 16`), or whenever a large backlog of speculative
         // rechecks / unmapped open-world slots (`again + away >= 256`) would
         // otherwise starve even a small batch of incoming map textures, defer
         // both speculative rechecks (`checked_pos != NO_CHECKED`) AND
         // previously-unmapped `away` retries behind genuinely new `fresh` map
         // textures (and active partial/remapped `again` entries). Without this,
         // 16,000-36,000 unmapped/unchanged slots cut ahead of newly streamed
-        // road/building mips whenever `fresh` dipped below 64 in a frame.
+        // road/building mips whenever `fresh` dipped below 16 in a frame.
         let mut deferred_rechecks: Vec<(u32, u64, u32)> = Vec::new();
         let mut deferred_away: Vec<(u32, u64)> = Vec::new();
-        let defer_cold = fresh.len() >= 32
+        let defer_cold = fresh.len() >= 16
             || (!fresh.is_empty() && again.len().saturating_add(away.len()) >= 256);
         if defer_cold {
             let mut streaming = Vec::with_capacity(again.len());

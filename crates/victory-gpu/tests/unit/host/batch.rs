@@ -112,6 +112,28 @@ fn textures_are_kept_while_the_card_has_room() {
 }
 
 #[test]
+fn vram_zone_hysteresis_and_low_vram_floors() {
+    use super::{VramZone, vram_zone_step};
+    let mib = 1u64 << 20;
+    // PID 30432 live dip (17.87 / 20.90 GB = 85.5%, 3.03 GB free): stays Green!
+    assert_eq!(vram_zone_step(VramZone::Green, 20_900 * mib, 17_870 * mib), VramZone::Green);
+
+    // 12 GB card (~11.2 GiB = 11_468 MiB budget): y_enter = 1280 MiB, y_exit = 1792 MiB,
+    // r_enter = 640 MiB, r_exit = 1024 MiB.
+    let b12 = 11_468 * mib;
+    assert_eq!(vram_zone_step(VramZone::Green, b12, b12 - 1_400 * mib), VramZone::Green);
+    assert_eq!(vram_zone_step(VramZone::Green, b12, b12 - 1_200 * mib), VramZone::Yellow);
+    // Hysteresis: stays Yellow at 1_500 MiB free until >= 1_792 MiB free.
+    assert_eq!(vram_zone_step(VramZone::Yellow, b12, b12 - 1_500 * mib), VramZone::Yellow);
+    assert_eq!(vram_zone_step(VramZone::Yellow, b12, b12 - 1_800 * mib), VramZone::Green);
+    // Enters Red below 640 MiB free; stays Red at 800 MiB free; recovers to Yellow at >= 1024 MiB free.
+    assert_eq!(vram_zone_step(VramZone::Yellow, b12, b12 - 600 * mib), VramZone::Red);
+    assert_eq!(vram_zone_step(VramZone::Red, b12, b12 - 800 * mib), VramZone::Red);
+    assert_eq!(vram_zone_step(VramZone::Red, b12, b12 - 1_050 * mib), VramZone::Yellow);
+    assert_eq!(vram_zone_step(VramZone::Red, b12, b12 - 1_900 * mib), VramZone::Green);
+}
+
+#[test]
 fn ram_idle_ms_scales_with_pressure() {
     let ram_idle_ms = |avail| super::ram_idle_for(avail, false);
     assert_eq!(super::ram_idle_for(Some(12 << 30), true), 300_000);

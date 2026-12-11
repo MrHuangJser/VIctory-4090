@@ -640,14 +640,24 @@ pub(crate) fn predrain_async_heap_textures() {
     }
 }
 
+/// Only boost `victory-heap-textures` from `BELOW_NORMAL` to `NORMAL` during
+/// initial world-entry loading (`frame < 60 && burst_more`). Once gameplay is
+/// active (`frame >= 60`), keeping the background texture worker at
+/// `BELOW_NORMAL` prevents warp/streaming bursts from preempting `victory-list-*`
+/// and title threads.
+pub(super) fn should_boost_async_tex_priority(burst_more: bool, frame: u64) -> bool {
+    burst_more && frame < 60
+}
+
 fn async_heap_textures_loop() {
     let mut last_seq = 0u64;
     let mut tex_list: Option<HostList> = None;
     let mut burst_more = false;
     let mut priority_boosted = false;
     loop {
-        if burst_more != priority_boosted {
-            priority_boosted = burst_more;
+        let want_boost = should_boost_async_tex_priority(burst_more, crate::frame::current());
+        if want_boost != priority_boosted {
+            priority_boosted = want_boost;
             let prio = if priority_boosted {
                 windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
             } else {

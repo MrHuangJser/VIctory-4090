@@ -2421,9 +2421,10 @@ fn hwrt_vram_pressure_uses_91pct_and_1_5gib_reserve_on_high_vram_gpus() {
     // 15 GiB (16 GiB GPU): 13.4 GiB used (1.6 GiB free, 89.3%) is NOT pressured; 13.6 GiB (1.4 GiB < 1.5 GiB reserve) IS.
     assert!(!hwrt_vram_pressured(Some([15 * GIB, 13 * GIB + 400 * MIB, 0, 0])));
     assert!(hwrt_vram_pressured(Some([15 * GIB, 13 * GIB + 600 * MIB, 0, 0])));
-    // Smaller (< 14 GiB) GPU retains 85% threshold.
-    assert!(!hwrt_vram_pressured(Some([10 * GIB, 8 * GIB + 400 * MIB, 0, 0])));
-    assert!(hwrt_vram_pressured(Some([10 * GIB, 8 * GIB + 600 * MIB, 0, 0])));
+    // Smaller (10 GiB) GPU uses unified VramZone absolute floor (y_enter = 1280 MiB free,
+    // eliminating the old < 14 GiB 85% cliff): 1448 MiB free is Green, 1024 MiB free is pressured.
+    assert!(!hwrt_vram_pressured(Some([10 * GIB, 8 * GIB + 600 * MIB, 0, 0])));
+    assert!(hwrt_vram_pressured(Some([10 * GIB, 9 * GIB, 0, 0])));
     assert!(!hwrt_vram_pressured(None));
 }
 

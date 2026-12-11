@@ -3475,6 +3475,36 @@ Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-vis
 2. **Warp/Streaming 3s Dip (`heap_textures` Burst)**: `t=60..64s` warp dip (`24.5–29.2 FPS`) traced to `heap_textures` index pass (`1,123 ms` in 5s, single-threaded foreground `catchup_active` hashing/recheck) + `+807 MB` buffer refreshes + `408` first-bind PSO compiles.
 3. **Steady-State GPU Optimization (`gpu_busy 19.9 -> <= 16.5 ms`)**: Required to push GPU-bound Beach CCW/Sprint from `36 FPS` to sustained `40+ FPS` / `30+ 1% Low` with zero visual loss.
 
+---
+
+## 2026-12-11 (Wave 19A + 19B): Low-VRAM Resilience (`VramZone` + `SetVideoMemoryReservation` + Lock-Sliced `let_go_idle`) & Warp `heap_textures` Parallel Recheck
+
+### 1. Root Cause & Fixes (`crates/victory-gpu/src/{host/buffers.rs,host.rs,pool.rs,hwrt.rs,resource.rs,draw.rs,draw/heap_textures.rs,descriptor/host/texture_queue.rs}`)
+- **Wave 19A-1 (Low-VRAM Guardrails — `host/buffers.rs`, `host.rs`, `pool.rs`, `hwrt.rs`)**:
+  - Added `50 ms` TTL cached `Host::video_memory()` + `Host::video_memory_fresh()` (called from `host::sweep()`, preserving `VICTORY_VRAM_BUDGET_MB`), eliminating uncached per-call DXGI kernel queries on hot alloc/upload paths.
+  - Added unified hysteretic `VramZone { Green, Yellow, Red }` (`vram_zone_step`, `current_vram_zone()`) using absolute free-byte floors + `>=5%` hysteresis (`y_enter 1.25 GiB / 10%`, `y_exit 1.75 GiB / 15%`, `r_enter 640 MiB / 5%`, `r_exit 1.0 GiB / 8%`), replacing the `<14 GiB` 85% cliff and wiring into `pool::spares()`, `pool::local_uav_budget()`, `hwrt::hwrt_vram_pressured()`, and `host::vram_keep_below()`.
+  - Added `IDXGIAdapter3::SetVideoMemoryReservation` (`VICTORY_VRAM_RESERVE`, default ON via `toggled!`, `min(AvailableForReservation / 2, 60% Budget)` -> `5,909 MB` reserved on 24 GB adapter vs `0 MB` prior).
+  - Added `Block::empty_since` and rate-limited `Pool::reclaim_paced()` (`Green`: `max_drop=2, min_idle_ms=10_000`; `Yellow`: `>=1` warm spare floor on `TEXTURES`/`SMALL`/`LOCAL_UAVS`, `max_drop=2, min_idle_ms=10_000`; `Red`/critical: `floor=0, max_drop=4, min_idle_ms=2_000`).
+- **Wave 19A-2 (Lock-Sliced `let_go_idle` & `slot_evict` Backoff Fix — `resource.rs`)**:
+  - Chunked all 3 `let_go_idle()` loops into `512`-entry `TEXTURES` lock holds capped at `2 ms` / `8192` entries per unforced sweep (`made.try_lock()`, `all.contains(&at)` UAF guard across chunks, `host::retire()` strictly outside `TEXTURES`).
+  - Fixed live `slot_evict()` retry bug (`kept != 0` reset retry timer to `0` every sweep when `0` textures were evicted): added `5s -> 10s -> 15s` exponential backoff on `!forced && !over_budget && n == 0`, chunked gather (`512`/lock, `2 ms` cap), and skipped `slot_evict` while `!forced && current_vram_zone() == Green`.
+- **Wave 19B (Warp / Streaming `heap_textures` Burst — `draw.rs`, `draw/heap_textures.rs`, `descriptor/host/texture_queue.rs`)**:
+  - Restricted `victory-heap-textures` `THREAD_PRIORITY_NORMAL` boost to initial world-entry (`frame < 60 && burst_more`), keeping `THREAD_PRIORITY_BELOW_NORMAL` during gameplay warps; tightened `async_bg_span_ms` (`64/48/24 -> 32/16/16 ms`) so `SHADER_HEAPS.read()` yields 2–3x more often.
+  - Extended `TexPrepPool` (`TexPrepMode::Recheck`) to parallelize read-only `knew.is_some()` `Recheck` fingerprints when `recheck_items.len() >= 32` (preserving 100% exact `digest_tex()` on changed slots) and tightened `FLAG_CHECKED` deferral behind `fresh` (`32 -> 16`).
+
+### 2. Matched `5.0x` Ocean Beach A/B & 2-Run Zero-Flicker Sign-Off (Native 1440p, `dlss=off`, HWRT ON, Visible Desktop)
+- **Run 1 (`PID 18376`) & Run 2 (`PID 30384`) vs Wave 18 Full (`PID 30432`)**:
+  - **`SetVideoMemoryReservation` + `VramZone`**: `5,909 MB` local VRAM reserved (`0 MB` prior); stayed `VramZone::Green` at `17.91 / 20.76 GB` (`0` `slot_evict` thrash).
+  - **Global `TEXTURES` Lock Stall (`looks for textures to let go`)**: **`28.1 ms` MAX (`30432`) -> `3.8 ms` MAX (`18376`, `-86.5%`) / `5.6 ms` MAX (`30384`, `-80.1%`)**.
+  - **Warp `heap_textures` Pass (5s post-warp)**: **`1,123 ms -> 783 ms` (`-30.3%`)**; `making views` `230 -> 89 ms` (`-61%`); `cpu_submit` `19.96 -> 18.83 ms` (`-1.13 ms`).
+  - **Steady-State GPU-Bound Performance (`PID 18376`)**: `Sprint = 38.33 Avg / 40.49 p50 / 22.34 1% Low` (`max 46.00 ms`, `0` `>=50ms`, `0` `saw50`, **`CPU 16.30 ms < GPU 18.57 ms`**); `CCW = 36.35 Avg / 37.97 p50 / 22.65 1% Low` (`max 45.86 ms`, `0` `>=50ms`, `0` `saw50`, **`CPU 18.05 ms < GPU 19.27 ms`**).
+- **Visual QA (2/2 consecutive runs: `18376` + `30384` = `2,968` unique frames)**: **`0` confirmed defects**.
+- **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `cargo test --locked -p victory-gpu --lib -- --test-threads=1` (`1,084 passed, 0 failed`), `cargo xtask policy --staged` pass.
+
+### 3. Wave 19C GPU X-Ray (`PID 9144`) Findings & Next Step
+- Built-in X-Ray (`VICTORY_CARD_METER_PIPELINES=1`, `BARRIER_STATS=1`, `QUEUE_CENSUS=1`, `HW_RT_WHY=1`) proved: HWRT BVH build = only `0.40–0.80 ms/f` (`0` software-BVH fallback rays), host `up+cmp` = only `0.6 ms/f`, while **100% of texture barriers (`1,771/f`: `528–547` legacy UAV + `701–719` transitions + `770` prelude/state transitions) still hit legacy `ResourceBarrier()` (`enhanced texture = 0`)** plus `3/4` duplicate global UAV stalls/f and **`8.0` Async Compute (`compute 1..4`) submissions/f** serialized on `DIRECT`. Next: Wave 19C (Pure Enhanced Texture Barriers + duplicate global UAV dedup + 5-line `COMPUTE_LISTS_US` probe).
+
+
 
 
 

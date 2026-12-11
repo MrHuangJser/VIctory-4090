@@ -197,6 +197,8 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
 /// under it or more, those idle 5 s go down to 5 % under it while it is
 /// under 5 % over it, those idle 1.5 s above that. (At a line of 90 %: 88,
 /// 85 and 95 %, as [`vram_keep`] was.)
+pub(crate) use buffers::{VramZone, current_vram_zone, vram_zone, vram_zone_step};
+
 pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
@@ -206,12 +208,13 @@ pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
     }
     let step = budget / 100;
     let aim = line.saturating_sub(5 * step);
-    if used < line.saturating_sub(2 * step) {
+    let zone = vram_zone_step(current_vram_zone(), budget, used);
+    if zone == VramZone::Green && used < line {
         (KEPT_MS, u64::MAX)
-    } else if used < line + 5 * step {
-        (IDLE_MS, used.saturating_sub(aim))
-    } else {
+    } else if zone == VramZone::Red || used >= line + 5 * step {
         (SHORT_MS, used.saturating_sub(aim))
+    } else {
+        (IDLE_MS, used.saturating_sub(aim))
     }
 }
 
@@ -823,7 +826,7 @@ fn sweep() {
         send::trim();
     }
     uav_pool::sweep_uav_spare();
-    let video = host().and_then(|h| h.video_memory());
+    let video = host().and_then(|h| h.video_memory_fresh());
     crate::pool::room(video);
     memory_now(video);
     crate::pipeline::trim_library();
@@ -1678,6 +1681,9 @@ fn create() -> anyhow::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if let Some(ref a) = adapter {
+            buffers::reserve_video_memory(a);
+        }
         let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
         let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
         tracing::info!("host D3D12 device ready");

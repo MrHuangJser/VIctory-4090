@@ -132,26 +132,18 @@ fn should_use_scoped_blas_barriers(
         && total_bufs <= SCOPED_BLAS_MAX_BUFS
 }
 
-/// Pure VRAM pressure classifier for `HwRtManager::sweep`: on `>= 16 GiB`-class
-/// GPUs (DXGI budget `>= 14 GiB`), raises the pressure line from `85% -> 91%`
-/// (or `< 1.5 GiB` free) so pre-drained textures at `85-89%` VRAM do not
-/// constantly trim BLAS/compact arenas to 0 spares while driving. Smaller GPUs
-/// retain the `85%` threshold.
+/// Pure VRAM pressure classifier for `HwRtManager::sweep`, unified with
+/// [`crate::host::VramZone`] (absolute free-byte floors + `>=5%` hysteresis,
+/// eliminating the `< 14 GiB` cliff).
 fn hwrt_vram_pressured(video: Option<[u64; 4]>) -> bool {
-    const HIGH_VRAM_BUDGET: u64 = 14 << 30;
-    const HIGH_VRAM_RESERVE: u64 = 1536 << 20; // 1.5 GiB
     let Some([budget, used, ..]) = video else {
         return false;
     };
     if budget == 0 {
         return false;
     }
-    if budget >= HIGH_VRAM_BUDGET {
-        u128::from(used) * 100 >= u128::from(budget) * 91
-            || budget.saturating_sub(used) < HIGH_VRAM_RESERVE
-    } else {
-        u128::from(used) * 100 >= u128::from(budget) * 85
-    }
+    crate::host::vram_zone_step(crate::host::current_vram_zone(), budget, used)
+        != crate::host::VramZone::Green
 }
 
 /// Whether BLAS allocations <= [`BLAS_ARENA_MAX_ITEM`] (4 MiB) are suballocated

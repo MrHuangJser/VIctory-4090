@@ -36,12 +36,25 @@ pub(super) enum FreshSlotOutcome {
     Stop,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TexPrepMode {
+    Fresh,
+    Recheck,
+}
+
+pub(super) enum RecheckOutcome {
+    Unchanged(u32, u64, crate::descriptor::host::Checked),
+    Changed(u32, u64, crate::descriptor::host::Checked),
+    Stop,
+}
+
 /// Persistent worker pool (`victory-tex-prep-0..N`) for parallel fresh-texture
-/// staging/ahead-upload prep, eliminating per-chunk `CreateThread` + kernel
-/// affinity/priority syscalls during loading and high-speed driving bursts.
-/// Workers steal 8-slot micro-batches via an atomic cursor so a single large 4K
-/// texture never stalls the rest of a 512-slot chunk.
-struct TexPrepPool {
+/// staging/ahead-upload prep and read-only recheck fingerprinting, eliminating
+/// per-chunk `CreateThread` + kernel affinity/priority syscalls during loading
+/// and high-speed driving/warp bursts. Workers steal 8-slot micro-batches via
+/// an atomic cursor so a single large 4K texture never stalls the rest of a
+/// chunk.
+pub(super) struct TexPrepPool {
     run_lock: std::sync::Mutex<()>,
     state: std::sync::Mutex<TexPrepState>,
     wake: std::sync::Condvar,
@@ -52,19 +65,38 @@ struct TexPrepPool {
 
 struct TexPrepState {
     epoch: u64,
+    mode: TexPrepMode,
     active_workers: usize,
     completed: usize,
     heap_ptr: usize,
     host_ptr: usize,
     items: Vec<(u32, u64)>,
+    recheck_items: Vec<(u32, u64, crate::descriptor::host::Checked)>,
     cursor: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     results: Vec<Vec<FreshSlotOutcome>>,
+    recheck_results: Vec<Vec<RecheckOutcome>>,
 }
 
 const TEX_PREP_STEAL_BATCH: usize = 8;
 
+pub(super) fn check_recheck_slot(
+    index: u32,
+    write: u64,
+    expected: crate::descriptor::host::Checked,
+) -> RecheckOutcome {
+    if BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+        return RecheckOutcome::Stop;
+    }
+    let looked = timed(0, || crate::texture::fingerprint(expected.0, expected.1));
+    if looked == expected.2 {
+        RecheckOutcome::Unchanged(index, write, expected)
+    } else {
+        RecheckOutcome::Changed(index, write, expected)
+    }
+}
+
 impl TexPrepPool {
-    fn global(min_workers: usize) -> &'static Self {
+    pub(super) fn global(min_workers: usize) -> &'static Self {
         static POOL: std::sync::OnceLock<TexPrepPool> = std::sync::OnceLock::new();
         POOL.get_or_init(|| {
             let capacity = tex_prep_workers_override()
@@ -74,13 +106,16 @@ impl TexPrepPool {
                 run_lock: std::sync::Mutex::new(()),
                 state: std::sync::Mutex::new(TexPrepState {
                     epoch: 0,
+                    mode: TexPrepMode::Fresh,
                     active_workers: 0,
                     completed: 0,
                     heap_ptr: 0,
                     host_ptr: 0,
                     items: Vec::new(),
+                    recheck_items: Vec::new(),
                     cursor: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     results: Vec::new(),
+                    recheck_results: Vec::new(),
                 }),
                 wake: std::sync::Condvar::new(),
                 done: std::sync::Condvar::new(),
@@ -121,7 +156,7 @@ impl TexPrepPool {
     fn worker_loop(&self, worker_id: usize) {
         let mut seen_epoch = 0u64;
         loop {
-            let (epoch, heap_ptr, host_ptr, items_ptr, items_len, cursor) = {
+            let (epoch, mode, heap_ptr, host_ptr, items_ptr, items_len, recheck_ptr, recheck_len, cursor) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 while st.epoch == seen_epoch || worker_id >= st.active_workers {
                     st = self.wake.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -129,42 +164,78 @@ impl TexPrepPool {
                 seen_epoch = st.epoch;
                 (
                     st.epoch,
+                    st.mode,
                     st.heap_ptr,
                     st.host_ptr,
                     st.items.as_ptr(),
                     st.items.len(),
+                    st.recheck_items.as_ptr(),
+                    st.recheck_items.len(),
                     st.cursor.clone(),
                 )
             };
-            // SAFETY: `run()` holds `run_lock` and blocks on `done` until every
-            // active worker finishes `epoch`, so `heap_ptr`, `host_ptr` (protected
-            // by the caller's `SHADER_HEAPS.read()`), and `st.items` remain
-            // live and immutable for the entire duration of this batch.
-            let refs = unsafe {
-                ParallelHeapRef {
-                    heap: &*(heap_ptr as *const crate::descriptor::Heap),
-                    host: &*(host_ptr as *const crate::descriptor::host::HostHeap),
+            match mode {
+                TexPrepMode::Fresh => {
+                    // SAFETY: `run()` holds `run_lock` and blocks on `done` until every
+                    // active worker finishes `epoch`, so `heap_ptr`, `host_ptr` (protected
+                    // by the caller's `SHADER_HEAPS.read()`), and `st.items` remain
+                    // live and immutable for the entire duration of this batch.
+                    let refs = unsafe {
+                        ParallelHeapRef {
+                            heap: &*(heap_ptr as *const crate::descriptor::Heap),
+                            host: &*(host_ptr as *const crate::descriptor::host::HostHeap),
+                        }
+                    };
+                    // SAFETY: `st.items` is not mutated until `run()` observes `completed == active_workers`.
+                    let slice = unsafe { std::slice::from_raw_parts(items_ptr, items_len) };
+                    let mut local_out = Vec::with_capacity(items_len / self.capacity.max(1) + TEX_PREP_STEAL_BATCH);
+                    loop {
+                        let start = cursor.fetch_add(TEX_PREP_STEAL_BATCH, Ordering::Relaxed);
+                        if start >= items_len {
+                            break;
+                        }
+                        let end = (start + TEX_PREP_STEAL_BATCH).min(items_len);
+                        for &(index, write) in &slice[start..end] {
+                            local_out.push(prep_fresh_ahead_slot(&refs, index, write));
+                        }
+                    }
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    debug_assert_eq!(st.epoch, epoch);
+                    st.results.push(local_out);
+                    st.completed += 1;
+                    if st.completed == st.active_workers {
+                        self.done.notify_one();
+                    }
                 }
-            };
-            // SAFETY: `st.items` is not mutated until `run()` observes `completed == active_workers`.
-            let slice = unsafe { std::slice::from_raw_parts(items_ptr, items_len) };
-            let mut local_out = Vec::with_capacity(items_len / self.capacity.max(1) + TEX_PREP_STEAL_BATCH);
-            loop {
-                let start = cursor.fetch_add(TEX_PREP_STEAL_BATCH, Ordering::Relaxed);
-                if start >= items_len {
-                    break;
+                TexPrepMode::Recheck => {
+                    // SAFETY: `run_rechecks()` holds `run_lock` and blocks on `done` until
+                    // every active worker finishes `epoch`, so `st.recheck_items` remains
+                    // live and immutable for the entire duration of this batch.
+                    let slice = unsafe { std::slice::from_raw_parts(recheck_ptr, recheck_len) };
+                    let mut local_out = Vec::with_capacity(recheck_len / self.capacity.max(1) + TEX_PREP_STEAL_BATCH);
+                    'steal: loop {
+                        let start = cursor.fetch_add(TEX_PREP_STEAL_BATCH, Ordering::Relaxed);
+                        if start >= recheck_len {
+                            break;
+                        }
+                        let end = (start + TEX_PREP_STEAL_BATCH).min(recheck_len);
+                        for &(index, write, expected) in &slice[start..end] {
+                            let res = check_recheck_slot(index, write, expected);
+                            let stop = matches!(res, RecheckOutcome::Stop);
+                            local_out.push(res);
+                            if stop {
+                                break 'steal;
+                            }
+                        }
+                    }
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    debug_assert_eq!(st.epoch, epoch);
+                    st.recheck_results.push(local_out);
+                    st.completed += 1;
+                    if st.completed == st.active_workers {
+                        self.done.notify_one();
+                    }
                 }
-                let end = (start + TEX_PREP_STEAL_BATCH).min(items_len);
-                for &(index, write) in &slice[start..end] {
-                    local_out.push(prep_fresh_ahead_slot(&refs, index, write));
-                }
-            }
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            debug_assert_eq!(st.epoch, epoch);
-            st.results.push(local_out);
-            st.completed += 1;
-            if st.completed == st.active_workers {
-                self.done.notify_one();
             }
         }
     }
@@ -184,6 +255,7 @@ impl TexPrepPool {
         let active = requested_workers.clamp(1, available).min(chunk.len().max(1));
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.mode = TexPrepMode::Fresh;
             st.heap_ptr = std::ptr::from_ref(refs.heap) as usize;
             st.host_ptr = std::ptr::from_ref(refs.host) as usize;
             st.items.clear();
@@ -202,6 +274,42 @@ impl TexPrepPool {
         }
         st.active_workers = 0;
         std::mem::take(&mut st.results)
+    }
+
+    pub(super) fn run_rechecks(
+        &'static self,
+        chunk: &[(u32, u64, crate::descriptor::host::Checked)],
+        requested_workers: usize,
+    ) -> Vec<Vec<RecheckOutcome>> {
+        let available = self.ensure_started();
+        if available == 0 {
+            let out = chunk
+                .iter()
+                .map(|&(i, w, expected)| check_recheck_slot(i, w, expected))
+                .collect();
+            return vec![out];
+        }
+        let _guard = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let active = requested_workers.clamp(1, available).min(chunk.len().max(1));
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.mode = TexPrepMode::Recheck;
+            st.recheck_items.clear();
+            st.recheck_items.extend_from_slice(chunk);
+            st.cursor.store(0, Ordering::Relaxed);
+            st.recheck_results.clear();
+            st.recheck_results.reserve(active);
+            st.active_workers = active;
+            st.completed = 0;
+            st.epoch = st.epoch.wrapping_add(1);
+        }
+        self.wake.notify_all();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.completed < st.active_workers {
+            st = self.done.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.active_workers = 0;
+        std::mem::take(&mut st.recheck_results)
     }
 }
 
@@ -234,13 +342,13 @@ pub(super) fn prep_workers_for(configured: Option<usize>, fresh_due: usize, spil
 }
 
 /// Time slice (ms) for a single `victory-heap-textures` background pass.
-pub(super) fn async_bg_span_ms(catchup_active: bool, async_bg_burst: bool, fresh_due: usize) -> u64 {
+/// Kept tight (`32 ms` catchup, `16 ms` normal/burst) so `SHADER_HEAPS.read()`
+/// yields 2-3x more often during gameplay warps and streaming bursts.
+pub(super) fn async_bg_span_ms(catchup_active: bool, _async_bg_burst: bool, _fresh_due: usize) -> u64 {
     if catchup_active {
-        64
-    } else if async_bg_burst || fresh_due >= 16 {
-        48
+        32
     } else {
-        24
+        16
     }
 }
 
@@ -651,18 +759,24 @@ pub(super) fn run_heap_textures(
             && !critical
             && room
             && crate::texture::live_staging_bytes() < (256 << 20);
-        // Parallel fresh marina/world-entry and high-speed driving catch-up:
-        // spread `CreatePlacedResource` + staging + `ahead::take` + `fingerprint`
-        // across streaming workers so both loading/scene loads (35k+) and driving
-        // bursts (32-500 fresh map mips/frame) drain promptly without saturating
-        // CCD1.
-        let mut seq_items: Vec<((u32, u64), Option<crate::descriptor::host::Checked>)> = Vec::new();
+        // Parallel fresh marina/world-entry and high-speed driving catch-up,
+        // plus parallel read-only `Recheck` fingerprinting: spread
+        // `CreatePlacedResource` + staging + `ahead::take` + `fingerprint`
+        // across streaming workers so both loading/scene loads (35k+) and
+        // driving/warp bursts drain promptly without saturating CCD1.
+        enum SeqRecheck {
+            Pending(Option<crate::descriptor::host::Checked>),
+            AlreadyChanged(crate::descriptor::host::Checked),
+        }
+        let mut seq_items: Vec<((u32, u64), SeqRecheck)> = Vec::new();
+        let mut recheck_items: Vec<(u32, u64, crate::descriptor::host::Checked)> = Vec::new();
+        let parallel_enabled = crate::toggled!("VICTORY_PARALLEL_TEX_CATCHUP");
         let prep_workers = prep_workers_for(
             tex_prep_workers_override(),
             fresh_due,
             crate::cores::streaming_spill_enabled(),
         );
-        let use_parallel = crate::toggled!("VICTORY_PARALLEL_TEX_CATCHUP")
+        let use_parallel = parallel_enabled
             && async_bg
             && (catchup_active || async_bg_burst)
             && !baking
@@ -672,115 +786,204 @@ pub(super) fn run_heap_textures(
             && crate::texture::ahead::on()
             && fresh_due >= 32
             && prep_workers > 1;
-        if use_parallel {
-            let mut fresh_items = Vec::with_capacity(fresh_due);
-            seq_items.reserve(due.len().saturating_sub(fresh_due));
+        let can_parallel_recheck = parallel_enabled && async_bg && !baking && sync.is_none();
+        let mut stopped = false;
+        if use_parallel || can_parallel_recheck {
+            let mut fresh_items = if use_parallel { Vec::with_capacity(fresh_due) } else { Vec::new() };
+            seq_items.reserve(due.len().saturating_sub(if use_parallel { fresh_due } else { 0 }));
             for (pos, (item, knew)) in due.into_iter().zip(known).enumerate() {
-                if fresh_range.contains(&pos) && knew.is_none() {
+                if use_parallel && fresh_range.contains(&pos) && knew.is_none() {
                     fresh_items.push(item);
+                } else if can_parallel_recheck && let Some(expected) = knew {
+                    recheck_items.push((item.0, item.1, expected));
                 } else {
-                    seq_items.push((item, knew));
+                    seq_items.push((item, SeqRecheck::Pending(knew)));
                 }
             }
-            let refs = ParallelHeapRef { heap, host };
-            let workers = prep_workers;
-            let mut stopped = false;
-            for chunk in fresh_items.chunks(512) {
-                if BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
-                    served = false;
-                    stopped = true;
-                    break;
-                }
-                let at_time = began.elapsed() > span;
-                let at_bytes = if bg_unbounded_frame {
-                    pass_bytes >= (384 << 20)
-                } else {
-                    SPENT.load(Ordering::Relaxed) >= bytes_at_most
-                };
-                if at_time || at_bytes || !room {
-                    HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
-                    served = false;
-                    hit_bytes = at_bytes && !at_time;
-                    stopped = true;
-                    break;
-                }
-                let pool = TexPrepPool::global(workers);
-                let batch_results = pool.run(&refs, chunk, workers);
-                for worker_out in batch_results {
-                    for res in worker_out {
-                        match res {
-                            FreshSlotOutcome::Skipped => {}
-                            FreshSlotOutcome::Away(index, write) => {
-                                outcome(slot_outcome::TAKEN);
-                                HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
-                                outcome(slot_outcome::AWAY);
-                                rest(0, || host.texture_slot_gone(index));
-                                tells.tell(index, write, Told::Later(frame, most));
-                                progressed_now += 1;
-                            }
-                            FreshSlotOutcome::Same { index, write, handle, recheck } => {
-                                outcome(slot_outcome::TAKEN);
-                                HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
-                                outcome(slot_outcome::SAME);
-                                rest(0, || host.texture_slot_here(index));
-                                shown(0, || {
-                                    let _ = host.mirror(index, handle, true);
-                                });
-                                tells.tell(index, write, match recheck {
-                                    Some((at, slen, print)) => {
-                                        let (wait, looks) = first_look(at, RECHECK_FRAMES[0], 0);
-                                        Told::Recheck(frame + wait, (at, slen), print, looks, frame)
-                                    }
-                                    None => Told::Done(None),
-                                });
-                                progressed_now += 1;
-                            }
-                            FreshSlotOutcome::Ahead { index, write, bytes, recheck: (at, len, print) } => {
-                                outcome(slot_outcome::TAKEN);
-                                outcome(slot_outcome::AHEAD);
-                                rest(0, || host.texture_slot_here(index));
-                                SPENT.fetch_add(bytes, Ordering::Relaxed);
-                                pass_bytes += bytes;
-                                since_asked += bytes;
-                                if room && since_asked >= 32 << 20 {
-                                    since_asked = 0;
-                                    (memory, room) = rest(6, || {
-                                        let current = crate::host::host().and_then(|h| h.video_memory());
-                                        (current, crate::resource::room(current))
+            if use_parallel {
+                let refs = ParallelHeapRef { heap, host };
+                let workers = prep_workers;
+                for chunk in fresh_items.chunks(512) {
+                    if BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+                        served = false;
+                        stopped = true;
+                        break;
+                    }
+                    let at_time = began.elapsed() > span;
+                    let at_bytes = if bg_unbounded_frame {
+                        pass_bytes >= (384 << 20)
+                    } else {
+                        SPENT.load(Ordering::Relaxed) >= bytes_at_most
+                    };
+                    if at_time || at_bytes || !room {
+                        HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+                        served = false;
+                        hit_bytes = at_bytes && !at_time;
+                        stopped = true;
+                        break;
+                    }
+                    let pool = TexPrepPool::global(workers);
+                    let batch_results = pool.run(&refs, chunk, workers);
+                    for worker_out in batch_results {
+                        for res in worker_out {
+                            match res {
+                                FreshSlotOutcome::Skipped => {}
+                                FreshSlotOutcome::Away(index, write) => {
+                                    outcome(slot_outcome::TAKEN);
+                                    HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                                    outcome(slot_outcome::AWAY);
+                                    rest(0, || host.texture_slot_gone(index));
+                                    tells.tell(index, write, Told::Later(frame, most));
+                                    progressed_now += 1;
+                                }
+                                FreshSlotOutcome::Same { index, write, handle, recheck } => {
+                                    outcome(slot_outcome::TAKEN);
+                                    HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
+                                    outcome(slot_outcome::SAME);
+                                    rest(0, || host.texture_slot_here(index));
+                                    shown(0, || {
+                                        let _ = host.mirror(index, handle, true);
                                     });
+                                    tells.tell(index, write, match recheck {
+                                        Some((at, slen, print)) => {
+                                            let (wait, looks) = first_look(at, RECHECK_FRAMES[0], 0);
+                                            Told::Recheck(frame + wait, (at, slen), print, looks, frame)
+                                        }
+                                        None => Told::Done(None),
+                                    });
+                                    progressed_now += 1;
                                 }
-                                HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
-                                HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-                                uploaded_now += 1;
-                                progressed_now += 1;
-                                let (wait, looks) = first_look(at, RECHECK_FRAMES[0], 0);
-                                tells.tell(index, write, Told::Recheck(frame + wait, (at, len), print, looks, frame));
-                            }
-                            FreshSlotOutcome::Fallback(index, write) => {
-                                if ahead_only {
+                                FreshSlotOutcome::Ahead { index, write, bytes, recheck: (at, len, print) } => {
+                                    outcome(slot_outcome::TAKEN);
+                                    outcome(slot_outcome::AHEAD);
+                                    rest(0, || host.texture_slot_here(index));
+                                    SPENT.fetch_add(bytes, Ordering::Relaxed);
+                                    pass_bytes += bytes;
+                                    since_asked += bytes;
+                                    if room && since_asked >= 32 << 20 {
+                                        since_asked = 0;
+                                        (memory, room) = rest(6, || {
+                                            let current = crate::host::host().and_then(|h| h.video_memory());
+                                            (current, crate::resource::room(current))
+                                        });
+                                    }
+                                    HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                                    HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+                                    uploaded_now += 1;
+                                    progressed_now += 1;
+                                    let (wait, looks) = first_look(at, RECHECK_FRAMES[0], 0);
+                                    tells.tell(index, write, Told::Recheck(frame + wait, (at, len), print, looks, frame));
+                                }
+                                FreshSlotOutcome::Fallback(index, write) => {
+                                    if ahead_only {
+                                        served = false;
+                                    } else {
+                                        seq_items.push(((index, write), SeqRecheck::Pending(None)));
+                                    }
+                                }
+                                FreshSlotOutcome::Stop => {
                                     served = false;
-                                } else {
-                                    seq_items.push(((index, write), None));
+                                    stopped = true;
                                 }
-                            }
-                            FreshSlotOutcome::Stop => {
-                                served = false;
-                                stopped = true;
                             }
                         }
                     }
+                    if stopped {
+                        break;
+                    }
                 }
-                if stopped {
-                    break;
+            }
+            if !stopped {
+                let recheck_workers = prep_workers_for(
+                    tex_prep_workers_override(),
+                    recheck_items.len(),
+                    crate::cores::streaming_spill_enabled(),
+                );
+                if recheck_items.len() >= 32 && recheck_workers > 1 {
+                    let pool = TexPrepPool::global(recheck_workers);
+                    let mut claimed_chunk: Vec<(u32, u64, crate::descriptor::host::Checked)> = Vec::with_capacity(256);
+                    for chunk in recheck_items.chunks(256) {
+                        if BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+                            served = false;
+                            stopped = true;
+                            break;
+                        }
+                        if began.elapsed() > span {
+                            HEAP_TEXTURE_PASSES[6].fetch_add(1, Ordering::Relaxed);
+                            served = false;
+                            stopped = true;
+                            break;
+                        }
+                        claimed_chunk.clear();
+                        for &(index, write, expected) in chunk {
+                            let mark = host.texture_slot_write(index);
+                            if mark == Some(0) {
+                                continue;
+                            }
+                            if mark.is_some_and(|cur| cur != write) {
+                                seq_items.push(((index, write), SeqRecheck::Pending(Some(expected))));
+                                continue;
+                            }
+                            if frame_pass {
+                                let Some(claim) = host.claim_texture_recheck(index, write, frame, expected) else {
+                                    continue;
+                                };
+                                tells.rechecks.push(claim);
+                            }
+                            claimed_chunk.push((index, write, expected));
+                        }
+                        if claimed_chunk.is_empty() {
+                            continue;
+                        }
+                        let batch_results = pool.run_rechecks(&claimed_chunk, recheck_workers);
+                        for worker_out in batch_results {
+                            for res in worker_out {
+                                match res {
+                                    RecheckOutcome::Unchanged(index, write, (at, len, print, looks, uploaded)) => {
+                                        outcome(slot_outcome::TAKEN);
+                                        HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                                        outcome(slot_outcome::UNCHANGED);
+                                        let next = if looks == PAINTED && painted_every() > 0 {
+                                            Some((painted_every(), PAINTED))
+                                        } else {
+                                            RECHECK_FRAMES.get(usize::from(looks) + 1).map(|&wait| (wait, looks + 1))
+                                        };
+                                        tells.tell(index, write, match next {
+                                            Some((wait, looks)) => Told::Recheck(frame + wait, (at, len), print, looks, uploaded),
+                                            None => Told::Done(None),
+                                        });
+                                    }
+                                    RecheckOutcome::Changed(index, write, expected) => {
+                                        seq_items.push(((index, write), SeqRecheck::AlreadyChanged(expected)));
+                                    }
+                                    RecheckOutcome::Stop => {
+                                        served = false;
+                                        stopped = true;
+                                    }
+                                }
+                            }
+                        }
+                        if stopped {
+                            break;
+                        }
+                    }
+                } else {
+                    for (index, write, expected) in recheck_items {
+                        seq_items.push(((index, write), SeqRecheck::Pending(Some(expected))));
+                    }
                 }
             }
             if stopped {
                 seq_items.clear();
             }
         } else {
-            seq_items = due.into_iter().zip(known).collect();
+            seq_items = due
+                .into_iter()
+                .zip(known)
+                .map(|(item, knew)| (item, SeqRecheck::Pending(knew)))
+                .collect();
         }
-        for ((index, write), knew) in seq_items {
+        for ((index, write), seq_recheck) in seq_items {
             if async_bg && BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
                 served = false;
                 break;
@@ -834,36 +1037,48 @@ pub(super) fn run_heap_textures(
             let mut looks_next = 0;
             // What the queue knew of it when the slots due were taken, while
             // its marks say it holds the write handed out still; else (or with
-            // `VICTORY_QUEUE_BATCH=0`) asked now.
-            let checked = match mark {
-                Some(cur) if cur == write => knew,
-                Some(0) => None,
-                _ => rest(0, || host.texture_slot_checked(index)),
-            };
-            if let Some(expected @ (at, len, print, looks, uploaded)) = checked {
-                // An ordinary pass can leave a recheck to another pass.
-                // Bakes must record their own inputs before sampling them.
-                if frame_pass {
-                    let Some(claim) = host.claim_texture_recheck(index, write, frame, expected) else {
-                        continue;
+            // `VICTORY_QUEUE_BATCH=0`) asked now. Parallel recheck workers
+            // already verified `AlreadyChanged` slots and hold their claim in
+            // `tells.rechecks`.
+            let changed_expected = match seq_recheck {
+                SeqRecheck::AlreadyChanged(expected) => Some(expected),
+                SeqRecheck::Pending(knew) => {
+                    let checked = match mark {
+                        Some(cur) if cur == write => knew,
+                        Some(0) => None,
+                        _ => rest(0, || host.texture_slot_checked(index)),
                     };
-                    tells.rechecks.push(claim);
-                }
-                let looked = timed(0, || crate::texture::fingerprint(at, len));
-                if looked == print {
-                    HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    outcome(slot_outcome::UNCHANGED);
-                    let next = if looks == PAINTED && painted_every() > 0 {
-                        Some((painted_every(), PAINTED))
+                    if let Some(expected @ (at, len, print, looks, uploaded)) = checked {
+                        // An ordinary pass can leave a recheck to another pass.
+                        // Bakes must record their own inputs before sampling them.
+                        if frame_pass {
+                            let Some(claim) = host.claim_texture_recheck(index, write, frame, expected) else {
+                                continue;
+                            };
+                            tells.rechecks.push(claim);
+                        }
+                        let looked = timed(0, || crate::texture::fingerprint(at, len));
+                        if looked == print {
+                            HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                            outcome(slot_outcome::UNCHANGED);
+                            let next = if looks == PAINTED && painted_every() > 0 {
+                                Some((painted_every(), PAINTED))
+                            } else {
+                                RECHECK_FRAMES.get(usize::from(looks) + 1).map(|&wait| (wait, looks + 1))
+                            };
+                            tells.tell(index, write, match next {
+                                Some((wait, looks)) => Told::Recheck(frame + wait, (at, len), print, looks, uploaded),
+                                None => Told::Done(None),
+                            });
+                            continue;
+                        }
+                        Some(expected)
                     } else {
-                        RECHECK_FRAMES.get(usize::from(looks) + 1).map(|&wait| (wait, looks + 1))
-                    };
-                    tells.tell(index, write, match next {
-                        Some((wait, looks)) => Told::Recheck(frame + wait, (at, len), print, looks, uploaded),
-                        None => Told::Done(None),
-                    });
-                    continue;
+                        None
+                    }
                 }
+            };
+            if let Some((at, len, _print, looks, uploaded)) = changed_expected {
                 again_in = 1;
                 if painted_every() > 0 {
                     (again_in, looks_next) = (painted_every(), PAINTED);

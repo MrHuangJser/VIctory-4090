@@ -1957,9 +1957,9 @@ fn due_ordered_truncation_matches_full_sort() {
         (order, known)
     };
 
-    // Mixed queue: 11 `again` (recheck, partly, later) + 17 `fresh`, scrambled write order.
+    // Mixed queue: 11 `again` (recheck, partly, later) + 15 `fresh` (`< 16`, calm non-deferred), scrambled write order.
     let mut mixed = TextureQueue::default();
-    for i in 0..28u32 {
+    for i in 0..26u32 {
         mixed.written(100 + i, 1, 0, false);
     }
     // Rewrite a subset to scramble entry order vs write order.
@@ -3083,5 +3083,42 @@ fn large_away_backlog_defers_behind_even_small_fresh_batches_and_changed_soon_wo
         assert_eq!(fresh_range, 1..5, "indexed={indexed}");
         assert!(order[fresh_range].iter().all(|&(s, _)| (500..504).contains(&s)));
         assert!(order[5..].iter().all(|&(s, _)| s < 300));
+    }
+}
+
+#[test]
+fn speculative_rechecks_defer_behind_fresh_at_16_threshold() {
+    for indexed in [false, true] {
+        // At 16 fresh slots, FLAG_CHECKED speculative rechecks defer behind fresh.
+        let mut q = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(512)), indexed);
+        for slot in 0..20u32 {
+            let w = q.written_returning(slot, 1, 1, false).expect("write");
+            q.recheck(slot, w, 5, (0x1000 * (u64::from(slot) + 1), 4096), u64::from(slot) + 1, 0, 1);
+        }
+        for slot in 100..116u32 {
+            q.written(slot, 5, 5, false);
+        }
+        let (due, _) = q.due_and_census(5);
+        let (order, known, fresh_range) = due.ordered_with_fresh(64);
+        assert_eq!(fresh_range, 0..16, "16 fresh slots must preempt FLAG_CHECKED rechecks (indexed={indexed})");
+        assert!(order[..16].iter().all(|&(s, _)| (100..116).contains(&s)));
+        assert!(known[..16].iter().all(Option::is_none));
+        assert!(order[16..].iter().all(|&(s, _)| s < 20));
+        assert!(known[16..].iter().all(Option::is_some));
+
+        // At 15 fresh slots (and cold backlog < 256), FLAG_CHECKED rechecks remain ahead of fresh.
+        let mut calm = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(512)), indexed);
+        for slot in 0..10u32 {
+            let w = calm.written_returning(slot, 1, 1, false).expect("write");
+            calm.recheck(slot, w, 5, (0x1000 * (u64::from(slot) + 1), 4096), u64::from(slot) + 1, 0, 1);
+        }
+        for slot in 100..115u32 {
+            calm.written(slot, 5, 5, false);
+        }
+        let (due_calm, _) = calm.due_and_census(5);
+        let (order_calm, known_calm, fresh_range_calm) = due_calm.ordered_with_fresh(64);
+        assert_eq!(fresh_range_calm, 10..25, "15 fresh slots stay calm when cold < 256 (indexed={indexed})");
+        assert!(order_calm[..10].iter().all(|&(s, _)| s < 10));
+        assert!(known_calm[..10].iter().all(Option::is_some));
     }
 }

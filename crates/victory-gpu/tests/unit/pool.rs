@@ -285,9 +285,13 @@ fn textures_are_counted_by_their_piece() {
 
 #[test]
 fn empty_blocks_stay_while_the_card_has_room() {
-    assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-    assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-    assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
+    let gib = 1u64 << 30;
+    // Unified VramZone: Green (< 90% and >= 1.25 GiB free) -> SPARE_KEPT,
+    // Yellow -> SPARE, Red (< 5% or < 640 MiB free) -> 0.
+    assert_eq!(spares(Some([20 * gib, 16 * gib, 0, 0]), true), SPARE_KEPT);
+    assert_eq!(spares(Some([20 * gib, 18500 << 20, 0, 0]), true), SPARE);
+    assert_eq!(spares(Some([20 * gib, 19800 << 20, 0, 0]), true), 0);
+    assert_eq!(spares(Some([20 * gib, 2 * gib, 0, 0]), false), SPARE);
     assert_eq!(spares(None, true), SPARE);
 }
 
@@ -304,9 +308,11 @@ fn empty_texture_blocks_scale_only_when_opted_in() {
         (256, SPARE_KEPT, SPARE_KEPT),
     ] {
         let budget = gib << 30;
-        for (percent, legacy) in [(84, SPARE_KEPT), (85, SPARE), (86, SPARE)] {
+        // 75% is Green across all sizes (1..256 GiB); 92% is Yellow/Red.
+        for (percent, expected_base) in [(75, SPARE_KEPT), (92, SPARE)] {
             let memory = Some([budget, (budget * percent).div_ceil(100), 0, 0]);
             let limit = spares(memory, true);
+            let legacy = if percent == 75 { expected_base } else { limit };
             for (ripe_ahead, expected) in [
                 (None, legacy),
                 (Some(0), legacy.min(without_ripe)),
@@ -328,6 +334,33 @@ fn empty_texture_blocks_scale_only_when_opted_in() {
         texture_spares(Some([8 << 30, 1 << 30, 0, 0]), SPARE_KEPT, Some(SPARE_KEPT + 1)),
         SPARE_KEPT
     );
+}
+
+#[test]
+fn reclaim_paced_respects_min_idle_ms_and_max_drop_cap() {
+    let mut pool: Pool<u32> = Pool::new(8);
+    // Two BLOCK/2 pieces fill each block -> 10 pieces allocate 5 blocks.
+    let mut pieces = Vec::new();
+    for id in 1u32..=10 {
+        let (p, _, _) = pool.take(BLOCK / 2, 65536, 1_000, || Some(id)).unwrap();
+        pieces.push(p);
+    }
+    assert_eq!(pool.blocks(), 5);
+    for p in pieces {
+        pool.give(p, 1_000);
+    }
+    // At t = 1_000 + REST (1_500): pieces become free and empty_since = 1_500,
+    // but min_idle_ms = 10_000 prevents premature block destruction.
+    pool.reclaim_paced(1_000 + REST, 1, true, 2, 10_000);
+    assert_eq!(pool.blocks(), 5, "freshly emptied blocks must wait min_idle_ms");
+
+    // At t = 1_000 + REST + 10_000: max_drop = 2 drops at most 2 of the 4 excess blocks.
+    pool.reclaim_paced(1_000 + REST + 10_000, 1, true, 2, 10_000);
+    assert_eq!(pool.blocks(), 3, "max_drop=2 should drop exactly 2 blocks");
+
+    // Next sweep drops the remaining 2 excess blocks, preserving the 1 warm spare floor.
+    pool.reclaim_paced(1_000 + REST + 12_000, 1, true, 2, 10_000);
+    assert_eq!(pool.blocks(), 1, "limit=1 warm spare floor must remain intact");
 }
 
 #[test]
@@ -788,24 +821,27 @@ fn a_texture_gives_its_piece_back_when_it_goes() {
 
 #[test]
 fn local_uav_budget_gates_on_vram_and_critical_commit_not_soft_host_pressure() {
-    // 24 GiB card at 78% VRAM (~5.3 GiB free): keeps warm spare block + 128 MiB cap.
+    // 24 GiB card at 78% VRAM (~5.3 GiB free -> Green): keeps warm spare block + 128 MiB cap.
     let vram_24g_ok = Some([24u64 << 30, 18u64 << 30, 0, 0]);
     assert!(vram_has_room(vram_24g_ok));
     assert_eq!(local_uav_budget(vram_24g_ok, false), (BUF_SPARE_KEPT, 128 << 20));
-    // 24 GiB card at 89% (~2.64 GiB free >= 1.5 GiB): still warm.
+    // 24 GiB card at 89% (~2.64 GiB free >= 2.4 GiB y_enter -> Green): still warm.
     let vram_24g_89 = Some([24u64 << 30, (24u64 << 30) * 89 / 100, 0, 0]);
     assert!(vram_has_room(vram_24g_89));
     assert_eq!(local_uav_budget(vram_24g_89, false), (BUF_SPARE_KEPT, 128 << 20));
-    // 24 GiB card at 91%: drops empty spare block, keeps 32 MiB cap.
+    // 24 GiB card at 91% (~2.16 GiB free < 2.4 GiB y_enter -> Yellow): keeps 1 warm spare + 64 MiB cap.
     let vram_24g_91 = Some([24u64 << 30, (24u64 << 30) * 91 / 100, 0, 0]);
     assert!(!vram_has_room(vram_24g_91));
-    assert_eq!(local_uav_budget(vram_24g_91, false), (0, 32 << 20));
-    // 16 GiB card with < 1.5 GiB free even if < 90% would fail free check.
+    assert_eq!(local_uav_budget(vram_24g_91, false), (1, 64 << 20));
+    // 24 GiB card at 96% (~0.96 GiB free < 1.2 GiB r_enter -> Red): 0 spares, 32 MiB cap.
+    let vram_24g_96 = Some([24u64 << 30, (24u64 << 30) * 96 / 100, 0, 0]);
+    assert_eq!(local_uav_budget(vram_24g_96, false), (0, 32 << 20));
+    // 16 GiB card with 1.0 GiB free (< 1.6 GiB y_enter -> Yellow): not Green.
     let vram_16g_tight = Some([16u64 << 30, (16u64 << 30) - (1024 << 20), 0, 0]);
     assert!(!vram_has_room(vram_16g_tight));
-    // 8 GiB card uses conservative 85% threshold.
-    assert!(vram_has_room(Some([8u64 << 30, (8u64 << 30) * 84 / 100, 0, 0])));
-    assert!(!vram_has_room(Some([8u64 << 30, ((8u64 << 30) * 85).div_ceil(100), 0, 0])));
+    // 8 GiB card: y_enter = 1.25 GiB (~84.4%), so 80% is Green and 86% is Yellow.
+    assert!(vram_has_room(Some([8u64 << 30, (8u64 << 30) * 80 / 100, 0, 0])));
+    assert!(!vram_has_room(Some([8u64 << 30, (8u64 << 30) * 86 / 100, 0, 0])));
     // Critical Windows commit charge trims everything to 0 regardless of VRAM.
     assert_eq!(local_uav_budget(vram_24g_ok, true), (0, 0));
     // Missing budget info is conservative (no empty block, 32 MiB cap).

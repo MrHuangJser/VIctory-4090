@@ -2,7 +2,7 @@
 //! `fetch_buffer`), DXGI video-memory queries with 5 s budget-jump log
 //! throttling, and local-UAV pool trimming extracted from `host.rs`.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::core::Interface;
@@ -102,8 +102,9 @@ pub(super) fn budget_change_should_log(
 /// Formats and logs already-queried DXGI local + shared video memory groups
 /// without issuing another `QueryVideoMemoryInfo` kernel call.
 pub(super) fn log_video_memory_groups(when: &str, own: [u64; 4], shared: [u64; 4]) {
+    let note = if own[3] == 0 && shared[3] == 0 { " (the layer reserves none)" } else { "" };
     tracing::info!(
-        "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+        "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved{}",
         when,
         own[0] >> 20,
         own[1] >> 20,
@@ -112,8 +113,142 @@ pub(super) fn log_video_memory_groups(when: &str, own: [u64; 4], shared: [u64; 4
         shared[0] >> 20,
         shared[1] >> 20,
         shared[2] >> 20,
-        shared[3] >> 20
+        shared[3] >> 20,
+        note
     );
+}
+
+/// TTL for cached DXGI `QueryVideoMemoryInfo` snapshots on hot allocation paths.
+const VRAM_CACHE_TTL_MS: u64 = 50;
+static VRAM_CACHE_TS_MS: AtomicU64 = AtomicU64::new(0);
+static VRAM_CACHE: Mutex<Option<[u64; 4]>> = Mutex::new(None);
+
+/// Unified 3-tier VRAM pressure zone with absolute free-byte floors and `>=5%`
+/// hysteresis so `8–24 GB` GPUs degrade gracefully without step-cliffs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VramZone {
+    Green = 0,
+    Yellow = 1,
+    Red = 2,
+}
+
+static CURRENT_VRAM_ZONE: AtomicU8 = AtomicU8::new(VramZone::Green as u8);
+
+#[inline]
+fn decode_vram_zone(v: u8) -> VramZone {
+    match v {
+        1 => VramZone::Yellow,
+        2 => VramZone::Red,
+        _ => VramZone::Green,
+    }
+}
+
+/// Pure hysteretic state-machine step for [`VramZone`].
+///
+/// Uses absolute free-byte floors (`1.25 / 1.75 GiB` for Yellow, `640 MiB / 1.0 GiB`
+/// for Red) bounded by percentage caps so both 12–16 GB and 24+ GB cards share
+/// one smooth, cliff-free pressure model.
+pub(crate) fn vram_zone_step(prev: VramZone, budget: u64, used: u64) -> VramZone {
+    if budget == 0 {
+        return VramZone::Green;
+    }
+    let free = budget.saturating_sub(used);
+    let y_enter = (budget / 10).max(1280 << 20).min(budget / 5);
+    let y_exit = (budget * 15 / 100).max(1792 << 20).min(budget / 4);
+    let r_enter = (budget / 20).max(640 << 20).min(budget / 10);
+    let r_exit = (budget * 8 / 100).max(1024 << 20).min(budget * 14 / 100);
+    match prev {
+        VramZone::Green => {
+            if free < r_enter {
+                VramZone::Red
+            } else if free < y_enter {
+                VramZone::Yellow
+            } else {
+                VramZone::Green
+            }
+        }
+        VramZone::Yellow => {
+            if free < r_enter {
+                VramZone::Red
+            } else if free >= y_exit {
+                VramZone::Green
+            } else {
+                VramZone::Yellow
+            }
+        }
+        VramZone::Red => {
+            if free >= y_exit {
+                VramZone::Green
+            } else if free >= r_exit {
+                VramZone::Yellow
+            } else {
+                VramZone::Red
+            }
+        }
+    }
+}
+
+/// Lock-free read of the current process-wide [`VramZone`].
+#[inline]
+pub(crate) fn current_vram_zone() -> VramZone {
+    decode_vram_zone(CURRENT_VRAM_ZONE.load(Ordering::Relaxed))
+}
+
+/// Updates and returns the process-wide [`VramZone`] from a `[budget, used, ..]`
+/// video-memory snapshot (or returns `Green` if unavailable).
+pub(crate) fn vram_zone(memory: Option<[u64; 4]>) -> VramZone {
+    let Some([budget, used, ..]) = memory else {
+        return VramZone::Green;
+    };
+    let prev = current_vram_zone();
+    let next = vram_zone_step(prev, budget, used);
+    if next != prev {
+        CURRENT_VRAM_ZONE.store(next as u8, Ordering::Relaxed);
+        tracing::info!(
+            from = ?prev,
+            to = ?next,
+            used_mb = used >> 20,
+            budget_mb = budget >> 20,
+            free_mb = budget.saturating_sub(used) >> 20,
+            "vram pressure zone changed"
+        );
+    }
+    next
+}
+
+/// Reserves `min(AvailableForReservation / 2, 60% of local Budget)` via
+/// `IDXGIAdapter3::SetVideoMemoryReservation` (`VICTORY_VRAM_RESERVE`, default ON)
+/// so WDDM VidMM protects the core working set against background desktop budget dips.
+pub(super) fn reserve_video_memory(adapter: &IDXGIAdapter3) {
+    if !crate::toggled!("VICTORY_VRAM_RESERVE") {
+        return;
+    }
+    let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: plain DXGI local-segment query into stack struct.
+    if let Err(e) = unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own) } {
+        tracing::warn!(error = %e, "could not query local video memory for reservation");
+        return;
+    }
+    let target = (own.AvailableForReservation / 2)
+        .min(own.Budget.saturating_mul(60) / 100)
+        .min(own.AvailableForReservation);
+    if target == 0 {
+        return;
+    }
+    // SAFETY: valid `IDXGIAdapter3`, node 0, `target <= own.AvailableForReservation`.
+    match unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, target) } {
+        Ok(()) => tracing::info!(
+            reserved_mb = target >> 20,
+            avail_mb = own.AvailableForReservation >> 20,
+            budget_mb = own.Budget >> 20,
+            "reserved local video memory"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            target_mb = target >> 20,
+            "SetVideoMemoryReservation refused (non-fatal)"
+        ),
+    }
 }
 
 #[inline]
@@ -122,7 +257,23 @@ pub(super) fn video_memory_group_array(m: &DXGI_QUERY_VIDEO_MEMORY_INFO) -> [u64
 }
 
 impl Host {
+    /// Cached DXGI local + shared video-memory snapshot (`50 ms` TTL) for hot
+    /// allocation paths. Falls through to [`Self::video_memory_fresh`] on expiry.
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+        let now = now_ms();
+        let ts = VRAM_CACHE_TS_MS.load(Ordering::Acquire);
+        if ts != 0
+            && now.saturating_sub(ts) < VRAM_CACHE_TTL_MS
+            && let Some(cached) = *VRAM_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            return Some(cached);
+        }
+        self.video_memory_fresh()
+    }
+
+    /// Issues the two DXGI `QueryVideoMemoryInfo` kernel calls, updates the
+    /// `50 ms` cache and unified [`VramZone`], and logs `>= 256 MiB` budget jumps.
+    pub(crate) fn video_memory_fresh(&self) -> Option<[u64; 4]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -143,12 +294,13 @@ impl Host {
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         static LAST_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(BUDGET_LOG_NEVER);
         static SUPPRESSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
-        let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
+        let now_vals = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
+        let last = [0, 1, 2].map(|i| LAST[i].swap(now_vals[i], Ordering::Relaxed));
+        let ts = now_ms();
         if last[0] != 0
             && last[0].abs_diff(own.Budget) >= (256u64 << 20)
             && let Some(suppressed) =
-                budget_change_should_log(&LAST_LOG_MS, &SUPPRESSED, now_ms(), BUDGET_LOG_COOLDOWN_MS)
+                budget_change_should_log(&LAST_LOG_MS, &SUPPRESSED, ts, BUDGET_LOG_COOLDOWN_MS)
         {
             if suppressed > 0 {
                 tracing::info!(
@@ -179,7 +331,11 @@ impl Host {
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
-        Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        let snap = [budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage];
+        *VRAM_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+        VRAM_CACHE_TS_MS.store(ts.max(1), Ordering::Release);
+        let _ = vram_zone(Some(snap));
+        Some(snap)
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

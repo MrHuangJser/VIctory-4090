@@ -137,11 +137,19 @@ fn heap_texture_prep_workers_and_burst_chaining_scale_with_backlog_and_spill() {
     assert_eq!(prep_workers_for(None, 128, false), 2);
     assert_eq!(prep_workers_for(None, 16, true), 2);
 
-    // Async background pass slice duration.
-    assert_eq!(async_bg_span_ms(true, true, 1024), 64);
-    assert_eq!(async_bg_span_ms(false, true, 64), 48);
-    assert_eq!(async_bg_span_ms(false, false, 16), 48);
-    assert_eq!(async_bg_span_ms(false, false, 8), 24);
+    // Async background pass slice duration (tightened to 32 ms catchup / 16 ms normal+burst
+    // so `SHADER_HEAPS.read()` yields 2-3x more often during gameplay warps).
+    assert_eq!(async_bg_span_ms(true, true, 1024), 32);
+    assert_eq!(async_bg_span_ms(false, true, 64), 16);
+    assert_eq!(async_bg_span_ms(false, false, 16), 16);
+    assert_eq!(async_bg_span_ms(false, false, 8), 16);
+
+    // Priority boost to NORMAL is restricted to initial world-entry loading (`frame < 60 && burst_more`).
+    assert!(super::should_boost_async_tex_priority(true, 0));
+    assert!(super::should_boost_async_tex_priority(true, 59));
+    assert!(!super::should_boost_async_tex_priority(true, 60));
+    assert!(!super::should_boost_async_tex_priority(true, 500));
+    assert!(!super::should_boost_async_tex_priority(false, 10));
 
     // Loading catchup chains even if a chunk only cleared Away/Same slots (`progressed_now > 0`).
     assert!(should_chain_burst(true, true, 4000, 0, 256, false, true, true, false));
@@ -299,4 +307,56 @@ fn tex_prep_pool_perf_screen() {
         "tex_prep_pool_perf_screen ({CHUNKS}x{CHUNK_LEN} slots, {WORKERS}w): scope median={scope_med}us p95={scope_p95}us | persistent_pool median={pool_med}us p95={pool_p95}us | speedup={speedup:.2}x"
     );
     assert!(pool_med < scope_med, "persistent pool ({pool_med}us) should beat thread::scope ({scope_med}us)");
+}
+
+#[test]
+fn tex_prep_pool_parallel_rechecks_match_bit_exact_fingerprints() {
+    use super::heap_textures::{RecheckOutcome, TexPrepPool};
+
+    const SLOTS: usize = 64;
+    const BUF_LEN: usize = 4096;
+    let mut buffers: Vec<Vec<u8>> = (0..SLOTS)
+        .map(|i| vec![(i as u8).wrapping_mul(17).wrapping_add(3); BUF_LEN])
+        .collect();
+
+    // Compute exact fingerprints before mutating every 8th buffer.
+    let mut chunk: Vec<(u32, u64, crate::descriptor::host::Checked)> = Vec::with_capacity(SLOTS);
+    for (i, buf) in buffers.iter().enumerate() {
+        let addr = buf.as_ptr() as u64;
+        let len = buf.len() as u64;
+        let print = crate::texture::fingerprint(addr, len);
+        chunk.push((i as u32, (i + 1) as u64, (addr, len, print, 0, 10)));
+    }
+    // Mutate every 8th buffer (indices 0, 8, 16, 24, 32, 40, 48, 56).
+    for (i, buf) in buffers.iter_mut().enumerate() {
+        if i % 8 == 0 {
+            buf[123] ^= 0x5a;
+        }
+    }
+
+    let pool = TexPrepPool::global(4);
+    let results = pool.run_rechecks(&chunk, 4);
+    let mut unchanged = Vec::new();
+    let mut changed = Vec::new();
+    for worker_out in results {
+        for outcome in worker_out {
+            match outcome {
+                RecheckOutcome::Unchanged(idx, write, _) => {
+                    assert_eq!(write, u64::from(idx) + 1);
+                    unchanged.push(idx);
+                }
+                RecheckOutcome::Changed(idx, write, _) => {
+                    assert_eq!(write, u64::from(idx) + 1);
+                    changed.push(idx);
+                }
+                RecheckOutcome::Stop => panic!("unexpected Stop with BAKE_IN_FLIGHT == 0"),
+            }
+        }
+    }
+    unchanged.sort_unstable();
+    changed.sort_unstable();
+    let want_changed: Vec<u32> = (0..SLOTS as u32).filter(|i| i % 8 == 0).collect();
+    let want_unchanged: Vec<u32> = (0..SLOTS as u32).filter(|i| i % 8 != 0).collect();
+    assert_eq!(changed, want_changed);
+    assert_eq!(unchanged, want_unchanged);
 }
