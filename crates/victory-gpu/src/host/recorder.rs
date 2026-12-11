@@ -199,9 +199,10 @@ struct RecordConfig {
     codec: RecordCodec,
     cq: u32,
     fps: u32,
+    skip_intro: bool,
 }
 
-fn is_inside_repo(path: &Path) -> bool {
+pub(super) fn is_inside_repo(path: &Path) -> bool {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
@@ -269,15 +270,17 @@ fn config() -> Option<&'static RecordConfig> {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(60)
             .clamp(15, 120);
+        let skip_intro = crate::toggled!("VICTORY_GPU_RECORD_SKIP_INTRO");
         tracing::info!(
             output = %output.display(),
             trigger = ?trigger,
             ?codec,
             cq,
             fps,
+            skip_intro,
             "gpu_record: configured async NV12 GPU back-buffer recording"
         );
-        Some(RecordConfig { output, trigger, codec, cq, fps })
+        Some(RecordConfig { output, trigger, codec, cq, fps, skip_intro })
     })
     .as_ref()
 }
@@ -605,6 +608,32 @@ enum GateState {
     Finished,
 }
 
+/// Minimum draws in a single presented frame that distinguishes real 3D
+/// gameplay/cutscene rendering from 2D boot logos, Bink intro videos, and
+/// static loading splash screens (which issue `< 50` draws/frame).
+const WORLD_DRAW_THRESHOLD: u64 = 200;
+
+/// Latches true on the first presented frame that renders at least
+/// [`WORLD_DRAW_THRESHOLD`] draws so `VICTORY_GPU_RECORD_SKIP_INTRO=1` skips
+/// intro videos and loading splashes cleanly without cutting later dark fades.
+fn intro_gate_ready(
+    skip_intro: bool,
+    world_started: &mut bool,
+    prev_drawn: &mut u64,
+    total_drawn: u64,
+) -> (bool, u64) {
+    let delta = total_drawn.saturating_sub(*prev_drawn);
+    *prev_drawn = total_drawn;
+    if !skip_intro || *world_started {
+        return (true, delta);
+    }
+    if delta >= WORLD_DRAW_THRESHOLD {
+        *world_started = true;
+        return (true, delta);
+    }
+    (false, delta)
+}
+
 /// Present-side low-overhead direct GPU back-buffer recorder attached to
 /// [`super::Presenter`].
 pub(crate) struct GpuRecorder {
@@ -616,6 +645,8 @@ pub(crate) struct GpuRecorder {
     gate: GateState,
     last_gate_check: Instant,
     dropped: Arc<AtomicU64>,
+    world_started: bool,
+    prev_drawn: u64,
 }
 
 impl GpuRecorder {
@@ -681,6 +712,8 @@ impl GpuRecorder {
             gate,
             last_gate_check: Instant::now() - Duration::from_secs(1),
             dropped,
+            world_started: false,
+            prev_drawn: crate::draw::drawn(),
         }
     }
 
@@ -690,7 +723,21 @@ impl GpuRecorder {
             return (false, None);
         }
         let Some(trigger) = cfg.trigger.as_ref() else {
-            return (true, None);
+            let was_started = self.world_started;
+            let (ready, delta) = intro_gate_ready(
+                cfg.skip_intro,
+                &mut self.world_started,
+                &mut self.prev_drawn,
+                crate::draw::drawn(),
+            );
+            if ready && cfg.skip_intro && !was_started {
+                tracing::info!(
+                    draws = delta,
+                    output = %cfg.output.display(),
+                    "gpu_record: first 3D world frame detected, starting gameplay capture (VICTORY_GPU_RECORD_SKIP_INTRO=1)"
+                );
+            }
+            return (ready, None);
         };
         if self.last_gate_check.elapsed() < Duration::from_millis(80) {
             return (self.gate == GateState::Active, None);
@@ -1020,7 +1067,7 @@ fn spawn_ffmpeg(
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .ok()?;
-        crate::cores::pin_child_process_off_title(child.as_raw_handle(), "ffmpeg");
+        crate::cores::pin_child_process_off_submit(child.as_raw_handle(), "ffmpeg");
         let stdin = child.stdin.take()?;
         Some(FfmpegPipe { child, stdin, width, height })
     };
@@ -1121,10 +1168,10 @@ fn encoder_thread(
     fps: u32,
     dropped: Arc<AtomicU64>,
 ) {
-    // Isolate `victory-record` across the whole non-title worker CCD at normal
-    // priority so pipe I/O never steals CCD0 V-Cache cycles from the title or
-    // `victory-submit`, yet also never starves behind saturated CCD1 workers.
-    crate::cores::keep_off_the_frames_cores("victory-record");
+    // Place `victory-record` off `victory-submit`'s dedicated core at
+    // `BELOW_NORMAL` priority across all other cores so pipe I/O floats onto
+    // idle logical cores instead of fighting saturated CCD1 list/refresh workers.
+    crate::cores::keep_recorder_off_submit("victory-record");
     // SAFETY: creating a private auto-reset Win32 event owned by this thread.
     let event: HANDLE = unsafe { CreateEventW(None, false, false, None).unwrap_or_default() };
     let mut pipe: Option<FfmpegPipe> = None;

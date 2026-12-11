@@ -98,6 +98,29 @@ pub(super) trait Work: Send {
     }
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
+    /// Optional work-helping when `victory-submit` is blocked on a folded
+    /// entry and would otherwise sleep waiting for background workers.
+    fn help_blocked(_: &Self::Ask) -> bool {
+        false
+    }
+    /// Optional micro-wait budget (microseconds) when `take_along` hits a
+    /// folded `Job::Lists` right behind a ready submission while the GPU still
+    /// has queued flights, allowing the two submissions to coalesce cleanly.
+    fn coalesce_folded_us() -> u64 {
+        0
+    }
+    /// Optional minimum inter-present spacing floor (microseconds) for
+    /// post-present damping when the `Lane` is nearly empty (`presents == 0 &&
+    /// runs < 18`), preventing short pre-buffered frames from draining the queue
+    /// dry and triggering un-coalesced Period-2 long frames.
+    fn post_present_floor_us() -> u64 {
+        0
+    }
+    /// Whether the host GPU currently has enough queued work that a brief
+    /// coalescing pause cannot starve the card.
+    fn gpu_has_backlog() -> bool {
+        false
+    }
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -130,6 +153,54 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// Optional `(max_parts, max_lists)` cap for the first submission batch of
+    /// a fresh frame (immediately after a `Present`) so `victory-send` and the
+    /// GPU receive Wave 1 early instead of stalling behind a monolithic
+    /// full-frame join.
+    fn first_wave_cap() -> Option<(usize, usize)> {
+        None
+    }
+    /// Number of command lists currently carried by this submission (for
+    /// [`Work::first_wave_cap`]).
+    fn list_count(&self) -> usize {
+        0
+    }
+    /// Optional `(min_us, max_us)` clamp for the Pre-`Job::Present` adaptive EMA
+    /// pacer (`VICTORY_PRESENT_PACE`, default on: `(16_000, 48_000)`).
+    fn pre_present_pace_bounds_us() -> Option<(u64, u64)> {
+        None
+    }
+    /// Percentage of the EMA frame interval used as the Pre-`Job::Present`
+    /// pacing floor (`VICTORY_PRESENT_PACE_RATIO_PCT`, default `97`, clamped
+    /// `50..=98` so `1.00` ratcheting is structurally impossible).
+    fn pre_present_pace_ratio_pct() -> u64 {
+        97
+    }
+    /// Whether at least one GPU flight is currently in flight, gating the
+    /// Pre-`Job::Present` pacer so the GPU is never starved.
+    fn present_gpu_busy() -> bool {
+        false
+    }
+}
+
+/// Updates the exponential moving average frame interval (`alpha = 0.10`,
+/// clamped to `[4_000, 120_000]` us so loading pauses never poison the EMA).
+fn update_present_ema_us(ema_us: u64, dt_us: u64) -> u64 {
+    let clamped = dt_us.clamp(4_000, 120_000);
+    if ema_us == 0 {
+        clamped
+    } else {
+        (ema_us * 9 + clamped) / 10
+    }
+}
+
+/// Computes the Pre-`Job::Present` adaptive pacing floor (`ratio_pct`% of EMA,
+/// clamped to `[min_us, max_us]`, default `96%` in `[16_000, 48_000]` us).
+fn present_pace_floor_us(ema_us: u64, min_us: u64, max_us: u64, ratio_pct: u64) -> u64 {
+    if ema_us == 0 || max_us == 0 {
+        return 0;
+    }
+    ((ema_us * ratio_pct) / 100).clamp(min_us, max_us)
 }
 
 struct Entry<W> {
@@ -162,6 +233,15 @@ struct State<W> {
     /// Since when a present has stood behind work whose parts are not known
     /// yet, with nothing going.
     stuck: Option<Instant>,
+    /// Timestamp when the previous `Present` completed on `victory-submit`
+    /// (for post-present anti-sawtooth damping).
+    last_present: Option<Instant>,
+    /// True after a `Present` completes until the first unfolded submission of
+    /// the next frame begins, enabling the Early First-Wave Kick cap.
+    fresh_frame: bool,
+    /// Exponential moving average (`alpha = 0.10`) of inter-present intervals
+    /// in microseconds, driving the Pre-`Job::Present` adaptive pacer.
+    present_ema_us: u64,
 }
 
 impl<W> State<W> {
@@ -213,6 +293,9 @@ impl<W: Work> Lane<W> {
                 runs: 0,
                 floors: Vec::new(),
                 stuck: None,
+                last_present: None,
+                fresh_frame: false,
+                present_ema_us: 0,
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
@@ -340,6 +423,7 @@ impl<W: Work> Lane<W> {
             };
             if waited_empty > 0 {
                 IDLE_WAIT[0].fetch_add(waited_empty, Relaxed);
+                TRACE_ACC[3].fetch_add(waited_empty, Relaxed);
             }
             if waited_reason > 0 {
                 let idx = match last_reason {
@@ -349,6 +433,7 @@ impl<W: Work> Lane<W> {
                     Reason::Unknown => 4,
                 };
                 IDLE_WAIT[idx].fetch_add(waited_reason, Relaxed);
+                TRACE_ACC[if idx == 1 { 4 } else { 5 }].fetch_add(waited_reason, Relaxed);
             }
             last_reason = self.look(limit);
             let mut state = self.lock();
@@ -372,7 +457,11 @@ impl<W: Work> Lane<W> {
         let began = Instant::now();
         let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
         let parts = entry.what.unfold();
-        STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let elapsed_us = began.elapsed().as_micros() as u64;
+        STATS[UNFOLDING].fetch_add(elapsed_us, Relaxed);
+        if crate::watch::prof_refresh() {
+            TRACE_ACC[1].fetch_add(elapsed_us, Relaxed);
+        }
         (number, queue, runs, mark, parts)
     }
 
@@ -460,6 +549,13 @@ impl<W: Work> Lane<W> {
                     }
                 };
                 if folded {
+                    let t_help = crate::watch::prof_refresh().then(Instant::now);
+                    if heads.iter().filter_map(|h| h.2.as_ref()).any(W::help_blocked) {
+                        if let Some(t) = t_help {
+                            TRACE_ACC[2].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+                        }
+                        return Ok(());
+                    }
                     let Some(present) = self.past_folded(limit) else {
                         return Err(blocked());
                     };
@@ -499,7 +595,7 @@ impl<W: Work> Lane<W> {
                 }
             }
         };
-        let (mut entry, join_limit) = {
+        let (mut entry, join_limit, first_wave) = {
             let mut state = self.lock();
             let Some(at) = state.items.iter().position(|e| e.number == number) else {
                 return Err(Reason::Unknown);
@@ -516,9 +612,15 @@ impl<W: Work> Lane<W> {
                 .take_while(|e| e.number < limit)
                 .find(|e| e.number > entry.number && e.what.shows())
                 .map_or(limit, |e| e.number);
+            let first_wave = if entry.what.runs() && !entry.what.folded() && state.fresh_frame {
+                state.fresh_frame = false;
+                true
+            } else {
+                false
+            };
             state.stuck = None;
             state.running = Some(entry.queue);
-            (entry, join_limit)
+            (entry, join_limit, first_wave)
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
         // The highest mark of what it is made of (`crate::heap_marks`).
@@ -544,7 +646,14 @@ impl<W: Work> Lane<W> {
         }
         // What follows it in its queue, strictly before any pending Present so
         // another queue never coalesces next-frame work into an earlier frame.
+        let first_wave_cap = if first_wave { W::first_wave_cap() } else { None };
         while runs > 0 && !forced {
+            if let Some((max_parts, max_lists)) = first_wave_cap
+                && (runs >= max_parts || (max_lists > 0 && entry.what.list_count() >= max_lists))
+            {
+                crate::host::JOIN_STOP[5].fetch_add(1, Relaxed);
+                break;
+            }
             let next = {
                 let mut state = self.lock();
                 let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < join_limit);
@@ -556,7 +665,33 @@ impl<W: Work> Lane<W> {
             };
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
-                let free = next.what.ask().is_none_or(|ask| W::met(&ask));
+                let mut free = next.what.ask().is_none_or(|ask| W::met(&ask));
+                if !free
+                    && runs < 12
+                    && W::gpu_has_backlog()
+                    && let Some(ask) = next.what.ask()
+                {
+                    let budget_us = W::coalesce_folded_us();
+                    if budget_us > 0 {
+                        let deadline = Instant::now() + Duration::from_micros(budget_us);
+                        let mut state = self.lock();
+                        while !W::met(&ask) {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            let (back, out) = self
+                                .work
+                                .wait_timeout(state, deadline.saturating_duration_since(now))
+                                .unwrap_or_else(|e| e.into_inner());
+                            state = back;
+                            if out.timed_out() {
+                                break;
+                            }
+                        }
+                        free = W::met(&ask);
+                    }
+                }
                 if free {
                     let unfolded = Self::unfold_outside(next);
                     let mut state = self.lock();
@@ -589,12 +724,81 @@ impl<W: Work> Lane<W> {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
         }
+        // Pre-`Job::Present` adaptive EMA pacer (`VICTORY_PRESENT_PACE`): runs
+        // AFTER all pre-present command lists of this frame have already been
+        // submitted to `victory-send`/GPU, and strictly ONLY while at least one
+        // GPU flight is in flight (`present_gpu_busy()`), smoothing 9ms/63ms
+        // twin-present sawtooths with 0% GPU starvation.
+        if shows
+            && let Some((min_us, max_us)) = W::pre_present_pace_bounds_us()
+            && W::present_gpu_busy()
+        {
+            let (prev, ema_us) = {
+                let state = self.lock();
+                (state.last_present, state.present_ema_us)
+            };
+            if let Some(prev) = prev {
+                let floor_us = present_pace_floor_us(ema_us, min_us, max_us, W::pre_present_pace_ratio_pct());
+                if floor_us > 0 {
+                    let deadline = prev + Duration::from_micros(floor_us);
+                    while W::present_gpu_busy() {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let rem = deadline.saturating_duration_since(now);
+                        if rem > Duration::from_micros(1_200) {
+                            std::thread::sleep(Duration::from_micros(400));
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+            }
+        }
         entry.what.go(forced);
         {
             let mut state = self.lock();
             state.running = None;
             state.presents -= usize::from(shows);
             state.runs -= runs;
+            if shows {
+                state.fresh_frame = true;
+                let now = Instant::now();
+                let prev = state.last_present.replace(now);
+                if let Some(prev) = prev {
+                    let dt_us = now.saturating_duration_since(prev).as_micros() as u64;
+                    state.present_ema_us = update_present_ema_us(state.present_ema_us, dt_us);
+                }
+                let floor_us = if W::pre_present_pace_bounds_us().is_some() { 0 } else { W::post_present_floor_us() };
+                if floor_us > 0
+                    && let Some(prev) = prev
+                    && state.presents == 0
+                    && state.runs < 18
+                    && W::gpu_has_backlog()
+                {
+                    let floor = Duration::from_micros(floor_us);
+                    let elapsed = now.saturating_duration_since(prev);
+                    if elapsed < floor {
+                        let deadline = prev + floor;
+                        self.moved.notify_all();
+                        while state.presents == 0 && state.runs < 18 {
+                            let cur = Instant::now();
+                            if cur >= deadline {
+                                break;
+                            }
+                            let (back, out) = self
+                                .work
+                                .wait_timeout(state, deadline.saturating_duration_since(cur))
+                                .unwrap_or_else(|e| e.into_inner());
+                            state = back;
+                            if out.timed_out() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
         self.moved.notify_all();
         Ok(())
@@ -627,6 +831,7 @@ enum Job {
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
         super::Shown,
+        Option<Instant>,
     ),
 }
 
@@ -678,6 +883,71 @@ impl Work for Job {
         if let Ask::Lists(recordings) = ask {
             recordings.iter().for_each(|r| r.wait());
         }
+    }
+
+    fn help_blocked(ask: &Ask) -> bool {
+        match ask {
+            Ask::Lists(recordings) => crate::list::thin::help_translate_one(recordings),
+            _ => false,
+        }
+    }
+
+    fn coalesce_folded_us() -> u64 {
+        static US: OnceLock<u64> = OnceLock::new();
+        *US.get_or_init(|| number("VICTORY_COALESCE_FOLDED_US").map_or(800, |v| v as u64))
+    }
+
+    fn post_present_floor_us() -> u64 {
+        static US: OnceLock<u64> = OnceLock::new();
+        *US.get_or_init(|| number("VICTORY_PACER_FLOOR_US").map_or(18_000, |v| v as u64))
+    }
+
+    fn gpu_has_backlog() -> bool {
+        crate::host::flights_in_air() >= 2
+    }
+
+    fn first_wave_cap() -> Option<(usize, usize)> {
+        static CAP: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+        *CAP.get_or_init(|| {
+            let parts = number("VICTORY_FIRST_WAVE_PARTS").unwrap_or(6);
+            if parts == 0 {
+                return None;
+            }
+            let lists = number("VICTORY_FIRST_WAVE_LISTS").unwrap_or(32);
+            Some((parts, lists))
+        })
+    }
+
+    fn list_count(&self) -> usize {
+        match self {
+            Job::Run(_, _, order) | Job::Joined(_, _, order, _, _) => order.len(),
+            _ => 0,
+        }
+    }
+
+    fn pre_present_pace_bounds_us() -> Option<(u64, u64)> {
+        static BOUNDS: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+        *BOUNDS.get_or_init(|| {
+            if !crate::toggled!("VICTORY_PRESENT_PACE") {
+                return None;
+            }
+            let min_us = number("VICTORY_PRESENT_PACE_MIN_US").map_or(16_000, |v| v as u64);
+            let max_us = number("VICTORY_PRESENT_PACE_MAX_US").map_or(48_000, |v| v as u64);
+            (max_us > 0).then_some((min_us.min(max_us), max_us))
+        })
+    }
+
+    fn pre_present_pace_ratio_pct() -> u64 {
+        static RATIO: OnceLock<u64> = OnceLock::new();
+        *RATIO.get_or_init(|| {
+            number("VICTORY_PRESENT_PACE_RATIO_PCT")
+                .map_or(97, |v| v as u64)
+                .clamp(50, 98)
+        })
+    }
+
+    fn present_gpu_busy() -> bool {
+        crate::host::flights_in_air() >= 1
     }
 
     fn mark_now() -> u64 {
@@ -836,6 +1106,9 @@ impl Work for Job {
                     None => drop(lists),
                 }
                 QUEUED.fetch_sub(1, Relaxed);
+                if crate::watch::prof_refresh() {
+                    TRACE_ACC[6].fetch_add(1, Relaxed);
+                }
             }
             Job::Joined(_queue, lists, order, parts, signals) => {
                 #[cfg(feature = "diagnostics")]
@@ -848,6 +1121,9 @@ impl Work for Job {
                 }
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
+                if crate::watch::prof_refresh() {
+                    TRACE_ACC[6].fetch_add(1 + parts.len() as u64, Relaxed);
+                }
                 for (fence, value) in signals {
                     if !crate::host::late_signal(fence.as_this(), value) {
                         crate::fence::set(fence.as_this(), value);
@@ -863,8 +1139,25 @@ impl Work for Job {
                     crate::host::JOB_GAP_PROF[4].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
                 }
             }
-            Job::Present(texture, overlay, shown) => {
-                let t = crate::watch::prof_refresh().then(Instant::now);
+            Job::Present(texture, overlay, shown, title_at) => {
+                let prof = crate::watch::prof_refresh();
+                let t = prof.then(Instant::now);
+                let trace_snap = t.map(|t_lane| {
+                    let busy = TRACE_ACC[0].swap(0, Relaxed);
+                    let unfold = TRACE_ACC[1].swap(0, Relaxed);
+                    let help = TRACE_ACC[2].swap(0, Relaxed);
+                    let w_emp = TRACE_ACC[3].swap(0, Relaxed);
+                    let w_rec = TRACE_ACC[4].swap(0, Relaxed);
+                    let w_oth = TRACE_ACC[5].swap(0, Relaxed);
+                    let subs = TRACE_ACC[6].swap(0, Relaxed);
+                    let mut st = TRACE_LAST.lock().unwrap_or_else(|e| e.into_inner());
+                    let title_dt = title_at
+                        .and_then(|ta| st.0.replace(ta).map(|prev| ta.saturating_duration_since(prev).as_micros() as u64))
+                        .unwrap_or(0);
+                    let lane_dt = st.1.replace(t_lane).map_or(0, |prev| t_lane.saturating_duration_since(prev).as_micros() as u64);
+                    let lane_lat = title_at.map_or(0, |ta| t_lane.saturating_duration_since(ta).as_micros() as u64);
+                    (t_lane, title_dt, lane_dt, lane_lat, busy, unfold, help, w_emp, w_rec, w_oth, subs, QUEUED.load(Relaxed))
+                });
                 if let Some((texture, state)) = texture {
                     // SAFETY: live texture resource.
                     let desc = unsafe { texture.texture.GetDesc() };
@@ -884,9 +1177,44 @@ impl Work for Job {
                         (ov, st)
                     });
                     let run_present = move || {
+                        let t_s0 = trace_snap.map(|_| Instant::now());
                         let over = overlay.as_ref().map(|(ov, st)| (&ov.texture, *st));
                         super::show_planes(&texture.texture, state, over, shown);
                         QUEUED.fetch_sub(1, Relaxed);
+                        if let (
+                            Some((t_lane, title_dt, lane_dt, lane_lat, busy, unfold, help, w_emp, w_rec, w_oth, subs, q_at)),
+                            Some(t_s0),
+                        ) = (trace_snap, t_s0)
+                        {
+                            let t_s1 = Instant::now();
+                            let send_dt = {
+                                let mut last = TRACE_SEND_LAST.lock().unwrap_or_else(|e| e.into_inner());
+                                last.replace(t_s1).map_or(0, |p| t_s1.saturating_duration_since(p).as_micros() as u64)
+                            };
+                            let send_q = t_s0.saturating_duration_since(t_lane).as_micros() as u64;
+                            let pres_ms = t_s1.saturating_duration_since(t_s0).as_micros() as u64;
+                            let dxgi_us = crate::host::LAST_DXGI_PRESENT_US.load(Relaxed);
+                            tracing::info!(
+                                "p2_trace f={} dt={:.1} title_dt={:.1} lane_dt={:.1} lat={:.1} busy={:.1} unf={:.1} help={:.1} w_emp={:.1} w_rec={:.1} w_oth={:.1} sq={:.1} pres={:.1} dxgi={:.1} subs={} q={} async={}",
+                                shown.frame,
+                                send_dt as f64 / 1000.0,
+                                title_dt as f64 / 1000.0,
+                                lane_dt as f64 / 1000.0,
+                                lane_lat as f64 / 1000.0,
+                                busy as f64 / 1000.0,
+                                unfold as f64 / 1000.0,
+                                help as f64 / 1000.0,
+                                w_emp as f64 / 1000.0,
+                                w_rec as f64 / 1000.0,
+                                w_oth as f64 / 1000.0,
+                                send_q as f64 / 1000.0,
+                                pres_ms as f64 / 1000.0,
+                                dxgi_us as f64 / 1000.0,
+                                subs,
+                                q_at,
+                                u8::from(can_async),
+                            );
+                        }
                     };
                     if can_async {
                         crate::host::publish_present(run_present);
@@ -905,6 +1233,9 @@ impl Work for Job {
         crate::heap_marks::set_mark(0);
         let elapsed_us = began.elapsed().as_micros() as u64;
         STATS[BUSY].fetch_add(elapsed_us, Relaxed);
+        if crate::watch::prof_refresh() {
+            TRACE_ACC[0].fetch_add(elapsed_us, Relaxed);
+        }
         if elapsed_us >= 10_000 && crate::host::submission_timing() {
             tracing::info!(operation, elapsed_us, queued = QUEUED.load(Relaxed), forced, "slow submission worker job");
         }
@@ -928,6 +1259,11 @@ static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 /// `VICTORY_PROF_REFRESH=1`: `[0]` empty lane, `[1]` `Reason::Recording`,
 /// `[2]` `Reason::Fence`, `[3]` `Reason::Value`, `[4]` `Reason::Unknown`.
 static IDLE_WAIT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Per-frame Period-2 trace accumulators (only populated under `VICTORY_PROF_REFRESH=1`):
+/// `[0]` busy, `[1]` unfold, `[2]` help, `[3]` wait_empty, `[4]` wait_rec, `[5]` wait_other, `[6]` subs.
+static TRACE_ACC: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static TRACE_LAST: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new((None, None));
+static TRACE_SEND_LAST: Mutex<Option<Instant>> = Mutex::new(None);
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -1161,7 +1497,8 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
-    LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
+    let title_at = crate::watch::prof_refresh().then(Instant::now);
+    LANE.push(this as usize, [Job::Present(texture, overlay, shown, title_at)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
@@ -1194,10 +1531,12 @@ pub(super) fn line(frames: f64) {
     if crate::watch::prof_refresh() {
         let js: [f64; 9] = std::array::from_fn(|i| crate::host::JOIN_STOP[i].swap(0, Relaxed) as f64 / frames);
         let iw: [f64; 5] = std::array::from_fn(|i| IDLE_WAIT[i].swap(0, Relaxed) as f64 / 1000.0 / frames);
+        let [h_blk, h_ahd, h_us] = crate::list::thin::helped_stats_take();
         tracing::info!(
-            "join_stop/f: empty={:.1} folded={:.1} val={:.1} fence={:.1} pres={:.1} cap={:.1} copy={:.1} run={:.1} blocked={:.1} | lane_wait/f: empty={:.2} rec={:.2} fence={:.2} val={:.2} other={:.2} ms",
+            "join_stop/f: empty={:.1} folded={:.1} val={:.1} fence={:.1} pres={:.1} cap={:.1} copy={:.1} run={:.1} blocked={:.1} | lane_wait/f: empty={:.2} rec={:.2} fence={:.2} val={:.2} other={:.2} ms | submit_help/f: blk={:.1} ahd={:.1} {:.2}ms",
             js[0], js[1], js[2], js[3], js[4], js[5], js[6], js[7], js[8],
             iw[0], iw[1], iw[2], iw[3], iw[4],
+            h_blk as f64 / frames, h_ahd as f64 / frames, h_us as f64 / 1000.0 / frames,
         );
     }
 }

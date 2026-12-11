@@ -568,15 +568,27 @@ impl LauncherConfig {
 
         let (dlss_mode, _) = self.effective_dlss_mode();
         let dlss_on = !matches!(dlss_mode.as_str(), "" | "off");
+        let fg_on = self.framegen_mult >= 2;
         let fg_type = self.framegen_type.trim().to_ascii_lowercase();
+        let live_standby_asked = self.custom_env.iter().any(|item| {
+            item.enabled
+                && item.key.trim().eq_ignore_ascii_case("VICTORY_DLSS_LIVE")
+                && item.value.trim() == "1"
+        });
         let live_standby_disabled = self.custom_env.iter().any(|item| {
             item.enabled
                 && item.key.trim().eq_ignore_ascii_case("VICTORY_DLSS_LIVE")
                 && item.value.trim() == "0"
         });
+        // Only arm Streamline standby hooks when DLSS or FG is enabled at launch
+        // (or explicitly requested via `VICTORY_DLSS_LIVE=1`): arming Streamline
+        // when both DLSS and FG are OFF disables the title's own native TAA patch
+        // and routes frames through raw Halton-jittered `ffxDispatch` bypass,
+        // causing visible ±1px spawn/static camera jitter (`b0506a46` regression).
         let can_live_sl = streamline_dir.is_some()
             && !live_standby_disabled
-            && !matches!(fg_type.as_str(), "fsr" | "fsr4");
+            && !matches!(fg_type.as_str(), "fsr" | "fsr4")
+            && (dlss_on || fg_on || live_standby_asked);
 
         if dlss_on {
             set("VICTORY_DLSS", "1");

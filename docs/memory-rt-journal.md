@@ -3281,6 +3281,80 @@ Surveyed public architecture, PRs, and documentation of `larpcity/larp` (CNF bui
 - **Release build (`cargo build --release --locked -p victory`)**: **PASS** (`Cargo.lock` and `victory-shader` untouched; warm shader cache preserved).
 - **Asset & test-layout policy (`cargo xtask policy`)**: **0 violations** in any modified file (only pre-existing untouched `crates/victory-loader/src/heap_sites/frame_users.rs`).
 
+---
+
+## 2026-12-10: Rendering Regression Forensics & Clean `b5510ecd` Visual Baseline Bisection
+
+### 1. Reported Symptoms & Investigation Method
+Reproduced and bisected three visual regressions observed during recent experimental runs on the marina-pier-to-vehicle-escape save (`2560x1440` native, HWRT ON, FG OFF, 60 fps GPU NVENC):
+1. **Pier water**: intermittent massive bright/dark horizontal noise sheets across the foreground bay.
+2. **Pier trees**: flickering/popping tree canopies and shadows on the right shoreline.
+3. **Post-pier vehicle escape opening**: the tall slender concrete tower on the upper-right starts at its normal sunlit grey concrete colour on Frame 1, then rapidly darkens to pitch charcoal/black over ~0.25–0.5 s while adjacent trees and signage remain sunlit.
+
+Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-visual-baseline`), checked out yesterday's `final-signoff-2` commit (`b5510ecd`), built a zero-probe `--release` binary, recorded a clean visual baseline on the identical read-only save, and bisected against clean `main-4090` HEAD (`b0506a46`, 2 consecutive runs) and the 11 recorded WIP runs.
+
+### 2. Quantitative & Visual Bisection Results
+
+| Build / Run | `HWRT` `rehyd_def` / `remap_missed` | Pier Trees (`ABA >= 10`) | Pier Water (`ABA >= 10`) | Escape Tower Shaft Luma (`max -> end`, `drop`) | Native 1440p Perf (`FPS` / `gpu_busy` / `cpu_submit` / `Shared` / `Commit`) |
+|---|---|---|---|---|---|
+| **`b5510ecd`** (`final-signoff-2`, `21684`) | `N/A` / **`0`** | `1` (fade-in edge) | **`0`** (`max 5.9`) | **`153.5 -> 149.9`** (`drop 3.6`, normal) | **`32.04 FPS`** (`max 38.4`) / `22.70 ms` / `22.36 ms` / `1.49 GB` / `28.9 GB` |
+| **`b0506a46` Run 1** (clean `main-4090`, `26408`) | `N/A` / **`0`** | **`0`** (`max 4.3`) | **`0`** (`max 7.6`) | **`102.8 -> 102.5`** (`drop 0.3`, normal) | `27.14 FPS` / **`21.43 ms`** / `25.01 ms` / **`1.34 GB`** / `31.1 GB` |
+| **`b0506a46` Run 2** (clean `main-4090`, `21936`) | `N/A` / **`0`** | **`0`** (`max 5.6`) | **`0`** (`max 8.4`) | **`104.0 -> 103.5`** (`drop 0.5`, normal) | `28.03 FPS` / **`20.90 ms`** / `24.59 ms` / **`1.37 GB`** / `30.7 GB` |
+| **WIP `stash@{0}`** (`11` runs incl. `14524`, `12944`, `19336`, `14120`, `17660`, `18024`, `3920`, `15968`) | **`949–1,095` / `3,837–4,162`** | up to `3` (`max 15.0–24.9`) | up to `4` (`>=6: 17`, `max 19.1`) | **`5/11` runs PITCH BLACK** (`86.1->34.7`, `103.1->40.0`, `74.6->43.4`, `79.8->41.3`, `50.5->33.0`) | `25.6–26.8 FPS` / `27.7–37.6 ms` / `28.5–29.5 ms` / `3.8–5.1 GB` / `32.3–34.1 GB` |
+
+### 3. Root Causes Isolated in `stash@{0}` (Absent from Both `b5510ecd` and `b0506a46`)
+1. **Primary Visual Root Cause — Unbounded Static BLAS Deferral (`crates/victory-gpu/src/hwrt.rs`: `VICTORY_HWRT_BLAS_BUDGET_MS=6`, `VICTORY_HWRT_STREAM_BUDGET_MS=6`, `should_defer_rehydrate` / `should_defer_stream_blas` / `deferred_rehydrates`)**:
+   - At scene transitions (pier entry and post-pier escape entry), the 6 ms wall-clock soft budget deferred `949–1,095` static BLAS builds into `deferred_rehydrates`, while the same frame's TLAS build (`builds[i].is_tlas`) executed immediately.
+   - This caused **`3,837–4,162` TLAS instances per run to miss their BLAS in `as_map` (`remap_missed = 3,837..4,162` vs `0` on `b5510ecd` and `b0506a46`)** and left `340–572` active BLASes missing (`live_as = 5,194` vs `5,534–5,766`).
+   - Direct consequences: (a) when the tall slender tower's BLAS fell past the 6 ms wall-clock cutoff (intermittent ~45% of runs), temporal HWRT GI/shadows converged from sunlit concrete to pitch black over ~0.25–0.5 s; (b) deferred/popping foliage BLASes caused pier tree flickering; (c) incomplete TLAS/BLAS geometry corrupted ocean HWRT reflections into massive horizontal bright/dark noise bands.
+2. **Secondary Risky WIP Code (`crates/victory-gpu/src/heapfeed.rs`, `host/send.rs`)**:
+   - Async CopyQueue offload (`offload_async_copies`) used `direct_wait = None` whenever `!shadow.was_sent_to_gpu()`, and `coalesce_dirty_runs` bridged up to 256-byte gaps checking only `card_before_gpu().is_none()` without checking `shadow.written` — risking cross-queue races and overwriting GPU-written gaps.
+3. **Performance & Shared-RAM Regression Root Cause (`crates/victory-gpu/src/shadow/bar_pool.rs` in `stash@{0}`)**:
+   - `stash@{0}` lowered `default_wc_bar_window_mb` on `>= 20 GiB` cards from `9216 -> 7168 MiB`, added an `8192 MiB` `shadow_vram_cap`, and added `SharedHeapPool`, spilling `+2.9–3.7 GB` of hot windows out of GDDR6X into PC Shared RAM (`1.34 GB -> 4.3–5.1 GB`), pushing OS commit past `31.6 GiB` physical RAM and dragging `gpu_busy` from `20.9–21.4 ms` up to `28.8–37.6 ms`.
+4. **Separate `b5510ecd -> b0506a46` Performance Note (Visuals Identical, Perf Delta Identified)**:
+   - Both `b5510ecd` and `b0506a46` are 100% visually clean (`0` water noise, `0` tree flicker, `0` black tower, `remap_missed = 0`), and `b0506a46` actually improved `gpu_busy` (`22.70 -> 20.90–21.43 ms`) and `Shared` (`1.49 -> 1.34–1.37 GB`), while `cpu_submit` / `refreshes` / `gpu_gap` regressed slightly (`22.36 -> 24.59 ms` / `10.70 -> 13.52 ms` / `6.61 -> 12.63 ms`, `32.04 -> 28.03 FPS`) — candidates to tune next are `VICTORY_STREAMING_SPILL` (`cores.rs`) and `VICTORY_GUARD_HOT_DIFF_MS` (`watch.rs`).
+
+### 4. Current State & Verification
+- Working tree is cleanly restored to `main-4090` (`b0506a46`), with the experimental WIP preserved safely in `git stash` (`wip-before-b5510ecd-visual-baseline`) so broken HWRT BLAS deferral, `heapfeed`, and the `7168 MiB` BAR cap regression are completely excluded from `target/release/victory.exe`.
+- Verified **2/2 consecutive clean runs** on `main-4090` (`26408`, `21936`): `0` D3D12/DXR errors, `remap_missed = 0`, `0` pier water noise bands, `0` pier tree flicker (`ABA >= 6: 0`), `0` black tower darkening (`102.8->102.5` & `104.0->103.5`), `gpu_busy = 20.9–21.4 ms`, `Shared = 1.34–1.37 GB`.
+
+---
+
+## Milestone 9: Multi-Agent Swarm Optimization Waves 1–9 — Flat Frame Pacing (`saw50/28 = 0`), Sub-20ms Native 1440p Strict-IEEE GPU (`19.64 ms`), & 2-Run Zero-Flicker Sign-Off (2026-12-10 / 2026-12-11)
+
+### 1. Summary & Measured Progression (Native 1440p, `dlss_mode=off`, `framegen_mult=0`, `rt_mode=hw-rt`, Strict IEEE `0xbc`)
+| Milestone / Run | Avg FPS (`PERF` / `DRIVE`) | `1% Low` (`ALL` / `DRIVE`) | `saw50/28` | `\|d\| p95` / `r1` | `gpu_busy` (`title`) | `cpu_submit` (`refreshes`) | `cpu_back` (`RELAY`) | Visual QA (6-Cat + `20×20` Stat) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Wave 2 (`23956`) | `22.79` / — | `5.62` / `11.09` | `376` | `72.9 ms` / — | `23.78` (`22.2`) | `34.43` (`19.30`) | — | Clean |
+| Wave 3A-fix (`24124`) | `29.45` / — | `12.83` / `12.54` | `229` | `49.0 ms` / `-0.71` | `22.54` (`21.02`) | `22.31` (`10.45`) | `12.16` | PASS |
+| Wave 5B (`12668`, IEEE `0xbc`) | `30.65` / — | `16.40` / `18.07` | `17` | `20.5 ms` / — | `22.17` (`20.71`) | `22.01` (`10.45`) | `10.92` | PASS (0 skin NaN) |
+| Wave 7 (`7688`, IEEE `0xbc`) | `30.33` / `29.16` | **`19.50` / `20.08`** | **`0 / 0 / 0`** | `11.6 ms` / **`+0.37`** | `21.75` (`20.98`) | `21.37` (`9.64`) | `10.03` (`10.49`) | PASS (`1,026` u) |
+| **Wave 9-AB (`28280`, IEEE `0xbc`)** | **`31.32` / `30.21`** | **`18.86` DRIVE (`20.3` HUD)** | **`0` DRIVE** | **`9.6 ms` DRIVE (`iqr 4.1`)** | **`20.27` (`19.64`!)** | **`21.02` (`9.97`)** | **`9.69` (`10.41`)** | **2/2 PASS (`1,943` u, `0` defects)** |
+
+### 2. Landed & Verified Improvements
+- **Flat-Line Pacing (`crates/victory-gpu/src/queue/behind.rs`)**: Adaptive pre-`Job::Present` EMA pacer (`VICTORY_PRESENT_PACE`, `MAX_US = 48_000`, `ratio = 97%`, `400 us` sleep + `1.2 ms` hybrid QPC spin, strictly gated on `flights_in_air() >= 1`) + `FIRST_WAVE_PARTS = 6 / LISTS = 32`. Eliminated period-2 high/low sawtooth (`saw50/28 = 0`, `r1 = -0.71 -> +0.37`, `DRIVE |d| p95 = 9.6 ms`).
+- **Strict-IEEE `0xbc` Shader & GPU Helper Wins (`crates/victory-shader/src/emit/`, `crates/victory-gpu/src/host/send.rs`, `list.rs`, `draw.rs`)**:
+  - `DEFAULT_PROD = 0xbc` (strict IEEE; `FMAD` permanently retired after confirming `-5.96e-8` cancellation NaN spots on skin/car paint).
+  - `GS_ALLOC_REQ` dynamic `setMeshOutputCounts` with `hoist_vertex_stores()`, `memory_smem` uniform `nonuniform=false` + 64 KiB page lookup reuse.
+  - Translator-owned synthetic root SRV immutability (`SLOT_STRIDES`, `SLOT_TABLE_STRIDES`, `SLOT_MEMORY`, `SLOT_VIEW_ADDRESSES` only — zero title `ResourceDescriptorHeap` SRV/UAV non-aliasing assumptions) + `createHandleFromBinding`-only loop-invariant `cbufferLoadLegacy`/`getDimensions` hoisting + widened `MAX_COALESCE_SPAN = 128` + `strip_const_add` in `Lower::look_before`.
+  - 28-slot `SCATTER_MULTI` with `Store4` (`host/send.rs`, `up 0.83 -> 0.71 ms`) + stage-scoped Enhanced `PipelineSyncX` & execution-only `NO_ACCESS` texture init fallbacks (`list.rs`, `draw.rs`).
+  - Combined GPU result: **`gpu_busy 23.78 -> 20.27 ms` (`CARDMETER title = 19.64 ms`, `max 22.6 ms`, `49.3 FPS` GPU ceiling)**.
+- **Memory, VRAM Hierarchy, Streaming & CPU Hot Paths (`cores.rs`, `resource.rs`, `shadow.rs`, `shadow/bar_pool.rs`, `hwrt.rs`, `pool.rs`, `host/pool.rs`, `watch.rs`, `descriptor/`, `land.rs`, `safecopy.rs`, `host/aside.rs`, `host/refresh.rs`, `host/place.rs`, `host/mapped_io.rs`)**:
+  - Enforced 24 GiB VRAM hierarchy (`resource::line_for = 86%` < `BarHeapPool = 90%` < `hwrt = 91%` < `cross BAR = 92%`), eliminating `BAR 0 MB` driving cliffs, plus async post-build `VICTORY_HW_RT_AUTO_COMPACT` (`HWRT live_mb 894 -> 625–660 MB`, `remap_missed = 0`).
+  - Enforced `physical_free()`-tiered SysRAM pool floors on 32 GiB hosts (`0` `>80 ms` page-fault stalls).
+  - Present-driven bindless texture pre-drain + persistent `TexPrepPool` (`PIER Q: 19,125 -> 2–41`, zero pier white-mesh); `VICTORY_SUBMIT_SIBLING` default OFF.
+  - TOCTOU-hardened per-1 MiB-stripe `clean_stripe_epochs`, `SpansL1` 2048-slot cache, `ComingBundle` `is_guarded` bit `16` + pre-merged `ask_ranges`, `Placed::prepare` zero-bounce/zero-readback (`1.81x`), `watch.rs` cross-stripe `VirtualProtect` coalescing, AVX2 `changed_records_32_avx2` (`2.0x`), `land.rs` O(N log N) `Notes::flush` (`8.87x`, `cpu_back = 9.69 ms`).
+
+### 3. Hypotheses Eliminated / Reverted (Do Not Repeat)
+- `FMAD` (`0x1fc` / `0x2bc`) and `IsUAV == 0` disjoint title SRV/UAV aliasing: caused NaN black spots on skin/car paint.
+- Multi-threading `GetWriteWatch(RESET)` or running `watch::warm_once` during `FRONT wide`: hit Windows NT `VmWorkingSetList` lock convoy (`THIN +26%`, `LAND +55%`).
+- `POOLED_PRELUDE_QUEUE` (`VICTORY_PRELUDE_EARLY=1`), `VICTORY_GUARD_REST=6500` or `250`, `256 B` WC streaming-store threshold in `shadow.rs`, `CARD_MULTI_SLOTS 12 -> 14` (`DXGI_ERROR_DEVICE_REMOVED`), `ask_once` dedup-first (`0.30x`), and `VICTORY_UPLOAD_SUBALLOC=1` (defaulted OFF via `asked_for!`; caused `+4.1 ms` `cpu_back_ms` regression).
+
+### 4. Remaining Bottleneck for Wave 10 (`31.3 -> 40+ FPS`, `1% Low -> 30+ FPS`)
+- GPU is now sub-20 ms (`title = 19.64 ms`, `gpu_busy = 20.27 ms` — `49.3 FPS` hardware ceiling), while **`gpu_gap_ms = 9.10 ms`** (`cpu_submit_ms = 21.02 ms`: `refreshes 9.97 ms` + `watch 4.28 ms` + `under_flights 2.94 ms` + `copies_fills 1.25 ms`, plus `SEND 6.57 ms`) is the primary remaining wall.
+
+
+
 
 
 

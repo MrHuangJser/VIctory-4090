@@ -406,9 +406,13 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
-        let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        // Scope the mapping read lock to this texture's exact `[at, at + size)`
+        // range rather than `rangelock::ALL`: unrelated world-streaming remaps
+        // otherwise stalled ocean compute dispatches (`c=347`) for 10–30 ms per
+        // UAV texture (`60–156 ms` per command list).
+        let _mapping = crate::watch::title_memory_reading_of(at, size);
         let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, ticket })
     }

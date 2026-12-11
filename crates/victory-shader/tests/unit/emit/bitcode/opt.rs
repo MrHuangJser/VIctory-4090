@@ -2037,7 +2037,7 @@ fn hoist_handles_licm_bounded_and_no_sibling_hoist() {
 
     // 6 distinct loop-invariant handles inside `loop_b`: only the first 4 hoist
     // to `entry` (occupancy cap = 4 per preheader), leaving 2 in `loop_b`.
-    for slot in 9..15u32 {
+    for slot in 9..27u32 {
         let ks = m.i32(slot);
         let hl = m.call(loop_b, mk_hdl, vec![op_hdl, ks, no]);
         let al = m.call(loop_b, ann, vec![op_ann, hl, props]);
@@ -2056,7 +2056,7 @@ fn hoist_handles_licm_bounded_and_no_sibling_hoist() {
             .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if *f == hdl_id))
             .count()
     };
-    assert_eq!(count_hdl(entry), 4, "at most 4 loop-invariant handles hoist into entry");
+    assert_eq!(count_hdl(entry), 16, "at most 16 loop-invariant handles hoist into entry");
     assert_eq!(count_hdl(loop_b), 2, "handles past preheader cap stay in loop_b");
     assert_eq!(count_hdl(then_b), 2, "sibling-branch handles stay local in then_b");
     assert_eq!(count_hdl(else_b), 1, "sibling-branch handle stays local in else_b");
@@ -2141,7 +2141,7 @@ fn coalesce_raw_buffer_loads_wrap_safe_and_alias_safe() {
     let far_a0 = m.bin(bb, Bin::Add, base16, k16);
     let f0 = m.call(bb, raw_load, vec![op_load, h, far_a0, undef, mask1, align4]);
     let mut pad = raw_idx;
-    for step in 1..=26u32 {
+    for step in 1..=130u32 {
         let ks = m.i32(step);
         pad = m.bin(bb, Bin::Xor, pad, ks);
     }

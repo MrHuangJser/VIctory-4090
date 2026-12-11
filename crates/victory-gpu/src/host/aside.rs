@@ -23,16 +23,21 @@ pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 #[derive(Default)]
 pub(crate) struct ComingBundle {
     /// Unique `(shadow, from, to, flags)` entries (`flags`: bit 2 = noncarded,
-    /// bit 3 = `asked_ahead`).
+    /// bit 3 = `asked_ahead`, bit 4 = `is_guarded`).
     pub(crate) spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u8)>,
     /// Pre-filtered `(from, to)` spans of `asked_ahead()` shadows for `ask_first`.
     pub(crate) ask_ranges: Vec<(usize, usize)>,
+    /// Shadows whose watched state was still `UNKNOWN` (`(flags & 24) == 0`)
+    /// when the bundle was built, so `ask_first` can include any that became
+    /// `asked_ahead()` before `Host::submit` without falling back to `ask_more`.
+    pub(crate) unknown_ask_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 impl ComingBundle {
     pub(crate) fn from_refreshes(refreshes: Vec<Refresh>) -> std::sync::Arc<Self> {
         let mut spans = Vec::with_capacity(refreshes.len());
         let mut ask_ranges = Vec::with_capacity(refreshes.len());
+        let mut unknown_ask_spans = Vec::new();
         for (shadow, from_u64, to_u64) in refreshes {
             let (from, to) = (from_u64 as usize, to_u64 as usize);
             if from >= to {
@@ -45,6 +50,10 @@ impl ComingBundle {
             if shadow.asked_ahead() {
                 f |= 8;
                 ask_ranges.push((from, to));
+            } else if shadow.is_guarded() {
+                f |= 16;
+            } else {
+                unknown_ask_spans.push((shadow.clone(), from, to));
             }
             spans.push((shadow, from, to, f));
         }
@@ -62,7 +71,7 @@ impl ComingBundle {
             }
             ask_ranges.truncate(out + 1);
         }
-        std::sync::Arc::new(Self { spans, ask_ranges })
+        std::sync::Arc::new(Self { spans, ask_ranges, unknown_ask_spans })
     }
 }
 

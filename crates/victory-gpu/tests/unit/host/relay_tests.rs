@@ -66,3 +66,169 @@ fn collect_flagged_range_and_slice_lookup_match_flagged_pieces() {
     assert_eq!(super::flagged_in_range(&collected, a, 14, 5), &[]);
     assert_eq!(super::flagged_in_range(&collected, b, 0, 2), &[(b, 0), (b, 1)]);
 }
+
+#[test]
+fn early_signal_prefix_unblocks_leading_signals_without_reordering_writebacks() {
+    use super::early_signal_prefix;
+    // Pure-read/present flight + write + signal ahead of a writeback flight:
+    // prefix = 3 unblocks the fence before `relay_card_back` blocks on the writeback flight.
+    assert_eq!(early_signal_prefix(&[Some(false), None, None, Some(true), None]), 3);
+    // Standalone leading signal ahead of writeback flight: prefix = 1.
+    assert_eq!(early_signal_prefix(&[None, Some(true), None]), 1);
+    // Writeback flight first: NEVER reorder signals behind it (prefix = 0).
+    assert_eq!(early_signal_prefix(&[Some(true), None, Some(false), None]), 0);
+    // No writeback flights at all: nothing blocks anyway (prefix = 0).
+    assert_eq!(early_signal_prefix(&[Some(false), None, Some(false), None]), 0);
+    // Pure-read flight with no following signal/write before writeback: nothing to unblock (prefix = 0).
+    assert_eq!(early_signal_prefix(&[Some(false), Some(true), None]), 0);
+    assert_eq!(early_signal_prefix(&[]), 0);
+}
+
+#[test]
+fn range_has_flagged_matches_collect_flagged_range_and_suspects() {
+    use super::{FlaggedSpan, collect_flagged_range, range_has_flagged, torn};
+    let clean = [0u32; 8];
+    let dirty = [0u32, 0, 1, 0, 0, 0, 0, 0];
+    let cases = [
+        FlaggedSpan { copy: 0x1000, id: 1, first: 0, pieces: 4, at: 0, compared: true },
+        FlaggedSpan { copy: 0x1000, id: 1, first: 4, pieces: 4, at: 4, compared: true },
+        FlaggedSpan { copy: 0x2000, id: 2, first: 0, pieces: 2, at: 0, compared: false },
+        FlaggedSpan { copy: 0x2000, id: 2, first: 0, pieces: 0, at: 0, compared: false },
+        // Out-of-bounds compare slot must conservatively return true.
+        FlaggedSpan { copy: 0x3000, id: 3, first: 0, pieces: 4, at: 6, compared: true },
+    ];
+    let mut suspects = torn::Suspects::default();
+    suspects.fetched((1, 5), false);
+    for differs in [&clean[..], &dirty[..]] {
+        for susp in [None, Some(&suspects)] {
+            for span in &cases {
+                let mut collected = Vec::new();
+                collect_flagged_range(
+                    &mut collected,
+                    FlaggedSpan {
+                        copy: span.copy,
+                        id: span.id,
+                        first: span.first,
+                        pieces: span.pieces,
+                        at: span.at,
+                        compared: span.compared,
+                    },
+                    differs,
+                    susp,
+                );
+                let fast = range_has_flagged(
+                    FlaggedSpan {
+                        copy: span.copy,
+                        id: span.id,
+                        first: span.first,
+                        pieces: span.pieces,
+                        at: span.at,
+                        compared: span.compared,
+                    },
+                    differs,
+                    susp,
+                );
+                assert_eq!(fast, !collected.is_empty(), "mismatch for id={} first={} compared={}", span.id, span.first, span.compared);
+            }
+        }
+    }
+    // 0-changed CardPlan range returns false so `early_signal_prefix` unblocks leading fences.
+    assert!(!range_has_flagged(
+        FlaggedSpan { copy: 0x1000, id: 9, first: 0, pieces: 8, at: 0, compared: true },
+        &clean,
+        None,
+    ));
+}
+
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave10_p1_range_has_flagged() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    use super::{FlaggedSpan, collect_flagged_range, range_has_flagged};
+
+    const WARMUP: usize = 6;
+    const SAMPLES: usize = 25;
+    const RANGES: usize = 128;
+    const PIECES_PER_RANGE: u32 = 8;
+    let differs = vec![0u32; RANGES * PIECES_PER_RANGE as usize];
+    let spans: Vec<FlaggedSpan> = (0..RANGES)
+        .map(|i| FlaggedSpan {
+            copy: 0x10_0000 + i * 64,
+            id: i as u64 + 1,
+            first: 0,
+            pieces: PIECES_PER_RANGE,
+            at: (i as u32) * PIECES_PER_RANGE,
+            compared: true,
+        })
+        .collect();
+
+    let run_old = || -> bool {
+        let mut out = Vec::new();
+        for s in &spans {
+            collect_flagged_range(
+                &mut out,
+                FlaggedSpan {
+                    copy: s.copy,
+                    id: s.id,
+                    first: s.first,
+                    pieces: s.pieces,
+                    at: s.at,
+                    compared: s.compared,
+                },
+                black_box(&differs),
+                None,
+            );
+        }
+        !out.is_empty()
+    };
+    let run_new = || -> bool {
+        for s in &spans {
+            if range_has_flagged(
+                FlaggedSpan {
+                    copy: s.copy,
+                    id: s.id,
+                    first: s.first,
+                    pieces: s.pieces,
+                    at: s.at,
+                    compared: s.compared,
+                },
+                black_box(&differs),
+                None,
+            ) {
+                return true;
+            }
+        }
+        false
+    };
+    assert_eq!(run_old(), run_new());
+    assert!(!run_new(), "0-changed CardPlan must NOT require writeback");
+
+    for _ in 0..WARMUP {
+        black_box(run_old());
+        black_box(run_new());
+    }
+    let mut b_ns = Vec::with_capacity(SAMPLES);
+    let mut o_ns = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            black_box(run_old());
+        }
+        b_ns.push(t0.elapsed().as_nanos() as f64 / 100.0);
+
+        let t1 = Instant::now();
+        for _ in 0..100 {
+            black_box(run_new());
+        }
+        o_ns.push(t1.elapsed().as_nanos() as f64 / 100.0);
+    }
+    b_ns.sort_by(f64::total_cmp);
+    o_ns.sort_by(f64::total_cmp);
+    let (bm, bp95) = (b_ns[SAMPLES / 2], b_ns[SAMPLES * 95 / 100]);
+    let (om, op95, oiqr) = (o_ns[SAMPLES / 2], o_ns[SAMPLES * 95 / 100], o_ns[SAMPLES * 3 / 4] - o_ns[SAMPLES / 4]);
+    let pct = (bm - om) / bm * 100.0;
+    println!(
+        "perf_screen_wave10_p1_range_has_flagged (128 ranges x 8 pieces, 0-changed): collect med={bm:.1}ns (p95={bp95:.1}) -> range_has_flagged med={om:.1}ns (p95={op95:.1}, iqr={oiqr:.1}) ({pct:+.1}%)"
+    );
+}

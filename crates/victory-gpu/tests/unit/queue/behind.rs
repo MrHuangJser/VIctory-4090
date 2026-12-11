@@ -393,3 +393,122 @@ fn pre_present_wait_unblocked_by_post_present_other_queue_signal() {
     let state = lane.lock();
     assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
 }
+
+#[test]
+fn first_wave_kick_caps_only_first_batch_after_present() {
+    struct Waved {
+        parts: Vec<u32>,
+        present: bool,
+        log: Arc<Mutex<Vec<Vec<u32>>>>,
+    }
+    impl Work for Waved {
+        type Ask = ();
+        fn ask(&self) -> Option<()> { None }
+        fn reason(_: &()) -> Reason { Reason::Unknown }
+        fn met(_: &()) -> bool { true }
+        fn shows(&self) -> bool { self.present }
+        fn runs(&self) -> bool { !self.present }
+        fn first_wave_cap() -> Option<(usize, usize)> { Some((2, 0)) }
+        fn take_along(&mut self, next: Self) -> Result<bool, Self> {
+            if self.present || next.present || self.parts.len() >= 10 {
+                return Err(next);
+            }
+            self.parts.extend(next.parts);
+            Ok(true)
+        }
+        fn go(self, _forced: bool) {
+            if !self.present {
+                self.log.lock().unwrap().push(self.parts);
+            }
+        }
+    }
+
+    let lane: Lane<Waved> = Lane::new();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let part = |id| Waved { parts: vec![id], present: false, log: log.clone() };
+    let present = || Waved { parts: Vec::new(), present: true, log: log.clone() };
+
+    // Frame 0 (before any Present): no cap, all 5 coalesce into one batch.
+    lane.push(1, [part(1), part(2), part(3), part(4), part(5), present()]);
+    // Frame 1 (immediately after Present): first wave capped at 2 parts,
+    // remaining 4 coalesce into one full Wave 2 batch.
+    lane.push(1, [part(10), part(11), part(12), part(13), part(14), part(15), present()]);
+    while lane.step(u64::MAX).is_ok() {}
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![vec![1, 2, 3, 4, 5], vec![10, 11], vec![12, 13, 14, 15]]
+    );
+}
+
+#[test]
+fn present_ema_and_floor_clamp_smooth_oscillation_without_poisoning() {
+    // First sample seeds the EMA; extreme loading pauses clamp at 120ms.
+    let mut ema = update_present_ema_us(0, 34_000);
+    assert_eq!(ema, 34_000);
+    assert_eq!(present_pace_floor_us(ema, 16_000, 48_000, 97), 32_980);
+    // Steady 22ms frames -> 97% = 21.34ms (inside [16, 48]ms).
+    for _ in 0..40 {
+        ema = update_present_ema_us(ema, 22_000);
+    }
+    let floor_32 = present_pace_floor_us(32_300, 16_000, 48_000, 97);
+    assert_eq!(floor_32, 31_331, "32.3ms driving EMA must pace at ~31.3ms (not 28ms clamp)");
+    let floor_40 = present_pace_floor_us(40_300, 16_000, 48_000, 97);
+    assert_eq!(floor_40, 39_091, "40.3ms heavy scene EMA must pace at ~39.1ms");
+    let floor_22 = present_pace_floor_us(ema, 16_000, 48_000, 97);
+    assert!((21_000..=22_000).contains(&floor_22), "floor_22={floor_22}");
+    // 5-second loading hitch is clamped to 120ms so EMA stays bounded.
+    let after_hitch = update_present_ema_us(ema, 5_000_000);
+    assert!(after_hitch < 35_000, "hitch must not poison EMA: {after_hitch}");
+    // Fast 10ms frames clamp at min floor 16ms.
+    assert_eq!(present_pace_floor_us(10_000, 16_000, 48_000, 97), 16_000);
+    assert_eq!(present_pace_floor_us(0, 16_000, 48_000, 97), 0);
+}
+
+#[test]
+fn pre_present_pacer_spaces_presents_while_gpu_busy_and_breaks_when_idle() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(true);
+    struct PacedPresent(Arc<Mutex<Vec<Instant>>>);
+    impl Work for PacedPresent {
+        type Ask = ();
+        fn ask(&self) -> Option<()> { None }
+        fn reason(_: &()) -> Reason { Reason::Unknown }
+        fn met(_: &()) -> bool { true }
+        fn shows(&self) -> bool { true }
+        fn runs(&self) -> bool { false }
+        fn pre_present_pace_bounds_us() -> Option<(u64, u64)> { Some((6_000, 6_000)) }
+        fn present_gpu_busy() -> bool { BUSY.load(Ordering::Relaxed) }
+        fn go(self, _forced: bool) {
+            self.0.lock().unwrap().push(Instant::now());
+        }
+    }
+
+    let lane: Lane<PacedPresent> = Lane::new();
+    let times = Arc::new(Mutex::new(Vec::new()));
+    // Seed EMA so pacing is active immediately for the 2nd present.
+    lane.lock().present_ema_us = 10_000;
+    BUSY.store(true, Ordering::Relaxed);
+    lane.push(1, [PacedPresent(times.clone()), PacedPresent(times.clone())]);
+    assert!(lane.step(u64::MAX).is_ok());
+    assert!(lane.step(u64::MAX).is_ok());
+    let dt_busy = {
+        let t = times.lock().unwrap();
+        t[1].saturating_duration_since(t[0])
+    };
+    assert!(
+        dt_busy >= Duration::from_millis(5),
+        "pacer must space back-to-back presents while GPU is busy (got {dt_busy:?})"
+    );
+
+    // When GPU is idle (`present_gpu_busy() == false`), pacer must NOT stall.
+    BUSY.store(false, Ordering::Relaxed);
+    lane.push(1, [PacedPresent(times.clone())]);
+    let t_idle0 = Instant::now();
+    assert!(lane.step(u64::MAX).is_ok());
+    let dt_idle = t_idle0.elapsed();
+    assert!(
+        dt_idle < Duration::from_millis(4),
+        "pacer must break immediately when GPU is idle (got {dt_idle:?})"
+    );
+}

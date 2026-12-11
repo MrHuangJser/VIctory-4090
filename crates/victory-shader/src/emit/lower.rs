@@ -423,6 +423,13 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh: `(block, inst)` of a unique entry-block `s_sendmsg(GS_ALLOC_REQ)`
+    /// that dominates all exports and provides exact `(vert_count, prim_count)`
+    /// in `M0` for `setMeshOutputCounts`.
+    mesh_alloc_site: Option<(usize, usize)>,
+    /// Mesh: clamped vertex count from `GS_ALLOC_REQ` (`min(M0[9:0], max_v, threads)`)
+    /// used by `emit_indices` to cull triangles referencing unwritten vertices.
+    dynamic_mesh_verts: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -1324,6 +1331,7 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 fn has_memory_or_export_side_effect(inst: &Inst) -> bool {
     let name = inst.name();
     matches!(inst.fields, Fields::Exp { .. })
+        || (name == "s_sendmsg" && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ))
         || matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_")
         || name.contains("store")
         || name.contains("atomic")
@@ -1749,6 +1757,8 @@ impl<'a> Lower<'a> {
             uav_barriers,
             src0: None,
             console_lanes,
+            mesh_alloc_site: None,
+            dynamic_mesh_verts: None,
             split_lds,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
@@ -3372,6 +3382,16 @@ impl<'a> Lower<'a> {
         self.memory_view(slot, start, lo)
     }
 
+    /// Wave-uniform [`Lower::memory`] for scalar (`s_load_dword*`) reads whose
+    /// address lives in SGPRs, emitting a uniform descriptor heap handle
+    /// (`nonuniform = false`) instead of a divergent waterfall loop.
+    fn memory_uniform(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+        let page = self.memory_page(lo, hi);
+        let (slot, start, there) = self.memory_entry(page, guard, store);
+        self.page_there = Some(there);
+        self.memory_view_with(slot, start, lo, false)
+    }
+
     /// The number of the 64 KiB page of the address `lo`, `hi`: its entry in
     /// the directory.
     fn memory_page(&mut self, lo: V, hi: V) -> V {
@@ -3466,11 +3486,17 @@ impl<'a> Lower<'a> {
     /// whose low dword is `lo`, for a page that begins at byte `start` there
     /// ([`Lower::memory_entry`]).
     fn memory_view(&mut self, slot: V, start: V, lo: V) -> (V, V) {
+        self.memory_view_with(slot, start, lo, true)
+    }
+
+    fn memory_view_with(&mut self, slot: V, start: V, lo: V, nonuniform: bool) -> (V, V) {
         let c = self.cur;
         // The builder's threads read what others of the dispatch wrote (a
         // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
+        let h = self
+            .s
+            .heap_handle(c, slot, false, nonuniform, (11 | 0x1000 | coherent, 0));
         let k64k = self.s.m.i32(0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -3675,9 +3701,10 @@ impl<'a> Lower<'a> {
             above.push(d);
         }
         let known = |l: &Look| above.contains(&l.ir);
+        let canon = (self.s.m.strip_const_add(base.0), base.1);
         self.looks
             .iter()
-            .position(|l| known(l) && l.base == base)
+            .position(|l| known(l) && (self.s.m.strip_const_add(l.base.0), l.base.1) == canon)
             .or_else(|| self.looks.iter().rposition(known))
     }
 
@@ -3990,24 +4017,94 @@ impl<'a> Lower<'a> {
             lo = sum;
         }
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
-        for first in (0..count).step_by(4) {
-            let n = (count - first).min(4);
-            let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false);
+        let (lo0, hi0) = self.address_plus(lo, hi, offset);
+        let (h0, byte0) = self.memory_uniform(lo0, hi0, None, false);
+        let first_n = count.min(4);
+        {
             let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
+            let mask = self.s.m.i8((1u8 << first_n) - 1);
             let r = self.s.op(
                 c,
                 "rawBufferLoad.f32",
                 Attr::ReadOnly,
                 res,
                 139,
-                &[h, byte, iu, mask, align],
+                &[h0, byte0, iu, mask, align],
             );
-            for k in 0..n {
+            for k in 0..first_n {
                 let x = self.s.m.extract(c, r, u32::from(k));
                 let x = self.as_int(x);
-                self.write(inst, Reg::S(code + first + k), x, None);
+                self.write(inst, Reg::S(code + k), x, None);
+            }
+        }
+        if count > 4 {
+            // 99.9%+ of scalar `s_load_dwordx8`/`x16` loads stay inside the
+            // same 64 KiB page: reuse `(h0, byte0 + 4*first)` without repeating
+            // the `SLOT_MEMORY` directory lookup and `SLOT_FAULTS` branch.
+            let head = self.cur;
+            let k64k = self.s.m.i32(0xFFFF);
+            let within0 = self.s.m.bin(head, Bin::And, lo0, k64k);
+            let limit = self.s.m.i32(0x10000 - 4 * u32::from(count));
+            let same_page = self.s.m.cmp(head, pred::IULE, within0, limit);
+            let (fast, slow, join) = (
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+            );
+            self.s.m.terminate(head, Term::CondBr(same_page, fast, slow));
+
+            self.cur = fast;
+            let mut fast_vals = Vec::with_capacity(usize::from(count - 4));
+            for first in (4..count).step_by(4) {
+                let n = (count - first).min(4);
+                let delta = self.s.m.i32(4 * u32::from(first));
+                let byte = self.s.m.bin(fast, Bin::Add, byte0, delta);
+                let mask = self.s.m.i8((1u8 << n) - 1);
+                let r = self.s.op(
+                    fast,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    res,
+                    139,
+                    &[h0, byte, iu, mask, align],
+                );
+                for k in 0..n {
+                    let x = self.s.m.extract(fast, r, u32::from(k));
+                    fast_vals.push(self.as_int(x));
+                }
+            }
+            let fast_end = self.cur;
+            self.s.m.terminate(fast_end, Term::Br(join));
+
+            self.cur = slow;
+            let mut slow_vals = Vec::with_capacity(usize::from(count - 4));
+            for first in (4..count).step_by(4) {
+                let n = (count - first).min(4);
+                let (lo_k, hi_k) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+                let (h, byte) = self.memory_uniform(lo_k, hi_k, None, false);
+                let c = self.cur;
+                let mask = self.s.m.i8((1u8 << n) - 1);
+                let r = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    res,
+                    139,
+                    &[h, byte, iu, mask, align],
+                );
+                for k in 0..n {
+                    let x = self.s.m.extract(c, r, u32::from(k));
+                    slow_vals.push(self.as_int(x));
+                }
+            }
+            let slow_end = self.cur;
+            self.s.m.terminate(slow_end, Term::Br(join));
+
+            self.cur = join;
+            for (idx, (fv, sv)) in fast_vals.into_iter().zip(slow_vals).enumerate() {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(fv, fast_end), (sv, slow_end)]);
+                self.write(inst, Reg::S(code + 4 + idx as u8), phi, None);
             }
         }
         Ok(())
@@ -6426,14 +6523,141 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
-        let e = self.s.entry;
-        let void = self.s.t.void;
+        // When the entry block (`0`) contains the shader's unique
+        // `s_sendmsg(GS_ALLOC_REQ)` before any export, every thread in the
+        // group executes it unconditionally with the uniform `(verts, prims)`
+        // packed in `M0` (`M0[9:0]` verts, `M0[22:12]` prims). Defer
+        // `setMeshOutputCounts` to that site so Ada TPC mesh rings allocate
+        // only the meshlet's actual counts instead of worst-case maxima.
+        let is_gs_alloc = |i: &Inst| {
+            i.name() == "s_sendmsg"
+                && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+        };
+        let other_alloc = self
+            .x
+            .p
+            .blocks
+            .iter()
+            .skip(1)
+            .any(|blk| blk.insts.iter().any(is_gs_alloc));
+        if !other_alloc {
+            let b0 = &self.x.p.blocks[0].insts;
+            let mut found = None;
+            let mut multiple = false;
+            let mut exp_before = false;
+            for (idx, inst) in b0.iter().enumerate() {
+                if is_gs_alloc(inst) {
+                    if found.is_some() {
+                        multiple = true;
+                        break;
+                    }
+                    found = Some(idx);
+                } else if found.is_none() && matches!(inst.fields, Fields::Exp { .. }) {
+                    exp_before = true;
+                }
+            }
+            if !multiple
+                && !exp_before
+                && let Some(alloc_i) = found
+                && b0[alloc_i].read(Reg::S(crate::ir::M0)).is_some()
+            {
+                self.mesh_alloc_site = Some((0, alloc_i));
+                return Ok(());
+            }
+        }
         let (v, p) = (
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
         self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+            .op(self.cur, "setMeshOutputCounts", Attr::NoUnwind, self.s.t.void, 168, &[v, p]);
+        self.emit_mesh_cull_loop(mesh, p, false);
+        Ok(())
+    }
+
+    fn mesh_alloc_req(&mut self, inst: &Inst) -> Result<(), Why> {
+        let mesh = self.s.mesh.expect("mesh_alloc_site set only for mesh");
+        let threads = self.s.threads.expect("mesh")[0];
+        let Some(m0) = inst.read(Reg::S(crate::ir::M0)).and_then(|v| self.i32_of(v).ok()) else {
+            let (v, p) = (
+                self.s.m.i32(mesh.max_vertices),
+                self.s.m.i32(mesh.max_primitives),
+            );
+            self.s
+                .op(self.cur, "setMeshOutputCounts", Attr::NoUnwind, self.s.t.void, 168, &[v, p]);
+            self.emit_mesh_cull_loop(mesh, p, false);
+            return Ok(());
+        };
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let void = self.s.t.void;
+        let v_mask = self.s.m.i32(0x3FF);
+        let p_shift = self.s.m.i32(12);
+        let p_mask = self.s.m.i32(0x7FF);
+        let raw_v = self.s.m.bin(c, Bin::And, m0, v_mask);
+        let raw_p_hi = self.s.m.bin(c, Bin::LShr, m0, p_shift);
+        let raw_p = self.s.m.bin(c, Bin::And, raw_p_hi, p_mask);
+        let max_v = self.s.m.i32(mesh.max_vertices);
+        let max_p = self.s.m.i32(mesh.max_primitives);
+        let v_clamped = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_v, max_v]);
+        let p = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_p, max_p]);
+        let dyn_written = if threads < mesh.max_vertices {
+            let t_v = self.s.m.i32(threads);
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[v_clamped, t_v])
+        } else {
+            v_clamped
+        };
+        self.dynamic_mesh_verts = Some(dyn_written);
+
+        if threads <= mesh.max_vertices {
+            // Ensure `numVertices >= threads` whenever primitives are emitted so
+            // `Module::hoist_vertex_stores()` can safely hoist `storeVertexOutput`
+            // for every lane (`flat_tid < threads <= v_live`), reclaiming 79–143
+            // VGPR Ada SM occupancy while preserving dynamic `p` primitive culling.
+            let t_v = self.s.m.i32(threads);
+            let v_live = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[v_clamped, t_v]);
+            let has_mem_writes = self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+                let name = inst.name();
+                (matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_"))
+                    || (!matches!(inst.fields, Fields::Ds { .. })
+                        && (name.contains("store") || name.contains("atomic")))
+            });
+            if !has_mem_writes {
+                let z = self.s.m.i32(0);
+                let has_prims = self.s.m.cmp(c, pred::NE, p, z);
+                let v_out = self.s.m.select(c, has_prims, v_live, z);
+                self.s
+                    .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v_out, p]);
+                let live_blk = self.s.m.new_block();
+                let empty_ret_blk = self.s.m.new_block();
+                self.s.m.terminate(c, Term::CondBr(has_prims, live_blk, empty_ret_blk));
+                self.s.m.terminate(empty_ret_blk, Term::Ret);
+                self.cur = live_blk;
+                self.emit_mesh_cull_loop(mesh, p, true);
+                return Ok(());
+            }
+            self.s
+                .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v_live, p]);
+            self.emit_mesh_cull_loop(mesh, p, true);
+            return Ok(());
+        }
+        self.s
+            .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v_clamped, p]);
+        self.emit_mesh_cull_loop(mesh, p, true);
+        Ok(())
+    }
+
+    /// Zero-culls primitives `0..p` (`emitIndices(index, 0, 0, 0)`) so any
+    /// primitive the shader leaves unwritten stays degenerate instead of
+    /// reading uninitialized indices.
+    fn emit_mesh_cull_loop(
+        &mut self,
+        mesh: super::shader::Mesh,
+        p: V,
+        dynamic_p: bool,
+    ) {
+        let threads = self.s.threads.expect("mesh")[0];
+        let void = self.s.t.void;
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -6449,7 +6673,7 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            let guard = (dynamic_p || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
@@ -6462,7 +6686,6 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
-        Ok(())
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -7557,6 +7780,13 @@ impl<'a> Lower<'a> {
                     }
                 }
                 Ok(())
+            }
+            Fields::Sopp { imm }
+                if name == "s_sendmsg"
+                    && (imm & 0xF) == GS_ALLOC_REQ
+                    && self.mesh_alloc_site == Some((b, i)) =>
+            {
+                self.mesh_alloc_req(inst)
             }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
@@ -15324,17 +15554,20 @@ impl<'a> Lower<'a> {
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
-        let written = self.s.mesh.map(|m| {
-            m.max_vertices
-                .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
+        let written_val = self.dynamic_mesh_verts.or_else(|| {
+            self.s.mesh.map(|m| {
+                let n = m
+                    .max_vertices
+                    .min(self.s.threads.map_or(u32::MAX, |t| t[0]));
+                self.s.m.i32(n)
+            })
         });
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(n) = written {
-                let n = self.s.m.i32(n);
+            if let Some(n) = written_val {
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }

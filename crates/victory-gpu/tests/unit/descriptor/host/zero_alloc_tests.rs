@@ -14,12 +14,12 @@ fn keep_ref_skips_clone_on_identity_and_retires_on_replacement() {
     let (buf_a, _) = h.upload_buffer(256).expect("upload buffer A");
     let (buf_b, _) = h.upload_buffer(256).expect("upload buffer B");
 
-    assert_eq!(crate::host::references(&buf_a), 1);
-    assert_eq!(crate::host::references(&buf_b), 1);
+    let base_a = crate::host::references(&buf_a);
+    let base_b = crate::host::references(&buf_b);
 
     // First bind takes one COM reference into `kept[s0]`.
     heap.keep_ref(s0, Some(&buf_a));
-    assert_eq!(crate::host::references(&buf_a), 2);
+    assert_eq!(crate::host::references(&buf_a), base_a + 1);
     assert_eq!(
         heap.kept_in(s0).as_ref().map(Interface::as_raw),
         Some(buf_a.as_raw())
@@ -32,7 +32,7 @@ fn keep_ref_skips_clone_on_identity_and_retires_on_replacement() {
     for _ in 0..16 {
         heap.keep_ref(s0, Some(&buf_a));
     }
-    assert_eq!(crate::host::references(&buf_a), 2);
+    assert_eq!(crate::host::references(&buf_a), base_a + 1);
     assert_eq!(
         heap.kept_in(s0).as_ref().map(Interface::as_raw),
         Some(buf_a.as_raw())
@@ -44,10 +44,11 @@ fn keep_ref_skips_clone_on_identity_and_retires_on_replacement() {
         heap.kept_in(s0).as_ref().map(Interface::as_raw),
         Some(buf_b.as_raw())
     );
-    assert_eq!(crate::host::references(&buf_b), 2);
-    // `buf_a` is no longer held by the slot: refcount is 1 (dropped
-    // immediately if bury_lag == 0) or 2 (local + retirement queue).
-    assert!(matches!(crate::host::references(&buf_a), 1 | 2));
+    assert_eq!(crate::host::references(&buf_b), base_b + 1);
+    // `buf_a` is no longer held by the slot: refcount is `base_a` (dropped
+    // immediately if bury_lag == 0) or `base_a + 1` (still in retirement queue).
+    let refs_a = crate::host::references(&buf_a);
+    assert!(refs_a == base_a || refs_a == base_a + 1);
     #[cfg(feature = "diagnostics")]
     {
         assert_eq!(heap.shows(s0, &buf_b), Some(true));
@@ -59,7 +60,8 @@ fn keep_ref_skips_clone_on_identity_and_retires_on_replacement() {
     assert!(heap.kept_in(s0).is_none());
     heap.keep_ref(s0, None);
     assert!(heap.kept_in(s0).is_none());
-    assert!(matches!(crate::host::references(&buf_b), 1 | 2));
+    let refs_b = crate::host::references(&buf_b);
+    assert!(refs_b == base_b || refs_b == base_b + 1);
 
     heap.release(heap.id(), s0, 1, true);
 }
@@ -214,19 +216,20 @@ fn list_views_exact_retains_active_entries_one_frame_and_evicts_idle() {
 
 #[test]
 fn pb_ring_due_buckets_selects_exact_expiring_slots() {
-    // 1-frame advance: only `frame % 5` expires (last_used == frame - 5).
+    let all: Vec<usize> = (0..PB_RING_LEN).collect();
+    // 1-frame advance: only `frame % PB_RING_LEN` expires.
     let (b, n) = pb_ring_due_buckets(10, 11);
-    assert_eq!(&b[..n], &[1]);
-    let (b, n) = pb_ring_due_buckets(14, 15);
+    assert_eq!(&b[..n], &[11 % PB_RING_LEN]);
+    let (b, n) = pb_ring_due_buckets(PB_RING_LEN as u64 - 1, PB_RING_LEN as u64);
     assert_eq!(&b[..n], &[0]);
     // 2-frame jump: buckets for `last_frame + 1` and `last_frame + 2` expire in order.
     let (b, n) = pb_ring_due_buckets(10, 12);
-    assert_eq!(&b[..n], &[1, 2]);
-    // >= 5-frame jump or backwards frame: scans all 5 buckets safely.
-    let (b, n) = pb_ring_due_buckets(10, 15);
-    assert_eq!(&b[..n], &[0, 1, 2, 3, 4]);
+    assert_eq!(&b[..n], &[11 % PB_RING_LEN, 12 % PB_RING_LEN]);
+    // >= PB_RING_LEN jump or backwards frame: scans all buckets safely.
+    let (b, n) = pb_ring_due_buckets(10, 10 + PB_RING_LEN as u64);
+    assert_eq!(&b[..n], all.as_slice());
     let (b, n) = pb_ring_due_buckets(20, 18);
-    assert_eq!(&b[..n], &[0, 1, 2, 3, 4]);
+    assert_eq!(&b[..n], all.as_slice());
 }
 
 #[test]
@@ -245,35 +248,40 @@ fn list_views_pb_ring_preserves_4f_ttl_migrates_rehits_and_handles_frame_jumps()
     let k_rehit = view_key([1, 11, 1]);
     let (idx_idle, _) = views.insert(k_idle, make_pb(0, 10));
     let (idx_rehit, _) = views.insert(k_rehit, make_pb(1, 10));
-    views.pb_ring[10 % PB_RING_LEN].push((k_idle, idx_idle));
-    views.pb_ring[10 % PB_RING_LEN].push((k_rehit, idx_rehit));
+    let cold_b = ((10 + PB_COLD_TTL) as usize) % PB_RING_LEN;
+    views.pb_ring[cold_b].push((k_idle, idx_idle));
+    views.pb_ring[cold_b].push((k_rehit, idx_rehit));
 
-    // Frames 11..=14: both stay alive (`10 + 4 >= 14`). Touch `k_rehit` on frame 12.
-    for f in 11..=14 {
+    // Frames 11..10+PB_COLD_TTL: both stay alive (`10 + PB_COLD_TTL > f`). Mark `k_rehit` hit on frame 12.
+    for f in 11..(10 + PB_COLD_TTL) {
         prepare_list_views(&mut views, f, f, epoch, || flushes += 1);
         assert!(views.get(k_idle).is_some(), "k_idle must survive frame {f}");
         assert!(views.get(k_rehit).is_some(), "k_rehit must survive frame {f}");
         if f == 12 {
-            views.get_mut(k_rehit).unwrap().last_used_frame = 12;
+            let v = views.get_mut(k_rehit).unwrap();
+            v.last_used_frame = 12;
+            v.flags |= LV_EVER_HIT;
         }
     }
-    assert_eq!(flushes, 1, "no eviction flush should occur during frames 11..=14");
+    assert_eq!(flushes, 1, "no eviction flush should occur before cold ttl expiry");
 
-    // Frame 15 (`15 % 5 == 0`): bucket 0 is scanned; `k_idle` (last=10) evicts,
-    // while `k_rehit` (last=12, 12 + 4 >= 15) migrates to bucket `12 % 5 == 2`.
-    prepare_list_views(&mut views, 15, 15, epoch, || flushes += 1);
+    // Frame `10 + PB_COLD_TTL`: `k_idle` (never hit) evicts immediately, while
+    // `k_rehit` (hit at 12) migrates to hot expiry bucket `(12 + PB_HOT_TTL) % PB_RING_LEN`.
+    let exp_idle = 10 + PB_COLD_TTL;
+    prepare_list_views(&mut views, exp_idle, exp_idle, epoch, || flushes += 1);
     assert_eq!(flushes, 2);
     assert!(views.get(k_idle).is_none());
     assert!(views.get(k_rehit).is_some());
-    assert!(views.pb_ring[0].is_empty());
-    assert_eq!(views.pb_ring[12 % PB_RING_LEN], vec![(k_rehit, idx_rehit)]);
+    assert!(views.pb_ring[cold_b].is_empty());
+    let hot_b = ((12 + PB_HOT_TTL) as usize) % PB_RING_LEN;
+    assert_eq!(views.pb_ring[hot_b], vec![(k_rehit, idx_rehit)]);
 
-    // Frame 16: `k_rehit` (last=12, 12 + 4 >= 16) still survives.
-    prepare_list_views(&mut views, 16, 16, epoch, || flushes += 1);
+    // Frame `12 + PB_HOT_TTL - 1`: `k_rehit` still survives.
+    prepare_list_views(&mut views, 12 + PB_HOT_TTL - 1, 12 + PB_HOT_TTL - 1, epoch, || flushes += 1);
     assert!(views.get(k_rehit).is_some());
 
-    // Frame 17 (`17 % 5 == 2`): `k_rehit` (last=12, 12 + 4 < 17) evicts cleanly.
-    prepare_list_views(&mut views, 17, 17, epoch, || flushes += 1);
+    // Frame `12 + PB_HOT_TTL`: `k_rehit` evicts cleanly.
+    prepare_list_views(&mut views, 12 + PB_HOT_TTL, 12 + PB_HOT_TTL, epoch, || flushes += 1);
     assert!(views.get(k_rehit).is_none());
     assert!(views.pb_ring.iter().all(Vec::is_empty));
 }
@@ -414,4 +422,66 @@ fn bench_pb_ring_eviction_and_pooled_refcount_throughput() {
         new_ms / FRAMES as f64,
         old_ms / new_ms.max(0.001)
     );
+}
+
+#[test]
+fn list_view_inline_texture_metadata_matches_valid_for_and_tabled_rec() {
+    assert_eq!(std::mem::size_of::<Option<ListView>>(), 64);
+
+    // Cross-frame texture entry: valid across frames while `tex_gen` matches,
+    // invalidated immediately when `tex_gen` bumps.
+    let mut tex_cf = ListView::new_full(
+        None,
+        None,
+        7,
+        false,
+        false,
+        false,
+        false,
+        42,
+        true,
+        10,
+        0,
+        0,
+        None,
+        Some(victory_shader::native::ResourceType::Srv),
+        true,
+        false,
+    );
+    assert!(tex_cf.valid_for(10, 42));
+    assert!(tex_cf.valid_for(99, 42));
+    assert!(!tex_cf.valid_for(10, 43));
+    assert_eq!(tex_cf.tabled_rec(), u64::MAX);
+    tex_cf.set_tabled(Some((12, true)), 77);
+    assert_eq!(tex_cf.tabled_rec(), 77);
+    assert_eq!(tex_cf.tabled(), Some((12, true)));
+
+    // Same-frame-only texture entry: valid only on `made_frame` with matching `tex_gen`.
+    let tex_sf = ListView::new_full(
+        None,
+        None,
+        8,
+        false,
+        false,
+        false,
+        false,
+        42,
+        false,
+        10,
+        0,
+        0,
+        None,
+        Some(victory_shader::native::ResourceType::Srv),
+        true,
+        false,
+    );
+    assert!(tex_sf.valid_for(10, 42));
+    assert!(!tex_sf.valid_for(11, 42));
+    assert!(!tex_sf.valid_for(10, 43));
+
+    // Exact buffer entry: 1-frame TTL regardless of `tex_gen`.
+    let exact_buf = ListView::new_placed_buf(None, None, 0x1000, 256, 9, false, true, 10, 0, 16, false);
+    assert!(exact_buf.valid_for(10, 999));
+    assert!(exact_buf.valid_for(11, 999));
+    assert!(!exact_buf.valid_for(12, 999));
 }

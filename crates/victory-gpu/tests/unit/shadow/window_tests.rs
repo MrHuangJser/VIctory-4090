@@ -429,3 +429,20 @@ fn card_window_evict_policy_protects_vram_windows_from_soft_host_red_zone() {
     assert_eq!(card_window_evict_policy(MemoryZone::Yellow, 3_000, 0, true), (3_000, false));
     assert_eq!(card_window_evict_policy(MemoryZone::Red, 1_500, 1_000, true), (1_000, true));
 }
+
+#[test]
+fn bar_window_vram_fits_allows_90pct_with_reserve_on_high_vram_gpus() {
+    use super::bar_pool::bar_window_vram_fits;
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    let budget_24g = 21 * GIB;
+    // At 80.7–88% of 21 GiB (~2.5–4 GiB free), 64 MiB BAR heaps must stay allowed.
+    assert!(bar_window_vram_fits(budget_24g, 17 * GIB, 64 * MIB));
+    assert!(bar_window_vram_fits(budget_24g, 18 * GIB + 800 * MIB, 64 * MIB));
+    // Above 90% or < 1.5 GiB reserve, refuse new BAR heap creation.
+    assert!(!bar_window_vram_fits(budget_24g, 19 * GIB + 500 * MIB, 64 * MIB));
+    // Smaller (< 14 GiB) GPUs retain the conservative 80% cutoff.
+    let budget_12g = 11 * GIB;
+    assert!(bar_window_vram_fits(budget_12g, 8 * GIB, 64 * MIB));
+    assert!(!bar_window_vram_fits(budget_12g, 9 * GIB, 64 * MIB));
+}

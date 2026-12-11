@@ -49,6 +49,7 @@ fn written_pages_are_reported_to_every_asker() {
         )
         .is_none()
     );
+    title_memory_freed(p, 4 * PAGE);
     // SAFETY: our allocation.
     unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
 }
@@ -284,6 +285,7 @@ fn nothing_is_guarded_between_our_forgetting_it_and_its_unmapping() {
         assert!(!g.protected.contains(at / BLOCK) && !g.clean.contains(at / BLOCK));
     }
     assert!(!published(at, at + BLOCK));
+    title_memory_unmapping(at, BLOCK);
     // SAFETY: our view.
     unsafe { UnmapViewOfFile(view) };
     drop(changing);
@@ -408,6 +410,7 @@ fn the_rest_of_the_one_asking_has_a_number_of_its_own() {
     let last = WRITTEN_EPOCHS.get(p / PAGE + 1);
     ask_once_end();
     assert!(last > copied, "{last} is not after {copied}");
+    title_memory_freed(p, 4 * PAGE);
     // SAFETY: our allocation.
     unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
 }
@@ -442,6 +445,10 @@ fn ask_rest_falls_back_per_piece_when_touching_unwatched_neighbour() {
         "write to watched piece was not recorded"
     );
     assert!(unwatched.is_none());
+    title_memory_freed(p, 2 * PAGE);
+    if q != 0 {
+        title_memory_freed(q, 2 * PAGE);
+    }
     // SAFETY: our allocations.
     unsafe {
         if q != 0 {
@@ -485,6 +492,9 @@ fn single_pass_ask_once_caches_mixed_clustered_lone_and_unwatched_ranges() {
     assert!(asked(unwatched, unwatched + 2 * PAGE).is_none());
     ask_once_end();
     assert!(!is_kept());
+    title_memory_freed(unwatched, 2 * PAGE);
+    title_memory_freed(b, 2 * PAGE);
+    title_memory_freed(a, 4 * PAGE);
     unsafe {
         VirtualFree(unwatched as *mut _, 0, MEM_RELEASE);
         VirtualFree(b as *mut _, 0, MEM_RELEASE);
@@ -540,6 +550,8 @@ fn an_asking_begun_first_is_made_and_more_is_asked_for() {
     // An empty asking is waited for like any other.
     ask_first(&[]).wait();
     ask_once_end();
+    title_memory_freed(p, 4 * PAGE);
+    title_memory_freed(q, 4 * PAGE);
     // SAFETY: our allocations.
     unsafe {
         VirtualFree(p as *mut _, 0, MEM_RELEASE);
@@ -867,7 +879,7 @@ fn drop_views(section: usize, views: &[usize], bytes: usize) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
     for &view in views {
-        title_memory_remapped(view, bytes);
+        title_memory_unmapping(view, bytes);
         // SAFETY: a view of the section mapped by `two_views`.
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
@@ -1926,4 +1938,1169 @@ fn scoped_hot_diff_rests_only_for_diff_eligible_and_vetoes_on_non_diff_overlap()
     clear_diff_blocks(block, block + 1);
     assert!(!block_hot_diff_eligible(block));
     assert!(alias_views_non_diff_free(&[start]));
+}
+
+/// Helper: computes `(median_ns, p95_ns, iqr_ns)` from a slice of sample durations in ns.
+fn perf_screen_stats(samples: &mut [u64]) -> (u64, u64, u64) {
+    samples.sort_unstable();
+    let n = samples.len();
+    let q25 = samples[n / 4];
+    let q75 = samples[(n * 3) / 4];
+    (samples[n / 2], samples[(n * 95) / 100], q75.saturating_sub(q25))
+}
+
+/// Pre-screen 1: Multi-stripe (16 MiB = 256 × 64 KiB blocks across 4 stripes)
+/// view-memory dirty re-guarding (`guard_and_commit`), modeling PID 16440
+/// `WATCH_SUM` (`prot 11.9 ms + glock 4.1 ms`).
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_guard_multistripe_dirty() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+
+    let _serial = one_view_test();
+    REST_IN_TEST.set(std::time::Duration::ZERO);
+    const BLOCKS: usize = 256; // 16 MiB across 4 x 4 MiB stripes
+    const BYTES: usize = BLOCKS * BLOCK;
+    const WARMUP: usize = 10;
+    const SAMPLES: usize = 40;
+
+    // SAFETY: pagefile section of 16 MiB mapped read-write, unmapped below.
+    let (section, view) = unsafe {
+        let section = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            BYTES as u32,
+            std::ptr::null(),
+        );
+        assert!(!section.is_null());
+        let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BYTES);
+        assert!(!view.Value.is_null());
+        (section, view)
+    };
+    let start = view.Value as usize;
+    let end = start + BYTES;
+    // Initial guard to register as view and protect all 256 blocks.
+    assert!(guard_and_commit(start, end).is_some());
+
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for iter in 0..(WARMUP + SAMPLES) {
+        // Fault-open every block across all 4 stripes (simulating contiguous dirty buffer).
+        for b in 0..BLOCKS {
+            // SAFETY: within our 16 MiB mapped view; VEH opens each block cleanly.
+            unsafe { ((start + b * BLOCK) as *mut u8).write_volatile((iter & 0xff) as u8) };
+        }
+        let t0 = std::time::Instant::now();
+        let now = std::hint::black_box(guard_and_commit(start, end)).expect("view");
+        let ns = t0.elapsed().as_nanos() as u64;
+        if iter >= WARMUP {
+            samples.push(ns);
+        }
+        // Correctness: every block must be published, read-only, and have epoch >= now (or <= now and > 0).
+        assert!(published(start, end), "range must be published after guard_and_commit");
+        assert!(!writable(start) && !writable(end - BLOCK), "blocks must be read-only");
+        assert!(WRITTEN_EPOCHS.get(start / PAGE) != 0 && WRITTEN_EPOCHS.get(end / PAGE - 1) != 0);
+        assert!(now > 0);
+    }
+
+    let (p50, p95, iqr) = perf_screen_stats(&mut samples);
+    println!(
+        "[perf-screen] guard_multistripe_dirty (16MiB/256blk/4stripes): p50={:.1}us ({:.1}ns/blk) p95={:.1}us iqr={:.1}us",
+        p50 as f64 / 1e3,
+        p50 as f64 / BLOCKS as f64,
+        p95 as f64 / 1e3,
+        iqr as f64 / 1e3,
+    );
+
+    title_memory_unmapping(start, BYTES);
+    // SAFETY: our mapped view and section handle.
+    unsafe {
+        UnmapViewOfFile(view);
+        CloseHandle(section);
+    }
+}
+
+/// Pre-screen 2: Single-stripe aliased view re-guarding (2 MiB section mapped
+/// at two addresses registered in `crate::inplace`), modeling same-shard and
+/// cross-shard alias `VirtualProtect` + `guard_lock` overhead.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_guard_aliased_views() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+
+    let _serial = one_view_test();
+    REST_IN_TEST.set(std::time::Duration::ZERO);
+    const BLOCKS: usize = 32; // 2 MiB
+    const BYTES: usize = BLOCKS * BLOCK;
+    const WARMUP: usize = 10;
+    const SAMPLES: usize = 40;
+
+    // SAFETY: 2 MiB pagefile section mapped at two virtual addresses.
+    let (section, v1, v2) = unsafe {
+        let section = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            BYTES as u32,
+            std::ptr::null(),
+        );
+        assert!(!section.is_null());
+        let v1 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BYTES);
+        let v2 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BYTES);
+        assert!(!v1.Value.is_null() && !v2.Value.is_null());
+        (section, v1, v2)
+    };
+    let a1 = v1.Value as usize;
+    let a2 = v2.Value as usize;
+    crate::inplace::title_memory_view(a1, BYTES, section as usize, 0);
+    crate::inplace::title_memory_view(a2, BYTES, section as usize, 0);
+
+    assert!(guard_and_commit(a1, a1 + BYTES).is_some());
+    assert!(!writable(a1) && !writable(a2), "both primary and alias must be guarded");
+
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for iter in 0..(WARMUP + SAMPLES) {
+        // Write through alias `a2` (fault-opening both `a2` and invalidating `a1`),
+        // plus write through `a1` so both primary and alias need re-protecting.
+        for b in 0..BLOCKS {
+            // SAFETY: within our mapped views.
+            unsafe {
+                ((a2 + b * BLOCK) as *mut u8).write_volatile((iter & 0xff) as u8);
+                ((a1 + b * BLOCK) as *mut u8).write_volatile(((iter + 1) & 0xff) as u8);
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let now = std::hint::black_box(guard_and_commit(a1, a1 + BYTES)).expect("aliased view");
+        let ns = t0.elapsed().as_nanos() as u64;
+        if iter >= WARMUP {
+            samples.push(ns);
+        }
+        assert!(now > 0);
+        assert!(!writable(a1) && !writable(a2), "both views must be read-only after guard");
+        assert!(published(a1, a1 + BYTES), "primary must be published after covering alias");
+    }
+
+    let (p50, p95, iqr) = perf_screen_stats(&mut samples);
+    println!(
+        "[perf-screen] guard_aliased_views (2MiB/32blk, same_shard={}): p50={:.1}us ({:.1}ns/blk) p95={:.1}us iqr={:.1}us",
+        guard_shard(a1 / BLOCK) == guard_shard(a2 / BLOCK),
+        p50 as f64 / 1e3,
+        p50 as f64 / BLOCKS as f64,
+        p95 as f64 / 1e3,
+        iqr as f64 / 1e3,
+    );
+
+    title_memory_unmapping(a1, BYTES);
+    title_memory_unmapping(a2, BYTES);
+    // SAFETY: our mapped views and section handle.
+    unsafe {
+        UnmapViewOfFile(v2);
+        UnmapViewOfFile(v1);
+        CloseHandle(section);
+    }
+}
+
+/// Pre-screen 3: `published_after_tell` + `lockfree_known_epoch` + `nothing_new_with`
+/// hot path over 22,892 items/frame (95% single-page, 5% multi-page), modeling
+/// PID 16440's per-frame refresh sifting workload.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_published_and_known_hotpath() {
+    let _serial = one_view_test();
+    const ITEMS: usize = 22_892;
+    const WARMUP: usize = 10;
+    const SAMPLES: usize = 40;
+
+    let base_page = 0x10_0000usize;
+    let total_pages = 4096usize;
+    PUBLISHED.set_range(base_page, base_page + total_pages);
+    BESIDE.clear_all(base_page, base_page + total_pages);
+    advance_journal_committed(next_asking());
+    let committed = JOURNAL_COMMITTED.load(std::sync::atomic::Ordering::Acquire);
+    let copied_at: Vec<std::sync::atomic::AtomicU64> =
+        (0..total_pages).map(|_| std::sync::atomic::AtomicU64::new(committed)).collect();
+    let ahead: Vec<(usize, usize)> = vec![(base_page + total_pages, base_page + total_pages + 1024)];
+
+    let mut ranges = Vec::with_capacity(ITEMS);
+    for i in 0..ITEMS {
+        let p = base_page + ((i * 37) % (total_pages - 8));
+        let len_pages = if i % 20 == 0 { 4 } else { 1 };
+        ranges.push((p * PAGE, (p + len_pages) * PAGE));
+    }
+
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for iter in 0..(WARMUP + SAMPLES) {
+        let t0 = std::time::Instant::now();
+        let mut hits = 0usize;
+        for &(s, e) in &ranges {
+            if lockfree_known_epoch(&ahead, s, e).is_some()
+                && nothing_new_with(&ahead, s, e, base_page, &copied_at, 0)
+            {
+                hits += 1;
+            }
+        }
+        let ns = t0.elapsed().as_nanos() as u64;
+        assert_eq!(std::hint::black_box(hits), ITEMS);
+        if iter >= WARMUP {
+            samples.push(ns);
+        }
+    }
+
+    PUBLISHED.clear_all(base_page, base_page + total_pages);
+    let (p50, p95, iqr) = perf_screen_stats(&mut samples);
+    println!(
+        "[perf-screen] published_and_known_hotpath ({ITEMS} items/f): p50={:.1}us ({:.1}ns/item) p95={:.1}us iqr={:.1}us",
+        p50 as f64 / 1e3,
+        p50 as f64 / ITEMS as f64,
+        p95 as f64 / 1e3,
+        iqr as f64 / 1e3,
+    );
+}
+
+/// Pre-screen 4: `ask_once` input filtering, dedup, region-merging, and
+/// `GetWriteWatch` over 2,500 ranges (with 40% adjacent duplicates, 50%
+/// published view blocks, 10% write-watched pages).
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_ask_once_filtering() {
+    let _sub = one_submission_test();
+    const WARMUP: usize = 10;
+    const SAMPLES: usize = 40;
+
+    // SAFETY: 4 MiB write-watched allocation freed below.
+    let ww = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            64 * PAGE,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        )
+    } as usize;
+    assert_ne!(ww, 0);
+    let _ = writes(ww, ww + 64 * PAGE, false).expect("watched");
+
+    let pub_base = 0x20_0000usize;
+    PUBLISHED.set_range(pub_base, pub_base + 512);
+    BESIDE.clear_all(pub_base, pub_base + 512);
+
+    let mut ranges = Vec::with_capacity(2500);
+    for i in 0..2500 {
+        match i % 10 {
+            0..=3 => {
+                // 40% adjacent duplicates on published view blocks
+                let p = pub_base + ((i / 4) % 256);
+                ranges.push((p * PAGE, (p + 1) * PAGE));
+            }
+            4..=8 => {
+                // 50% distinct published view blocks
+                let p = pub_base + (i % 512);
+                ranges.push((p * PAGE, (p + 1) * PAGE));
+            }
+            _ => {
+                // 10% write-watched ranges covering all 64 pages
+                let p = ww / PAGE + ((i / 10) % 64);
+                ranges.push((p * PAGE, (p + 1) * PAGE));
+            }
+        }
+    }
+
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for iter in 0..(WARMUP + SAMPLES) {
+        let dirty_idx = iter % 64;
+        // SAFETY: committed write-watched page.
+        unsafe { ((ww + dirty_idx * PAGE) as *mut u8).write_volatile((iter & 0xff) as u8) };
+        let before = WRITTEN_EPOCHS.get(ww / PAGE + dirty_idx);
+        let t0 = std::time::Instant::now();
+        ask_once(std::hint::black_box(&ranges));
+        let ns = t0.elapsed().as_nanos() as u64;
+        let after = WRITTEN_EPOCHS.get(ww / PAGE + dirty_idx);
+        ask_once_end();
+        assert!(after > before, "dirty write-watched page must be recorded");
+        if iter >= WARMUP {
+            samples.push(ns);
+        }
+    }
+
+    PUBLISHED.clear_all(pub_base, pub_base + 512);
+    // SAFETY: our allocation.
+    unsafe { VirtualFree(ww as *mut _, 0, MEM_RELEASE) };
+
+    let (p50, p95, iqr) = perf_screen_stats(&mut samples);
+    println!(
+        "[perf-screen] ask_once_filtering (2500 ranges): p50={:.1}us p95={:.1}us iqr={:.1}us",
+        p50 as f64 / 1e3,
+        p95 as f64 / 1e3,
+        iqr as f64 / 1e3,
+    );
+}
+
+/// Pre-screen 5: `ahead_gap` sweep (1 MiB vs 2 MiB vs 4 MiB) on a 64 MiB
+/// `MEM_WRITE_WATCH` reservation with 22 dirty clusters spaced 1.5–3 MiB apart
+/// (modeling `24124.log` `kok=440/4.21ms` = ~22 calls/submission).
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_ahead_gap_tuning() {
+    let _sub = one_submission_test();
+    const TOTAL_PAGES: usize = 1024; // 64 MiB
+    const WARMUP: usize = 8;
+    const SAMPLES: usize = 30;
+
+    // SAFETY: 64 MiB write-watched allocation freed below.
+    let base = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            TOTAL_PAGES * PAGE,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        )
+    } as usize;
+    assert_ne!(base, 0);
+    // Clear initial write-watch bits & register watched region.
+    let _ = writes(base, base + TOTAL_PAGES * PAGE, false).expect("watched");
+
+    // 22 clusters of 2 pages each spaced ~44 pages (2.75 MiB) apart across 64 MiB.
+    let mut pieces: Vec<(usize, usize)> = Vec::new();
+    for c in 0..22 {
+        let p = base / PAGE + c * 44;
+        pieces.push((p, p + 2));
+    }
+    let regions = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner()).clone();
+
+    for gap_mb in [1usize, 2, 4] {
+        let gap_pages = (gap_mb << 20) / PAGE;
+        let mut samples = Vec::with_capacity(SAMPLES);
+        let mut call_count = 0usize;
+        for iter in 0..(WARMUP + SAMPLES) {
+            // Dirty 1 page in every cluster.
+            for &(p, _) in &pieces {
+                // SAFETY: committed write-watched memory.
+                unsafe { ((p * PAGE) as *mut u8).write_volatile((iter & 0xff) as u8) };
+            }
+            let t0 = std::time::Instant::now();
+            let mut runs = Vec::new();
+            let mut i = 0;
+            while i < pieces.len() {
+                let first = pieces[i].0;
+                let mut last = pieces[i].1;
+                let mut k = i + 1;
+                while k < pieces.len() && can_merge_ask_run(&regions, first, last, pieces[k].0, pieces[k].1, gap_pages) {
+                    last = last.max(pieces[k].1);
+                    k += 1;
+                }
+                runs.push((i, k));
+                i = k;
+            }
+            let mut asked = Vec::new();
+            let mut written = Vec::new();
+            for &(i, k) in &runs {
+                ask_run_all(&pieces[i..k], &mut asked, &mut written);
+            }
+            let ns = t0.elapsed().as_nanos() as u64;
+            call_count = runs.len();
+            assert_eq!(std::hint::black_box(written.len()), pieces.len(), "every dirty cluster must be reported");
+            if iter >= WARMUP {
+                samples.push(ns);
+            }
+        }
+        let (p50, p95, iqr) = perf_screen_stats(&mut samples);
+        println!(
+            "[perf-screen] ahead_gap={gap_mb}MiB (runs={call_count}/sub): p50={:.1}us p95={:.1}us iqr={:.1}us",
+            p50 as f64 / 1e3,
+            p95 as f64 / 1e3,
+            iqr as f64 / 1e3,
+        );
+    }
+
+    // SAFETY: our allocation.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
+/// Pre-screen 6: Guaranteed same-shard aliased view re-guarding (two 1 MiB views
+/// of a 1 MiB section placed inside the SAME 4 MiB aligned placeholder shard),
+/// directly measuring Pass-1 same-shard alias VP coalescing (3 locks -> 2 locks).
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_guard_same_shard_aliased() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER,
+        MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2, VirtualAlloc2,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let _serial = one_view_test();
+    REST_IN_TEST.set(std::time::Duration::ZERO);
+    const BLOCKS: usize = 16; // 1 MiB
+    const BYTES: usize = BLOCKS * BLOCK;
+    const SHARD_BYTES: usize = 64 * BLOCK; // 4 MiB
+    const WARMUP: usize = 10;
+    const SAMPLES: usize = 40;
+
+    // Reserve an 8 MiB placeholder so we can pick a 4 MiB-aligned shard inside it.
+    // SAFETY: fresh placeholder & 1 MiB section freed below.
+    let (ph, section, a1, a2, v1, v2) = unsafe {
+        let ph = VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            2 * SHARD_BYTES,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            std::ptr::null_mut(),
+            0,
+        ) as usize;
+        assert_ne!(ph, 0);
+        let shard_base = (ph + SHARD_BYTES - 1) & !(SHARD_BYTES - 1);
+        let a1 = shard_base;
+        let a2 = shard_base + BYTES;
+        assert_eq!(guard_shard(a1 / BLOCK), guard_shard(a2 / BLOCK), "must share shard");
+        // Split placeholder around `a1` and `a2`.
+        if a1 > ph {
+            assert_ne!(VirtualFree(ph as *mut _, a1 - ph, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+        }
+        assert_ne!(VirtualFree(a1 as *mut _, BYTES, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+        assert_ne!(VirtualFree(a2 as *mut _, BYTES, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+        let section = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            BYTES as u32,
+            std::ptr::null(),
+        );
+        assert!(!section.is_null());
+        let v1 = MapViewOfFile3(section, GetCurrentProcess(), a1 as *const _, 0, BYTES, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0);
+        let v2 = MapViewOfFile3(section, GetCurrentProcess(), a2 as *const _, 0, BYTES, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0);
+        assert_eq!(v1.Value as usize, a1);
+        assert_eq!(v2.Value as usize, a2);
+        (ph, section, a1, a2, v1, v2)
+    };
+    crate::inplace::title_memory_view(a1, BYTES, section as usize, 0);
+    crate::inplace::title_memory_view(a2, BYTES, section as usize, 0);
+
+    assert!(guard_and_commit(a1, a1 + BYTES).is_some());
+    assert!(!writable(a1) && !writable(a2));
+
+    // Honest 8-thread contended A/B: 8 workers concurrently guard 8 disjoint
+    // 2-block aliased slices inside the SAME 4 MiB guard shard (modeling 8
+    // `victory-wide` threads contending on `GUARDS[s]`).
+    const THREADS: usize = 8;
+    const SLICE_BLOCKS: usize = BLOCKS / THREADS; // 2 blocks per thread
+    const SLICE_BYTES: usize = SLICE_BLOCKS * BLOCK;
+
+    let run_8thr = || -> (u64, u64, u64) {
+        let mut samples = Vec::with_capacity(SAMPLES);
+        let barrier = std::sync::Barrier::new(THREADS + 1);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            for t in 0..THREADS {
+                let barrier = &barrier;
+                let stop = &stop;
+                sc.spawn(move || {
+                    REST_IN_TEST.set(std::time::Duration::ZERO);
+                    let lo = a1 + t * SLICE_BYTES;
+                    let hi = lo + SLICE_BYTES;
+                    loop {
+                        barrier.wait();
+                        if stop.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        let now = std::hint::black_box(guard_and_commit(lo, hi)).expect("same-shard aliased");
+                        assert!(now > 0);
+                        barrier.wait();
+                    }
+                });
+            }
+            for iter in 0..(WARMUP + SAMPLES) {
+                for b in 0..BLOCKS {
+                    // SAFETY: mapped views; VEH opens cleanly.
+                    unsafe {
+                        ((a2 + b * BLOCK) as *mut u8).write_volatile((iter & 0xff) as u8);
+                        ((a1 + b * BLOCK) as *mut u8).write_volatile(((iter + 1) & 0xff) as u8);
+                    }
+                }
+                let t0 = std::time::Instant::now();
+                barrier.wait(); // release all 8 workers concurrently
+                barrier.wait(); // wait for all 8 workers to finish
+                let ns = t0.elapsed().as_nanos() as u64;
+                assert!(!writable(a1) && !writable(a2), "both primary and same-shard alias must be read-only");
+                assert!(published(a1, a1 + BYTES), "all blocks must be published");
+                if iter >= WARMUP {
+                    samples.push(ns);
+                }
+            }
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            barrier.wait();
+        });
+        perf_screen_stats(&mut samples)
+    };
+
+    let (p50, p95, iqr) = run_8thr();
+    println!(
+        "[perf-screen] guard_same_shard_aliased (8-thr contended, 1MiB/16blk, same_shard=true): p50={:.1}us p95={:.1}us iqr={:.1}us",
+        p50 as f64 / 1e3,
+        p95 as f64 / 1e3,
+        iqr as f64 / 1e3,
+    );
+
+    title_memory_unmapping(a1, BYTES);
+    title_memory_unmapping(a2, BYTES);
+    // SAFETY: unmap views and release placeholders + section.
+    unsafe {
+        UnmapViewOfFile2(GetCurrentProcess(), v1, MEM_PRESERVE_PLACEHOLDER);
+        UnmapViewOfFile2(GetCurrentProcess(), v2, MEM_PRESERVE_PLACEHOLDER);
+        if a1 > ph {
+            VirtualFree(ph as *mut _, 0, MEM_RELEASE);
+        }
+        VirtualFree(a1 as *mut _, 0, MEM_RELEASE);
+        VirtualFree(a2 as *mut _, 0, MEM_RELEASE);
+        VirtualFree((a2 + BYTES) as *mut _, 0, MEM_RELEASE);
+        CloseHandle(section);
+    }
+}
+
+/// Pre-screen 7 (Wave 5 `#168`/`#174`): Honest 8-thread `VirtualProtect`-contended
+/// A/B comparison of:
+/// - **Candidate A**: `GetWriteWatch(0)` shared-lock probe on clean-likely runs
+///   (falling back to `GetWriteWatch(RESET)` if `count > 0`) vs unconditional
+///   `GetWriteWatch(RESET)` across 22 runs (4 dirty × 16 4KiB pages, 18 clean).
+/// - **Candidate B**: Idle-window `victory-ask` pre-drain of hot pages before
+///   `ask_first` vs cold `ask_once` resetting all 256 dirty 4KiB pages on the
+///   critical path.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave5_askw_candidates() {
+    use windows_sys::Win32::System::Memory::{GetWriteWatch, PAGE_READONLY, VirtualProtect};
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    const RUNS: usize = 22;
+    const RUN_BYTES: usize = 16 * PAGE; // 1 MiB per run (256 x 4 KiB pages)
+    const WARMUP: usize = 8;
+    const SAMPLES: usize = 30;
+
+    let _sub = one_submission_test();
+
+    // Allocate 22 independent 1 MiB write-watched runs + 8 private buffers for
+    // background `VirtualProtect` working-set lock contention.
+    let mut ww_runs: Vec<usize> = Vec::with_capacity(RUNS);
+    for _ in 0..RUNS {
+        // SAFETY: fresh write-watched allocation freed below.
+        let p = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                RUN_BYTES,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(p, 0);
+        ww_runs.push(p);
+    }
+    let mut vp_bufs: Vec<usize> = Vec::with_capacity(8);
+    for _ in 0..8 {
+        // SAFETY: fresh private allocation freed below.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        vp_bufs.push(p);
+    }
+
+    let stop_vp = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        for &vp_p in &vp_bufs {
+            let stop_vp = &stop_vp;
+            sc.spawn(move || {
+                let mut old = 0u32;
+                let mut ro = true;
+                while !stop_vp.load(std::sync::atomic::Ordering::Relaxed) {
+                    let prot = if ro { PAGE_READONLY } else { PAGE_READWRITE };
+                    // SAFETY: our private allocation, toggling RO/RW for WSL contention.
+                    unsafe { VirtualProtect(vp_p as *const _, 4 * PAGE, prot, &mut old) };
+                    ro = !ro;
+                }
+                // SAFETY: restore RW before free.
+                unsafe { VirtualProtect(vp_p as *const _, 4 * PAGE, PAGE_READWRITE, &mut old) };
+            });
+        }
+
+        // ---- Candidate A: GetWriteWatch(0) on 18 clean runs vs RESET on all 22 ----
+        let mut buf = vec![0usize; 256];
+        let mut gran = 0u32;
+        let reset_all = |buf: &mut [usize]| {
+            let mut g = 0u32;
+            for &p in &ww_runs {
+                let mut cnt = buf.len();
+                // SAFETY: valid write-watched allocation & answer buffer.
+                unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, p as *const _, RUN_BYTES, buf.as_mut_ptr().cast(), &mut cnt, &mut g) };
+            }
+        };
+        let dirty_4_runs = |iter: usize| {
+            for &r in &[0usize, 5, 11, 17] {
+                let p = ww_runs[r];
+                for k in 0..16 {
+                    // SAFETY: committed write-watched memory.
+                    unsafe { ((p + k * KERNEL_PAGE * 8) as *mut u8).write_volatile((iter & 0xff) as u8) };
+                }
+            }
+        };
+        let is_hot = |r: usize| matches!(r, 0 | 5 | 11 | 17);
+
+        let mut base_a = Vec::with_capacity(SAMPLES);
+        let mut cand_a = Vec::with_capacity(SAMPLES);
+        for iter in 0..(WARMUP + SAMPLES) {
+            reset_all(&mut buf);
+            dirty_4_runs(iter);
+            let t0 = std::time::Instant::now();
+            let mut found_base = 0usize;
+            for &p in &ww_runs {
+                let mut cnt = buf.len();
+                // SAFETY: valid write-watched range.
+                let rc = unsafe {
+                    GetWriteWatch(WRITE_WATCH_FLAG_RESET, p as *const _, RUN_BYTES, buf.as_mut_ptr().cast(), &mut cnt, &mut gran)
+                };
+                assert_eq!(rc, 0);
+                found_base += cnt;
+            }
+            let ns_base = t0.elapsed().as_nanos() as u64;
+            assert_eq!(std::hint::black_box(found_base), 64);
+
+            dirty_4_runs(iter + 1);
+            let t1 = std::time::Instant::now();
+            let mut found_cand = 0usize;
+            for (r, &p) in ww_runs.iter().enumerate() {
+                if is_hot(r) {
+                    let mut cnt = buf.len();
+                    // SAFETY: valid write-watched range.
+                    let rc = unsafe {
+                        GetWriteWatch(WRITE_WATCH_FLAG_RESET, p as *const _, RUN_BYTES, buf.as_mut_ptr().cast(), &mut cnt, &mut gran)
+                    };
+                    assert_eq!(rc, 0);
+                    found_cand += cnt;
+                } else {
+                    let mut cnt = buf.len();
+                    // SAFETY: shared-lock probe without RESET.
+                    let rc = unsafe { GetWriteWatch(0, p as *const _, RUN_BYTES, buf.as_mut_ptr().cast(), &mut cnt, &mut gran) };
+                    assert_eq!(rc, 0);
+                    if cnt > 0 {
+                        let mut cnt2 = buf.len();
+                        // SAFETY: atomic read+reset fallback if dirty.
+                        let rc2 = unsafe {
+                            GetWriteWatch(WRITE_WATCH_FLAG_RESET, p as *const _, RUN_BYTES, buf.as_mut_ptr().cast(), &mut cnt2, &mut gran)
+                        };
+                        assert_eq!(rc2, 0);
+                        found_cand += cnt2;
+                    }
+                }
+            }
+            let ns_cand = t1.elapsed().as_nanos() as u64;
+            assert_eq!(std::hint::black_box(found_cand), 64);
+
+            if iter >= WARMUP {
+                base_a.push(ns_base);
+                cand_a.push(ns_cand);
+            }
+        }
+        let (ba_p50, ba_p95, ba_iqr) = perf_screen_stats(&mut base_a);
+        let (ca_p50, ca_p95, ca_iqr) = perf_screen_stats(&mut cand_a);
+        let delta_a = (1.0 - (ca_p50 as f64 / ba_p50 as f64)) * 100.0;
+        println!(
+            "[perf-screen] Candidate A (GetWriteWatch(0) on 18 clean runs, 8-thr VP contended):\n  baseline(RESET all 22): p50={:.1}us p95={:.1}us iqr={:.1}us\n  cand_A  (0 on 18 cln) : p50={:.1}us p95={:.1}us iqr={:.1}us | delta={:+.1}%",
+            ba_p50 as f64 / 1e3, ba_p95 as f64 / 1e3, ba_iqr as f64 / 1e3,
+            ca_p50 as f64 / 1e3, ca_p95 as f64 / 1e3, ca_iqr as f64 / 1e3,
+            delta_a,
+        );
+
+        // ---- Candidate B: Idle-window pre-drain of 256 dirty 4KiB pages before ask_once ----
+        let hot_p = ww_runs[0];
+        let mut base_b = Vec::with_capacity(SAMPLES);
+        let mut cand_b = Vec::with_capacity(SAMPLES);
+        for iter in 0..(WARMUP + SAMPLES) {
+            // Dirty all 256 4 KiB pages (1 MiB) before ask_once (cold critical path).
+            for k in 0..256 {
+                // SAFETY: committed write-watched memory.
+                unsafe { ((hot_p + k * KERNEL_PAGE) as *mut u8).write_volatile((iter & 0xff) as u8) };
+            }
+            let t0 = std::time::Instant::now();
+            let mut cnt = buf.len();
+            // SAFETY: valid write-watched range.
+            let rc = unsafe {
+                GetWriteWatch(WRITE_WATCH_FLAG_RESET, hot_p as *const _, RUN_BYTES, buf.as_mut_ptr().cast(), &mut cnt, &mut gran)
+            };
+            let ns_base = t0.elapsed().as_nanos() as u64;
+            assert_eq!(rc, 0);
+            assert_eq!(std::hint::black_box(cnt), 256);
+
+            // Candidate B: 240 pages written & pre-drained during idle window,
+            // 16 late pages written right before ask_once!
+            for k in 0..240 {
+                // SAFETY: committed write-watched memory.
+                unsafe { ((hot_p + k * KERNEL_PAGE) as *mut u8).write_volatile(((iter + 1) & 0xff) as u8) };
+            }
+            let mut pre_cnt = buf.len();
+            // SAFETY: idle-window pre-drain on victory-ask.
+            let rc_pre = unsafe {
+                GetWriteWatch(WRITE_WATCH_FLAG_RESET, hot_p as *const _, RUN_BYTES, buf.as_mut_ptr().cast(), &mut pre_cnt, &mut gran)
+            };
+            assert_eq!(rc_pre, 0);
+            assert_eq!(pre_cnt, 240);
+            for k in 240..256 {
+                // SAFETY: late writes after pre-drain.
+                unsafe { ((hot_p + k * KERNEL_PAGE) as *mut u8).write_volatile(((iter + 2) & 0xff) as u8) };
+            }
+            let t1 = std::time::Instant::now();
+            let mut late_cnt = buf.len();
+            // SAFETY: critical-path ask_once sees only the 16 late pages.
+            let rc_late = unsafe {
+                GetWriteWatch(WRITE_WATCH_FLAG_RESET, hot_p as *const _, RUN_BYTES, buf.as_mut_ptr().cast(), &mut late_cnt, &mut gran)
+            };
+            let ns_cand = t1.elapsed().as_nanos() as u64;
+            assert_eq!(rc_late, 0);
+            assert_eq!(std::hint::black_box(pre_cnt + late_cnt), 256);
+
+            if iter >= WARMUP {
+                base_b.push(ns_base);
+                cand_b.push(ns_cand);
+            }
+        }
+        let (bb_p50, bb_p95, bb_iqr) = perf_screen_stats(&mut base_b);
+        let (cb_p50, cb_p95, cb_iqr) = perf_screen_stats(&mut cand_b);
+        let delta_b = (1.0 - (cb_p50 as f64 / bb_p50 as f64)) * 100.0;
+        println!(
+            "[perf-screen] Candidate B (idle-window pre-drain of 240/256 dirty pages, 8-thr VP contended):\n  baseline(cold 256p): p50={:.1}us p95={:.1}us iqr={:.1}us\n  cand_B  (late  16p): p50={:.1}us p95={:.1}us iqr={:.1}us | delta={:+.1}%",
+            bb_p50 as f64 / 1e3, bb_p95 as f64 / 1e3, bb_iqr as f64 / 1e3,
+            cb_p50 as f64 / 1e3, cb_p95 as f64 / 1e3, cb_iqr as f64 / 1e3,
+            delta_b,
+        );
+
+        stop_vp.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+
+    for p in ww_runs {
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+    for p in vp_bufs {
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+/// Pre-screen 8 (Wave 6 `#216`): Honest 8-thread `victory-wide` A/B comparing
+/// 32 uncoalesced concurrent `guard_and_commit` calls (modeling `24124.log`
+/// `577` guard calls/f = ~29/submission across 8 threads) vs 1 sorted/coalesced
+/// `guard_and_commit` pass over the merged contiguous view spans + 8-thread
+/// lock-free `published()` hits.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave6_coalesced_guard_batch() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+
+    let _serial = one_view_test();
+    REST_IN_TEST.set(std::time::Duration::ZERO);
+    // 4 view heaps of 8 MiB each (128 blocks/heap, 512 blocks = 32 MiB total),
+    // sliced into 32 shadows (16 blocks = 1 MiB each) processed by 8 threads.
+    const HEAPS: usize = 4;
+    const HEAP_BLOCKS: usize = 128;
+    const HEAP_BYTES: usize = HEAP_BLOCKS * BLOCK;
+    const SHADOWS_PER_HEAP: usize = 8;
+    const SHADOW_BYTES: usize = HEAP_BYTES / SHADOWS_PER_HEAP;
+    const THREADS: usize = 8;
+    const WARMUP: usize = 8;
+    const SAMPLES: usize = 30;
+
+    let mut sections = Vec::with_capacity(HEAPS);
+    let mut views = Vec::with_capacity(HEAPS);
+    let mut bases = Vec::with_capacity(HEAPS);
+    for _ in 0..HEAPS {
+        // SAFETY: 8 MiB pagefile section mapped read-write, freed below.
+        let (sec, view) = unsafe {
+            let sec = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                HEAP_BYTES as u32,
+                std::ptr::null(),
+            );
+            assert!(!sec.is_null());
+            let view = MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, HEAP_BYTES);
+            assert!(!view.Value.is_null());
+            (sec, view)
+        };
+        let base = view.Value as usize;
+        assert!(guard_and_commit(base, base + HEAP_BYTES).is_some());
+        sections.push(sec);
+        views.push(view);
+        bases.push(base);
+    }
+
+    let mut shadow_ranges: Vec<(usize, usize)> = Vec::with_capacity(HEAPS * SHADOWS_PER_HEAP);
+    for &b in &bases {
+        for s in 0..SHADOWS_PER_HEAP {
+            shadow_ranges.push((b + s * SHADOW_BYTES, b + (s + 1) * SHADOW_BYTES));
+        }
+    }
+
+    let dirty_all = |iter: usize| {
+        for &b in &bases {
+            for blk in 0..HEAP_BLOCKS {
+                // SAFETY: within our 8 MiB mapped view; VEH opens cleanly.
+                unsafe { ((b + blk * BLOCK) as *mut u8).write_volatile((iter & 0xff) as u8) };
+            }
+        }
+    };
+
+    // Baseline: 8 threads concurrently call `guard_and_commit` on 32 separate 1 MiB shadows.
+    let mut base_samples = Vec::with_capacity(SAMPLES);
+    let barrier = std::sync::Barrier::new(THREADS + 1);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mode = std::sync::atomic::AtomicUsize::new(0); // 0 = baseline, 1 = coalesced-hit
+    let mut cand_samples = Vec::with_capacity(SAMPLES);
+    let mut par_samples = Vec::with_capacity(SAMPLES);
+
+    std::thread::scope(|sc| {
+        for t in 0..THREADS {
+            let barrier = &barrier;
+            let stop = &stop;
+            let mode = &mode;
+            let shadow_ranges = &shadow_ranges;
+            let bases_ref = bases.as_slice();
+            sc.spawn(move || {
+                REST_IN_TEST.set(std::time::Duration::ZERO);
+                let chunk = shadow_ranges.len() / THREADS;
+                let my_ranges = &shadow_ranges[t * chunk..(t + 1) * chunk];
+                loop {
+                    barrier.wait();
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    if mode.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        for &(lo, hi) in my_ranges {
+                            let now = std::hint::black_box(guard_and_commit(lo, hi)).expect("view");
+                            assert!(now > 0);
+                        }
+                    } else if mode.load(std::sync::atomic::Ordering::Acquire) == 1 {
+                        for &(lo, hi) in my_ranges {
+                            assert!(std::hint::black_box(published(lo, hi)), "pre-guarded span must be published");
+                        }
+                    } else if t < HEAPS {
+                        let b = bases_ref[t];
+                        let now = std::hint::black_box(guard_and_commit(b, b + HEAP_BYTES)).expect("parallel merged view");
+                        assert!(now > 0);
+                    }
+                    barrier.wait();
+                }
+            });
+        }
+
+        // Baseline iterations
+        mode.store(0, std::sync::atomic::Ordering::Release);
+        for iter in 0..(WARMUP + SAMPLES) {
+            dirty_all(iter);
+            let t0 = std::time::Instant::now();
+            barrier.wait();
+            barrier.wait();
+            let ns = t0.elapsed().as_nanos() as u64;
+            for &b in &bases {
+                assert!(!writable(b) && published(b, b + HEAP_BYTES));
+            }
+            if iter >= WARMUP {
+                base_samples.push(ns);
+            }
+        }
+
+        // Candidate: sort + merge contiguous dirty view spans, guard each merged span ONCE,
+        // then 8 threads hit `published() == true` lock-free.
+        mode.store(1, std::sync::atomic::Ordering::Release);
+        let mut merged_spans: Vec<(usize, usize)> = Vec::with_capacity(32);
+        for iter in 0..(WARMUP + SAMPLES) {
+            dirty_all(iter + 100);
+            let t0 = std::time::Instant::now();
+            merged_spans.clear();
+            for &(lo, hi) in &shadow_ranges {
+                if !published_after_tell(lo, hi) {
+                    merged_spans.push((lo / BLOCK, hi.div_ceil(BLOCK)));
+                }
+            }
+            merged_spans.sort_unstable();
+            let mut m = 0usize;
+            for r in 0..merged_spans.len() {
+                let (a, b) = merged_spans[r];
+                if m > 0 && a <= merged_spans[m - 1].1 {
+                    merged_spans[m - 1].1 = merged_spans[m - 1].1.max(b);
+                } else {
+                    merged_spans[m] = (a, b);
+                    m += 1;
+                }
+            }
+            merged_spans.truncate(m);
+            for &(a, b) in &merged_spans {
+                let now = std::hint::black_box(guard_and_commit(a * BLOCK, b * BLOCK)).expect("merged view");
+                assert!(now > 0);
+            }
+            barrier.wait();
+            barrier.wait();
+            let ns = t0.elapsed().as_nanos() as u64;
+            for &b in &bases {
+                assert!(!writable(b) && published(b, b + HEAP_BYTES));
+            }
+            if iter >= WARMUP {
+                cand_samples.push(ns);
+            }
+        }
+
+        // Candidate 2: parallel coalesced (4 threads guarding 4 merged 8 MiB heaps concurrently)
+        mode.store(2, std::sync::atomic::Ordering::Release);
+        for iter in 0..(WARMUP + SAMPLES) {
+            dirty_all(iter + 200);
+            let t0 = std::time::Instant::now();
+            barrier.wait();
+            barrier.wait();
+            let ns = t0.elapsed().as_nanos() as u64;
+            for &b in &bases {
+                assert!(!writable(b) && published(b, b + HEAP_BYTES));
+            }
+            if iter >= WARMUP {
+                par_samples.push(ns);
+            }
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        barrier.wait();
+    });
+
+    let (bp50, bp95, biqr) = perf_screen_stats(&mut base_samples);
+    let (cp50, cp95, ciqr) = perf_screen_stats(&mut cand_samples);
+    let (pp50, pp95, piqr) = perf_screen_stats(&mut par_samples);
+    let delta_ser = (1.0 - (cp50 as f64 / bp50 as f64)) * 100.0;
+    let delta_par = (1.0 - (pp50 as f64 / bp50 as f64)) * 100.0;
+    println!(
+        "[perf-screen] wave6_coalesced_guard_batch (32x1MiB dirty shadows across 4x8MiB heaps, 8-thr):\n  baseline (8-thr 32 guards): p50={:.1}us p95={:.1}us iqr={:.1}us\n  serial   (1-thr  4 guards): p50={:.1}us p95={:.1}us iqr={:.1}us | delta={:+.1}% ({:.2}x)\n  parallel (4-thr  4 guards): p50={:.1}us p95={:.1}us iqr={:.1}us | delta={:+.1}% ({:.2}x)",
+        bp50 as f64 / 1e3, bp95 as f64 / 1e3, biqr as f64 / 1e3,
+        cp50 as f64 / 1e3, cp95 as f64 / 1e3, ciqr as f64 / 1e3,
+        delta_ser, bp50 as f64 / cp50.max(1) as f64,
+        pp50 as f64 / 1e3, pp95 as f64 / 1e3, piqr as f64 / 1e3,
+        delta_par, bp50 as f64 / pp50.max(1) as f64,
+    );
+
+    for i in 0..HEAPS {
+        title_memory_unmapping(bases[i], HEAP_BYTES);
+        // SAFETY: our views and section handles.
+        unsafe {
+            UnmapViewOfFile(views[i]);
+            CloseHandle(sections[i]);
+        }
+    }
+}
+
+#[test]
+fn guard_ahead_ranges_coalesces_touching_views_and_preserves_dirty_epochs() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+
+    let _serial = one_view_test();
+    REST_IN_TEST.set(std::time::Duration::ZERO);
+    const BYTES: usize = 8 * BLOCK;
+    // SAFETY: 8-block mapped view freed below.
+    let (sec, view) = unsafe {
+        let sec = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, BYTES as u32, std::ptr::null());
+        assert!(!sec.is_null());
+        let view = MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, BYTES);
+        assert!(!view.Value.is_null());
+        (sec, view)
+    };
+    let base = view.Value as usize;
+    let init_now = guard_and_commit(base, base + BYTES).expect("initial view guard");
+    // Dirty blocks 0..4 and 4..8 across 4 touching 2-block shadows.
+    for b in 0..8 {
+        // SAFETY: within our mapped view; VEH opens cleanly.
+        unsafe { ((base + b * BLOCK) as *mut u8).write_volatile(b as u8 + 1) };
+    }
+    let ranges = [
+        (base + 4 * BLOCK, base + 6 * BLOCK),
+        (base, base + 2 * BLOCK),
+        (base + 6 * BLOCK, base + 8 * BLOCK),
+        (base + 2 * BLOCK, base + 4 * BLOCK),
+    ];
+    let merged_runs = guard_ahead_ranges(&ranges);
+    assert_eq!(merged_runs, 1, "4 touching 2-block shadows must coalesce into 1 merged guard run");
+    assert!(published(base, base + BYTES));
+    for b in 0..8 {
+        assert!(!writable(base + b * BLOCK));
+        assert!(WRITTEN_EPOCHS.get(base / PAGE + b) > init_now, "every dirty block must record a newer epoch");
+    }
+    // Second call with already-published ranges must do 0 work.
+    assert_eq!(guard_ahead_ranges(&ranges), 0);
+
+    title_memory_unmapping(base, BYTES);
+    // SAFETY: our view and section handle.
+    unsafe {
+        UnmapViewOfFile(view);
+        CloseHandle(sec);
+    }
+}
+
+#[test]
+fn clean_shard_epoch_invalidates_on_fault_or_journal_write() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+
+    let _serial = one_view_test();
+    REST_IN_TEST.set(std::time::Duration::ZERO);
+    const BYTES: usize = 2 * BLOCK;
+    // SAFETY: 2-block mapped view freed below.
+    let (sec, view) = unsafe {
+        let sec = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, BYTES as u32, std::ptr::null());
+        assert!(!sec.is_null());
+        let view = MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, BYTES);
+        assert!(!view.Value.is_null());
+        (sec, view)
+    };
+    let base = view.Value as usize;
+    assert!(guard_and_commit(base, base + BYTES).is_some());
+    let (shard, epoch1) = clean_shard_epoch(base, base + BLOCK).expect("single-shard published view");
+    assert!(shard_epoch_unchanged(shard, epoch1));
+
+    // A CPU write faults, clears PUBLISHED, and MUST bump SHARD_EPOCH[shard].
+    // SAFETY: within our mapped view; VEH opens cleanly.
+    unsafe { (base as *mut u8).write_volatile(0x5a) };
+    assert!(!shard_epoch_unchanged(shard, epoch1), "CPU fault must invalidate cached shard epoch");
+    assert!(clean_shard_epoch(base, base + BLOCK).is_none(), "un-published block must return None");
+
+    // Re-guarding restores published state with a strictly newer epoch.
+    assert!(guard_and_commit(base, base + BYTES).is_some());
+    let (shard2, epoch2) = clean_shard_epoch(base, base + BLOCK).expect("re-published view");
+    assert_eq!(shard2, shard);
+    assert!(epoch2 > epoch1);
+    assert!(shard_epoch_unchanged(shard2, epoch2));
+
+    // A journal landing (`note_global_page`) without clearing PUBLISHED also bumps SHARD_EPOCH.
+    let noted = next_asking();
+    note_global_page(base / PAGE, WHOLE, noted);
+    assert!(!shard_epoch_unchanged(shard2, epoch2), "journal write must invalidate cached shard epoch");
+
+    title_memory_unmapping(base, BYTES);
+    // SAFETY: our view and section handle.
+    unsafe {
+        UnmapViewOfFile(view);
+        CloseHandle(sec);
+    }
+}
+
+/// Pre-screen 9 (Wave 9 C1b `#301`): Honest `--release` A/B modeling
+/// `batch.ranges` concatenated list-by-list (`[A, B, C, A, B, C, ...]` across
+/// ~180 lists = 3,000 spans -> 120 unique spans: 100 published/view, 20 watched)
+/// comparing old filter-first (3,000 × 4 `SeqCst` probes) vs Wave 9 C1b
+/// sort+dedup-first (120 × 4 `SeqCst` probes).
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave9_ask_once_dedup_first() {
+    let _sub = one_submission_test();
+    const UNIQUE: usize = 120;
+    const LISTS: usize = 25; // 25 * 120 = 3,000 interleaved duplicate spans
+    const WARMUP: usize = 10;
+    const SAMPLES: usize = 40;
+
+    let pub_base = 0x30_0000usize;
+    let view_base = 0x31_0000usize;
+    let ww_base = 0x32_0000usize;
+    PUBLISHED.set_range(pub_base, pub_base + 80);
+    BESIDE.clear_all(pub_base, pub_base + 80);
+    VIEW_BLOCKS.set_range(view_base, view_base + 20);
+
+    // Build interleaved list-by-list `ranges` (`[0..120, 0..120, ...]`) so
+    // adjacent `prev_span` dedup catches 0% of duplicates (exact live pattern).
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(LISTS * UNIQUE);
+    for _ in 0..LISTS {
+        for i in 0..80 {
+            let p = pub_base + i;
+            ranges.push((p * PAGE, (p + 1) * PAGE));
+        }
+        for i in 0..20 {
+            let p = view_base + i;
+            ranges.push((p * PAGE, (p + 1) * PAGE));
+        }
+        for i in 0..20 {
+            let p = ww_base + i;
+            ranges.push((p * PAGE, (p + 1) * PAGE));
+        }
+    }
+
+    let mut base_samples = Vec::with_capacity(SAMPLES);
+    let mut opt_samples = Vec::with_capacity(SAMPLES);
+    let mut scratch_base: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    let mut scratch_opt: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+
+    for iter in 0..(WARMUP + SAMPLES) {
+        // Baseline: filter-first (old `ask_once` loop) then sort+dedup.
+        let t0 = std::time::Instant::now();
+        scratch_base.clear();
+        let mut prev = (usize::MAX, 0usize);
+        for &(start, end) in std::hint::black_box(&ranges) {
+            if start >= end {
+                continue;
+            }
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if (first, last) == prev {
+                continue;
+            }
+            prev = (first, last);
+            if published_after_tell(start, end) {
+                continue;
+            }
+            if PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last) {
+                continue;
+            }
+            scratch_base.push((first, last));
+        }
+        scratch_base.sort_unstable();
+        scratch_base.dedup();
+        let ns_base = t0.elapsed().as_nanos() as u64;
+
+        // Candidate C1b: sort+dedup FIRST, then filter only the 120 unique spans.
+        let t1 = std::time::Instant::now();
+        scratch_opt.clear();
+        let mut prev2 = (usize::MAX, 0usize);
+        for &(start, end) in std::hint::black_box(&ranges) {
+            if start >= end {
+                continue;
+            }
+            let span = (start / PAGE, end.div_ceil(PAGE));
+            if span != prev2 {
+                prev2 = span;
+                scratch_opt.push(span);
+            }
+        }
+        scratch_opt.sort_unstable();
+        scratch_opt.dedup();
+        scratch_opt.retain(|&(first, last)| {
+            !published_pages_after_tell(first, last)
+                && !PROTECTED.any(first, last)
+                && !VIEW_BLOCKS.any(first, last)
+        });
+        let ns_opt = t1.elapsed().as_nanos() as u64;
+
+        assert_eq!(scratch_base, scratch_opt, "sort+dedup-first must produce bit-exact pieces");
+        assert_eq!(std::hint::black_box(scratch_opt.len()), 20);
+
+        if iter >= WARMUP {
+            base_samples.push(ns_base);
+            opt_samples.push(ns_opt);
+        }
+    }
+
+    PUBLISHED.clear_all(pub_base, pub_base + 80);
+    VIEW_BLOCKS.clear_all(view_base, view_base + 20);
+
+    let (bp50, bp95, biqr) = perf_screen_stats(&mut base_samples);
+    let (op50, op95, oiqr) = perf_screen_stats(&mut opt_samples);
+    let delta = (1.0 - (op50 as f64 / bp50 as f64)) * 100.0;
+    println!(
+        "[perf-screen] wave9_ask_once_dedup_first (3000 interleaved ranges -> 120 unique -> 20 watched):\n  baseline(filter-first): p50={:.1}us p95={:.1}us iqr={:.1}us\n  cand_C1b(dedup-first) : p50={:.1}us p95={:.1}us iqr={:.1}us | delta={:+.1}% ({:.2}x)",
+        bp50 as f64 / 1e3, bp95 as f64 / 1e3, biqr as f64 / 1e3,
+        op50 as f64 / 1e3, op95 as f64 / 1e3, oiqr as f64 / 1e3,
+        delta, bp50 as f64 / op50.max(1) as f64,
+    );
 }

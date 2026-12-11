@@ -30,3 +30,23 @@ fn card_compare_hlsl_variants_compile_cleanly() {
         }
     }
 }
+
+#[test]
+fn multi_sm6_gates_collapse_single_shadow_multi_span_and_multi_run_work() {
+    assert_eq!(CARD_MULTI_SLOTS, 12);
+    // Multi-group or single-group multi-span check routes to MULTI_SM6.
+    assert!(should_use_multi_check(true, true, 2, 2, 4));
+    assert!(should_use_multi_check(true, true, 1, 2, 4));
+    assert!(!should_use_multi_check(true, true, 1, 1, 4));
+    assert!(!should_use_multi_check(true, true, 2, 2, 0));
+    assert!(!should_use_multi_check(false, true, 2, 2, 4));
+    assert!(!should_use_multi_check(true, false, 2, 2, 4));
+
+    // Multi-shadow or single-shadow multi-run sync routes to MULTI_SM6.
+    assert!(should_use_multi_sync(true, true, 2, 2, 8));
+    assert!(should_use_multi_sync(true, true, 1, 2, 8));
+    assert!(!should_use_multi_sync(true, true, 1, 1, 8));
+    assert!(!should_use_multi_sync(true, true, 1, 2, 0));
+    assert!(!should_use_multi_sync(false, true, 1, 2, 8));
+    assert!(!should_use_multi_sync(true, false, 1, 2, 8));
+}

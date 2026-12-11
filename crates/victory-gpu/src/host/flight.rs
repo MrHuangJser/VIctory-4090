@@ -1154,6 +1154,14 @@ pub(super) fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoItera
     *ranges = out;
 }
 
+/// Lock-free count of host GPU flights currently in flight (submitted but not
+/// yet landed). Used by `queue::behind` to guard short coalescing waits so the
+/// GPU queue never starves.
+#[inline]
+pub(crate) fn flights_in_air() -> u64 {
+    STARTED.load(Ordering::Relaxed).saturating_sub(FINISHED.load(Ordering::Relaxed))
+}
+
 /// Whether anything is in the air.
 pub(super) fn flying() -> bool {
     if !late() {
@@ -1479,11 +1487,11 @@ pub(super) fn stale_of_with(
             });
             return spans;
         }
-        // Only truly giant spans (`>= 32 MiB`) keep serial inner page-level
-        // parallelism across all `victory-under` threads; smaller shadows run
-        // concurrently via `land::each_under` so a `merging` lock wait on one
-        // shadow overlaps with merging the remaining shadows instead of stalling.
-        const BIG_SPAN: usize = 32 << 20;
+        // Spans `>= 4 MiB` keep inner page-level parallelism across all
+        // `victory-under` threads so 4–31 MiB shadows with 50–150 dirty pages
+        // fan out evenly instead of straggling on one thread; smaller shadows
+        // run concurrently (largest first) via `land::each_under`.
+        const BIG_SPAN: usize = 4 << 20;
         let left = std::sync::atomic::AtomicI64::new(runs_left);
         let mut keep = vec![false; spans.len()];
         let mut small: Vec<usize> = Vec::new();
@@ -1499,6 +1507,7 @@ pub(super) fn stale_of_with(
             let (ref shadow, from, to) = spans[i];
             keep[i] = shadow.merge_under_writes_shared(ahead, from, to - from, &left, true);
         } else if small.len() > 1 {
+            small.sort_unstable_by_key(|&i| std::cmp::Reverse(spans[i].2.saturating_sub(spans[i].1)));
             let flags: Vec<std::sync::atomic::AtomicBool> =
                 (0..small.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
             crate::land::each_under(small.len(), &|j| {

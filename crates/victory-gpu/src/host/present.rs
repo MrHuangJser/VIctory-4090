@@ -109,6 +109,7 @@ pub(super) fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
 /// The frame rate the meter last counted, in tenths of a frame a second (0: none yet): for the
 /// line at the top of the picture (`menu.rs`).
 pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) static LAST_DXGI_PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Logs how even the frames since the last line were: the median, the 95th
 /// and 99th percentile and the longest interval between presents, and how
@@ -140,6 +141,7 @@ pub(super) fn frame_times_line(intervals: &mut Vec<f32>) -> Option<(usize, f32, 
 
 pub(super) struct Meter {
     pub(super) frame_log: Option<frame_log::FrameLog>,
+    pub(super) frame_view_csv: Option<frame_log::FrameViewCsv>,
     pub(super) since: std::time::Instant,
     pub(super) frames: u32,
     #[cfg(feature = "diagnostics")]
@@ -232,6 +234,7 @@ impl Meter {
         let drawn = crate::draw::drawn();
         Meter {
             frame_log: frame_log::FrameLog::open(now, drawn),
+            frame_view_csv: frame_log::FrameViewCsv::open(now),
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
@@ -311,6 +314,12 @@ impl Meter {
             tracing::warn!(%error, "stopped writing frame CSV");
             self.frame_log = None;
         }
+        if let Some(csv) = &mut self.frame_view_csv
+            && let Err(error) = csv.present(now)
+        {
+            tracing::warn!(%error, "stopped writing VICTORY_FRAME_CSV");
+            self.frame_view_csv = None;
+        }
         let elapsed_frame = now - self.last;
         let interval = self.seen_present.then_some(elapsed_frame);
         self.seen_present = true;
@@ -381,6 +390,18 @@ impl Meter {
         let card_gpu_ms = crate::cardmeter::line(frames);
         crate::shadow::back_line(frames);
         let (cpu_submit_ms, refreshes_ms, card_copies_ms) = submit_split_line(frames);
+        if let Some(csv) = &mut self.frame_view_csv {
+            let vram_used_mb = host()
+                .and_then(|h| h.video_memory())
+                .map_or(0, |[_, used, ..]| used >> 20);
+            let (_, commit_bytes) = hud::process_memory();
+            csv.update_telemetry(
+                card_gpu_ms.unwrap_or(gpu),
+                cpu_submit_ms,
+                vram_used_mb,
+                commit_bytes >> 20,
+            );
+        }
         let xfer_up_ms = refreshes_ms + card_copies_ms;
         if let Some((n, p50, p95, p99, max)) = ft {
             let eff_gpu_ms = card_gpu_ms.unwrap_or(gpu);
@@ -1374,7 +1395,11 @@ impl Host {
             let called = crate::streamline::present_called(&presenting);
             #[cfg(feature = "diagnostics")]
             wbi::check_sync_point(&self.device, &self.queue, "before_present", None);
+            let t_dxgi = crate::watch::prof_refresh().then(Instant::now);
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            if let Some(t) = t_dxgi {
+                LAST_DXGI_PRESENT_US.store(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             wbi::check_sync_point(&self.device, &self.queue, "after_present", None);
             let mut retry = None;
@@ -1398,6 +1423,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let black = probe.is_some_and(|b| crate::capture::black(&b));
             crate::sampled::wake_pending();
+            crate::draw::predrain_async_heap_textures();
             #[cfg(feature = "diagnostics")]
             return Some(black);
             #[cfg(not(feature = "diagnostics"))]

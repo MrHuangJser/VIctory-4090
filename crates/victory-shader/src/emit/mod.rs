@@ -576,7 +576,9 @@ pub mod fast_float {
     /// clamping negative inputs to `0.0` would produce `±Inf` instead of `NaN`.)
     pub const SAFE_DOMAIN: u32 = 256;
     /// Spotless production default (`188` = `0xbc`): omits `BINOP_SAFE`,
-    /// `BINOP_FAST`, and `FMAD` to prevent NVIDIA `FFMA` NaN contractions.
+    /// `BINOP_FAST`, and `FMAD` to prevent NVIDIA `FFMA` NaN contractions
+    /// (verified via Wave 4 visual bisection: `0x1fc` caused flashing black
+    /// NaN spots on character skin via unclamped `v_rsq`/`v_log` inputs).
     pub const DEFAULT_PROD: u32 = LEGACY_SAFE | LEGACY_ALL | MINMAX_MED3 | F16_RTZ | RCP_ARCP;
     pub const ALL: u32 = 511;
 }

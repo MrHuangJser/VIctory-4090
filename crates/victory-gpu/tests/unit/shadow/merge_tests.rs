@@ -262,3 +262,668 @@ fn changed_runs_are_exactly_the_bytes_that_differ() {
     }
     assert!(changed_runs(&[], &[]).is_empty());
 }
+
+#[test]
+fn word_runs_and_update_into_matches_and_never_bridges_gaps() {
+    use super::{Shadow, word_runs, word_runs_and_update_into};
+
+    // Single unchanged dword between two dirty dwords MUST remain two separate
+    // runs (never bridge gaps — GPU shaders may concurrently write the middle dword).
+    let was = vec![0x11u8; 512];
+    let mut title = was.clone();
+    title[64..68].fill(0xAA);
+    title[72..76].fill(0xBB);
+    let mut held = was.clone();
+    let mut out = Vec::new();
+    word_runs_and_update_into(0x1000, &title, &mut held, 0x100, &mut out);
+    assert_eq!(out, vec![(0x100 + 64, 4), (0x100 + 72, 4)]);
+    assert_eq!(held, title);
+
+    // Multi-sub-span accumulation with all-differ 256 B (`u64::MAX` fast path)
+    // and scattered tail, matching `word_runs` + offset shift bit-for-bit.
+    let mut held_a = vec![0x22u8; 2048];
+    let mut title_a = held_a.clone();
+    title_a[0..512].fill(0xCC);
+    title_a[1024..1028].fill(0xDD);
+    title_a[1536..1552].fill(0xEE);
+    let mut out_into = Vec::new();
+    for &(off, len) in &[(0usize, 512usize), (1024, 256), (1536, 256)] {
+        let exp = word_runs(0x2000 + off, &title_a[off..off + len], &held_a[off..off + len]);
+        let before = out_into.len();
+        word_runs_and_update_into(
+            0x2000 + off,
+            &title_a[off..off + len],
+            &mut held_a[off..off + len],
+            off,
+            &mut out_into,
+        );
+        let got: Vec<(usize, usize)> = out_into[before..].iter().map(|&(r, m)| (r - off, m)).collect();
+        assert_eq!(got, exp);
+        assert_eq!(&held_a[off..off + len], &title_a[off..off + len]);
+    }
+
+    // `ranged_lockfree` returns 0 immediately when `ranged_seq == 0`.
+    let shadow = Shadow::unbacked(0x3000_0000, std::ptr::null_mut(), 65536, false);
+    assert_eq!(shadow.ranged_lockfree(0x3000_0000, 0x3000_1000), 0);
+}
+
+/// Wave 1 pre-screen (`#[ignore = "perf-screen"]`): models PID 16440
+/// `under_flights` workload (177 dirty 64 KiB pages, 4 dirty 4 KiB sub-spans
+/// per page = 708 sub-spans with ~163 scattered 4–16 B runs/page = ~28,851
+/// runs/frame) comparing baseline `word_runs_and_update` + secondary merge
+/// vs zero-alloc `word_runs_and_update_into`, plus 22,892 `ranged_lockfree`
+/// queries/frame (`ranged_seq == 0` fast return).
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_word_runs_and_ranged_lockfree() {
+    use super::{Shadow, word_runs_and_update, word_runs_and_update_into};
+
+    const PAGES: usize = 177;
+    const SUBS: usize = 4;
+    const SUB_LEN: usize = 4096;
+    const RUNS_PER_SUB: usize = 41;
+    let mut titles: Vec<Vec<u8>> = Vec::with_capacity(PAGES);
+    let mut held_init: Vec<Vec<u8>> = Vec::with_capacity(PAGES);
+    for p in 0..PAGES {
+        let base: Vec<u8> = (0..PIECE).map(|i| ((i.wrapping_mul(31) ^ p) & 0xff) as u8).collect();
+        let mut t = base.clone();
+        for s in 0..SUBS {
+            let sub_off = s * 16384;
+            for r in 0..RUNS_PER_SUB {
+                let off = sub_off + ((r * 96) & !3).min(SUB_LEN - 16);
+                let len = 4 + (r % 4) * 4;
+                for b in 0..len {
+                    t[off + b] ^= 0x5A;
+                }
+            }
+        }
+        titles.push(t);
+        held_init.push(base);
+    }
+
+    // Correctness check: baseline and zero-alloc candidate produce bit-identical
+    // `all_runs` and updated `held` bytes on every page before timing.
+    let mut h_base = held_init.clone();
+    let mut h_opt = held_init.clone();
+    for p in 0..PAGES {
+        let mut runs_base = Vec::new();
+        let mut runs_opt = Vec::new();
+        for s in 0..SUBS {
+            let off = s * 16384;
+            let sub_runs = word_runs_and_update(
+                off,
+                &titles[p][off..off + SUB_LEN],
+                &mut h_base[p][off..off + SUB_LEN],
+            );
+            for (r, m) in sub_runs {
+                runs_base.push((off + r, m));
+            }
+            word_runs_and_update_into(
+                off,
+                &titles[p][off..off + SUB_LEN],
+                &mut h_opt[p][off..off + SUB_LEN],
+                off,
+                &mut runs_opt,
+            );
+        }
+        assert_eq!(runs_base, runs_opt, "runs mismatch on page {p}");
+        assert_eq!(h_base[p], h_opt[p], "held bytes mismatch on page {p}");
+    }
+
+    let run_baseline = |held_work: &mut [Vec<u8>]| -> u64 {
+        for (dst, src) in held_work.iter_mut().zip(&held_init) {
+            dst.copy_from_slice(src);
+        }
+        let t0 = std::time::Instant::now();
+        let mut total_runs = 0usize;
+        for p in 0..PAGES {
+            let mut all_runs: Vec<(usize, usize)> = Vec::new();
+            for s in 0..SUBS {
+                let off = s * 16384;
+                let runs = word_runs_and_update(
+                    off,
+                    std::hint::black_box(&titles[p][off..off + SUB_LEN]),
+                    &mut held_work[p][off..off + SUB_LEN],
+                );
+                for (r, m) in runs {
+                    let r_abs = off + r;
+                    match all_runs.last_mut() {
+                        Some((pr, pm)) if *pr + *pm == r_abs => *pm += m,
+                        _ => all_runs.push((r_abs, m)),
+                    }
+                }
+            }
+            total_runs += all_runs.len();
+            std::hint::black_box(&all_runs);
+        }
+        std::hint::black_box(total_runs);
+        t0.elapsed().as_nanos() as u64
+    };
+
+    let run_opt = |held_work: &mut [Vec<u8>]| -> u64 {
+        for (dst, src) in held_work.iter_mut().zip(&held_init) {
+            dst.copy_from_slice(src);
+        }
+        let t0 = std::time::Instant::now();
+        let mut total_runs = 0usize;
+        for p in 0..PAGES {
+            let mut all_runs: Vec<(usize, usize)> = Vec::new();
+            for s in 0..SUBS {
+                let off = s * 16384;
+                word_runs_and_update_into(
+                    off,
+                    std::hint::black_box(&titles[p][off..off + SUB_LEN]),
+                    &mut held_work[p][off..off + SUB_LEN],
+                    off,
+                    &mut all_runs,
+                );
+            }
+            total_runs += all_runs.len();
+            std::hint::black_box(&all_runs);
+        }
+        std::hint::black_box(total_runs);
+        t0.elapsed().as_nanos() as u64
+    };
+
+    let mut held_work = held_init.clone();
+    for _ in 0..5 {
+        let _ = run_baseline(&mut held_work);
+        let _ = run_opt(&mut held_work);
+    }
+    const SAMPLES: usize = 30;
+    let mut base_s = Vec::with_capacity(SAMPLES);
+    let mut opt_s = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        base_s.push(run_baseline(&mut held_work));
+        opt_s.push(run_opt(&mut held_work));
+    }
+    base_s.sort_unstable();
+    opt_s.sort_unstable();
+    let b_med = base_s[SAMPLES / 2] as f64 / 1e3;
+    let b_p95 = base_s[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let o_med = opt_s[SAMPLES / 2] as f64 / 1e3;
+    let o_p95 = opt_s[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let o_iqr = (opt_s[(SAMPLES * 3) / 4] - opt_s[SAMPLES / 4]) as f64 / 1e3;
+    let pct = (1.0 - o_med / b_med) * 100.0;
+
+    let shadow = Shadow::unbacked(0x1000_0000, std::ptr::null_mut(), 65536, false);
+    let mut rl_samples = Vec::with_capacity(SAMPLES);
+    for _ in 0..5 {
+        let mut acc = 0u64;
+        for _ in 0..22_892 {
+            acc = acc.wrapping_add(shadow.ranged_lockfree(0x1000_0000, 0x1000_1000));
+        }
+        std::hint::black_box(acc);
+    }
+    for _ in 0..SAMPLES {
+        let t0 = std::time::Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..22_892 {
+            acc = acc.wrapping_add(shadow.ranged_lockfree(0x1000_0000, 0x1000_1000));
+        }
+        std::hint::black_box(acc);
+        rl_samples.push(t0.elapsed().as_nanos() as u64);
+    }
+    rl_samples.sort_unstable();
+    let rl_med_us = rl_samples[SAMPLES / 2] as f64 / 1e3;
+    let rl_p95_us = rl_samples[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let rl_iqr_us = (rl_samples[(SAMPLES * 3) / 4] - rl_samples[SAMPLES / 4]) as f64 / 1e3;
+    println!(
+        "perf_screen_word_runs_and_ranged_lockfree: word_runs_into(177p*4sub) base={b_med:.1}us (p95={b_p95:.1}) -> opt={o_med:.1}us (p95={o_p95:.1}, iqr={o_iqr:.1}) ({pct:+.1}%) | ranged_lockfree(22.9k) med={rl_med_us:.1}us p95={rl_p95_us:.1}us iqr={rl_iqr_us:.1}us"
+    );
+}
+
+/// Wave 5 pre-screen (`#[ignore = "perf-screen"]`): compares per-4-KiB-page
+/// `AtomicU64::fetch_and` vs word-level `slot.fetch_and(!clear_mask, AcqRel)`
+/// (used in `Shadow::take_landed_into`) across 4,096 pages (16 MiB), asserting
+/// 100% bit-identical cleared bits and extracted `(from, to, noted)` runs.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_word_level_take_landed_bitmap() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const WORDS: usize = 64; // 64 * 64 = 4,096 × 4 KiB pages = 16 MiB
+    const SAMPLES: usize = 30;
+    const KP: usize = 4096;
+    const PG: usize = 65536;
+
+    // Seed sparse+clustered noted bits (~25% noted across 64 words).
+    let init_words: Vec<u64> = (0..WORDS)
+        .map(|w| match w % 4 {
+            0 => 0,
+            1 => 0x0000_FFFF_0000_00FF,
+            2 => 0xAAAA_5555_00FF_FF00,
+            _ => u64::MAX,
+        })
+        .collect();
+
+    let run_per_page = |bits: &[AtomicU64]| -> Vec<(usize, usize, bool)> {
+        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+        let mut at = 0usize;
+        let to = WORDS * 64 * KP;
+        while at < to {
+            let next = at + KP;
+            let page = at / KP;
+            let mask = 1u64 << (page % 64);
+            let noted = (bits[page / 64].fetch_and(!mask, Ordering::AcqRel) & mask) != 0;
+            match runs.last_mut() {
+                Some(last) if last.2 == noted && (!noted || next - last.0 <= PG) => last.1 = next,
+                _ => runs.push((at, next, noted)),
+            }
+            at = next;
+        }
+        runs
+    };
+
+    let run_word_level = |bits: &[AtomicU64]| -> Vec<(usize, usize, bool)> {
+        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+        let push_run = |runs: &mut Vec<(usize, usize, bool)>, r_from: usize, r_to: usize, noted: bool| {
+            if !noted {
+                match runs.last_mut() {
+                    Some(last) if !last.2 && last.1 == r_from => last.1 = r_to,
+                    _ => runs.push((r_from, r_to, false)),
+                }
+            } else {
+                let mut a = r_from;
+                while a < r_to {
+                    let step = if let Some(last) = runs.last_mut()
+                        && last.2
+                        && last.1 == a
+                        && last.1 - last.0 < PG
+                    {
+                        let take = (PG - (last.1 - last.0)).min(r_to - a);
+                        last.1 += take;
+                        take
+                    } else {
+                        let take = PG.min(r_to - a);
+                        runs.push((a, a + take, true));
+                        take
+                    };
+                    a += step;
+                }
+            }
+        };
+        for w in 0..WORDS {
+            let cur = bits[w].load(Ordering::Acquire);
+            if cur == 0 {
+                push_run(&mut runs, w * 64 * KP, (w + 1) * 64 * KP, false);
+                continue;
+            }
+            let prev = bits[w].fetch_and(0, Ordering::AcqRel);
+            let mut bit = 0usize;
+            while bit < 64 {
+                let rem = prev >> bit;
+                let is_noted = (rem & 1) != 0;
+                let run_bits = if is_noted { rem.trailing_ones() as usize } else { rem.trailing_zeros() as usize };
+                let end_bit = (bit + run_bits).min(64);
+                push_run(&mut runs, (w * 64 + bit) * KP, (w * 64 + end_bit) * KP, is_noted);
+                bit = end_bit;
+            }
+        }
+        runs
+    };
+
+    let bits_a: Vec<AtomicU64> = init_words.iter().map(|&v| AtomicU64::new(v)).collect();
+    let bits_b: Vec<AtomicU64> = init_words.iter().map(|&v| AtomicU64::new(v)).collect();
+    let ra = run_per_page(&bits_a);
+    let rb = run_word_level(&bits_b);
+    assert_eq!(ra, rb, "word-level runs must match per-page runs bit-for-bit");
+    assert!(bits_b.iter().all(|b| b.load(Ordering::Relaxed) == 0));
+
+    let reset = |bits: &[AtomicU64]| {
+        for (slot, &v) in bits.iter().zip(&init_words) {
+            slot.store(v, Ordering::Relaxed);
+        }
+    };
+    for _ in 0..5 {
+        reset(&bits_a);
+        std::hint::black_box(run_per_page(&bits_a));
+        reset(&bits_b);
+        std::hint::black_box(run_word_level(&bits_b));
+    }
+    let mut s_base = Vec::with_capacity(SAMPLES);
+    let mut s_opt = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        reset(&bits_a);
+        let t0 = std::time::Instant::now();
+        std::hint::black_box(run_per_page(&bits_a));
+        s_base.push(t0.elapsed().as_nanos() as u64);
+        reset(&bits_b);
+        let t1 = std::time::Instant::now();
+        std::hint::black_box(run_word_level(&bits_b));
+        s_opt.push(t1.elapsed().as_nanos() as u64);
+    }
+    s_base.sort_unstable();
+    s_opt.sort_unstable();
+    let b_med = s_base[SAMPLES / 2] as f64 / 1e3;
+    let b_p95 = s_base[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let o_med = s_opt[SAMPLES / 2] as f64 / 1e3;
+    let o_p95 = s_opt[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let o_iqr = (s_opt[(SAMPLES * 3) / 4] - s_opt[SAMPLES / 4]) as f64 / 1e3;
+    let pct = (1.0 - o_med / b_med) * 100.0;
+    println!(
+        "perf_screen_word_level_take_landed_bitmap (16 MiB / 4096 pages): per-page med={b_med:.1}us (p95={b_p95:.1}) -> word-level med={o_med:.1}us (p95={o_p95:.1}, iqr={o_iqr:.1}) ({pct:+.1}%)"
+    );
+}
+
+#[test]
+fn clean_stripe_epochs_hits_subspans_and_1mib_stripes_and_invalidates_on_pending() {
+    use super::Shadow;
+    use std::sync::atomic::Ordering;
+    // Allocate a 2 MiB shadow covering two 1 MiB stripe slots.
+    const TWO_MIB: usize = 2 << 20;
+    const ONE_MIB: usize = 1 << 20;
+    let mut title = vec![0u8; TWO_MIB];
+    let mut host_mem = vec![0u8; TWO_MIB];
+    let start = title.as_mut_ptr() as usize;
+    let shadow = Shadow::unbacked(start as u64, host_mem.as_mut_ptr(), TWO_MIB as u64, false);
+    assert_eq!(shadow.clean_stripe_epochs.len(), 2);
+    assert!(!shadow.clean_stripes_unchanged(start, start + ONE_MIB));
+
+    // Simulate stripe 0 stamped with a live epoch matching shard 0's current epoch
+    // (using `shard_epoch_unchanged` oracle): slot 0 hits for both full 1 MiB
+    // stripe and a 64 KiB sub-span, while unstamped slot 1 misses!
+    let ep0 = (1..=64u64).find(|&e| crate::watch::shard_epoch_unchanged(0, e)).unwrap_or(0);
+    if ep0 != 0 {
+        shadow.clean_stripe_epochs[0].store(ep0 & 0x00FF_FFFF_FFFF_FFFF, Ordering::Release);
+        assert!(shadow.clean_stripes_unchanged(start, start + ONE_MIB));
+        assert!(shadow.clean_stripes_unchanged(start + 0x10000, start + 0x20000));
+        assert!(!shadow.clean_stripes_unchanged(start + ONE_MIB, start + TWO_MIB));
+        assert!(!shadow.clean_stripes_unchanged(start, start + TWO_MIB));
+        // Clearing stripes on pending GPU write invalidates slot 0 immediately.
+        shadow.clear_clean_stripes();
+        assert!(!shadow.clean_stripes_unchanged(start, start + ONE_MIB));
+    }
+}
+
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave8_clean_stripe_epochs() {
+    use super::Shadow;
+    use std::hint::black_box;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    const WARMUP: usize = 6;
+    const SAMPLES: usize = 25;
+    const ONE_MIB: usize = 1 << 20;
+    const LOOKUPS: usize = 20_000;
+    let mut title = vec![0u8; ONE_MIB];
+    let mut host_mem = vec![0u8; ONE_MIB];
+    let start = title.as_mut_ptr() as usize;
+    let shadow = Shadow::unbacked(start as u64, host_mem.as_mut_ptr(), ONE_MIB as u64, false);
+    // Simulate per-page `copied` scan (16 × 64 KiB pages per 1 MiB stripe) vs
+    // single `AtomicU64` `clean_stripe_epochs` check across 20,000 no-op spans/f.
+    for p in shadow.copied.iter() {
+        p.store(42, Ordering::Relaxed);
+    }
+    let ep0 = (1..=64u64).find(|&e| crate::watch::shard_epoch_unchanged(0, e)).unwrap_or(1);
+    shadow.clean_stripe_epochs[0].store(ep0 & 0x00FF_FFFF_FFFF_FFFF, Ordering::Release);
+
+    let run_per_page = || -> usize {
+        let mut hits = 0usize;
+        for _ in 0..LOOKUPS {
+            let mut ok = true;
+            for p in shadow.copied.iter() {
+                if p.load(Ordering::Acquire) < 42 {
+                    ok = false;
+                    break;
+                }
+            }
+            hits += usize::from(ok);
+        }
+        hits
+    };
+    let run_stripe = || -> usize {
+        let mut hits = 0usize;
+        for _ in 0..LOOKUPS {
+            let packed = shadow.clean_stripe_epochs[0].load(Ordering::Acquire);
+            let ok = packed != 0 && (packed & 0x00FF_FFFF_FFFF_FFFF) == ep0;
+            hits += usize::from(ok);
+        }
+        hits
+    };
+    assert_eq!(run_per_page(), LOOKUPS);
+    assert_eq!(run_stripe(), LOOKUPS);
+    for _ in 0..WARMUP {
+        black_box(run_per_page());
+        black_box(run_stripe());
+    }
+    let mut b_us = Vec::with_capacity(SAMPLES);
+    let mut o_us = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        black_box(run_per_page());
+        b_us.push(t0.elapsed().as_nanos() as f64 / 1e3);
+        let t1 = Instant::now();
+        black_box(run_stripe());
+        o_us.push(t1.elapsed().as_nanos() as f64 / 1e3);
+    }
+    b_us.sort_by(f64::total_cmp);
+    o_us.sort_by(f64::total_cmp);
+    let (bm, bp95) = (b_us[SAMPLES / 2], b_us[SAMPLES * 95 / 100]);
+    let (om, op95, oiqr) = (o_us[SAMPLES / 2], o_us[SAMPLES * 95 / 100], o_us[SAMPLES * 3 / 4] - o_us[SAMPLES / 4]);
+    let pct = (bm - om) / bm * 100.0;
+    println!(
+        "perf_screen_wave8_clean_stripe_epochs (20k 1MiB no-ops/f): per-page(16p) med={bm:.1}us (p95={bp95:.1}) -> stripe-atomic med={om:.1}us (p95={op95:.1}, iqr={oiqr:.1}) ({pct:+.1}%)"
+    );
+    assert!(om < bm);
+}
+
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave9_c2b_take_into_tile() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const WARMUP: usize = 6;
+    const SAMPLES: usize = 25;
+    // 1 MiB changes_only refresh: 1 MiB BULK L3 bounce vs 16 KiB L1d tile.
+    const LEN: usize = 1 << 20;
+    const PAGE: usize = 64 << 10;
+    const TILE: usize = 16 << 10;
+    let src: Vec<u8> = (0..LEN).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
+    let mut held_base = src.clone();
+    let mut held_opt = src.clone();
+    // Mutate ~1% of dwords so word_runs_and_update_into finds real diffs.
+    for i in (0..LEN).step_by(512) {
+        held_base[i] ^= 0x55;
+        held_opt[i] ^= 0x55;
+    }
+    let mut title_bulk = vec![0u8; LEN];
+    let mut title_tile = vec![0u8; TILE];
+    let mut runs_base: Vec<(usize, usize)> = Vec::new();
+    let mut runs_opt: Vec<(usize, usize)> = Vec::new();
+    let mut page_runs_b: Vec<(usize, usize)> = Vec::new();
+    let mut page_runs_o: Vec<(usize, usize)> = Vec::new();
+
+    // Bit-exact verification first (restore mutated dwords on each run).
+    let mut run_bulk = |held: &mut [u8], out: &mut Vec<(usize, usize)>| {
+        out.clear();
+        title_bulk.copy_from_slice(&src);
+        let mut at = 0usize;
+        while at < LEN {
+            let n = PAGE.min(LEN - at);
+            page_runs_b.clear();
+            super::word_runs_and_update_into(at, &title_bulk[at..at + n], &mut held[at..at + n], 0, &mut page_runs_b);
+            for &(a, l) in &page_runs_b {
+                out.push((at + a, at + a + l));
+            }
+            at += n;
+        }
+    };
+    let mut run_tile = |held: &mut [u8], out: &mut Vec<(usize, usize)>| {
+        out.clear();
+        let mut at = 0usize;
+        while at < LEN {
+            let n = TILE.min(LEN - at);
+            title_tile[..n].copy_from_slice(&src[at..at + n]);
+            page_runs_o.clear();
+            super::word_runs_and_update_into(at, &title_tile[..n], &mut held[at..at + n], 0, &mut page_runs_o);
+            for &(a, l) in &page_runs_o {
+                out.push((at + a, at + a + l));
+            }
+            at += n;
+        }
+    };
+    run_bulk(&mut held_base, &mut runs_base);
+    run_tile(&mut held_opt, &mut runs_opt);
+    assert_eq!(runs_base, runs_opt, "16 KiB L1d tile must match 1 MiB BULK bit-exact");
+    assert_eq!(held_base, held_opt);
+
+    let reset_diffs = |held: &mut [u8]| {
+        for i in (0..LEN).step_by(512) {
+            held[i] ^= 0x55;
+        }
+    };
+    for _ in 0..WARMUP {
+        reset_diffs(&mut held_base);
+        run_bulk(&mut held_base, &mut runs_base);
+        black_box(runs_base.len());
+        reset_diffs(&mut held_opt);
+        run_tile(&mut held_opt, &mut runs_opt);
+        black_box(runs_opt.len());
+    }
+    let mut b_us = Vec::with_capacity(SAMPLES);
+    let mut o_us = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        reset_diffs(&mut held_base);
+        let t0 = Instant::now();
+        run_bulk(&mut held_base, &mut runs_base);
+        b_us.push(t0.elapsed().as_nanos() as f64 / 1e3);
+        black_box(runs_base.len());
+
+        reset_diffs(&mut held_opt);
+        let t1 = Instant::now();
+        run_tile(&mut held_opt, &mut runs_opt);
+        o_us.push(t1.elapsed().as_nanos() as f64 / 1e3);
+        black_box(runs_opt.len());
+    }
+    b_us.sort_by(f64::total_cmp);
+    o_us.sort_by(f64::total_cmp);
+    let (bm, bp95) = (b_us[SAMPLES / 2], b_us[SAMPLES * 95 / 100]);
+    let (om, op95, oiqr) = (o_us[SAMPLES / 2], o_us[SAMPLES * 95 / 100], o_us[SAMPLES * 3 / 4] - o_us[SAMPLES / 4]);
+    let pct = (bm - om) / bm * 100.0;
+    println!(
+        "perf_screen_wave9_c2b_take_into_tile (1 MiB changes_only): 1MiB-bulk med={bm:.1}us (p95={bp95:.1}) -> 16KiB-L1tile med={om:.1}us (p95={op95:.1}, iqr={oiqr:.1}) ({pct:+.1}%)"
+    );
+}
+
+#[test]
+fn page_runs_inline_and_heap_preserve_full_64k_runs_exact() {
+    use super::PageRuns;
+    let empty = PageRuns::from_usize_runs(&[]);
+    assert!(empty.is_empty());
+    assert_eq!(empty.as_slice(), &[]);
+
+    // Full 64 KiB page run (len == 65536) must not truncate.
+    let full = PageRuns::from_usize_runs(&[(0, 65536)]);
+    assert_eq!(full.len(), 1);
+    assert_eq!(full.as_slice(), &[(0, 65536)]);
+
+    let four = PageRuns::from_usize_runs(&[(0, 64), (256, 128), (4096, 512), (61440, 4096)]);
+    assert_eq!(four.len(), 4);
+    assert_eq!(four.as_slice(), &[(0, 64), (256, 128), (4096, 512), (61440, 4096)]);
+
+    let spilled_src: Vec<(usize, usize)> = (0..10).map(|i| (i * 512, 64)).collect();
+    let spilled = PageRuns::from_usize_runs(&spilled_src);
+    assert_eq!(spilled.len(), 10);
+    let expected: Vec<(u32, u32)> = spilled_src.iter().map(|&(r, m)| (r as u32, m as u32)).collect();
+    assert_eq!(spilled.as_slice(), expected.as_slice());
+}
+
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave10_p3_page_merge_runs() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    use super::{PAGE, PageRuns, word_runs_and_update_into};
+
+    const WARMUP: usize = 6;
+    const SAMPLES: usize = 25;
+    const PAGES: usize = 168;
+    const SUB_LEN: usize = 4096; // 1 dirty 4 KiB sub-page per 64 KiB page
+    let src: Vec<u8> = (0..PAGES * PAGE).map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect();
+    let mut held_old = src.clone();
+    let mut held_new = src.clone();
+    let reset_diffs = |held: &mut [u8]| {
+        for p in 0..PAGES {
+            let base = p * PAGE;
+            held[base + 64] ^= 0x55;
+            held[base + 1024] ^= 0xAA;
+        }
+    };
+
+    let mut title_old = vec![0u8; PAGE];
+    let mut title_new = vec![0u8; PAGE];
+    let mut scratch_runs: Vec<(usize, usize)> = Vec::new();
+    let use_safecopy = crate::watch::soft().is_none() && crate::safecopy::on();
+
+    let mut run_old = |held: &mut [u8]| -> Vec<Vec<(usize, usize)>> {
+        let mut done = Vec::with_capacity(PAGES);
+        for p in 0..PAGES {
+            let base = p * PAGE;
+            let s_lo = unsafe { src.as_ptr().add(base) };
+            let title_slice = &mut title_old[..SUB_LEN];
+            assert!(crate::host::read_into(s_lo, title_slice));
+            let mut all_runs: Vec<(usize, usize)> = Vec::new();
+            word_runs_and_update_into(base, title_slice, &mut held[base..base + SUB_LEN], 0, &mut all_runs);
+            done.push(all_runs);
+        }
+        done
+    };
+    let mut run_new = |held: &mut [u8]| -> Vec<PageRuns> {
+        let mut done = Vec::with_capacity(PAGES);
+        for p in 0..PAGES {
+            let base = p * PAGE;
+            let s_lo = unsafe { src.as_ptr().add(base) };
+            let title_slice = &mut title_new[..SUB_LEN];
+            // SAFETY: `title_slice` and `s_lo` are valid for `SUB_LEN` bytes.
+            let fast_ok = use_safecopy && unsafe { crate::safecopy::copy(title_slice.as_mut_ptr(), s_lo, SUB_LEN) };
+            assert!(fast_ok || crate::host::read_into(s_lo, title_slice));
+            scratch_runs.clear();
+            word_runs_and_update_into(base, title_slice, &mut held[base..base + SUB_LEN], 0, &mut scratch_runs);
+            done.push(PageRuns::from_usize_runs(&scratch_runs));
+        }
+        done
+    };
+
+    // Bit-exact verification first.
+    reset_diffs(&mut held_old);
+    reset_diffs(&mut held_new);
+    let out_old = run_old(&mut held_old);
+    let out_new = run_new(&mut held_new);
+    assert_eq!(held_old, held_new);
+    assert_eq!(out_old.len(), out_new.len());
+    for (o, n) in out_old.iter().zip(out_new.iter()) {
+        let o32: Vec<(u32, u32)> = o.iter().map(|&(r, m)| (r as u32, m as u32)).collect();
+        assert_eq!(o32.as_slice(), n.as_slice());
+    }
+
+    for _ in 0..WARMUP {
+        reset_diffs(&mut held_old);
+        black_box(run_old(&mut held_old).len());
+        reset_diffs(&mut held_new);
+        black_box(run_new(&mut held_new).len());
+    }
+    let mut b_us = Vec::with_capacity(SAMPLES);
+    let mut o_us = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        reset_diffs(&mut held_old);
+        let t0 = Instant::now();
+        black_box(run_old(&mut held_old));
+        b_us.push(t0.elapsed().as_nanos() as f64 / 1e3);
+
+        reset_diffs(&mut held_new);
+        let t1 = Instant::now();
+        black_box(run_new(&mut held_new));
+        o_us.push(t1.elapsed().as_nanos() as f64 / 1e3);
+    }
+    b_us.sort_by(f64::total_cmp);
+    o_us.sort_by(f64::total_cmp);
+    let (bm, bp95) = (b_us[SAMPLES / 2], b_us[SAMPLES * 95 / 100]);
+    let (om, op95, oiqr) = (o_us[SAMPLES / 2], o_us[SAMPLES * 95 / 100], o_us[SAMPLES * 3 / 4] - o_us[SAMPLES / 4]);
+    let pct = (bm - om) / bm * 100.0;
+    println!(
+        "perf_screen_wave10_p3_page_merge_runs (168 pages x 4KiB): read_into+Vec med={bm:.1}us (p95={bp95:.1}) -> safecopy+PageRuns med={om:.1}us (p95={op95:.1}, iqr={oiqr:.1}) ({pct:+.1}%)"
+    );
+}

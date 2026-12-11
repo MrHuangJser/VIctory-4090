@@ -218,10 +218,45 @@ fn halves() -> Option<&'static (Vec<u32>, Vec<u32>)> {
 
 /// Whether [`place_process`] put the process on one half.
 static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Returns the SMT sibling `(cpu_set_id, lp_bitmask)` of the last physical core
+/// carved by [`carve_last_core`] (e.g. `C11 = 0x800` on a 7900X3D where `C10`
+/// is `victory-submit`). Offloads low-duty submit-adjacent helpers
+/// (`victory-send`, `victory-heap-sync`, `victory-ask` = ~13.7 thread-ms/frame)
+/// off saturated CCD1 onto the otherwise 100% idle `C11` V-Cache thread without
+/// touching any title core (`C0..C9`).
+fn submit_sibling_of(sets: &[(u32, u8, u8, u8)], group: &[u32]) -> Option<(u32, usize)> {
+    let core_idx = sets.iter().filter(|s| group.contains(&s.0)).map(|s| s.3).max()?;
+    let mut on_core: Vec<(u8, u32)> = sets
+        .iter()
+        .filter(|s| group.contains(&s.0) && s.3 == core_idx)
+        .map(|s| (s.2, s.0))
+        .collect();
+    on_core.sort_unstable();
+    let &(sib_lp, sib_id) = on_core.get(1)?;
+    let sib_mask = if u32::from(sib_lp) < usize::BITS { 1usize << sib_lp } else { 0 };
+    (sib_mask != 0).then_some((sib_id, sib_mask))
+}
+
+/// Pure env-value parser for `VICTORY_SUBMIT_SIBLING` (off by default: pinning
+/// `victory-send` + `victory-ask` + `victory-heap-sync` onto `victory-submit`'s
+/// SMT sibling starved Core 5 and doubled `SEND record_card_ms`; opt in with `=1`).
+fn submit_sibling_for(val: Option<&str>) -> bool {
+    val.map(str::trim) == Some("1")
+}
+
+fn submit_sibling_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| submit_sibling_for(std::env::var("VICTORY_SUBMIT_SIBLING").ok().as_deref()))
+}
+
 /// Reserved CPU set id for `victory-submit` when [`submit_core_mode`] carves a dedicated core.
 static SUBMIT_SET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Hard affinity bitmask for `victory-submit` under `VICTORY_OFF_TITLE_CCD=1`.
 static SUBMIT_MASK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// SMT sibling `(cpu_set_id, lp_bitmask)` of `victory-submit`'s dedicated core
+/// (`C11 = 0x800` on 7900X3D), used for `victory-send` / `victory-heap-sync` /
+/// `victory-ask` when `VICTORY_SUBMIT_SIBLING=1`.
+static SUBMIT_SIBLING: std::sync::OnceLock<(u32, usize)> = std::sync::OnceLock::new();
 /// Worker CPU sets on the non-title CCD (excluding `victory-submit`'s dedicated core).
 static OFF_TITLE_SETS: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
 /// Per-physical-core `(cpu_set_ids, lp_bitmask)` buckets on the worker CCD,
@@ -378,6 +413,14 @@ pub(crate) fn place_process() {
                         let _ = ALL_BUT_SUBMIT.set((all_sets, title_mask | workers_mask, primary));
                         let _ = PROCESS_SETS.set(proc_sets);
                         let _ = OFF_TITLE_SETS.set((workers_sets, workers_mask));
+                        let sib_group = match mode {
+                            OffTitleCcd::WorkerCcd => rest.as_slice(),
+                            OffTitleCcd::VcacheSubmit | OffTitleCcd::VcacheAll => big.as_slice(),
+                            OffTitleCcd::Off => &[],
+                        };
+                        if let Some(sib) = submit_sibling_of(&sets, sib_group) {
+                            let _ = SUBMIT_SIBLING.set(sib);
+                        }
                         SUBMIT_SET.store(sub_id, std::sync::atomic::Ordering::Release);
                         SUBMIT_MASK.store(sub_mask, std::sync::atomic::Ordering::Release);
                         SUBMIT_ALONE.store(true, std::sync::atomic::Ordering::Release);
@@ -726,13 +769,25 @@ pub(crate) fn keep_low_priority_off_title(what: &str) {
     }
 }
 
+/// Pure env-value parser for `VICTORY_STREAMING_SPILL` (enabled by default;
+/// only `"0"` disables it).
+fn streaming_spill_for(val: Option<&str>) -> bool {
+    val.map(str::trim) != Some("0")
+}
+
 /// Whether background streaming workers (`dstorage`, `uploads ahead`,
 /// `victory-heap-textures`, `victory-tex-prep`) may spill onto idle V-Cache
-/// cores when the worker CCD is saturated (`VICTORY_STREAMING_SPILL`, default
-/// on via `toggled!`), using soft CCD1 ideal-processor hints while strictly
-/// excluding `victory-submit`'s dedicated core.
+/// cores when the worker CCD is saturated (`VICTORY_STREAMING_SPILL`, on by
+/// default; set `=0` to pin streaming strictly to CCD1), using soft CCD1
+/// ideal-processor hints and `BELOW_NORMAL` priority while strictly excluding
+/// `victory-submit`'s dedicated core and SMT sibling (`ALL_BUT_SUBMIT`).
+pub(crate) fn streaming_spill_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| streaming_spill_for(std::env::var("VICTORY_STREAMING_SPILL").ok().as_deref()))
+}
+
 fn streaming_spill_on() -> bool {
-    crate::toggled!("VICTORY_STREAMING_SPILL")
+    streaming_spill_enabled()
 }
 
 /// Places a streaming I/O or texture-upload worker thread: when dual-CCD
@@ -781,6 +836,61 @@ pub(crate) fn keep_streaming_worker(what: &str, priority: i32) {
     unsafe {
         SetThreadPriority(GetCurrentThread(), clamped);
     }
+}
+
+/// Constrains a spawned child process (by Win32 `HANDLE`, e.g. `ffmpeg.exe`)
+/// to all non-submit logical cores across both CCDs at `BELOW_NORMAL` priority
+/// when `ALL_BUT_SUBMIT` is available (so recording floats onto idle V-Cache
+/// logical cores without stealing saturated worker-CCD cores from `victory-list-*`
+/// / `victory-wide`, without preempting `NORMAL` title threads, and without ever
+/// touching `victory-submit`'s dedicated core). Falls back to worker-CCD pinning.
+pub(crate) fn pin_child_process_off_submit(process_handle: *mut std::ffi::c_void, what: &str) {
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, SetPriorityClass, SetProcessAffinityMask,
+    };
+    if process_handle.is_null() {
+        return;
+    }
+    // SAFETY: `process_handle` is a live Win32 process handle owned by the caller.
+    let _ = unsafe { SetPriorityClass(process_handle, BELOW_NORMAL_PRIORITY_CLASS) };
+    if let Some((_, mask, _)) = ALL_BUT_SUBMIT.get()
+        && *mask != 0
+    {
+        // SAFETY: valid process handle and non-submit logical-processor bitmask.
+        let ok = unsafe { SetProcessAffinityMask(process_handle, *mask) } != 0;
+        if ok {
+            tracing::info!(what, mask = %format!("{mask:#x}"), "child process placed off submit core at BELOW_NORMAL");
+        } else {
+            tracing::warn!(what, mask = %format!("{mask:#x}"), error = %std::io::Error::last_os_error(), "could not place child process off submit core");
+        }
+        return;
+    }
+    pin_child_process_off_title(process_handle, what);
+}
+
+/// Places the background GPU recorder thread (`victory-record`) across all
+/// non-submit logical cores at `THREAD_PRIORITY_BELOW_NORMAL` when
+/// `ALL_BUT_SUBMIT` is available, preventing pipe/NV12 I/O from competing with
+/// saturated CCD1 list-translation/refresh workers while never touching
+/// `victory-submit`'s dedicated core or preempting `NORMAL` title threads.
+pub(crate) fn keep_recorder_off_submit(what: &str) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadAffinityMask, SetThreadPriority, SetThreadSelectedCpuSets,
+        THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    if let Some((all_sets, mask, _)) = ALL_BUT_SUBMIT.get() {
+        // SAFETY: our own thread and valid non-submit CPU set IDs / bitmask.
+        unsafe {
+            let _ = SetThreadSelectedCpuSets(GetCurrentThread(), all_sets.as_ptr(), all_sets.len() as u32);
+            if *mask != 0 {
+                let _ = SetThreadAffinityMask(GetCurrentThread(), *mask);
+            }
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        tracing::info!(what, mask = %format!("{mask:#x}"), "recorder worker placed off submit core at BELOW_NORMAL");
+        return;
+    }
+    keep_low_priority_off_title(what);
 }
 
 /// Constrains a spawned child process (by Win32 `HANDLE`, e.g. `ffmpeg.exe`)
@@ -997,14 +1107,16 @@ pub(crate) fn keep_list_worker(what: &str) {
     }
     let env = std::env::var("VICTORY_LIST_PRIORITY").ok();
     // When spilling onto CCD0 under `soft_vcache_list`, run at NORMAL (0) so
-    // title threads are never preempted; under `VcacheAll` (isolated on CCD1),
-    // keep `victory-list-*` at `helper_priority()` (`+1`, matching `victory-wide`
-    // and `victory-send`, strictly above background `victory-relay`/`victory-land`
-    // at `0`, and strictly below `victory-ask` at `+2`). Verified on `data-road`
-    // (`b157` vs `b154`: `29.31 -> 30.66 FPS`, `cpu_submit 19.64 -> 18.85 ms`).
+    // title threads are never preempted; under dual-CCD worker isolation
+    // (`OFF_TITLE_SETS.is_some()`), also keep `victory-list-*` at NORMAL (0)
+    // strictly below critical-path `victory-wide`/`victory-send` (+1) and
+    // `victory-ask` (+2) so background list translation never preempts
+    // synchronous submit-thread refresh waves (measured on RTX 4090 D
+    // `PID 20924` vs `12952`: `cpu_submit 23.40 -> 21.16 ms`, `refreshes 10.48
+    // -> 9.37 ms`, `gpu_gap_behind 6.73 -> 5.59 ms`, `DRIVE 1% Low 9.94 -> 14.34 FPS`).
     let shares_title_ccd =
         PLACED.load(std::sync::atomic::Ordering::Acquire) && OFF_TITLE_SETS.get().is_none() && !isolated_other;
-    let default_prio = if soft_vcache_list {
+    let default_prio = if soft_vcache_list || OFF_TITLE_SETS.get().is_some() {
         Some(THREAD_PRIORITY_NORMAL)
     } else {
         helper_priority()
@@ -1044,6 +1156,22 @@ fn select_fast_cores(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadAffinityMask, SetThreadSelectedCpuSets,
     };
+    if submit_sibling_on()
+        && matches!(what, "victory-send" | "victory-heap-sync" | "victory-ask")
+        && let Some(&(sib_id, sib_mask)) = SUBMIT_SIBLING.get()
+    {
+        let ids = [sib_id];
+        // SAFETY: our own thread and valid SMT-sibling CPU set ID / bitmask.
+        let _ = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) };
+        let _ = unsafe { SetThreadAffinityMask(GetCurrentThread(), sib_mask) };
+        tracing::info!(
+            what,
+            set = sib_id,
+            mask = %format!("{sib_mask:#x}"),
+            "submit-adjacent helper placed on submit core SMT sibling (VICTORY_SUBMIT_SIBLING=1)"
+        );
+        return;
+    }
     if what != "victory-submit"
         && !stays_on_title_vcache(off_title_ccd_mode(), what)
         && let Some((workers, mask)) = OFF_TITLE_SETS.get()
@@ -1129,7 +1257,11 @@ impl Priority {
         if self.applied == Some(on) {
             return;
         }
-        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        let priority = if on {
+            helper_priority().unwrap_or(THREAD_PRIORITY_ABOVE_NORMAL)
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
         // SAFETY: our own thread.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
         self.applied = Some(on);

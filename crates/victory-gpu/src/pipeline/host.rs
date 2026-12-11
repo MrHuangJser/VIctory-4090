@@ -543,7 +543,7 @@ impl HostPipeline {
         if !self.drawn.load(Relaxed) {
             self.drawn.store(true, Relaxed);
         }
-        let now = crate::host::now_ms();
+        let now = crate::host::coarse_ms();
         let prev = self.last_used_ms.load(Relaxed);
         if now.saturating_sub(prev) >= 1_000 {
             self.last_used_ms.store(now, Relaxed);
@@ -566,7 +566,7 @@ impl HostPipeline {
             }
             // Refresh timestamp while holding write lock so a concurrent sweep
             // sees it freshly used before releasing `w`.
-            self.last_used_ms.store(crate::host::now_ms(), Release);
+            self.last_used_ms.store(crate::host::coarse_ms(), Release);
             drop(w);
             if self.pso_raw.load(Acquire) == 0 {
                 return None;
@@ -574,8 +574,9 @@ impl HostPipeline {
         }
     }
 
-    /// Cached raw COM pointer for diagnostics without forcing a reload.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    /// Cached raw COM pointer for lock-free repeat-bind fast paths and
+    /// diagnostics without forcing an `RwLock::read()` or reload.
+    #[inline]
     pub(crate) fn pso_raw_hint(&self) -> usize {
         self.pso_raw.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -652,7 +653,7 @@ impl HostPipeline {
         (
             std::sync::RwLock::new(Some(pso)),
             std::sync::atomic::AtomicUsize::new(raw),
-            std::sync::atomic::AtomicU64::new(crate::host::now_ms()),
+            std::sync::atomic::AtomicU64::new(crate::host::coarse_ms()),
             std::sync::atomic::AtomicBool::new(false),
             library_name,
             reload,

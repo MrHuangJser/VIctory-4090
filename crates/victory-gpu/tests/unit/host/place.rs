@@ -177,3 +177,165 @@ fn place_constant_recycles_placed_cbv_into_uav_pool() {
         VirtualFree(base as *mut _, 0, MEM_RELEASE);
     }
 }
+
+#[test]
+fn placed_prepare_direct_nonfree_and_whole_free_skip_redundant_readback() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    let Some(_host) = super::host() else { return };
+    const LEN: usize = 64 << 10;
+    // SAFETY: committed RW pages for source & destination.
+    let src = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    let dst = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    // Reserved-only (uncommitted) region to verify sparse fallback still returns `None`.
+    let unmapped = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_READWRITE) } as usize;
+    assert!(src != 0 && dst != 0 && unmapped != 0);
+    // SAFETY: `src` is committed RW for `LEN` bytes.
+    unsafe {
+        for i in 0..LEN {
+            ((src + i) as *mut u8).write((i.wrapping_mul(29) ^ 0x5A) as u8);
+        }
+    }
+    crate::shadow::register(0x501a_ce03, dst as u64, LEN as u64);
+    let shadow = crate::shadow::find(dst as u64, LEN as u64).expect("shadow");
+    let mut upload = vec![0xEEu8; LEN];
+
+    // 1) `!free` with `from = Some(...)`: copies directly into `upload`, leaves `dst` untouched, returns `None`.
+    let p = super::Placed { dst, src, len: LEN, shadow: shadow.clone(), from: Some(upload.as_mut_ptr() as usize) };
+    assert!(p.prepare(false).is_none());
+    // SAFETY: `src` and `dst` are committed RW.
+    unsafe {
+        assert_eq!(upload.as_slice(), std::slice::from_raw_parts(src as *const u8, LEN));
+        assert!(std::slice::from_raw_parts(dst as *const u8, LEN).iter().all(|&b| b == 0));
+    }
+
+    // 2) `free = true` with committed `dst`: fast `copy_mapped_whole` returns `Some(bytes)` without readback.
+    upload.fill(0xAA);
+    let got = p.prepare(true).expect("committed dst returns Some(bytes)");
+    // SAFETY: `src` and `dst` are committed RW.
+    unsafe {
+        let src_slice = std::slice::from_raw_parts(src as *const u8, LEN);
+        let dst_slice = std::slice::from_raw_parts(dst as *const u8, LEN);
+        assert_eq!(got.as_slice(), src_slice);
+        assert_eq!(dst_slice, src_slice);
+        assert_eq!(upload.as_slice(), src_slice);
+    }
+
+    // 3) `free = true` with uncommitted `dst`: `copy_mapped_whole` returns `false`, fallback returns `None`.
+    let p_unmapped = super::Placed { dst: unmapped, src, len: LEN, shadow, from: None };
+    assert!(p_unmapped.prepare(true).is_none());
+
+    crate::shadow::unregister(0x501a_ce03, dst as u64);
+    // SAFETY: freeing allocations made above.
+    unsafe {
+        VirtualFree(src as *mut _, 0, MEM_RELEASE);
+        VirtualFree(dst as *mut _, 0, MEM_RELEASE);
+        VirtualFree(unmapped as *mut _, 0, MEM_RELEASE);
+    }
+}
+
+/// `--release` A/B pre-screen measuring legacy `Placed::prepare` (intermediate
+/// `vec![0u8; len]` + double memcpy on `!free`, and second `vec` + `read_into`
+/// and memcmp on `free`) vs Wave 9 C3 (`copy_mapped` direct on `!free` and
+/// `copy_mapped_whole` zero-readback on `free`) across 64 copies/frame.
+///
+/// Run: `cargo test --release -p victory-gpu --lib perf_screen_wave9_placed_prepare -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave9_placed_prepare() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    let Some(_host) = super::host() else { return };
+    const LEN: usize = 128 << 10; // 128 KiB representative placed copy
+    const COPIES_PER_FRAME: usize = 64; // 32 !free + 32 free
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 25;
+
+    // SAFETY: committed RW pages.
+    let src = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    let dst = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert!(src != 0 && dst != 0);
+    // SAFETY: committed RW.
+    unsafe {
+        for i in 0..LEN {
+            ((src + i) as *mut u8).write((i.wrapping_mul(17) ^ 0x3C) as u8);
+        }
+    }
+    crate::shadow::register(0x501a_ce04, dst as u64, LEN as u64);
+    let shadow = crate::shadow::find(dst as u64, LEN as u64).expect("shadow");
+    let mut upload = vec![0u8; LEN];
+    let p = super::Placed { dst, src, len: LEN, shadow, from: Some(upload.as_mut_ptr() as usize) };
+
+    let mut base_us = Vec::with_capacity(SAMPLES);
+    let mut cand_us = Vec::with_capacity(SAMPLES);
+
+    // Legacy baseline reproducing pre-Wave-9 `Placed::prepare`.
+    let legacy_prepare = |p: &super::Placed, free: bool| -> Option<Vec<u8>> {
+        if !free && p.from.is_none() {
+            return None;
+        }
+        let mut bytes = vec![0u8; p.len];
+        super::copy_mapped(bytes.as_mut_ptr(), p.src as *const u8, p.len, false);
+        if let Some(to) = p.from {
+            // SAFETY: valid `upload` slice of `p.len` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, p.len) };
+        }
+        if !free {
+            return None;
+        }
+        super::copy_mapped(p.dst as *mut u8, bytes.as_ptr(), p.len, true);
+        crate::watch::wrote(p.dst, p.len);
+        let mut there = vec![0u8; p.len];
+        (super::read_into(p.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
+    };
+
+    for iter in 0..(WARMUP + SAMPLES) {
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for i in 0..COPIES_PER_FRAME {
+            if let Some(v) = legacy_prepare(&p, (i & 1) == 0) {
+                acc = acc.wrapping_add(v[0] as usize);
+            }
+        }
+        std::hint::black_box(acc);
+        let us = t0.elapsed().as_secs_f64() * 1e6;
+        if iter >= WARMUP {
+            base_us.push(us);
+        }
+    }
+
+    for iter in 0..(WARMUP + SAMPLES) {
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for i in 0..COPIES_PER_FRAME {
+            if let Some(v) = p.prepare((i & 1) == 0) {
+                acc = acc.wrapping_add(v[0] as usize);
+            }
+        }
+        std::hint::black_box(acc);
+        let us = t0.elapsed().as_secs_f64() * 1e6;
+        if iter >= WARMUP {
+            cand_us.push(us);
+        }
+    }
+
+    crate::shadow::unregister(0x501a_ce04, dst as u64);
+    // SAFETY: freeing allocations made above.
+    unsafe {
+        VirtualFree(src as *mut _, 0, MEM_RELEASE);
+        VirtualFree(dst as *mut _, 0, MEM_RELEASE);
+    }
+
+    let stats = |v: &mut Vec<f64>| -> (f64, f64, f64) {
+        v.sort_by(|a, b| a.total_cmp(b));
+        (v[v.len() / 2], v[(v.len() * 95) / 100], v[(v.len() * 3) / 4] - v[v.len() / 4])
+    };
+    let (b_med, b_p95, b_iqr) = stats(&mut base_us);
+    let (c_med, c_p95, c_iqr) = stats(&mut cand_us);
+    eprintln!(
+        "perf_screen_wave9_placed_prepare (64x128 KiB, 32 !free + 32 free): baseline med={b_med:.1} us p95={b_p95:.1} us iqr={b_iqr:.1} us | candidate med={c_med:.1} us p95={c_p95:.1} us iqr={c_iqr:.1} us | speedup={:.2}x",
+        b_med / c_med.max(1e-9),
+    );
+}

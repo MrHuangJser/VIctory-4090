@@ -37,6 +37,25 @@ fn places_next_to_each_other_are_one_copy() {
     laid_out_right(&places, &spans);
 }
 
+#[test]
+fn push_coalesced_direct_merges_contiguous_runs_and_splits_non_contiguous() {
+    let mut out: Vec<(usize, u64, usize, u64, u64)> = Vec::new();
+    push_coalesced_direct(&mut out, 1, 0x100, 10, 0x0, 0x80, PartialEq::eq, PartialEq::eq);
+    push_coalesced_direct(&mut out, 1, 0x180, 10, 0x80, 0x40, PartialEq::eq, PartialEq::eq);
+    // Gap in src offset: does not merge.
+    push_coalesced_direct(&mut out, 1, 0x200, 10, 0xc0, 0x40, PartialEq::eq, PartialEq::eq);
+    // Different dst buffer: does not merge.
+    push_coalesced_direct(&mut out, 1, 0x240, 11, 0x100, 0x40, PartialEq::eq, PartialEq::eq);
+    assert_eq!(
+        out,
+        vec![
+            (1, 0x100, 10, 0x0, 0xc0),
+            (1, 0x200, 10, 0xc0, 0x40),
+            (1, 0x240, 11, 0x100, 0x40),
+        ]
+    );
+}
+
 /// Gaps over the limit, other host copies and other levels are copies of
 /// their own.
 #[test]
@@ -996,4 +1015,308 @@ fn pure_enhanced_card_steps_barriers_stay_buffer_scoped_without_no_access() {
         ),
     );
     assert_ne!(sa, D3D12_BARRIER_SYNC_ALL);
+}
+
+#[test]
+fn push_coalesced_direct_lazy_skips_clones_on_merge() {
+    use std::cell::Cell;
+    let src_clones = Cell::new(0usize);
+    let dst_clones = Cell::new(0usize);
+    let mut eager: Vec<(u32, u64, u32, u64, u64)> = Vec::new();
+    let mut lazy: Vec<(u32, u64, u32, u64, u64)> = Vec::new();
+    for i in 0..4_000u64 {
+        let group = i / 20;
+        let in_group = i % 20;
+        let src_off = group * 8192 + in_group * 256;
+        let dst_off = group * 8192 + in_group * 256;
+        let s = (group % 3) as u32;
+        let d = (group % 5) as u32;
+        push_coalesced_direct(&mut eager, s, src_off, d, dst_off, 256, |a, b| a == b, |a, b| a == b);
+        push_coalesced_direct_lazy(
+            &mut lazy,
+            &s,
+            src_off,
+            u64::MAX,
+            &d,
+            dst_off,
+            256,
+            |a, b| a == b,
+            |a, b| a == b,
+            |x| {
+                src_clones.set(src_clones.get() + 1);
+                *x
+            },
+            |x| {
+                dst_clones.set(dst_clones.get() + 1);
+                *x
+            },
+        );
+    }
+    assert_eq!(lazy, eager);
+    assert_eq!(lazy.len(), 200);
+    assert_eq!(src_clones.get(), 200, "must clone src only once per coalesced run");
+    assert_eq!(dst_clones.get(), 200, "must clone dst only once per coalesced run");
+}
+
+/// Wave 1 pre-screen (`#[ignore = "perf-screen"]`): compares eager COM/Arc
+/// cloning (`push_coalesced_direct`) vs zero-clone coalescing
+/// (`push_coalesced_direct_lazy`) across 4,000 contiguous `FillTo::Buffer`
+/// fills (200 coalesced runs) with real `Arc<Shadow>` + COM `ID3D12Resource`.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_take_fills_only_coalesce() {
+    let Some(h) = crate::host::host() else {
+        println!("perf_screen_take_fills_only_coalesce: skipped (no host GPU)");
+        return;
+    };
+    let Some(src_buf) = h.uav_buffer(4 << 20) else {
+        return;
+    };
+    let Some(dst_buf) = h.uav_buffer(4 << 20) else {
+        return;
+    };
+    let src_shadow = crate::shadow::Shadow::test_backed(src_buf, 0x2000_0000, 4 << 20);
+    const FILLS: usize = 4_000;
+    const SAMPLES: usize = 30;
+
+    let run_eager = || -> (u64, Vec<(usize, u64, usize, u64, u64)>) {
+        let mut out: Vec<(Arc<Shadow>, u64, ID3D12Resource, u64, u64)> = Vec::with_capacity(256);
+        let t0 = std::time::Instant::now();
+        for i in 0..FILLS {
+            let group = i / 20;
+            let in_group = i % 20;
+            let src_off = (group * 8192 + in_group * 256) as u64;
+            let dst_off = (group * 8192 + in_group * 256) as u64;
+            push_coalesced_direct(
+                &mut out,
+                src_shadow.clone(),
+                src_off,
+                dst_buf.clone(),
+                dst_off,
+                256,
+                |a, b| a.buffer.as_raw() == b.buffer.as_raw(),
+                |a, b| a.as_raw() == b.as_raw(),
+            );
+        }
+        let ns = t0.elapsed().as_nanos() as u64;
+        std::hint::black_box(&out);
+        let sig = out
+            .iter()
+            .map(|(s, so, d, do_, l)| (s.buffer.as_raw() as usize, *so, d.as_raw() as usize, *do_, *l))
+            .collect();
+        (ns, sig)
+    };
+
+    let run_lazy = || -> (u64, Vec<(usize, u64, usize, u64, u64)>) {
+        let mut out: Vec<(Arc<Shadow>, u64, ID3D12Resource, u64, u64)> = Vec::with_capacity(256);
+        let t0 = std::time::Instant::now();
+        for i in 0..FILLS {
+            let group = i / 20;
+            let in_group = i % 20;
+            let src_off = (group * 8192 + in_group * 256) as u64;
+            let dst_off = (group * 8192 + in_group * 256) as u64;
+            push_coalesced_direct_lazy(
+                &mut out,
+                &src_shadow,
+                src_off,
+                src_shadow.width(),
+                &dst_buf,
+                dst_off,
+                256,
+                |a, b| a.buffer.as_raw() == b.buffer.as_raw(),
+                |a, b| a.as_raw() == b.as_raw(),
+                Arc::clone,
+                Clone::clone,
+            );
+        }
+        let ns = t0.elapsed().as_nanos() as u64;
+        std::hint::black_box(&out);
+        let sig = out
+            .iter()
+            .map(|(s, so, d, do_, l)| (s.buffer.as_raw() as usize, *so, d.as_raw() as usize, *do_, *l))
+            .collect();
+        (ns, sig)
+    };
+
+    // Exact equivalence check before timing.
+    let (_, sig_e) = run_eager();
+    let (_, sig_l) = run_lazy();
+    assert_eq!(sig_e, sig_l);
+    assert_eq!(sig_l.len(), FILLS / 20);
+    assert_eq!(sig_l[0].4, 20 * 256);
+
+    for _ in 0..5 {
+        let _ = run_eager();
+        let _ = run_lazy();
+    }
+    let mut eager_s = Vec::with_capacity(SAMPLES);
+    let mut lazy_s = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        eager_s.push(run_eager().0);
+        lazy_s.push(run_lazy().0);
+    }
+    eager_s.sort_unstable();
+    lazy_s.sort_unstable();
+    let e_med = eager_s[SAMPLES / 2] as f64 / 1e3;
+    let e_p95 = eager_s[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let l_med = lazy_s[SAMPLES / 2] as f64 / 1e3;
+    let l_p95 = lazy_s[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let l_iqr = (lazy_s[(SAMPLES * 3) / 4] - lazy_s[SAMPLES / 4]) as f64 / 1e3;
+    let pct = (1.0 - l_med / e_med) * 100.0;
+    println!(
+        "perf_screen_take_fills_only_coalesce ({FILLS} fills -> 200 runs): eager med={e_med:.1}us (p95={e_p95:.1}) -> lazy med={l_med:.1}us (p95={l_p95:.1}, iqr={l_iqr:.1}) ({pct:+.1}%)"
+    );
+}
+
+#[test]
+fn push_coalesced_direct_lazy_bridges_256b_cbv_padding_within_bounds() {
+    let mut out: Vec<(u32, u64, u32, u64, u64)> = Vec::new();
+    // 3 consecutive non-256B-multiple CBVs (192B, 144B, 160B) bumped on 256B boundaries
+    // in both src and dst -> merge into 1 single copy [0..672) (width = 1024).
+    for &(off, len) in &[(0u64, 192u64), (256, 144), (512, 160)] {
+        push_coalesced_direct_lazy(
+            &mut out,
+            &1u32,
+            off,
+            1024,
+            &2u32,
+            off,
+            len,
+            |a, b| a == b,
+            |a, b| a == b,
+            |x| *x,
+            |x| *x,
+        );
+    }
+    assert_eq!(out, vec![(1, 0, 2, 0, 672)]);
+
+    // A gap of >= 256 bytes (e.g. skipped slot at 1024) MUST NOT merge.
+    push_coalesced_direct_lazy(
+        &mut out,
+        &1u32,
+        1024,
+        2048,
+        &2u32,
+        1024,
+        128,
+        |a, b| a == b,
+        |a, b| a == b,
+        |x| *x,
+        |x| *x,
+    );
+    assert_eq!(out.len(), 2);
+
+    // An out-of-bounds src_width MUST NOT bridge.
+    push_coalesced_direct_lazy(
+        &mut out,
+        &1u32,
+        1280,
+        1300, // 1280 + 128 = 1408 > 1300
+        &2u32,
+        1280,
+        128,
+        |a, b| a == b,
+        |a, b| a == b,
+        |x| *x,
+        |x| *x,
+    );
+    assert_eq!(out.len(), 3);
+}
+
+/// Wave 5B pre-screen (`#[ignore = "perf-screen"]`): models 1,000 non-256B-multiple
+/// root CBV fills (192B each, 256B-aligned in `src` & `dst`) comparing strict
+/// contiguous coalescing (0 merges -> 1,000 `CopyBufferRegion`s) vs 256B CBV
+/// padding coalescing (20 groups -> 20 `CopyBufferRegion`s, -98% copies).
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_cbv_gap_coalesce() {
+    let Some(h) = crate::host::host() else {
+        println!("perf_screen_cbv_gap_coalesce: skipped (no host GPU)");
+        return;
+    };
+    let Some(src_buf) = h.uav_buffer(4 << 20) else {
+        return;
+    };
+    let Some(dst_buf) = h.uav_buffer(4 << 20) else {
+        return;
+    };
+    let src_shadow = crate::shadow::Shadow::test_backed(src_buf, 0x3000_0000, 4 << 20);
+    const FILLS: usize = 1_000;
+    const SAMPLES: usize = 30;
+
+    let run_strict = || -> (u64, usize) {
+        let mut out: Vec<(Arc<Shadow>, u64, ID3D12Resource, u64, u64)> = Vec::with_capacity(FILLS);
+        let t0 = std::time::Instant::now();
+        for i in 0..FILLS {
+            let group = i / 50;
+            let in_group = i % 50;
+            let off = (group * 16384 + in_group * 256) as u64;
+            push_coalesced_direct(
+                &mut out,
+                src_shadow.clone(),
+                off,
+                dst_buf.clone(),
+                off,
+                192,
+                |a, b| a.buffer.as_raw() == b.buffer.as_raw(),
+                |a, b| a.as_raw() == b.as_raw(),
+            );
+        }
+        let ns = t0.elapsed().as_nanos() as u64;
+        std::hint::black_box(&out);
+        (ns, out.len())
+    };
+
+    let run_gap = || -> (u64, usize) {
+        let mut out: Vec<(Arc<Shadow>, u64, ID3D12Resource, u64, u64)> = Vec::with_capacity(64);
+        let t0 = std::time::Instant::now();
+        for i in 0..FILLS {
+            let group = i / 50;
+            let in_group = i % 50;
+            let off = (group * 16384 + in_group * 256) as u64;
+            push_coalesced_direct_lazy(
+                &mut out,
+                &src_shadow,
+                off,
+                src_shadow.width(),
+                &dst_buf,
+                off,
+                192,
+                |a, b| a.buffer.as_raw() == b.buffer.as_raw(),
+                |a, b| a.as_raw() == b.as_raw(),
+                Arc::clone,
+                Clone::clone,
+            );
+        }
+        let ns = t0.elapsed().as_nanos() as u64;
+        std::hint::black_box(&out);
+        (ns, out.len())
+    };
+
+    let (_, n_strict) = run_strict();
+    let (_, n_gap) = run_gap();
+    assert_eq!(n_strict, FILLS);
+    assert_eq!(n_gap, FILLS / 50);
+
+    for _ in 0..5 {
+        let _ = run_strict();
+        let _ = run_gap();
+    }
+    let mut s_base = Vec::with_capacity(SAMPLES);
+    let mut s_opt = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        s_base.push(run_strict().0);
+        s_opt.push(run_gap().0);
+    }
+    s_base.sort_unstable();
+    s_opt.sort_unstable();
+    let b_med = s_base[SAMPLES / 2] as f64 / 1e3;
+    let b_p95 = s_base[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let o_med = s_opt[SAMPLES / 2] as f64 / 1e3;
+    let o_p95 = s_opt[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let o_iqr = (s_opt[(SAMPLES * 3) / 4] - s_opt[SAMPLES / 4]) as f64 / 1e3;
+    let pct = (1.0 - o_med / b_med) * 100.0;
+    println!(
+        "perf_screen_cbv_gap_coalesce ({FILLS} 192B CBVs: {n_strict} -> {n_gap} CopyBufferRegions): strict med={b_med:.1}us (p95={b_p95:.1}) -> 256B-gap med={o_med:.1}us (p95={o_p95:.1}, iqr={o_iqr:.1}) ({pct:+.1}%)"
+    );
 }

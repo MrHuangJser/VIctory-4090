@@ -508,7 +508,7 @@ pub(super) static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// when streaming geometry during gameplay.
 pub(super) const BAR_HEAP_BYTES: u64 = 64 << 20;
 pub(super) const BAR_HEAP_ALIGN: u64 = 64 << 10;
-pub(super) const BAR_SPARE_HEAPS_MAX: usize = 2;
+pub(super) const BAR_SPARE_HEAPS_MAX: usize = 3;
 
 pub(super) fn bar_window_heap_enabled() -> bool {
     crate::toggled!("VICTORY_BAR_WINDOW_HEAP")
@@ -521,16 +521,41 @@ unsafe impl Send for SendHeap {}
 // SAFETY: D3D12 `ID3D12Heap` is a free-threaded COM object.
 unsafe impl Sync for SendHeap {}
 
+/// A retired, already-placed and persistently-mapped unique `ID3D12Resource`
+/// cached inside its [`BarHeapBlock`] so steady-state reuse of identical-sized
+/// BAR loose windows (`4 MiB` / `6 MiB`) executes 0 `CreatePlacedResource` and
+/// 0 `ID3D12Resource::Map` (`DxgkLock2`) calls.
+pub(super) struct CachedBarSlot {
+    pub(super) offset: u64,
+    pub(super) len: u64,
+    pub(super) prezeroed: bool,
+    pub(super) buffer: ID3D12Resource,
+    pub(super) data: usize,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded and `data` is its uniquely owned
+// persistent CPU mapping while parked inside `BAR_HEAPS`.
+unsafe impl Send for CachedBarSlot {}
+
 pub(super) struct BarHeapSlot {
     pub(super) heap_id: u64,
     pub(super) _heap: Arc<SendHeap>,
     pub(super) offset: u64,
     pub(super) len: u64,
+    pub(super) prezeroed: bool,
+    /// Populated only inside `Shadow::drop` (never while `Shadow` is live,
+    /// preserving `host::references(&shadow.buffer) == 1`) so `BarHeapSlot::drop`
+    /// returns the already-mapped unique `ID3D12Resource` to `BAR_HEAPS`.
+    pub(super) cached: Option<(ID3D12Resource, usize)>,
 }
+
+// SAFETY: `BarHeapSlot::cached` holds a free-threaded `ID3D12Resource` and its
+// persistent mapped address.
+unsafe impl Send for BarHeapSlot {}
 
 impl Drop for BarHeapSlot {
     fn drop(&mut self) {
-        bar_heap_free(self.heap_id, self.offset, self.len);
+        bar_heap_free(self.heap_id, self.offset, self.len, self.prezeroed, self.cached.take());
     }
 }
 
@@ -539,11 +564,47 @@ pub(super) struct BarHeapBlock {
     pub(super) heap: Arc<SendHeap>,
     pub(super) size: u64,
     pub(super) bump: u64,
-    pub(super) free: Vec<(u64, u64)>,
+    /// `(offset, len, prezeroed)` free spans sorted by `offset`.
+    pub(super) free: Vec<(u64, u64, bool)>,
+    /// Retired exact-size placed+mapped unique `ID3D12Resource` slots ready for
+    /// instant zero-`Map` reuse.
+    pub(super) cached_slots: Vec<CachedBarSlot>,
     pub(super) in_use: u64,
 }
 
 impl BarHeapBlock {
+    pub(super) fn alloc_cached(&mut self, len: u64) -> Option<(u64, bool, ID3D12Resource, *mut u8)> {
+        let pos = self.cached_slots.iter().position(|s| s.len == len)?;
+        let slot = self.cached_slots.swap_remove(pos);
+        self.in_use += len;
+        Some((slot.offset, !slot.prezeroed, slot.buffer, slot.data as *mut u8))
+    }
+
+    pub(super) fn drain_cached_into_free(&mut self, dropped_res: &mut Vec<ID3D12Resource>) {
+        for slot in self.cached_slots.drain(..) {
+            // `in_use` was already decremented when the slot was cached; only
+            // return its address range to `free` without double-decrementing.
+            let pos = self.free.partition_point(|&(o, _, _)| o < slot.offset);
+            self.free.insert(pos, (slot.offset, slot.len, slot.prezeroed));
+            if pos + 1 < self.free.len() {
+                let (a_o, a_l, a_c) = self.free[pos];
+                let (b_o, b_l, b_c) = self.free[pos + 1];
+                if a_o + a_l == b_o {
+                    self.free[pos] = (a_o, a_l + b_l, a_c && b_c);
+                    self.free.remove(pos + 1);
+                }
+            }
+            if pos > 0 {
+                let (a_o, a_l, a_c) = self.free[pos - 1];
+                let (b_o, b_l, b_c) = self.free[pos];
+                if a_o + a_l == b_o {
+                    self.free[pos - 1] = (a_o, a_l + b_l, a_c && b_c);
+                    self.free.remove(pos);
+                }
+            }
+            dropped_res.push(slot.buffer);
+        }
+    }
     pub(super) fn alloc(&mut self, len: u64) -> Option<(u64, bool)> {
         if self.bump + len <= self.size {
             let off = self.bump;
@@ -552,7 +613,7 @@ impl BarHeapBlock {
             return Some((off, false));
         }
         let mut best: Option<(usize, u64)> = None;
-        for (i, &(_, flen)) in self.free.iter().enumerate() {
+        for (i, &(_, flen, _)) in self.free.iter().enumerate() {
             if flen >= len && best.is_none_or(|(_, blen)| flen < blen) {
                 best = Some((i, flen));
                 if flen == len {
@@ -561,40 +622,42 @@ impl BarHeapBlock {
             }
         }
         let (idx, flen) = best?;
-        let off = self.free[idx].0;
+        let (off, _, clean) = self.free[idx];
         if flen == len {
             self.free.remove(idx);
         } else {
-            self.free[idx] = (off + len, flen - len);
+            self.free[idx] = (off + len, flen - len, clean);
         }
         self.in_use += len;
-        Some((off, true))
+        Some((off, !clean))
     }
 
-    pub(super) fn free_range(&mut self, offset: u64, len: u64) {
+    pub(super) fn free_range(&mut self, offset: u64, len: u64, clean: bool) {
         self.in_use = self.in_use.saturating_sub(len);
-        let pos = self.free.partition_point(|&(o, _)| o < offset);
-        self.free.insert(pos, (offset, len));
+        let pos = self.free.partition_point(|&(o, _, _)| o < offset);
+        self.free.insert(pos, (offset, len, clean));
         if pos + 1 < self.free.len() {
-            let (a_o, a_l) = self.free[pos];
-            let (b_o, b_l) = self.free[pos + 1];
+            let (a_o, a_l, a_c) = self.free[pos];
+            let (b_o, b_l, b_c) = self.free[pos + 1];
             if a_o + a_l == b_o {
-                self.free[pos].1 = a_l + b_l;
+                self.free[pos] = (a_o, a_l + b_l, a_c && b_c);
                 self.free.remove(pos + 1);
             }
         }
         if pos > 0 {
-            let (a_o, a_l) = self.free[pos - 1];
-            let (b_o, b_l) = self.free[pos];
+            let (a_o, a_l, a_c) = self.free[pos - 1];
+            let (b_o, b_l, b_c) = self.free[pos];
             if a_o + a_l == b_o {
-                self.free[pos - 1].1 = a_l + b_l;
+                self.free[pos - 1] = (a_o, a_l + b_l, a_c && b_c);
                 self.free.remove(pos);
             }
         }
     }
 
     pub(super) fn free_bytes(&self) -> u64 {
-        (self.size - self.bump) + self.free.iter().map(|&(_, l)| l).sum::<u64>()
+        (self.size - self.bump)
+            + self.free.iter().map(|&(_, l, _)| l).sum::<u64>()
+            + self.cached_slots.iter().map(|s| s.len).sum::<u64>()
     }
 }
 
@@ -632,6 +695,25 @@ pub(super) static BAR_HEAPS: (Mutex<BarHeapPool>, std::sync::Condvar) =
 /// `[placed_fresh, placed_reused, heaps_created, heaps_released, fallbacks]`.
 pub(super) static BAR_HEAP_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Whether allocating `alloc` bytes in Resizable BAR window VRAM fits within
+/// local VRAM headroom (`<= 90%` and `>= 1.5 GiB` reserve on `>= 14 GiB` DXGI
+/// budgets, `<= 80%` on smaller GPUs). Matches `host/cross.rs` and
+/// `host/send.rs` so pre-drained textures (`~85%` VRAM) never shut off
+/// `BarHeapPool` on 16–24 GiB+ cards and spill streaming windows to SysRAM.
+pub(super) fn bar_window_vram_fits(budget: u64, used: u64, alloc: u64) -> bool {
+    if budget == 0 {
+        return true;
+    }
+    const FOURTEEN_GIB: u64 = 14 << 30;
+    const RESERVE: u64 = 1536 << 20;
+    let after = used.saturating_add(alloc);
+    if budget >= FOURTEEN_GIB {
+        u128::from(after) * 100 <= u128::from(budget) * 90 && budget.saturating_sub(after) >= RESERVE
+    } else {
+        after <= budget / 10 * 8
+    }
+}
+
 pub(super) fn ensure_bar_prewarmer() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -647,9 +729,12 @@ pub(super) fn ensure_bar_prewarmer() {
                             pool = BAR_HEAPS.1.wait(pool).unwrap_or_else(|e| e.into_inner());
                         }
                         pool.want_prewarm = false;
-                        if pool.spare_heaps.is_empty()
-                            && pool.available_bytes() < BAR_HEAP_BYTES
-                            && !crate::residency::pressured()
+                        // BAR heaps live in discrete VRAM (`GPU_UPLOAD`), not host RAM,
+                        // so gate background prewarming on `critical_commit()` and VRAM
+                        // headroom rather than soft host physical RAM `pressured()`.
+                        if pool.spare_heaps.len() < BAR_SPARE_HEAPS_MAX
+                            && pool.available_bytes() < 2 * BAR_HEAP_BYTES
+                            && !crate::residency::critical_commit()
                             && pool.total_heap_bytes + BAR_HEAP_BYTES <= most
                         {
                             pool.prewarm_in_flight = true;
@@ -664,7 +749,7 @@ pub(super) fn ensure_bar_prewarmer() {
                     }
                     let heap = host().and_then(|h| {
                         if let Some([budget, used, ..]) = h.video_memory()
-                            && used + BAR_HEAP_BYTES > budget / 10 * 8
+                            && !bar_window_vram_fits(budget, used, BAR_HEAP_BYTES)
                         {
                             return None;
                         }
@@ -675,7 +760,7 @@ pub(super) fn ensure_bar_prewarmer() {
                         let mut pool = BAR_HEAPS.0.lock().unwrap_or_else(|e| e.into_inner());
                         pool.prewarm_in_flight = false;
                         match heap {
-                            Some(h) if pool.spare_heaps.len() < BAR_SPARE_HEAPS_MAX && !crate::residency::pressured() => {
+                            Some(h) if pool.spare_heaps.len() < BAR_SPARE_HEAPS_MAX && !crate::residency::critical_commit() => {
                                 pool.spare_heaps.push(Arc::new(SendHeap(h)));
                                 BAR_HEAP_STATS[2].fetch_add(1, Ordering::Relaxed);
                             }
@@ -695,30 +780,60 @@ pub(super) fn ensure_bar_prewarmer() {
     });
 }
 
-pub(super) fn bar_heap_free(heap_id: u64, offset: u64, len: u64) {
-    let mut released: Option<Arc<SendHeap>> = None;
+pub(super) fn bar_heap_free(
+    heap_id: u64,
+    offset: u64,
+    len: u64,
+    clean: bool,
+    cached: Option<(ID3D12Resource, usize)>,
+) {
+    let mut released_res: Vec<ID3D12Resource> = Vec::new();
+    let mut released_heap: Option<Arc<SendHeap>> = None;
     {
         let mut pool = BAR_HEAPS.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = pool.blocks.iter().position(|b| b.id == heap_id) {
-            pool.blocks[pos].free_range(offset, len);
+            if !crate::residency::critical_commit()
+                && let Some((buffer, data)) = cached
+            {
+                let block = &mut pool.blocks[pos];
+                block.in_use = block.in_use.saturating_sub(len);
+                block.cached_slots.push(CachedBarSlot {
+                    offset,
+                    len,
+                    prezeroed: clean,
+                    buffer,
+                    data,
+                });
+            } else {
+                if let Some((buffer, _)) = cached {
+                    released_res.push(buffer);
+                }
+                pool.blocks[pos].free_range(offset, len, clean);
+            }
             if pool.blocks[pos].in_use == 0 {
                 let empty_blocks = pool.blocks.iter().filter(|b| b.in_use == 0).count();
-                if empty_blocks > 1 || crate::residency::pressured() {
+                if empty_blocks > 1 || crate::residency::critical_commit() {
                     let block = pool.blocks.swap_remove(pos);
                     pool.total_heap_bytes = pool.total_heap_bytes.saturating_sub(block.size);
                     BAR_HEAP_STATS[3].fetch_add(1, Ordering::Relaxed);
-                    released = Some(block.heap);
+                    released_res.extend(block.cached_slots.into_iter().map(|s| s.buffer));
+                    released_heap = Some(block.heap);
                 }
             }
+        } else if let Some((buffer, _)) = cached {
+            released_res.push(buffer);
         }
     }
-    drop(released);
+    // Always release placed resources before their parent `ID3D12Heap`.
+    drop(released_res);
+    drop(released_heap);
 }
 
 pub(super) fn trim_bar_heaps(pressured: bool) {
     if !pressured {
         return;
     }
+    let mut dropped_res: Vec<ID3D12Resource> = Vec::new();
     let mut dropped: Vec<Arc<SendHeap>> = Vec::new();
     {
         let mut pool = BAR_HEAPS.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -734,12 +849,14 @@ pub(super) fn trim_bar_heaps(pressured: bool) {
                 let b = pool.blocks.swap_remove(i);
                 pool.total_heap_bytes = pool.total_heap_bytes.saturating_sub(b.size);
                 BAR_HEAP_STATS[3].fetch_add(1, Ordering::Relaxed);
+                dropped_res.extend(b.cached_slots.into_iter().map(|s| s.buffer));
                 dropped.push(b.heap);
             } else {
                 i += 1;
             }
         }
     }
+    drop(dropped_res);
     drop(dropped);
 }
 
@@ -788,16 +905,39 @@ pub(super) fn alloc_bar_window_placed(
     }
     let alloc_size = size.next_multiple_of(BAR_HEAP_ALIGN);
     ensure_bar_prewarmer();
+    let mut evicted_res: Vec<ID3D12Resource> = Vec::new();
     let claim = {
         let mut pool = BAR_HEAPS.0.lock().unwrap_or_else(|e| e.into_inner());
         if pool.unsupported {
             return None;
         }
+        // Fast path: reuse an exact-size already-placed & persistently-mapped
+        // unique `ID3D12Resource` with 0 `CreatePlacedResource` and 0 `Map()`.
         let mut found = None;
         for b in &mut pool.blocks {
-            if let Some((off, needs_zero)) = b.alloc(alloc_size) {
-                found = Some((b.id, b.heap.clone(), off, needs_zero));
+            if let Some((off, needs_zero, buffer, data)) = b.alloc_cached(alloc_size) {
+                found = Some((b.id, b.heap.clone(), off, needs_zero, true, Some((buffer, data))));
                 break;
+            }
+        }
+        if found.is_none() {
+            for b in &mut pool.blocks {
+                let was_bump = b.bump + alloc_size <= b.size;
+                if let Some((off, needs_zero)) = b.alloc(alloc_size) {
+                    found = Some((b.id, b.heap.clone(), off, needs_zero, !was_bump, None));
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            for b in &mut pool.blocks {
+                if !b.cached_slots.is_empty() && b.free_bytes() >= alloc_size {
+                    b.drain_cached_into_free(&mut evicted_res);
+                    if let Some((off, needs_zero)) = b.alloc(alloc_size) {
+                        found = Some((b.id, b.heap.clone(), off, needs_zero, true, None));
+                        break;
+                    }
+                }
             }
         }
         if found.is_none()
@@ -811,14 +951,15 @@ pub(super) fn alloc_bar_window_placed(
                 size: BAR_HEAP_BYTES,
                 bump: alloc_size,
                 free: Vec::new(),
+                cached_slots: Vec::new(),
                 in_use: alloc_size,
             });
-            found = Some((id, spare, 0, false));
+            found = Some((id, spare, 0, false, false, None));
         }
         if let Some(got) = found {
-            if pool.available_bytes() < BAR_HEAP_BYTES
+            if pool.available_bytes() < 2 * BAR_HEAP_BYTES
                 && !pool.prewarm_in_flight
-                && pool.spare_heaps.is_empty()
+                && pool.spare_heaps.len() < BAR_SPARE_HEAPS_MAX
             {
                 pool.want_prewarm = true;
                 BAR_HEAPS.1.notify_one();
@@ -832,13 +973,14 @@ pub(super) fn alloc_bar_window_placed(
             Err(false)
         }
     };
-    let (heap_id, heap, off, needs_zero) = match claim {
+    drop(evicted_res);
+    let (heap_id, heap, off, needs_zero, reused, cached_pair) = match claim {
         Ok(got) => got,
         Err(false) => return None,
         Err(true) => {
             let vram_ok = host
                 .video_memory()
-                .is_none_or(|[budget, used, ..]| used + BAR_HEAP_BYTES <= budget / 10 * 8);
+                .is_none_or(|[budget, used, ..]| bar_window_vram_fits(budget, used, BAR_HEAP_BYTES));
             let new_heap = if vram_ok { host.mapped_card_heap(BAR_HEAP_BYTES) } else { None };
             let Some(new_heap) = new_heap else {
                 let mut pool = BAR_HEAPS.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -860,16 +1002,17 @@ pub(super) fn alloc_bar_window_placed(
                 size: BAR_HEAP_BYTES,
                 bump: alloc_size,
                 free: Vec::new(),
+                cached_slots: Vec::new(),
                 in_use: alloc_size,
             });
-            if pool.available_bytes() < BAR_HEAP_BYTES
+            if pool.available_bytes() < 2 * BAR_HEAP_BYTES
                 && !pool.prewarm_in_flight
-                && pool.spare_heaps.is_empty()
+                && pool.spare_heaps.len() < BAR_SPARE_HEAPS_MAX
             {
                 pool.want_prewarm = true;
                 BAR_HEAPS.1.notify_one();
             }
-            (id, arc, 0, false)
+            (id, arc, 0, false, false, None)
         }
     };
     let slot = BarHeapSlot {
@@ -877,16 +1020,27 @@ pub(super) fn alloc_bar_window_placed(
         _heap: heap.clone(),
         offset: off,
         len: alloc_size,
+        prezeroed: false,
+        cached: None,
     };
-    let Some((buffer, data)) = host.placed_mapped_card_buffer(&heap.0, off, size, true) else {
-        drop(slot);
-        BAR_HEAP_STATS[4].fetch_add(1, Ordering::Relaxed);
-        return None;
+    let (buffer, data) = match cached_pair {
+        Some(pair) => pair,
+        None => match host.placed_mapped_card_buffer(&heap.0, off, size, true) {
+            Some(pair) => pair,
+            None => {
+                drop(slot);
+                BAR_HEAP_STATS[4].fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        },
     };
     if needs_zero {
         // SAFETY: `data` is a uniquely owned persistent mapping of `size` bytes
-        // inside a recycled retired slot; zeroing matches fresh D3D12 buffers.
+        // inside a recycled retired slot that was not pre-zeroed; zeroing matches
+        // fresh D3D12 buffers.
         unsafe { std::ptr::write_bytes(data, 0, size as usize) };
+    }
+    if reused {
         BAR_HEAP_STATS[1].fetch_add(1, Ordering::Relaxed);
     } else {
         BAR_HEAP_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -910,7 +1064,7 @@ pub(super) fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, O
         return Some((buffer, data, Some(slot)));
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && !bar_window_vram_fits(budget, used, size)
     {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;

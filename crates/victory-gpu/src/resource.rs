@@ -2677,13 +2677,17 @@ fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, fram
 
 /// The budget less what is left free for the host's own needs that are
 /// made with no room test (render target bursts, buffer copies, upload
-/// buffers): 768 MiB or a twentieth of the budget, whichever is more; never
-/// under 90 % of it. A flat 90 % left 1,060 MB of a 10,600 MB budget unused
-/// while new textures waited (2026-11-26 16:52 run: "no room" at 9,526 to
-/// 9,881 MB weighed against 9,519 to 9,583); this gives about 290 MB of it
-/// to textures there, and keeps 90 % on cards of 7.5 GB or less.
+/// buffers): on `>= 14 GiB` DXGI budgets (16–24+ GiB GPUs), cap at `86%`
+/// (strictly below `BarHeapPool`'s `90%`, `hwrt`'s `91%`, and `cross-shadow`
+/// `BAR`'s `92%` cutoffs so driving texture streams never evict `BAR 64 MB`
+/// or `HWRT` arenas mid-drive, while still leaving `> 18 GiB` on 24 GiB cards).
+/// On smaller (`< 14 GiB`) budgets, keep 768 MiB or 5% free, never under 90%.
 #[cfg(any(windows, test))]
 fn line_for(budget: u64) -> u64 {
+    const HIGH_VRAM_BUDGET: u64 = 14 << 30;
+    if budget >= HIGH_VRAM_BUDGET {
+        return budget / 100 * 86;
+    }
     budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
 }
 
@@ -2712,7 +2716,7 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
 }
 
@@ -4076,7 +4080,7 @@ impl Drop for HostTexture {
 /// (never released), for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
 /// Moves the host texture to `wanted` (a host texture state); the host
@@ -4822,8 +4826,8 @@ pub(crate) extern "system" fn create_at_address(
 /// its host texture is let go when nothing names it any more
 /// ([`let_go_idle`]) and made again on the next use.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -4954,7 +4958,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
     Some(*found as This)
 }
@@ -4991,7 +4995,7 @@ pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
     let words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
     let address = at as u64;
     let block = |f: u32| element(pc_format(f));
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
         .filter(|&((_, k), &r)| {
             r != this as usize
@@ -5028,12 +5032,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if let Some(written) = crate::texture::host_written_like(address, desc) {
         return Some(written);
     }
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`). Diagnostics builds only: without
-    // that feature this whole block -- its mutex, its set, and its O(seen
-    // so far at this address) scan on every new raw description -- does
-    // not exist, not just "does nothing"; see `PLACED_RAW`.
     #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
@@ -5049,14 +5047,19 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
+    {
+        let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&r) = map.get(&(address, *desc)) {
+            return Some(r as This);
+        }
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
         return None;
     }
+    // Create the placed resource outside `PLACED_TEXTURES.write()` so concurrent
+    // `victory-list-*` readers never stall behind `create_at_address`.
     let mut out = std::ptr::null();
     let made = create_at_address(
         std::ptr::null(),
@@ -5070,7 +5073,21 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
+    let winner = {
+        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&existing) = map.get(&(address, *desc)) {
+            Some(existing as This)
+        } else {
+            map.insert((address, *desc), out as usize);
+            None
+        }
+    };
+    if let Some(existing) = winner {
+        // `out` was just created with refcount 1 and lost the race;
+        // release it cleanly so the winning entry owns the address+desc slot.
+        crate::object::release(out as This);
+        return Some(existing);
+    }
     tracing::debug!(
         address = format_args!("{address:#x}"),
         width = d.width,
@@ -5082,8 +5099,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         layout = format_args!("{:#x}", d.layout),
         "placed texture from a view"
     );
-    // (The table's lock goes before anything below takes it again.)
-    drop(map);
     // Over a texture the host copied into, of another block format: its
     // levels from that texture, not from title memory.
     if let Some(source) = crate::texture::host_written_block_like(address, desc) {

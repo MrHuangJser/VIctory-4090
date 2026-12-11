@@ -1537,15 +1537,23 @@ fn texture_floor_scales_with_vram_budget() {
     assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
 }
 
-/// The texture queue's line: the budget less 768 MiB or 5 %, never under
-/// 90 % of it.
+/// The texture queue's line: on `< 14 GiB` budgets, the budget less 768 MiB or
+/// 5%, never under 90%; on `>= 14 GiB` budgets (16–24+ GiB cards), capped at
+/// `86%` strictly below `BarHeapPool`'s `90%` / `HWRT`'s `91%` / `BAR`'s `92%`
+/// cutoffs so texture streaming never evicts `BAR` mid-drive.
 #[test]
 fn room_line_follows_the_budget() {
     const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
     // 10,600 MB: 768 MiB free (92.8 %), not 1,060 MB.
     assert_eq!(line_for(10_600 * MIB), 9_832 * MIB);
-    // 24 GB: 5 % free.
-    assert_eq!(line_for(24_000 * MIB), 22_800 * MIB);
+    // 16–24 GiB (`>= 14 GiB` DXGI budget): capped at 86% (< 90% BarHeapPool cutoff).
+    let b16 = 15 * GIB;
+    assert_eq!(line_for(b16), b16 / 100 * 86);
+    assert!(line_for(b16) < b16 / 100 * 90);
+    let b24 = 24_000 * MIB;
+    assert_eq!(line_for(b24), b24 / 100 * 86);
+    assert!(line_for(b24) < b24 / 100 * 90);
     // 6 GB: 90 % (768 MiB would be more than a tenth).
     assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
     assert_eq!(line_for(0), 0);
@@ -1588,7 +1596,8 @@ fn unsupported_frame_generation_uses_the_conservative_texture_limit() {
     let b16 = 15 * GIB;
     assert_eq!(room_line_for(b16, None, true, true), b16 / 100 * 85);
     let b24 = 21_600 * MIB;
-    assert_eq!(room_line_for(b24, None, true, true), b24 - 2 * GIB);
+    assert_eq!(room_line_for(b24, None, true, true), b24 / 100 * 86);
+    assert!(room_line_for(b24, None, false, false) < b24 / 100 * 90);
 }
 
 /// The room kept for render targets goes once the world's targets are

@@ -1978,17 +1978,19 @@ pub(crate) fn submitted(id: u64, camera: Option<fsr::camera::Recording>) {
     }
 }
 
-/// Bilinear compute blit used when DLSS is dynamically toggled OFF mid-game
-/// while `camera.render != camera.output` (e.g., booted in Quality 67% and
-/// toggled OFF live). When `render == output` with matching formats, `CopyResource`
-/// runs directly with zero shader overhead.
+/// Jitter-compensated bilinear compute blit used when DLSS is dynamically
+/// toggled OFF mid-game. When `render == output` with matching formats AND
+/// zero camera jitter, `CopyResource` runs directly; otherwise the shader
+/// shifts sample UV by `jitter` to cancel Halton TAA sub-pixel camera shake.
 pub(crate) const DLSS_BYPASS_BLIT_HLSL: &str = r#"
-#define RS "RootFlags(0), RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootFlags(0), RootConstants(num32BitConstants=6, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 cbuffer Params : register(b0) {
     uint out_w;
     uint out_h;
     float inv_w;
     float inv_h;
+    float jitter_u;
+    float jitter_v;
 };
 Texture2D<float4> src : register(t0);
 RWTexture2D<float4> dst : register(u0);
@@ -1997,7 +1999,7 @@ SamplerState lin : register(s0);
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= out_w || id.y >= out_h) return;
-    float2 uv = (float2(id.xy) + 0.5) * float2(inv_w, inv_h);
+    float2 uv = (float2(id.xy) + 0.5) * float2(inv_w, inv_h) + float2(jitter_u, jitter_v);
     dst[id.xy] = src.SampleLevel(lin, uv, 0);
 }
 "#;
@@ -2024,11 +2026,13 @@ fn bypass_dlss_pass(
     output: &(ID3D12Resource, u32),
     render: [u32; 2],
     out_size: [u32; 2],
+    jitter: [f32; 2],
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
     // SAFETY: live D3D12 textures and open command list.
     let (in_desc, out_desc) = unsafe { (colour.0.GetDesc(), output.0.GetDesc()) };
-    if render == out_size && in_desc.Format == out_desc.Format {
+    let has_jitter = jitter[0].abs() > 1e-4 || jitter[1].abs() > 1e-4;
+    if render == out_size && in_desc.Format == out_desc.Format && !has_jitter {
         let in_state = D3D12_RESOURCE_STATES(colour.1 as i32);
         let out_state = D3D12_RESOURCE_STATES(output.1 as i32);
         let mut pre = Vec::with_capacity(2);
@@ -2105,11 +2109,13 @@ fn bypass_dlss_pass(
         return false;
     };
     let slot = (blit.turn.fetch_add(1, Relaxed) % 32) * 2;
-    let params: [u32; 4] = [
+    let params: [u32; 6] = [
         out_size[0],
         out_size[1],
         (1.0f32 / out_size[0].max(1) as f32).to_bits(),
         (1.0f32 / out_size[1].max(1) as f32).to_bits(),
+        (-jitter[0] / render[0].max(1) as f32).to_bits(),
+        (-jitter[1] / render[1].max(1) as f32).to_bits(),
     ];
     // SAFETY: live device, shader-visible descriptor ring slot, open command list, and SRV/UAV textures.
     unsafe {
@@ -2139,7 +2145,7 @@ fn bypass_dlss_pass(
         host.list.SetDescriptorHeaps(&[Some(blit.heap.clone())]);
         host.list.SetComputeRootSignature(&blit.root);
         host.list.SetPipelineState(&blit.pso);
-        host.list.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+        host.list.SetComputeRoot32BitConstants(0, 6, params.as_ptr().cast(), 0);
         host.list.SetComputeRootDescriptorTable(1, gpu);
         host.list.Dispatch(out_size[0].div_ceil(8), out_size[1].div_ceil(8), 1);
     }
@@ -2175,7 +2181,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         let [Some(colour), Some(output)] = pair else {
             return false;
         };
-        if !bypass_dlss_pass(host, &colour, &output, camera.render, camera.output) {
+        if !bypass_dlss_pass(host, &colour, &output, camera.render, camera.output, camera.jitter) {
             return fail("DLSS bypass blit failed");
         }
         crate::external::output_written(up.resources[OUTPUT].0);
@@ -2520,7 +2526,7 @@ const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 /// generation runs on our swap chain and `VICTORY_FRAMEGEN_HUDLESS` is not 0.
 #[inline]
 pub(crate) fn hudless_wanted() -> bool {
-    HUDLESS_WANTED.load(Relaxed)
+    HUDLESS_WANTED.load(Relaxed) && framegen_wanted() != 0
 }
 
 static HUDLESS_WANTED: AtomicBool = AtomicBool::new(false);
@@ -2749,6 +2755,26 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         once!(warn, "DLSS Frame Generation: the line of submissions did not start; frame generation stays off");
         return None;
     }
+    let mut calls = calls();
+    // Advance `VICTORY_FRAMEGEN_CYCLE` even while FG is currently off so automated
+    // cycling tests still toggle FG on schedule.
+    static CYCLE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let every = *CYCLE.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_CYCLE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if every > 0 {
+        static PRESENTS: AtomicU32 = AtomicU32::new(0);
+        let n = PRESENTS.fetch_add(1, Relaxed);
+        if n.is_multiple_of(every) {
+            set_framegen([2, 4, 0, 6][(n / every % 4) as usize]);
+        }
+    }
+    let wanted = framegen_wanted();
+    // When frame generation is off and already disabled in Streamline, skip
+    // per-frame token creation, 4x PCL markers, slSetConstants, slSetTagForFrame,
+    // and hudless lookup; Streamline's proxy swap chain still observes Present().
+    if wanted == 0 && !calls.framegen_on && !calls.reflex_on {
+        FG_OFF.fetch_add(1, Relaxed);
+        return None;
+    }
     // Where the interface is no plane of its own (Series X): the copy of
     // this texture taken in front of the title's interface composite.
     let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
@@ -2777,7 +2803,6 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         unsafe { marker(m, token) };
         spent(T_MARKERS, began);
     };
-    let mut calls = calls();
     if calls.simulating != Some(frame) {
         mark(abi::SIMULATION_START);
     }
@@ -2869,18 +2894,6 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     };
     // What is asked right now (the F1 menu changes it while the title runs): off, or the frames
     // shown for each one rendered. The swap chain stays Streamline's proxy either way.
-    // `VICTORY_FRAMEGEN_CYCLE=<presents>` (a check with nobody at the keys): the amount is asked
-    // anew every that many presents, in turn 2, 4, off and 6, as the settings menu would.
-    static CYCLE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let every = *CYCLE.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_CYCLE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-    if every > 0 {
-        static PRESENTS: AtomicU32 = AtomicU32::new(0);
-        let n = PRESENTS.fetch_add(1, Relaxed);
-        if n.is_multiple_of(every) {
-            set_framegen([2, 4, 0, 6][(n / every % 4) as usize]);
-        }
-    }
-    let wanted = framegen_wanted();
     if (wanted != 0) != calls.reflex_on {
         set_reflex(functions, wanted != 0);
         calls.reflex_on = wanted != 0;

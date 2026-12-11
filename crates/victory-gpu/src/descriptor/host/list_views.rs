@@ -91,8 +91,6 @@ pub(crate) struct Listed {
 pub(super) struct ListViewCold {
     pub(super) view: Option<View>,
     pub(super) kept: Kept,
-    pub(super) tex_gen: u64,
-    pub(super) made_frame: u64,
     pub(super) ready: (u64, usize, bool),
     pub(super) ready_uav: (u64, bool, bool),
     pub(super) tabled: Option<(u32, bool)>,
@@ -212,8 +210,6 @@ impl ListView {
             Box::new(ListViewCold {
                 view: None,
                 kept: None,
-                tex_gen: 0,
-                made_frame: frame,
                 ready: (0, 0, false),
                 ready_uav: (0, false, false),
                 tabled: None,
@@ -258,17 +254,16 @@ impl ListView {
             Box::new(ListViewCold {
                 view,
                 kept,
-                tex_gen,
-                made_frame: frame,
                 ready: (0, 0, false),
                 ready_uav: (0, false, false),
                 tabled: None,
                 tabled_rec: u64::MAX,
             })
         });
-        let (buf_shadow, buf_start, buf_len) = match buf_copy {
-            Some((s, start, len)) => (Some(s), start, len),
-            None => (None, 0, 0),
+        let (buf_shadow, buf_start, buf_len, ready_buf) = match buf_copy {
+            Some((s, start, len)) => (Some(s), start, len, 0),
+            None if !is_buf => (None, tex_gen, frame, u64::MAX),
+            None => (None, 0, 0, 0),
         };
         Self {
             buf_shadow,
@@ -276,7 +271,7 @@ impl ListView {
             buf_len,
             cold,
             pinned,
-            ready_buf: 0,
+            ready_buf,
             at_plus_one: std::num::NonZeroU32::new(at + 1).expect("at < ListViews::SLOTS"),
             stride_word,
             last_used_frame: frame as u32,
@@ -317,11 +312,6 @@ impl ListView {
     #[inline]
     pub(super) fn is_placed_buf(&self) -> bool {
         (self.flags & LV_PLACED_BUF) != 0
-    }
-
-    #[inline]
-    pub(super) fn is_cross_frame(&self) -> bool {
-        (self.flags & LV_CROSS_FRAME) != 0
     }
 
     #[inline]
@@ -396,11 +386,18 @@ impl ListView {
 
     #[inline]
     pub(crate) fn tabled_rec(&self) -> u64 {
-        self.cold.as_deref().map_or(u64::MAX, |c| c.tabled_rec)
+        if !self.is_buf() {
+            self.ready_buf
+        } else {
+            self.cold.as_deref().map_or(u64::MAX, |c| c.tabled_rec)
+        }
     }
 
     #[inline]
     pub(crate) fn set_tabled(&mut self, tabled: Option<(u32, bool)>, rec: u64) {
+        if !self.is_buf() {
+            self.ready_buf = rec;
+        }
         let cold = self.cold_mut();
         cold.tabled = tabled;
         cold.tabled_rec = rec;
@@ -412,8 +409,6 @@ impl ListView {
             Box::new(ListViewCold {
                 view: None,
                 kept: None,
-                tex_gen: 0,
-                made_frame: u64::from(self.last_used_frame),
                 ready: (0, 0, false),
                 ready_uav: (0, false, false),
                 tabled: None,
@@ -438,15 +433,17 @@ impl ListView {
 
     #[inline]
     pub(super) fn valid_for(&self, frame: u64, tex_gen: u64) -> bool {
-        if self.is_exact() {
-            u64::from(self.last_used_frame) + 1 >= frame
-        } else if self.is_buf() {
-            true
-        } else if let Some(cold) = self.cold.as_deref() {
-            cold.tex_gen == tex_gen && (self.is_cross_frame() || cold.made_frame == frame)
-        } else {
-            false
+        let f = self.flags;
+        if (f & (LV_IS_BUF | LV_EXACT)) == LV_IS_BUF {
+            return true;
         }
+        if (f & LV_EXACT) != 0 {
+            return u64::from(self.last_used_frame) + 1 >= frame;
+        }
+        // Non-buffer (texture) entries pack `tex_gen` in `buf_start` and
+        // `made_frame` in `buf_len`, staying inside this single 64-byte line
+        // without chasing `Box<ListViewCold>`.
+        self.buf_start == tex_gen && ((f & LV_CROSS_FRAME) != 0 || self.buf_len == frame)
     }
 
     #[inline]
@@ -511,11 +508,16 @@ pub(super) struct PbShadowSlot {
     pub(super) rc: u32,
 }
 
-/// Number of frame buckets in [`ListViews::pb_ring`]: live window is
-/// `last_used_frame + 4 >= frame` (5 distinct frame stamps `frame-4..=frame`),
-/// so each frame advance scans only the single expiring bucket (`frame % 5`).
-pub(super) const PB_RING_LEN: usize = 5;
+/// Number of frame buckets in [`ListViews::pb_ring`]: two-tier TTL ring
+/// (`PB_COLD_TTL = 4` frames for never-hit 1-shot dynamic ring-buffer offsets,
+/// `PB_HOT_TTL = 48` frames for proven-reused views with `LV_EVER_HIT` set).
+/// Cuts 8-thread Poisson premature eviction from ~13.5% (15f) to ~0.2% (48f)
+/// while reclaiming 1-shot garbage in 4 frames (peak residency ~23% of 262,144).
+pub(super) const PB_RING_LEN: usize = 64;
+pub(super) const PB_COLD_TTL: u64 = 4;
+pub(super) const PB_HOT_TTL: u64 = 48;
 pub(super) const PB_HOT_LEN: usize = 16;
+pub(super) const L1_MADE_LEN: usize = 4096;
 
 /// Pure per-frame bucket selection for the 5-bucket placed-buffer eviction ring.
 /// Returns the buckets (in order, up to 5) that can hold entries expiring at
@@ -548,6 +550,9 @@ pub(super) struct ListViews {
     pub(super) start: usize,
     pub(super) next: u32,
     pub(super) made: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Direct-mapped 1024-entry L1D cache `(key, entry_idx)` ahead of `made`,
+    /// eliding SwissTable probing for the ~85% hottest descriptors per thread.
+    pub(super) l1_made: Box<[(u64, u32); L1_MADE_LEN]>,
     pub(super) entries: Vec<Option<ListView>>,
     /// Recycled `entries` indices freed by [`Self::remove`] so per-frame eviction
     /// of transient placed/exact views keeps `entries` compact and L2-resident
@@ -591,7 +596,7 @@ pub(super) struct ListViews {
 }
 
 impl ListViews {
-    pub(super) const SLOTS: u32 = 131_072;
+    pub(super) const SLOTS: u32 = 262_144;
     pub(super) const CBV_SLOTS: u32 = 65_536;
     pub(super) const RAW_SLOTS: u32 = 16_384;
 
@@ -618,6 +623,7 @@ impl ListViews {
                 start,
                 next: 0,
                 made: Default::default(),
+                l1_made: Box::new([(0, u32::MAX); L1_MADE_LEN]),
                 entries: Vec::new(),
                 free_entries: Vec::new(),
                 free_slots_1: Vec::new(),
@@ -652,11 +658,26 @@ impl ListViews {
     }
 
     #[inline]
+    fn l1_slot(key: u64) -> usize {
+        ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 52) as usize
+    }
+
+    #[inline]
     pub(super) fn get_mut_with_pool(
         &mut self,
         key: u64,
     ) -> Option<(&mut ListView, &[Option<PbShadowSlot>])> {
-        let &idx = self.made.get(&key)?;
+        let slot = Self::l1_slot(key);
+        // SAFETY: `l1_slot` shifts a `u64` right by 52 bits, yielding `0..4096 == L1_MADE_LEN`.
+        let (lk, lidx) = unsafe { *self.l1_made.get_unchecked(slot) };
+        let idx = if lidx != u32::MAX && lk == key {
+            lidx
+        } else {
+            let &idx = self.made.get(&key)?;
+            // SAFETY: `slot < L1_MADE_LEN`.
+            unsafe { *self.l1_made.get_unchecked_mut(slot) = (key, idx) };
+            idx
+        };
         let lv = self.entries.get_mut(idx as usize)?.as_mut()?;
         Some((lv, &self.pb_shadows))
     }
@@ -763,6 +784,7 @@ impl ListViews {
             {
                 self.release_pb_shadow(pidx);
             }
+            self.l1_made[Self::l1_slot(key)] = (key, idx);
             return (idx, prev);
         }
         let idx = if let Some(free) = self.free_entries.pop() {
@@ -774,12 +796,17 @@ impl ListViews {
             idx
         };
         self.made.insert(key, idx);
+        self.l1_made[Self::l1_slot(key)] = (key, idx);
         (idx, None)
     }
 
     #[inline]
     pub(super) fn remove(&mut self, key: u64) -> Option<ListView> {
         let idx = self.made.remove(&key)?;
+        let slot = Self::l1_slot(key);
+        if self.l1_made[slot].0 == key {
+            self.l1_made[slot] = (0, u32::MAX);
+        }
         let old = self.entries.get_mut(idx as usize).and_then(Option::take);
         if let Some(ref lv) = old {
             if let Some(pidx) = lv.pool_idx() {
@@ -828,6 +855,7 @@ impl ListViews {
     pub(super) fn clear_entries(&mut self) {
         self.next = 0;
         self.made.clear();
+        self.l1_made.fill((0, u32::MAX));
         self.entries.clear();
         self.free_entries.clear();
         self.free_slots_1.clear();
@@ -1045,7 +1073,7 @@ impl PendingTableCopies {
         self.host_id = 0;
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn push_src(
         &mut self,
         host: &HostHeap,
@@ -1053,22 +1081,47 @@ impl PendingTableCopies {
         index: u32,
         handle: D3D12_CPU_DESCRIPTOR_HANDLE,
     ) {
-        if self.chunk_len > 0
-            && (self.host_id != host.id
-                || self.chunk_len == Self::CHUNK
-                || index != self.chunk_start + self.chunk_len)
+        let len = self.chunk_len;
+        if len > 0
+            && len < Self::CHUNK
+            && self.host_id == host.id
+            && index == self.chunk_start.wrapping_add(len)
         {
+            #[cfg(feature = "diagnostics")]
+            if let Some(w) = host.written.get(index as usize) {
+                w.store(
+                    crate::host::coarse_ms() as u32,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            // SAFETY: `push_src_slow` resizes `self.src` to `Self::CHUNK`
+            // whenever `self.chunk_len` transitions from 0 to 1, and `len < Self::CHUNK`.
+            unsafe { *self.src.get_unchecked_mut(len as usize) = handle };
+            self.chunk_len = len + 1;
+            return;
+        }
+        self.push_src_slow(host, device, index, handle);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_src_slow(
+        &mut self,
+        host: &HostHeap,
+        device: Option<&'static ID3D12Device>,
+        index: u32,
+        handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) {
+        if self.chunk_len > 0 {
             self.flush();
         }
-        if self.chunk_len == 0 {
-            self.device = device;
-            if self.host_id != host.id || self.dst_heap.is_none() {
-                self.host_id = host.id;
-                self.dst_heap = Some(host.heap.clone());
-            }
-            self.dst_start = host.cpu(index);
-            self.chunk_start = index;
+        self.device = device;
+        if self.host_id != host.id || self.dst_heap.is_none() {
+            self.host_id = host.id;
+            self.dst_heap = Some(host.heap.clone());
         }
+        self.dst_start = host.cpu(index);
+        self.chunk_start = index;
         #[cfg(feature = "diagnostics")]
         if let Some(w) = host.written.get(index as usize) {
             w.store(
@@ -1076,11 +1129,11 @@ impl PendingTableCopies {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        if self.src.is_empty() {
+        if self.src.len() < Self::CHUNK as usize {
             self.src.resize(Self::CHUNK as usize, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 });
         }
-        self.src[self.chunk_len as usize] = handle;
-        self.chunk_len += 1;
+        self.src[0] = handle;
+        self.chunk_len = 1;
     }
 
     #[inline]
@@ -1165,6 +1218,7 @@ pub(crate) struct FreshTableBatch<'a> {
     pub(super) device: Option<&'static ID3D12Device>,
     pub(super) stage: Option<(usize, usize)>,
     pub(super) frame: u64,
+    pub(super) cur_pin: u64,
     pub(super) epoch: (u64, u64),
     pub(super) tex_gen: u64,
     pub(super) write_strides: bool,
@@ -1228,6 +1282,7 @@ impl HostHeap {
                 None
             },
             frame: ctx.frame,
+            cur_pin: (self.id << 32) | (ctx.frame & 0xFFFF_FFFF),
             epoch: ctx.epoch,
             tex_gen: ctx.tex_gen,
             write_strides,
@@ -1374,11 +1429,13 @@ pub(super) fn prepare_list_views(
                 let ev_t = prof.then(std::time::Instant::now);
                 let mut ev_total = 0u64;
                 let mut ev_unused = 0u64;
-                // Keep placed-buffer views warm across a 4-frame window
-                // (`last_used_frame + 4 >= frame`) using a 5-bucket generational
-                // ring: each 1-frame advance inspects only the single expiring
-                // bucket (`frame % 5`) and moves re-hit survivors to their new
-                // bucket without `swap_remove` or scanning the other 4 buckets.
+                // Two-tier generational expiry ring (`PB_RING_LEN = 64`):
+                // - Never-hit 1-shot dynamic ring-buffer views (`LV_EVER_HIT == 0`)
+                //   expire after `PB_COLD_TTL` (4) frames so transient offsets never
+                //   bloat the heap.
+                // - Proven-reused views (`LV_EVER_HIT != 0`) re-home once to
+                //   `(last_used_frame + PB_HOT_TTL) % PB_RING_LEN` (48-frame TTL),
+                //   slashing 8-worker Poisson premature re-creations to ~0.2%.
                 for &b in &due_buckets[..due_n] {
                     if views.pb_ring[b].is_empty() {
                         continue;
@@ -1390,8 +1447,12 @@ pub(super) fn prepare_list_views(
                             .get(idx as usize)
                             .and_then(Option::as_ref)
                             .and_then(|v| {
-                                (v.is_placed_buf() && u64::from(v.last_used_frame) + 4 >= frame)
-                                    .then_some((v.last_used_frame as usize) % PB_RING_LEN)
+                                if !v.is_placed_buf() {
+                                    return None;
+                                }
+                                let ttl = if (v.flags & LV_EVER_HIT) != 0 { PB_HOT_TTL } else { PB_COLD_TTL };
+                                let expiry = u64::from(v.last_used_frame) + ttl;
+                                (expiry > frame).then_some((expiry as usize) % PB_RING_LEN)
                             });
                         if let Some(nb) = next_bucket {
                             if nb == b {
@@ -1503,33 +1564,42 @@ impl FreshTableSession<'_, '_> {
                 None => ListedOutcome::Empty,
             };
         };
-        let batched = self.batch.stage.is_some();
-        let twins = self.batch.host.twins.get(index as usize).is_some();
         let frame = self.batch.frame;
         let tex_gen = self.batch.tex_gen;
-        let cur_pin = (self.batch.host.id << 32) | (frame & 0xFFFF_FFFF);
+        let cur_pin = self.batch.cur_pin;
+        let batched = self.batch.stage.is_some();
         let is_dynamic = index >= self.batch.host.count;
         let write_stride = !is_dynamic || self.batch.write_strides;
         let key = view_key(words);
         let (heap_start, heap_step) = (views.start, views.step);
-        let slot_at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: heap_start + i as usize * heap_step,
-        };
         if let Some((made, pb_shadows)) = views.get_mut_with_pool(key)
             && made.valid_for(frame, tex_gen)
         {
-            made.last_used_frame = frame as u32;
-            made.flags |= LV_EVER_HIT;
+            if made.last_used_frame != frame as u32 {
+                made.last_used_frame = frame as u32;
+                // Promote to `PB_HOT_TTL` (48 frames) ONLY on cross-frame reuse
+                // so single-frame dynamic ring-buffer views hit multiple times
+                // within one frame expire after `PB_COLD_TTL` (4 frames) instead
+                // of bloating `views.made` out of L2 cache.
+                made.flags |= LV_EVER_HIT;
+            }
             let at = made.at();
-            let twin = made.is_twin();
+            let src_h = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: heap_start + at as usize * heap_step,
+            };
             let stride_word = made.stride_word;
             if batched {
-                self.pending.push_src(self.batch.host, self.batch.device, index, slot_at(at));
+                self.pending.push_src(self.batch.host, self.batch.device, index, src_h);
             } else {
+                let twin = made.is_twin();
+                let twins = self.batch.host.twins.get(index as usize).is_some();
                 self.pending.flush();
-                self.batch.host.copy_from(index, slot_at(at));
+                self.batch.host.copy_from(index, src_h);
                 if twin && twins {
-                    self.batch.host.copy_from(self.batch.host.raw + index, slot_at(at + 1));
+                    let twin_h = D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: heap_start + (at + 1) as usize * heap_step,
+                    };
+                    self.batch.host.copy_from(self.batch.host.raw + index, twin_h);
                     self.batch.host.twins[index as usize]
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 } else if twins {
@@ -1568,6 +1638,7 @@ impl FreshTableSession<'_, '_> {
             on_hit(made, pooled, true);
             return ListedOutcome::Hit;
         }
+        let twins = self.batch.host.twins.get(index as usize).is_some();
         // Zero-copy fast path for inline `PLACED` buffer views (~95% of all
         // cold `ListViews` misses): reads `&'static Shape` directly from
         // `SHAPE_PAGES` without copying 116-byte `Shape` or 128-byte `View::Placed`.
@@ -1575,10 +1646,11 @@ impl FreshTableSession<'_, '_> {
             && len > 0
         {
             let twin = twins;
+            let prof_pb = crate::watch::prof_refresh();
             let (at, from_free) = match views.peek_slots(twin) {
                 Some(s) => s,
                 None => {
-                    if crate::watch::prof_refresh() {
+                    if prof_pb {
                         LIST_COLD_KIND[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     self.pending.flush();
@@ -1587,7 +1659,6 @@ impl FreshTableSession<'_, '_> {
                 }
             };
             let twin_slot = twin.then(|| views.slot(at + 1));
-            let prof_pb = crate::watch::prof_refresh();
             let pb_t0 = prof_pb.then(std::time::Instant::now);
             let slot_h = views.slot(at);
             let resolved = views.resolve_pb_shadow(address, len).and_then(|pidx| {
@@ -1723,7 +1794,7 @@ impl FreshTableSession<'_, '_> {
                         views.exact_keys.push((key, idx));
                     }
                 } else if !prev_placed_buf {
-                    views.pb_ring[(frame as usize) % PB_RING_LEN].push((key, idx));
+                    views.pb_ring[((frame + PB_COLD_TTL) as usize) % PB_RING_LEN].push((key, idx));
                 }
                 if let Some(t) = ins_t0 {
                     PB_COLD_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1885,7 +1956,7 @@ impl FreshTableSession<'_, '_> {
                         views.exact_keys.push((key, idx));
                     }
                 } else if is_placed_buf && !prev_placed_buf {
-                    views.pb_ring[(frame as usize) % PB_RING_LEN].push((key, idx));
+                    views.pb_ring[((frame + PB_COLD_TTL) as usize) % PB_RING_LEN].push((key, idx));
                 }
                 ListedOutcome::Hit
             }

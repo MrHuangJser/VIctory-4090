@@ -36,18 +36,237 @@ pub(super) enum FreshSlotOutcome {
     Stop,
 }
 
-pub(super) fn tex_prep_workers() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// Persistent worker pool (`victory-tex-prep-0..N`) for parallel fresh-texture
+/// staging/ahead-upload prep, eliminating per-chunk `CreateThread` + kernel
+/// affinity/priority syscalls during loading and high-speed driving bursts.
+/// Workers steal 8-slot micro-batches via an atomic cursor so a single large 4K
+/// texture never stalls the rest of a 512-slot chunk.
+struct TexPrepPool {
+    run_lock: std::sync::Mutex<()>,
+    state: std::sync::Mutex<TexPrepState>,
+    wake: std::sync::Condvar,
+    done: std::sync::Condvar,
+    capacity: usize,
+    spawned: std::sync::atomic::AtomicUsize,
+}
+
+struct TexPrepState {
+    epoch: u64,
+    active_workers: usize,
+    completed: usize,
+    heap_ptr: usize,
+    host_ptr: usize,
+    items: Vec<(u32, u64)>,
+    cursor: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    results: Vec<Vec<FreshSlotOutcome>>,
+}
+
+const TEX_PREP_STEAL_BATCH: usize = 8;
+
+impl TexPrepPool {
+    fn global(min_workers: usize) -> &'static Self {
+        static POOL: std::sync::OnceLock<TexPrepPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let capacity = tex_prep_workers_override()
+                .map_or(4, |n| n.clamp(1, 8))
+                .max(min_workers.clamp(1, 8));
+            TexPrepPool {
+                run_lock: std::sync::Mutex::new(()),
+                state: std::sync::Mutex::new(TexPrepState {
+                    epoch: 0,
+                    active_workers: 0,
+                    completed: 0,
+                    heap_ptr: 0,
+                    host_ptr: 0,
+                    items: Vec::new(),
+                    cursor: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    results: Vec::new(),
+                }),
+                wake: std::sync::Condvar::new(),
+                done: std::sync::Condvar::new(),
+                capacity,
+                spawned: std::sync::atomic::AtomicUsize::new(0),
+            }
+        })
+    }
+
+    fn ensure_started(&'static self) -> usize {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let mut ok_count = 0usize;
+            for wi in 0..self.capacity {
+                let pool = self;
+                let worker_id = ok_count;
+                let spawned = std::thread::Builder::new()
+                    .name(format!("victory-tex-prep-{wi}"))
+                    .spawn(move || {
+                        crate::cores::keep_streaming_worker(
+                            "victory-tex-prep",
+                            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                        );
+                        pool.worker_loop(worker_id);
+                    });
+                match spawned {
+                    Ok(_) => ok_count += 1,
+                    Err(e) => {
+                        tracing::warn!(worker = wi, error = %e, "could not start persistent victory-tex-prep worker");
+                    }
+                }
+            }
+            self.spawned.store(ok_count, Ordering::Release);
+        });
+        self.spawned.load(Ordering::Acquire)
+    }
+
+    fn worker_loop(&self, worker_id: usize) {
+        let mut seen_epoch = 0u64;
+        loop {
+            let (epoch, heap_ptr, host_ptr, items_ptr, items_len, cursor) = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while st.epoch == seen_epoch || worker_id >= st.active_workers {
+                    st = self.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                seen_epoch = st.epoch;
+                (
+                    st.epoch,
+                    st.heap_ptr,
+                    st.host_ptr,
+                    st.items.as_ptr(),
+                    st.items.len(),
+                    st.cursor.clone(),
+                )
+            };
+            // SAFETY: `run()` holds `run_lock` and blocks on `done` until every
+            // active worker finishes `epoch`, so `heap_ptr`, `host_ptr` (protected
+            // by the caller's `SHADER_HEAPS.read()`), and `st.items` remain
+            // live and immutable for the entire duration of this batch.
+            let refs = unsafe {
+                ParallelHeapRef {
+                    heap: &*(heap_ptr as *const crate::descriptor::Heap),
+                    host: &*(host_ptr as *const crate::descriptor::host::HostHeap),
+                }
+            };
+            // SAFETY: `st.items` is not mutated until `run()` observes `completed == active_workers`.
+            let slice = unsafe { std::slice::from_raw_parts(items_ptr, items_len) };
+            let mut local_out = Vec::with_capacity(items_len / self.capacity.max(1) + TEX_PREP_STEAL_BATCH);
+            loop {
+                let start = cursor.fetch_add(TEX_PREP_STEAL_BATCH, Ordering::Relaxed);
+                if start >= items_len {
+                    break;
+                }
+                let end = (start + TEX_PREP_STEAL_BATCH).min(items_len);
+                for &(index, write) in &slice[start..end] {
+                    local_out.push(prep_fresh_ahead_slot(&refs, index, write));
+                }
+            }
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            debug_assert_eq!(st.epoch, epoch);
+            st.results.push(local_out);
+            st.completed += 1;
+            if st.completed == st.active_workers {
+                self.done.notify_one();
+            }
+        }
+    }
+
+    fn run(
+        &'static self,
+        refs: &ParallelHeapRef<'_>,
+        chunk: &[(u32, u64)],
+        requested_workers: usize,
+    ) -> Vec<Vec<FreshSlotOutcome>> {
+        let available = self.ensure_started();
+        if available == 0 {
+            let out = chunk.iter().map(|&(i, w)| prep_fresh_ahead_slot(refs, i, w)).collect();
+            return vec![out];
+        }
+        let _guard = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let active = requested_workers.clamp(1, available).min(chunk.len().max(1));
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.heap_ptr = std::ptr::from_ref(refs.heap) as usize;
+            st.host_ptr = std::ptr::from_ref(refs.host) as usize;
+            st.items.clear();
+            st.items.extend_from_slice(chunk);
+            st.cursor.store(0, Ordering::Relaxed);
+            st.results.clear();
+            st.results.reserve(active);
+            st.active_workers = active;
+            st.completed = 0;
+            st.epoch = st.epoch.wrapping_add(1);
+        }
+        self.wake.notify_all();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.completed < st.active_workers {
+            st = self.done.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.active_workers = 0;
+        std::mem::take(&mut st.results)
+    }
+}
+
+pub(super) fn tex_prep_workers_override() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("VICTORY_TEX_PREP_WORKERS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            // Keep background catch-up prep at 2 workers by default so CCD1
-            // stays responsive for `victory-submit` and `victory-list-*`
-            // during high-speed driving streaming bursts (4 workers saturated
-            // CCD1 and spiked `refreshes_ms` / `1% low`).
-            .map_or(2, |n| n.clamp(1, 6))
     })
+}
+
+/// Selects parallel `victory-tex-prep` worker count based on backlog depth and
+/// whether streaming workers can spill onto idle CCD0 cores (`VICTORY_STREAMING_SPILL`).
+/// Large loading/world-entry backlogs (>= 512 fresh slots) scale to 4 workers
+/// when spill is enabled; driving bursts (>= 32) use 3 workers at `BELOW_NORMAL`
+/// so texture streaming drains promptly without saturating CCD1 or preempting
+/// `NORMAL` title threads.
+pub(super) fn prep_workers_for(configured: Option<usize>, fresh_due: usize, spill_on: bool) -> usize {
+    if let Some(n) = configured {
+        return n.clamp(1, 8);
+    }
+    if fresh_due >= 512 {
+        if spill_on { 4 } else { 3 }
+    } else if fresh_due >= 32 && spill_on {
+        3
+    } else {
+        2
+    }
+}
+
+/// Time slice (ms) for a single `victory-heap-textures` background pass.
+pub(super) fn async_bg_span_ms(catchup_active: bool, async_bg_burst: bool, fresh_due: usize) -> u64 {
+    if catchup_active {
+        64
+    } else if async_bg_burst || fresh_due >= 16 {
+        48
+    } else {
+        24
+    }
+}
+
+/// Whether `victory-heap-textures` should immediately chain another chunk
+/// without sleeping until the next frame. Counting `progressed_now` (in
+/// addition to `uploaded_now`) during `catchup_active` prevents loading-screen
+/// passes dominated by unmapped `Away` or already-present `Same` slots from
+/// pausing before reaching mapped textures behind them.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn should_chain_burst(
+    catchup_active: bool,
+    async_bg_burst: bool,
+    due_count: u64,
+    uploaded_now: usize,
+    progressed_now: usize,
+    hit_bytes: bool,
+    bg_unbounded_frame: bool,
+    room: bool,
+    critical: bool,
+) -> bool {
+    let made_progress = uploaded_now > 0 || (catchup_active && progressed_now > 0);
+    ((catchup_active && due_count >= 512) || async_bg_burst)
+        && made_progress
+        && (!hit_bytes || bg_unbounded_frame)
+        && room
+        && !critical
 }
 
 pub(super) fn prep_fresh_ahead_slot(
@@ -344,11 +563,11 @@ pub(super) fn run_heap_textures(
         // latch `catchup_active` on every driving frame).
         let fresh_due = fresh_range.len();
         let catchup_active = catchup && fresh_due >= 512 && on_time >= 512 && room && !critical;
-        // High-speed driving streams 100-450 fresh road/building mips per frame
-        // (below the 512 world-entry cliff). Give the dedicated background
+        // High-speed driving streams 32-450 fresh road/grass/building mips per
+        // frame (below the 512 world-entry cliff). Give the dedicated background
         // `victory-heap-textures` worker (`async_bg`) a driving burst tier from
-        // 128 fresh slots upward without relaxing foreground frame caps.
-        let async_bg_burst = async_bg && catchup && fresh_due >= 128 && room && !critical;
+        // 32 fresh slots upward without relaxing foreground frame caps.
+        let async_bg_burst = async_bg && catchup && fresh_due >= 32 && room && !critical;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -395,8 +614,7 @@ pub(super) fn run_heap_textures(
         // or 16 ms (calm) slice instead of sharing the foreground 8 ms
         // `VICTORY_TEXSPK_PASS_MS` ceiling.
         let span = if async_bg {
-            let ms = if catchup_active || async_bg_burst || fresh_due >= 64 { 32 } else { 16 };
-            std::time::Duration::from_millis(ms)
+            std::time::Duration::from_millis(async_bg_span_ms(catchup_active, async_bg_burst, fresh_due))
         } else {
             match texspk_pass_ms() {
                 Some(cap) if frame_pass => {
@@ -424,6 +642,7 @@ pub(super) fn run_heap_textures(
         let mut served = true;
         let mut hit_bytes = false;
         let mut uploaded_now = 0usize;
+        let mut progressed_now = 0usize;
         let mut pass_bytes = 0u64;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH), rechecks: Vec::new() };
         use crate::descriptor::host::Told;
@@ -434,10 +653,15 @@ pub(super) fn run_heap_textures(
             && crate::texture::live_staging_bytes() < (256 << 20);
         // Parallel fresh marina/world-entry and high-speed driving catch-up:
         // spread `CreatePlacedResource` + staging + `ahead::take` + `fingerprint`
-        // across CCD1 workers so both scene loads (35k+) and driving bursts
-        // (128-500 fresh map mips/frame) drain promptly without saturating a
-        // single thread.
+        // across streaming workers so both loading/scene loads (35k+) and driving
+        // bursts (32-500 fresh map mips/frame) drain promptly without saturating
+        // CCD1.
         let mut seq_items: Vec<((u32, u64), Option<crate::descriptor::host::Checked>)> = Vec::new();
+        let prep_workers = prep_workers_for(
+            tex_prep_workers_override(),
+            fresh_due,
+            crate::cores::streaming_spill_enabled(),
+        );
         let use_parallel = crate::toggled!("VICTORY_PARALLEL_TEX_CATCHUP")
             && async_bg
             && (catchup_active || async_bg_burst)
@@ -446,8 +670,8 @@ pub(super) fn run_heap_textures(
             && room
             && crate::descriptor::host::show_after()
             && crate::texture::ahead::on()
-            && fresh_due >= 128
-            && tex_prep_workers() > 1;
+            && fresh_due >= 32
+            && prep_workers > 1;
         if use_parallel {
             let mut fresh_items = Vec::with_capacity(fresh_due);
             seq_items.reserve(due.len().saturating_sub(fresh_due));
@@ -459,7 +683,7 @@ pub(super) fn run_heap_textures(
                 }
             }
             let refs = ParallelHeapRef { heap, host };
-            let workers = tex_prep_workers();
+            let workers = prep_workers;
             let mut stopped = false;
             for chunk in fresh_items.chunks(512) {
                 if BAKE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
@@ -480,30 +704,8 @@ pub(super) fn run_heap_textures(
                     stopped = true;
                     break;
                 }
-                let per = chunk.len().div_ceil(workers).max(1);
-                let batch_results: Vec<Vec<FreshSlotOutcome>> = std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(workers);
-                    for (wi, sub) in chunk.chunks(per).enumerate() {
-                        let refs_ref = &refs;
-                        handles.push(
-                            std::thread::Builder::new()
-                                .name(format!("victory-tex-prep-{wi}"))
-                                .spawn_scoped(s, move || {
-                                    crate::cores::keep_streaming_worker(
-                                        "victory-tex-prep",
-                                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-                                    );
-                                    let mut out = Vec::with_capacity(sub.len());
-                                    for &(index, write) in sub {
-                                        out.push(prep_fresh_ahead_slot(refs_ref, index, write));
-                                    }
-                                    out
-                                })
-                                .expect("scoped tex-prep worker"),
-                        );
-                    }
-                    handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-                });
+                let pool = TexPrepPool::global(workers);
+                let batch_results = pool.run(&refs, chunk, workers);
                 for worker_out in batch_results {
                     for res in worker_out {
                         match res {
@@ -514,6 +716,7 @@ pub(super) fn run_heap_textures(
                                 outcome(slot_outcome::AWAY);
                                 rest(0, || host.texture_slot_gone(index));
                                 tells.tell(index, write, Told::Later(frame, most));
+                                progressed_now += 1;
                             }
                             FreshSlotOutcome::Same { index, write, handle, recheck } => {
                                 outcome(slot_outcome::TAKEN);
@@ -530,6 +733,7 @@ pub(super) fn run_heap_textures(
                                     }
                                     None => Told::Done(None),
                                 });
+                                progressed_now += 1;
                             }
                             FreshSlotOutcome::Ahead { index, write, bytes, recheck: (at, len, print) } => {
                                 outcome(slot_outcome::TAKEN);
@@ -548,6 +752,7 @@ pub(super) fn run_heap_textures(
                                 HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
                                 HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
                                 uploaded_now += 1;
+                                progressed_now += 1;
                                 let (wait, looks) = first_look(at, RECHECK_FRAMES[0], 0);
                                 tells.tell(index, write, Told::Recheck(frame + wait, (at, len), print, looks, frame));
                             }
@@ -706,6 +911,7 @@ pub(super) fn run_heap_textures(
                     // Streamed out: what the slot showed is let go.
                     rest(0, || host.texture_slot_gone(index));
                     tells.tell(index, write, Told::Later(frame, most));
+                    progressed_now += 1;
                     continue;
                 }
                 rest(0, || host.texture_slot_here(index));
@@ -940,6 +1146,7 @@ pub(super) fn run_heap_textures(
                     }
                     None => Told::Done(again),
                 });
+                progressed_now += 1;
                 continue;
             }
             // The first upload of a texture no list has used (including grown
@@ -1081,6 +1288,7 @@ pub(super) fn run_heap_textures(
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             uploaded_now += 1;
+            progressed_now += 1;
             tells.tell(index, write, match staged_fingerprint {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len, print)) => {
@@ -1101,13 +1309,19 @@ pub(super) fn run_heap_textures(
         if frame_pass && !async_bg && texspk_pass_ms().is_some() {
             PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
         }
-        // Chain continuous background chunks during genuine scene/marina loads
-        // or sustained high-speed driving fresh-texture bursts (`fresh_due >= 128`)
-        // while real uploads make progress; calm frames wake once per frame.
-        let burst_more = ((catchup_active && census[1] >= 512) || async_bg_burst)
-            && uploaded_now > 0
-            && (!hit_bytes || bg_unbounded_frame)
-            && room
-            && !critical;
+        // Chain continuous background chunks during genuine loading/scene loads
+        // or sustained high-speed driving fresh-texture bursts (`fresh_due >= 32`)
+        // while forward progress is made; calm frames wake once per frame.
+        let burst_more = should_chain_burst(
+            catchup_active,
+            async_bg_burst,
+            census[1],
+            uploaded_now,
+            progressed_now,
+            hit_bytes,
+            bg_unbounded_frame,
+            room,
+            critical,
+        );
         (served, burst_more)
     }

@@ -95,3 +95,208 @@ fn bake_candidates_are_texture_slots_once() {
     assert_eq!(got.first(), Some(&2999));
     assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
 }
+
+#[test]
+fn predrain_activates_during_loading_and_skips_active_bindless_gameplay() {
+    use super::{should_check_predrain, should_predrain_wake};
+    // Before any bindless draw has run (loading screen), always check.
+    assert!(should_check_predrain(u64::MAX, 0));
+    assert!(should_check_predrain(u64::MAX, 500));
+    // Active gameplay: draw path woke worker on this or previous frame -> skip.
+    assert!(!should_check_predrain(100, 100));
+    assert!(!should_check_predrain(100, 101));
+    // After 2+ frames without bindless draws (menu/loading transition) -> check again.
+    assert!(should_check_predrain(100, 102));
+
+    // Empty heap (0 writes, not noted, 0 pending) never wakes.
+    assert!(!should_predrain_wake((0, 0, 0), (0x1000, 0x2000, 0), false, 0, 10, u64::MAX));
+    // Missing heap/gpu never wakes.
+    assert!(!should_predrain_wake((0, 0, 0), (0, 0x2000, 10), true, 10, 10, u64::MAX));
+    // First descriptor writes during loading immediately wake.
+    assert!(should_predrain_wake((0, 0, 0), (0x1000, 0x2000, 1), false, 0, 10, u64::MAX));
+    // Unchanged writes with no page remaps and no pending due stays quiet.
+    assert!(!should_predrain_wake((0x1000, 0x2000, 100), (0x1000, 0x2000, 100), false, 0, 11, 10));
+    // New page remap (`noted = true`) wakes immediately even without new descriptor writes.
+    assert!(should_predrain_wake((0x1000, 0x2000, 100), (0x1000, 0x2000, 100), true, 0, 11, 10));
+    // Pending due slots re-wake every 4 frames when idle.
+    assert!(!should_predrain_wake((0x1000, 0x2000, 100), (0x1000, 0x2000, 100), false, 50, 13, 10));
+    assert!(should_predrain_wake((0x1000, 0x2000, 100), (0x1000, 0x2000, 100), false, 50, 14, 10));
+}
+
+#[test]
+fn heap_texture_prep_workers_and_burst_chaining_scale_with_backlog_and_spill() {
+    use super::heap_textures::{async_bg_span_ms, prep_workers_for, should_chain_burst};
+    // Explicit override always wins (clamped 1..=8).
+    assert_eq!(prep_workers_for(Some(0), 2000, true), 1);
+    assert_eq!(prep_workers_for(Some(6), 10, false), 6);
+    assert_eq!(prep_workers_for(Some(99), 10, true), 8);
+    // Automatic scaling with spill on vs off.
+    assert_eq!(prep_workers_for(None, 2000, true), 4);
+    assert_eq!(prep_workers_for(None, 2000, false), 3);
+    assert_eq!(prep_workers_for(None, 128, true), 3);
+    assert_eq!(prep_workers_for(None, 128, false), 2);
+    assert_eq!(prep_workers_for(None, 16, true), 2);
+
+    // Async background pass slice duration.
+    assert_eq!(async_bg_span_ms(true, true, 1024), 64);
+    assert_eq!(async_bg_span_ms(false, true, 64), 48);
+    assert_eq!(async_bg_span_ms(false, false, 16), 48);
+    assert_eq!(async_bg_span_ms(false, false, 8), 24);
+
+    // Loading catchup chains even if a chunk only cleared Away/Same slots (`progressed_now > 0`).
+    assert!(should_chain_burst(true, true, 4000, 0, 256, false, true, true, false));
+    // Driving burst chains when real uploads landed.
+    assert!(should_chain_burst(false, true, 120, 32, 32, false, true, true, false));
+    // No progress stops chaining so worker sleeps instead of spinning.
+    assert!(!should_chain_burst(true, true, 4000, 0, 0, false, true, true, false));
+    // No room or critical commit pressure stops chaining.
+    assert!(!should_chain_burst(true, true, 4000, 64, 64, false, true, false, false));
+    assert!(!should_chain_burst(true, true, 4000, 64, 64, false, true, true, true));
+}
+
+/// Pre-screen micro-benchmark (`cargo test --release -p victory-gpu --lib tex_prep_pool_perf_screen -- --ignored --nocapture`)
+/// comparing per-chunk `std::thread::scope` OS thread spawning against the
+/// persistent Condvar work-stealing pool across 64 × 512-slot loading chunks
+/// with realistic skewed per-slot prep work.
+#[test]
+#[ignore = "perf-screen"]
+fn tex_prep_pool_perf_screen() {
+    use std::hint::black_box;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Instant;
+
+    const CHUNKS: usize = 32;
+    const CHUNK_LEN: usize = 512;
+    const WORKERS: usize = 4;
+    const SAMPLES: usize = 20;
+
+    // Skewed per-slot work: every 16th slot simulates a large 4K texture (8x cost).
+    fn slot_work(idx: u32) -> u64 {
+        let iters = if idx.is_multiple_of(16) { 64 } else { 8 };
+        let mut h = u64::from(idx).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..iters {
+            h = black_box(h.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        }
+        h
+    }
+
+    let items: Vec<u32> = (0..CHUNK_LEN as u32).collect();
+    let expected: u64 = items.iter().map(|&i| slot_work(i)).fold(0u64, u64::wrapping_add);
+
+    // Persistent work-stealing pool matching `TexPrepPool` (8-slot atomic steal).
+    struct MiniPool {
+        state: Mutex<(u64, usize, usize, Vec<u32>, Arc<AtomicUsize>, u64)>,
+        wake: Condvar,
+        done: Condvar,
+    }
+    let pool = Arc::new(MiniPool {
+        state: Mutex::new((0, 0, 0, Vec::new(), Arc::new(AtomicUsize::new(0)), 0)),
+        wake: Condvar::new(),
+        done: Condvar::new(),
+    });
+    for wi in 0..WORKERS {
+        let p = pool.clone();
+        std::thread::spawn(move || {
+            let mut seen = 0u64;
+            loop {
+                let (len, ptr, cursor) = {
+                    let mut st = p.state.lock().unwrap();
+                    while st.0 == seen || wi >= st.1 {
+                        st = p.wake.wait(st).unwrap();
+                    }
+                    seen = st.0;
+                    (st.3.len(), st.3.as_ptr(), st.4.clone())
+                };
+                // SAFETY: `st.3` stays immutable until all workers increment `completed`.
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                let mut acc = 0u64;
+                loop {
+                    let start = cursor.fetch_add(8, Ordering::Relaxed);
+                    if start >= len {
+                        break;
+                    }
+                    let end = (start + 8).min(len);
+                    for &v in &slice[start..end] {
+                        acc = acc.wrapping_add(slot_work(v));
+                    }
+                }
+                let mut st = p.state.lock().unwrap();
+                st.5 = st.5.wrapping_add(acc);
+                st.2 += 1;
+                if st.2 == st.1 {
+                    p.done.notify_one();
+                }
+            }
+        });
+    }
+
+    let run_scope = || -> u64 {
+        let mut total = 0u64;
+        for _ in 0..CHUNKS {
+            let per = items.len().div_ceil(WORKERS);
+            let sum: u64 = std::thread::scope(|s| {
+                let mut hs = Vec::with_capacity(WORKERS);
+                for sub in items.chunks(per) {
+                    hs.push(s.spawn(move || sub.iter().map(|&v| slot_work(v)).fold(0u64, u64::wrapping_add)));
+                }
+                hs.into_iter().map(|h| h.join().unwrap()).fold(0u64, u64::wrapping_add)
+            });
+            assert_eq!(sum, expected);
+            total = total.wrapping_add(sum);
+        }
+        black_box(total)
+    };
+
+    let run_pool = || -> u64 {
+        let mut total = 0u64;
+        for _ in 0..CHUNKS {
+            {
+                let mut st = pool.state.lock().unwrap();
+                st.3.clear();
+                st.3.extend_from_slice(&items);
+                st.4.store(0, Ordering::Relaxed);
+                st.1 = WORKERS;
+                st.2 = 0;
+                st.5 = 0;
+                st.0 += 1;
+            }
+            pool.wake.notify_all();
+            let mut st = pool.state.lock().unwrap();
+            while st.2 < st.1 {
+                st = pool.done.wait(st).unwrap();
+            }
+            let sum = st.5;
+            st.1 = 0;
+            assert_eq!(sum, expected);
+            total = total.wrapping_add(sum);
+        }
+        black_box(total)
+    };
+
+    // Warmup
+    let _ = run_scope();
+    let _ = run_pool();
+
+    let mut scope_us = Vec::with_capacity(SAMPLES);
+    let mut pool_us = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        let _ = run_scope();
+        scope_us.push(t0.elapsed().as_micros() as u64);
+        let t1 = Instant::now();
+        let _ = run_pool();
+        pool_us.push(t1.elapsed().as_micros() as u64);
+    }
+    scope_us.sort_unstable();
+    pool_us.sort_unstable();
+    let scope_med = scope_us[SAMPLES / 2];
+    let scope_p95 = scope_us[(SAMPLES * 95) / 100];
+    let pool_med = pool_us[SAMPLES / 2];
+    let pool_p95 = pool_us[(SAMPLES * 95) / 100];
+    let speedup = scope_med as f64 / pool_med.max(1) as f64;
+    println!(
+        "tex_prep_pool_perf_screen ({CHUNKS}x{CHUNK_LEN} slots, {WORKERS}w): scope median={scope_med}us p95={scope_p95}us | persistent_pool median={pool_med}us p95={pool_p95}us | speedup={speedup:.2}x"
+    );
+    assert!(pool_med < scope_med, "persistent pool ({pool_med}us) should beat thread::scope ({scope_med}us)");
+}

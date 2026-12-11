@@ -1144,6 +1144,74 @@ fn dest_done_barrier() -> (
     )
 }
 
+/// Coalesces consecutive contiguous direct buffer-to-buffer copies sharing the
+/// same source and destination resources so adjacent fills in a command list's
+/// constant scratch buffer merge into one `CopyBufferRegion`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn push_coalesced_direct<S, D>(
+    out: &mut Vec<(S, u64, D, u64, u64)>,
+    src: S,
+    src_off: u64,
+    dst: D,
+    dst_off: u64,
+    len: u64,
+    same_src: impl FnOnce(&S, &S) -> bool,
+    same_dst: impl FnOnce(&D, &D) -> bool,
+) {
+    if let Some((ps, pso, pd, pdo, plen)) = out.last_mut()
+        && *pso + *plen == src_off
+        && *pdo + *plen == dst_off
+        && same_src(ps, &src)
+        && same_dst(pd, &dst)
+    {
+        *plen += len;
+        return;
+    }
+    out.push((src, src_off, dst, dst_off, len));
+}
+
+/// Coalesces consecutive contiguous (or 256B-aligned CBV padding-gapped)
+/// direct buffer-to-buffer copies BEFORE cloning `S` (`Arc<Shadow>`) or `D`
+/// (`ID3D12Resource` COM `AddRef`), eliminating ~95% of atomic/COM refcount
+/// traffic and collapsing consecutive non-256B-multiple root CBV fills in
+/// `active_shared` into one `CopyBufferRegion`.
+///
+/// A non-zero gap `s_gap == d_gap` is bridged ONLY when `dst_off` is the exact
+/// 256-byte alignment boundary immediately following `*pdo + *plen` (unused
+/// CBV alignment padding in `active_shared`) and `src_off + len <= src_width`.
+#[allow(clippy::too_many_arguments)]
+fn push_coalesced_direct_lazy<S, D, SR: ?Sized, DR: ?Sized>(
+    out: &mut Vec<(S, u64, D, u64, u64)>,
+    src: &SR,
+    src_off: u64,
+    src_width: u64,
+    dst: &DR,
+    dst_off: u64,
+    len: u64,
+    same_src: impl FnOnce(&S, &SR) -> bool,
+    same_dst: impl FnOnce(&D, &DR) -> bool,
+    clone_src: impl FnOnce(&SR) -> S,
+    clone_dst: impl FnOnce(&DR) -> D,
+) {
+    if let Some((ps, pso, pd, pdo, plen)) = out.last_mut()
+        && let Some(s_gap) = src_off.checked_sub(*pso + *plen)
+        && let Some(d_gap) = dst_off.checked_sub(*pdo + *plen)
+        && s_gap == d_gap
+        && (s_gap == 0
+            || (s_gap < 256
+                && (dst_off & 255) == 0
+                && dst_off == (*pdo + *plen).next_multiple_of(256)
+                && src_off.saturating_add(len) <= src_width))
+        && same_src(ps, src)
+        && same_dst(pd, dst)
+    {
+        *plen += s_gap + len;
+        return;
+    }
+    out.push((clone_src(src), src_off, clone_dst(dst), dst_off, len));
+}
+
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
@@ -1157,13 +1225,41 @@ fn record(
     reads: &[(&ID3D12Resource, u64, u64, u64)],
     writes: &[(&ID3D12Resource, u64, u64, u64)],
 ) {
+    record_with_direct(first, list, between, reads, writes, &[]);
+}
+
+/// Like [`record`], plus optional `direct` copies `(src, src_off, dst, dst_off, len)`
+/// whose destinations are strictly disjoint from `sources` and `between` (e.g.
+/// `take_fills_only` `To::Buffer` constant scratch buffers). Direct copies run
+/// straight from source shadow to destination buffer in phase 1 without
+/// bouncing through `between`, eliminating both `between` copies and mid-barriers.
+fn record_with_direct(
+    first: bool,
+    list: &ID3D12GraphicsCommandList,
+    between: &ID3D12Resource,
+    reads: &[(&ID3D12Resource, u64, u64, u64)],
+    writes: &[(&ID3D12Resource, u64, u64, u64)],
+    direct: &[(&ID3D12Resource, u64, &ID3D12Resource, u64, u64)],
+) {
     let mut sources: Vec<&ID3D12Resource> = Vec::new();
     let mut dests: Vec<&ID3D12Resource> = Vec::new();
-    for (all, seen) in [(reads, &mut sources), (writes, &mut dests)] {
-        for &(buffer, ..) in all {
-            if !seen.iter().any(|b| b.as_raw() == buffer.as_raw()) {
-                seen.push(buffer);
-            }
+    let mut direct_dests: Vec<&ID3D12Resource> = Vec::new();
+    for &(buffer, ..) in reads {
+        if !sources.iter().any(|b| b.as_raw() == buffer.as_raw()) {
+            sources.push(buffer);
+        }
+    }
+    for &(src, _, dst, _, _) in direct {
+        if !sources.iter().any(|b| b.as_raw() == src.as_raw()) {
+            sources.push(src);
+        }
+        if !direct_dests.iter().any(|b| b.as_raw() == dst.as_raw()) {
+            direct_dests.push(dst);
+        }
+    }
+    for &(buffer, ..) in writes {
+        if !dests.iter().any(|b| b.as_raw() == buffer.as_raw()) {
+            dests.push(buffer);
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
@@ -1175,8 +1271,8 @@ fn record(
         // Pure Enhanced Barriers path: zero mixed legacy `ResourceBarrier` calls,
         // zero COM `AddRef`/`Release` churn, and buffer-scoped sync masks that keep
         // ROP/RTV/DSV running across card_steps copies.
-        // SAFETY: an open list; live buffers (`between`, `sources`, `dests`) whose
-        // ranges lie inside each resource for the duration of this command list.
+        // SAFETY: an open list; live buffers (`between`, `sources`, `dests`, `direct_dests`)
+        // whose ranges lie inside each resource for the duration of this command list.
         unsafe {
             if first {
                 if !sources.is_empty() {
@@ -1210,7 +1306,7 @@ fn record(
                         }]);
                     }
                 }
-            } else {
+            } else if !reads.is_empty() {
                 let b = [place::borrowed_buf_barrier(
                     between,
                     D3D12_BARRIER_SYNC_COPY,
@@ -1223,22 +1319,35 @@ fn record(
             for &(buffer, offset, at, len) in reads {
                 list.CopyBufferRegion(between, at, buffer, offset, len);
             }
-            let mut mid: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(1 + sources.len());
-            let (sb, sa, ab, aa) = between_post_reads_barrier();
-            mid.push(place::borrowed_buf_barrier(between, sb, sa, ab, aa));
+            for &(src_buf, src_off, dst_buf, dst_off, len) in direct {
+                list.CopyBufferRegion(dst_buf, dst_off, src_buf, src_off, len);
+            }
+            let mut mid: Vec<D3D12_BUFFER_BARRIER> =
+                Vec::with_capacity(usize::from(!reads.is_empty()) + sources.len() + direct_dests.len());
+            if !reads.is_empty() {
+                let (sb, sa, ab, aa) = between_post_reads_barrier();
+                mid.push(place::borrowed_buf_barrier(between, sb, sa, ab, aa));
+            }
             for &b in &sources {
                 let (sb, sa, ab, aa) = source_post_reads_barrier(both(b));
                 mid.push(place::borrowed_buf_barrier(b, sb, sa, ab, aa));
             }
-            place::emit_buf_barriers(&list7, &mid);
+            let (dsb, dsa, dab, daa) = dest_done_barrier();
+            for &b in &direct_dests {
+                if !both(b) {
+                    mid.push(place::borrowed_buf_barrier(b, dsb, dsa, dab, daa));
+                }
+            }
+            if !mid.is_empty() {
+                place::emit_buf_barriers(&list7, &mid);
+            }
             for &(buffer, offset, at, len) in writes {
                 list.CopyBufferRegion(buffer, offset, between, at, len);
             }
             if !dests.is_empty() {
-                let (sb, sa, ab, aa) = dest_done_barrier();
                 let mut done_bars: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(dests.len());
                 for &b in &dests {
-                    done_bars.push(place::borrowed_buf_barrier(b, sb, sa, ab, aa));
+                    done_bars.push(place::borrowed_buf_barrier(b, dsb, dsa, dab, daa));
                 }
                 place::emit_buf_barriers(&list7, &done_bars);
             }
@@ -1249,8 +1358,12 @@ fn record(
     let common = D3D12_RESOURCE_STATE_COMMON;
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-    let mut barriers = vec![transition(between, dest, constants)];
+    let mut barriers = Vec::with_capacity(usize::from(!reads.is_empty()) + sources.len() + direct_dests.len());
+    if !reads.is_empty() {
+        barriers.push(transition(between, dest, constants));
+    }
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
+    barriers.extend(direct_dests.iter().filter(|b| !both(b)).map(|b| transition(b, dest, common)));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
     // SAFETY: an open list; live buffers, and the callers' ranges lie in
     // them. The buffers start in the common state (the list is the first of
@@ -1300,13 +1413,18 @@ fn record(
                     },
                 }]);
             }
-        } else {
+        } else if !reads.is_empty() {
             crate::barstat::rb(list, &[transition(between, constants, dest)]);
         }
         for &(buffer, offset, at, len) in reads {
             list.CopyBufferRegion(between, at, buffer, offset, len);
         }
-        crate::barstat::rb(list, &barriers);
+        for &(src_buf, src_off, dst_buf, dst_off, len) in direct {
+            list.CopyBufferRegion(dst_buf, dst_off, src_buf, src_off, len);
+        }
+        if !barriers.is_empty() {
+            crate::barstat::rb(list, &barriers);
+        }
         for &(buffer, offset, at, len) in writes {
             list.CopyBufferRegion(buffer, offset, between, at, len);
         }
@@ -1343,6 +1461,7 @@ pub(super) struct OwnRecord {
     needs_reset: bool,
     reads: Vec<(Arc<Shadow>, u64, u64, u64)>,
     writes: Vec<(ID3D12Resource, u64, u64, u64)>,
+    direct: Vec<(Arc<Shadow>, u64, ID3D12Resource, u64, u64)>,
     #[cfg(feature = "diagnostics")]
     ops_len: usize,
     #[cfg(feature = "diagnostics")]
@@ -1378,7 +1497,12 @@ impl OwnRecord {
             .iter()
             .map(|(b, dst_off, src_off, len)| (b, *dst_off, *src_off, *len))
             .collect();
-        record(true, &self.own.list.list, &self.own.between, &reads, &writes);
+        let direct: Vec<(&ID3D12Resource, u64, &ID3D12Resource, u64, u64)> = self
+            .direct
+            .iter()
+            .map(|(s, src_off, dst, dst_off, len)| (&s.buffer, *src_off, dst, *dst_off, *len))
+            .collect();
+        record_with_direct(true, &self.own.list.list, &self.own.between, &reads, &writes, &direct);
         #[cfg(feature = "diagnostics")]
         self.own.list.wbi_end(wbi_tok);
         self.own.list.close_d3d12_for_card_steps();
@@ -1556,7 +1680,7 @@ impl Host {
             };
             let mut need_full = false;
             let mut early_refusal: Option<&'static str> = None;
-            let mut fills: Vec<(usize, usize, u32, u32, FillTo)> = Vec::new();
+            let mut fills: Vec<(usize, usize, u32, u32)> = Vec::new();
             let mut placed_ranges: Vec<(usize, usize)> = Vec::new();
             let mut placed_min = usize::MAX;
             let mut placed_max = 0usize;
@@ -1599,11 +1723,11 @@ impl Host {
                                 return false;
                             }
                             if quick_touches(*src, end) {
-                                if let Some(fto) = to {
+                                if to.is_some() {
                                     if fills.is_empty() {
                                         fills.reserve(256);
                                     }
-                                    fills.push((*src, *len, list_idx, i as u32, fto.clone()));
+                                    fills.push((*src, *len, list_idx, i as u32));
                                 } else {
                                     early_refusal = Some("a fill of memory the card cannot be given the bytes of");
                                     return false;
@@ -1701,7 +1825,7 @@ impl Host {
     fn take_fills_only(
         &self,
         runs: &[&HostList],
-        fills: Vec<(usize, usize, u32, u32, FillTo)>,
+        fills: Vec<(usize, usize, u32, u32)>,
         later: bool,
     ) -> Result<Taken, &'static str> {
         if fills.len() > MOST {
@@ -1772,85 +1896,216 @@ impl Host {
             room: &mut room,
         };
         let mut bits_by_list: Vec<Vec<u64>> = vec![Vec::new(); runs.len()];
+        // Fast O(1) cache of an exclusive writer range `[w_lo, w_hi)` whose
+        // shadow covers the entire writer span with no conflicting overlapping
+        // writer, avoiding repeated `holder()` scans, `scratch.held` HashMap
+        // inserts, and `Arc<Shadow>` clones for contiguous constant fills.
+        let mut last_writer: Option<(usize, usize, Arc<Shadow>)> = None;
         let mut last_held: Option<(usize, usize, Arc<Shadow>)> = None;
         // Cached whole-shadow span for fast O(1) resolution when many constant
         // fills read distinct offsets inside the same host shadow buffer.
         let mut last_span: Option<(usize, usize, Arc<Shadow>)> = None;
-        for (src, len, list_idx, step_idx, fto) in fills {
-            if len == 0 {
-                return Err("nothing to read");
+        let mut spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
+        let mut direct_ops: Vec<(Arc<Shadow>, u64, ID3D12Resource, u64, u64)> = Vec::new();
+        let mut total_fills = 0u64;
+        let mut total_bytes = 0u64;
+        let mut src_buf_ptrs: Vec<usize> = Vec::new();
+        let mut fi = 0usize;
+        while fi < fills.len() {
+            let group_list = fills[fi].2;
+            let mut group_end = fi + 1;
+            while group_end < fills.len() && fills[group_end].2 == group_list {
+                group_end += 1;
             }
-            let from = if let Some((s, l, ref sh)) = last_held
-                && s == src
-                && l == len
-            {
-                sh.clone()
-            } else {
-                let sh = match scratch.held.get(&(src, len)) {
-                    Some(from) => from.clone(),
-                    None => {
-                        let end = src + len;
-                        let from = if let Some((s_lo, s_hi, ref sh)) = last_span
-                            && src >= s_lo
-                            && end <= s_hi
-                            && !writers.iter().any(|w| meet((w.from, w.to), (src, end)))
-                        {
-                            sh.clone()
-                        } else {
-                            let found = holder(&writers, src, end)?;
-                            let (st, sz) = found.span();
-                            last_span = Some((st as usize, (st + sz) as usize, found.clone()));
-                            found
-                        };
-                        scratch.held.insert((src, len), from.clone());
-                        from
-                    }
-                };
-                last_held = Some((src, len, sh.clone()));
-                sh
-            };
-            let to = match fto {
-                FillTo::Slot(heap, index) => To::Slot(heap, index),
-                FillTo::Buffer(buffer, offset) => To::Buffer(buffer, offset),
-            };
-            let place = (Arc::as_ptr(&from) as usize, src, len);
-            let number = match scratch.places.get(&place) {
-                Some(&number) => number,
-                None => {
-                    if !mapped(src, src + len, scratch.room) {
-                        return Err("not all of what it reads is mapped");
-                    }
-                    let number = scratch.read_at.len();
-                    scratch.read_at.push(Place { from: place.0, src, len, level: 0, slot: false, at: 0 });
-                    scratch.read_from.push(from.clone());
-                    scratch.places.insert(place, number);
-                    number
+            let deferred = runs[group_list as usize].deferred();
+            let bits = &mut bits_by_list[group_list as usize];
+            for &(src, len, _list_idx, step_idx) in &fills[fi..group_end] {
+                if len == 0 {
+                    return Err("nothing to read");
                 }
-            };
-            scratch.read_at[number].slot |= matches!(to, To::Slot(..));
-            scratch.ops.push(Op {
-                from: (from, src),
-                len,
-                at: number as u64,
-                level: 0,
-                to,
-            });
-            let bits = &mut bits_by_list[list_idx as usize];
-            let idx = step_idx as usize;
-            let word = idx / 64;
-            if bits.len() <= word {
-                bits.resize(word + 1, 0);
+                let end = src + len;
+                let from_owned: Option<Arc<Shadow>>;
+                let from: &Arc<Shadow> = if let Some((w_lo, w_hi, ref sh)) = last_writer
+                    && src >= w_lo
+                    && end <= w_hi
+                {
+                    sh
+                } else if let Some((s, l, ref sh)) = last_held
+                    && s == src
+                    && l == len
+                {
+                    sh
+                } else {
+                    let sh = match scratch.held.get(&(src, len)) {
+                        Some(from) => from.clone(),
+                        None => {
+                            let from = if let Some((s_lo, s_hi, ref sh)) = last_span
+                                && src >= s_lo
+                                && end <= s_hi
+                                && !writers.iter().any(|w| meet((w.from, w.to), (src, end)))
+                            {
+                                sh.clone()
+                            } else {
+                                let found = holder(&writers, src, end)?;
+                                let (st, sz) = found.span();
+                                let (st_u, en_u) = (st as usize, (st + sz) as usize);
+                                if let Some(w) = writers.iter().find(|w| {
+                                    w.from <= src
+                                        && end <= w.to
+                                        && w.from >= st_u
+                                        && w.to <= en_u
+                                        && w.shadow.as_ref().is_some_and(|ws| Arc::ptr_eq(ws, &found))
+                                }) && !writers.iter().any(|other| {
+                                    meet((other.from, other.to), (w.from, w.to))
+                                        && !other.shadow.as_ref().is_some_and(|os| Arc::ptr_eq(os, &found))
+                                }) {
+                                    last_writer = Some((w.from, w.to, found.clone()));
+                                }
+                                last_span = Some((st_u, en_u, found.clone()));
+                                found
+                            };
+                            scratch.held.insert((src, len), from.clone());
+                            from
+                        }
+                    };
+                    last_held = Some((src, len, sh.clone()));
+                    from_owned = Some(sh);
+                    from_owned.as_ref().unwrap()
+                };
+                if !mapped(src, end, scratch.room) {
+                    return Err("not all of what it reads is mapped");
+                }
+                let shadow_ptr = Arc::as_ptr(from) as usize;
+                let span = spans
+                    .entry(shadow_ptr)
+                    .or_insert_with(|| (from.clone(), src, end));
+                (span.1, span.2) = (span.1.min(src), span.2.max(end));
+                let src_raw = from.buffer.as_raw() as usize;
+                if !src_buf_ptrs.contains(&src_raw) {
+                    src_buf_ptrs.push(src_raw);
+                }
+                total_fills += 1;
+                total_bytes += len as u64;
+                let Step::Fill(_, _, _, Some(fto)) = &deferred.copies[step_idx as usize] else {
+                    return Err("a fill of memory the card cannot be given the bytes of");
+                };
+                match fto {
+                    FillTo::Buffer(buffer, offset) if (buffer.as_raw() as usize) != src_raw => {
+                        let src_off = from.offset(src as u64);
+                        push_coalesced_direct_lazy(
+                            &mut direct_ops,
+                            from,
+                            src_off,
+                            from.width(),
+                            buffer,
+                            *offset,
+                            len as u64,
+                            |a, b| a.buffer.as_raw() == b.buffer.as_raw(),
+                            |a, b| a.as_raw() == b.as_raw(),
+                            Arc::clone,
+                            Clone::clone,
+                        );
+                    }
+                    FillTo::Slot(heap, index) => {
+                        let place = (shadow_ptr, src, len);
+                        let number = match scratch.places.get(&place) {
+                            Some(&number) => number,
+                            None => {
+                                let number = scratch.read_at.len();
+                                scratch.read_at.push(Place { from: place.0, src, len, level: 0, slot: true, at: 0 });
+                                scratch.read_from.push(from.clone());
+                                scratch.places.insert(place, number);
+                                number
+                            }
+                        };
+                        scratch.read_at[number].slot = true;
+                        scratch.ops.push(Op {
+                            from: (from.clone(), src),
+                            len,
+                            at: number as u64,
+                            level: 0,
+                            to: To::Slot(*heap, *index),
+                        });
+                    }
+                    FillTo::Buffer(buffer, offset) => {
+                        // Rare fallback if a fill destination ever aliases its source buffer:
+                        // bounce safely through `between`.
+                        let place = (shadow_ptr, src, len);
+                        let number = match scratch.places.get(&place) {
+                            Some(&number) => number,
+                            None => {
+                                let number = scratch.read_at.len();
+                                scratch.read_at.push(Place { from: place.0, src, len, level: 0, slot: false, at: 0 });
+                                scratch.read_from.push(from.clone());
+                                scratch.places.insert(place, number);
+                                number
+                            }
+                        };
+                        scratch.ops.push(Op {
+                            from: (from.clone(), src),
+                            len,
+                            at: number as u64,
+                            level: 0,
+                            to: To::Buffer(buffer.clone(), *offset),
+                        });
+                    }
+                }
+                let idx = step_idx as usize;
+                let word = idx / 64;
+                if bits.len() <= word {
+                    bits.resize(word + 1, 0);
+                }
+                bits[word] |= 1u64 << (idx % 64);
             }
-            bits[word] |= 1u64 << (idx % 64);
+            fi = group_end;
         }
-        let read_spans = lay_out(scratch.read_at, join_gap());
+        // Defensive aliasing check: if any direct destination resource also appeared
+        // as a source buffer of another fill in this batch, move it to `between`.
+        if direct_ops.iter().any(|(_, _, dst, _, _)| src_buf_ptrs.contains(&(dst.as_raw() as usize))) {
+            let mut kept = Vec::with_capacity(direct_ops.len());
+            for (from, src_off, dst, dst_off, len_u64) in direct_ops {
+                if src_buf_ptrs.contains(&(dst.as_raw() as usize)) {
+                    let src = (from.span().0 + src_off) as usize;
+                    let len = len_u64 as usize;
+                    let place = (Arc::as_ptr(&from) as usize, src, len);
+                    let number = match scratch.places.get(&place) {
+                        Some(&number) => number,
+                        None => {
+                            let number = scratch.read_at.len();
+                            scratch.read_at.push(Place { from: place.0, src, len, level: 0, slot: false, at: 0 });
+                            scratch.read_from.push(from.clone());
+                            scratch.places.insert(place, number);
+                            number
+                        }
+                    };
+                    scratch.ops.push(Op {
+                        from: (from, src),
+                        len,
+                        at: number as u64,
+                        level: 0,
+                        to: To::Buffer(dst, dst_off),
+                    });
+                } else {
+                    kept.push((from, src_off, dst, dst_off, len_u64));
+                }
+            }
+            direct_ops = kept;
+        }
+        let read_spans = if scratch.read_at.is_empty() {
+            Vec::new()
+        } else {
+            let spans = lay_out(scratch.read_at, join_gap());
+            let end = spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
+            if end > BETWEEN {
+                return Err("too much at once");
+            }
+            for op in scratch.ops.iter_mut() {
+                op.at = scratch.read_at[op.at as usize].at;
+            }
+            spans
+        };
+        #[cfg(feature = "diagnostics")]
         let end = read_spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
-        if end > BETWEEN {
-            return Err("too much at once");
-        }
-        for op in scratch.ops.iter_mut() {
-            op.at = scratch.read_at[op.at as usize].at;
-        }
         spent.next("steps on the card: the list");
         let (own, needs_reset) = if later {
             let Some(pair) = self.own_list_raw() else {
@@ -1866,18 +2121,12 @@ impl Host {
         if later {
             own.list.deferred().clear();
         }
-        let mut spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
-        for op in scratch.ops.iter() {
-            let span = spans
-                .entry(Arc::as_ptr(&op.from.0) as usize)
-                .or_insert_with(|| (op.from.0.clone(), op.from.1, op.from.1 + op.len));
-            (span.1, span.2) = (span.1.min(op.from.1), span.2.max(op.from.1 + op.len));
-        }
         for (shadow, from, to) in spans.into_values() {
             shadow.refresh(&own.list, from as u64, (to - from) as u64);
         }
         let ops = &*scratch.ops;
         let read_from = &*scratch.read_from;
+        let has_slot_ops = ops.iter().any(|op| matches!(op.to, To::Slot(..)));
         let pending_record = if later {
             own.list.deferred().build_summary();
             let reads: Vec<(Arc<Shadow>, u64, u64, u64)> = read_spans
@@ -1899,18 +2148,19 @@ impl Host {
                 needs_reset,
                 reads,
                 writes,
+                direct: direct_ops,
                 #[cfg(feature = "diagnostics")]
-                ops_len: ops.len(),
+                ops_len: total_fills as usize,
                 #[cfg(feature = "diagnostics")]
                 end,
             })
         } else {
             #[cfg(feature = "diagnostics")]
             own.list.note_op(|| {
-                format!("{} copies of title memory done on the card and 0 brought into other host copies, {end} bytes (VICTORY_CARD_STEPS)", ops.len())
+                format!("{total_fills} copies of title memory done on the card and 0 brought into other host copies, {end} bytes (VICTORY_CARD_STEPS)")
             });
             #[cfg(feature = "diagnostics")]
-            let wbi_tok = own.list.wbi_begin(|| format!("card_steps ops={} fwd=0 end={end}", ops.len()));
+            let wbi_tok = own.list.wbi_begin(|| format!("card_steps ops={total_fills} fwd=0 end={end}"));
             let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
                 .iter()
                 .map(|s| {
@@ -1925,56 +2175,64 @@ impl Host {
                     _ => None,
                 })
                 .collect();
-            record(true, &own.list.list, &own.between, &reads, &writes);
+            let direct: Vec<(&ID3D12Resource, u64, &ID3D12Resource, u64, u64)> = direct_ops
+                .iter()
+                .map(|(s, src_off, dst, dst_off, len)| (&s.buffer, *src_off, dst, *dst_off, *len))
+                .collect();
+            record_with_direct(true, &own.list.list, &own.between, &reads, &writes, &direct);
             #[cfg(feature = "diagnostics")]
             own.list.wbi_end(wbi_tok);
             own.list.close();
             None
         };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { own.between.GetGPUVirtualAddress() };
-        spent.next("steps on the card: the slots");
-        let parts = if ops.len() < 64 { 1 } else { 8 };
-        let slots = if later {
-            Some(Slots {
-                ops: ops
-                    .iter()
-                    .filter_map(|op| match op.to {
-                        To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
-                        _ => None,
-                    })
-                    .collect(),
-                between: own.between.clone(),
-                parts,
-            })
+        let slots = if !has_slot_ops {
+            None
         } else {
-            if parts <= 1 {
-                let local: Vec<(usize, u32, u64, u32)> = ops
-                    .iter()
-                    .filter_map(|op| match op.to {
-                        To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
-                        _ => None,
-                    })
-                    .collect();
-                crate::descriptor::constant_slots_batch(&own.between, &local);
+            // SAFETY: a live buffer.
+            let gpu = unsafe { own.between.GetGPUVirtualAddress() };
+            spent.next("steps on the card: the slots");
+            let parts = if ops.len() < 64 { 1 } else { 8 };
+            if later {
+                Some(Slots {
+                    ops: ops
+                        .iter()
+                        .filter_map(|op| match op.to {
+                            To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                            _ => None,
+                        })
+                        .collect(),
+                    between: own.between.clone(),
+                    parts,
+                })
             } else {
-                crate::land::each_under(parts, &|part| {
+                if parts <= 1 {
                     let local: Vec<(usize, u32, u64, u32)> = ops
                         .iter()
                         .filter_map(|op| match op.to {
-                            To::Slot(heap, index) if index as usize / 64 % parts == part => {
-                                Some((heap, index, gpu + op.at, op.len as u32))
-                            }
+                            To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
                             _ => None,
                         })
                         .collect();
                     crate::descriptor::constant_slots_batch(&own.between, &local);
-                });
+                } else {
+                    crate::land::each_under(parts, &|part| {
+                        let local: Vec<(usize, u32, u64, u32)> = ops
+                            .iter()
+                            .filter_map(|op| match op.to {
+                                To::Slot(heap, index) if index as usize / 64 % parts == part => {
+                                    Some((heap, index, gpu + op.at, op.len as u32))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        crate::descriptor::constant_slots_batch(&own.between, &local);
+                    });
+                }
+                None
             }
-            None
         };
-        DONE[0].fetch_add(ops.len() as u64, Ordering::Relaxed);
-        DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        DONE[0].fetch_add(total_fills, Ordering::Relaxed);
+        DONE[2].fetch_add(total_bytes, Ordering::Relaxed);
         READS.fetch_add(read_spans.len() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(ops);
@@ -2191,6 +2449,7 @@ impl Host {
                 needs_reset,
                 reads,
                 writes,
+                direct: Vec::new(),
                 #[cfg(feature = "diagnostics")]
                 ops_len: ops.len(),
                 #[cfg(feature = "diagnostics")]

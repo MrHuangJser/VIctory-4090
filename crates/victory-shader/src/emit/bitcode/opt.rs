@@ -3998,6 +3998,7 @@ impl Module {
     fn is_hoistable_root_srv_load(&self, i: u32) -> bool {
         use super::super::shader::{
             MEMORY_PAGES, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES,
+            SLOT_VIEW_ADDRESSES,
         };
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return false;
@@ -4011,6 +4012,8 @@ impl Module {
         let limit = match slot {
             SLOT_STRIDES | SLOT_TABLE_STRIDES => SLOT_STRIDES_COUNT * 4,
             SLOT_MEMORY => MEMORY_PAGES * 8,
+            // Entry 0 of `SLOT_VIEW_ADDRESSES` holds the 64-bit title slot count.
+            SLOT_VIEW_ADDRESSES => 8,
             _ => return false,
         };
         self.max_u32_bound(args[2], 8) < limit
@@ -4810,6 +4813,7 @@ impl Module {
                         "dx.op.createHandleFromHeap"
                             | "dx.op.createHandleFromBinding"
                             | "dx.op.annotateHandle"
+                            | "dx.op.getDimensions"
                     ) || name.starts_with("dx.op.cbufferLoadLegacy")
                         || m.is_hoistable_root_srv_load(i)
                     {
@@ -4844,17 +4848,47 @@ impl Module {
                 }
             }
         }
-        // `(inst_id, block, is_srv_load)`
-        let mut loop_roots: Vec<(u32, usize, bool)> = Vec::new();
+        let is_root_binding_handle = |m: &Self, mut h: V| -> bool {
+            if let V::Inst(hi) = h
+                && let Op::Call(f, args) = &m.insts[hi as usize].op
+                && m.funcs[*f as usize].name == "dx.op.annotateHandle"
+                && args.len() >= 2
+            {
+                h = args[1];
+            }
+            matches!(
+                h,
+                V::Inst(ci)
+                    if matches!(
+                        &m.insts[ci as usize].op,
+                        Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.createHandleFromBinding"
+                    )
+            )
+        };
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RootKind {
+            Handle,
+            SrvLoad,
+            CbvOrDim,
+        }
+        let mut loop_roots: Vec<(u32, usize, RootKind)> = Vec::new();
         for &b in &tree.order {
             if !on_cycle[b] {
                 continue;
             }
             for &i in &self.blocks[b].body {
                 if is_handle_op(self, i) && !fed_to_annotate[i as usize] {
-                    loop_roots.push((i, b, false));
+                    loop_roots.push((i, b, RootKind::Handle));
                 } else if self.is_hoistable_root_srv_load(i) {
-                    loop_roots.push((i, b, true));
+                    loop_roots.push((i, b, RootKind::SrvLoad));
+                } else if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && (self.funcs[*f as usize]
+                        .name
+                        .starts_with("dx.op.cbufferLoadLegacy")
+                        || self.funcs[*f as usize].name == "dx.op.getDimensions")
+                    && args.get(1).is_some_and(|&h| is_root_binding_handle(self, h))
+                {
+                    loop_roots.push((i, b, RootKind::CbvOrDim));
                 }
             }
         }
@@ -4862,9 +4896,9 @@ impl Module {
             return false;
         }
 
-        // In-cycle user lists so hoisted `SLOT_STRIDES` loads can cascade their tiny
-        // `Extract -> Bitcast -> And -> Cmp` (`stride`, `is_buffer`, `is_cbv`) chain
-        // into the same preheader (shrinking loop live ranges to 1-bit predicates).
+        // In-cycle user lists so hoisted `SLOT_STRIDES` / CBV / `getDimensions`
+        // loads can cascade their pure bit/offset decode chain into the same
+        // preheader (shrinking loop live ranges).
         let mut cycle_users: Vec<Vec<u32>> = vec![Vec::new(); n_insts];
         for &b in &tree.order {
             if !on_cycle[b] {
@@ -4884,14 +4918,25 @@ impl Module {
             dom_depth[b] = dom_depth[tree.idom[b]] + 1;
         }
 
-        const MAX_HOISTED_HANDLES_PER_PREHEADER: usize = 4;
+        // Order `CbvOrDim` and `SrvLoad` roots before `Handle` roots so hoisted
+        // `b0` user-data `cbufferLoadLegacy(binding)` + cascaded `Extract`/`Add`
+        // indices are already outside the cycle when `createHandleFromHeap` runs.
+        loop_roots.sort_by_key(|&(_, _, kind)| match kind {
+            RootKind::CbvOrDim => 0u8,
+            RootKind::SrvLoad => 1u8,
+            RootKind::Handle => 2u8,
+        });
+
+        const MAX_HOISTED_HANDLES_PER_PREHEADER: usize = 16;
         const MAX_HOISTED_SRV_LOADS_PER_PREHEADER: usize = 6;
+        const MAX_HOISTED_CBV_LOADS_PER_PREHEADER: usize = 16;
         let mut hoisted_handles_per_target = vec![0usize; self.blocks.len()];
         let mut hoisted_loads_per_target = vec![0usize; self.blocks.len()];
+        let mut hoisted_cbvs_per_target = vec![0usize; self.blocks.len()];
         let mut moved = vec![false; n_insts];
         let mut any_changed = false;
 
-        for (root, root_b, is_srv_load) in loop_roots {
+        for (root, root_b, kind) in loop_roots {
             if moved[root as usize] {
                 continue;
             }
@@ -4940,12 +4985,22 @@ impl Module {
             if on_cycle[target] || !tree.dominates(req_dom, target) {
                 continue;
             }
-            if is_srv_load {
-                if hoisted_loads_per_target[target] >= MAX_HOISTED_SRV_LOADS_PER_PREHEADER {
-                    continue;
+            match kind {
+                RootKind::SrvLoad => {
+                    if hoisted_loads_per_target[target] >= MAX_HOISTED_SRV_LOADS_PER_PREHEADER {
+                        continue;
+                    }
                 }
-            } else if hoisted_handles_per_target[target] >= MAX_HOISTED_HANDLES_PER_PREHEADER {
-                continue;
+                RootKind::CbvOrDim => {
+                    if hoisted_cbvs_per_target[target] >= MAX_HOISTED_CBV_LOADS_PER_PREHEADER {
+                        continue;
+                    }
+                }
+                RootKind::Handle => {
+                    if hoisted_handles_per_target[target] >= MAX_HOISTED_HANDLES_PER_PREHEADER {
+                        continue;
+                    }
+                }
             }
             // Verify every instruction in `slice` is dominated by `target` (or already moved).
             if slice
@@ -4964,10 +5019,14 @@ impl Module {
                     any_changed = true;
                 }
             }
-            if is_srv_load {
-                hoisted_loads_per_target[target] += 1;
-                // Cascade pure in-cycle bit-decode consumers (`Extract`, `Cast`, `And`, `Cmp`)
-                // whose operands all dominate `target` (e.g. `stride`, `is_buffer`, `is_cbv`).
+            if matches!(kind, RootKind::SrvLoad | RootKind::CbvOrDim) {
+                if kind == RootKind::SrvLoad {
+                    hoisted_loads_per_target[target] += 1;
+                } else {
+                    hoisted_cbvs_per_target[target] += 1;
+                }
+                // Cascade pure in-cycle bit/offset decode consumers (`Extract`, `Cast`,
+                // `Cmp`, pure integer binops) whose operands all dominate `target`.
                 let mut fwd: Vec<u32> = vec![root];
                 let mut cascaded = 0usize;
                 while let Some(def) = fwd.pop() {
@@ -4990,7 +5049,17 @@ impl Module {
                             Op::Extract(..) | Op::Cast(..) | Op::Cmp(..) => true,
                             Op::Bin(op, ..) => {
                                 self.int_bits(inst.ty).is_some()
-                                    && matches!(op, Bin::And | Bin::Or | Bin::Xor | Bin::LShr)
+                                    && matches!(
+                                        op,
+                                        Bin::Add
+                                            | Bin::Sub
+                                            | Bin::Mul
+                                            | Bin::Shl
+                                            | Bin::And
+                                            | Bin::Or
+                                            | Bin::Xor
+                                            | Bin::LShr
+                                    )
                             }
                             _ => false,
                         };
@@ -6288,10 +6357,30 @@ impl Module {
         let V::Inst(i) = v else { return (Some(v), 0) };
         match self.insts[i as usize].op {
             Op::Bin(Bin::Add, a, b) => {
+                let peel = |base: V, k1: u32| -> (Option<V>, u32) {
+                    if let V::Inst(bi) = base
+                        && let Op::Bin(Bin::Add, ba, bb) = self.insts[bi as usize].op
+                    {
+                        let inner = if let Some((32, k2)) = self.int_k(bb) {
+                            Some((ba, k2 as u32))
+                        } else if let Some((32, k2)) = self.int_k(ba) {
+                            Some((bb, k2 as u32))
+                        } else {
+                            None
+                        };
+                        if let Some((x, k2)) = inner
+                            && let Some(sum) = k1.checked_add(k2)
+                            && self.max_u32_bound(x, 6).checked_add(sum).is_some()
+                        {
+                            return (Some(x), sum);
+                        }
+                    }
+                    (Some(base), k1)
+                };
                 if let Some((32, k)) = self.int_k(b) {
-                    (Some(a), k as u32)
+                    peel(a, k as u32)
                 } else if let Some((32, k)) = self.int_k(a) {
-                    (Some(b), k as u32)
+                    peel(b, k as u32)
                 } else {
                     (Some(v), 0)
                 }
@@ -6451,13 +6540,13 @@ impl Module {
             if !is_reached || self.blocks[b].body.len() < 2 {
                 continue;
             }
-            // Split block into segments separated by global-memory-aliasing writes.
+            // Coalesce translator-owned immutable metadata root SRVs (`SLOT_STRIDES`,
+            // `SLOT_TABLE_STRIDES`, `SLOT_MEMORY`, `SLOT_VIEW_ADDRESSES` — outside
+            // title GPU VA, never written by any shader) across the entire block,
+            // while splitting ALL title SRV/UAV loads at global-memory-aliasing writes.
             let body_len = self.blocks[b].body.len();
+            let mut ranges: Vec<(usize, usize, bool)> = vec![(0, body_len, true)];
             let mut seg_start = 0usize;
-            let mut remove_set: std::collections::HashSet<u32> = Default::default();
-            let mut move_before: std::collections::BTreeMap<usize, Vec<u32>> = Default::default();
-            let mut moved_ids: std::collections::HashSet<u32> = Default::default();
-
             while seg_start < body_len {
                 let mut seg_end = seg_start;
                 while seg_end < body_len && !aliases_global_mem(self, self.blocks[b].body[seg_end])
@@ -6465,148 +6554,158 @@ impl Module {
                     seg_end += 1;
                 }
                 if seg_end > seg_start + 1 {
-                    // Group coalescable rawBufferLoads in `seg_start..seg_end` by `(fn, handle, base)`.
-                    let mut groups: HashMap<(u32, V, Option<V>), Vec<(u32, u32, u32, usize)>> =
-                        HashMap::new();
-                    for pos in seg_start..seg_end {
-                        let i = self.blocks[b].body[pos];
-                        if !only_val_extract[i as usize] || extract_users[i as usize].is_empty() {
-                            continue;
-                        }
-                        let Op::Call(f, args) = &self.insts[i as usize].op else {
-                            continue;
-                        };
-                        if !raw_fns.contains(f) || args.len() != 6 {
-                            continue;
-                        }
-                        if self.int_k(args[0]) != Some((32, 139)) {
-                            continue;
-                        }
-                        let count: u32 = match self.int_k(args[4]) {
-                            Some((8, 1)) => 1,
-                            Some((8, 3)) => 2,
-                            Some((8, 7)) => 3,
-                            _ => continue,
-                        };
-                        if max_extract_lane[i as usize] >= count {
-                            continue;
-                        }
-                        let is_undef = matches!(
-                            args[3],
-                            V::Const(ci) if matches!(self.consts[ci as usize].1, Const::Undef)
-                        );
-                        let Some((32, align)) = self.int_k(args[5]) else {
-                            continue;
-                        };
-                        if !is_undef || align < 4 {
-                            continue;
-                        }
-                        let (base, off) = self.decompose_byte_addr(args[2]);
-                        groups
-                            .entry((*f, args[1], base))
-                            .or_default()
-                            .push((off, count, i, pos));
-                    }
-                    let mut group_list: Vec<((u32, V, Option<V>), Vec<(u32, u32, u32, usize)>)> =
-                        groups.into_iter().filter(|(_, v)| v.len() >= 2).collect();
-                    group_list.sort_by_key(|(_, v)| v[0].3);
-
-                    for ((_, _, base), mut entries) in group_list {
-                        entries.sort_by_key(|&(off, count, _, pos)| (off, std::cmp::Reverse(count), pos));
-                        entries.dedup_by_key(|e| e.0);
-                        let mut used = vec![false; entries.len()];
-                        for idx in 0..entries.len() {
-                            if used[idx] {
-                                continue;
-                            }
-                            let (off0, count0, load0, pos0) = entries[idx];
-                            const MAX_COALESCE_SPAN: usize = 24;
-                            let mut run: Vec<(usize, u32, u32, u32, usize)> =
-                                vec![(idx, 0, count0, load0, pos0)];
-                            let mut total_dwords = count0;
-                            let mut run_min_pos = pos0;
-                            let mut run_max_pos = pos0;
-                            let mut scan = idx + 1;
-                            while total_dwords < 4 && scan < entries.len() {
-                                if used[scan] {
-                                    scan += 1;
-                                    continue;
-                                }
-                                let (off_n, count_n, load_n, pos_n) = entries[scan];
-                                let expected = off0.wrapping_add(4 * total_dwords);
-                                if off_n < expected {
-                                    scan += 1;
-                                    continue;
-                                }
-                                if off_n > expected || total_dwords + count_n > 4 {
-                                    break;
-                                }
-                                if !self.is_raw_load_wrap_free(base, off0, total_dwords + count_n) {
-                                    break;
-                                }
-                                let next_min = run_min_pos.min(pos_n);
-                                let next_max = run_max_pos.max(pos_n);
-                                if next_max - next_min > MAX_COALESCE_SPAN {
-                                    break;
-                                }
-                                run.push((scan, total_dwords, count_n, load_n, pos_n));
-                                total_dwords += count_n;
-                                run_min_pos = next_min;
-                                run_max_pos = next_max;
-                                scan += 1;
-                            }
-                            if run.len() < 2 {
-                                continue;
-                            }
-                            let min_pos = run.iter().map(|e| e.4).min().unwrap();
-                            let earliest_use = run[1..]
-                                .iter()
-                                .map(|e| earliest_use_in_def_block[e.3 as usize])
-                                .min()
-                                .unwrap();
-                            let mut can_place = pos0 < earliest_use;
-                            let mut need_move = false;
-                            if !can_place {
-                                // Check if `load0`'s operands are all available before `min_pos`.
-                                let mut ops_ok = true;
-                                for_each_operand(&self.insts[load0 as usize].op, |v| {
-                                    if let V::Inst(u) = v {
-                                        let (ub, up) = def_pos[u as usize];
-                                        if ub == b && up != usize::MAX && up >= min_pos {
-                                            ops_ok = false;
-                                        }
-                                    }
-                                });
-                                if ops_ok {
-                                    can_place = true;
-                                    need_move = true;
-                                }
-                            }
-                            if !can_place {
-                                continue;
-                            }
-                            // Widen `load0`'s mask to `(1 << total_dwords) - 1`, rewrite extracts, drop `run[1..]`.
-                            if let Op::Call(_, args) = &mut self.insts[load0 as usize].op {
-                                args[4] = mask_vals[total_dwords as usize - 1];
-                            }
-                            if need_move {
-                                moved_ids.insert(load0);
-                                move_before.entry(min_pos).or_default().push(load0);
-                            }
-                            used[idx] = true;
-                            for &(eidx, lane_base, _, load_k, _) in run.iter().skip(1) {
-                                used[eidx] = true;
-                                remove_set.insert(load_k);
-                                for &(ex_id, orig_lane) in &extract_users[load_k as usize] {
-                                    self.insts[ex_id as usize].op =
-                                        Op::Extract(V::Inst(load0), lane_base + orig_lane);
-                                }
-                            }
-                            any_changed = true;
-                        }
-                    }
+                    ranges.push((seg_start, seg_end, false));
                 }
                 seg_start = seg_end + 1;
+            }
+            let mut remove_set: std::collections::HashSet<u32> = Default::default();
+            let mut move_before: std::collections::BTreeMap<usize, Vec<u32>> = Default::default();
+            let mut moved_ids: std::collections::HashSet<u32> = Default::default();
+
+            for (seg_start, seg_end, want_imm_root) in ranges {
+                // Group coalescable rawBufferLoads in `seg_start..seg_end` by `(fn, handle, base)`.
+                let mut groups: HashMap<(u32, V, Option<V>), Vec<(u32, u32, u32, usize)>> =
+                    HashMap::new();
+                for pos in seg_start..seg_end {
+                    let i = self.blocks[b].body[pos];
+                    if !only_val_extract[i as usize] || extract_users[i as usize].is_empty() {
+                        continue;
+                    }
+                    let Op::Call(f, args) = &self.insts[i as usize].op else {
+                        continue;
+                    };
+                    if !raw_fns.contains(f) || args.len() != 6 {
+                        continue;
+                    }
+                    if self.immutable_root_srv_slot(args[1]).is_some() != want_imm_root {
+                        continue;
+                    }
+                    if self.int_k(args[0]) != Some((32, 139)) {
+                        continue;
+                    }
+                    let count: u32 = match self.int_k(args[4]) {
+                        Some((8, 1)) => 1,
+                        Some((8, 3)) => 2,
+                        Some((8, 7)) => 3,
+                        _ => continue,
+                    };
+                    if max_extract_lane[i as usize] >= count {
+                        continue;
+                    }
+                    let is_undef = matches!(
+                        args[3],
+                        V::Const(ci) if matches!(self.consts[ci as usize].1, Const::Undef)
+                    );
+                    let Some((32, align)) = self.int_k(args[5]) else {
+                        continue;
+                    };
+                    if !is_undef || align < 4 {
+                        continue;
+                    }
+                    let (base, off) = self.decompose_byte_addr(args[2]);
+                    groups
+                        .entry((*f, args[1], base))
+                        .or_default()
+                        .push((off, count, i, pos));
+                }
+                let mut group_list: Vec<((u32, V, Option<V>), Vec<(u32, u32, u32, usize)>)> =
+                    groups.into_iter().filter(|(_, v)| v.len() >= 2).collect();
+                group_list.sort_by_key(|(_, v)| v[0].3);
+
+                for ((_, _, base), mut entries) in group_list {
+                    entries.sort_by_key(|&(off, count, _, pos)| (off, std::cmp::Reverse(count), pos));
+                    entries.dedup_by_key(|e| e.0);
+                    let mut used = vec![false; entries.len()];
+                    for idx in 0..entries.len() {
+                        if used[idx] {
+                            continue;
+                        }
+                        let (off0, count0, load0, pos0) = entries[idx];
+                        const MAX_COALESCE_SPAN: usize = 128;
+                        let mut run: Vec<(usize, u32, u32, u32, usize)> =
+                            vec![(idx, 0, count0, load0, pos0)];
+                        let mut total_dwords = count0;
+                        let mut run_min_pos = pos0;
+                        let mut run_max_pos = pos0;
+                        let mut scan = idx + 1;
+                        while total_dwords < 4 && scan < entries.len() {
+                            if used[scan] {
+                                scan += 1;
+                                continue;
+                            }
+                            let (off_n, count_n, load_n, pos_n) = entries[scan];
+                            let expected = off0.wrapping_add(4 * total_dwords);
+                            if off_n < expected {
+                                scan += 1;
+                                continue;
+                            }
+                            if off_n > expected || total_dwords + count_n > 4 {
+                                break;
+                            }
+                            if !self.is_raw_load_wrap_free(base, off0, total_dwords + count_n) {
+                                break;
+                            }
+                            let next_min = run_min_pos.min(pos_n);
+                            let next_max = run_max_pos.max(pos_n);
+                            if next_max - next_min > MAX_COALESCE_SPAN {
+                                break;
+                            }
+                            run.push((scan, total_dwords, count_n, load_n, pos_n));
+                            total_dwords += count_n;
+                            run_min_pos = next_min;
+                            run_max_pos = next_max;
+                            scan += 1;
+                        }
+                        if run.len() < 2 {
+                            continue;
+                        }
+                        let min_pos = run.iter().map(|e| e.4).min().unwrap();
+                        let earliest_use = run[1..]
+                            .iter()
+                            .map(|e| earliest_use_in_def_block[e.3 as usize])
+                            .min()
+                            .unwrap();
+                        let mut can_place = pos0 < earliest_use;
+                        let mut need_move = false;
+                        if !can_place {
+                            // Check if `load0`'s operands are all available before `min_pos`.
+                            let mut ops_ok = true;
+                            for_each_operand(&self.insts[load0 as usize].op, |v| {
+                                if let V::Inst(u) = v {
+                                    let (ub, up) = def_pos[u as usize];
+                                    if ub == b && up != usize::MAX && up >= min_pos {
+                                        ops_ok = false;
+                                    }
+                                }
+                            });
+                            if ops_ok {
+                                can_place = true;
+                                need_move = true;
+                            }
+                        }
+                        if !can_place {
+                            continue;
+                        }
+                        // Widen `load0`'s mask to `(1 << total_dwords) - 1`, rewrite extracts, drop `run[1..]`.
+                        if let Op::Call(_, args) = &mut self.insts[load0 as usize].op {
+                            args[4] = mask_vals[total_dwords as usize - 1];
+                        }
+                        if need_move {
+                            moved_ids.insert(load0);
+                            move_before.entry(min_pos).or_default().push(load0);
+                        }
+                        used[idx] = true;
+                        for &(eidx, lane_base, _, load_k, _) in run.iter().skip(1) {
+                            used[eidx] = true;
+                            remove_set.insert(load_k);
+                            for &(ex_id, orig_lane) in &extract_users[load_k as usize] {
+                                self.insts[ex_id as usize].op =
+                                    Op::Extract(V::Inst(load0), lane_base + orig_lane);
+                            }
+                        }
+                        any_changed = true;
+                    }
+                }
             }
             if !remove_set.is_empty() || !move_before.is_empty() {
                 let old = std::mem::take(&mut self.blocks[b].body);
@@ -6659,7 +6758,7 @@ impl Module {
         }
 
         let mut any_changed = false;
-        const MAX_COALESCE_SPAN: usize = 24;
+        const MAX_COALESCE_SPAN: usize = 128;
 
         for (b, &is_reached) in reached.iter().enumerate() {
             if !is_reached || self.blocks[b].body.len() < 2 {

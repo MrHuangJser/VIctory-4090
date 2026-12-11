@@ -1583,6 +1583,30 @@ pub(super) fn pso_idle_thresholds_ms(zone: crate::host::MemoryZone, base_idle_s:
     }
 }
 
+/// Pure eviction gate: determines whether `evict_idle_psos()` should release
+/// idle disk-backed PSOs this sweep. On `>= 16 GiB`-class GPUs (DXGI budget
+/// `>= 14 GiB`) with free VRAM headroom (`vram_has_room`) and no host commit
+/// exhaustion (`!critical_commit`), skips eviction even in soft `Yellow`/`Red`
+/// physical-RAM zones so driving/360-spin never suffers 60-74 ms PSO reload
+/// hitches while 4-6 GiB of VRAM sits free. Always evicts under real commit or
+/// VRAM exhaustion, or when the user explicitly sets `VICTORY_PSO_IDLE_S`.
+pub(super) fn should_evict_psos(
+    zone: crate::host::MemoryZone,
+    explicit_idle_s: bool,
+    critical_commit: bool,
+    vram_budget_bytes: Option<u64>,
+    vram_has_room: bool,
+) -> bool {
+    const HIGH_VRAM_BUDGET: u64 = 14 << 30;
+    if explicit_idle_s || critical_commit || !vram_has_room {
+        return true;
+    }
+    if vram_budget_bytes.is_some_and(|b| b >= HIGH_VRAM_BUDGET) {
+        return false;
+    }
+    zone != crate::host::MemoryZone::Green
+}
+
 /// Releases up to `128` idle disk-backed `ID3D12PipelineState` COM objects per
 /// 1 s host sweep, keeping startup/world-entry preloads warm for the first 20 s
 /// of world play. Inspired by `larp`'s disk-backed PSO eviction & drawn-set
@@ -1597,6 +1621,19 @@ pub(crate) fn evict_idle_psos() {
         return;
     }
     let (zone, _) = crate::host::ram_watermark();
+    let vram = crate::host::host().and_then(|h| h.video_memory());
+    let vram_budget = vram.map(|[budget, ..]| budget);
+    let vram_has_room = crate::resource::room(vram);
+    let critical = crate::residency::critical_commit();
+    if !should_evict_psos(
+        zone,
+        std::env::var_os("VICTORY_PSO_IDLE_S").is_some(),
+        critical,
+        vram_budget,
+        vram_has_room,
+    ) {
+        return;
+    }
     let (drawn_idle_ms, unasked_idle_ms) = pso_idle_thresholds_ms(zone, pso_idle_base_secs());
     let now_ms = crate::host::now_ms();
     let mut list = EVICTABLE.lock().unwrap_or_else(|e| e.into_inner());

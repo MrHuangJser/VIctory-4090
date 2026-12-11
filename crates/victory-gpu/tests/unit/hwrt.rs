@@ -2408,3 +2408,77 @@ fn blas_pool_trim_ready_preserves_live_arena_slices_and_reclaims_drained_arenas(
     assert!(reused_arena);
     drop(arena_a);
 }
+
+#[test]
+fn hwrt_vram_pressure_uses_91pct_and_1_5gib_reserve_on_high_vram_gpus() {
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    // 21.2 GiB RTX 4090 budget: 88% (18.6 GiB used, 2.6 GiB free) is NOT pressured.
+    let b4090 = 21 * GIB + 200 * MIB;
+    assert!(!hwrt_vram_pressured(Some([b4090, 18 * GIB + 600 * MIB, 0, 0])));
+    // 91.5% (19.4 GiB used) IS pressured.
+    assert!(hwrt_vram_pressured(Some([b4090, 19 * GIB + 400 * MIB, 0, 0])));
+    // 15 GiB (16 GiB GPU): 13.4 GiB used (1.6 GiB free, 89.3%) is NOT pressured; 13.6 GiB (1.4 GiB < 1.5 GiB reserve) IS.
+    assert!(!hwrt_vram_pressured(Some([15 * GIB, 13 * GIB + 400 * MIB, 0, 0])));
+    assert!(hwrt_vram_pressured(Some([15 * GIB, 13 * GIB + 600 * MIB, 0, 0])));
+    // Smaller (< 14 GiB) GPU retains 85% threshold.
+    assert!(!hwrt_vram_pressured(Some([10 * GIB, 8 * GIB + 400 * MIB, 0, 0])));
+    assert!(hwrt_vram_pressured(Some([10 * GIB, 8 * GIB + 600 * MIB, 0, 0])));
+    assert!(!hwrt_vram_pressured(None));
+}
+
+#[test]
+fn auto_compact_selects_only_immutable_static_blases_without_title_compact_pb() {
+    // Static, non-refit, no title COMPACTED_SIZE postbuild, enabled -> auto-compact!
+    assert!(should_auto_compact_blas(false, false, false, true));
+    // Dynamic (ALLOW_UPDATE), refit, title already requested COMPACTED_SIZE, or disabled -> skip.
+    assert!(!should_auto_compact_blas(true, false, false, true));
+    assert!(!should_auto_compact_blas(false, true, false, true));
+    assert!(!should_auto_compact_blas(false, false, true, true));
+    assert!(!should_auto_compact_blas(false, false, false, false));
+}
+
+#[test]
+fn auto_compact_alloc_keeps_existing_in_as_map_until_publish() {
+    let Some(mgr) = manager() else { return };
+    let console_va = 0x5555_0000_0000u64;
+    let existing = mgr
+        .alloc_fresh_blas(console_va, 64 << 10, false, 0, 0, Vec::new(), 1, false)
+        .expect("alloc existing");
+    mgr.publish_blas_batch(vec![(console_va, existing.0.clone())]);
+
+    // Auto-compact allocates with `register_as_map = false`: recording-time `as_map`
+    // MUST still point to `existing` until submission-time `publish_compacted_blas_batch`.
+    let compacted = mgr
+        .alloc_fresh_blas_inner(console_va, 32 << 10, false, 0, 0, Vec::new(), 1, true, false)
+        .expect("alloc compacted");
+    {
+        let rec = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+        let cur = rec.get(&console_va).expect("existing still in as_map");
+        assert!(
+            Arc::ptr_eq(cur, &existing.0),
+            "as_map must keep existing BLAS until compaction executes"
+        );
+    }
+    // Submission-time publish atomically swaps BOTH `as_map` and `submitted_blas_map`.
+    mgr.publish_compacted_blas_batch(vec![(console_va, existing.0.clone(), compacted.0.clone())]);
+    {
+        let rec = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+        let sub = mgr.submitted_blas_map.read().unwrap_or_else(|e| e.into_inner());
+        assert!(Arc::ptr_eq(rec.get(&console_va).unwrap(), &compacted.0));
+        assert!(Arc::ptr_eq(sub.get(&console_va).unwrap(), &compacted.0));
+    }
+}
+
+#[test]
+fn scoped_blas_barriers_apply_only_to_small_bounded_batches() {
+    assert!(should_use_scoped_blas_barriers(1, 2, true));
+    assert!(should_use_scoped_blas_barriers(16, 48, true));
+    assert!(should_use_scoped_blas_barriers(32, 96, true));
+    // Large static rehydrate batches (> 32 BLASes) or too many buffers (> 96) fall back to global.
+    assert!(!should_use_scoped_blas_barriers(33, 40, true));
+    assert!(!should_use_scoped_blas_barriers(32, 97, true));
+    assert!(!should_use_scoped_blas_barriers(0, 4, true));
+    assert!(!should_use_scoped_blas_barriers(4, 0, true));
+    assert!(!should_use_scoped_blas_barriers(4, 8, false));
+}

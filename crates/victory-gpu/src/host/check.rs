@@ -1408,10 +1408,13 @@ impl Host {
                         raw_groups.push((key, u64::from(e.span.pieces), vec![idx]));
                     }
                 }
-                let try_multi = shared.multi.is_some()
-                    && card_compare_multi()
-                    && raw_groups.len() >= 2
-                    && total_pieces_all > 0;
+                let try_multi = should_use_multi_check(
+                    shared.multi.is_some(),
+                    card_compare_multi(),
+                    raw_groups.len(),
+                    entries.len(),
+                    total_pieces_all,
+                );
                 if try_multi
                     && let Some(need_slots) = u32::try_from(total_pieces_all).ok().and_then(|t| t.checked_mul(2))
                     && need_slots <= jobs_cap.saturating_sub(work.check_jobs_taken)
@@ -1800,15 +1803,19 @@ impl Host {
                             }
                         }
                     }
-                    let multi_slot = (shared.multi.is_some()
-                        && card_compare_multi()
-                        && sync_items.len() >= 2
-                        && sync_total_pieces > 0)
-                        .then(|| {
-                            let need = u32::try_from(sync_total_pieces).ok()?.checked_mul(2)?;
-                            take_card_jobs(need, jobs_cap, &mut out_counted)
-                        })
-                        .flatten();
+                    let sync_total_runs: usize = sync_items.iter().map(|item| item.3.len()).sum();
+                    let multi_slot = should_use_multi_sync(
+                        shared.multi.is_some(),
+                        card_compare_multi(),
+                        sync_items.len(),
+                        sync_total_runs,
+                        sync_total_pieces,
+                    )
+                    .then(|| {
+                        let need = u32::try_from(sync_total_pieces).ok()?.checked_mul(2)?;
+                        take_card_jobs(need, jobs_cap, &mut out_counted)
+                    })
+                    .flatten();
                     if let (Some((m_root, m_pso)), Some(mut cur_slot)) = (shared.multi.as_ref(), multi_slot) {
                         list.SetComputeRootSignature(m_root);
                         list.SetPipelineState(m_pso);
@@ -2071,6 +2078,33 @@ impl Host {
             work.check_jobs_taken = 0;
         }
     }
+}
+
+/// Pure gate deciding whether `card_check` routes a submission into the
+/// single-dispatch `CARD_COMPARE_MULTI_SM6` pass. Collapses both multi-shadow
+/// (`raw_groups >= 2`) and single-shadow multi-span (`entries >= 2`) checks
+/// into 1 dispatch instead of multiple per-span dispatches.
+fn should_use_multi_check(
+    multi_available: bool,
+    multi_enabled: bool,
+    raw_groups_len: usize,
+    entries_len: usize,
+    total_pieces: u64,
+) -> bool {
+    multi_available && multi_enabled && (raw_groups_len >= 2 || entries_len >= 2) && total_pieces > 0
+}
+
+/// Pure gate deciding whether `card_sync` routes a submission into the
+/// single-dispatch `CARD_COMPARE_MULTI_SM6` pass. Collapses both multi-shadow
+/// (`sync_items >= 2`) and single-shadow multi-run (`total_runs >= 2`) rehashes.
+fn should_use_multi_sync(
+    multi_available: bool,
+    multi_enabled: bool,
+    sync_items_len: usize,
+    sync_total_runs: usize,
+    sync_total_pieces: u64,
+) -> bool {
+    multi_available && multi_enabled && (sync_items_len >= 2 || sync_total_runs >= 2) && sync_total_pieces > 0
 }
 
 #[cfg(test)]

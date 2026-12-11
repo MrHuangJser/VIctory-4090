@@ -301,6 +301,44 @@ fn ready_pool_prefers_home_lane_and_steals_from_fullest() {
 }
 
 #[test]
+fn ready_pool_pop_matching_and_small_ahead_respect_weights_and_seq() {
+    let mut pool = ReadyPool::new();
+    pool.ensure_lanes(4);
+    let r_light = Arc::new(Recording::new(0, 0));
+    r_light.weight.store(30, Relaxed);
+    r_light.submit_seq.store(10, Relaxed);
+    let r_heavy = Arc::new(Recording::new(0, 2));
+    r_heavy.weight.store(300, Relaxed);
+    r_heavy.submit_seq.store(10, Relaxed);
+    let r_ahead_small = Arc::new(Recording::new(0, 1));
+    r_ahead_small.weight.store(80, Relaxed);
+    r_ahead_small.submit_seq.store(12, Relaxed);
+    let r_ahead_big = Arc::new(Recording::new(0, 3));
+    r_ahead_big.weight.store(500, Relaxed);
+    r_ahead_big.submit_seq.store(11, Relaxed);
+    pool.push(r_light.clone(), true);
+    pool.push(r_heavy.clone(), true);
+    pool.push(r_ahead_small.clone(), true);
+    pool.push(r_ahead_big.clone(), true);
+
+    // `pop_matching` respects `max_weight` and selects the heaviest eligible blocking recording first.
+    let targets = [r_light.clone(), r_heavy.clone()];
+    let p_cap = pool.pop_matching(&targets, 80).unwrap();
+    assert!(Arc::ptr_eq(&p_cap, &r_light));
+    assert!(pool.pop_matching(&targets, 80).is_none());
+    let p1 = pool.pop_matching(&targets, usize::MAX).unwrap();
+    assert!(Arc::ptr_eq(&p1, &r_heavy));
+    assert!(pool.pop_matching(&targets, usize::MAX).is_none());
+
+    // `pop_small_ahead` skips `r_ahead_big` (weight 500 > 120) and picks `r_ahead_small`.
+    let p3 = pool.pop_small_ahead(16, 120).unwrap();
+    assert!(Arc::ptr_eq(&p3, &r_ahead_small));
+    assert!(pool.pop_small_ahead(16, 120).is_none());
+    // `r_ahead_big` remains in the pool for normal CCD1 workers.
+    assert!(!pool.is_empty());
+}
+
+#[test]
 fn coalesce_recordings_merges_small_direct_lists_with_soft_reset_and_respects_barriers() {
     let make_rec = |kind: u32, pipeline: u64, ops: usize, barrier_op: Option<u64>, tag: u64| -> Arc<Recording> {
         let mut f = Front::default();
@@ -645,13 +683,87 @@ fn backs_cap_tightens_on_32gb_hosts() {
 }
 
 #[test]
-fn allocator_peak_trigger_detects_spike_above_2048_commands() {
+fn allocator_peak_trigger_detects_spike_above_peak_commands() {
     use crate::host::{ALLOCATOR_PEAK_CMDS, allocator_peak_exceeded};
-    assert_eq!(ALLOCATOR_PEAK_CMDS, 2_048);
+    assert_eq!(ALLOCATOR_PEAK_CMDS, 8_192);
     assert!(!allocator_peak_exceeded(0, 0));
-    assert!(!allocator_peak_exceeded(0, 2_048));
-    assert!(allocator_peak_exceeded(0, 2_049));
+    assert!(!allocator_peak_exceeded(0, 8_000));
+    assert!(!allocator_peak_exceeded(0, ALLOCATOR_PEAK_CMDS));
+    assert!(allocator_peak_exceeded(0, ALLOCATOR_PEAK_CMDS + 1));
     // Monotonic title_calls across subsequent lightweight resets stay below threshold.
-    assert!(!allocator_peak_exceeded(2_049, 2_049 + 512));
-    assert!(allocator_peak_exceeded(2_561, 2_561 + 4_000));
+    assert!(!allocator_peak_exceeded(8_193, 8_193 + 4_000));
+    assert!(allocator_peak_exceeded(12_193, 12_193 + 12_000));
+}
+
+#[test]
+fn ready_pool_prioritizes_older_submission_over_future_home_lane_work() {
+    let mut pool = ReadyPool::new();
+    pool.ensure_lanes(4);
+
+    let make = |lane: usize, seq: u64, weight: usize| {
+        let r = Arc::new(Recording::new(0, lane));
+        r.submit_seq.store(seq, Relaxed);
+        r.weight.store(weight, Relaxed);
+        r
+    };
+
+    // Lane 0 (worker 0's home) has a future-frame recording (seq=20, heavy),
+    // while lane 2 still has an older submission waiting (seq=10, lighter).
+    let future_home = make(0, 20, 500);
+    let old_lane2 = make(2, 10, 80);
+    let old_lane3 = make(3, 10, 200);
+    pool.push(future_home.clone(), true);
+    pool.push(old_lane2.clone(), true);
+    pool.push(old_lane3.clone(), true);
+
+    // Worker 0 must rescue the oldest submission first (seq=10), preferring the
+    // heavier recording within seq=10 (LPT: old_lane3 before old_lane2).
+    let first = pool.pop_for(0, true).unwrap();
+    assert!(Arc::ptr_eq(&first, &old_lane3));
+    let second = pool.pop_for(0, true).unwrap();
+    assert!(Arc::ptr_eq(&second, &old_lane2));
+    let third = pool.pop_for(0, true).unwrap();
+    assert!(Arc::ptr_eq(&third, &future_home));
+    assert!(pool.is_empty());
+}
+
+#[test]
+fn split_recording_splits_compute_lists_preserving_compute_roots() {
+    let rec = Arc::new(Recording::new(2, 0));
+    let mut stream = Vec::new();
+    ShadowState::push_cmd(&mut stream, RESET, &[0x1234]);
+    ShadowState::push_cmd(&mut stream, Plain::COMPUTE_TABLE as u64, &[0, 0xAAAA]);
+    ShadowState::push_cmd(&mut stream, Plain::COMPUTE_VIEW as u64, &[1, 0xBBBB]);
+    for i in 0..420u64 {
+        ShadowState::push_cmd(&mut stream, Plain::EXECUTE_INDIRECT as u64, &[1, 1, 2, i * 16, 0, 0]);
+    }
+    ShadowState::push_cmd(&mut stream, CLOSE, &[]);
+    {
+        let mut inner = held(&rec.inner);
+        inner.words = stream.len();
+        inner.chunks.push_back(stream);
+        inner.handed = 1;
+    }
+    let parts = split_recording(rec);
+    assert!(parts.len() >= 2, "large compute recording must split, got {}", parts.len());
+    for (idx, part) in parts.iter().enumerate() {
+        assert_eq!(part.kind, 2);
+        let inner = held(&part.inner);
+        let words: Vec<u64> = inner.chunks.iter().flatten().copied().collect();
+        let mut ops = Vec::new();
+        let mut i = 0;
+        while i < words.len() {
+            let head = words[i];
+            let (op, len) = (head & 0xffff, (head >> 16) as usize);
+            ops.push((op, words[i + 1..i + 1 + len].to_vec()));
+            i += 1 + len;
+        }
+        assert_eq!(ops.first().unwrap().0, RESET);
+        assert_eq!(ops.first().unwrap().1, vec![0x1234]);
+        assert_eq!(ops.last().unwrap().0, CLOSE);
+        if idx > 0 {
+            assert!(ops.iter().any(|(op, w)| *op == Plain::COMPUTE_TABLE as u64 && w == &[0, 0xAAAA]));
+            assert!(ops.iter().any(|(op, w)| *op == Plain::COMPUTE_VIEW as u64 && w == &[1, 0xBBBB]));
+        }
+    }
 }

@@ -70,17 +70,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
-    let local_uav_limit = if pressure || host_low || critical { 0 } else { BUF_SPARE_KEPT };
+    let (local_uav_limit, local_uav_cap) = local_uav_budget(memory, critical);
     LOCAL_UAV_SPARES.store(local_uav_limit, Ordering::Relaxed);
-    let local_uav_cap = if pressure || host_low || critical {
-        0u64
-    } else if limit >= SPARE_KEPT {
-        128 << 20
-    } else {
-        32 << 20
-    };
     crate::host::trim_spare_local_uavs_to(local_uav_cap);
     let tick = now();
+    trim_upload_recycle(
+        tick,
+        upload_recycle_cap(crate::residency::physical_free(), host_low, critical),
+    );
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     for textures in [&TEXTURES, &SMALL] {
@@ -132,6 +129,56 @@ fn host_spares(texture_limit: usize, pressure: bool, host_low: bool, critical: b
         (1, 1)
     } else {
         (texture_limit.min(STAGING_KEPT), BUFFERS_KEPT)
+    }
+}
+
+/// Whether VRAM has comfortable headroom for keeping device-local spare heaps
+/// and UAV buffers warm. On `>= 14 GiB` DXGI budgets (16–24+ GiB cards), allow
+/// up to 90% used provided at least 1.5 GiB remains free; on smaller cards
+/// keep the conservative 85% ceiling.
+fn vram_has_room(memory: Option<[u64; 4]>) -> bool {
+    match memory {
+        Some([budget, used, ..]) if budget > 0 => {
+            let free = budget.saturating_sub(used);
+            if budget >= (14 << 30) {
+                u128::from(used) * 100 < u128::from(budget) * 90 && free >= (1536 << 20)
+            } else {
+                u128::from(used) * 100 < u128::from(budget) * 85
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Idle-block count and spare-buffer byte cap for VRAM-resident `DEFAULT`-heap
+/// UAV pools. Gated on VRAM headroom and Windows commit charge (`!critical`),
+/// NOT soft host `avail_phys` (`residency::pressured()`), so a 32 GiB host with
+/// ample free VRAM does not wipe and recreate `LOCAL_UAVS` heaps every second.
+fn local_uav_budget(memory: Option<[u64; 4]>, critical: bool) -> (usize, u64) {
+    if critical {
+        (0, 0)
+    } else if vram_has_room(memory) {
+        (BUF_SPARE_KEPT, 128 << 20)
+    } else {
+        (0, 32 << 20)
+    }
+}
+
+/// Minimum available physical RAM (`2 GiB`) required to keep the `8 MiB`
+/// persistently-mapped upload recycle cache warm; below this, trim to `0` so
+/// 32 GiB hosts never push Windows into standby-list / page-file stalls.
+const UPLOAD_RECYCLE_MIN_PHYS_FREE: u64 = 2 << 30;
+
+/// Byte cap for the persistently-mapped recycled upload buffer cache (`8 MiB`
+/// when `avail_phys >= 2 GiB` and `!host_low && !critical`, else `0`).
+fn upload_recycle_cap(physical_free: u64, host_low: bool, critical: bool) -> u64 {
+    if host_low
+        || critical
+        || (physical_free > 0 && physical_free < UPLOAD_RECYCLE_MIN_PHYS_FREE)
+    {
+        0
+    } else {
+        UPLOAD_RECYCLE_CAP
     }
 }
 
@@ -1485,6 +1532,152 @@ pub(crate) enum CpuBuffer {
 
 /// Buffers cut from blocks since the start, by kind (upload, shared).
 pub(crate) static CUT_BUFFERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Upload buffers satisfied from the persistently-mapped recycle cache without
+/// calling `CreatePlacedResource` or `ID3D12Resource::Map` (`DxgkLock2`).
+static RECYCLED_UPLOAD_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum bucket size for recycled upload buffers (64 KiB placement alignment).
+const RECYCLE_MIN: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+/// Power-of-two buckets from `64 KiB` (`2^16`) through `4 MiB` (`2^22` = `BUFFER_MOST`).
+const RECYCLE_BUCKETS: usize = 7;
+/// Maximum bytes kept in the persistently-mapped upload recycle cache (`8 MiB`)
+/// when `avail_phys >= 2 GiB` and host memory is not low or critical.
+const UPLOAD_RECYCLE_CAP: u64 = 8 << 20;
+/// Milliseconds an unheld recycled upload buffer stays warm before `room()` drops it.
+const UPLOAD_RECYCLE_IDLE_MS: u64 = 30_000;
+
+/// Whether `cpu_buffer(CpuBuffer::Upload, ..)` recycles persistently-mapped
+/// placed buffers (`VICTORY_POOL_RECYCLE`, on unless `0`). Bypassed if legacy
+/// `VICTORY_BUFFER_POOL=1` (`host::recycle`) is explicitly enabled so the two
+/// refcount-based caches never contend over the same COM refcount.
+fn upload_recycle_on() -> bool {
+    static LEGACY_RECYCLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let legacy = *LEGACY_RECYCLE.get_or_init(|| std::env::var_os("VICTORY_BUFFER_POOL").is_some_and(|v| v == "1"));
+    crate::toggled!("VICTORY_POOL_RECYCLE") && !legacy
+}
+
+/// Power-of-two bucket `(index, capacity_bytes)` for a recycled upload buffer,
+/// or `None` when `size > BUFFER_MOST`.
+fn recycle_bucket(size: u64) -> Option<(usize, u64)> {
+    if size > BUFFER_MOST {
+        return None;
+    }
+    let cap = size.max(RECYCLE_MIN).next_power_of_two();
+    let idx = (cap.trailing_zeros() - RECYCLE_MIN.trailing_zeros()) as usize;
+    (idx < RECYCLE_BUCKETS).then_some((idx, cap))
+}
+
+struct RecycledUpload {
+    buffer: ID3D12Resource,
+    data: usize,
+    cap: u64,
+    device: usize,
+    /// Timestamp when the cache was first observed as the sole owner (0 while held).
+    unheld_since: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded; `data` is the persistent CPU mapping address.
+unsafe impl Send for RecycledUpload {}
+
+struct UploadRecycle {
+    buckets: [Vec<RecycledUpload>; RECYCLE_BUCKETS],
+    bytes: u64,
+    cap_bytes: u64,
+}
+
+static UPLOAD_RECYCLE: Mutex<UploadRecycle> = Mutex::new(UploadRecycle {
+    buckets: [const { Vec::new() }; RECYCLE_BUCKETS],
+    bytes: 0,
+    cap_bytes: UPLOAD_RECYCLE_CAP,
+});
+
+/// Reuses a persistently-mapped placed upload buffer whose only remaining COM
+/// reference belongs to the cache (meaning every caller and GPU command list
+/// has finished with it and dropped its reference), zeroing `size` bytes
+/// outside the lock before returning.
+fn take_recycled_upload(device: &ID3D12Device, bucket_idx: usize, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let dev = device.as_raw() as usize;
+    let found = {
+        let mut cache = lock(&UPLOAD_RECYCLE);
+        let bucket = &mut cache.buckets[bucket_idx];
+        let mut hit = None;
+        for entry in bucket.iter_mut() {
+            if entry.device == dev && crate::host::references(&entry.buffer) == 1 {
+                entry.unheld_since = 0;
+                hit = Some((entry.buffer.clone(), entry.data as *mut u8));
+                break;
+            }
+        }
+        hit
+    };
+    if let Some((buf, ptr)) = found {
+        if size > 0 {
+            // SAFETY: exclusive caller ownership (refcount transitioned 1 -> 2
+            // under lock), and `entry.cap >= size`.
+            unsafe { std::ptr::write_bytes(ptr, 0, size as usize) };
+        }
+        RECYCLED_UPLOAD_HITS.fetch_add(1, Ordering::Relaxed);
+        return Some((buf, ptr));
+    }
+    None
+}
+
+/// Retains a freshly placed & persistently mapped upload buffer in the recycle
+/// cache if within the active byte cap.
+fn keep_recycled_upload(device: &ID3D12Device, bucket_idx: usize, cap: u64, buffer: &ID3D12Resource, data: *mut u8) {
+    let mut cache = lock(&UPLOAD_RECYCLE);
+    if cache.bytes.saturating_add(cap) > cache.cap_bytes {
+        return;
+    }
+    cache.bytes += cap;
+    cache.buckets[bucket_idx].push(RecycledUpload {
+        buffer: buffer.clone(),
+        data: data as usize,
+        cap,
+        device: device.as_raw() as usize,
+        unheld_since: 0,
+    });
+}
+
+/// Drops idle or over-cap entries from the persistently-mapped upload recycle
+/// cache. Dropping a cache entry releases its COM reference so its underlying
+/// `Piece` returns to `UPLOADS` via `Reclaim` once any live caller drops it.
+fn trim_upload_recycle(now_ms: u64, cap_bytes: u64) {
+    let mut cache = lock(&UPLOAD_RECYCLE);
+    cache.cap_bytes = cap_bytes;
+    if cap_bytes == 0 {
+        for bucket in &mut cache.buckets {
+            bucket.clear();
+        }
+        cache.bytes = 0;
+        return;
+    }
+    let total_bytes = cache.bytes;
+    let mut removed = 0u64;
+    for bucket in &mut cache.buckets {
+        let mut i = 0;
+        while i < bucket.len() {
+            let entry = &mut bucket[i];
+            if crate::host::references(&entry.buffer) > 1 {
+                entry.unheld_since = 0;
+                i += 1;
+                continue;
+            }
+            if entry.unheld_since == 0 {
+                entry.unheld_since = now_ms.max(1);
+                i += 1;
+            } else if now_ms.saturating_sub(entry.unheld_since) >= UPLOAD_RECYCLE_IDLE_MS
+                || total_bytes.saturating_sub(removed) > cap_bytes
+            {
+                let dropped = bucket.swap_remove(i);
+                removed += dropped.cap;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    cache.bytes = total_bytes.saturating_sub(removed);
+}
 
 /// A buffer of `size` bytes in a block of `kind`, mapped, all zeros: what
 /// `Host::upload_buffer` or `Host::shared_buffer_now` would have made.
@@ -1495,7 +1688,23 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         return None;
     }
     const ALIGN: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
-    let len = buffer_piece(size)?;
+    // Only `CpuBuffer::Upload` uses the persistently-mapped recycle cache:
+    // `CpuBuffer::Shared` backs `Shadow` buffers whose `let_go_idle` eviction
+    // checks `host::references(&s.buffer) == 1` and `Shadow::width()` reads
+    // `GetDesc().Width` directly.
+    let recycle_slot = if kind == CpuBuffer::Upload && upload_recycle_on() {
+        let (idx, cap) = recycle_bucket(size)?;
+        if let Some(hit) = take_recycled_upload(device, idx, size) {
+            return Some(hit);
+        }
+        Some((idx, cap))
+    } else {
+        None
+    };
+    let (len, width) = match recycle_slot {
+        Some((_, cap)) => (cap, cap),
+        None => (buffer_piece(size)?, size.max(1)),
+    };
     let pool = match kind {
         CpuBuffer::Upload => &UPLOADS,
         CpuBuffer::Shared => &SHARED,
@@ -1548,7 +1757,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
     };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(1),
+        Width: width,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -1576,6 +1785,9 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };
     }
     give_back_to(&made, piece, 0, pool);
+    if let Some((idx, cap)) = recycle_slot {
+        keep_recycled_upload(device, idx, cap, &made, data.cast());
+    }
     CUT_BUFFERS[kind as usize].fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     crate::book::made(&made, || match kind {

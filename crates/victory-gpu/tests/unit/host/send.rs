@@ -439,3 +439,320 @@ void main(uint3 id : SV_DispatchThreadID) {
         println!("{label:<24} median={med:.3} ms/frame");
     }
 }
+
+#[test]
+fn bar_room_allows_up_to_90pct_with_reserve_on_high_vram_gpus() {
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    let alloc = 32 * MIB;
+    // 21.1 GiB budget (RTX 4090) at 18.8 GiB used (~89.1%, 2.3 GiB free): allowed.
+    let budget_4090 = 21 * GIB + 100 * MIB;
+    assert!(bar_room_for(Some([budget_4090, 18 * GIB + 800 * MIB, 0, 0]), 64 * MIB, alloc));
+    // Over 90% or under 1.5 GiB reserve: refused.
+    assert!(!bar_room_for(Some([budget_4090, 19 * GIB + 200 * MIB, 0, 0]), 64 * MIB, alloc));
+    // 15 GiB budget (16 GiB GPU) at 13.4 GiB used (1.6 GiB free, < 90%): allowed; at 13.6 GiB (1.4 GiB < 1.5 GiB reserve): refused.
+    assert!(bar_room_for(Some([15 * GIB, 13 * GIB + 400 * MIB, 0, 0]), 0, alloc));
+    assert!(!bar_room_for(Some([15 * GIB, 13 * GIB + 600 * MIB, 0, 0]), 0, alloc));
+    // Smaller (< 14 GiB) GPU keeps 82% cap.
+    assert!(bar_room_for(Some([10 * GIB, 8 * GIB, 0, 0]), 0, alloc));
+    assert!(!bar_room_for(Some([10 * GIB, 8 * GIB + 300 * MIB, 0, 0]), 0, alloc));
+    // Pool cap still enforced regardless of VRAM headroom.
+    assert!(!bar_room_for(Some([24 * GIB, 4 * GIB, 0, 0]), BAR_POOL_MOST, alloc));
+}
+
+#[test]
+fn short_scatter_folds_aligned_runs_up_to_512_bytes() {
+    assert_eq!(DEFAULT_SHORT, 512);
+    assert!(short_for(0, 256, DEFAULT_SHORT));
+    assert!(short_for(4, 384, DEFAULT_SHORT));
+    assert!(short_for(128, 512, DEFAULT_SHORT));
+    assert!(!short_for(0, 516, DEFAULT_SHORT));
+    // Unaligned offset or length must still use CopyBufferRegion.
+    assert!(!short_for(2, 128, DEFAULT_SHORT));
+    assert!(!short_for(0, 130, DEFAULT_SHORT));
+    // Disabling (limit = 0) routes all non-zero runs to CopyBufferRegion.
+    assert!(!short_for(0, 4, 0));
+}
+
+/// Verifies `SCATTER_MULTI` (`Store4` quads + scalar `Store` tails across 12
+/// distinct UAV buffers in a single `Dispatch`) produces 100% bit-exact output.
+#[test]
+fn scatter_multi_store4_and_scalar_updates_multiple_buffers_bit_exact() {
+    let Some(host) = host() else { return };
+    let pass = pass(host).expect("scatter pass must compile");
+    let (m_root, m_pso) = pass.multi.as_ref().expect("SCATTER_MULTI must compile");
+
+    const N_BUFS: usize = 12;
+    const WORDS: usize = 128; // 512 bytes per buffer
+    const BYTES: u64 = (WORDS * 4) as u64;
+
+    let mut targets = Vec::with_capacity(N_BUFS);
+    let mut readbacks = Vec::with_capacity(N_BUFS);
+    let mut expected: Vec<[u32; WORDS]> = Vec::with_capacity(N_BUFS);
+    let mut init_bytes: Vec<u32> = Vec::with_capacity(N_BUFS * WORDS);
+    for b in 0..N_BUFS {
+        targets.push(host.uav_buffer(BYTES).expect("uav target"));
+        readbacks.push(host.read_back_buffer(BYTES).expect("readback"));
+        let arr: [u32; WORDS] = std::array::from_fn(|i| 0xA000_0000 | ((b as u32) << 16) | i as u32);
+        expected.push(arr);
+        init_bytes.extend_from_slice(&arr);
+    }
+
+    // Build upload buffer holding initial data + quads + pairs + group_table.
+    let (init_up, init_ptr) = host.upload_buffer((init_bytes.len() * 4) as u64).expect("init upload");
+    // SAFETY: `init_ptr` has room for `init_bytes`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(init_bytes.as_ptr().cast::<u8>(), init_ptr, init_bytes.len() * 4);
+    }
+
+    let (mem_buf, mem_ptr) = host.upload_buffer(64 << 10).expect("scatter mem");
+    let mut cursor = 0usize;
+    let mut groups: Vec<[u32; 2]> = Vec::new();
+    for (b, exp) in expected.iter_mut().enumerate() {
+        // 3 Store4 quads at varied 4-byte-aligned offsets (including non-16B-aligned!)
+        let q_off = cursor;
+        let q_starts = [4usize, 36usize, 80usize];
+        for &w_idx in &q_starts {
+            let v = [
+                0x1100_0000 | ((b as u32) << 12) | (w_idx as u32),
+                0x2200_0000 | ((b as u32) << 12) | (w_idx as u32 + 1),
+                0x3300_0000 | ((b as u32) << 12) | (w_idx as u32 + 2),
+                0x4400_0000 | ((b as u32) << 12) | (w_idx as u32 + 3),
+            ];
+            exp[w_idx..w_idx + 4].copy_from_slice(&v);
+            let rec: [u32; 5] = [(w_idx * 4) as u32, v[0], v[1], v[2], v[3]];
+            // SAFETY: within 64 KiB `mem_ptr`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(rec.as_ptr().cast::<u8>(), mem_ptr.add(cursor), 20);
+            }
+            cursor += 20;
+        }
+        groups.push([q_off as u32, (3u32 << 6) | (1 << 5) | (b as u32)]);
+        cursor = cursor.next_multiple_of(16);
+
+        // 2 scalar Store words at disjoint offsets.
+        let p_off = cursor;
+        for &w_idx in &[1usize, 127usize] {
+            let val = 0xDEAD_0000 | ((b as u32) << 8) | (w_idx as u32);
+            exp[w_idx] = val;
+            let rec: [u32; 2] = [(w_idx * 4) as u32, val];
+            // SAFETY: within 64 KiB `mem_ptr`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(rec.as_ptr().cast::<u8>(), mem_ptr.add(cursor), 8);
+            }
+            cursor += 8;
+        }
+        groups.push([p_off as u32, (2u32 << 6) | (b as u32)]);
+        cursor = cursor.next_multiple_of(16);
+    }
+    let table_off = cursor as u32;
+    // SAFETY: within 64 KiB `mem_ptr`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(groups.as_ptr().cast::<u8>(), mem_ptr.add(cursor), groups.len() * 8);
+    }
+
+    let cmd = host.new_list().expect("cmd list");
+    // SAFETY: valid D3D12 buffers and transitions, executed synchronously.
+    unsafe {
+        let l = &cmd.list;
+        for (b, tgt) in targets.iter().enumerate() {
+            l.CopyBufferRegion(tgt, 0, &init_up, (b * WORDS * 4) as u64, BYTES);
+        }
+        let to_uav: Vec<_> = targets
+            .iter()
+            .map(|t| transition(t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+            .collect();
+        l.ResourceBarrier(&to_uav);
+
+        l.SetComputeRootSignature(m_root);
+        l.SetPipelineState(m_pso);
+        l.SetComputeRootShaderResourceView(1, mem_buf.GetGPUVirtualAddress());
+        let pad = targets[0].GetGPUVirtualAddress();
+        for s in 0..SCATTER_MULTI_SLOTS {
+            let gpu = targets.get(s).map_or(pad, |t| t.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(2 + s as u32, gpu);
+        }
+        l.SetComputeRoot32BitConstants(0, 1, (&table_off as *const u32).cast(), 0);
+        l.Dispatch(groups.len() as u32, 1, 1);
+
+        let to_src: Vec<_> = targets
+            .iter()
+            .map(|t| transition(t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE))
+            .collect();
+        l.ResourceBarrier(&to_src);
+        for (tgt, rb) in targets.iter().zip(&readbacks) {
+            l.CopyBufferRegion(rb, 0, tgt, 0, BYTES);
+        }
+        l.Close().expect("close");
+    }
+    host.execute_sync_internal(&cmd);
+
+    for (b, (rb, exp)) in readbacks.iter().zip(&expected).enumerate() {
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: GPU finished copying into `rb`.
+        let actual: [u32; WORDS] = unsafe {
+            rb.Map(0, Some(&D3D12_RANGE { Begin: 0, End: BYTES as usize }), Some(&mut ptr))
+                .expect("map rb");
+            let mut out = [0u32; WORDS];
+            std::ptr::copy_nonoverlapping(ptr.cast::<u32>(), out.as_mut_ptr(), WORDS);
+            rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            out
+        };
+        assert_eq!(actual, *exp, "SCATTER_MULTI mismatch on buffer slot {b}");
+    }
+}
+
+/// Real-GPU `--release` A/B pre-screen measuring RTX GPU timestamp duration of
+/// legacy per-shadow scalar `SCATTER` (`80` dispatches/frame, `64,000` words)
+/// vs batched `SCATTER_MULTI` (`Store4` quads + 28-slot `Dispatch`, `5` dispatches/frame).
+///
+/// Run: `cargo test --release -p victory-gpu --lib perf_screen_scatter_multi_gpu -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_scatter_multi_gpu() {
+    let Some(host) = host() else { return };
+    let pass = pass(host).expect("scatter pass");
+    let (m_root, m_pso) = pass.multi.as_ref().expect("SCATTER_MULTI pass");
+
+    // 5 submissions x 16 shadows = 80 per-shadow scalar dispatches/frame,
+    // 800 words/shadow = 64,000 words/frame (matches 12668.log: 85 dispatches, 65k words).
+    const SUBS: usize = 5;
+    const SHADOWS: usize = 16;
+    const WORDS_PER_SHADOW: usize = 800; // 200 Store4 quads
+    const BUF_BYTES: u64 = 64 << 10;
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 25;
+
+    let targets: Vec<_> = (0..SHADOWS)
+        .map(|_| host.uav_buffer(BUF_BYTES).expect("uav"))
+        .collect();
+
+    // Legacy scalar pair buffer: 16 * 800 * 8 = 102,400 bytes.
+    let (scalar_mem, scalar_ptr) = host.upload_buffer(256 << 10).expect("scalar mem");
+    for s in 0..SHADOWS {
+        for w in 0..WORDS_PER_SHADOW {
+            let rec: [u32; 2] = [(w * 4) as u32, (s as u32) ^ (w as u32)];
+            // SAFETY: within 256 KiB.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    rec.as_ptr().cast::<u8>(),
+                    scalar_ptr.add((s * WORDS_PER_SHADOW + w) * 8),
+                    8,
+                );
+            }
+        }
+    }
+
+    // Multi Store4 buffer: 16 * 200 * 20 = 64,000 bytes + 16 * 8 = 128 bytes table.
+    let (multi_mem, multi_ptr) = host.upload_buffer(256 << 10).expect("multi mem");
+    let mut groups: Vec<[u32; 2]> = Vec::with_capacity(SHADOWS);
+    for s in 0..SHADOWS {
+        let base_off = s * (WORDS_PER_SHADOW / 4) * 20;
+        for q in 0..(WORDS_PER_SHADOW / 4) {
+            let w = q * 4;
+            let rec: [u32; 5] = [
+                (w * 4) as u32,
+                (s as u32) ^ (w as u32),
+                (s as u32) ^ (w as u32 + 1),
+                (s as u32) ^ (w as u32 + 2),
+                (s as u32) ^ (w as u32 + 3),
+            ];
+            // SAFETY: within 256 KiB.
+            unsafe {
+                std::ptr::copy_nonoverlapping(rec.as_ptr().cast::<u8>(), multi_ptr.add(base_off + q * 20), 20);
+            }
+        }
+        groups.push([base_off as u32, ((WORDS_PER_SHADOW as u32 / 4) << 6) | (1 << 5) | (s as u32)]);
+    }
+    let table_off = (SHADOWS * (WORDS_PER_SHADOW / 4) * 20).next_multiple_of(16) as u32;
+    // SAFETY: within 256 KiB.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            groups.as_ptr().cast::<u8>(),
+            multi_ptr.add(table_off as usize),
+            groups.len() * 8,
+        );
+    }
+
+    let mut qheap: Option<ID3D12QueryHeap> = None;
+    // SAFETY: valid query heap creation.
+    unsafe {
+        host.device
+            .CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: 2,
+                    NodeMask: 0,
+                },
+                &mut qheap,
+            )
+            .expect("query heap");
+    }
+    let qheap = qheap.unwrap();
+    let qrb = host.read_back_buffer(16).expect("qrb");
+    // SAFETY: valid queue frequency query.
+    let freq = unsafe { host.queue.GetTimestampFrequency().expect("freq") } as f64;
+
+    let mut base_us = Vec::with_capacity(SAMPLES);
+    let mut cand_us = Vec::with_capacity(SAMPLES);
+    let pad = unsafe { targets[0].GetGPUVirtualAddress() };
+
+    for (is_multi, out_vec) in [(false, &mut base_us), (true, &mut cand_us)] {
+        for iter in 0..(WARMUP + SAMPLES) {
+            let cmd = host.new_list().expect("cmd");
+            // SAFETY: valid dispatches and timestamp queries.
+            unsafe {
+                let l = &cmd.list;
+                l.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                for _ in 0..SUBS {
+                    if is_multi {
+                        l.SetComputeRootSignature(m_root);
+                        l.SetPipelineState(m_pso);
+                        l.SetComputeRootShaderResourceView(1, multi_mem.GetGPUVirtualAddress());
+                        for s in 0..SCATTER_MULTI_SLOTS {
+                            let gpu = targets.get(s).map_or(pad, |t| t.GetGPUVirtualAddress());
+                            l.SetComputeRootUnorderedAccessView(2 + s as u32, gpu);
+                        }
+                        l.SetComputeRoot32BitConstants(0, 1, (&table_off as *const u32).cast(), 0);
+                        l.Dispatch(groups.len() as u32, 1, 1);
+                    } else {
+                        l.SetComputeRootSignature(&pass.root);
+                        l.SetPipelineState(&pass.pso);
+                        l.SetComputeRootShaderResourceView(1, scalar_mem.GetGPUVirtualAddress());
+                        for (s, tgt) in targets.iter().enumerate() {
+                            l.SetComputeRootUnorderedAccessView(2, tgt.GetGPUVirtualAddress());
+                            let c = [(s * WORDS_PER_SHADOW * 8) as u32, WORDS_PER_SHADOW as u32];
+                            l.SetComputeRoot32BitConstants(0, 2, c.as_ptr().cast(), 0);
+                            l.Dispatch((WORDS_PER_SHADOW as u32).div_ceil(256), 1, 1);
+                        }
+                    }
+                }
+                l.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                l.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &qrb, 0);
+                l.Close().expect("close");
+            }
+            host.execute_sync_internal(&cmd);
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: GPU finished writing timestamps.
+            let ticks: [u64; 2] = unsafe {
+                qrb.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 16 }), Some(&mut ptr)).unwrap();
+                let t = *ptr.cast::<[u64; 2]>();
+                qrb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                t
+            };
+            if iter >= WARMUP {
+                out_vec.push((ticks[1].saturating_sub(ticks[0]) as f64) * 1e6 / freq);
+            }
+        }
+    }
+    let stats = |v: &mut Vec<f64>| -> (f64, f64, f64) {
+        v.sort_by(|a, b| a.total_cmp(b));
+        (v[v.len() / 2], v[(v.len() * 95) / 100], v[(v.len() * 3) / 4] - v[v.len() / 4])
+    };
+    let (b_med, b_p95, b_iqr) = stats(&mut base_us);
+    let (c_med, c_p95, c_iqr) = stats(&mut cand_us);
+    eprintln!(
+        "perf_screen_scatter_multi_gpu (80 -> 5 dispatches, 64k words): baseline(scalar) med={b_med:.1} us p95={b_p95:.1} us iqr={b_iqr:.1} us | candidate(SCATTER_MULTI+Store4) med={c_med:.1} us p95={c_p95:.1} us iqr={c_iqr:.1} us | speedup={:.2}x",
+        b_med / c_med.max(1e-9),
+    );
+}

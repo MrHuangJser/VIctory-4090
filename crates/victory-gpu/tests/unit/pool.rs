@@ -785,3 +785,280 @@ fn a_texture_gives_its_piece_back_when_it_goes() {
         assert!(host.device.GetDeviceRemovedReason().is_ok());
     }
 }
+
+#[test]
+fn local_uav_budget_gates_on_vram_and_critical_commit_not_soft_host_pressure() {
+    // 24 GiB card at 78% VRAM (~5.3 GiB free): keeps warm spare block + 128 MiB cap.
+    let vram_24g_ok = Some([24u64 << 30, 18u64 << 30, 0, 0]);
+    assert!(vram_has_room(vram_24g_ok));
+    assert_eq!(local_uav_budget(vram_24g_ok, false), (BUF_SPARE_KEPT, 128 << 20));
+    // 24 GiB card at 89% (~2.64 GiB free >= 1.5 GiB): still warm.
+    let vram_24g_89 = Some([24u64 << 30, (24u64 << 30) * 89 / 100, 0, 0]);
+    assert!(vram_has_room(vram_24g_89));
+    assert_eq!(local_uav_budget(vram_24g_89, false), (BUF_SPARE_KEPT, 128 << 20));
+    // 24 GiB card at 91%: drops empty spare block, keeps 32 MiB cap.
+    let vram_24g_91 = Some([24u64 << 30, (24u64 << 30) * 91 / 100, 0, 0]);
+    assert!(!vram_has_room(vram_24g_91));
+    assert_eq!(local_uav_budget(vram_24g_91, false), (0, 32 << 20));
+    // 16 GiB card with < 1.5 GiB free even if < 90% would fail free check.
+    let vram_16g_tight = Some([16u64 << 30, (16u64 << 30) - (1024 << 20), 0, 0]);
+    assert!(!vram_has_room(vram_16g_tight));
+    // 8 GiB card uses conservative 85% threshold.
+    assert!(vram_has_room(Some([8u64 << 30, (8u64 << 30) * 84 / 100, 0, 0])));
+    assert!(!vram_has_room(Some([8u64 << 30, ((8u64 << 30) * 85).div_ceil(100), 0, 0])));
+    // Critical Windows commit charge trims everything to 0 regardless of VRAM.
+    assert_eq!(local_uav_budget(vram_24g_ok, true), (0, 0));
+    // Missing budget info is conservative (no empty block, 32 MiB cap).
+    assert_eq!(local_uav_budget(None, false), (0, 32 << 20));
+    // Upload recycle cap is 8 MiB when avail_phys >= 2 GiB and !host_low && !critical, else 0.
+    assert_eq!(UPLOAD_RECYCLE_CAP, 8 << 20);
+    assert_eq!(upload_recycle_cap(3 << 30, false, false), UPLOAD_RECYCLE_CAP);
+    assert_eq!(upload_recycle_cap(2 << 30, false, false), UPLOAD_RECYCLE_CAP);
+    assert_eq!(upload_recycle_cap((2 << 30) - 1, false, false), 0);
+    assert_eq!(upload_recycle_cap(4 << 30, true, false), 0);
+    assert_eq!(upload_recycle_cap(4 << 30, false, true), 0);
+}
+
+#[test]
+fn recycle_bucket_maps_sizes_to_power_of_two_slots() {
+    assert_eq!(recycle_bucket(0), Some((0, 64 << 10)));
+    assert_eq!(recycle_bucket(1), Some((0, 64 << 10)));
+    assert_eq!(recycle_bucket(64 << 10), Some((0, 64 << 10)));
+    assert_eq!(recycle_bucket((64 << 10) + 1), Some((1, 128 << 10)));
+    assert_eq!(recycle_bucket(256 << 10), Some((2, 256 << 10)));
+    assert_eq!(recycle_bucket(BUFFER_MOST), Some((6, BUFFER_MOST)));
+    assert_eq!(recycle_bucket(BUFFER_MOST + 1), None);
+}
+
+#[test]
+fn upload_recycle_reuses_persistently_mapped_buffer_zeroed_without_aliasing() {
+    let Some(host) = crate::host::host() else { return };
+    if !buffers_on() || !upload_recycle_on() {
+        return;
+    }
+    // Clear any cached buffers left by earlier tests so the 8 MiB cap has room.
+    trim_upload_recycle(now(), 0);
+    trim_upload_recycle(now(), UPLOAD_RECYCLE_CAP);
+    const SIZE: u64 = 96 << 10; // bucket 128 KiB
+    let (a, a_ptr) = cpu_buffer(&host.device, CpuBuffer::Upload, SIZE).expect("first upload");
+    assert!(in_block(&a));
+    // SAFETY: plain query + writing to our mapped buffer.
+    let gpu_a = unsafe {
+        std::ptr::write_bytes(a_ptr, 0x5A, SIZE as usize);
+        a.GetGPUVirtualAddress()
+    };
+    // While `a` is still live, a second request MUST NOT alias `a`.
+    let (b, b_ptr) = cpu_buffer(&host.device, CpuBuffer::Upload, SIZE).expect("second upload");
+    // SAFETY: plain query.
+    let gpu_b = unsafe { b.GetGPUVirtualAddress() };
+    assert_ne!(gpu_a, gpu_b, "live upload buffer must not alias");
+    assert_ne!(a_ptr, b_ptr);
+
+    // Dropping `a` returns refcount to 1; next request reuses `a` with zero
+    // new `CUT_BUFFERS` allocations and zeroes `0..SIZE`.
+    drop(a);
+    let cuts_before = CUT_BUFFERS[CpuBuffer::Upload as usize].load(Ordering::Relaxed);
+    let hits_before = RECYCLED_UPLOAD_HITS.load(Ordering::Relaxed);
+    let (c, c_ptr) = cpu_buffer(&host.device, CpuBuffer::Upload, SIZE).expect("recycled upload");
+    let cuts_after = CUT_BUFFERS[CpuBuffer::Upload as usize].load(Ordering::Relaxed);
+    let hits_after = RECYCLED_UPLOAD_HITS.load(Ordering::Relaxed);
+    assert_eq!(cuts_after, cuts_before, "expected recycled cache hit without new CreatePlacedResource/Map");
+    assert!(hits_after > hits_before);
+    assert!(in_block(&c));
+    // SAFETY: plain query + verifying zeroed mapping.
+    unsafe {
+        assert_eq!(c.GetGPUVirtualAddress(), gpu_a);
+        assert!(std::slice::from_raw_parts(c_ptr, SIZE as usize).iter().all(|&x| x == 0), "recycled buffer not zeroed");
+    }
+    drop((b, c));
+    // Trimming to 0 clears the cache cleanly.
+    trim_upload_recycle(now(), 0);
+    assert_eq!(lock(&UPLOAD_RECYCLE).bytes, 0);
+    trim_upload_recycle(now(), UPLOAD_RECYCLE_CAP);
+}
+
+/// `--release` A/B pre-screen measuring `CreatePlacedResource + Map(0, None)`
+/// (baseline, recycle cache disabled/emptied) vs persistently-mapped
+/// `UPLOAD_RECYCLE` reuse (candidate) across realistic `victory-list-*` upload
+/// sizes (`64 KiB..=512 KiB`).
+///
+/// Run: `cargo test --release -p victory-gpu --lib upload_recycle_perf_screen -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore = "perf-screen"]
+fn upload_recycle_perf_screen() {
+    let Some(host) = crate::host::host() else { return };
+    if !buffers_on() || !upload_recycle_on() {
+        return;
+    }
+    let device = &host.device;
+    // Representative mix of per-frame upload sizes on victory-list-0..7.
+    const SIZES: [u64; 16] = [
+        64 << 10, 64 << 10, 64 << 10, 64 << 10,
+        128 << 10, 128 << 10, 128 << 10, 128 << 10,
+        256 << 10, 256 << 10, 256 << 10, 256 << 10,
+        512 << 10, 512 << 10, 64 << 10, 128 << 10,
+    ];
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 25;
+
+    // Warm the underlying UPLOADS 64 MiB block and advance `used_to = BLOCK`
+    // so the baseline measures the real steady-state path (`again == true`,
+    // matching gameplay after the first 64 MiB of uploads) rather than
+    // artificially skipping `write_bytes` on a brand-new virgin block.
+    {
+        let _ = cpu_buffer(device, CpuBuffer::Upload, 512 << 10);
+        let mut p = lock(&UPLOADS);
+        for b in p.blocks.iter_mut().flatten() {
+            b.used_to = b.used_to.max(BLOCK);
+        }
+        p.rested(u64::MAX);
+    }
+
+    let mut base_us = Vec::with_capacity(SAMPLES);
+    let mut cand_us = Vec::with_capacity(SAMPLES);
+
+    // 1) Steady-state single-threaded A/B (16 uploads 64-512 KiB).
+    for iter in 0..(WARMUP + SAMPLES) {
+        trim_upload_recycle(now(), 0);
+        lock(&UPLOADS).rested(u64::MAX);
+        let t0 = std::time::Instant::now();
+        let mut checksum = 0u64;
+        for &sz in &SIZES {
+            let (buf, ptr) = cpu_buffer(device, CpuBuffer::Upload, sz).expect("baseline upload");
+            // SAFETY: valid mapped range of `sz` bytes.
+            unsafe {
+                *ptr = 0x11;
+                checksum = checksum.wrapping_add(u64::from(*ptr));
+                checksum = checksum.wrapping_add(buf.GetGPUVirtualAddress());
+            }
+            drop(buf);
+        }
+        std::hint::black_box(checksum);
+        let us = t0.elapsed().as_secs_f64() * 1e6;
+        if iter >= WARMUP {
+            base_us.push(us);
+        }
+    }
+
+    // Candidate: cap = 32 MiB -> steady-state persistently-mapped recycle hits
+    // (zero CreatePlacedResource, zero Map()).
+    trim_upload_recycle(now(), UPLOAD_RECYCLE_CAP);
+    for &sz in &SIZES {
+        let _ = cpu_buffer(device, CpuBuffer::Upload, sz).expect("prime recycle");
+    }
+    let cuts_before = CUT_BUFFERS[CpuBuffer::Upload as usize].load(Ordering::Relaxed);
+    let hits_before = RECYCLED_UPLOAD_HITS.load(Ordering::Relaxed);
+    for iter in 0..(WARMUP + SAMPLES) {
+        let t0 = std::time::Instant::now();
+        let mut checksum = 0u64;
+        for &sz in &SIZES {
+            let (buf, ptr) = cpu_buffer(device, CpuBuffer::Upload, sz).expect("recycled upload");
+            // SAFETY: valid mapped range of `sz` bytes.
+            unsafe {
+                debug_assert_eq!(*ptr, 0, "recycled buffer must be zeroed");
+                *ptr = 0x11;
+                checksum = checksum.wrapping_add(u64::from(*ptr));
+                checksum = checksum.wrapping_add(buf.GetGPUVirtualAddress());
+            }
+            drop(buf);
+        }
+        std::hint::black_box(checksum);
+        let us = t0.elapsed().as_secs_f64() * 1e6;
+        if iter >= WARMUP {
+            cand_us.push(us);
+        }
+    }
+    let cuts_after = CUT_BUFFERS[CpuBuffer::Upload as usize].load(Ordering::Relaxed);
+    let hits_after = RECYCLED_UPLOAD_HITS.load(Ordering::Relaxed);
+    assert_eq!(cuts_after, cuts_before, "steady-state candidate must do 0 new CreatePlacedResource+Map");
+    assert_eq!(hits_after - hits_before, ((WARMUP + SAMPLES) * SIZES.len()) as u64);
+
+    // 2) 8-thread concurrent A/B (matches `victory-list-0..7` WDDM `DxgkLock2`
+    // contention when multiple recording threads allocate upload buffers).
+    const THREADS: usize = 8;
+    let mut base_mt_us = Vec::with_capacity(SAMPLES);
+    let mut cand_mt_us = Vec::with_capacity(SAMPLES);
+    for iter in 0..(WARMUP + SAMPLES) {
+        trim_upload_recycle(now(), 0);
+        lock(&UPLOADS).rested(u64::MAX);
+        let t0 = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    let mut csum = 0u64;
+                    for &sz in &SIZES {
+                        let (buf, ptr) = cpu_buffer(device, CpuBuffer::Upload, sz).expect("mt baseline");
+                        // SAFETY: valid mapped range of `sz` bytes.
+                        unsafe {
+                            *ptr = 0x22;
+                            csum = csum.wrapping_add(u64::from(*ptr));
+                            csum = csum.wrapping_add(buf.GetGPUVirtualAddress());
+                        }
+                        drop(buf);
+                    }
+                    std::hint::black_box(csum);
+                });
+            }
+        });
+        let us = t0.elapsed().as_secs_f64() * 1e6;
+        if iter >= WARMUP {
+            base_mt_us.push(us);
+        }
+    }
+    trim_upload_recycle(now(), UPLOAD_RECYCLE_CAP);
+    // Prime 8 concurrent buffers per bucket class (within 32 MiB cap).
+    let mut primed = Vec::new();
+    for _ in 0..THREADS {
+        for sz in [64 << 10, 128 << 10, 256 << 10, 512 << 10] {
+            primed.push(cpu_buffer(device, CpuBuffer::Upload, sz).expect("prime mt"));
+        }
+    }
+    drop(primed);
+    for iter in 0..(WARMUP + SAMPLES) {
+        let t0 = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    let mut csum = 0u64;
+                    for &sz in &SIZES {
+                        let (buf, ptr) = cpu_buffer(device, CpuBuffer::Upload, sz).expect("mt recycled");
+                        // SAFETY: valid mapped range of `sz` bytes.
+                        unsafe {
+                            debug_assert_eq!(*ptr, 0, "mt recycled buffer must be zeroed");
+                            *ptr = 0x22;
+                            csum = csum.wrapping_add(u64::from(*ptr));
+                            csum = csum.wrapping_add(buf.GetGPUVirtualAddress());
+                        }
+                        drop(buf);
+                    }
+                    std::hint::black_box(csum);
+                });
+            }
+        });
+        let us = t0.elapsed().as_secs_f64() * 1e6;
+        if iter >= WARMUP {
+            cand_mt_us.push(us);
+        }
+    }
+
+    let stats = |v: &mut Vec<f64>| -> (f64, f64, f64) {
+        v.sort_by(|a, b| a.total_cmp(b));
+        let med = v[v.len() / 2];
+        let p95 = v[(v.len() * 95) / 100];
+        let iqr = v[(v.len() * 3) / 4] - v[v.len() / 4];
+        (med, p95, iqr)
+    };
+    let (b_med, b_p95, b_iqr) = stats(&mut base_us);
+    let (c_med, c_p95, c_iqr) = stats(&mut cand_us);
+    let (bm_med, bm_p95, bm_iqr) = stats(&mut base_mt_us);
+    let (cm_med, cm_p95, cm_iqr) = stats(&mut cand_mt_us);
+    eprintln!(
+        "upload_recycle_perf_screen 1T (16 uploads 64-512 KiB, steady-state): baseline med={b_med:.1} us p95={b_p95:.1} us iqr={b_iqr:.1} us | candidate med={c_med:.1} us p95={c_p95:.1} us iqr={c_iqr:.1} us | speedup={:.2}x (new_cuts=0, hits={})",
+        b_med / c_med.max(1e-9),
+        hits_after - hits_before
+    );
+    eprintln!(
+        "upload_recycle_perf_screen 8T (8x16 uploads 64-512 KiB, contended): baseline med={bm_med:.1} us p95={bm_p95:.1} us iqr={bm_iqr:.1} us | candidate med={cm_med:.1} us p95={cm_p95:.1} us iqr={cm_iqr:.1} us | speedup={:.2}x",
+        bm_med / cm_med.max(1e-9),
+    );
+}

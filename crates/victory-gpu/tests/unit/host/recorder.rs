@@ -1,6 +1,6 @@
 use super::{
-    NV12_PACK_HLSL, RecordCodec, ffmpeg_args_nvenc, nv12_dimensions, nv12_pixel_to_rgb,
-    resolve_output_path, staging_formats, write_ppm_thumbnail_nv12,
+    NV12_PACK_HLSL, RecordCodec, ffmpeg_args_nvenc, intro_gate_ready, nv12_dimensions,
+    nv12_pixel_to_rgb, resolve_output_path, staging_formats, write_ppm_thumbnail_nv12,
 };
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -104,4 +104,24 @@ fn resolve_output_path_keeps_mp4_and_generates_timestamp_for_directory() {
     assert_eq!(generated.parent(), Some(dir.path()));
     let name = generated.file_name().unwrap().to_str().unwrap();
     assert!(name.starts_with("victory-rec-") && name.ends_with(".mp4"), "got {name}");
+}
+
+#[test]
+fn intro_gate_skips_low_draw_intro_and_latches_on_first_3d_frame() {
+    let mut started = false;
+    let mut prev = 0u64;
+    // Boot / Bink video / static loading splash frames have very few draws.
+    assert_eq!(intro_gate_ready(true, &mut started, &mut prev, 4), (false, 4));
+    assert_eq!(intro_gate_ready(true, &mut started, &mut prev, 18), (false, 14));
+    assert!(!started);
+    // First 3D world frame crosses threshold and latches permanently.
+    assert_eq!(intro_gate_ready(true, &mut started, &mut prev, 618), (true, 600));
+    assert!(started);
+    // Later dark transitions / fades with 0 draws keep recording seamlessly.
+    assert_eq!(intro_gate_ready(true, &mut started, &mut prev, 620), (true, 2));
+
+    // When `skip_intro == false`, recording starts immediately from frame 1.
+    let mut started_off = false;
+    let mut prev_off = 0u64;
+    assert_eq!(intro_gate_ready(false, &mut started_off, &mut prev_off, 1), (true, 1));
 }

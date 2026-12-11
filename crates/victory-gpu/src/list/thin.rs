@@ -389,36 +389,168 @@ impl ReadyPool {
         if self.total == 0 {
             return None;
         }
+        // Cross-frame priority guard: prevent workers from running future-frame
+        // submissions while an older submission (`min_seq`) still has unstarted
+        // recordings waiting in another lane (`lane_wait: rec` starvation and
+        // period-2 sawtooth). Allow a small 2-submission slack window so
+        // adjacent submissions within the same frame keep L2/ListViews affinity.
+        let min_seq = self
+            .lanes
+            .iter()
+            .filter_map(|q| q.front().map(|r| r.sched_seq()))
+            .min()?;
+        let seq_limit = min_seq.saturating_add(2);
         if use_affinity
             && let Some(home) = self.lanes.get_mut(worker)
+            && home.front().is_some_and(|r| r.sched_seq() <= seq_limit)
             && let Some(rec) = home.pop_front()
         {
             self.total -= 1;
             return Some(rec);
         }
-        // Steal from the sibling lane whose head recording carries the highest
-        // estimated translation weight (breaking ties by queue length), so an
-        // idle worker rescues heavy Dispatch/ExecuteIndirect work immediately
-        // instead of grabbing a tiny setup list from a longer lane.
+        // Rescue the oldest submission first (lowest `submit_seq`), breaking
+        // ties by highest estimated translation weight (LPT) and queue length.
         let best = if steal_by_weight {
             self.lanes
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, q)| q.front().map(|r| (idx, r.sched_weight(), q.len())))
-                .max_by_key(|&(_, w, len)| (w, len))
-                .map(|(idx, _, _)| idx)?
+                .filter_map(|(idx, q)| {
+                    q.front()
+                        .map(|r| (idx, std::cmp::Reverse(r.sched_seq()), r.sched_weight(), q.len()))
+                })
+                .max_by_key(|&(_, rev_seq, w, len)| (rev_seq, w, len))
+                .map(|(idx, _, _, _)| idx)?
         } else {
             self.lanes
                 .iter()
                 .enumerate()
-                .max_by_key(|(_, q)| q.len())
-                .filter(|(_, q)| !q.is_empty())
-                .map(|(idx, _)| idx)?
+                .filter_map(|(idx, q)| q.front().map(|r| (idx, std::cmp::Reverse(r.sched_seq()), q.len())))
+                .max_by_key(|&(_, rev_seq, len)| (rev_seq, len))
+                .map(|(idx, _, _)| idx)?
         };
         let rec = self.lanes[best].pop_front()?;
         self.total -= 1;
         Some(rec)
     }
+
+    /// Removes and returns the heaviest unclaimed [`Recording`] in `self` that
+    /// matches any element of `targets` by pointer identity. Used by
+    /// `victory-submit` work-helping when blocked on a `Job::Lists` whose
+    /// slices are still sitting in [`READY`] behind saturated CCD1 workers.
+    fn pop_matching(&mut self, targets: &[Arc<Recording>], max_weight: usize) -> Option<Arc<Recording>> {
+        if self.total == 0 || targets.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (lane_idx, q) in self.lanes.iter().enumerate() {
+            for (pos, rec) in q.iter().enumerate() {
+                if targets.iter().any(|t| Arc::ptr_eq(t, rec)) {
+                    let w = rec.sched_weight();
+                    if w <= max_weight && best.is_none_or(|(_, _, bw)| w > bw) {
+                        best = Some((lane_idx, pos, w));
+                    }
+                }
+            }
+        }
+        let (lane_idx, pos, _) = best?;
+        let rec = self.lanes[lane_idx].remove(pos)?;
+        self.total -= 1;
+        Some(rec)
+    }
+
+    /// Removes and returns the oldest-`submit_seq` unclaimed [`Recording`] in
+    /// `self` with `sched_seq() <= max_seq` and `sched_weight() <= max_weight`.
+    /// Lets an otherwise-sleeping `victory-submit` thread help drain small
+    /// same-frame recordings without ever getting stuck in a multi-ms monster
+    /// list while the blocking recording finishes on CCD1.
+    fn pop_small_ahead(&mut self, max_seq: u64, max_weight: usize) -> Option<Arc<Recording>> {
+        if self.total == 0 {
+            return None;
+        }
+        let mut best: Option<(usize, usize, u64, usize)> = None;
+        for (lane_idx, q) in self.lanes.iter().enumerate() {
+            for (pos, rec) in q.iter().enumerate() {
+                let seq = rec.sched_seq();
+                let w = rec.sched_weight();
+                if seq <= max_seq && w <= max_weight {
+                    let better = match best {
+                        None => true,
+                        Some((_, _, bseq, bw)) => seq < bseq || (seq == bseq && w > bw),
+                    };
+                    if better {
+                        best = Some((lane_idx, pos, seq, w));
+                    }
+                }
+            }
+        }
+        let (lane_idx, pos, _, _) = best?;
+        let rec = self.lanes[lane_idx].remove(pos)?;
+        self.total -= 1;
+        Some(rec)
+    }
+}
+
+/// Mode for `victory-submit` work-helping when blocked on `Job::Lists`
+/// (`VICTORY_SUBMIT_HELP`: `0` = off, `1` = lightweight blocking `Job::Lists`
+/// only (`weight <= 80`, preventing 10-20 ms mega-list stalls on `victory-submit`
+/// that amplify Period-2 frametime sawtooth), `2` = blocking `Job::Lists` plus
+/// small same-frame ahead recordings `weight <= 120`; default `1`).
+fn submit_help_mode() -> u32 {
+    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("VICTORY_SUBMIT_HELP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(1)
+            .min(2)
+    })
+}
+
+/// `[0]` blocking recordings helped, `[1]` small ahead recordings helped, `[2]` microseconds spent helping.
+static HELPED_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn helped_stats_take() -> [u64; 3] {
+    [0, 1, 2].map(|i| HELPED_STATS[i].swap(0, Relaxed))
+}
+
+/// Called by `victory-submit` right before sleeping on a blocked `Job::Lists`.
+/// Translates one unclaimed recording on `victory-submit`'s otherwise-idle core
+/// and returns `true` if work was done (or `recs` already finished), so
+/// `Lane::step` re-checks readiness immediately without Condvar sleep latency.
+pub(crate) fn help_translate_one(recs: &[Arc<Recording>]) -> bool {
+    let mode = submit_help_mode();
+    if mode == 0 {
+        return false;
+    }
+    if recs.iter().all(|r| r.done()) {
+        return true;
+    }
+    let (picked, is_ahead) = {
+        let mut ready = held(&READY);
+        let max_blk_w = if mode >= 2 { usize::MAX } else { 80 };
+        if let Some(rec) = ready.pop_matching(recs, max_blk_w) {
+            (Some(rec), false)
+        } else if mode >= 2 {
+            let max_seq = recs
+                .iter()
+                .filter(|r| !r.done())
+                .map(|r| r.sched_seq())
+                .max()
+                .unwrap_or(0)
+                .saturating_add(6);
+            (ready.pop_small_ahead(max_seq, 120), true)
+        } else {
+            (None, false)
+        }
+    };
+    let Some(rec) = picked else {
+        return false;
+    };
+    let t0 = std::time::Instant::now();
+    rec.run();
+    HELPED_STATS[usize::from(is_ahead)].fetch_add(1, Relaxed);
+    HELPED_STATS[2].fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+    true
 }
 
 #[inline]
@@ -435,6 +567,10 @@ fn enqueue_one(rec: Arc<Recording>) {
     let mut ready = held(&READY);
     ready.push(rec, affinity_enabled());
 }
+
+/// Monotonic submission batch sequence for oldest-submission-first priority in
+/// [`ReadyPool::pop_for_mode`].
+static SUBMIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Recordings with words to translate.
 static READY: Mutex<ReadyPool> = Mutex::new(ReadyPool::new());
@@ -474,6 +610,9 @@ pub(crate) struct Recording {
     /// Lock-free scheduling weight (weighted op cost, or word fallback) read
     /// by [`ReadyPool::pop_for_mode`] when stealing heavy work across lanes.
     weight: AtomicUsize,
+    /// Monotonic submission batch sequence for oldest-submission-first priority
+    /// in [`ReadyPool::pop_for_mode`].
+    submit_seq: AtomicU64,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
@@ -513,6 +652,7 @@ impl Recording {
             kind,
             affinity,
             weight: AtomicUsize::new(1),
+            submit_seq: AtomicU64::new(0),
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
@@ -523,6 +663,11 @@ impl Recording {
     #[inline]
     fn sched_weight(&self) -> usize {
         self.weight.load(Relaxed)
+    }
+
+    #[inline]
+    fn sched_seq(&self) -> u64 {
+        self.submit_seq.load(Relaxed)
     }
 
     /// Marks this recording ready for worker translation if it has buffered
@@ -1187,19 +1332,21 @@ fn is_unsplittable_op(op: u64) -> bool {
         || op == Plain::WAIT_VALUE64 as u64
 }
 
-/// Splits a giant deferred Direct recording (`>= 240` draw/dispatch ops,
-/// `>= 2400` words) into `2..=6` independent `Recording`s with exact
-/// state-restore preludes so multiple `victory-list-*` threads translate it
-/// in parallel. (Live A/B runs `opt45` and `opt45b` proved lowering split
-/// thresholds for medium `Dispatch`/`ExecuteIndirect` lists fragments GPU
-/// lists and inflates `cross-shadow` GPU syncs + `title_gpu` by +1.7..+5.2 ms.)
+/// Splits a giant deferred Direct or Compute recording (`kind == 0 || kind == 2`,
+/// `>= 240` draw/dispatch ops, `>= 2400` words) into `2..=6` independent
+/// `Recording`s with exact state-restore preludes so multiple `victory-list-*`
+/// threads translate it in parallel. (Live A/B runs `opt45` and `opt45b` proved
+/// lowering split thresholds for medium `Dispatch`/`ExecuteIndirect` lists
+/// fragments GPU lists and inflates `cross-shadow` GPU syncs + `title_gpu` by
+/// +1.7..+5.2 ms; unlocking `kind == 2` targets 18–27 ms single-thread async
+/// compute/indirect stragglers observed in `7768`/`18420` `rec_max`.)
 fn split_recording(rec: Arc<Recording>) -> Vec<Arc<Recording>> {
     const MIN_WORDS: usize = 2_400;
     const MIN_WORK_OPS: usize = 240;
     const TARGET_OPS_PER_SLICE: usize = 180;
     const MAX_SLICES: usize = 6;
 
-    if rec.kind != 0 || rec.done() {
+    if (rec.kind != 0 && rec.kind != 2) || rec.done() {
         return vec![rec];
     }
     let (work_ops, chunks): (usize, Vec<Vec<u64>>) = {
@@ -1674,6 +1821,10 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
     let recs: Arc<[Arc<Recording>]> = recs.into();
     let n = to_schedule.len();
     if n > 0 {
+        let batch_seq = SUBMIT_SEQ.fetch_add(1, Relaxed);
+        for (_, rec) in &to_schedule {
+            rec.submit_seq.store(batch_seq, Relaxed);
+        }
         if n > 1 {
             // Longest-Processing-Time-first (LPT): enqueue heavy recordings
             // first so giant indirect/draw lists start on the first idle

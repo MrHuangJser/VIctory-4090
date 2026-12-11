@@ -1982,10 +1982,92 @@ pub(crate) fn allocator_trim() -> Option<u64> {
     })
 }
 
+/// Coalesces consecutive contiguous readback copies `(buf_key, lo, hi, at)`
+/// sharing the same source buffer (`buf_key`), contiguous source offset
+/// (`prev_hi == lo`), and contiguous destination offset
+/// (`prev_at + prev_len == at`), invoking `emit(first_idx, lo, hi, at)` for
+/// each merged span. Zero-alloc and leaves the destination readback buffer
+/// layout bit-identical.
+#[inline]
+pub(crate) fn for_each_coalesced_relay_copy<T, K: Eq>(
+    copies: &[T],
+    mut unpack: impl FnMut(&T) -> (K, usize, usize, u64),
+    mut emit: impl FnMut(usize, usize, usize, u64),
+) {
+    let mut run: Option<(usize, K, usize, usize, u64)> = None;
+    for (idx, item) in copies.iter().enumerate() {
+        let (key, lo, hi, at) = unpack(item);
+        if lo >= hi {
+            continue;
+        }
+        if let Some((ridx, rkey, rlo, rhi, rat)) = run {
+            if rkey == key && rhi == lo && rat.checked_add((rhi - rlo) as u64) == Some(at) {
+                run = Some((ridx, rkey, rlo, hi, rat));
+                continue;
+            }
+            emit(ridx, rlo, rhi, rat);
+        }
+        run = Some((idx, key, lo, hi, at));
+    }
+    if let Some((ridx, _, rlo, rhi, rat)) = run {
+        emit(ridx, rlo, rhi, rat);
+    }
+}
+
+/// Maximum `HostList::upload_at` byte size suballocated out of the list's
+/// persistent 4 MiB scratch chunk (`#267` B4: eliminates mid-frame
+/// `CreateCommittedResource` + `ID3D12Resource::Map` WDDM stalls on `victory-list-*`).
+pub(crate) const UPLOAD_SUBALLOC_MAX: u64 = 256 << 10;
+
+impl HostList {
+    /// Suballocates `size` bytes (`<= UPLOAD_SUBALLOC_MAX`, `align`-byte aligned,
+    /// e.g. `512` B for `CopyTextureRegion` footprint alignment) out of the list's
+    /// persistent scratch chunk (`shared_scratch` when `card_steps::stage() > 1`,
+    /// else `scratch`), avoiding WDDM `CreateCommittedResource` + `Map()` stalls
+    /// on `victory-list-*`. Falls back to [`HostList::upload`] above `256 KiB`.
+    pub(crate) fn upload_at(&self, host: &Host, size: u64, align: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        let align = align.max(256);
+        if size <= UPLOAD_SUBALLOC_MAX && crate::asked_for!("VICTORY_UPLOAD_SUBALLOC") {
+            let shared = card_steps::stage() > 1;
+            let scratch = if shared { &self.shared_scratch } else { &self.scratch };
+            let pad = align.saturating_sub(256);
+            if let Some((Some(buf), _, at, ptr)) = self.scratch_alloc_from(scratch, size + pad, true) {
+                let aligned_at = at.next_multiple_of(align);
+                let delta = (aligned_at - at) as usize;
+                // SAFETY: `scratch_alloc_from` reserved `size + pad` bytes at `at` and
+                // `delta <= pad`, so `[ptr + delta, ptr + delta + size)` is in-bounds.
+                let aligned_ptr = unsafe { ptr.add(delta) };
+                return Some((buf, aligned_at, aligned_ptr));
+            }
+        }
+        let (buf, ptr) = self.upload(host, size)?;
+        Some((buf, 0, ptr))
+    }
+
+    /// Like [`HostList::defer_fill_buffer`], targeting byte `offset` inside `buffer`.
+    pub(crate) fn defer_fill_buffer_at(
+        &self,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        dst: *mut u8,
+        src: *const u8,
+        len: usize,
+    ) {
+        if offset == 0 {
+            self.defer_fill_buffer(buffer, dst, src, len);
+            return;
+        }
+        let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone(), offset));
+        self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
+    }
+}
+
 /// Per-recording command count above which `HostList::reset` replaces the
 /// `ID3D12CommandAllocator` immediately rather than waiting for the 30 s
-/// periodic timer (`M4`: defeats D3D12 allocator high-water ratcheting).
-pub(crate) const ALLOCATOR_PEAK_CMDS: u64 = 2_048;
+/// periodic timer (`M4`: defeats D3D12 allocator high-water ratcheting on
+/// multi-MB loading anomalies without recreating gameplay allocators on
+/// normal 2K–8K-call command lists every frame).
+pub(crate) const ALLOCATOR_PEAK_CMDS: u64 = 8_192;
 
 #[inline]
 pub(crate) fn allocator_peak_exceeded(prev_calls: u64, cur_calls: u64) -> bool {
@@ -2542,14 +2624,14 @@ pub(crate) use pool::{drop_spare_chunks, name};
 #[cfg(feature = "diagnostics")]
 use pool::{gpu_times, timing};
 #[cfg(test)]
-use pool::spare_trim_to;
+use pool::{spare_trim_to, spare_trim_to_for};
 #[allow(unused_imports)]
 use pool::{
     Budget, Chunk, Counted, SCRATCH_CHUNK, SCRATCH_FIRST, SPARE, SPARE_FLOOR, SPARE_FLOOR_WARM,
     SPARE_MOST, SPARE_SHARED, SPARE_TRIMMED, Scratch, Spare, UPLOAD_RETRIED, UPLOAD_SPARE,
     close_lean, free_all_spares, give_chunks, give_chunks_to, give_uploads, keeps_under_pressure,
     keeps_under_pressure_for, make_or_free_and_retry, name_it, scratch_shared, scratch_wb,
-    spare_trim_to_for, spare_what_fits, take_chunk, take_chunk_kind,
+    spare_what_fits, take_chunk, take_chunk_kind,
     take_kept, take_spare_wb, take_upload, trim_spare_uploads, upload_pool_most,
 };
 
@@ -2776,6 +2858,11 @@ struct DeferredSummary {
     /// recording thread so `Host::submit` can kick off `watch::ask_first`
     /// before `Batch::copy_spans` and `card_steps`.
     ask_ranges: Vec<(usize, usize)>,
+    /// Spans whose shadows were neither `asked_ahead()` nor `is_guarded()` at
+    /// `build_summary()` time (`(flags & 24) == 0`). Checked in `Host::submit`
+    /// `ask_first` so a shadow that transitions to `asked_ahead()` between
+    /// `HostList::close` and submission is never missed.
+    unknown_ask_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// True iff every step in `Deferred::copies` is `Step::Refresh` (allowing
     /// O(1) list skip in `run_deferred` while `batch.front && !batch.post_write`).
     pure_refresh: bool,
@@ -2839,6 +2926,7 @@ impl Deferred {
                 has_placed: false,
                 has_run: false,
                 ask_ranges: Vec::new(),
+                unknown_ask_spans: Vec::new(),
                 pure_refresh: true,
             });
             return;
@@ -3036,9 +3124,14 @@ impl Deferred {
                 .map(|(idx, (from, to))| (idx, from, to))
                 .collect();
             let mut ask_ranges: Vec<(usize, usize)> = Vec::new();
-            for &(_, all_from, all_to, _, _, flags) in &spans {
-                if (flags & 8) != 0 && all_from < all_to {
-                    ask_ranges.push((all_from, all_to));
+            let mut unknown_ask_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+            for (shadow, all_from, all_to, _, _, flags) in &spans {
+                if *all_from < *all_to {
+                    if (*flags & 8) != 0 {
+                        ask_ranges.push((*all_from, *all_to));
+                    } else if (*flags & 16) == 0 {
+                        unknown_ask_spans.push((shadow.clone(), *all_from, *all_to));
+                    }
                 }
             }
             for (staging, t_from, t_to) in &textures {
@@ -3077,6 +3170,7 @@ impl Deferred {
                 has_placed,
                 has_run,
                 ask_ranges,
+                unknown_ask_spans,
                 pure_refresh,
             });
         });
@@ -3400,6 +3494,96 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
 
+/// Pure prefix selector for early-signaling pure-read / present flights in
+/// `relay_land`: given `kinds` (`None` = `Late::Write`/`Late::Signal`,
+/// `Some(false)` = `Late::Run` with zero pending GPU->CPU writebacks,
+/// `Some(true)` = `Late::Run` with card/buffer/texture writebacks), returns
+/// the length of the leading no-writeback prefix that can be landed and
+/// signalled BEFORE `relay_card_back` blocks on a later writeback flight.
+/// Returns `0` when there is no trailing writeback flight or no leading
+/// write/signal to unblock, preserving strict FIFO fence ordering.
+fn early_signal_prefix(kinds: &[Option<bool>]) -> usize {
+    let prefix = kinds.iter().take_while(|k| !matches!(k, Some(true))).count();
+    if prefix > 0 && prefix < kinds.len() && kinds[..prefix].iter().any(Option::is_none) {
+        prefix
+    } else {
+        0
+    }
+}
+
+/// Zero-alloc predicate matching [`collect_flagged_range`]: returns `true`
+/// iff at least one piece in `span` is flagged in `differs` (or wanted by
+/// `suspects`).
+fn range_has_flagged(
+    span: FlaggedSpan,
+    differs: &[u32],
+    suspects: Option<&torn::Suspects>,
+) -> bool {
+    if !span.compared {
+        return span.pieces > 0;
+    }
+    let start = span.at as usize;
+    let count = span.pieces as usize;
+    if start + count <= differs.len() {
+        let slice = &differs[start..start + count];
+        return match suspects.filter(|s| !s.is_empty()) {
+            None => slice.iter().any(|&d| torn::flagged(d)),
+            Some(s) => slice
+                .iter()
+                .enumerate()
+                .any(|(p, &d)| s.wanted((span.id, span.first + p as u32), torn::flagged(d))),
+        };
+    }
+    (0..span.pieces).any(|p| {
+        let flagged = differs.get((span.at + p) as usize).is_none_or(|&d| torn::flagged(d));
+        suspects.map_or(flagged, |s| s.wanted((span.id, span.first + p), flagged))
+    })
+}
+
+/// Whether `flight` has any GPU->CPU card/buffer/texture writeback work that
+/// must complete before following `Late::Write`/`Late::Signal` items fire.
+///
+/// Inspects the already-completed `CARD_SHARED.differs` dwords in SysRAM so
+/// pure-upload / 0-changed `CardPlan` flights do NOT block leading fence
+/// signals behind a later flight's Copy-Queue DMA + CPU merge.
+fn flight_needs_writeback(
+    flight: &Flight,
+    differs: Option<&[u32]>,
+    suspects: Option<&torn::Suspects>,
+) -> bool {
+    if flight.order.iter().any(|&i| !flight.lists[i].host().deferred().texture_backs.is_empty()) {
+        return true;
+    }
+    if flight.back.iter().any(|(shadow, _)| !shadow.carded()) {
+        return true;
+    }
+    if let Some(plan) = &flight.card {
+        if upcheck::on() {
+            return true;
+        }
+        let Some(differs) = differs else {
+            return true;
+        };
+        for r in plan.ranges.iter().filter(|r| !r.picked) {
+            if range_has_flagged(
+                FlaggedSpan {
+                    copy: std::sync::Arc::as_ptr(&r.shadow) as usize,
+                    id: r.shadow.id(),
+                    first: r.span.first,
+                    pieces: r.span.pieces,
+                    at: r.at,
+                    compared: r.compared,
+                },
+                differs,
+                suspects,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -3486,7 +3670,7 @@ mod relay_tests;
 mod flight;
 #[cfg(feature = "diagnostics")]
 pub(crate) use flight::wide_write;
-pub(crate) use flight::{JOIN_STOP, WHY_SYNC, async_present_enabled_for, joinable, joins, land_before_remap, late_met, late_met_known, late_signal, off_line, publish_present, settle_for_fence, settle_for_present, settle_now, wait_published_sent, will_meet};
+pub(crate) use flight::{JOIN_STOP, WHY_SYNC, async_present_enabled_for, flights_in_air, joinable, joins, land_before_remap, late_met, late_met_known, late_signal, off_line, publish_present, settle_for_fence, settle_for_present, settle_now, wait_published_sent, will_meet};
 #[allow(unused_imports)]
 use flight::*;
 
@@ -4483,9 +4667,18 @@ impl Host {
                 } else {
                     (0, 0)
                 };
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
-                }
+                let copies = check.as_ref().map_or(&pieces, |c| &c.copies);
+                for_each_coalesced_relay_copy(
+                    copies,
+                    |(shadow, lo, hi, at)| (shadow.buffer.as_raw() as usize, *lo, *hi, *at),
+                    |idx, lo, hi, at| {
+                        // SAFETY: `list` is open on this relay thread, `buffer` is the live
+                        // readback staging resource, and `copies[idx].0.buffer` is strongly held
+                        // by `copies` for the entire copy-queue submission; coalescing only merges
+                        // contiguous source and destination spans of the same `ID3D12Resource`.
+                        list.CopyBufferRegion(&buffer, at, &copies[idx].0.buffer, lo as u64, (hi - lo) as u64);
+                    },
+                );
                 #[cfg(feature = "diagnostics")]
                 if copy_queue.is_some() {
                     wbi::copy_end(0, &list, wbi_copy_tok);
@@ -4629,6 +4822,107 @@ impl Host {
         let item_count = items.len();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         let prof = crate::watch::prof_refresh();
+        // Early-signal leading pure-read / present flights before `relay_card_back`
+        // blocks ~4.5ms on a *later* flight's Copy-Queue DMA fetch + CPU merge,
+        // preserving strict FIFO fence & read-back ordering.
+        let mut early_landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)> = Vec::new();
+        {
+            let early_differs_raw = CARD_SHARED.get().map(|s| (s.differs.1, (s.differs.2 / 4) as usize));
+            // SAFETY: every `Late::Run(flight)` in `items` has already completed
+            // its GPU fence (`completed >= flight.fence`), so its compare dwords
+            // in `CARD_SHARED.differs` are final and not reused until `card_done`
+            // runs on that flight below (and each flight owns disjoint dwords).
+            let early_differs = early_differs_raw
+                .map(|(ptr, dwords)| unsafe { std::slice::from_raw_parts(ptr as *const u32, dwords) });
+            let early_suspects = fetch.as_ref().map(|f| &f.suspects);
+            let kinds: Vec<Option<bool>> = items
+                .iter()
+                .map(|item| match item {
+                    Late::Run(flight) => Some(flight_needs_writeback(flight, early_differs, early_suspects)),
+                    Late::Write(..) | Late::Signal(..) => None,
+                })
+                .collect();
+            let early_n = early_signal_prefix(&kinds);
+            if early_n > 0 {
+                let has_run = items.iter().any(|l| matches!(l, Late::Run(_)));
+                // SAFETY: a plain query.
+                if has_run && unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                    let runs: Vec<&HostList> = items
+                        .iter()
+                        .filter_map(|l| match l {
+                            Late::Run(f) => Some(f),
+                            _ => None,
+                        })
+                        .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
+                        .collect();
+                    #[cfg(feature = "diagnostics")]
+                    wbi::log_failed_runs(&runs);
+                    fail(format_args!(
+                        "host GPU device removed after submissions sent ahead (VICTORY_RELAY=1) of {} lists{}{}",
+                        runs.len(),
+                        self.removal_data(&runs),
+                        last_notes(&runs)
+                    ));
+                }
+                let mut early_last = 0u64;
+                let mut early_dynamic: Vec<(usize, u64, u32, u32)> = Vec::new();
+                let mut telling = std::time::Instant::now();
+                for item in items.drain(..early_n) {
+                    telling = match item {
+                        Late::Run(mut flight) => {
+                            early_last = flight.number;
+                            if let Some(own) = flight.own.take() {
+                                own.landed();
+                            }
+                            for detached in &mut flight.lists {
+                                detached.release_landed_slots();
+                                detached.take_tables(&mut early_dynamic);
+                                detached.release_scratch();
+                            }
+                            for &i in &flight.order {
+                                read_backs(flight.lists[i].host());
+                            }
+                            if let Some(card) = flight.card.take() {
+                                if let Some(d) = early_differs {
+                                    card.picked_found(d);
+                                }
+                                self.card_done(card);
+                            }
+                            for (shadow, ranges) in &flight.back {
+                                shadow.copy_back_done(ranges);
+                            }
+                            if let Some(cross) = flight.cross {
+                                cross::give_back(cross);
+                            }
+                            if let Some(preludes) = flight.preludes {
+                                give_back_preludes(preludes);
+                            }
+                            early_landed.push((flight.lists, flight.order));
+                            crate::land::spent(crate::land::stat::READ_BACKS, telling)
+                        }
+                        Late::Write(at, what, bytes) => {
+                            what.write(at as *mut u8, bytes);
+                            if bytes > 0 {
+                                crate::watch::landed_direct_range(at, bytes);
+                            }
+                            crate::land::spent(crate::land::stat::TOLD, telling)
+                        }
+                        Late::Signal(fence, value) => {
+                            crate::fence::set(fence.as_this(), value);
+                            crate::land::spent(crate::land::stat::TOLD, telling)
+                        }
+                    };
+                }
+                if !early_dynamic.is_empty() {
+                    crate::list::coalesce_dynamic_ranges(&mut early_dynamic);
+                    crate::descriptor::release_dynamic_batch(&early_dynamic, true);
+                }
+                if early_last > 0 {
+                    FINISHED.store(early_last, Ordering::Release);
+                    bury(early_last);
+                }
+            }
+        }
         {
             let mut flights: Vec<&mut Flight> = items
                 .iter_mut()
@@ -4763,7 +5057,7 @@ impl Host {
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
-        let mut landed = Vec::new();
+        let mut landed = early_landed;
         let mut telling = std::time::Instant::now();
         let copy_back_time = trace.then(|| telling.duration_since(landing));
         for item in items {
@@ -5845,13 +6139,28 @@ impl Host {
             let t_sp = crate::watch::prof_refresh().then(std::time::Instant::now);
             batch.ranges.clear();
             let mut all_summarized = true;
+            let mut last_cb = 0usize;
             for list in runs {
                 let def = list.deferred();
                 if let Some((_, cb)) = &def.coming_bundle {
-                    batch.ranges.extend_from_slice(&cb.ask_ranges);
+                    let cb_ptr = std::sync::Arc::as_ptr(cb) as usize;
+                    if cb_ptr != last_cb {
+                        last_cb = cb_ptr;
+                        batch.ranges.extend_from_slice(&cb.ask_ranges);
+                        for (shadow, from, to) in &cb.unknown_ask_spans {
+                            if shadow.asked_ahead() {
+                                batch.ranges.push((*from, *to));
+                            }
+                        }
+                    }
                 }
                 if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
                     batch.ranges.extend_from_slice(&summary.ask_ranges);
+                    for (shadow, from, to) in &summary.unknown_ask_spans {
+                        if shadow.asked_ahead() {
+                            batch.ranges.push((*from, *to));
+                        }
+                    }
                 } else if !def.copies.is_empty() {
                     all_summarized = false;
                     break;
@@ -6019,6 +6328,7 @@ impl Host {
         // per copy, the span of its refreshed ranges.
         let mut cross_plan = cross::Plan::default();
         let prof_sub = crate::watch::prof_refresh();
+        let mut send_waited = false;
         {
             let t_spans = prof_sub.then(std::time::Instant::now);
             let mut extra_ranges: Vec<(usize, usize)> = Vec::new();
@@ -6161,12 +6471,24 @@ impl Host {
             if let Some(t) = t_s1_0 {
                 SPLIT1_PROF[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            // Ensure any prior published submission's async `send::take` has
-            // finished reading `Card::staging` before `stale_under_flights` /
-            // `refresh_front` mutates CPU mirrors or uses `victory-wide`.
-            wait_send_taken();
             let t_s1_1 = prof_sub.then(std::time::Instant::now);
-            let stale = if behind {
+            // Defer `wait_send_taken()` until we know `stale_under_flights_with`
+            // has candidate spans to merge (overlapping `victory-take` with
+            // `ahead_snapshot_into`, span filtering, and `stage_noncarded_conflicts`).
+            let has_stale_candidates = behind
+                && (batch.spans.iter().any(|s| {
+                    s.0.writes_pending_in(s.1, s.2)
+                        && !s.0.nothing_new_raw(&batch.ahead_snap, s.1, s.2 - s.1)
+                }) || cross_plan.writers.iter().any(|(w, lo, hi)| {
+                    w.writes_pending_in(*lo, *hi)
+                        && !w.nothing_new_raw(&batch.ahead_snap, *lo, *hi - *lo)
+                }));
+            let stale = if has_stale_candidates {
+                // Ensure any prior published submission's async `send::take` has
+                // finished reading `Card::staging` before `stale_under_flights`
+                // mutates CPU mirrors.
+                wait_send_taken();
+                send_waited = true;
                 batch.stale_under_flights_with(&cross_plan.writers)
             } else {
                 Vec::new()
@@ -6227,6 +6549,12 @@ impl Host {
         wbi::probe(&self.device, "submit_after_watch");
         // What flights in the air may write.
         let air = line().written.clone();
+        if !send_waited {
+            // Ensure any prior published submission's async `send::take` has
+            // finished reading `Card::staging` before `refresh_front` /
+            // `run_deferred` mutates CPU mirrors or uses `victory-wide`.
+            wait_send_taken();
+        }
         next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -8066,7 +8394,7 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 mod present;
 pub use present::BUFFERS;
 #[allow(unused_imports)]
-pub(crate) use present::METER_FPS_TENTHS;
+pub(crate) use present::{LAST_DXGI_PRESENT_US, METER_FPS_TENTHS};
 #[cfg(feature = "diagnostics")]
 #[allow(unused_imports)]
 use present::FrameTimes;

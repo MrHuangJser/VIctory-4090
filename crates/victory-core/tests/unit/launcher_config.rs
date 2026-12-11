@@ -251,15 +251,21 @@ fn record_video_and_live_dlss_fg_standby_env_behaviour() {
         record_video: false,
         ..Default::default()
     };
-    // Default record_video is off -> no GPU record vars.
+    // Default record_video is off -> no GPU record vars; with both DLSS and FG
+    // OFF, Streamline is NOT armed so the title runs its own jitter-free native TAA.
     let env = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
     assert_eq!(env.get("VICTORY_GPU_RECORD"), None);
-    // With Streamline SDK present, DLSS + FG arm in zero-cost standby so the user
-    // can toggle either ON/OFF live from the launcher without restarting.
-    assert_eq!(env.get("VICTORY_DLSS").map(String::as_str), Some("1"));
-    assert_eq!(env.get("VICTORY_DLSS_START_OFF").map(String::as_str), Some("1"));
-    assert_eq!(env.get("VICTORY_FRAMEGEN").map(String::as_str), Some("1"));
-    assert_eq!(env.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("0"));
+    assert_eq!(env.get("VICTORY_DLSS"), None);
+    assert_eq!(env.get("VICTORY_DLSS_START_OFF"), None);
+    assert_eq!(env.get("VICTORY_FRAMEGEN"), None);
+
+    // Enabling DLSS at launch still arms FG standby (`X=0`) for live FG toggling.
+    cfg.dlss_mode = "quality".to_owned();
+    let dlss_env = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
+    assert_eq!(dlss_env.get("VICTORY_DLSS").map(String::as_str), Some("1"));
+    assert_eq!(dlss_env.get("VICTORY_FRAMEGEN").map(String::as_str), Some("1"));
+    assert_eq!(dlss_env.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("0"));
+    cfg.dlss_mode = "off".to_owned();
 
     // Enabling record_video emits CQ=20 HEVC NVENC recording into `<home>/videos`.
     cfg.record_video = true;
@@ -272,13 +278,15 @@ fn record_video_and_live_dlss_fg_standby_env_behaviour() {
     assert_eq!(rec_env.get("VICTORY_GPU_RECORD_CQ").map(String::as_str), Some("20"));
     assert_eq!(rec_env.get("VICTORY_GPU_RECORD_FPS").map(String::as_str), Some("60"));
 
-    // Explicit `VICTORY_DLSS_LIVE=0` opts out of Streamline standby for pure native TAA testing.
+    // Explicit `VICTORY_DLSS_LIVE=1` opts into Streamline standby even when starting OFF.
     cfg.custom_env.push(EnvOverride {
         enabled: true,
         key: "VICTORY_DLSS_LIVE".to_owned(),
-        value: "0".to_owned(),
+        value: "1".to_owned(),
     });
-    let pure_env = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
-    assert_eq!(pure_env.get("VICTORY_DLSS"), None);
-    assert_eq!(pure_env.get("VICTORY_FRAMEGEN"), None);
+    let live_env = cfg.build_launch_env(Some(Path::new(r"C:\sl")), None, None);
+    assert_eq!(live_env.get("VICTORY_DLSS").map(String::as_str), Some("1"));
+    assert_eq!(live_env.get("VICTORY_DLSS_START_OFF").map(String::as_str), Some("1"));
+    assert_eq!(live_env.get("VICTORY_FRAMEGEN").map(String::as_str), Some("1"));
+    assert_eq!(live_env.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("0"));
 }

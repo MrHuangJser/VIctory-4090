@@ -117,6 +117,7 @@ impl<T: Copy + Default, const N: usize> Default for Few<T, N> {
 }
 
 impl<T: Copy, const N: usize> Few<T, N> {
+    #[inline]
     pub(super) fn push(&mut self, what: T) {
         if self.many.is_empty() && self.len < N {
             self.few[self.len] = what;
@@ -129,6 +130,7 @@ impl<T: Copy, const N: usize> Few<T, N> {
         }
     }
 
+    #[inline]
     pub(super) fn dedup(&mut self)
     where
         T: PartialEq,
@@ -173,12 +175,14 @@ impl<T: std::fmt::Debug, const N: usize> std::fmt::Debug for Few<T, N> {
 
 impl<T, const N: usize> std::ops::Deref for Few<T, N> {
     type Target = [T];
+    #[inline]
     fn deref(&self) -> &[T] {
         if self.many.is_empty() { &self.few[..self.len] } else { &self.many }
     }
 }
 
 impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
+    #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
         if self.many.is_empty() { &mut self.few[..self.len] } else { &mut self.many }
     }
@@ -257,6 +261,7 @@ impl Drop for FreshTable {
 }
 
 impl FreshTable {
+    #[inline]
     pub(super) fn new(first: u32, buf_only: bool, strides_written: bool) -> Self {
         Self {
             first,
@@ -268,6 +273,8 @@ impl FreshTable {
         }
     }
 
+    #[cfg(test)]
+    #[inline]
     pub(super) fn ready_slice(&self) -> &[ReadyReader] {
         match self.mode {
             ReadyMode::Empty => &[],
@@ -287,12 +294,29 @@ impl FreshTable {
         }
     }
 
+    #[inline]
     pub(super) fn find_ready(&self, epoch: u64, reader: &ReadyReader) -> Option<bool> {
-        (self.epoch == epoch)
-            .then(|| self.ready_slice().iter().find(|r| r.same_reader(reader)).map(|r| r.depth))
-            .flatten()
+        if self.epoch != epoch {
+            return None;
+        }
+        match self.mode {
+            ReadyMode::Empty => None,
+            ReadyMode::One => {
+                // SAFETY: `self.mode == ReadyMode::One` guarantees `self.ready.one` is initialized.
+                let one = unsafe { &self.ready.one };
+                one.same_reader(reader).then_some(one.depth)
+            }
+            ReadyMode::Many => {
+                // SAFETY: `self.mode == ReadyMode::Many` guarantees `self.ready.many` is initialized.
+                unsafe { self.ready.many.as_slice() }
+                    .iter()
+                    .find(|r| r.same_reader(reader))
+                    .map(|r| r.depth)
+            }
+        }
     }
 
+    #[inline]
     pub(super) fn note_ready(&mut self, epoch: u64, mut reader: ReadyReader, depth: bool) {
         reader.depth = depth;
         if self.epoch != epoch {
@@ -349,18 +373,67 @@ pub(super) fn table_same() -> bool {
 
 /// Fast 64-bit hash of descriptor record words (`~200K` slots/frame).
 #[derive(Default)]
-pub(super) struct RecordHash(pub(super) u64);
+pub(super) struct RecordHash(#[cfg(test)] pub(super) u64);
 
 impl RecordHash {
+    #[cfg(test)]
     #[inline]
     pub(super) fn add(&mut self, [a, b, c]: [u32; 3]) {
         const K1: u64 = 0x9e37_79b9_7f4a_7c15;
         const K2: u64 = 0x517c_c1b7_2722_0a95;
         let lo = (u64::from(a) << 32) | u64::from(b);
-        let h = (self.0 ^ lo.wrapping_add(K1)).wrapping_mul(K2);
-        let h = h ^ (h >> 32);
-        let h = (h ^ u64::from(c).wrapping_add(K2)).wrapping_mul(K1);
-        self.0 = h ^ (h >> 29);
+        let h = (self.0 ^ lo.wrapping_add(K2) ^ u64::from(c).rotate_left(17)).wrapping_mul(K1);
+        self.0 = h ^ (h >> 31);
+    }
+
+    /// Hashes `n` consecutive 32-byte descriptor slots starting at `table`
+    /// (first 12 bytes `[u32; 3]` of each slot) using two independent multiply
+    /// lanes and unaligned `u64`+`u32` loads to hide `imul` latency on the
+    /// ~40K/frame fresh-table lookup path without spilling slot headers to the
+    /// stack.
+    ///
+    /// # Safety
+    /// `table` must point to at least `n` readable 32-byte descriptor slots in
+    /// title memory.
+    #[inline]
+    pub(super) unsafe fn hash_slots(table: u64, n: u32) -> u64 {
+        const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+        const K2: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h0 = K1;
+        let mut h1 = u64::from(n).wrapping_mul(K2);
+        let mut ptr = table as *const u8;
+        let mut rem = n;
+        while rem >= 2 {
+            // SAFETY: caller guarantees `rem >= 2` readable 32-byte slots from `ptr`.
+            let (ab0, c0, ab1, c1) = unsafe {
+                (
+                    ptr.cast::<u64>().read_unaligned(),
+                    ptr.add(8).cast::<u32>().read_unaligned(),
+                    ptr.add(32).cast::<u64>().read_unaligned(),
+                    ptr.add(40).cast::<u32>().read_unaligned(),
+                )
+            };
+            let x0 = (h0 ^ ab0.wrapping_add(K2) ^ u64::from(c0).rotate_left(17)).wrapping_mul(K1);
+            let x1 = (h1 ^ ab1.wrapping_add(K1) ^ u64::from(c1).rotate_left(17)).wrapping_mul(K2);
+            h0 = x0 ^ (x0 >> 31);
+            h1 = x1 ^ (x1 >> 31);
+            // SAFETY: advancing by 2 slots within caller-guaranteed span.
+            ptr = unsafe { ptr.add(64) };
+            rem -= 2;
+        }
+        if rem != 0 {
+            // SAFETY: caller guarantees 1 remaining readable 32-byte slot at `ptr`.
+            let (ab0, c0) = unsafe {
+                (
+                    ptr.cast::<u64>().read_unaligned(),
+                    ptr.add(8).cast::<u32>().read_unaligned(),
+                )
+            };
+            let x0 = (h0 ^ ab0.wrapping_add(K2) ^ u64::from(c0).rotate_left(17)).wrapping_mul(K1);
+            h0 = x0 ^ (x0 >> 31);
+        }
+        let h = (h0 ^ h1.rotate_left(23)).wrapping_mul(K1);
+        h ^ (h >> 31)
     }
 }
 

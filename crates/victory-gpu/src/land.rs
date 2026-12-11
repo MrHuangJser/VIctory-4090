@@ -242,13 +242,20 @@ pub(crate) fn log(frames: f64) {
     }
 }
 
+/// Cache-line-isolated atomic counter to prevent false sharing between worker
+/// threads claiming work items and the pool's mutexes.
+#[repr(align(64))]
+struct AlignedAtomic(AtomicUsize);
+
 /// Threads kept for landing, and the work they are at.
 struct Pool {
     state: Mutex<State>,
     more: Condvar,
     idle: Condvar,
+    /// Lock-free mirror of `State::running` so `spin_for` never contends on `state`.
+    running_atomic: AtomicUsize,
     /// Lock-free index of the next work item in the current batch.
-    next: AtomicUsize,
+    next: AlignedAtomic,
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
@@ -280,7 +287,8 @@ impl Pool {
             state: Mutex::new(State { work: None, count: 0, running: 0, panicked: false }),
             more: Condvar::new(),
             idle: Condvar::new(),
-            next: AtomicUsize::new(0),
+            running_atomic: AtomicUsize::new(0),
+            next: AlignedAtomic(AtomicUsize::new(0)),
             turn: Mutex::new(()),
             threads,
         }));
@@ -299,7 +307,9 @@ impl Pool {
     }
 
     fn help(&self, background: bool) {
-        // (The thread that calls `each` waits for this one's share.)
+        // (The thread that calls `each` waits for this one's share; keeping
+        // `victory-land` helpers at `Priority::background()` avoids oversubscribing
+        // CCD1 and slowing `victory-list`/`victory-wide`/`victory-heap-sync` (`#236`).)
         let mut priority = if background {
             crate::cores::Priority::background()
         } else {
@@ -312,15 +322,16 @@ impl Pool {
                 continue;
             };
             let count = state.count;
-            if self.next.load(Ordering::Relaxed) >= count {
+            if self.next.0.load(Ordering::Relaxed) >= count {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             }
             state.running += 1;
+            self.running_atomic.store(state.running, Ordering::Release);
             drop(state);
             let mut panicked = false;
             loop {
-                let i = self.next.fetch_add(1, Ordering::Relaxed);
+                let i = self.next.0.fetch_add(1, Ordering::Relaxed);
                 if i >= count {
                     break;
                 }
@@ -336,6 +347,7 @@ impl Pool {
             priority.keep();
             state = self.state();
             state.running -= 1;
+            self.running_atomic.store(state.running, Ordering::Release);
             state.panicked |= panicked;
             if state.running == 0 && state.work.is_none() {
                 self.idle.notify_all();
@@ -356,7 +368,7 @@ impl Pool {
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
         let mut state = self.state();
-        self.next.store(0, Ordering::Release);
+        self.next.0.store(0, Ordering::Release);
         (state.work, state.count, state.panicked) = (Some(work), count, false);
         drop(state);
         if count > self.threads {
@@ -366,7 +378,7 @@ impl Pool {
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
-                let i = self.next.fetch_add(1, Ordering::Relaxed);
+                let i = self.next.0.fetch_add(1, Ordering::Relaxed);
                 if i >= count {
                     break;
                 }
@@ -374,7 +386,7 @@ impl Pool {
             }
         }));
         // (After a panic here: nothing more is begun.)
-        self.next.store(count, Ordering::Relaxed);
+        self.next.0.store(count, Ordering::Relaxed);
         let mut state = self.state();
         state.work = None;
         // Awake a little while for the helpers' last calls, if that is asked
@@ -383,7 +395,7 @@ impl Pool {
         let most = crate::shadow::wait_spin();
         if most > 0 && state.running > 0 {
             drop(state);
-            crate::shadow::spin_for(most, || self.state.try_lock().is_ok_and(|state| state.running == 0));
+            crate::shadow::spin_for(most, || self.running_atomic.load(Ordering::Acquire) == 0);
             state = self.state();
         }
         while state.running > 0 {
@@ -443,16 +455,15 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
     let mut order: Vec<usize> = (0..pieces.len()).collect();
     order.sort_by_key(|&i| pieces[i].1 / BLOCK);
     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(order.len());
-    for group in order.chunk_by(|&a, &b| pieces[a].1 / BLOCK == pieces[b].1 / BLOCK) {
+    for group in order.chunk_by_mut(|&a, &b| pieces[a].1 / BLOCK == pieces[b].1 / BLOCK) {
         let alone = group.len() > 1 && group.iter().all(|&i| pieces[i].0 == pieces[group[0]].0);
         if !alone {
             out.extend(group.iter().map(|&i| (i, pieces[i].1, pieces[i].2)));
             continue;
         }
-        let mut sorted = group.to_vec();
-        sorted.sort_by_key(|&i| pieces[i].1);
+        group.sort_unstable_by_key(|&i| (pieces[i].1, i));
         let begun = out.len();
-        for i in sorted {
+        for &i in group.iter() {
             let (_, at, len) = pieces[i];
             match out[begun..].last_mut() {
                 Some(last) if at <= last.1 + last.2 => {
@@ -467,14 +478,28 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
     out
 }
 
+/// Adaptive per-job byte target so typical `~1.3 MB` landings split into
+/// enough 64 KiB block jobs to balance all landing threads (`2x threads`)
+/// without creating 2x tail stragglers, while huge landings still cap at [`JOB`].
+#[inline]
+pub(crate) fn job_target_bytes(total_bytes: usize, worker_threads: usize) -> usize {
+    let want = worker_threads.saturating_mul(2).max(1);
+    (total_bytes / want).clamp(BLOCK, JOB)
+}
+
 /// Pieces (title address, bytes; in [`ordered`]'s order) as jobs: runs of
-/// about [`JOB`] bytes that end where a block ends.
+/// about [`job_target_bytes`] bytes that end where a block ends.
 pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
+    let total: usize = pieces.iter().map(|&(_, len)| len).sum();
+    jobs_with_target(pieces, job_target_bytes(total, threads()))
+}
+
+pub(crate) fn jobs_with_target(pieces: &[(usize, usize)], target: usize) -> Vec<std::ops::Range<usize>> {
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
     let (mut from, mut bytes) = (0, 0);
     for (i, &(at, len)) in pieces.iter().enumerate() {
         let new_block = i == 0 || pieces[i - 1].0 / BLOCK != at / BLOCK;
-        if bytes >= JOB && new_block {
+        if bytes >= target && new_block {
             out.push(from..i);
             (from, bytes) = (i, 0);
         }
@@ -498,8 +523,14 @@ pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
 /// whole, behind the flight that flags it, has nothing more of that flight.
 /// (Bytes left out of that merge, the title's that went up behind the
 /// fetch, went up behind that flight too, and stand over what it wrote.)
+type HadMap = std::collections::HashMap<
+    (u64, usize),
+    (usize, usize),
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
+
 #[derive(Default)]
-pub(crate) struct Had(Vec<(u64, std::collections::HashMap<(u64, usize), (usize, usize)>)>);
+pub(crate) struct Had(Vec<(u64, HadMap)>);
 
 impl Had {
     /// Flights from the one behind which `fence` is signalled on are landed
@@ -511,7 +542,7 @@ impl Had {
     /// A fetch that ran behind every flight up to `fence` brought (copy,
     /// title address, bytes) `pieces`. They are merged before the next ask.
     pub(crate) fn fetched(&mut self, fence: u64, pieces: impl Iterator<Item = Piece>) {
-        let mut all = std::collections::HashMap::new();
+        let mut all = HadMap::with_capacity_and_hasher(pieces.size_hint().0, Default::default());
         for (copy, at, len) in pieces {
             // (Two parts of a block that do not touch: the longer one.)
             let had = all.entry((copy, at / BLOCK)).or_insert((at, at + len));
@@ -546,6 +577,86 @@ impl Had {
 /// there), so the change is one of other memory, or one the title makes of
 /// memory its shaders are writing at that moment, which it may not (its
 /// fences are signalled after the landing).
+/// Per-job/landing batched counters accumulated in [`Notes`] and flushed once
+/// to [`STATS`] and `crate::shadow::PUT` instead of executing 10+ cross-core
+/// `lock xadd` instructions per piece across 4 worker threads.
+#[derive(Default)]
+struct NotesStats {
+    pieces: u64,
+    beside: u64,
+    direct: u64,
+    new_pieces: u64,
+    pages: u64,
+    new_pages: u64,
+    new_blocks: u64,
+    dwords: u64,
+    missing: u64,
+    put_pieces: u64,
+    put_bytes: u64,
+    open_us: u64,
+}
+
+impl NotesStats {
+    fn add_from(&mut self, other: &mut Self) {
+        self.pieces += other.pieces;
+        self.beside += other.beside;
+        self.direct += other.direct;
+        self.new_pieces += other.new_pieces;
+        self.pages += other.pages;
+        self.new_pages += other.new_pages;
+        self.new_blocks += other.new_blocks;
+        self.dwords += other.dwords;
+        self.missing += other.missing;
+        self.put_pieces += other.put_pieces;
+        self.put_bytes += other.put_bytes;
+        self.open_us += other.open_us;
+        *other = Self::default();
+    }
+
+    fn flush(&mut self) {
+        if self.pieces == 0 && self.pages == 0 && self.open_us == 0 {
+            return;
+        }
+        if self.pieces > 0 {
+            count(stat::PIECES, self.pieces);
+        }
+        if self.beside > 0 {
+            count(stat::BESIDE, self.beside);
+        }
+        if self.direct > 0 {
+            count(stat::DIRECT, self.direct);
+        }
+        if self.new_pieces > 0 {
+            count(stat::NEW_PIECES, self.new_pieces);
+        }
+        if self.pages > 0 {
+            count(stat::PAGES, self.pages);
+        }
+        if self.new_pages > 0 {
+            count(stat::NEW_PAGES, self.new_pages);
+        }
+        if self.new_blocks > 0 {
+            count(stat::NEW_BLOCKS, self.new_blocks);
+        }
+        if self.dwords > 0 {
+            count(stat::DWORDS, self.dwords);
+        }
+        if self.missing > 0 {
+            count(stat::MISSING, self.missing);
+        }
+        if self.open_us > 0 {
+            count(stat::NOTES, self.open_us);
+        }
+        if self.put_pieces > 0 {
+            crate::shadow::PUT[0].fetch_add(self.put_pieces, Ordering::Relaxed);
+        }
+        if self.put_bytes > 0 {
+            crate::shadow::PUT[2].fetch_add(self.put_bytes, Ordering::Relaxed);
+        }
+        *self = Self::default();
+    }
+}
+
 /// What a job wrote into title memory, to be noted ([`Notes::flush`]).
 #[derive(Default)]
 pub(crate) struct Notes {
@@ -560,10 +671,18 @@ pub(crate) struct Notes {
     direct_pages: Vec<usize>,
     /// Per direct piece, from the first written page to the last: address, bytes.
     direct_spans: Vec<(usize, usize)>,
+    /// Per-piece counters flushed once in `flush` (or on `Drop`).
+    stats: NotesStats,
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
 unsafe impl Send for Notes {}
+
+impl Drop for Notes {
+    fn drop(&mut self) {
+        self.stats.flush();
+    }
+}
 
 /// Whether a copy a landing went through is noted as up to date with it
 /// (`VICTORY_LAND_TAKEN=0`: it is not, and the next refresh copies the 64
@@ -585,6 +704,57 @@ unsafe impl Send for Notes {}
 /// those of them the copy was noted as up to date with.
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Sorts `landed` by 64 KiB block and collapses duplicate blocks in-place:
+/// a block retains its `*const Shadow` only when every landed entry for that
+/// block names the exact same non-null copy; otherwise its pointer becomes null.
+fn compact_landed_copies(landed: &mut Vec<(usize, *const crate::shadow::Shadow)>) {
+    if landed.len() <= 1 {
+        return;
+    }
+    landed.sort_unstable_by_key(|l| l.0);
+    let mut write = 0usize;
+    for read in 1..landed.len() {
+        let (blk, copy) = landed[read];
+        if blk == landed[write].0 {
+            if landed[write].1 != copy {
+                landed[write].1 = std::ptr::null();
+            }
+        } else {
+            write += 1;
+            landed[write] = (blk, copy);
+        }
+    }
+    landed.truncate(write + 1);
+}
+
+/// Notifies each shadow copy that uniquely landed a beside-guarded block in
+/// O(B log L) instead of O(B * L).
+fn note_taken_blocks(
+    blocks: &[(usize, u64)],
+    landed: &mut Vec<(usize, *const crate::shadow::Shadow)>,
+    now: u64,
+) {
+    if blocks.is_empty() || landed.is_empty() {
+        return;
+    }
+    compact_landed_copies(landed);
+    let mut taken = 0u64;
+    for &(block, before) in blocks {
+        let Ok(idx) = landed.binary_search_by_key(&block, |l| l.0) else {
+            continue;
+        };
+        let copy = landed[idx].1;
+        if !copy.is_null() {
+            // SAFETY: the job/landing holds its copies until this is done.
+            let copy = unsafe { &*copy };
+            taken += u64::from(copy.landed(block, before, now));
+        }
+    }
+    if taken > 0 {
+        TAKEN[1].fetch_add(taken, Ordering::Relaxed);
+    }
+}
+
 impl Notes {
     /// Merges another job's recorded writes into `self` so an entire landing
     /// can flush once under a single `JOURNAL` write lock and `REMAPPED` lock.
@@ -594,11 +764,13 @@ impl Notes {
         self.landed.append(&mut other.landed);
         self.direct_pages.append(&mut other.direct_pages);
         self.direct_spans.append(&mut other.direct_spans);
+        self.stats.add_from(&mut other.stats);
     }
 
     /// At the end of a job or landing: what it wrote (beside the guards or
     /// directly into title memory) is noted in the journal.
     pub(crate) fn flush(&mut self) {
+        self.stats.flush();
         if self.pages.is_empty() && self.direct_pages.is_empty() {
             return;
         }
@@ -613,17 +785,7 @@ impl Notes {
             }
             TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
             let t1 = prof.then(std::time::Instant::now);
-            for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
-                    continue;
-                };
-                if !copy.is_null() && through.all(|other| other == copy) {
-                    // SAFETY: the job/landing holds its copies until this is done.
-                    let copy = unsafe { &*copy };
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
-                }
-            }
+            note_taken_blocks(&blocks, &mut self.landed, now);
             if let Some(t) = t1 {
                 NOTES_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -640,17 +802,7 @@ impl Notes {
             }
             TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
             let t1 = prof.then(std::time::Instant::now);
-            for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
-                    continue;
-                };
-                if !copy.is_null() && through.all(|other| other == copy) {
-                    // SAFETY: the job/landing holds its copies until this is done.
-                    let copy = unsafe { &*copy };
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
-                }
-            }
+            note_taken_blocks(&blocks, &mut self.landed, now);
             if let Some(t) = t1 {
                 NOTES_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -720,41 +872,58 @@ unsafe fn piece_at(
     // ([`anytime`]), or the title's own address.
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
     let beside = if beside { crate::inplace::beside(title, end) } else { None };
-    count(stat::PIECES, 1);
-    count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
+    notes.stats.pieces += 1;
+    if beside.is_some() {
+        notes.stats.beside += 1;
+    } else {
+        notes.stats.direct += 1;
+    }
     // The pages that differ, before any is written: none, and the guard
     // stays; else it is opened once for the piece.
     let mut differing = [true; BLOCK / PAGE + 1];
     let base = title / PAGE;
     if beside.is_none() {
         drop(reading);
-        differing.fill(false);
-        for_pages(title, parts, |from, n| {
-            // SAFETY: the caller's.
-            if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
-                differing[(title + from) / PAGE - base] = true;
+        // Fast path: when no 64 KiB block in `[title, title + end)` is guarded
+        // (two lock-free bitset loads), `open_landing` is a no-op — skip the
+        // `safecopy::differ` pre-pass and merge in a single pass. Any rare race
+        // with a concurrent guard is still handled transparently by `watch::on_write`.
+        if crate::watch::guards_any(title, end) {
+            differing.fill(false);
+            let mut scanned_pages = 0u64;
+            for_pages(title, parts, |from, n| {
+                scanned_pages += 1;
+                // SAFETY: the caller's.
+                if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+                    differing[(title + from) / PAGE - base] = true;
+                }
+            });
+            let Some(first) = differing.iter().position(|&d| d) else {
+                notes.stats.pages += scanned_pages;
+                return 0;
+            };
+            let last = differing.iter().rposition(|&d| d).unwrap_or(first);
+            let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
+            let prof = crate::watch::prof_refresh();
+            if prof {
+                record_direct_bucket(title);
+                NOTES_PROF[5].fetch_add(1, Ordering::Relaxed);
+                let is_view = crate::inplace::shown_bytes(title, end).is_some();
+                NOTES_PROF[if is_view { 8 } else { 7 }].fetch_add(1, Ordering::Relaxed);
             }
-        });
-        let Some(first) = differing.iter().position(|&d| d) else {
-            for_pages(title, parts, |_, _| count(stat::PAGES, 1));
-            return 0;
-        };
-        let last = differing.iter().rposition(|&d| d).unwrap_or(first);
-        let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
-        let prof = crate::watch::prof_refresh();
-        if prof {
+            let opening = std::time::Instant::now();
+            crate::watch::open_landing(from, to - from);
+            let open_ns = opening.elapsed().as_nanos() as u64;
+            if prof {
+                NOTES_PROF[0].fetch_add(open_ns, Ordering::Relaxed);
+            }
+            notes.stats.open_us += open_ns / 1000;
+        } else if crate::watch::prof_refresh() {
             record_direct_bucket(title);
-            let guarded = crate::watch::guards_any(from, to - from);
-            NOTES_PROF[if guarded { 5 } else { 6 }].fetch_add(1, Ordering::Relaxed);
+            NOTES_PROF[6].fetch_add(1, Ordering::Relaxed);
             let is_view = crate::inplace::shown_bytes(title, end).is_some();
             NOTES_PROF[if is_view { 8 } else { 7 }].fetch_add(1, Ordering::Relaxed);
         }
-        let opening = std::time::Instant::now();
-        crate::watch::open_landing(from, to - from);
-        if prof {
-            NOTES_PROF[0].fetch_add(opening.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
@@ -820,14 +989,14 @@ unsafe fn piece_at(
             notes.direct_spans.push((from, to - from));
         }
     }
-    count(stat::NEW_PIECES, u64::from(new_pages > 0));
-    count(stat::PAGES, pages);
-    count(stat::NEW_PAGES, new_pages);
-    count(stat::NEW_BLOCKS, blocks);
-    count(stat::DWORDS, dwords);
-    count(stat::MISSING, missing);
-    crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
-    crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    notes.stats.new_pieces += u64::from(new_pages > 0);
+    notes.stats.pages += pages;
+    notes.stats.new_pages += new_pages;
+    notes.stats.new_blocks += blocks;
+    notes.stats.dwords += dwords;
+    notes.stats.missing += missing;
+    notes.stats.put_pieces += u64::from(dwords > 0);
+    notes.stats.put_bytes += dwords * 4;
     dwords * 4
 }
 

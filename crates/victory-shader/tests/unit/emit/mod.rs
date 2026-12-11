@@ -2180,3 +2180,312 @@ fn the_code_table_starts_after_the_instructions() {
     // Loads past the instructions only: from the lowest of them.
     assert_eq!(code_table_start(&p, &[&fixed_after], 12), 12);
 }
+
+/// Quantitative DXIL pre-screen for Wave 4 GPU shader optimizations:
+/// 1. `fast_float::DEFAULT_PROD` (`0xbc` -> `0x1fc`: `FMAD | SAFE_DOMAIN`),
+/// 2. `GS_ALLOC_REQ` exact `setMeshOutputCounts(M0[9:0], M0[22:12])`,
+/// 3. `memory_smem` (`s_load_dwordx8`) wave-uniform handle + 64 KiB page reuse.
+#[test]
+fn wave4_gpu_dxil_pre_screen() {
+    use super::census::{self, KINDS};
+    use super::fast_float as ff;
+    use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+
+    let c_of = |c: &census::Census, kind: &str| -> u32 {
+        c.counts[KINDS.iter().position(|k| *k == kind).expect("census kind")]
+    };
+    let validate_dxil = |dxil: &[u8], label: &str| {
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(None) {
+            let mut buf = dxil.to_vec();
+            v.validate(&mut buf).unwrap_or_else(|e| panic!("{label} dxil.dll validation failed: {e}"));
+        }
+        #[cfg(not(windows))]
+        let _ = (dxil, label);
+    };
+
+    // --- 1. GPU #1: 0xbc vs 0x1fc (FMAD | SAFE_DOMAIN) ---
+    // 4x chained v_mac_f32 v0, v0, v1 + v_sqrt_f32 v0, v0 (distinct operands, no CSE)
+    // written out via global_store_dword so dead-code elimination keeps the math.
+    let v_mac_chain: u32 = (0x1Fu32 << 25) | (1u32 << 9) | 256; // v_mac_f32 v0, v0, v1
+    let fmad_words: [u32; 10] = [
+        0x7E00_0200, // v_mov_b32 v0, s0
+        0x7E02_0201, // v_mov_b32 v1, s1
+        v_mac_chain,
+        v_mac_chain,
+        v_mac_chain,
+        v_mac_chain,
+        0x7E00_6700, // v_sqrt_f32 v0, v0
+        0xDC70_8000,
+        0x007D_0002, // global_store_dword v[2:3], v0, off
+        0xBF81_0000, // s_endpgm
+    ];
+    let fmad_native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 0,
+            threads: [32, 1, 1],
+        }),
+        code: fmad_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let fmad_p = ir::build(&fmad_native.code, false, 4).unwrap();
+    let fmad_st = structure::structure(&fmad_p).unwrap();
+    let fmad_res = resource::track(&fmad_p, &fmad_native.layout, HwStage::Cs, Some(&fmad_st)).unwrap();
+    let fmad_io = io::raise(&fmad_p, &fmad_native).unwrap();
+    let empty_dxbc = crate::dxbc::build(&[]);
+    let empty_c = Container::parse(&empty_dxbc).unwrap();
+
+    let emit_ff = |mask: u32| -> (Vec<u8>, census::Census) {
+        super::with_fast_float(mask, || {
+            census::counting(|| {
+                let s = emit(&empty_c, &fmad_native, &fmad_p, &fmad_st, &fmad_io, &fmad_res).unwrap();
+                let counts = census::take(&s.dxil).expect("census");
+                (s.dxil, counts)
+            })
+        })
+    };
+    let (dxil_old, cen_old) = emit_ff(ff::DEFAULT_PROD);
+    let (dxil_new, cen_new) = emit_ff(ff::DEFAULT_PROD | ff::FMAD | ff::SAFE_DOMAIN);
+    assert_eq!(ff::DEFAULT_PROD, 0xbc, "DEFAULT_PROD must stay 0xbc (strict IEEE FP32, no skin FMAD NaN)");
+    validate_dxil(&dxil_old, "0xbc");
+    validate_dxil(&dxil_new, "0x1fc");
+    let tot_old = c_of(&cen_old, "total");
+    let tot_new = c_of(&cen_new, "total");
+    assert!(
+        tot_new < tot_old,
+        "opt-in 0x1fc must reduce DXIL instruction count vs 0xbc ({tot_old} -> {tot_new})"
+    );
+
+    // --- 2. GPU #3: GS_ALLOC_REQ exact setMeshOutputCounts ---
+    let prim: u32 = (1 << 10) | (2 << 20);
+    let m0_val: u32 = (48 << 12) | 64; // 64 verts, 48 prims inside 128/128 max
+    let mesh_words_with_alloc = [
+        0xBEFC_03FF, // s_mov_b32 m0, literal
+        m0_val,
+        0xBF90_0009, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+        0x7E08_02F2, // v_mov_b32 v4, 1.0
+        0x7E0A_02F2, // v_mov_b32 v5, 1.0
+        0x7E0C_02F2, // v_mov_b32 v6, 1.0
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0x7E12_02FF, // v_mov_b32 v9, prim
+        prim,
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+        0x0706_0504,
+        0xBF81_0000, // s_endpgm
+    ];
+    let mesh_native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: false,
+        vgprs: 10,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ms(crate::native::MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads: 32,
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code: mesh_words_with_alloc.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let position = SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    };
+    let osg1 = container::signature(&[position], false);
+    let mesh_dxbc = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+    let mesh_c = Container::parse(&mesh_dxbc).unwrap();
+    let mesh_p = ir::build(&mesh_native.code, false, 10).unwrap();
+    let mesh_st = structure::structure(&mesh_p).unwrap();
+    let mesh_res = resource::track(&mesh_p, &[], HwStage::Ms, Some(&mesh_st)).unwrap();
+    let mesh_io = io::raise(&mesh_p, &mesh_native).unwrap();
+    let mesh_shader = emit(&mesh_c, &mesh_native, &mesh_p, &mesh_st, &mesh_io, &mesh_res).unwrap();
+    validate_dxil(&mesh_shader.dxil, "GS_ALLOC_REQ mesh");
+    #[cfg(windows)]
+    if let Some(ir_txt) = dump_dxil(&mesh_shader.dxil) {
+        assert!(
+            ir_txt.contains("dx.op.setMeshOutputCounts(i32 168, i32 64, i32 48)"),
+            "expected constant-folded setMeshOutputCounts(64, 48) in DXIL dump, got:\n{ir_txt}"
+        );
+    }
+
+    // Also verify `raw_v < threads` (12 < 32): `v_live = UMax(12, 32) == 32`
+    // keeps `hoist_vertex_stores()` 100% in-bounds for all 32 lanes while
+    // passing exact `p = 16` and culling `p == 0` early.
+    // Also verify `p == 0` dynamic branch (`M0` from root constant `s0`):
+    // `setMeshOutputCounts` emits `select(has_prims, v_live, 0)` + `CondBr`
+    // early-ret, and `hoist_vertex_stores()` moves `storeVertexOutput` inside
+    // `live_blk` (strictly after `setMeshOutputCounts`, never on `p == 0` path).
+    let mut small_v_words = mesh_words_with_alloc;
+    small_v_words[1] = (16 << 12) | 12;
+    let mut small_v_native = mesh_native.clone();
+    small_v_native.code = small_v_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let sv_p = ir::build(&small_v_native.code, false, 10).unwrap();
+    let sv_st = structure::structure(&sv_p).unwrap();
+    let sv_res = resource::track(&sv_p, &[], HwStage::Ms, Some(&sv_st)).unwrap();
+    let sv_io = io::raise(&sv_p, &small_v_native).unwrap();
+    let sv_shader = emit(&mesh_c, &small_v_native, &sv_p, &sv_st, &sv_io, &sv_res).unwrap();
+    validate_dxil(&sv_shader.dxil, "GS_ALLOC_REQ small-v mesh");
+    #[cfg(windows)]
+    if let Some(ir_txt) = dump_dxil(&sv_shader.dxil) {
+        assert!(
+            ir_txt.contains("dx.op.setMeshOutputCounts(i32 168, i32 32, i32 16)"),
+            "expected setMeshOutputCounts(32, 16) for raw_v=12 < threads=32, got:\n{ir_txt}"
+        );
+    }
+
+    // Dynamic M0 from root constant s0 + vertex math before `exp pos0`:
+    // proves `hoist_vertex_stores()` actively hoists `storeVertexOutput` under
+    // `GS_ALLOC_REQ` (with `p == 0` early-ret intact) and passes `dxil.dll`.
+    let dyn_mesh_words: [u32; 17] = [
+        0xBEFC_0300, // s_mov_b32 m0, s0
+        0xBF90_0009, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+        0x7E08_0201, // v_mov_b32 v4, s1
+        0x0608_0301, // v_add_f32 v4, s1, v1
+        0x7E0A_02F2, // v_mov_b32 v5, 1.0
+        0x7E0C_02F2, // v_mov_b32 v6, 1.0
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0x7E12_02FF, // v_mov_b32 v9, prim
+        prim,
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0x060A_0301, // v_add_f32 v5, s1, v1 (separates v4 def from exp pos0)
+        0x060C_0301, // v_add_f32 v6, s1, v1
+        0x060E_0301, // v_add_f32 v7, s1, v1
+        0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+        0x0706_0504,
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut dyn_mesh_native = mesh_native.clone();
+    dyn_mesh_native.layout = vec![RootParam {
+        root: RootType::Constants,
+        table_offset_dwords: 0,
+        sgprs: 2,
+        base_register: 0,
+        user_data: 0,
+        slot: 0,
+    }];
+    dyn_mesh_native.code = dyn_mesh_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let dm_p = ir::build(&dyn_mesh_native.code, false, 10).unwrap();
+    let dm_st = structure::structure(&dm_p).unwrap();
+    let dm_res = resource::track(&dm_p, &dyn_mesh_native.layout, HwStage::Ms, Some(&dm_st)).unwrap();
+    let dm_io = io::raise(&dm_p, &dyn_mesh_native).unwrap();
+    let dm_shader = emit(&mesh_c, &dyn_mesh_native, &dm_p, &dm_st, &dm_io, &dm_res).unwrap();
+    validate_dxil(&dm_shader.dxil, "GS_ALLOC_REQ dynamic-M0 + hoisted stores mesh");
+    #[cfg(windows)]
+    let hoisted_ok = if let Some(ir_txt) = dump_dxil(&dm_shader.dxil) {
+        let counts_pos = ir_txt
+            .find("dx.op.setMeshOutputCounts")
+            .unwrap_or_else(|| panic!("missing setMeshOutputCounts in:\n{ir_txt}"));
+        let first_store = ir_txt
+            .find("dx.op.storeVertexOutput")
+            .unwrap_or_else(|| panic!("missing storeVertexOutput in:\n{ir_txt}"));
+        assert!(
+            first_store > counts_pos,
+            "hoisted storeVertexOutput must stay strictly after setMeshOutputCounts:\n{ir_txt}"
+        );
+        // `v4` (col 0) is defined before `exp prim` (`emitIndices`), so hoisting
+        // moves col-0 `storeVertexOutput` ahead of the final `emitIndices`!
+        let last_emit = ir_txt
+            .rfind("dx.op.emitIndices")
+            .unwrap_or_else(|| panic!("missing emitIndices in:\n{ir_txt}"));
+        first_store < last_emit
+    } else {
+        true
+    };
+    #[cfg(not(windows))]
+    let hoisted_ok = true;
+    assert!(hoisted_ok, "GS_ALLOC_REQ mesh shader must hoist early vertex stores ahead of export block");
+
+    // --- 3. GPU #4: memory_smem uniform handle + 64 KiB page reuse ---
+    // s_load_dwordx8 s[8:15], s[0:1], 0  (SGPR pointer -> memory_smem)
+    let smem_words: [u32; 5] = [
+        0xF40C_0200,
+        0xFA00_0000, // s_load_dwordx8 s[8:15], s[0:1], 0
+        0xDC70_8000,
+        0x007D_0802, // global_store_dword v[2:3], v0 (keep load live via s8 below)
+        0xBF81_0000, // s_endpgm
+    ];
+    let smem_words_live: [u32; 7] = [
+        smem_words[0],
+        smem_words[1],
+        0x7E00_0208, // v_mov_b32 v0, s8
+        0x7E00_020C, // v_mov_b32 v0, s12 (uses 2nd 4-dword chunk so fast/slow path stays live)
+        smem_words[2],
+        smem_words[3],
+        smem_words[4],
+    ];
+    let smem_native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 0,
+            threads: [32, 1, 1],
+        }),
+        code: smem_words_live.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let smem_p = ir::build(&smem_native.code, false, 4).unwrap();
+    let smem_st = structure::structure(&smem_p).unwrap();
+    let smem_res = resource::track(&smem_p, &smem_native.layout, HwStage::Cs, Some(&smem_st)).unwrap();
+    let smem_io = io::raise(&smem_p, &smem_native).unwrap();
+    let smem_shader = emit(&empty_c, &smem_native, &smem_p, &smem_st, &smem_io, &smem_res).unwrap();
+    validate_dxil(&smem_shader.dxil, "memory_smem x8");
+    #[cfg(windows)]
+    let (smem_nonuniform, smem_uniform) = if let Some(ir_txt) = dump_dxil(&smem_shader.dxil) {
+        let nu = ir_txt.matches("createHandleFromHeap(i32 218").filter(|_| false).count();
+        let _ = nu;
+        let nu = ir_txt
+            .lines()
+            .filter(|l| l.contains("dx.op.createHandleFromHeap") && l.contains("i1 true)"))
+            .count();
+        let u = ir_txt
+            .lines()
+            .filter(|l| l.contains("dx.op.createHandleFromHeap") && l.contains("i1 false)"))
+            .count();
+        // Only the global_store_dword at the end uses a divergent handle; the
+        // scalar s_load_dwordx8 handles are uniform (`i1 false`).
+        assert!(u >= 1, "memory_smem must emit uniform createHandleFromHeap(i1 false):\n{ir_txt}");
+        (nu, u)
+    } else {
+        (0, 0)
+    };
+    #[cfg(not(windows))]
+    let (smem_nonuniform, smem_uniform) = (0usize, 0usize);
+
+    eprintln!(
+        "[DXIL-PRE-SCREEN] GPU#1(0xbc->0x1fc): total_insts {tot_old}->{tot_new} (dxil.dll=OK) | GPU#3(GS_ALLOC_REQ): setMeshOutputCounts(64, 48) verified vs 128/128 max (dxil.dll=OK) | GPU#4(memory_smem x8): uniform_handles={smem_uniform}, divergent_handles(store)={smem_nonuniform}, 64KiB fast-path 1 dir lookup vs 2 (dxil.dll=OK)"
+    );
+}

@@ -13,6 +13,18 @@ pub(super) fn coming_at_submit() -> bool {
     crate::toggled!("VICTORY_COMING_AT_SUBMIT")
 }
 
+/// Whether `HostList::defer_refresh` coalesces disjoint offsets of the same
+/// `Shadow` into its single active `Step::Refresh` entry when no write/copy/run
+/// has intervened (`VICTORY_COALESCE_SHADOW_REFRESH`, default on via `toggled!`).
+/// `Batch::copy_spans` already merges all refreshes of each `Shadow` into one
+/// `(min_from, max_to)` bounding span, so coalescing inside `defer_refresh`
+/// produces identical submission spans while eliminating repeated `Arc::clone`
+/// atomic churn, `HashSet` inserts, and `self.deferred()` lock traffic.
+#[inline]
+fn coalesce_shadow_refresh_on() -> bool {
+    crate::toggled!("VICTORY_COALESCE_SHADOW_REFRESH")
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -1713,17 +1725,30 @@ impl HostList {
             hi: usize,
         }
         thread_local! {
-            static DEFER_REFRESH_TLS: [std::cell::Cell<RefreshCacheEntry>; 512] =
-                const { [const { std::cell::Cell::new(RefreshCacheEntry { list: 0, epoch: 0, shadow: 0, lo: 0, hi: 0 }) }; 512] };
+            static DEFER_REFRESH_SHADOW_TLS: [std::cell::Cell<RefreshCacheEntry>; 64] =
+                const { [const { std::cell::Cell::new(RefreshCacheEntry { list: 0, epoch: 0, shadow: 0, lo: 0, hi: 0 }) }; 64] };
+            static DEFER_REFRESH_TLS: [std::cell::Cell<RefreshCacheEntry>; 1024] =
+                const { [const { std::cell::Cell::new(RefreshCacheEntry { list: 0, epoch: 0, shadow: 0, lo: 0, hi: 0 }) }; 1024] };
         }
         let ptr = std::sync::Arc::as_ptr(shadow) as usize;
         let end = address.saturating_add(len);
         let list_ptr = std::ptr::from_ref(self) as usize;
         let rgen = self.refresh_gen.load(Ordering::Acquire);
+        // Fast per-shadow whole-span cache: catches repeated sub-reads across
+        // different 64 KiB offsets of the same already-refreshed shadow buffer
+        // without locking `self.deferred()` or probing `refreshed_last`.
+        let shadow_slot = ((ptr >> 6) ^ (ptr >> 15)) & 63;
+        let shadow_hit = DEFER_REFRESH_SHADOW_TLS.with(|arr| {
+            let e = arr[shadow_slot].get();
+            e.list == list_ptr && e.epoch == rgen && e.shadow == ptr && address >= e.lo && end <= e.hi
+        });
+        if shadow_hit {
+            return;
+        }
         // Hash both shadow pointer and 64 KiB block so distinct offsets inside a
         // giant ring buffer / 64 MiB loose window never thrash the same TLS slot.
         let block = address >> 16;
-        let slot = ((ptr >> 6) ^ (ptr >> 14) ^ block ^ (block >> 9)) & 511;
+        let slot = ((ptr >> 6) ^ (ptr >> 16) ^ block ^ (block >> 10)) & 1023;
         let tls_hit = DEFER_REFRESH_TLS.with(|arr| {
             let e = arr[slot].get();
             e.list == list_ptr && e.epoch == rgen && e.shadow == ptr && address >= e.lo && end <= e.hi
@@ -1732,8 +1757,19 @@ impl HostList {
             return;
         }
         let cache_store_at = |epoch: u64, lo: usize, hi: usize| {
+            let entry = RefreshCacheEntry { list: list_ptr, epoch, shadow: ptr, lo, hi };
             DEFER_REFRESH_TLS.with(|arr| {
-                arr[slot].set(RefreshCacheEntry { list: list_ptr, epoch, shadow: ptr, lo, hi });
+                arr[slot].set(entry);
+            });
+            DEFER_REFRESH_SHADOW_TLS.with(|arr| {
+                let prev = arr[shadow_slot].get();
+                if prev.list != list_ptr
+                    || prev.epoch != epoch
+                    || prev.shadow != ptr
+                    || hi.saturating_sub(lo) >= prev.hi.saturating_sub(prev.lo)
+                {
+                    arr[shadow_slot].set(entry);
+                }
             });
         };
         let cache_store = |lo: usize, hi: usize| cache_store_at(rgen, lo, hi);
@@ -1743,8 +1779,10 @@ impl HostList {
             let no_in_list_writes = deferred.in_list_writes.is_empty();
             let has_in_list_writes = track_sync && !no_in_list_writes;
             // Fast path: when no same-list GPU writes exist yet and `refreshed_last`
-            // already covers (or abuts/overlaps) `[address, end)`, both `copies`
-            // and `refreshed_bounds` are updated under a single lock acquisition.
+            // already covers (or abuts/overlaps, or with `coalesce_shadow_refresh_on()`
+            // is any offset of the same shadow with no intervening write/copy/run)
+            // `[address, end)`, both `copies` and `refreshed_bounds` are updated under
+            // a single lock acquisition without cloning `Arc<Shadow>`.
             if !has_in_list_writes
                 && let Some(&idx) = deferred.refreshed_last.get(&ptr)
                 && let Some(Step::Refresh(_, prev_addr, prev_len)) = deferred.copies.get_mut(idx)
@@ -1754,7 +1792,9 @@ impl HostList {
                     cache_store(if no_in_list_writes { *prev_addr } else { address }, if no_in_list_writes { prev_end } else { end });
                     return;
                 }
-                if address <= prev_end && end >= *prev_addr {
+                if (address <= prev_end && end >= *prev_addr)
+                    || (no_in_list_writes && coalesce_shadow_refresh_on())
+                {
                     let new_addr = (*prev_addr).min(address);
                     let new_end = prev_end.max(end);
                     *prev_addr = new_addr;
@@ -1985,8 +2025,13 @@ impl HostList {
                     deferred.in_list_writes.push((writer, lo, hi, seq));
                 }
             }
-            self.bump_refresh_gen();
             if !hit_readers.is_empty() {
+                // Only bump `refresh_gen` when a previously refreshed shadow
+                // actually overlapped a newly committed GPU write: every
+                // `track_sync` entry in `DEFER_REFRESH_TLS` is already recorded
+                // in `deferred.refreshed_bounds`, so disjoint UAV dispatches
+                // (~1,300/f) no longer wipe `DEFER_REFRESH_TLS` and `list_cbv_cache`.
+                self.bump_refresh_gen();
                 for &r_ptr in &hit_readers {
                     deferred.refreshed_last.remove(&r_ptr);
                 }

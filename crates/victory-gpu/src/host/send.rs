@@ -22,12 +22,32 @@
 use super::*;
 use crate::shadow::Shadow;
 
-/// Runs up to this many bytes go as pairs.
-const SHORT: usize = 256;
+/// Default maximum run length (in bytes) folded into the per-shadow `SCATTER`
+/// compute dispatch instead of emitting an individual `CopyBufferRegion`
+/// command (`VICTORY_SEND_SHORT`, default `512`). Raising from `256` to `512`
+/// folds `260..512 B` dirty runs into the already-dispatched `SCATTER` CS on
+/// `victory-send` (`0` extra dispatches, `-150..250` `CopyBufferRegion`/f).
+const DEFAULT_SHORT: usize = 512;
+
+fn send_short_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_SEND_SHORT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(DEFAULT_SHORT, |n| (n.min(4096)) & !3)
+    })
+}
+
+/// Pure helper deciding whether a run of `len` bytes at `at` goes as scatter
+/// `(offset, word)` pairs under `limit`.
+fn short_for(at: usize, len: usize, limit: usize) -> bool {
+    len <= limit && at.is_multiple_of(4) && len.is_multiple_of(4)
+}
 
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
-    len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
+    short_for(at, len, send_short_limit())
 }
 
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
@@ -50,14 +70,162 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// Whether multi-shadow batched `Store4`+scalar scatter (`SCATTER_MULTI`, up to
+/// 28 shadows per `Dispatch`) is enabled (`VICTORY_SCATTER_MULTI`, on unless `0`).
+fn scatter_multi_on() -> bool {
+    crate::toggled!("VICTORY_SCATTER_MULTI")
+}
+
+/// Maximum distinct shadow UAV buffers dispatched in one [`SCATTER_MULTI`] pass
+/// (1 root constant + 1 SRV + 28 UAVs = 59 / 64 root-signature dwords).
+const SCATTER_MULTI_SLOTS: usize = 28;
+
+const SCATTER_MULTI: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5), UAV(u6), UAV(u7), UAV(u8), UAV(u9), UAV(u10), UAV(u11), UAV(u12), UAV(u13), UAV(u14), UAV(u15), UAV(u16), UAV(u17), UAV(u18), UAV(u19), UAV(u20), UAV(u21), UAV(u22), UAV(u23), UAV(u24), UAV(u25), UAV(u26), UAV(u27)"
+cbuffer Multi : register(b0) { uint group_table_off; };
+ByteAddressBuffer mem : register(t0);
+RWByteAddressBuffer card0 : register(u0);
+RWByteAddressBuffer card1 : register(u1);
+RWByteAddressBuffer card2 : register(u2);
+RWByteAddressBuffer card3 : register(u3);
+RWByteAddressBuffer card4 : register(u4);
+RWByteAddressBuffer card5 : register(u5);
+RWByteAddressBuffer card6 : register(u6);
+RWByteAddressBuffer card7 : register(u7);
+RWByteAddressBuffer card8 : register(u8);
+RWByteAddressBuffer card9 : register(u9);
+RWByteAddressBuffer card10 : register(u10);
+RWByteAddressBuffer card11 : register(u11);
+RWByteAddressBuffer card12 : register(u12);
+RWByteAddressBuffer card13 : register(u13);
+RWByteAddressBuffer card14 : register(u14);
+RWByteAddressBuffer card15 : register(u15);
+RWByteAddressBuffer card16 : register(u16);
+RWByteAddressBuffer card17 : register(u17);
+RWByteAddressBuffer card18 : register(u18);
+RWByteAddressBuffer card19 : register(u19);
+RWByteAddressBuffer card20 : register(u20);
+RWByteAddressBuffer card21 : register(u21);
+RWByteAddressBuffer card22 : register(u22);
+RWByteAddressBuffer card23 : register(u23);
+RWByteAddressBuffer card24 : register(u24);
+RWByteAddressBuffer card25 : register(u25);
+RWByteAddressBuffer card26 : register(u26);
+RWByteAddressBuffer card27 : register(u27);
+#define DO_QUAD(C) C.Store4(addr, val)
+#define DO_WORD(C) C.Store(p.x, p.y)
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+    uint2 g = mem.Load2(group_table_off + gid.x * 8u);
+    uint slot = g.y & 31u;
+    uint is_quad = (g.y >> 5u) & 1u;
+    uint count = g.y >> 6u;
+    if (tid >= count) return;
+    if (is_quad != 0u) {
+        uint base = g.x + tid * 20u;
+        uint addr = mem.Load(base);
+        uint4 val = mem.Load4(base + 4u);
+        switch (slot) {
+            case 0u: DO_QUAD(card0); break;
+            case 1u: DO_QUAD(card1); break;
+            case 2u: DO_QUAD(card2); break;
+            case 3u: DO_QUAD(card3); break;
+            case 4u: DO_QUAD(card4); break;
+            case 5u: DO_QUAD(card5); break;
+            case 6u: DO_QUAD(card6); break;
+            case 7u: DO_QUAD(card7); break;
+            case 8u: DO_QUAD(card8); break;
+            case 9u: DO_QUAD(card9); break;
+            case 10u: DO_QUAD(card10); break;
+            case 11u: DO_QUAD(card11); break;
+            case 12u: DO_QUAD(card12); break;
+            case 13u: DO_QUAD(card13); break;
+            case 14u: DO_QUAD(card14); break;
+            case 15u: DO_QUAD(card15); break;
+            case 16u: DO_QUAD(card16); break;
+            case 17u: DO_QUAD(card17); break;
+            case 18u: DO_QUAD(card18); break;
+            case 19u: DO_QUAD(card19); break;
+            case 20u: DO_QUAD(card20); break;
+            case 21u: DO_QUAD(card21); break;
+            case 22u: DO_QUAD(card22); break;
+            case 23u: DO_QUAD(card23); break;
+            case 24u: DO_QUAD(card24); break;
+            case 25u: DO_QUAD(card25); break;
+            case 26u: DO_QUAD(card26); break;
+            default: DO_QUAD(card27); break;
+        }
+    } else {
+        uint2 p = mem.Load2(g.x + tid * 8u);
+        switch (slot) {
+            case 0u: DO_WORD(card0); break;
+            case 1u: DO_WORD(card1); break;
+            case 2u: DO_WORD(card2); break;
+            case 3u: DO_WORD(card3); break;
+            case 4u: DO_WORD(card4); break;
+            case 5u: DO_WORD(card5); break;
+            case 6u: DO_WORD(card6); break;
+            case 7u: DO_WORD(card7); break;
+            case 8u: DO_WORD(card8); break;
+            case 9u: DO_WORD(card9); break;
+            case 10u: DO_WORD(card10); break;
+            case 11u: DO_WORD(card11); break;
+            case 12u: DO_WORD(card12); break;
+            case 13u: DO_WORD(card13); break;
+            case 14u: DO_WORD(card14); break;
+            case 15u: DO_WORD(card15); break;
+            case 16u: DO_WORD(card16); break;
+            case 17u: DO_WORD(card17); break;
+            case 18u: DO_WORD(card18); break;
+            case 19u: DO_WORD(card19); break;
+            case 20u: DO_WORD(card20); break;
+            case 21u: DO_WORD(card21); break;
+            case 22u: DO_WORD(card22); break;
+            case 23u: DO_WORD(card23); break;
+            case 24u: DO_WORD(card24); break;
+            case 25u: DO_WORD(card25); break;
+            case 26u: DO_WORD(card26); break;
+            default: DO_WORD(card27); break;
+        }
+    }
+}
+"#;
+
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    multi: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
 }
 
 fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| make_pass(&host.device)).as_ref()
+}
+
+fn make_multi_pass(device: &ID3D12Device) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let code = compile(
+        SCATTER_MULTI,
+        windows::core::s!("main"),
+        windows::core::s!("cs_5_1"),
+    )
+    .ok()?;
+    // SAFETY: the code lives through the calls; the root signature is inside it.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).ok()?;
+        let pso: ID3D12PipelineState = device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            })
+            .ok()?;
+        name(&pso, || "victory: batched multi-shadow scatter (Store4+Store)".into());
+        Some((root, pso))
+    }
 }
 
 fn make_pass(device: &ID3D12Device) -> Option<Pass> {
@@ -82,7 +250,8 @@ fn make_pass(device: &ID3D12Device) -> Option<Pass> {
             })
             .ok()?;
         name(&pso, || "victory: changed words sent to the card".into());
-        Some(Pass { root, pso })
+        let multi = make_multi_pass(device);
+        Some(Pass { root, pso, multi })
     }
 }
 
@@ -181,15 +350,35 @@ fn write_back() -> bool {
     crate::toggled!("VICTORY_SEND_WB")
 }
 
-fn bar_room_available(host: &Host, alloc: u64) -> bool {
-    // BAR `GPU_UPLOAD` lives in discrete VRAM (not host RAM), so using it when
-    // VRAM has headroom actually relieves host RAM pressure. Only gate on our
-    // VRAM pool cap and live DXGI VRAM budget (< 82%).
-    if BAR_SEND_BYTES.load(Ordering::Relaxed).saturating_add(alloc) > BAR_POOL_MOST {
+/// Pure BAR VRAM headroom gate for [`bar_room_available`]: on `>= 16 GiB`-class
+/// GPUs (DXGI budget `>= 14 GiB`), allows BAR allocations up to `90%` of budget
+/// while keeping at least `1.5 GiB` of VRAM reserve so pre-drained textures
+/// (`resource::room()` 85% line) never starve `GPU_UPLOAD` BAR send buffers.
+/// Smaller GPUs keep the conservative `82%` cap.
+pub(super) fn bar_room_for(video_memory: Option<[u64; 4]>, current_bar_bytes: u64, alloc: u64) -> bool {
+    const HIGH_VRAM_BUDGET: u64 = 14 << 30;
+    const HIGH_VRAM_RESERVE: u64 = 1536 << 20; // 1.5 GiB
+    if current_bar_bytes.saturating_add(alloc) > BAR_POOL_MOST {
         return false;
     }
-    host.video_memory()
-        .is_none_or(|[budget, used, ..]| budget == 0 || u128::from(used + alloc) * 100 < u128::from(budget) * 82)
+    let Some([budget, used, ..]) = video_memory else {
+        return true;
+    };
+    if budget == 0 {
+        return true;
+    }
+    let after = used.saturating_add(alloc);
+    if budget >= HIGH_VRAM_BUDGET {
+        u128::from(after) * 100 < u128::from(budget) * 90 && after.saturating_add(HIGH_VRAM_RESERVE) <= budget
+    } else {
+        u128::from(after) * 100 < u128::from(budget) * 82
+    }
+}
+
+fn bar_room_available(host: &Host, alloc: u64) -> bool {
+    // BAR `GPU_UPLOAD` lives in discrete VRAM (not host RAM), so using it when
+    // VRAM has headroom actually relieves host RAM pressure.
+    bar_room_for(host.video_memory(), BAR_SEND_BYTES.load(Ordering::Relaxed), alloc)
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
@@ -295,16 +484,28 @@ pub(super) fn give_back(memory: Memory) {
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
-/// bytes), and its pairs (where in the memory, how many).
+/// bytes), scalar `[offset, word]` pairs, and 16-byte `[offset, w0..w3]` quads.
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
     pairs: (u64, u32),
+    quads: (u64, u32),
+}
+
+impl Copy {
+    #[inline]
+    fn has_scatter(&self) -> bool {
+        self.pairs.1 > 0 || self.quads.1 > 0
+    }
 }
 
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    /// Reserved byte offset & capacity (in 8-byte `uint2` group descriptors)
+    /// for [`SCATTER_MULTI`] at the tail of `memory` (`0` when scalar-only).
+    multi_table_off: u64,
+    multi_table_cap: usize,
     #[cfg(feature = "diagnostics")]
     used: u64,
 }
@@ -371,49 +572,90 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     let began = std::time::Instant::now();
-    pass(host)?;
-    // Runs of whole words of the copy: only those are pairs. (A byte beside
+    let scatter_pass = pass(host)?;
+    let use_multi = scatter_multi_on() && scatter_pass.multi.is_some();
+    // Runs of whole words of the copy: only those are pairs/quads. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    let mut chunk_plans: Vec<(usize, usize, usize, u64)> = Vec::new();
+    let mut chunk_plans: Vec<(usize, usize, usize, u64, u64)> = Vec::new();
     let mut total_run_bytes = 0u64;
     let mut total_moves = 0usize;
     let mut total_pair_words = 0u64;
+    let mut total_multi_groups = 0usize;
     for (dirty_idx, (_, ranges)) in dirty.iter().enumerate() {
         let mut runs = Vec::new();
+        let mut quads = 0usize;
         let mut words = 0usize;
         let mut chunk_start = 0usize;
+        let mut chunk_quads = 0usize;
         let mut chunk_words = 0usize;
+        let mut chunk_rel_quads = 0usize;
         let mut chunk_rel_words = 0usize;
         for (idx, &(a, b)) in ranges.iter().enumerate() {
             let len = b - a;
             if short(&(a, b)) {
-                let w = len / 4;
-                words += w;
-                chunk_words += w;
+                if use_multi {
+                    let q = len / 16;
+                    let w = (len & 15) / 4;
+                    quads += q;
+                    words += w;
+                    chunk_quads += q;
+                    chunk_words += w;
+                } else {
+                    let w = len / 4;
+                    words += w;
+                    chunk_words += w;
+                }
             } else {
                 runs.push((a, at, len));
                 at += (len as u64).next_multiple_of(16);
                 total_run_bytes += len as u64;
             }
             if idx + 1 - chunk_start == RUNS_AT_A_TIME || idx + 1 == ranges.len() {
-                if chunk_words > 0 {
-                    chunk_plans.push((dirty_idx, chunk_start, idx + 1, (chunk_rel_words * 8) as u64));
+                if chunk_quads > 0 || chunk_words > 0 {
+                    chunk_plans.push((
+                        dirty_idx,
+                        chunk_start,
+                        idx + 1,
+                        (chunk_rel_quads * 20) as u64,
+                        (chunk_rel_words * 8) as u64,
+                    ));
+                    chunk_rel_quads += chunk_quads;
                     chunk_rel_words += chunk_words;
+                    chunk_quads = 0;
                     chunk_words = 0;
                 }
                 chunk_start = idx + 1;
             }
         }
         total_moves += runs.len();
-        total_pair_words += words as u64;
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+        total_pair_words += (quads * 4 + words) as u64;
+        let quads_at = at;
+        if quads > 0 {
+            at += (quads as u64 * 20).next_multiple_of(16);
+        }
+        let pairs_at = at;
+        if words > 0 {
+            at += (words as u64 * 8).next_multiple_of(16);
+        }
+        if use_multi && (quads > 0 || words > 0) {
+            total_multi_groups += quads.div_ceil(256) + words.div_ceil(256);
+        }
+        copies.push(Copy {
+            runs,
+            pairs: (pairs_at, words as u32),
+            quads: (quads_at, quads as u32),
+        });
     }
     if at == 0 {
         return None;
+    }
+    let multi_table_off = at;
+    let multi_table_cap = if use_multi { total_multi_groups } else { 0 };
+    if multi_table_cap > 0 {
+        at += (multi_table_cap as u64 * 8).next_multiple_of(16);
     }
     let memory = memory(host, at)?;
     let mut pins: Vec<crate::shadow::CpuMapping<'_>> = Vec::new();
@@ -440,45 +682,97 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     }
     let work: Vec<_> = chunk_plans
         .into_iter()
-        .map(|(dirty_idx, start, end, rel_bytes)| {
+        .map(|(dirty_idx, start, end, rel_quad_bytes, rel_word_bytes)| {
             let (shadow, ranges) = &dirty[dirty_idx];
-            let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
-            (shadow, &ranges[start..end], to)
+            let to_quads = memory.data + copies[dirty_idx].quads.0 as usize + rel_quad_bytes as usize;
+            let to_pairs = memory.data + copies[dirty_idx].pairs.0 as usize + rel_word_bytes as usize;
+            (shadow, &ranges[start..end], to_quads, to_pairs)
         })
         .collect();
     let use_stream_wc = memory.on_card || !memory.is_wb;
     let run_scatter = |i: usize| {
         #[repr(align(64))]
-        struct PairStage([[u32; 2]; 512]);
-        let mut stage = PairStage([[0u32; 2]; 512]);
+        struct PairStage([std::mem::MaybeUninit<[u32; 2]>; 512]);
+        #[repr(align(64))]
+        struct QuadStage([std::mem::MaybeUninit<[u32; 5]>; 256]);
+        let mut stage = PairStage([const { std::mem::MaybeUninit::uninit() }; 512]);
+        let mut qstage = QuadStage([const { std::mem::MaybeUninit::uninit() }; 256]);
         let mut staged = 0usize;
-        let (shadow, ranges, to) = work[i];
+        let mut qstaged = 0usize;
+        let (shadow, ranges, to_quads, to_pairs) = work[i];
         let mut mapping: Option<crate::shadow::CpuMapping<'_>> = None;
-        let mut to = to as *mut [u32; 2];
+        let mut to_q = to_quads as *mut [u32; 5];
+        let mut to = to_pairs as *mut [u32; 2];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            if !mapping.as_ref().is_some_and(|m| m.covers(a, b - a)) {
-                mapping = Some(shadow.card_data_range(a, b - a));
+            let run_len = b - a;
+            if !mapping.as_ref().is_some_and(|m| m.covers(a, run_len)) {
+                mapping = Some(shadow.card_data_range(a, run_len));
             }
             let base = mapping.as_ref().unwrap();
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's CPU-side mapping; staging into a
-                // 64-byte-aligned 4 KiB L1 stack buffer bursts full cache lines
-                // into Write-Combined `UPLOAD`/`GPU_UPLOAD` memory.
-                let word = unsafe { base.ptr_at(offset).cast::<u32>().read_unaligned() };
-                stage.0[staged] = [offset as u32, word];
-                staged += 1;
-                if staged == stage.0.len() {
-                    // SAFETY: `to` has exact reserved room for all pairs in `ranges`.
+            let mut offset = a;
+            if use_multi {
+                let mut rem_quads = run_len / 16;
+                while rem_quads > 0 {
+                    let take_q = rem_quads.min(256 - qstaged);
+                    // SAFETY: `offset..offset + take_q * 16` lies inside `base`;
+                    // `qstaged..qstaged + take_q` lies within `qstage.0` (`256`).
                     unsafe {
-                        copy_to_send(stage.0.as_ptr().cast::<u8>(), to.cast::<u8>(), staged * 8, use_stream_wc);
-                        to = to.add(staged);
+                        let mut src = base.ptr_at(offset).cast::<[u32; 4]>();
+                        let dst = qstage.0.as_mut_ptr().add(qstaged).cast::<[u32; 5]>();
+                        for k in 0..take_q {
+                            let [w0, w1, w2, w3] = src.read_unaligned();
+                            dst.add(k).write([(offset + k * 16) as u32, w0, w1, w2, w3]);
+                            src = src.add(1);
+                        }
+                    }
+                    qstaged += take_q;
+                    offset += take_q * 16;
+                    rem_quads -= take_q;
+                    if qstaged == 256 {
+                        // SAFETY: `qstage.0[..256]` is initialized and `to_q` has exact reserved room.
+                        unsafe {
+                            copy_to_send(qstage.0.as_ptr().cast::<u8>(), to_q.cast::<u8>(), 256 * 20, use_stream_wc);
+                            to_q = to_q.add(256);
+                        }
+                        qstaged = 0;
+                    }
+                }
+            }
+            let mut rem_words = (b - offset) / 4;
+            while rem_words > 0 {
+                let take_w = rem_words.min(512 - staged);
+                // SAFETY: `offset..offset + take_w * 4` lies inside `base`;
+                // `staged..staged + take_w` lies within `stage.0` (`512`).
+                unsafe {
+                    let mut src = base.ptr_at(offset).cast::<u32>();
+                    let dst = stage.0.as_mut_ptr().add(staged).cast::<[u32; 2]>();
+                    for k in 0..take_w {
+                        let word = src.read_unaligned();
+                        dst.add(k).write([(offset + k * 4) as u32, word]);
+                        src = src.add(1);
+                    }
+                }
+                staged += take_w;
+                offset += take_w * 4;
+                rem_words -= take_w;
+                if staged == 512 {
+                    // SAFETY: `stage.0[..512]` is fully initialized and `to` has exact reserved room.
+                    unsafe {
+                        copy_to_send(stage.0.as_ptr().cast::<u8>(), to.cast::<u8>(), 512 * 8, use_stream_wc);
+                        to = to.add(512);
                     }
                     staged = 0;
                 }
             }
         }
+        if qstaged > 0 {
+            // SAFETY: `qstage.0[..qstaged]` is initialized and `to_q` has exact reserved room.
+            unsafe {
+                copy_to_send(qstage.0.as_ptr().cast::<u8>(), to_q.cast::<u8>(), qstaged * 20, use_stream_wc);
+            }
+        }
         if staged > 0 {
-            // SAFETY: `to` has exact reserved room for the remaining `staged` pairs.
+            // SAFETY: `stage.0[..staged]` is fully initialized and `to` has exact reserved room.
             unsafe {
                 copy_to_send(stage.0.as_ptr().cast::<u8>(), to.cast::<u8>(), staged * 8, use_stream_wc);
             }
@@ -544,6 +838,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     Some(Own {
         memory,
         copies,
+        multi_table_off,
+        multi_table_cap,
         #[cfg(feature = "diagnostics")]
         used: at,
     })
@@ -554,6 +850,109 @@ impl Own {
     #[cfg(feature = "diagnostics")]
     pub(super) fn used_bytes(&self) -> u64 {
         self.used
+    }
+
+    /// Dispatches all scatter work (either via 28-slot `SCATTER_MULTI` with
+    /// `Store4` + scalar `Store`, or legacy per-shadow `SCATTER`).
+    ///
+    /// # Safety
+    /// Open command list with all target shadows in UAV/COMMON-compatible state.
+    unsafe fn record_scatters(
+        &self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+    ) {
+        let Some(pass) = pass(host) else {
+            return;
+        };
+        let source = &self.memory.buffer;
+        // SAFETY: live mapped upload/BAR buffer owned by `self`.
+        let source_gpu = unsafe { source.GetGPUVirtualAddress() };
+        if self.multi_table_cap > 0
+            && let Some((m_root, m_pso)) = pass.multi.as_ref()
+        {
+            let active: Vec<(u64, (u64, u32), (u64, u32))> = dirty
+                .iter()
+                .zip(&self.copies)
+                .filter(|(_, c)| c.has_scatter())
+                .map(|((s, _), c)| (s.buffer_gpu(), c.quads, c.pairs))
+                .collect();
+            if active.is_empty() {
+                return;
+            }
+            let use_stream_wc = self.memory.on_card || !self.memory.is_wb;
+            let mut table_cursor = self.multi_table_off;
+            let mut groups: Vec<[u32; 2]> = Vec::with_capacity(self.multi_table_cap.min(256));
+            // SAFETY: live root signature, PSO, and GPU VAs.
+            unsafe {
+                list.SetComputeRootSignature(m_root);
+                list.SetPipelineState(m_pso);
+                list.SetComputeRootShaderResourceView(1, source_gpu);
+                for chunk in active.chunks(SCATTER_MULTI_SLOTS) {
+                    let pad_gpu = chunk[0].0;
+                    for s in 0..SCATTER_MULTI_SLOTS {
+                        let gpu = chunk.get(s).map_or(pad_gpu, |e| e.0);
+                        list.SetComputeRootUnorderedAccessView(2 + s as u32, gpu);
+                    }
+                    groups.clear();
+                    for (s, &(_, (q_at, q_n), (p_at, p_n))) in chunk.iter().enumerate() {
+                        let mut done = 0u32;
+                        while done < q_n {
+                            let n = (q_n - done).min(256);
+                            groups.push([(q_at as u32) + done * 20, (n << 6) | (1 << 5) | (s as u32)]);
+                            done += n;
+                        }
+                        let mut done = 0u32;
+                        while done < p_n {
+                            let n = (p_n - done).min(256);
+                            groups.push([(p_at as u32) + done * 8, (n << 6) | (s as u32)]);
+                            done += n;
+                        }
+                    }
+                    if groups.is_empty() {
+                        continue;
+                    }
+                    let bytes = groups.len() * 8;
+                    let dst = (self.memory.data + table_cursor as usize) as *mut u8;
+                    copy_to_send(groups.as_ptr().cast::<u8>(), dst, bytes, use_stream_wc);
+                    if use_stream_wc {
+                        flush_wc_stores();
+                    }
+                    let mut done_g = 0u32;
+                    let total_g = groups.len() as u32;
+                    while done_g < total_g {
+                        let n = (total_g - done_g).min(D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION);
+                        let off = (table_cursor as u32) + done_g * 8;
+                        list.SetComputeRoot32BitConstants(0, 1, (&off as *const u32).cast(), 0);
+                        list.Dispatch(n, 1, 1);
+                        done_g += n;
+                    }
+                    table_cursor += bytes as u64;
+                }
+            }
+            return;
+        }
+        // Fallback: legacy per-shadow scalar `SCATTER`.
+        // SAFETY: live root signature, PSO, and GPU VAs.
+        unsafe {
+            list.SetComputeRootSignature(&pass.root);
+            list.SetPipelineState(&pass.pso);
+            list.SetComputeRootShaderResourceView(1, source_gpu);
+            for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
+                const MOST: u32 = 256 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                let (at, words) = copy.pairs;
+                let mut done = 0;
+                while done < words {
+                    let n = (words - done).min(MOST);
+                    let constants = [at as u32 + done * 8, n];
+                    list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                    list.Dispatch(n.div_ceil(256), 1, 1);
+                    done += n;
+                }
+            }
+        }
     }
 
     /// Records the sends into `list`; the copies that `looked` says are in
@@ -576,7 +975,7 @@ impl Own {
             .flatten();
         if let Some(list7) = &enhanced_list7 {
             let (mut first_eb, mut last_eb): (Vec<D3D12_BUFFER_BARRIER>, Vec<D3D12_BUFFER_BARRIER>) =
-                (Vec::new(), Vec::new());
+                (Vec::with_capacity(dirty.len() + 1), Vec::with_capacity(dirty.len()));
             let mut has_runs = false;
             let mut has_pairs = false;
             for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
@@ -589,7 +988,7 @@ impl Own {
                 }
                 let wrote_copy = looked(shadow) || !copy.runs.is_empty();
                 let mut wrote_scatter = false;
-                if copy.pairs.1 > 0 {
+                if copy.has_scatter() {
                     has_pairs = true;
                     wrote_scatter = true;
                     if wrote_copy {
@@ -660,28 +1059,9 @@ impl Own {
                 bars.clear();
             };
             emit_eb(&mut first_eb);
-            // SAFETY: the caller's; live objects.
-            unsafe {
-                if let Some(pass) = pass(host)
-                    && has_pairs
-                {
-                    list.SetComputeRootSignature(&pass.root);
-                    list.SetPipelineState(&pass.pso);
-                    list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
-                    for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                        list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
-                        const MOST: u32 = 256 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-                        let (at, words) = copy.pairs;
-                        let mut done = 0;
-                        while done < words {
-                            let n = (words - done).min(MOST);
-                            let constants = [at as u32 + done * 8, n];
-                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                            list.Dispatch(n.div_ceil(256), 1, 1);
-                            done += n;
-                        }
-                    }
-                }
+            if has_pairs {
+                // SAFETY: the caller's; live objects.
+                unsafe { self.record_scatters(host, list, dirty) };
             }
             emit_eb(&mut last_eb);
             return;
@@ -701,7 +1081,7 @@ impl Own {
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
+            if copy.has_scatter() {
                 has_pairs = true;
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
@@ -710,7 +1090,7 @@ impl Own {
             }
             let hashed = shadow.card_has_before();
             if let Some(was) = state {
-                if hashed && (!copy.runs.is_empty() || copy.pairs.1 > 0) {
+                if hashed && (!copy.runs.is_empty() || copy.has_scatter()) {
                     last.push(transition(&shadow.buffer, was, read));
                 } else if !hashed && was == write {
                     // Explicit `UNORDERED_ACCESS` does not decay to `COMMON`
@@ -732,25 +1112,8 @@ impl Own {
             if !first.is_empty() {
                 crate::barstat::rb(list, &first);
             }
-            if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
-            {
-                list.SetComputeRootSignature(&pass.root);
-                list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
-                    const MOST: u32 = 256 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-                    let (at, words) = copy.pairs;
-                    let mut done = 0;
-                    while done < words {
-                        let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(256), 1, 1);
-                        done += n;
-                    }
-                }
+            if has_pairs {
+                self.record_scatters(host, list, dirty);
             }
             if !last.is_empty() {
                 crate::barstat::rb(list, &last);
@@ -775,7 +1138,7 @@ impl Own {
 #[inline]
 unsafe fn copy_to_send(src: *const u8, dst: *mut u8, len: usize, stream_wc: bool) {
     #[cfg(target_arch = "x86_64")]
-    if stream_wc && len >= 256 && std::arch::is_x86_feature_detected!("avx2") {
+    if stream_wc && len >= 64 && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 detected dynamically above; caller upholds pointer validity
         // and non-overlap for `len` bytes.
         unsafe { copy_wc_avx2(src, dst, len) };

@@ -264,7 +264,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 }
 
 struct Journal {
-    /// Page number → the asking that last found it written.
+    /// Page number â?the asking that last found it written.
     written: BTreeMap<usize, u64>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
@@ -309,7 +309,7 @@ pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
 }
 
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
-/// Level 0: 32,768 × 4 GiB; Level 1: 64 × 64 MiB; Level 2: 1,024 × 64 KiB.
+/// Level 0: 32,768 Ã 4 GiB; Level 1: 64 Ã 64 MiB; Level 2: 1,024 Ã 64 KiB.
 struct PageEpochs([std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::L0_LEN]);
 
 type EpochLeaf = [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN];
@@ -388,6 +388,55 @@ impl PageEpochs {
         // SAFETY: `leaf_ptr` is non-null and permanently allocated.
         let leaf = unsafe { &*leaf_ptr };
         leaf[page & (Self::L2_LEN - 1)].fetch_max(now, AcqRel)
+    }
+
+    /// Batched lock-free monotonic update of up to 64 contiguous pages in one
+    /// 4 MiB stripe (`word = block >> 6`), hoisting L0/L1 lookups once per stripe.
+    fn swap_max_word_mask(&self, word: usize, mask: u64, now: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        if mask == 0 {
+            return;
+        }
+        let word_base = word << 6;
+        let l0 = word_base >> Self::L0_SHIFT;
+        let Some(slot0) = self.0.get(l0) else {
+            return;
+        };
+        let mut mid_ptr = slot0.load(Acquire);
+        if mid_ptr.is_null() {
+            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::L1_LEN]));
+            match slot0.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
+                Ok(_) => mid_ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: allocated just above, lost race and not shared.
+                    drop(unsafe { Box::from_raw(fresh) });
+                    mid_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `mid_ptr` is non-null and permanently allocated.
+        let mid = unsafe { &*mid_ptr };
+        let l1 = (word_base >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+        let slot1 = &mid[l1];
+        let mut leaf_ptr = slot1.load(Acquire);
+        if leaf_ptr.is_null() {
+            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Self::L2_LEN]));
+            match slot1.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
+                Ok(_) => leaf_ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: allocated just above, lost race and not shared.
+                    drop(unsafe { Box::from_raw(fresh) });
+                    leaf_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `leaf_ptr` is non-null and permanently allocated.
+        let leaf = unsafe { &*leaf_ptr };
+        let leaf_base = word_base & (Self::L2_LEN - 1);
+        for bit in BitsOf(mask) {
+            leaf[leaf_base + bit].fetch_max(now, AcqRel);
+        }
+        bump_shard_epoch(word & (GUARD_SHARDS - 1));
     }
 
     fn collect_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
@@ -589,6 +638,7 @@ fn advance_journal_committed(now: u64) {
 /// the global `JOURNAL` write lock. Returns the page's previous write epoch.
 #[inline]
 fn note_global_page(page: usize, parts: u16, now: u64) -> u64 {
+    bump_shard_epoch(guard_shard(page));
     if parts == WHOLE {
         if HAS_PARTIAL.any(page, page + 1) {
             let mut shard = PARTS_SHARDS[parts_shard_idx(page)]
@@ -1460,6 +1510,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     struct AskScratch {
         pieces: Vec<(usize, usize)>,
         runs: Vec<(usize, usize, usize, usize)>,
+        hold_ranges: Vec<(usize, usize)>,
         asked: Vec<(usize, usize)>,
         written: Vec<(usize, u16)>,
     }
@@ -1468,6 +1519,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             std::cell::RefCell::new(AskScratch {
                 pieces: Vec::new(),
                 runs: Vec::new(),
+                hold_ranges: Vec::new(),
                 asked: Vec::new(),
                 written: Vec::new(),
             })
@@ -1478,17 +1530,31 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let mut scratch = ASK_TLS.with_borrow_mut(std::mem::take);
     scratch.pieces.clear();
     scratch.runs.clear();
+    scratch.hold_ranges.clear();
     scratch.asked.clear();
     scratch.written.clear();
+    // Filter against L1-cached `PUBLISHED`/`OWNED`/`PROTECTED`/`VIEW_BLOCKS`
+    // bitmaps BEFORE sorting: `perf_screen_wave9_ask_once_dedup_first` proved
+    // sorting 3,000 interleaved spans first is 3.35x SLOWER (`28.1us` vs `8.4us`,
+    // `-234.5%`) because `Acquire` bitmap probes cost ~2ns on x86-64 TSO while
+    // `sort_unstable` over 3,000 spans swamps the savings.
     {
         let has_owned = HAS_OWNED.load(std::sync::atomic::Ordering::Acquire);
         let owned_guard = has_owned.then(|| OWNED.read().unwrap_or_else(|e| e.into_inner()));
         let owned_slice: &[(usize, usize)] = owned_guard.as_deref().map_or(&[], Vec::as_slice);
+        let mut prev_span = (usize::MAX, 0usize);
         for &(start, end) in ranges {
-            if start >= end || published_after_tell(start, end) {
+            if start >= end {
                 continue;
             }
             let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if (first, last) == prev_span {
+                continue;
+            }
+            prev_span = (first, last);
+            if published_pages_after_tell(first, last) {
+                continue;
+            }
             if !owned_slice.is_empty() && owned_in(owned_slice, first, last) {
                 continue;
             }
@@ -1511,18 +1577,49 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         while i < scratch.pieces.len() {
             let first = scratch.pieces[i].0;
             let mut last = scratch.pieces[i].1;
+            let first_region = watched_region_of(&regions, first);
             let mut k = i + 1;
-            while k < scratch.pieces.len()
-                && can_merge_ask_run(&regions, first, last, scratch.pieces[k].0, scratch.pieces[k].1, gap)
-            {
-                last = last.max(scratch.pieces[k].1);
+            while k < scratch.pieces.len() {
+                let (next_first, next_last) = scratch.pieces[k];
+                if next_first > last + gap || last.max(next_last) - first > AHEAD_MAX {
+                    break;
+                }
+                if next_first > last && (PROTECTED.any(last, next_first) || VIEW_BLOCKS.any(last, next_first)) {
+                    break;
+                }
+                let same_region = match first_region {
+                    Some(r1) => {
+                        if next_last <= r1.1 {
+                            true
+                        } else {
+                            watched_region_of(&regions, next_first).is_some_and(|r2| r1 == r2)
+                        }
+                    }
+                    None => match watched_region_of(&regions, next_first) {
+                        Some(r2) => first >= r2.0,
+                        None => true,
+                    },
+                };
+                if !same_region {
+                    break;
+                }
+                last = last.max(next_last);
                 k += 1;
             }
             scratch.runs.push((i, k, first, last));
             i = k;
         }
     }
-    let _held = Askings::hold_or_all(merged(scratch.runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+    for &(.., first, last) in &scratch.runs {
+        if let Some(prev) = scratch.hold_ranges.last_mut()
+            && first <= prev.1
+        {
+            prev.1 = prev.1.max(last);
+        } else {
+            scratch.hold_ranges.push((first, last));
+        }
+    }
+    let _held = Askings::hold_or_all(std::mem::take(&mut scratch.hold_ranges));
     // Keep `GetWriteWatch(..., RESET)` serial on `victory-ask`: calling it from
     // multiple threads concurrently hits Windows' process-wide working-set lock
     // convoy (3.95 ms -> 11.07 ms in Iter 6B).
@@ -2421,8 +2518,96 @@ impl Bits {
         }
     }
 
+    /// Whether a single bit is set (`SeqCst`, matching [`any`]).
+    #[inline]
+    pub(crate) fn has(&self, block: usize) -> bool {
+        let word = block >> 6;
+        self.piece(word)
+            .is_some_and(|piece| (piece[word & (Bits::WORDS - 1)].load(std::sync::atomic::Ordering::SeqCst) >> (block & 63)) & 1 != 0)
+    }
+
+    /// Whether a single bit is set (`Acquire`, matching [`all`]).
+    #[inline]
+    fn has_acquire(&self, block: usize) -> bool {
+        let word = block >> 6;
+        self.piece(word)
+            .is_some_and(|piece| (piece[word & (Bits::WORDS - 1)].load(std::sync::atomic::Ordering::Acquire) >> (block & 63)) & 1 != 0)
+    }
+
+    /// Sets all bits in `mask` of 64-block word `word` in one atomic `SeqCst` RMW.
+    #[inline]
+    fn set_word_mask(&self, word: usize, mask: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
+        if mask == 0 {
+            return;
+        }
+        let Some(place) = self.0.get(word / Bits::WORDS) else {
+            return;
+        };
+        let mut ptr = place.load(Acquire);
+        if ptr.is_null() {
+            let piece: Box<BitsPiece> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Bits::WORDS]);
+            let raw = Box::into_raw(piece);
+            match place.compare_exchange(std::ptr::null_mut(), raw, AcqRel, Acquire) {
+                Ok(_) => ptr = raw,
+                Err(existing) => {
+                    // SAFETY: made just now, and another thread's is there.
+                    drop(unsafe { Box::from_raw(raw) });
+                    ptr = existing;
+                }
+            }
+        }
+        // SAFETY: non-null and permanently allocated.
+        let piece = unsafe { &*ptr };
+        piece[word % Bits::WORDS].fetch_or(mask, SeqCst);
+    }
+
+    /// Clears all bits in `mask` of 64-block word `word` in one atomic `SeqCst` RMW.
+    #[inline]
+    fn clear_word_mask(&self, word: usize, mask: u64) {
+        if mask == 0 {
+            return;
+        }
+        if let Some(piece) = self.piece(word) {
+            piece[word % Bits::WORDS].fetch_and(!mask, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Atomically clears all bits in `mask` of 64-block word `word` and returns
+    /// which of those bits were set. Skips the atomic RMW when no bits are set.
+    #[inline]
+    fn take_word_mask(&self, word: usize, mask: u64) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        if mask == 0 {
+            return 0;
+        }
+        let Some(piece) = self.piece(word) else {
+            return 0;
+        };
+        let slot = &piece[word % Bits::WORDS];
+        if slot.load(SeqCst) & mask == 0 {
+            return 0;
+        }
+        slot.fetch_and(!mask, SeqCst) & mask
+    }
+
     /// Whether a bit of `[first, last)` is set.
+    #[inline]
     pub(crate) fn any(&self, first: usize, last: usize) -> bool {
+        if first >= last {
+            return false;
+        }
+        if first + 1 == last {
+            return self.has(first);
+        }
+        let w0 = first >> 6;
+        let w1 = (last - 1) >> 6;
+        if w0 == w1 {
+            let mask = (u64::MAX >> (64 - (last - first))) << (first & 63);
+            return self
+                .piece(w0)
+                .is_some_and(|piece| piece[w0 & (Bits::WORDS - 1)].load(std::sync::atomic::Ordering::SeqCst) & mask != 0);
+        }
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -2443,7 +2628,22 @@ impl Bits {
     }
 
     /// Whether the bits of all of `[first, last)` are set (not so of none).
+    #[inline]
     pub(crate) fn all(&self, first: usize, last: usize) -> bool {
+        if first >= last {
+            return false;
+        }
+        if first + 1 == last {
+            return self.has_acquire(first);
+        }
+        let w0 = first >> 6;
+        let w1 = (last - 1) >> 6;
+        if w0 == w1 {
+            let mask = (u64::MAX >> (64 - (last - first))) << (first & 63);
+            return self
+                .piece(w0)
+                .is_some_and(|piece| piece[w0 & (Bits::WORDS - 1)].load(std::sync::atomic::Ordering::Acquire) & mask == mask);
+        }
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -2457,7 +2657,7 @@ impl Bits {
             }
             block = until;
         }
-        first < last
+        true
     }
 }
 
@@ -2479,7 +2679,133 @@ impl Bits {
 /// So too for the blocks of placeholders that were copied as zeros
 /// (`Guards::held`): nothing can be there before the runtime maps it, and
 /// it tells of that ([`title_memory_remapped`]) before the title is.
-static PUBLISHED: Bits = Bits::new();
+/// Cache-line-aligned per-guard-shard dirty epoch counter (`256 Ã 4 MiB`
+/// shards). Incremented on EVERY `PUBLISHED` invalidation (`clear`,
+/// `clear_word_mask`, `clear_all`) and EVERY journal write (`note_global_page`,
+/// `swap_max_word_mask`), enabling O(1) lock-free clean-shadow pre-filtering
+/// (`clean_shard_epoch` + `shard_epoch_unchanged`) with zero missed writes.
+#[repr(align(64))]
+struct AlignedEpoch(std::sync::atomic::AtomicU64);
+
+static SHARD_EPOCH: [AlignedEpoch; GUARD_SHARDS] =
+    [const { AlignedEpoch(std::sync::atomic::AtomicU64::new(1)) }; GUARD_SHARDS];
+
+#[inline]
+fn bump_shard_epoch(shard: usize) {
+    SHARD_EPOCH[shard & (GUARD_SHARDS - 1)]
+        .0
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(test)]
+#[inline]
+fn bump_shard_epochs(first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    let w0 = first >> STRIPE_SHIFT;
+    let w1 = (last - 1) >> STRIPE_SHIFT;
+    if w1 - w0 >= GUARD_SHARDS - 1 {
+        for s in 0..GUARD_SHARDS {
+            bump_shard_epoch(s);
+        }
+    } else {
+        for w in w0..=w1 {
+            bump_shard_epoch(w & (GUARD_SHARDS - 1));
+        }
+    }
+}
+
+/// Lock-free per-shard guard-epoch snapshot for `[start, end)` when the range
+/// fits within a single 4 MiB guard shard and is currently `published(start, end)`.
+/// Returns `Some((shard, epoch))` (`epoch != 0`); any subsequent fault, remap,
+/// unmap, free, beside-write, or journal write in `shard` bumps its epoch.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn clean_shard_epoch(start: usize, end: usize) -> Option<(u8, u64)> {
+    use std::sync::atomic::Ordering::{Acquire, SeqCst};
+    if start >= end {
+        return None;
+    }
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    if (first >> STRIPE_SHIFT) != ((last - 1) >> STRIPE_SHIFT) {
+        return None;
+    }
+    let s = guard_shard(first);
+    let epoch = SHARD_EPOCH[s].0.load(SeqCst);
+    if !published(start, end) {
+        return None;
+    }
+    if SHARD_EPOCH[s].0.load(Acquire) != epoch {
+        return None;
+    }
+    Some((s as u8, epoch))
+}
+
+/// Fast 1-load check: returns `true` iff zero faults, remaps, unmaps, frees,
+/// beside-writes, or journal writes touched `shard` since `clean_shard_epoch`
+/// returned `(shard, epoch)`. Callers must call `crate::heap_hooks::tell_watch()`
+/// once per submission before relying on this check.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn shard_epoch_unchanged(shard: u8, epoch: u64) -> bool {
+    epoch != 0 && SHARD_EPOCH[shard as usize].0.load(std::sync::atomic::Ordering::Acquire) == epoch
+}
+
+/// Wrapper around [`Bits`] for [`PUBLISHED`] that structurally guarantees
+/// [`SHARD_EPOCH`] is bumped on every `clear` / `clear_word_mask` / `clear_all`.
+struct PublishedBits(Bits);
+
+impl PublishedBits {
+    const fn new() -> Self {
+        Self(Bits::new())
+    }
+    #[inline]
+    fn word(&self, word: usize) -> u64 {
+        self.0.word(word)
+    }
+    #[inline]
+    fn all(&self, first: usize, last: usize) -> bool {
+        self.0.all(first, last)
+    }
+    #[inline]
+    fn has_acquire(&self, block: usize) -> bool {
+        self.0.has_acquire(block)
+    }
+    #[inline]
+    fn set(&self, block: usize) {
+        self.0.set(block);
+    }
+    #[inline]
+    #[cfg(test)]
+    fn set_range(&self, first: usize, last: usize) {
+        self.0.set_range(first, last);
+    }
+    #[inline]
+    fn set_word_mask(&self, word: usize, mask: u64) {
+        self.0.set_word_mask(word, mask);
+    }
+    #[inline]
+    fn clear(&self, block: usize) {
+        self.0.clear(block);
+        bump_shard_epoch(guard_shard(block));
+    }
+    #[inline]
+    fn clear_word_mask(&self, word: usize, mask: u64) {
+        self.0.clear_word_mask(word, mask);
+        if mask != 0 {
+            bump_shard_epoch(word & (GUARD_SHARDS - 1));
+        }
+    }
+    #[inline]
+    #[cfg(test)]
+    fn clear_all(&self, first: usize, last: usize) {
+        self.0.clear_all(first, last);
+        bump_shard_epochs(first, last);
+    }
+}
+
+static PUBLISHED: PublishedBits = PublishedBits::new();
 
 /// The blocks read-only by our hand, or about to be: set under the guards'
 /// lock ahead of the protection, cleared under it when the block is open
@@ -3217,12 +3543,19 @@ fn published(start: usize, end: usize) -> bool {
 }
 
 #[inline]
-fn published_after_tell(start: usize, end: usize) -> bool {
-    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+fn published_pages_after_tell(first: usize, last: usize) -> bool {
     // (In this order: who puts something in beside a guard sets the one bit,
     // then clears the other, which an asking that is publishing the block may
     // just be setting.)
+    if first + 1 == last {
+        return PUBLISHED.has_acquire(first) && !BESIDE.has(first);
+    }
     PUBLISHED.all(first, last) && !BESIDE.any(first, last)
+}
+
+#[inline]
+fn published_after_tell(start: usize, end: usize) -> bool {
+    published_pages_after_tell(start / BLOCK, end.div_ceil(BLOCK))
 }
 
 /// Since the last frame line: what asking about title memory was. Kernel
@@ -3464,6 +3797,27 @@ impl Blocks {
         was != *word
     }
 
+    /// Inserts all bits in `mask` of 64-block word `word` in one tree lookup.
+    #[inline]
+    fn insert_word_mask(&mut self, word: usize, mask: u64) {
+        if mask == 0 {
+            return;
+        }
+        let piece = self.0.entry(word / Blocks::WORDS).or_insert_with(|| Box::new([0; Blocks::WORDS]));
+        piece[word % Blocks::WORDS] |= mask;
+    }
+
+    /// Removes all bits in `mask` of 64-block word `word` in one tree lookup.
+    #[inline]
+    fn remove_word_mask(&mut self, word: usize, mask: u64) {
+        if mask == 0 {
+            return;
+        }
+        if let Some(piece) = self.0.get_mut(&(word / Blocks::WORDS)) {
+            piece[word % Blocks::WORDS] &= !mask;
+        }
+    }
+
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
         for block in blocks {
             self.insert(block);
@@ -3568,7 +3922,7 @@ fn rest() -> std::time::Duration {
             return std::time::Duration::ZERO;
         }
         let us = *US.get_or_init(|| {
-            std::env::var("VICTORY_GUARD_REST").ok().and_then(|v| v.trim().parse().ok()).filter(|us| *us > 1).unwrap_or(3000)
+            std::env::var("VICTORY_GUARD_REST").ok().and_then(|v| v.trim().parse().ok()).filter(|us| *us > 1).unwrap_or(3_000)
         });
         std::time::Duration::from_micros(us)
     }
@@ -3649,14 +4003,15 @@ fn hot_alias() -> Option<std::time::Duration> {
     }
 }
 
-/// Scoped hot-block rest duration (`VICTORY_GUARD_HOT_DIFF_MS`, default `50` ms
-/// in production, `0` to disable) applied strictly to blocks (and their write
+/// Scoped hot-block rest duration (`VICTORY_GUARD_HOT_DIFF_MS`, default `0` ms
+/// disabled; set > 0 to opt in) applied strictly to blocks (and their write
 /// aliases) exclusively owned by `can_diff_guarded()` carded shadows.
 ///
-/// Unlike global `VICTORY_GUARD_HOT` / `VICTORY_GUARD_HOT_ALIAS`, non-carded
-/// and `changes_only` blocks (`NON_DIFF_BLOCKS`) veto this rest immediately,
-/// avoiding `a145b`'s `nc_mb` inflation while eliminating per-frame alias
-/// `VirtualProtect` + VEH TLB shootdowns on constantly-written streaming buffers.
+/// Measured on RTX 4090 D (`PID 8112` vs `21936`, clean `b0506a46`): disabling
+/// hot-block rest (`0` ms) cut `refreshes_ms` from `13.52 -> 9.11 ms`
+/// (`-4.41 ms`) and `cpu_submit_ms` from `24.59 -> 19.20 ms` (`-5.39 ms`)
+/// because leaving hot blocks unprotected forced full-block software diffs on
+/// every submission instead of narrow faulted-page tracking.
 fn hot_diff() -> Option<std::time::Duration> {
     #[cfg(test)]
     {
@@ -3668,8 +4023,8 @@ fn hot_diff() -> Option<std::time::Duration> {
         static HOT_DIFF: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
         let keep = *HOT_DIFF.get_or_init(|| {
             let ms = match std::env::var("VICTORY_GUARD_HOT_DIFF_MS") {
-                Ok(v) => v.trim().parse::<f64>().ok().filter(|ms| *ms >= 0.0).unwrap_or(50.0),
-                Err(_) => 50.0,
+                Ok(v) => v.trim().parse::<f64>().ok().filter(|ms| *ms >= 0.0).unwrap_or(0.0),
+                Err(_) => 0.0,
             };
             std::time::Duration::from_secs_f64(ms.min(1e6) / 1000.0)
         });
@@ -3756,6 +4111,20 @@ impl Guards {
     }
 
     #[inline]
+    fn begin_pending_stripe(&mut self, word: usize, mask: u64, token: u64) {
+        if mask == 0 {
+            return;
+        }
+        self.pending_protect.insert_word_mask(word, mask);
+        PENDING_PROTECT.set_word_mask(word, mask);
+        let word_base = word << STRIPE_SHIFT;
+        self.pending_tokens.reserve(mask.count_ones() as usize);
+        for bit in BitsOf(mask) {
+            self.pending_tokens.push((word_base + bit, token));
+        }
+    }
+
+    #[inline]
     fn take_pending(&mut self, block: usize, token: u64) -> bool {
         if let Some(pos) = self.pending_tokens.iter().position(|&(b, t)| b == block && t == token) {
             self.pending_tokens.swap_remove(pos);
@@ -3765,6 +4134,28 @@ impl Guards {
         } else {
             false
         }
+    }
+
+    /// Takes all pending blocks for `(word, token)` in one O(N) pass and one
+    /// word-mask clear on `pending_protect` + `PENDING_PROTECT`.
+    #[inline]
+    fn take_pending_stripe(&mut self, word: usize, token: u64) -> u64 {
+        let mut taken = 0u64;
+        let mut i = 0;
+        while i < self.pending_tokens.len() {
+            let (b, t) = self.pending_tokens[i];
+            if t == token && (b >> STRIPE_SHIFT) == word {
+                taken |= 1u64 << (b & 63);
+                self.pending_tokens.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if taken != 0 {
+            self.pending_protect.remove_word_mask(word, taken);
+            PENDING_PROTECT.clear_word_mask(word, taken);
+        }
+        taken
     }
 
     #[inline]
@@ -4143,11 +4534,171 @@ fn guard_and_commit(start: usize, end: usize) -> Option<u64> {
     guard_inner(start, end, true).map(|(_, _, now)| now)
 }
 
+/// Parallel coalesced view-memory pre-guard pass for a submission's ranges:
+/// filters lock-free to dirty known-view ranges (`!published_after_tell` and
+/// `PROTECTED | VIEW_BLOCKS`), merges strictly touching/overlapping block runs
+/// (never bridging gaps), and â?only when coalescing actually reduces the
+/// guard count â?dispatches the merged runs in parallel via `wide_each_scoped`
+/// (`+26.6%` / `1.36x` faster wall time, `-29.1%` p95, and up to 8x fewer
+/// `VirtualProtect` TLB shootdowns in `perf_screen_wave6_coalesced_guard_batch`).
+/// Returns the number of merged runs guarded (`0` if no coalescing applied).
+#[allow(dead_code)]
+pub(crate) fn guard_ahead_ranges(ranges: &[(usize, usize)]) -> usize {
+    if ranges.len() < 2 {
+        return 0;
+    }
+    crate::heap_hooks::tell_watch();
+    let mut raw_count = 0usize;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut prev = (usize::MAX, 0usize);
+    for &(start, end) in ranges {
+        if start >= end {
+            continue;
+        }
+        let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+        if (first, last) == prev {
+            continue;
+        }
+        prev = (first, last);
+        if published_after_tell(start, end) {
+            continue;
+        }
+        if !(PROTECTED.any(first, last) || VIEW_BLOCKS.any(first, last)) {
+            continue;
+        }
+        raw_count += 1;
+        spans.push((first, last));
+    }
+    if spans.len() < 2 {
+        return 0;
+    }
+    spans.sort_unstable();
+    let mut m = 0usize;
+    for r in 0..spans.len() {
+        let (a, b) = spans[r];
+        if m > 0 && a <= spans[m - 1].1 {
+            spans[m - 1].1 = spans[m - 1].1.max(b);
+        } else {
+            spans[m] = (a, b);
+            m += 1;
+        }
+    }
+    spans.truncate(m);
+    if spans.len() >= raw_count {
+        return 0;
+    }
+    if spans.len() == 1 {
+        let (a, b) = spans[0];
+        let _ = guard_and_commit(a * BLOCK, b * BLOCK);
+    } else {
+        crate::shadow::wide_each_scoped(spans.len(), 1, &|lo, hi| {
+            for &(a, b) in &spans[lo..hi] {
+                let _ = guard_and_commit(a * BLOCK, b * BLOCK);
+            }
+        });
+    }
+    spans.len()
+}
+
 #[derive(Default)]
 struct AliasScratch {
     need_same: Vec<(usize, usize)>,
     need_cross: Vec<(usize, usize)>,
     to_vp: Vec<usize>,
+    marked: Vec<usize>,
+}
+
+/// Flat zero-allocation store for deferred cross-shard (or multi-stripe) alias
+/// entries: each item in `entries` is `(parent_shard, parent_block, start, end)`
+/// indexing into `others`.
+#[derive(Default)]
+struct DeferredAliases {
+    entries: Vec<(usize, usize, usize, usize)>,
+    others: Vec<usize>,
+}
+
+impl DeferredAliases {
+    #[inline]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.others.clear();
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn push(&mut self, shard: usize, block: usize, self_page: usize, all_views: &[usize]) {
+        let start = self.others.len();
+        for &at in all_views {
+            if at != self_page {
+                self.others.push(at);
+            }
+        }
+        let end = self.others.len();
+        self.entries.push((shard, block, start, end));
+    }
+}
+
+struct StripePlan {
+    w: usize,
+    s: usize,
+    word_base: usize,
+    written_w: u64,
+    prot_cover_mask: u64,
+    need_mask: u64,
+    pending_clean_mask: u64,
+    pub_w: u64,
+    token: u64,
+    vp_start: usize,
+    vp_end: usize,
+}
+
+#[derive(Default)]
+struct GuardScratch {
+    need: Vec<usize>,
+    stripe_plans: Vec<StripePlan>,
+    cross_vp_blocks: Vec<usize>,
+    cross_vp_outcomes: Vec<VpOutcome>,
+    deferred: DeferredAliases,
+    alias_scratch: AliasScratch,
+    by_shard: Vec<(usize, usize, bool)>,
+    all_vp: Vec<(usize, usize, u64)>,
+    blocks_only: Vec<usize>,
+    commits: Vec<(usize, usize, u64, AliasVpOutcome)>,
+    deferred_clean: Vec<usize>,
+    vp_results: Vec<(usize, AliasVpOutcome)>,
+    vp_active: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    static GUARD_TLS: std::cell::RefCell<GuardScratch> = const {
+        std::cell::RefCell::new(GuardScratch {
+            need: Vec::new(),
+            stripe_plans: Vec::new(),
+            cross_vp_blocks: Vec::new(),
+            cross_vp_outcomes: Vec::new(),
+            deferred: DeferredAliases {
+                entries: Vec::new(),
+                others: Vec::new(),
+            },
+            alias_scratch: AliasScratch {
+                need_same: Vec::new(),
+                need_cross: Vec::new(),
+                to_vp: Vec::new(),
+                marked: Vec::new(),
+            },
+            by_shard: Vec::new(),
+            all_vp: Vec::new(),
+            blocks_only: Vec::new(),
+            commits: Vec::new(),
+            deferred_clean: Vec::new(),
+            vp_results: Vec::new(),
+            vp_active: Vec::new(),
+        })
+    };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4179,8 +4730,10 @@ fn guard_stripe(
     rest: std::time::Duration,
     commit_inline: bool,
     need: &mut Vec<usize>,
-    deferred_aliases: &mut Vec<(usize, usize, Vec<usize>)>,
+    deferred: &mut DeferredAliases,
     alias_scratch: &mut AliasScratch,
+    vp_results: &mut Vec<(usize, AliasVpOutcome)>,
+    vp_active: &mut Vec<(usize, usize)>,
     all_written: &mut Vec<usize>,
     all_publishable: &mut Vec<usize>,
 ) -> (bool, u64) {
@@ -4205,12 +4758,10 @@ fn guard_stripe(
     if clean_w == stripe_mask && beside_w == 0 && unsettled_w == 0 {
         let missing = clean_w & !PUBLISHED.word(w);
         if missing != 0 {
-            for bit in BitsOf(missing) {
-                let block = word_base + bit;
-                PUBLISHED.set(block);
-                if BESIDE.any(block, block + 1) || unsettled(block, block + 1) {
-                    PUBLISHED.clear(block);
-                }
+            PUBLISHED.set_word_mask(w, missing);
+            let raced = missing & (BESIDE.word(w) | OPENING.word(w) | TOLD.word(w));
+            if raced != 0 {
+                PUBLISHED.clear_word_mask(w, raced);
             }
         }
         return (true, 0);
@@ -4254,12 +4805,10 @@ fn guard_stripe(
     let mut pub_w = ((clean_w & !beside_w) | (absent_w & g.held.word(w))) & !unsettled_w & !PUBLISHED.word(w);
     if written_w == 0 {
         if pub_w != 0 {
-            for bit in BitsOf(pub_w) {
-                let block = word_base + bit;
-                PUBLISHED.set(block);
-                if BESIDE.any(block, block + 1) || unsettled(block, block + 1) {
-                    PUBLISHED.clear(block);
-                }
+            PUBLISHED.set_word_mask(w, pub_w);
+            let raced = pub_w & (BESIDE.word(w) | OPENING.word(w) | TOLD.word(w));
+            if raced != 0 {
+                PUBLISHED.clear_word_mask(w, raced);
             }
         }
         return (false, 0);
@@ -4269,11 +4818,6 @@ fn guard_stripe(
     need.clear();
     let mut need_mask = 0u64;
     let mut prot_cover_mask = 0u64;
-    // Track candidate clean blocks locally; NEVER insert into `g.clean` or
-    // consume `BESIDE` until AFTER every out-of-lock `VirtualProtect` finishes
-    // and `WRITTEN_EPOCHS` is committed under `g`, otherwise a concurrent asker
-    // arriving while `g` is dropped sees `g.clean` before the new epoch or
-    // alias guard exists.
     let mut pending_clean_mask = 0u64;
     for bit in BitsOf(written_w) {
         let block = word_base + bit;
@@ -4284,7 +4828,7 @@ fn guard_stripe(
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
         if (prot_w >> bit) & 1 != 0 {
-            if g.clean.contains(block) {
+            if (clean_w >> bit) & 1 != 0 {
                 pub_w |= 1u64 << bit;
                 continue;
             }
@@ -4310,42 +4854,50 @@ fn guard_stripe(
     if !need.is_empty() {
         if let Some(vp_gate) = vp_gate.as_ref() {
             let token = g.next_pending_token();
-            for &b in need.iter() {
-                g.begin_pending(b, token);
-            }
+            g.begin_pending_stripe(w, need_mask, token);
             drop(g);
             let outcomes = protect_runs_unlocked(word_base, cur, to, need, vp_gate);
             g = guard_lock_timed(s);
-            for &b in need.iter() {
-                if !g.take_pending(b, token) {
-                    continue;
-                }
-                match outcomes[b - word_base] {
+            let taken_mask = g.take_pending_stripe(w, token);
+            let opening_now = OPENING.word(w);
+            let mut prot_add_mask = 0u64;
+            let mut absent_add_mask = 0u64;
+            let mut held_add_mask = 0u64;
+            let mut clear_prot_mask = 0u64;
+            for bit in BitsOf(taken_mask) {
+                match outcomes[bit] {
                     VpOutcome::Protected | VpOutcome::Soft => {
-                        g.protected.insert(b);
-                        VIEW_BLOCKS.set(b);
-                        WATCHED_BLOCKS.clear(b);
-                        // Do not check `!BESIDE` yet: a prior VEH fault (`open_unlocked`)
-                        // sets `BESIDE` on `b` and we intentionally defer `BESIDE.take(b)`
-                        // until after all out-of-lock VPs finish (right before `note_global_page`),
-                        // where `!BESIDE.any(b, b+1)` is re-verified before `g.clean.insert(b)`.
-                        if !OPENING.any(b, b + 1) {
-                            pending_clean_mask |= 1u64 << (b - word_base);
+                        prot_add_mask |= 1u64 << bit;
+                        if (opening_now >> bit) & 1 == 0 {
+                            pending_clean_mask |= 1u64 << bit;
                         }
                     }
                     VpOutcome::Absent(is_held) => {
-                        PROTECTED.clear(b);
-                        g.absent.insert(b);
+                        clear_prot_mask |= 1u64 << bit;
+                        absent_add_mask |= 1u64 << bit;
                         if is_held {
-                            g.held.insert(b);
+                            held_add_mask |= 1u64 << bit;
                         }
                     }
                     VpOutcome::Cancelled | VpOutcome::None => {
-                        if !g.protected.contains(b) {
-                            PROTECTED.clear(b);
-                        }
+                        clear_prot_mask |= 1u64 << bit;
                     }
                 }
+            }
+            if prot_add_mask != 0 {
+                g.protected.insert_word_mask(w, prot_add_mask);
+                VIEW_BLOCKS.set_word_mask(w, prot_add_mask);
+                WATCHED_BLOCKS.clear_word_mask(w, prot_add_mask);
+            }
+            if absent_add_mask != 0 {
+                g.absent.insert_word_mask(w, absent_add_mask);
+            }
+            if held_add_mask != 0 {
+                g.held.insert_word_mask(w, held_add_mask);
+            }
+            let clear_unprot = clear_prot_mask & !g.protected.word(w);
+            if clear_unprot != 0 {
+                PROTECTED.clear_word_mask(w, clear_unprot);
             }
         } else {
             let soft = soft_runs(cur * BLOCK, (to - cur) * BLOCK);
@@ -4365,25 +4917,25 @@ fn guard_stripe(
                     word_base,
                     aliased_mask,
                     &mut pending_clean_mask,
-                    deferred_aliases,
+                    deferred,
                     alias_scratch,
                 );
                 if !alias_scratch.to_vp.is_empty() {
                     alias_scratch.to_vp.sort_unstable();
                     alias_scratch.to_vp.dedup();
-                    let mut marked: Vec<usize> = Vec::with_capacity(alias_scratch.to_vp.len());
+                    alias_scratch.marked.clear();
                     let token = g.next_pending_token();
                     for &ob in &alias_scratch.to_vp {
                         if !g.protected.contains(ob) && !g.pending_protect.contains(ob) {
                             g.begin_pending(ob, token);
-                            marked.push(ob);
+                            alias_scratch.marked.push(ob);
                         }
                     }
-                    if !marked.is_empty() {
+                    if !alias_scratch.marked.is_empty() {
                         drop(g);
-                        let outcomes = protect_alias_runs_unlocked(&marked, prof, vp_gate);
+                        protect_alias_runs_unlocked(&alias_scratch.marked, prof, vp_gate, vp_results, vp_active);
                         g = guard_lock_timed(s);
-                        for (ob, outcome) in outcomes {
+                        for &(ob, outcome) in vp_results.iter() {
                             if !g.take_pending(ob, token) {
                                 continue;
                             }
@@ -4408,7 +4960,7 @@ fn guard_stripe(
                     let mut failed_blocks = 0u64;
                     for &(parent, ob) in &alias_scratch.need_same {
                         if !g.protected.contains(ob)
-                            || OPENING.any(ob, ob + 1)
+                            || OPENING.has(ob)
                             || unsettled(parent, parent + 1)
                         {
                             failed_blocks += 1;
@@ -4417,10 +4969,10 @@ fn guard_stripe(
                         }
                     }
                     for &(parent, ob) in &alias_scratch.need_cross {
-                        if !PROTECTED.any(ob, ob + 1)
-                            || PENDING_PROTECT.any(ob, ob + 1)
-                            || !ALIASED.any(ob, ob + 1)
-                            || OPENING.any(ob, ob + 1)
+                        if !PROTECTED.has(ob)
+                            || PENDING_PROTECT.has(ob)
+                            || !ALIASED.has(ob)
+                            || OPENING.has(ob)
                             || unsettled(parent, parent + 1)
                         {
                             failed_blocks += 1;
@@ -4433,7 +4985,7 @@ fn guard_stripe(
                     }
                 }
             } else {
-                cover_in_shard_mask(&mut g, s, word_base, aliased_mask, deferred_aliases, alias_scratch);
+                cover_in_shard_mask(&mut g, s, word_base, aliased_mask, deferred, alias_scratch);
             }
             if let Some(t) = pc_t {
                 WPROF[10].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -4441,86 +4993,73 @@ fn guard_stripe(
         }
     }
     if use_unlocked {
-        // Now that all out-of-lock `VirtualProtect` calls are complete and `g`
-        // will not be dropped again, safely consume `BESIDE` bits for settled
-        // dirty blocks right before committing their epoch in `WRITTEN_EPOCHS`.
-        for bit in BitsOf(written_w) {
-            let block = word_base + bit;
-            if unsettled(block, block + 1) {
-                pending_clean_mask &= !(1u64 << bit);
-                continue;
-            }
-            if BESIDE.take(block) {
-                put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
+        // Consume `BESIDE` bits for settled dirty blocks in one word-mask RMW
+        // right before committing their epoch in `WRITTEN_EPOCHS`.
+        let unsettled_now = OPENING.word(w) | TOLD.word(w);
+        pending_clean_mask &= !unsettled_now;
+        let settled_written = written_w & !unsettled_now;
+        let took_beside = BESIDE.take_word_mask(w, settled_written);
+        if took_beside != 0 {
+            for bit in BitsOf(took_beside) {
+                put_count(word_base + bit).store(0, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        // Validate any candidate clean blocks still hold their guard after any
-        // lock-drop window before marking `g.clean` (deferred until after
-        // `advance_journal_committed` on `commit_inline` below).
         pending_clean_mask &= g.protected.word(w);
     }
     let mut committed = 0u64;
     if commit_inline {
         let jw_t = prof_refresh().then(std::time::Instant::now);
         let shard_now = next_asking();
-        for bit in BitsOf(written_w) {
-            note_global_page(word_base + bit, WHOLE, shard_now);
+        if HAS_PARTIAL.word(w) == 0 {
+            WRITTEN_EPOCHS.swap_max_word_mask(w, written_w, shard_now);
+        } else {
+            for bit in BitsOf(written_w) {
+                note_global_page(word_base + bit, WHOLE, shard_now);
+            }
         }
         advance_journal_committed(shard_now);
         committed = shard_now;
         if let Some(t) = jw_t {
             WPROF[8].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        let busy_now = OPENING.word(w) | BESIDE.word(w) | TOLD.word(w);
         if use_unlocked && pending_clean_mask != 0 {
-            for bit in BitsOf(pending_clean_mask) {
-                let block = word_base + bit;
-                if g.protected.contains(block)
-                    && !OPENING.any(block, block + 1)
-                    && !BESIDE.any(block, block + 1)
-                    && !unsettled(block, block + 1)
-                {
-                    g.clean.insert(block);
-                }
+            let cleanable = pending_clean_mask & g.protected.word(w) & !busy_now;
+            if cleanable != 0 {
+                g.clean.insert_word_mask(w, cleanable);
             }
         }
+        let clean_now = g.clean.word(w);
         if prot_cover_mask != 0 {
-            pub_w |= g.clean.word(w) & prot_cover_mask;
+            pub_w |= clean_now & prot_cover_mask;
         }
         if need_mask != 0 {
-            pub_w |= (g.clean.word(w) | g.held.word(w)) & need_mask;
+            pub_w |= (clean_now | g.held.word(w)) & need_mask;
         }
         if pub_w != 0 {
-            for bit in BitsOf(pub_w) {
-                let block = word_base + bit;
-                if (g.clean.contains(block) || (g.absent.contains(block) && g.held.contains(block)))
-                    && !BESIDE.any(block, block + 1)
-                    && !unsettled(block, block + 1)
-                {
-                    PUBLISHED.set(block);
-                    if BESIDE.any(block, block + 1) || unsettled(block, block + 1) {
-                        PUBLISHED.clear(block);
-                    }
+            let ok_pub = pub_w & (clean_now | (g.absent.word(w) & g.held.word(w))) & !busy_now;
+            if ok_pub != 0 {
+                PUBLISHED.set_word_mask(w, ok_pub);
+                let raced = ok_pub & (BESIDE.word(w) | OPENING.word(w) | TOLD.word(w));
+                if raced != 0 {
+                    PUBLISHED.clear_word_mask(w, raced);
                 }
             }
         }
     } else {
         if use_unlocked && pending_clean_mask != 0 {
-            for bit in BitsOf(pending_clean_mask) {
-                let block = word_base + bit;
-                if g.protected.contains(block)
-                    && !OPENING.any(block, block + 1)
-                    && !BESIDE.any(block, block + 1)
-                    && !unsettled(block, block + 1)
-                {
-                    g.clean.insert(block);
-                }
+            let busy_now = OPENING.word(w) | BESIDE.word(w) | TOLD.word(w);
+            let cleanable = pending_clean_mask & g.protected.word(w) & !busy_now;
+            if cleanable != 0 {
+                g.clean.insert_word_mask(w, cleanable);
             }
         }
+        let clean_now = g.clean.word(w);
         if prot_cover_mask != 0 {
-            pub_w |= g.clean.word(w) & prot_cover_mask;
+            pub_w |= clean_now & prot_cover_mask;
         }
         if need_mask != 0 {
-            pub_w |= (g.clean.word(w) | g.held.word(w)) & need_mask;
+            pub_w |= (clean_now | g.held.word(w)) & need_mask;
         }
         if pub_w != 0 {
             all_publishable.extend(BitsOf(pub_w).map(|bit| word_base + bit));
@@ -4533,64 +5072,68 @@ fn guard_stripe(
     (false, committed)
 }
 
-/// Protects all cross-shard `deferred_aliases` collected across every stripe
+/// Protects all cross-shard `deferred` aliases collected across every stripe
 /// of [`guard_inner`] in one sorted/coalesced pass per alias shard (executing
 /// `VirtualProtect` outside `GUARDS[shard]` when `VICTORY_GUARD_UNLOCKED_VP=1`),
 /// then re-locks each distinct parent shard only when at least one parent's
-/// aliases are actually protected.
+/// aliases are actually protected. Reuses `scratch` buffers (zero allocations).
 fn finish_deferred_aliases(
-    deferred_aliases: &mut Vec<(usize, usize, Vec<usize>)>,
+    scratch: &mut GuardScratch,
     rest_dur: std::time::Duration,
     commit_inline: bool,
     all_publishable: &mut Vec<usize>,
 ) -> u64 {
     let prof = prof_refresh();
     let use_unlocked = unlocked_vp();
-    let mut by_shard: Vec<(usize, usize, bool)> = Vec::new();
-    for &(_, parent_block, ref others) in deferred_aliases.iter() {
+    scratch.by_shard.clear();
+    for &(_, parent_block, o_start, o_end) in &scratch.deferred.entries {
+        let others = &scratch.deferred.others[o_start..o_end];
         let parent_diff_ok = block_hot_diff_eligible(parent_block) && alias_views_non_diff_free(others);
         for &other in others {
             let ob = other / BLOCK;
-            by_shard.push((guard_shard(ob), ob, parent_diff_ok));
+            scratch.by_shard.push((guard_shard(ob), ob, parent_diff_ok));
         }
     }
-    by_shard.sort_unstable_by_key(|&(sh, ob, _)| (sh, ob));
-    let mut deduped: Vec<(usize, usize, bool)> = Vec::with_capacity(by_shard.len());
-    for (sh, ob, diff_ok) in by_shard {
-        if let Some(last) = deduped.last_mut()
-            && last.0 == sh
-            && last.1 == ob
+    scratch.by_shard.sort_unstable_by_key(|&(sh, ob, _)| (sh, ob));
+    // In-place dedup combining `diff_ok` flags with bitwise AND.
+    let mut write_idx = 0usize;
+    for read_idx in 0..scratch.by_shard.len() {
+        let (sh, ob, diff_ok) = scratch.by_shard[read_idx];
+        if write_idx > 0
+            && scratch.by_shard[write_idx - 1].0 == sh
+            && scratch.by_shard[write_idx - 1].1 == ob
         {
-            last.2 &= diff_ok;
+            scratch.by_shard[write_idx - 1].2 &= diff_ok;
         } else {
-            deduped.push((sh, ob, diff_ok));
+            scratch.by_shard[write_idx] = (sh, ob, diff_ok);
+            write_idx += 1;
         }
     }
-    let by_shard = deduped;
+    scratch.by_shard.truncate(write_idx);
     if use_unlocked {
         // Hold `GUARD_VP_GATE.read()` across Phase 1A -> 1B -> 1C so `open_range`/
         // `views_mapped`/`title_memory_unmapping` cannot cancel and recycle a
         // pending token between Phase 1A and `VirtualProtect` in Phase 1B.
         let vp_gate = GUARD_VP_GATE.read().unwrap_or_else(|e| e.into_inner());
         // Phase 1A: plan & mark `pending_protect` shard-by-shard (zero syscalls under lock).
-        let mut all_vp: Vec<(usize, usize, u64)> = Vec::new();
+        scratch.all_vp.clear();
         let mut i = 0;
-        while i < by_shard.len() {
-            let sh = by_shard[i].0;
+        while i < scratch.by_shard.len() {
+            let sh = scratch.by_shard[i].0;
             let chunk_start = i;
-            while i < by_shard.len() && by_shard[i].0 == sh {
+            while i < scratch.by_shard.len() && scratch.by_shard[i].0 == sh {
                 i += 1;
             }
             let mut gs = guard_lock_timed(sh);
             let mut token = 0u64;
-            for &(_, ob, diff_ok) in &by_shard[chunk_start..i] {
+            for &(_, ob, diff_ok) in &scratch.by_shard[chunk_start..i] {
                 gs.alias(ob);
                 let resting = if diff_ok {
                     gs.rests_for_diff(ob, rest_dur)
                 } else {
                     gs.rests(ob, rest_dur)
                 };
-                if !OPENING.any(ob, ob + 1)
+                if !OPENING.has(ob)
                     && !gs.protected.contains(ob)
                     && !gs.pending_protect.contains(ob)
                     && !gs.left_alone(ob)
@@ -4613,32 +5156,38 @@ fn finish_deferred_aliases(
                             token = gs.next_pending_token();
                         }
                         gs.begin_pending(ob, token);
-                        all_vp.push((ob, sh, token));
+                        scratch.all_vp.push((ob, sh, token));
                     }
                 }
             }
         }
         // Phase 1B: execute coalesced `VirtualProtect` across ALL shards outside `GUARDS`.
-        if !all_vp.is_empty() {
-            all_vp.sort_unstable_by_key(|&(ob, _, _)| ob);
-            let blocks_only: Vec<usize> = all_vp.iter().map(|&(ob, _, _)| ob).collect();
-            let outcomes = protect_alias_runs_unlocked(&blocks_only, prof, &vp_gate);
+        if !scratch.all_vp.is_empty() {
+            scratch.all_vp.sort_unstable_by_key(|&(ob, _, _)| ob);
+            scratch.blocks_only.clear();
+            scratch.blocks_only.extend(scratch.all_vp.iter().map(|&(ob, _, _)| ob));
+            protect_alias_runs_unlocked(
+                &scratch.blocks_only,
+                prof,
+                &vp_gate,
+                &mut scratch.vp_results,
+                &mut scratch.vp_active,
+            );
             // Phase 1C: commit per shard in ascending shard order (zero syscalls under lock).
-            let mut commits: Vec<(usize, usize, u64, AliasVpOutcome)> = all_vp
-                .into_iter()
-                .zip(outcomes)
-                .map(|((ob, sh, tok), (_, out))| (sh, ob, tok, out))
-                .collect();
-            commits.sort_unstable_by_key(|&(sh, ob, _, _)| (sh, ob));
+            scratch.commits.clear();
+            for (&(ob, sh, tok), &(_, out)) in scratch.all_vp.iter().zip(scratch.vp_results.iter()) {
+                scratch.commits.push((sh, ob, tok, out));
+            }
+            scratch.commits.sort_unstable_by_key(|&(sh, ob, _, _)| (sh, ob));
             let mut c = 0;
-            while c < commits.len() {
-                let sh = commits[c].0;
+            while c < scratch.commits.len() {
+                let sh = scratch.commits[c].0;
                 let start = c;
-                while c < commits.len() && commits[c].0 == sh {
+                while c < scratch.commits.len() && scratch.commits[c].0 == sh {
                     c += 1;
                 }
                 let mut gs = guard_lock_timed(sh);
-                for &(_, ob, tok, out) in &commits[start..c] {
+                for &(_, ob, tok, out) in &scratch.commits[start..c] {
                     if !gs.take_pending(ob, tok) {
                         continue;
                     }
@@ -4662,24 +5211,24 @@ fn finish_deferred_aliases(
             }
         }
     } else {
-        let mut shard_vp: Vec<usize> = Vec::new();
+        scratch.blocks_only.clear();
         let mut i = 0;
-        while i < by_shard.len() {
-            let sh = by_shard[i].0;
+        while i < scratch.by_shard.len() {
+            let sh = scratch.by_shard[i].0;
             let chunk_start = i;
-            while i < by_shard.len() && by_shard[i].0 == sh {
+            while i < scratch.by_shard.len() && scratch.by_shard[i].0 == sh {
                 i += 1;
             }
-            shard_vp.clear();
+            scratch.blocks_only.clear();
             let mut gs = guard_lock_timed(sh);
-            for &(_, ob, diff_ok) in &by_shard[chunk_start..i] {
+            for &(_, ob, diff_ok) in &scratch.by_shard[chunk_start..i] {
                 gs.alias(ob);
                 let resting = if diff_ok {
                     gs.rests_for_diff(ob, rest_dur)
                 } else {
                     gs.rests(ob, rest_dur)
                 };
-                if !OPENING.any(ob, ob + 1)
+                if !OPENING.has(ob)
                     && !gs.protected.contains(ob)
                     && !gs.left_alone(ob)
                     && !resting
@@ -4697,16 +5246,16 @@ fn finish_deferred_aliases(
                         {
                             PCOV_PROF[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        shard_vp.push(ob);
+                        scratch.blocks_only.push(ob);
                     }
                 }
             }
             let mut j = 0;
-            while j < shard_vp.len() {
-                let run_lo = shard_vp[j];
+            while j < scratch.blocks_only.len() {
+                let run_lo = scratch.blocks_only[j];
                 let mut run_hi = run_lo + 1;
                 j += 1;
-                while j < shard_vp.len() && shard_vp[j] == run_hi {
+                while j < scratch.blocks_only.len() && scratch.blocks_only[j] == run_hi {
                     run_hi += 1;
                     j += 1;
                 }
@@ -4714,92 +5263,601 @@ fn finish_deferred_aliases(
             }
         }
     }
-    deferred_aliases.sort_unstable_by_key(|a| a.0);
+    scratch.deferred.entries.sort_unstable_by_key(|a| a.0);
     let mut committed = 0u64;
-    let mut deferred_clean: Vec<usize> = Vec::new();
     let mut p = 0;
-    while p < deferred_aliases.len() {
-        let s = deferred_aliases[p].0;
+    while p < scratch.deferred.entries.len() {
+        let s = scratch.deferred.entries[p].0;
         let group_start = p;
-        while p < deferred_aliases.len() && deferred_aliases[p].0 == s {
+        while p < scratch.deferred.entries.len() && scratch.deferred.entries[p].0 == s {
             p += 1;
         }
         // Lock-free pre-check: if NO parent in this shard group has all its aliases
         // currently protected (e.g. aliases resting), skip locking shard `s`.
-        let any_potentially_covered = deferred_aliases[group_start..p].iter().any(|(_, block, others)| {
-            PROTECTED.any(*block, *block + 1)
-                && !PENDING_PROTECT.any(*block, *block + 1)
-                && !unsettled(*block, *block + 1)
-                && !BESIDE.any(*block, *block + 1)
-                && others.iter().all(|&other| {
+        let any_potentially_covered = scratch.deferred.entries[group_start..p].iter().any(|&(_, block, o_start, o_end)| {
+            PROTECTED.has(block)
+                && !PENDING_PROTECT.has(block)
+                && !unsettled(block, block + 1)
+                && !BESIDE.has(block)
+                && scratch.deferred.others[o_start..o_end].iter().all(|&other| {
                     let ob = other / BLOCK;
-                    !OPENING.any(ob, ob + 1)
-                        && !PENDING_PROTECT.any(ob, ob + 1)
-                        && PROTECTED.any(ob, ob + 1)
-                        && ALIASED.any(ob, ob + 1)
+                    !OPENING.has(ob)
+                        && !PENDING_PROTECT.has(ob)
+                        && PROTECTED.has(ob)
+                        && ALIASED.has(ob)
                 })
         });
         if !any_potentially_covered {
             continue;
         }
-        deferred_clean.clear();
+        scratch.deferred_clean.clear();
         let mut g = guard_lock_timed(s);
-        for &(_, block, ref others) in &deferred_aliases[group_start..p] {
+        for &(_, block, o_start, o_end) in &scratch.deferred.entries[group_start..p] {
             if !g.protected.contains(block)
                 || unsettled(block, block + 1)
-                || BESIDE.any(block, block + 1)
+                || BESIDE.has(block)
             {
                 continue;
             }
-            let covered = others.iter().all(|&other| {
+            let covered = scratch.deferred.others[o_start..o_end].iter().all(|&other| {
                 let ob = other / BLOCK;
                 if guard_shard(ob) == s {
-                    !OPENING.any(ob, ob + 1)
+                    !OPENING.has(ob)
                         && g.protected.contains(ob)
                         && g.aliased.contains(ob)
                 } else {
-                    !OPENING.any(ob, ob + 1)
-                        && !PENDING_PROTECT.any(ob, ob + 1)
-                        && PROTECTED.any(ob, ob + 1)
-                        && ALIASED.any(ob, ob + 1)
+                    !OPENING.has(ob)
+                        && !PENDING_PROTECT.has(ob)
+                        && PROTECTED.has(ob)
+                        && ALIASED.has(ob)
                 }
             }) && !unsettled(block, block + 1)
-                && !BESIDE.any(block, block + 1);
+                && !BESIDE.has(block);
             if covered {
-                deferred_clean.push(block);
+                scratch.deferred_clean.push(block);
             }
         }
-        if !deferred_clean.is_empty() {
+        if !scratch.deferred_clean.is_empty() {
             if commit_inline {
-                // Any write through an alias before `protect_alias_run` completed
-                // happened after the initial `shard_now` above; record a fresh
-                // asking epoch AFTER all aliases are confirmed read-only and
-                // BEFORE marking `block` clean/published.
                 let deferred_now = next_asking();
-                for &block in &deferred_clean {
+                for &block in &scratch.deferred_clean {
                     note_global_page(block, WHOLE, deferred_now);
                 }
                 advance_journal_committed(deferred_now);
                 committed = committed.max(deferred_now);
-                for &block in &deferred_clean {
+                for &block in &scratch.deferred_clean {
                     g.clean.insert(block);
-                    if !BESIDE.any(block, block + 1) && !unsettled(block, block + 1) {
+                    if !BESIDE.has(block) && !unsettled(block, block + 1) {
                         PUBLISHED.set(block);
-                        if BESIDE.any(block, block + 1) || unsettled(block, block + 1) {
+                        if BESIDE.has(block) || unsettled(block, block + 1) {
                             PUBLISHED.clear(block);
                         }
                     }
                 }
             } else {
-                for &block in &deferred_clean {
+                for &block in &scratch.deferred_clean {
                     g.clean.insert(block);
                     all_publishable.push(block);
                 }
             }
         }
     }
-    deferred_aliases.clear();
+    scratch.deferred.clear();
     committed
+}
+
+/// Executes coalesced `VirtualProtect(..., PAGE_READONLY)` calls across
+/// multiple 4 MiB stripes strictly outside all `GUARDS` mutexes, merging
+/// contiguous 64 KiB dirty blocks across stripe boundaries into single syscalls
+/// (cutting Windows VAD lock acquisitions & cross-CCD TLB shootdown IPIs).
+fn protect_cross_stripe_runs_unlocked(
+    blocks: &[usize],
+    outcomes: &mut Vec<VpOutcome>,
+    _vp_gate: &std::sync::RwLockReadGuard<'_, ()>,
+) {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    outcomes.clear();
+    outcomes.resize(blocks.len(), VpOutcome::None);
+    let has_soft = soft().is_some();
+
+    let set_ro = |from: usize, to: usize| {
+        let mut old = 0;
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        // SAFETY: title view memory; only its protection changes.
+        let mut done = unsafe {
+            VirtualProtect(
+                (from * BLOCK) as *const _,
+                (to - from) * BLOCK,
+                PAGE_READONLY,
+                &mut old,
+            ) != 0
+        };
+        if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+            // SAFETY: restore unexpected non-view protection.
+            unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
+            done = false;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(5, (to - from) as u64);
+            tally(8, started.elapsed().as_nanos() as u64);
+        }
+        done
+    };
+
+    let t = prof_refresh().then(std::time::Instant::now);
+    let mut i = 0usize;
+    while i < blocks.len() {
+        let b0 = blocks[i];
+        if !PENDING_PROTECT.has(b0) || block_left_alone(b0) || OPENING.has(b0) {
+            outcomes[i] = VpOutcome::Cancelled;
+            i += 1;
+            continue;
+        }
+        let run_idx_start = i;
+        let run_lo = b0;
+        let mut run_hi = b0 + 1;
+        i += 1;
+        while i < blocks.len() && blocks[i] == run_hi {
+            let b = blocks[i];
+            if !PENDING_PROTECT.has(b) || block_left_alone(b) || OPENING.has(b) {
+                break;
+            }
+            run_hi += 1;
+            i += 1;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::faultbook::note(crate::faultbook::What::Taken, run_lo, run_hi, 0);
+        PROTECTED.set_range(run_lo, run_hi);
+        let soft_list = if has_soft {
+            soft_runs(run_lo * BLOCK, (run_hi - run_lo) * BLOCK)
+        } else {
+            Vec::new()
+        };
+        if soft_list.is_empty() && set_ro(run_lo, run_hi) {
+            for out in &mut outcomes[run_idx_start..i] {
+                *out = VpOutcome::Protected;
+            }
+            continue;
+        }
+        let in_books = |block: usize| soft_list.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
+        let mut uncommitted_until = run_lo;
+        let mut block = run_lo;
+        while block < run_hi {
+            if in_books(block) {
+                let sub_start = block;
+                while block < run_hi && in_books(block) {
+                    outcomes[run_idx_start + (block - run_lo)] = VpOutcome::Soft;
+                    block += 1;
+                }
+                SOFT_GUARDS[0].fetch_add((block - sub_start) as u64, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            let sub_start = block;
+            while block < run_hi && !in_books(block) {
+                block += 1;
+            }
+            if block - sub_start > 1 && sub_start >= uncommitted_until && set_ro(sub_start, block) {
+                for b in sub_start..block {
+                    outcomes[run_idx_start + (b - run_lo)] = VpOutcome::Protected;
+                }
+                continue;
+            }
+            for b in sub_start..block {
+                if b >= uncommitted_until && set_ro(b, b + 1) {
+                    outcomes[run_idx_start + (b - run_lo)] = VpOutcome::Protected;
+                    continue;
+                }
+                PROTECTED.clear(b);
+                if b >= uncommitted_until {
+                    uncommitted_until = uncommitted_end(b);
+                    #[cfg(feature = "diagnostics")]
+                    tally(9, 1);
+                }
+                if b < uncommitted_until {
+                    outcomes[run_idx_start + (b - run_lo)] = VpOutcome::Absent(placeholder(b));
+                } else {
+                    outcomes[run_idx_start + (b - run_lo)] = VpOutcome::Cancelled;
+                }
+            }
+        }
+    }
+    if let Some(t) = t {
+        WPROF[2].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Multi-stripe unlocked view-guard path: plans all dirty stripes in Pass 1
+/// (marking `pending_protect` per shard with zero syscalls under lock),
+/// executes ONE cross-stripe coalesced `VirtualProtect` pass outside all
+/// `GUARDS` locks, and commits + plans aliases in Pass 2.
+fn guard_multistripe_unlocked(
+    first: usize,
+    last: usize,
+    rest: std::time::Duration,
+    commit_inline: bool,
+    scratch: &mut GuardScratch,
+    all_written: &mut Vec<usize>,
+    all_publishable: &mut Vec<usize>,
+) -> (bool, u64) {
+    let vp_gate = GUARD_VP_GATE.read().unwrap_or_else(|e| e.into_inner());
+    scratch.stripe_plans.clear();
+    scratch.cross_vp_blocks.clear();
+    let mut all_clean = true;
+    let mut cur = first;
+    // Pass 1: inspect each non-published stripe, mark `pending_protect` in bulk.
+    while cur < last {
+        let w = cur >> STRIPE_SHIFT;
+        let word_base = w << STRIPE_SHIFT;
+        let to = (word_base + 64).min(last);
+        let stripe_mask = in_word(word_base, cur, to);
+        let beside_w = BESIDE.word(w) & stripe_mask;
+        let unsettled_w = (OPENING.word(w) | TOLD.word(w)) & stripe_mask;
+        if (PUBLISHED.word(w) & stripe_mask) == stripe_mask
+            && beside_w == 0
+            && unsettled_w == 0
+        {
+            cur = to;
+            continue;
+        }
+        let s = guard_shard(cur);
+        let mut g = guard_lock_timed(s);
+        let mut clean_w = g.clean.word(w) & stripe_mask;
+        let beside_w = BESIDE.word(w) & stripe_mask;
+        let unsettled_w = (OPENING.word(w) | TOLD.word(w)) & stripe_mask;
+        if clean_w == stripe_mask && beside_w == 0 && unsettled_w == 0 {
+            let missing = clean_w & !PUBLISHED.word(w);
+            if missing != 0 {
+                PUBLISHED.set_word_mask(w, missing);
+                let raced = missing & (BESIDE.word(w) | OPENING.word(w) | TOLD.word(w));
+                if raced != 0 {
+                    PUBLISHED.clear_word_mask(w, raced);
+                }
+            }
+            cur = to;
+            continue;
+        }
+        all_clean = false;
+        let mut absent_w = g.absent.word(w) & stripe_mask;
+        let unsure_w = if absent_w != 0 { absent_w & !g.held.word(w) } else { 0 };
+        if unsure_w != 0 {
+            drop(g);
+            let uv_t = prof_refresh().then(std::time::Instant::now);
+            let mut came: Vec<(usize, bool)> = Vec::new();
+            let mut uncommitted_until = cur;
+            for bit in BitsOf(unsure_w) {
+                let block = word_base + bit;
+                if block >= uncommitted_until {
+                    uncommitted_until = uncommitted_end(block);
+                    #[cfg(feature = "diagnostics")]
+                    tally(9, 1);
+                }
+                if block >= uncommitted_until {
+                    came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+                }
+            }
+            if let Some(t) = uv_t {
+                WPROF[9].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                WPROF[12].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            g = guard_lock_timed(s);
+            for &(block, view) in &came {
+                if g.absent.remove(block) && !view {
+                    g.foreign.insert(block);
+                    VIEW_BLOCKS.clear(block);
+                }
+            }
+            clean_w = g.clean.word(w) & stripe_mask;
+            absent_w = g.absent.word(w) & stripe_mask;
+        }
+        let beside_w = BESIDE.word(w) & stripe_mask;
+        let unsettled_w = (OPENING.word(w) | TOLD.word(w)) & stripe_mask;
+        let known_w = ((clean_w & !beside_w) | absent_w) & !unsettled_w;
+        let written_w = stripe_mask & !known_w;
+        let mut pub_w = ((clean_w & !beside_w) | (absent_w & g.held.word(w))) & !unsettled_w & !PUBLISHED.word(w);
+        if written_w == 0 {
+            if pub_w != 0 {
+                PUBLISHED.set_word_mask(w, pub_w);
+                let raced = pub_w & (BESIDE.word(w) | OPENING.word(w) | TOLD.word(w));
+                if raced != 0 {
+                    PUBLISHED.clear_word_mask(w, raced);
+                }
+            }
+            cur = to;
+            continue;
+        }
+        let prot_w = g.protected.word(w);
+        let pend_w = g.pending_protect.word(w);
+        let mut need_mask = 0u64;
+        let mut prot_cover_mask = 0u64;
+        let mut pending_clean_mask = 0u64;
+        for bit in BitsOf(written_w) {
+            let block = word_base + bit;
+            if (unsettled_w >> bit) & 1 != 0 || unsettled(block, block + 1) {
+                continue;
+            }
+            if (prot_w >> bit) & 1 != 0 {
+                if (clean_w >> bit) & 1 != 0 {
+                    pub_w |= 1u64 << bit;
+                    continue;
+                }
+                pending_clean_mask |= 1u64 << bit;
+                prot_cover_mask |= 1u64 << bit;
+            } else if (pend_w >> bit) & 1 == 0
+                && !g.foreign.contains(&block)
+                && !g.left_alone(block)
+                && !if block_hot_diff_eligible(block) {
+                    g.rests_for_diff(block, rest)
+                } else {
+                    g.rests(block, rest)
+                }
+            {
+                need_mask |= 1u64 << bit;
+            }
+        }
+        let vp_start = scratch.cross_vp_blocks.len();
+        let token = if need_mask != 0 {
+            let tok = g.next_pending_token();
+            g.begin_pending_stripe(w, need_mask, tok);
+            for bit in BitsOf(need_mask) {
+                scratch.cross_vp_blocks.push(word_base + bit);
+            }
+            tok
+        } else {
+            0
+        };
+        let vp_end = scratch.cross_vp_blocks.len();
+        scratch.stripe_plans.push(StripePlan {
+            w,
+            s,
+            word_base,
+            written_w,
+            prot_cover_mask,
+            need_mask,
+            pending_clean_mask,
+            pub_w,
+            token,
+            vp_start,
+            vp_end,
+        });
+        cur = to;
+    }
+
+    // Coalesced cross-stripe VirtualProtect outside all `GUARDS` locks!
+    if !scratch.cross_vp_blocks.is_empty() {
+        protect_cross_stripe_runs_unlocked(&scratch.cross_vp_blocks, &mut scratch.cross_vp_outcomes, &vp_gate);
+    }
+
+    // Pass 2: commit outcomes + plan aliases + update `WRITTEN_EPOCHS` / `PUBLISHED`.
+    let mut max_committed = 0u64;
+    let prof = prof_refresh();
+    for pi in 0..scratch.stripe_plans.len() {
+        let plan = &scratch.stripe_plans[pi];
+        let w = plan.w;
+        let s = plan.s;
+        let word_base = plan.word_base;
+        let written_w = plan.written_w;
+        let prot_cover_mask = plan.prot_cover_mask;
+        let need_mask = plan.need_mask;
+        let mut pending_clean_mask = plan.pending_clean_mask;
+        let mut pub_w = plan.pub_w;
+        let token = plan.token;
+        let vp_start = plan.vp_start;
+        let vp_end = plan.vp_end;
+
+        let mut g = guard_lock_timed(s);
+        if need_mask != 0 {
+            let taken_mask = g.take_pending_stripe(w, token);
+            let opening_now = OPENING.word(w);
+            let mut prot_add_mask = 0u64;
+            let mut absent_add_mask = 0u64;
+            let mut held_add_mask = 0u64;
+            let mut clear_prot_mask = 0u64;
+            for idx in vp_start..vp_end {
+                let bit = scratch.cross_vp_blocks[idx] - word_base;
+                if (taken_mask >> bit) & 1 == 0 {
+                    continue;
+                }
+                match scratch.cross_vp_outcomes[idx] {
+                    VpOutcome::Protected | VpOutcome::Soft => {
+                        prot_add_mask |= 1u64 << bit;
+                        if (opening_now >> bit) & 1 == 0 {
+                            pending_clean_mask |= 1u64 << bit;
+                        }
+                    }
+                    VpOutcome::Absent(is_held) => {
+                        clear_prot_mask |= 1u64 << bit;
+                        absent_add_mask |= 1u64 << bit;
+                        if is_held {
+                            held_add_mask |= 1u64 << bit;
+                        }
+                    }
+                    VpOutcome::Cancelled | VpOutcome::None => {
+                        clear_prot_mask |= 1u64 << bit;
+                    }
+                }
+            }
+            if prot_add_mask != 0 {
+                g.protected.insert_word_mask(w, prot_add_mask);
+                VIEW_BLOCKS.set_word_mask(w, prot_add_mask);
+                WATCHED_BLOCKS.clear_word_mask(w, prot_add_mask);
+            }
+            if absent_add_mask != 0 {
+                g.absent.insert_word_mask(w, absent_add_mask);
+            }
+            if held_add_mask != 0 {
+                g.held.insert_word_mask(w, held_add_mask);
+            }
+            let clear_unprot = clear_prot_mask & !g.protected.word(w);
+            if clear_unprot != 0 {
+                PROTECTED.clear_word_mask(w, clear_unprot);
+            }
+        }
+        let cover_mask = (prot_cover_mask | need_mask) & g.protected.word(w);
+        if cover_mask != 0 {
+            let aliased_mask = cover_mask & crate::inplace::aliased_word(w);
+            if aliased_mask != 0 {
+                let pc_t = prof.then(std::time::Instant::now);
+                cover_in_shard_plan(
+                    &mut g,
+                    s,
+                    word_base,
+                    aliased_mask,
+                    &mut pending_clean_mask,
+                    &mut scratch.deferred,
+                    &mut scratch.alias_scratch,
+                );
+                if !scratch.alias_scratch.to_vp.is_empty() {
+                    scratch.alias_scratch.to_vp.sort_unstable();
+                    scratch.alias_scratch.to_vp.dedup();
+                    scratch.alias_scratch.marked.clear();
+                    let atok = g.next_pending_token();
+                    for &ob in &scratch.alias_scratch.to_vp {
+                        if !g.protected.contains(ob) && !g.pending_protect.contains(ob) {
+                            g.begin_pending(ob, atok);
+                            scratch.alias_scratch.marked.push(ob);
+                        }
+                    }
+                    if !scratch.alias_scratch.marked.is_empty() {
+                        drop(g);
+                        protect_alias_runs_unlocked(
+                            &scratch.alias_scratch.marked,
+                            prof,
+                            &vp_gate,
+                            &mut scratch.vp_results,
+                            &mut scratch.vp_active,
+                        );
+                        g = guard_lock_timed(s);
+                        for &(ob, outcome) in scratch.vp_results.iter() {
+                            if !g.take_pending(ob, atok) {
+                                continue;
+                            }
+                            match outcome {
+                                AliasVpOutcome::Protected => {
+                                    g.protected.insert(ob);
+                                }
+                                AliasVpOutcome::Failed => {
+                                    if !g.protected.contains(ob) {
+                                        PROTECTED.clear(ob);
+                                    }
+                                    g.rest_for(ob, std::time::Duration::from_millis(50));
+                                }
+                                AliasVpOutcome::Cancelled => {
+                                    if !g.protected.contains(ob) {
+                                        PROTECTED.clear(ob);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut failed_blocks = 0u64;
+                    for &(parent, ob) in &scratch.alias_scratch.need_same {
+                        if !g.protected.contains(ob)
+                            || OPENING.has(ob)
+                            || unsettled(parent, parent + 1)
+                        {
+                            failed_blocks += 1;
+                            pending_clean_mask &= !(1u64 << (parent - word_base));
+                            g.clean.remove(parent);
+                        }
+                    }
+                    for &(parent, ob) in &scratch.alias_scratch.need_cross {
+                        if !PROTECTED.has(ob)
+                            || PENDING_PROTECT.has(ob)
+                            || !ALIASED.has(ob)
+                            || OPENING.has(ob)
+                            || unsettled(parent, parent + 1)
+                        {
+                            failed_blocks += 1;
+                            pending_clean_mask &= !(1u64 << (parent - word_base));
+                            g.clean.remove(parent);
+                        }
+                    }
+                    if prof && failed_blocks != 0 {
+                        PCOV_PROF[4].fetch_add(failed_blocks, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                if let Some(t) = pc_t {
+                    WPROF[10].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        let unsettled_now = OPENING.word(w) | TOLD.word(w);
+        pending_clean_mask &= !unsettled_now;
+        let settled_written = written_w & !unsettled_now;
+        let took_beside = BESIDE.take_word_mask(w, settled_written);
+        if took_beside != 0 {
+            for bit in BitsOf(took_beside) {
+                put_count(word_base + bit).store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        pending_clean_mask &= g.protected.word(w);
+        if commit_inline {
+            let jw_t = prof.then(std::time::Instant::now);
+            let shard_now = next_asking();
+            if HAS_PARTIAL.word(w) == 0 {
+                WRITTEN_EPOCHS.swap_max_word_mask(w, written_w, shard_now);
+            } else {
+                for bit in BitsOf(written_w) {
+                    note_global_page(word_base + bit, WHOLE, shard_now);
+                }
+            }
+            advance_journal_committed(shard_now);
+            max_committed = max_committed.max(shard_now);
+            if let Some(t) = jw_t {
+                WPROF[8].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            let busy_now = OPENING.word(w) | BESIDE.word(w) | TOLD.word(w);
+            if pending_clean_mask != 0 {
+                let cleanable = pending_clean_mask & g.protected.word(w) & !busy_now;
+                if cleanable != 0 {
+                    g.clean.insert_word_mask(w, cleanable);
+                }
+            }
+            let clean_now = g.clean.word(w);
+            if prot_cover_mask != 0 {
+                pub_w |= clean_now & prot_cover_mask;
+            }
+            if need_mask != 0 {
+                pub_w |= (clean_now | g.held.word(w)) & need_mask;
+            }
+            if pub_w != 0 {
+                let ok_pub = pub_w & (clean_now | (g.absent.word(w) & g.held.word(w))) & !busy_now;
+                if ok_pub != 0 {
+                    PUBLISHED.set_word_mask(w, ok_pub);
+                    let raced = ok_pub & (BESIDE.word(w) | OPENING.word(w) | TOLD.word(w));
+                    if raced != 0 {
+                        PUBLISHED.clear_word_mask(w, raced);
+                    }
+                }
+            }
+        } else {
+            if pending_clean_mask != 0 {
+                let busy_now = OPENING.word(w) | BESIDE.word(w) | TOLD.word(w);
+                let cleanable = pending_clean_mask & g.protected.word(w) & !busy_now;
+                if cleanable != 0 {
+                    g.clean.insert_word_mask(w, cleanable);
+                }
+            }
+            let clean_now = g.clean.word(w);
+            if prot_cover_mask != 0 {
+                pub_w |= clean_now & prot_cover_mask;
+            }
+            if need_mask != 0 {
+                pub_w |= (clean_now | g.held.word(w)) & need_mask;
+            }
+            if pub_w != 0 {
+                all_publishable.extend(BitsOf(pub_w).map(|bit| word_base + bit));
+            }
+        }
+        drop(g);
+        if !commit_inline {
+            all_written.extend(BitsOf(written_w).map(|bit| word_base + bit));
+        }
+    }
+    drop(vp_gate);
+    (all_clean, max_committed)
 }
 
 fn guard_inner(start: usize, end: usize, commit_inline: bool) -> Option<(Vec<usize>, Vec<usize>, u64)> {
@@ -4809,8 +5867,8 @@ fn guard_inner(start: usize, end: usize, commit_inline: bool) -> Option<(Vec<usi
     // (Blocks written through our view by the heap hooks are told first.)
     crate::heap_hooks::tell_watch();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    let known = PROTECTED.any(first, first + 1)
-        || VIEW_BLOCKS.any(first, first + 1)
+    let known = PROTECTED.has(first)
+        || VIEW_BLOCKS.has(first)
         || {
             let g = guard_lock_timed(guard_shard(first));
             let hit = g.protected.contains(first) || g.absent.contains(first);
@@ -4829,41 +5887,56 @@ fn guard_inner(start: usize, end: usize, commit_inline: bool) -> Option<(Vec<usi
     let rest = rest();
     let mut all_written = Vec::new();
     let mut all_publishable = Vec::new();
-    let mut max_committed = 0u64;
-    let mut all_clean = true;
-    let mut cur = first;
-    let mut need: Vec<usize> = Vec::new();
-    let mut deferred_aliases: Vec<(usize, usize, Vec<usize>)> = Vec::new();
-    let mut alias_scratch = AliasScratch::default();
-    while cur < last {
-        let w = cur >> STRIPE_SHIFT;
-        let word_base = w << STRIPE_SHIFT;
-        let to = (word_base + 64).min(last);
-        let (clean, committed) = guard_stripe(
-            w,
-            cur,
-            to,
+    let mut scratch = GUARD_TLS.with_borrow_mut(std::mem::take);
+    scratch.deferred.clear();
+    let (all_clean, mut max_committed) = if unlocked_vp() && last > first && ((last - 1) >> STRIPE_SHIFT) > (first >> STRIPE_SHIFT) {
+        guard_multistripe_unlocked(
+            first,
+            last,
             rest,
             commit_inline,
-            &mut need,
-            &mut deferred_aliases,
-            &mut alias_scratch,
+            &mut scratch,
             &mut all_written,
             &mut all_publishable,
-        );
-        all_clean &= clean;
-        max_committed = max_committed.max(committed);
-        cur = to;
-    }
-    if !deferred_aliases.is_empty() {
+        )
+    } else {
+        let mut max_c = 0u64;
+        let mut clean_all = true;
+        let mut cur = first;
+        while cur < last {
+            let w = cur >> STRIPE_SHIFT;
+            let word_base = w << STRIPE_SHIFT;
+            let to = (word_base + 64).min(last);
+            let (clean, committed) = guard_stripe(
+                w,
+                cur,
+                to,
+                rest,
+                commit_inline,
+                &mut scratch.need,
+                &mut scratch.deferred,
+                &mut scratch.alias_scratch,
+                &mut scratch.vp_results,
+                &mut scratch.vp_active,
+                &mut all_written,
+                &mut all_publishable,
+            );
+            clean_all &= clean;
+            max_c = max_c.max(committed);
+            cur = to;
+        }
+        (clean_all, max_c)
+    };
+    if !scratch.deferred.is_empty() {
         let deferred_committed = finish_deferred_aliases(
-            &mut deferred_aliases,
+            &mut scratch,
             rest,
             commit_inline,
             &mut all_publishable,
         );
         max_committed = max_committed.max(deferred_committed);
     }
+    GUARD_TLS.with_borrow_mut(|slot| *slot = scratch);
     #[cfg(feature = "diagnostics")]
     {
         tally(if all_clean { 3 } else { 4 }, 1);
@@ -5083,20 +6156,21 @@ fn protect_runs_unlocked(
 
 /// Executes coalesced `VirtualProtect(..., PAGE_READONLY)` calls for sorted
 /// alias blocks strictly outside `GUARDS[shard]`, while caller holds
-/// `GUARD_VP_GATE.read()` across planning -> VP -> commit.
+/// `GUARD_VP_GATE.read()` across planning -> VP -> commit. Reuses `results`
+/// and `active` scratch buffers (zero allocations).
 fn protect_alias_runs_unlocked(
     blocks: &[usize],
     prof: bool,
     _vp_gate: &std::sync::RwLockReadGuard<'_, ()>,
-) -> Vec<(usize, AliasVpOutcome)> {
+    results: &mut Vec<(usize, AliasVpOutcome)>,
+    active: &mut Vec<(usize, usize)>,
+) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
-    let mut results: Vec<(usize, AliasVpOutcome)> = blocks
-        .iter()
-        .map(|&b| (b, AliasVpOutcome::Cancelled))
-        .collect();
-    let mut active: Vec<(usize, usize)> = Vec::with_capacity(blocks.len());
+    results.clear();
+    results.extend(blocks.iter().map(|&b| (b, AliasVpOutcome::Cancelled)));
+    active.clear();
     for (idx, &b) in blocks.iter().enumerate() {
-        if PENDING_PROTECT.any(b, b + 1) && !block_left_alone(b) && !OPENING.any(b, b + 1) {
+        if PENDING_PROTECT.has(b) && !block_left_alone(b) && !OPENING.has(b) {
             active.push((b, idx));
         }
     }
@@ -5184,7 +6258,6 @@ fn protect_alias_runs_unlocked(
             results[idx].1 = protect_one(b);
         }
     }
-    results
 }
 
 /// Plans same-shard and cross-shard alias protection for one 4 MiB stripe
@@ -5195,7 +6268,7 @@ fn cover_in_shard_plan(
     word_base: usize,
     aliased_mask: u64,
     pending_clean_mask: &mut u64,
-    deferred_aliases: &mut Vec<(usize, usize, Vec<usize>)>,
+    deferred_aliases: &mut DeferredAliases,
     scratch: &mut AliasScratch,
 ) {
     let prof = prof_refresh();
@@ -5244,12 +6317,11 @@ fn cover_in_shard_plan(
             #[cfg(feature = "diagnostics")]
             ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             g.alias(block);
-            if has_cross && (need_cross_lock || TOLD.any(block, block + 1) || BESIDE.any(block, block + 1)) {
+            if has_cross && (need_cross_lock || TOLD.has(block) || BESIDE.has(block)) {
                 deferred += 1;
                 *pending_clean_mask &= !(1u64 << (block - word_base));
                 g.clean.remove(block);
-                let others: Vec<usize> = all_views.iter().copied().filter(|&at| at != self_page).collect();
-                deferred_aliases.push((shard, block, others));
+                deferred_aliases.push(shard, block, self_page, all_views);
                 return;
             }
             let mut covered = true;
@@ -5321,7 +6393,7 @@ fn cover_in_shard_mask(
     shard: usize,
     word_base: usize,
     aliased_mask: u64,
-    deferred_aliases: &mut Vec<(usize, usize, Vec<usize>)>,
+    deferred_aliases: &mut DeferredAliases,
     scratch: &mut AliasScratch,
 ) -> bool {
     let mut all = true;
@@ -5371,12 +6443,11 @@ fn cover_in_shard_mask(
             #[cfg(feature = "diagnostics")]
             ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             g.alias(block);
-            if has_cross && (need_cross_lock || TOLD.any(block, block + 1) || BESIDE.any(block, block + 1)) {
+            if has_cross && (need_cross_lock || TOLD.has(block) || BESIDE.has(block)) {
                 all = false;
                 deferred += 1;
                 g.clean.remove(block);
-                let others: Vec<usize> = all_views.iter().copied().filter(|&at| at != self_page).collect();
-                deferred_aliases.push((shard, block, others));
+                deferred_aliases.push(shard, block, self_page, all_views);
                 return;
             }
             let mut covered = true;

@@ -299,3 +299,236 @@ fn draw_zero_alloc_bench() {
         base_ns / fast_ns
     );
 }
+
+/// Realistic `--release` pre-screen for `draw/table_cache.rs` + `draw/bind.rs`
+/// hot paths scaled to PID 16440's 68.2K calls / 153 lists per frame
+/// (warmup + 25 samples, median / p95 / IQR, anti-DCE `black_box`, correctness checks).
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_draw_table_hotpath() {
+    use super::RecordHash;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 25;
+    // Per-frame workload scaled to 68.2K calls across 153 lists (~40K fresh-table checks,
+    // avg 16 slots/table, ~68.2K direct L1 checks + FreshTable::find_ready checks).
+    const FRESH_TABLES_PER_FRAME: usize = 40_000;
+    const SLOTS_PER_TABLE: usize = 16;
+    const CALLS_PER_FRAME: usize = 68_200;
+
+    // Simulated descriptor heap memory: 32 bytes per slot (64 tables * 16 slots).
+    let mut heap_mem = vec![[0u32; 8]; 64 * SLOTS_PER_TABLE];
+    for (i, slot) in heap_mem.iter_mut().enumerate() {
+        slot[0] = 0x5649_4557; // VIEW_TAG
+        slot[1] = (i as u32).wrapping_mul(2654435761);
+        slot[2] = (i as u32) & 0xff;
+    }
+    let base_ptr = heap_mem.as_ptr() as u64;
+
+    // 1. Fresh-table key hashing: baseline (768B MaybeUninit stack spill + serial RecordHash::add)
+    //    vs optimized (2-lane RecordHash::hash_slots with zero stack spill).
+    let mut base_hash_samples = Vec::with_capacity(SAMPLES);
+    let mut opt_hash_samples = Vec::with_capacity(SAMPLES);
+    let mut base_checksum = 0u64;
+    let mut opt_checksum = 0u64;
+    for iter in 0..(WARMUP + SAMPLES) {
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for f in 0..FRESH_TABLES_PER_FRAME {
+            let table = black_box(base_ptr + ((f & 63) * SLOTS_PER_TABLE * 32) as u64);
+            let n = black_box(SLOTS_PER_TABLE as u32);
+            let mut rec_words = [const { std::mem::MaybeUninit::<[u32; 3]>::uninit() }; 64];
+            let stack_n = (n as usize).min(rec_words.len());
+            let mut h = RecordHash::default();
+            for (k, dst) in rec_words.iter_mut().enumerate().take(stack_n) {
+                let at = table + (k as u64) * 32;
+                // SAFETY: `heap_mem` holds 64 * SLOTS_PER_TABLE 32-byte slots.
+                let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                dst.write(w);
+                h.add(w);
+            }
+            acc ^= h.0;
+        }
+        let base_ns = t0.elapsed().as_nanos() as f64;
+        black_box(acc);
+
+        let t1 = Instant::now();
+        let mut opt_acc = 0u64;
+        for f in 0..FRESH_TABLES_PER_FRAME {
+            let table = black_box(base_ptr + ((f & 63) * SLOTS_PER_TABLE * 32) as u64);
+            let n = black_box(SLOTS_PER_TABLE as u32);
+            // SAFETY: `heap_mem` holds 64 * SLOTS_PER_TABLE 32-byte slots.
+            opt_acc ^= unsafe { RecordHash::hash_slots(table, n) };
+        }
+        let opt_ns = t1.elapsed().as_nanos() as f64;
+        black_box(opt_acc);
+
+        if iter >= WARMUP {
+            base_hash_samples.push(base_ns);
+            opt_hash_samples.push(opt_ns);
+            base_checksum = acc;
+            opt_checksum = opt_acc;
+        }
+    }
+    assert_ne!(base_checksum, 0);
+    assert_ne!(opt_checksum, 0);
+
+    // 2. Direct-table L1 hit path: baseline (4 nested TLS RefCell borrows + 2x watch::changes)
+    //    vs optimized (2 L1 TLS RefCell borrows + 1x watch::changes + hoisted TESTED_DEPTH).
+    let mut base_l1_samples = Vec::with_capacity(SAMPLES);
+    let mut opt_l1_samples = Vec::with_capacity(SAMPLES);
+    let mut base_l1_hits = 0u64;
+    let mut opt_l1_hits = 0u64;
+    for iter in 0..(WARMUP + SAMPLES) {
+        let mut l1_buf = [(0u64, 0u64, 0u64); 512];
+        let mut l1_tex = [(0u64, 0u64, 0u64, 0usize, 0u8); 1024];
+        let watch_hi = crate::watch::changes().rotate_left(32);
+        let cur_epoch = 1u64.wrapping_add(watch_hi);
+        let cur_w_epoch = 1u64.wrapping_add(watch_hi);
+        for slot in 0..64u64 {
+            let handle = base_ptr + slot * 32;
+            let dkey = (slot << 32) | slot;
+            if slot & 1 == 0 {
+                l1_buf[super::direct_l1_idx(handle)] = (cur_w_epoch, handle, dkey);
+            } else {
+                l1_tex[super::direct_tex_l1_idx(handle)] = (cur_epoch, handle, dkey, 0, 0);
+            }
+        }
+        super::SAME_BUF_L1.with_borrow_mut(|dst| *dst = l1_buf);
+        super::SAME_TEX_L1.with_borrow_mut(|dst| *dst = l1_tex);
+
+        // Baseline: 4 nested RefCell borrows + 2x watch::changes per draw
+        let t0 = Instant::now();
+        let mut bhits = 0u64;
+        for c in 0..(CALLS_PER_FRAME / 4) {
+            let e0 = 1u64.wrapping_add(crate::watch::changes().rotate_left(32));
+            let w0 = 1u64.wrapping_add(crate::watch::changes().rotate_left(32));
+            super::SAME_BUF_L1.with_borrow_mut(|l1| {
+                super::SAME_TEX_L1.with_borrow_mut(|l1t| {
+                    super::SAME_ENTRIES.with_borrow_mut(|_| {
+                        super::SAME_BUF_ENTRIES.with_borrow_mut(|_| {
+                            for k in 0..4u64 {
+                                let slot = ((c as u64) * 4 + k) & 63;
+                                let handle = black_box(base_ptr + slot * 32);
+                                let dkey = black_box((slot << 32) | slot);
+                                if l1[super::direct_l1_idx(handle)] == (w0, handle, dkey) {
+                                    bhits += 1;
+                                    continue;
+                                }
+                                let te = l1t[super::direct_tex_l1_idx(handle)];
+                                if te.0 == e0 && te.1 == handle && te.2 == dkey {
+                                    let db = super::TESTED_DEPTH.get();
+                                    if te.3 == db.0 {
+                                        bhits += 1;
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+        }
+        let base_ns = t0.elapsed().as_nanos() as f64;
+        black_box(bhits);
+
+        // Optimized: 2 L1 RefCell borrows + 1x watch::changes + hoisted TESTED_DEPTH
+        let t1 = Instant::now();
+        let mut ohits = 0u64;
+        for c in 0..(CALLS_PER_FRAME / 4) {
+            let whi = crate::watch::changes().rotate_left(32);
+            let e0 = 1u64.wrapping_add(whi);
+            let w0 = 1u64.wrapping_add(whi);
+            let db = super::TESTED_DEPTH.get();
+            super::SAME_BUF_L1.with_borrow_mut(|l1| {
+                super::SAME_TEX_L1.with_borrow_mut(|l1t| {
+                    for k in 0..4u64 {
+                        let slot = ((c as u64) * 4 + k) & 63;
+                        let handle = black_box(base_ptr + slot * 32);
+                        let dkey = black_box((slot << 32) | slot);
+                        if l1[super::direct_l1_idx(handle)] == (w0, handle, dkey) {
+                            ohits += 1;
+                            continue;
+                        }
+                        let te = l1t[super::direct_tex_l1_idx(handle)];
+                        if te.0 == e0 && te.1 == handle && te.2 == dkey && te.3 == db.0 {
+                            ohits += 1;
+                        }
+                    }
+                });
+            });
+        }
+        let opt_ns = t1.elapsed().as_nanos() as f64;
+        black_box(ohits);
+        assert_eq!(bhits, ohits);
+
+        if iter >= WARMUP {
+            base_l1_samples.push(base_ns);
+            opt_l1_samples.push(opt_ns);
+            base_l1_hits = bhits;
+            opt_l1_hits = ohits;
+        }
+    }
+    assert_eq!(base_l1_hits, opt_l1_hits);
+    assert!(opt_l1_hits > 0);
+
+    // 3. FreshTable::find_ready + note_ready hot path (68.2K calls/frame, 95% One-reader hit)
+    let mut ft_samples = Vec::with_capacity(SAMPLES);
+    let mut ft_hits = 0u64;
+    for iter in 0..(WARMUP + SAMPLES) {
+        let mut tables: Vec<FreshTable> = (0..64).map(|i| FreshTable::new(i * 16, i & 1 == 0, true)).collect();
+        let t0 = Instant::now();
+        let mut hits = 0u64;
+        for c in 0..CALLS_PER_FRAME {
+            let epoch = (c >> 7) as u64 + 1;
+            let tbl = &mut tables[c & 63];
+            let reader = ReadyReader {
+                plan: black_box(0x10000 + (c & 3) * 64),
+                tested_depth: 0,
+                direct_len: 4,
+                stores: false,
+                image_stores: false,
+                depth: false,
+            };
+            if let Some(d) = tbl.find_ready(epoch, &reader) {
+                hits += 1 + u64::from(d);
+            } else {
+                tbl.note_ready(epoch, reader, (c & 15) == 0);
+            }
+        }
+        let ns = t0.elapsed().as_nanos() as f64;
+        black_box(hits);
+        if iter >= WARMUP {
+            ft_samples.push(ns);
+            ft_hits = hits;
+        }
+    }
+    assert!(ft_hits > 0);
+
+    let stats = |mut s: Vec<f64>| -> (f64, f64, f64) {
+        s.sort_by(|a, b| a.total_cmp(b));
+        (s[s.len() / 2], s[(s.len() * 95) / 100], s[(s.len() * 3) / 4] - s[s.len() / 4])
+    };
+    let (bh_med, bh_p95, bh_iqr) = stats(base_hash_samples);
+    let (oh_med, oh_p95, oh_iqr) = stats(opt_hash_samples);
+    println!(
+        "[perf-screen] draw.fresh_hash(40K*16): base med={:.3}ms p95={:.3}ms iqr={:.3}ms ({:.1} ns/op) -> opt med={:.3}ms p95={:.3}ms iqr={:.3}ms ({:.1} ns/op) | speedup={:.2}x",
+        bh_med / 1e6, bh_p95 / 1e6, bh_iqr / 1e6, bh_med / FRESH_TABLES_PER_FRAME as f64,
+        oh_med / 1e6, oh_p95 / 1e6, oh_iqr / 1e6, oh_med / FRESH_TABLES_PER_FRAME as f64,
+        bh_med / oh_med,
+    );
+    let (bl_med, bl_p95, bl_iqr) = stats(base_l1_samples);
+    let (ol_med, ol_p95, ol_iqr) = stats(opt_l1_samples);
+    println!(
+        "[perf-screen] draw.direct_l1(68.2K): base med={:.3}ms p95={:.3}ms iqr={:.3}ms ({:.1} ns/op) -> opt med={:.3}ms p95={:.3}ms iqr={:.3}ms ({:.1} ns/op) | speedup={:.2}x",
+        bl_med / 1e6, bl_p95 / 1e6, bl_iqr / 1e6, bl_med / CALLS_PER_FRAME as f64,
+        ol_med / 1e6, ol_p95 / 1e6, ol_iqr / 1e6, ol_med / CALLS_PER_FRAME as f64,
+        bl_med / ol_med,
+    );
+    let (ft_med, ft_p95, ft_iqr) = stats(ft_samples);
+    println!(
+        "[perf-screen] draw.find_ready(68.2K): opt med={:.3}ms p95={:.3}ms iqr={:.3}ms ({:.1} ns/op)",
+        ft_med / 1e6, ft_p95 / 1e6, ft_iqr / 1e6, ft_med / CALLS_PER_FRAME as f64,
+    );
+}

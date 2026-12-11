@@ -1932,11 +1932,84 @@ impl Copied<'_> {
     }
 }
 
+/// AVX2 4×32-byte (128B) SIMD scanner for 32-byte view descriptor records:
+/// compares 4 records per iteration with `vpxor`/`vpor`/`vptest` and updates
+/// only differing records from already-loaded `ymm` registers without `memcmp`
+/// or `memcpy` call overhead.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_records_32_avx2(last: &mut [u8], records: &[u8], first: u32, out: &mut Vec<u32>) {
+    use std::arch::x86_64::*;
+
+    let total = last.len().min(records.len()) / 32;
+    let mut dst = last.as_mut_ptr();
+    let mut src = records.as_ptr();
+    let mut slot = 0usize;
+    let vec_end = total & !3;
+
+    while slot < vec_end {
+        // SAFETY: `slot + 4 <= total`, so `[0..128)` is in-bounds of both `dst` and `src`.
+        unsafe {
+            let n0 = _mm256_loadu_si256(src.cast::<__m256i>());
+            let n1 = _mm256_loadu_si256(src.add(32).cast::<__m256i>());
+            let n2 = _mm256_loadu_si256(src.add(64).cast::<__m256i>());
+            let n3 = _mm256_loadu_si256(src.add(96).cast::<__m256i>());
+            let x0 = _mm256_xor_si256(n0, _mm256_loadu_si256(dst.cast::<__m256i>()));
+            let x1 = _mm256_xor_si256(n1, _mm256_loadu_si256(dst.add(32).cast::<__m256i>()));
+            let x2 = _mm256_xor_si256(n2, _mm256_loadu_si256(dst.add(64).cast::<__m256i>()));
+            let x3 = _mm256_xor_si256(n3, _mm256_loadu_si256(dst.add(96).cast::<__m256i>()));
+            let any = _mm256_or_si256(_mm256_or_si256(x0, x1), _mm256_or_si256(x2, x3));
+            if _mm256_testz_si256(any, any) == 0 {
+                if _mm256_testz_si256(x0, x0) == 0 {
+                    _mm256_storeu_si256(dst.cast::<__m256i>(), n0);
+                    out.push(first + slot as u32);
+                }
+                if _mm256_testz_si256(x1, x1) == 0 {
+                    _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), n1);
+                    out.push(first + (slot + 1) as u32);
+                }
+                if _mm256_testz_si256(x2, x2) == 0 {
+                    _mm256_storeu_si256(dst.add(64).cast::<__m256i>(), n2);
+                    out.push(first + (slot + 2) as u32);
+                }
+                if _mm256_testz_si256(x3, x3) == 0 {
+                    _mm256_storeu_si256(dst.add(96).cast::<__m256i>(), n3);
+                    out.push(first + (slot + 3) as u32);
+                }
+            }
+            dst = dst.add(128);
+            src = src.add(128);
+        }
+        slot += 4;
+    }
+
+    while slot < total {
+        // SAFETY: `slot < total`, so `[0..32)` is in-bounds of both `dst` and `src`.
+        unsafe {
+            let n = _mm256_loadu_si256(src.cast::<__m256i>());
+            let x = _mm256_xor_si256(n, _mm256_loadu_si256(dst.cast::<__m256i>()));
+            if _mm256_testz_si256(x, x) == 0 {
+                _mm256_storeu_si256(dst.cast::<__m256i>(), n);
+                out.push(first + slot as u32);
+            }
+            dst = dst.add(32);
+            src = src.add(32);
+        }
+        slot += 1;
+    }
+}
+
 /// The records (`step` bytes each, the first is slot `first`) that differ
 /// between `last` and `records` (of one length) go into `out` and `last`.
-/// Most of a changed page is as it was: it is looked at sixteen records at a
-/// time.
+/// Most of a changed page is as it was: 32-byte view records use an AVX2
+/// 128-byte-at-a-time scan on x86-64, falling back to 16-record blocks.
 pub(super) fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    #[cfg(target_arch = "x86_64")]
+    if step == 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime `avx2` check succeeded.
+        unsafe { changed_records_32_avx2(last, records, first, out) };
+        return;
+    }
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {

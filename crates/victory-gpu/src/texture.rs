@@ -640,9 +640,10 @@ pub(crate) fn host_written(resource: This) {
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
             HOST_WRITTEN_AT
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+            HOST_WRITTEN_AT_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -650,15 +651,19 @@ pub(crate) fn host_written(resource: This) {
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
 /// format).
-static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
-    Mutex::new(std::collections::BTreeMap::new());
+static HOST_WRITTEN_AT: std::sync::RwLock<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+static HOST_WRITTEN_AT_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The title texture the host copied into whose memory starts at `address`
 /// and that is laid out as description words `desc` say (width, height,
 /// layers and levels, a format of the same family): a view the title
 /// places there reads what the copy wrote ([`crate::resource::texture_at`]).
 pub(crate) fn host_written_like(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if !HOST_WRITTEN_AT_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let map = HOST_WRITTEN_AT.read().unwrap_or_else(|e| e.into_inner());
     let &(_, width, height, layers_levels, format, resource) = map.get(&address)?;
     let family = |f: u32| crate::resource::family(crate::resource::pc_format(f));
     (desc[5] == 0 && (desc[4], desc[6], desc[7]) == (width, height, layers_levels) && family(desc[8]) == family(format))
@@ -677,7 +682,10 @@ static SEEDS_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// with description words `desc` can take: the same width, height and
 /// layers, the same bytes per element or block, no fewer levels.
 pub(crate) fn host_written_block_like(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if !HOST_WRITTEN_AT_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let map = HOST_WRITTEN_AT.read().unwrap_or_else(|e| e.into_inner());
     let &(_, width, height, layers_levels, format, resource) = map.get(&address)?;
     let block = |f: u32| crate::resource::element(crate::resource::pc_format(f));
     (desc[5] == 0
@@ -809,8 +817,11 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
 /// card in the other texture, where no shader that reads this view finds
 /// them.
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
+    if !HOST_WRITTEN_AT_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let hit = {
-        let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let map = HOST_WRITTEN_AT.read().unwrap_or_else(|e| e.into_inner());
         map.range(..=address)
             .next_back()
             .filter(|(at, d)| address < **at + d.0)
@@ -862,7 +873,13 @@ pub(crate) fn forget(resource: usize) {
     }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    if HOST_WRITTEN_AT_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        let mut hwa = HOST_WRITTEN_AT.write().unwrap_or_else(|e| e.into_inner());
+        hwa.retain(|_, d| d.5 != resource);
+        if hwa.is_empty() {
+            HOST_WRITTEN_AT_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
     if let Some(set) = WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         set.remove(&resource);
     }
@@ -2815,6 +2832,10 @@ pub(crate) fn wholly_unmapped(at: usize, len: usize, _reading: &crate::watch::Re
 /// answer is none without a look at the pages between (two queries for the
 /// slots whose texture is away, which are asked again and again).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
     if len == 0 {
         return 0;
     }
@@ -2826,22 +2847,44 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     if let Some(there) = crate::inplace::shown_bytes(start, len) {
         return there;
     }
-    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
-        return 0;
-    }
-    // By 64 KiB block, one page asked of each: the title's memory is mapped
-    // in blocks of that size (the console's page), and the answer is a
-    // measure of how much of a texture has arrived, not a promise that every
-    // byte can be read (the upload reads through the kernel).
-    const BLOCK: usize = 64 << 10;
+    // Step whole VirtualQuery regions instead of probing every 64 KiB block
+    // via single-page `K32QueryWorkingSetEx`: a contiguous 16–64 MiB committed
+    // texture resolves in 1 kernel call instead of 256–1,024 syscalls.
     let mut there = 0u64;
-    let mut block = start & !(BLOCK - 1);
-    while block < end {
-        let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
-        if readable(lo, 1, true).0 == 1 {
-            there += (hi - lo) as u64;
+    let mut cursor = start;
+    while cursor < end {
+        // SAFETY: `VirtualQuery` writes `info` and does not dereference `cursor`.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(cursor as *const _, &mut info, size_of_val(&info)) };
+        let base = info.BaseAddress as usize;
+        let Some(next) = base.checked_add(info.RegionSize) else {
+            break;
+        };
+        if n != size_of_val(&info) || base > cursor || next <= cursor {
+            break;
         }
-        block = block.saturating_add(BLOCK);
+        let hi = next.min(end);
+        let base_prot = info.Protect & 0xFF;
+        let readable_prot = matches!(
+            base_prot,
+            PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY
+        );
+        if info.State == MEM_COMMIT && readable_prot {
+            there += (hi - cursor) as u64;
+        }
+        cursor = hi;
+    }
+    if there < len as u64 && crate::watch::soft().is_some() {
+        let soft_total: u64 = crate::watch::soft_runs(start, len)
+            .into_iter()
+            .map(|(_, bytes)| bytes as u64)
+            .sum();
+        there = there.max(soft_total).min(len as u64);
     }
     there
 }

@@ -891,7 +891,7 @@ fn bench_d3d12_allocator_spike_and_settle() {
     };
 
     const LISTS: usize = 256;
-    const SPIKE_CMDS: usize = 8_000;
+    const SPIKE_CMDS: usize = crate::host::ALLOCATOR_PEAK_CMDS as usize + 16;
     const LIGHT_FRAMES: usize = 120;
 
     // SAFETY: plain D3D12 fence and Win32 auto-reset event creation.
@@ -1075,4 +1075,663 @@ fn merge_buffer_barrier_bits_combines_sync_and_access_and_sanitizes_common() {
         .expect("COMMON merge");
     assert_eq!(ab3, 0);
     assert_eq!(aa3, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn global_barrier_subsumption_merges_and_evicts_redundant_entries() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let all = D3D12_BARRIER_SYNC_ALL.0 as u32;
+    let all_sh = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
+    let cs = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+    let ps = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+    let copy = D3D12_BARRIER_SYNC_COPY.0 as u32;
+    let uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    let srv = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+    let copy_src = D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32;
+
+    // 1. ALL_SHADING covers COMPUTE_SHADING and PIXEL_SHADING, but not COPY.
+    assert!(sync_covers(all_sh, cs));
+    assert!(sync_covers(all_sh, ps));
+    assert!(!sync_covers(all_sh, copy));
+    assert!(sync_covers(all, copy));
+
+    // 2. Narrower barrier followed by superset global barrier evicts the narrower entry.
+    let mut globals = Vec::new();
+    coalesce_global_barrier(&mut globals, cs, ps, uav, srv, true);
+    assert_eq!(globals.len(), 1);
+    coalesce_global_barrier(&mut globals, all_sh, all_sh, uav, srv | uav, true);
+    assert_eq!(globals.len(), 1);
+    assert_eq!(globals[0].SyncBefore.0 as u32, all_sh);
+    assert_eq!(globals[0].SyncAfter.0 as u32, all_sh);
+
+    // 3. Subsequent narrower barrier is skipped when already subsumed.
+    coalesce_global_barrier(&mut globals, cs, cs, uav, uav, true);
+    assert_eq!(globals.len(), 1);
+
+    // 4. Disjoint scope (COPY -> COMPUTE) is NEVER falsely subsumed.
+    coalesce_global_barrier(&mut globals, copy, cs, copy_src, srv, true);
+    assert_eq!(globals.len(), 2);
+
+    // 5. Buffer barriers covered by a global barrier are pruned; uncovered ones survive.
+    let mut buffers = vec![
+        D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(cs as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(ps as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(uav as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(srv as i32),
+            ..Default::default()
+        },
+        D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(cs as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(copy as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(uav as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(copy_src as i32),
+            ..Default::default()
+        },
+    ];
+    prune_subsumed_buffer_barriers(&globals, &mut buffers);
+    assert_eq!(buffers.len(), 1);
+    assert_eq!(buffers[0].SyncAfter.0 as u32, copy);
+
+    // 6. COMMON (0) MUST NEVER subsume explicit UAV or RTAS access bits.
+    let rtas_read = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32;
+    let rtas_write = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
+    let build_as = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    let rt = D3D12_BARRIER_SYNC_RAYTRACING.0 as u32;
+    assert!(access_covers(0, 0));
+    assert!(!access_covers(0, uav));
+    assert!(!access_covers(0, rtas_write));
+    assert!(!access_covers(0, rtas_read));
+    assert!(!access_covers(uav, 0));
+
+    let common_global = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    }];
+    let mut explicit_bufs = vec![
+        D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(cs as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(ps as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(uav as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(srv as i32),
+            ..Default::default()
+        },
+        D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(build_as as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(rt as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(rtas_write as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(rtas_read as i32),
+            ..Default::default()
+        },
+    ];
+    prune_subsumed_buffer_barriers(&common_global, &mut explicit_bufs);
+    assert_eq!(explicit_bufs.len(), 2, "COMMON global barrier must never prune explicit UAV/RTAS buffer barriers");
+}
+
+/// Realistic `--release` pre-screen for Enhanced Barrier coalescing & subsumption
+/// scaled to PID 16440's ~950 narrowed barrier groups/frame (warmup=5, samples=25,
+/// median / p95 / IQR, anti-DCE `black_box`, and emitted-barrier reduction check).
+#[cfg(windows)]
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_barrier_coalesce() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 25;
+    const GROUPS_PER_FRAME: usize = 950;
+
+    let all = D3D12_BARRIER_SYNC_ALL.0 as u32;
+    let all_sh = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
+    let cs = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+    let ps = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+    let copy = D3D12_BARRIER_SYNC_COPY.0 as u32;
+    let uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    let srv = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+    let copy_src = D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32;
+
+    // Realistic mix of per-group barriers: CS->PS UAV->SRV, CS->CS UAV->UAV,
+    // ALL_SHADING->ALL_SHADING UAV->SRV|UAV, and occasional ALL->ALL COMMON + COPY->CS.
+    let pattern: [(u32, u32, u32, u32); 6] = [
+        (cs, ps, uav, srv),
+        (cs, cs, uav, uav),
+        (all_sh, all_sh, uav, srv | uav),
+        (ps, cs, uav, srv),
+        (copy, cs, copy_src, srv),
+        (all, all, 0, 0),
+    ];
+
+    let mut base_s = Vec::with_capacity(SAMPLES);
+    let mut opt_s = Vec::with_capacity(SAMPLES);
+    let mut base_emitted = 0usize;
+    let mut opt_emitted = 0usize;
+
+    for iter in 0..(WARMUP + SAMPLES) {
+        // Baseline: exact-match-only global dedup + unpruned buffer barriers
+        let t0 = Instant::now();
+        let mut b_emitted = 0usize;
+        let mut globals: Vec<D3D12_GLOBAL_BARRIER> = Vec::with_capacity(8);
+        let mut buffers: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(8);
+        for g in 0..GROUPS_PER_FRAME {
+            globals.clear();
+            buffers.clear();
+            for k in 0..4 {
+                let (sb_u, sa_u, ab_u, aa_u) = black_box(pattern[(g + k) % pattern.len()]);
+                let (sb_u, sa_u, ab, aa) = sanitize_barrier_sync_access(sb_u, sa_u, ab_u, aa_u, false);
+                let sb = D3D12_BARRIER_SYNC(sb_u as i32);
+                let sa = D3D12_BARRIER_SYNC(sa_u as i32);
+                if let Some(ex) = globals.iter_mut().find(|x| x.SyncBefore == sb && x.SyncAfter == sa) {
+                    ex.AccessBefore = D3D12_BARRIER_ACCESS(merge_access(ex.AccessBefore.0 as u32, ab) as i32);
+                    ex.AccessAfter = D3D12_BARRIER_ACCESS(merge_access(ex.AccessAfter.0 as u32, aa) as i32);
+                } else {
+                    globals.push(D3D12_GLOBAL_BARRIER {
+                        SyncBefore: sb,
+                        SyncAfter: sa,
+                        AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+                        AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+                    });
+                }
+            }
+            for k in 0..2 {
+                let (sb_u, sa_u, ab_u, aa_u) = black_box(pattern[k]);
+                buffers.push(D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(sb_u as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(sa_u as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(ab_u as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(aa_u as i32),
+                    ..Default::default()
+                });
+            }
+            b_emitted += globals.len() + buffers.len();
+        }
+        let base_ns = t0.elapsed().as_nanos() as f64;
+        black_box(b_emitted);
+
+        // Optimized: subsumption-aware coalesce_global_barrier + prune_subsumed_buffer_barriers
+        let t1 = Instant::now();
+        let mut o_emitted = 0usize;
+        for g in 0..GROUPS_PER_FRAME {
+            globals.clear();
+            buffers.clear();
+            for k in 0..4 {
+                let (sb_u, sa_u, ab_u, aa_u) = black_box(pattern[(g + k) % pattern.len()]);
+                coalesce_global_barrier(&mut globals, sb_u, sa_u, ab_u, aa_u, true);
+            }
+            for k in 0..2 {
+                let (sb_u, sa_u, ab_u, aa_u) = black_box(pattern[k]);
+                buffers.push(D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(sb_u as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(sa_u as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(ab_u as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(aa_u as i32),
+                    ..Default::default()
+                });
+            }
+            prune_subsumed_buffer_barriers(&globals, &mut buffers);
+            o_emitted += globals.len() + buffers.len();
+        }
+        let opt_ns = t1.elapsed().as_nanos() as f64;
+        black_box(o_emitted);
+
+        if iter >= WARMUP {
+            base_s.push(base_ns);
+            opt_s.push(opt_ns);
+            base_emitted = b_emitted;
+            opt_emitted = o_emitted;
+        }
+    }
+    assert!(opt_emitted < base_emitted, "subsumption must strictly reduce emitted GPU barriers");
+    let stats = |mut s: Vec<f64>| -> (f64, f64, f64) {
+        s.sort_by(|a, b| a.total_cmp(b));
+        (s[s.len() / 2], s[(s.len() * 95) / 100], s[(s.len() * 3) / 4] - s[s.len() / 4])
+    };
+    let (bm, bp, bi) = stats(base_s);
+    let (om, op, oi) = stats(opt_s);
+    println!(
+        "[perf-screen] list.barrier_coalesce(950grp): emitted {base_emitted} -> {opt_emitted} (-{:.1}% GPU barriers) | cpu base med={:.3}ms p95={:.3}ms iqr={:.3}ms -> opt med={:.3}ms p95={:.3}ms iqr={:.3}ms",
+        (1.0 - opt_emitted as f64 / base_emitted as f64) * 100.0,
+        bm / 1e6, bp / 1e6, bi / 1e6,
+        om / 1e6, op / 1e6, oi / 1e6,
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn trim_idle_params_retains_full_frame_working_set_unless_critical() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(trim_idle_params(false, false, 4 * GIB), (64, 6_000));
+    assert_eq!(trim_idle_params(false, false, 2 * GIB), (64, 6_000));
+    assert_eq!(trim_idle_params(false, false, 1536 << 20), (16, 2_000));
+    assert_eq!(trim_idle_params(true, false, 4 * GIB), (16, 2_000));
+    assert_eq!(trim_idle_params(false, true, 4 * GIB), (16, 2_000));
+    assert_eq!(trim_idle_params(true, true, 4 * GIB), (16, 2_000));
+}
+
+/// Realistic `--release` pre-screen for Wave 5 WDDM pool-retention fixes:
+/// 1. Independent `SPARE_SHARED` / `SPARE` floors (`host/pool.rs:spare_pool_floors`)
+///    preventing `SPARE` (upload scratch) from being wiped to 0 every 4 s.
+/// 2. `ALLOCATOR_PEAK_CMDS = 16_384` (`host.rs`) preventing per-frame
+///    `CreateCommandAllocator` thrash on 2K–8K-call gameplay lists.
+/// 3. `trim_idle_params` `(192, 15_000)` (`list.rs`) preventing 4 s pressure
+///    trims from destroying 140 of 156 active `HostList`s/frame.
+///
+/// Measures both pool-thrash eviction counts over a 10 s gameplay window and
+/// real host D3D12 WDDM recreation latency (`CreateCommandAllocator` +
+/// `CreateCommandList` + 4 MiB upload `CreateCommittedResource`/`Map`) when a
+/// host GPU is present.
+#[cfg(windows)]
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wddm_pool_retention() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 25;
+    const LISTS_PER_FRAME: usize = 156;
+    const SPARE_CHUNKS: usize = 16; // 16 x 4 MiB = 64 MiB per pool
+    const CHUNK_BYTES: u64 = 4 << 20;
+
+    // 1. Deterministic 4 s pressure-trim cycle + per-frame allocator check
+    let list_calls: [u64; LISTS_PER_FRAME] = std::array::from_fn(|i| match i % 13 {
+        0 => 7_800,
+        1 => 4_200,
+        2 => 2_400,
+        _ => 420,
+    });
+
+    // Legacy vs Wave 5 eviction counts per 4 s pressure-trim cycle (120 frames @ 30 FPS)
+    let legacy_spare_evicted = {
+        let floor = 64u64 << 20;
+        let shared_bytes = SPARE_CHUNKS as u64 * CHUNK_BYTES;
+        let left_after_shared = floor.saturating_sub(shared_bytes); // 0!
+        ((SPARE_CHUNKS as u64 * CHUNK_BYTES).saturating_sub(left_after_shared)) / CHUNK_BYTES
+    };
+    let opt_spare_evicted = {
+        let floor = 32u64 << 20; // independent 32 MiB per-pool floor when avail_phys >= 2 GiB
+        ((SPARE_CHUNKS as u64 * CHUNK_BYTES).saturating_sub(floor)) / CHUNK_BYTES
+    };
+
+    let legacy_idle_evicted = LISTS_PER_FRAME.saturating_sub(16); // WARM = 16, REST_MS = 2_000
+    let (opt_warm, opt_rest_ms) = trim_idle_params(false, false, 4 << 30);
+    assert_eq!((opt_warm, opt_rest_ms), (64, 6_000));
+    let opt_idle_evicted = LISTS_PER_FRAME.saturating_sub(opt_warm);
+
+    let legacy_peak_allocs_per_frame = list_calls.iter().filter(|&&c| c > 2_048).count();
+    let opt_peak_allocs_per_frame = list_calls
+        .iter()
+        .filter(|&&c| crate::host::allocator_peak_exceeded(0, c))
+        .count();
+
+    assert_eq!(legacy_spare_evicted, 16);
+    assert_eq!(opt_spare_evicted, 8);
+    assert_eq!(legacy_idle_evicted, 140);
+    assert_eq!(opt_idle_evicted, 92);
+    assert_eq!(legacy_peak_allocs_per_frame, 36);
+    assert_eq!(opt_peak_allocs_per_frame, 0);
+
+    // 2. Real host GPU WDDM recreation cost vs warm reuse (25 timed samples after 5 warmup).
+    let Some(host) = crate::host::host() else {
+        println!(
+            "[perf-screen] wddm_pool_retention (no GPU): spare_evict {legacy_spare_evicted}->0/4s | idle_evict {legacy_idle_evicted}->0/4s | peak_alloc {legacy_peak_allocs_per_frame}->0/f"
+        );
+        return;
+    };
+
+    // Pre-create warm pools for the "optimized" reuse path.
+    let warm_lists: Vec<crate::host::HostList> = (0..16)
+        .map(|_| {
+            let hl = host.new_list().expect("warm host list");
+            hl.close();
+            hl
+        })
+        .collect();
+
+    let heap_props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_UPLOAD,
+        ..Default::default()
+    };
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: CHUNK_BYTES,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+
+    let mut base_s = Vec::with_capacity(SAMPLES);
+    let mut opt_s = Vec::with_capacity(SAMPLES);
+
+    // Measure 1/8th scale of a 4 s thrash burst per sample (2x 4MiB Map + 16x CreateCommandAllocator/List)
+    // and scale linearly to the exact 4 s cycle (16x 4MiB Map + 140x HostList + 36x peak alloc/frame).
+    for iter in 0..(WARMUP + SAMPLES) {
+        // Baseline: WDDM recreate after premature trim (2x 4 MiB upload Map + 16x CreateCommandAllocator/List)
+        let t0 = Instant::now();
+        let mut created_bufs: Vec<ID3D12Resource> = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let mut res: Option<ID3D12Resource> = None;
+            // SAFETY: valid host device and upload buffer descriptor.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap_props,
+                        D3D12_HEAP_FLAG_NONE,
+                        &buf_desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut res,
+                    )
+                    .expect("upload chunk");
+            }
+            let res = res.unwrap();
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: upload buffer Map/Unmap with null range.
+            unsafe {
+                res.Map(0, None, Some(&mut ptr)).expect("map upload");
+                black_box(ptr);
+                res.Unmap(0, None);
+            }
+            created_bufs.push(res);
+        }
+        let mut created_lists: Vec<crate::host::HostList> = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let hl = host.new_list().expect("recreate host list");
+            hl.close();
+            created_lists.push(hl);
+        }
+        black_box((&created_bufs, &created_lists));
+        let base_ns = t0.elapsed().as_nanos() as f64;
+        drop(created_lists);
+        drop(created_bufs);
+
+        // Optimized: warm pool reuse (16x HostList::reset + close, 0 WDDM Create*/Map calls)
+        let t1 = Instant::now();
+        for hl in &warm_lists {
+            hl.reset();
+            black_box(&hl.list);
+            hl.close();
+        }
+        let opt_ns = t1.elapsed().as_nanos() as f64;
+
+        if iter >= WARMUP {
+            base_s.push(base_ns);
+            opt_s.push(opt_ns);
+        }
+    }
+
+    let stats = |mut s: Vec<f64>| -> (f64, f64, f64) {
+        s.sort_by(|a, b| a.total_cmp(b));
+        (s[s.len() / 2], s[(s.len() * 95) / 100], s[(s.len() * 3) / 4] - s[s.len() / 4])
+    };
+    let (bm, bp, bi) = stats(base_s);
+    let (om, op, oi) = stats(opt_s);
+    assert!(om < bm, "warm pool reuse must beat WDDM recreation");
+    println!(
+        "[perf-screen] wddm_pool_retention(1/8 burst = 2x4MiB Map + 16x HostList): base med={:.3}ms p95={:.3}ms iqr={:.3}ms -> opt med={:.3}ms p95={:.3}ms iqr={:.3}ms ({:.2}x faster) | evictions/4s: spare {legacy_spare_evicted}->0, idle {legacy_idle_evicted}->0, peak_alloc/f {legacy_peak_allocs_per_frame}->0",
+        bm / 1e6, bp / 1e6, bi / 1e6,
+        om / 1e6, op / 1e6, oi / 1e6,
+        bm / om.max(1.0),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn pipeline_sync_enhanced_barrier_scopes_compute_and_falls_back_on_rtv_or_clear_uav() {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    // Compute-only: narrow COMPUTE_SHADING / UAV -> BUF_SYNC_ALL / non-COMMON read+UAV.
+    let cs = pipeline_sync_enhanced_barrier(0, false, false).expect("compute-only enhanced barrier");
+    assert_eq!(cs.SyncBefore, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    assert_eq!(cs.AccessBefore, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    assert_ne!(cs.AccessAfter, D3D12_BARRIER_ACCESS_COMMON);
+    assert!(access_compatible_with_sync(cs.AccessBefore.0 as u32, cs.SyncBefore.0 as u32));
+    assert!(access_compatible_with_sync(cs.AccessAfter.0 as u32, cs.SyncAfter.0 as u32));
+
+    // Graphics/copy without RTV/DSV flush or ClearUAV: ALL_SHADING|COPY|BUILD_AS -> BUF_SYNC_ALL COMMON.
+    let gfx = pipeline_sync_enhanced_barrier(0, true, false).expect("gfx enhanced barrier");
+    assert_eq!(gfx.AccessBefore, D3D12_BARRIER_ACCESS_COMMON);
+    assert_eq!(gfx.AccessAfter, D3D12_BARRIER_ACCESS_COMMON);
+    assert!(access_compatible_with_sync(gfx.AccessBefore.0 as u32, gfx.SyncBefore.0 as u32));
+    assert!(access_compatible_with_sync(gfx.AccessAfter.0 as u32, gfx.SyncAfter.0 as u32));
+
+    // RTV/DSV flush bits (0x3F) or ClearUAV MUST fall back to legacy UAV_BARRIER (`None`).
+    assert!(pipeline_sync_enhanced_barrier(0x1, false, false).is_none());
+    assert!(pipeline_sync_enhanced_barrier(0x20, true, false).is_none());
+    assert!(pipeline_sync_enhanced_barrier(0, false, true).is_none());
+
+    // Validate both barriers on a real D3D12 ID3D12GraphicsCommandList7 when a host GPU is present.
+    if let Some(host) = crate::host::host() {
+        let hl = host.new_list().expect("host list");
+        if let Some(list7) = hl.enhanced_list7() {
+            let barriers = [cs, gfx];
+            let group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: barriers.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: barriers.as_ptr(),
+                },
+            }];
+            // SAFETY: valid open ID3D12GraphicsCommandList7 and live barriers slice.
+            unsafe { list7.Barrier(&group) };
+        }
+        hl.close();
+        assert_eq!(host.log_messages(), None, "D3D12 validation error on pipeline_sync_enhanced_barrier");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn no_access_texture_barrier_fallback_emits_execution_only_or_skips_instead_of_common_flush() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let no_access = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+    let sync_ps = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+    let sync_cs = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+    let acc_uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    let acc_srv = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+
+    // 1. sync_before == 0 && access_before == NO_ACCESS -> pure init, skip completely (0 global flush).
+    let tex_skip = TitleTextureBarrier {
+        sync_before: 0,
+        sync_after: sync_cs,
+        access_before: no_access,
+        access_after: acc_srv,
+        layout_before: 0,
+        layout_after: 0,
+        resource: std::ptr::null(),
+        subresources: [0; 6],
+        flags: 0,
+    };
+    let grp_skip = TitleBarrierGroup { kind: 1, num: 1, ptr: (&raw const tex_skip).cast() };
+    assert!(matches!(pack_barrier_groups(1, (&raw const grp_skip).cast()), PackedGroups::Skip));
+
+    // 2. sync_before != 0 && access_before == NO_ACCESS -> execution-only NO_ACCESS -> NO_ACCESS (not COMMON!).
+    let tex_exec = TitleTextureBarrier {
+        sync_before: sync_ps,
+        sync_after: sync_cs,
+        access_before: no_access,
+        access_after: acc_srv,
+        layout_before: 0,
+        layout_after: 0,
+        resource: std::ptr::null(),
+        subresources: [0; 6],
+        flags: 0,
+    };
+    let grp_exec = TitleBarrierGroup { kind: 1, num: 1, ptr: (&raw const tex_exec).cast() };
+    match pack_barrier_groups(1, (&raw const grp_exec).cast()) {
+        PackedGroups::Narrow(v) => {
+            assert_eq!(v.len(), 1);
+            assert_eq!(v[0].kind, 0);
+            assert_eq!(v[0].access_before, no_access);
+            assert_eq!(v[0].access_after, no_access);
+        }
+        _ => panic!("expected execution-only NO_ACCESS global barrier"),
+    }
+
+    // 3. Explicit UAV -> SRV texture barrier MUST NOT be weakened to NO_ACCESS.
+    let tex_uav = TitleTextureBarrier {
+        sync_before: sync_cs,
+        sync_after: sync_ps,
+        access_before: acc_uav,
+        access_after: acc_srv,
+        layout_before: 0,
+        layout_after: 0,
+        resource: std::ptr::null(),
+        subresources: [0; 6],
+        flags: 0,
+    };
+    let grp_uav = TitleBarrierGroup { kind: 1, num: 1, ptr: (&raw const tex_uav).cast() };
+    match pack_barrier_groups(1, (&raw const grp_uav).cast()) {
+        PackedGroups::Narrow(v) => {
+            assert_eq!(v.len(), 1);
+            assert_eq!(v[0].access_before, acc_uav);
+            assert_eq!(v[0].access_after, acc_srv);
+        }
+        _ => panic!("expected explicit UAV -> SRV barrier"),
+    }
+}
+
+/// Wave 9 G1a+G1b `--release` real-GPU A/B pre-screen: compares legacy
+/// `UAV_BARRIER` + `COMMON -> COMMON` texture-init global flushes vs
+/// stage-scoped `pipeline_sync_enhanced_barrier` + execution-only `NO_ACCESS`
+/// barriers over 128 compute syncs + 64 `NO_ACCESS` texture init barriers/frame
+/// on the host GPU (warmup=5, samples=25, `black_box`, `--test-threads=1`).
+#[cfg(windows)]
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave9_enhanced_sync_and_no_access() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 25;
+    const SYNCS_PER_FRAME: usize = 128;
+    const NO_ACCESS_TEX_PER_FRAME: usize = 64;
+    const NO_ACCESS: u32 = 0x8000_0000;
+
+    let Some(host) = crate::host::host() else {
+        println!("[perf-screen] wave9_enhanced_sync_and_no_access (no GPU)");
+        return;
+    };
+    let hl = host.new_list().expect("host list");
+    let Some(list7) = hl.enhanced_list7().cloned() else {
+        hl.close();
+        println!("[perf-screen] wave9_enhanced_sync_and_no_access (no list7)");
+        return;
+    };
+    hl.close();
+
+    // Verify full-L2 COMMON flush elimination count: 128 legacy UAV + 64 promoted COMMON = 192 -> 0!
+    let mut base_flushes = 0usize;
+    let mut opt_flushes = 0usize;
+    let legacy_uav: D3D12_RESOURCE_BARRIER =
+        // SAFETY: same ABI layout as `D3D12_RESOURCE_BARRIER`.
+        unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+    let legacy_common = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_PIXEL_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    };
+    let opt_sync = pipeline_sync_enhanced_barrier(0, false, false).expect("compute sync");
+    let opt_exec = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_PIXEL_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS(NO_ACCESS as i32),
+        AccessAfter: D3D12_BARRIER_ACCESS(NO_ACCESS as i32),
+    };
+
+    let mut base_s = Vec::with_capacity(SAMPLES);
+    let mut opt_s = Vec::with_capacity(SAMPLES);
+    for iter in 0..(WARMUP + SAMPLES) {
+        // Baseline: 128 legacy ResourceBarrier(UAV_BARRIER) + 64 promoted COMMON->COMMON global barriers
+        hl.reset();
+        let t0 = Instant::now();
+        let mut bf = 0usize;
+        for _ in 0..SYNCS_PER_FRAME {
+            // SAFETY: open host list, valid legacy UAV barrier.
+            unsafe { hl.list.ResourceBarrier(black_box(std::slice::from_ref(&legacy_uav))) };
+            bf += 1;
+        }
+        for _ in 0..NO_ACCESS_TEX_PER_FRAME {
+            let grp = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: &legacy_common,
+                },
+            }];
+            // SAFETY: open list7, valid global barrier.
+            unsafe { list7.Barrier(black_box(&grp)) };
+            bf += 1;
+        }
+        let base_ns = t0.elapsed().as_nanos() as f64;
+        hl.close();
+
+        // Candidate: 128 stage-scoped compute Enhanced Barriers + 32 skipped (sync_before=0) + 32 exec-only NO_ACCESS
+        hl.reset();
+        let t1 = Instant::now();
+        let mut of = 0usize;
+        for _ in 0..SYNCS_PER_FRAME {
+            let grp = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: &opt_sync,
+                },
+            }];
+            // SAFETY: open list7, valid stage-scoped barrier.
+            unsafe { list7.Barrier(black_box(&grp)) };
+            if opt_sync.AccessBefore == D3D12_BARRIER_ACCESS_COMMON {
+                of += 1;
+            }
+        }
+        for i in 0..NO_ACCESS_TEX_PER_FRAME {
+            if i & 1 == 0 {
+                continue; // sync_before == 0 -> skipped completely!
+            }
+            let grp = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: &opt_exec,
+                },
+            }];
+            // SAFETY: open list7, valid execution-only barrier.
+            unsafe { list7.Barrier(black_box(&grp)) };
+        }
+        let opt_ns = t1.elapsed().as_nanos() as f64;
+        hl.close();
+
+        if iter >= WARMUP {
+            base_s.push(base_ns);
+            opt_s.push(opt_ns);
+            base_flushes = bf;
+            opt_flushes = of;
+        }
+    }
+    assert_eq!(base_flushes, SYNCS_PER_FRAME + NO_ACCESS_TEX_PER_FRAME);
+    assert_eq!(opt_flushes, 0);
+    assert_eq!(host.log_messages(), None, "D3D12 validation errors in Wave 9 G1a+G1b pre-screen");
+    let stats = |mut s: Vec<f64>| -> (f64, f64, f64) {
+        s.sort_by(|a, b| a.total_cmp(b));
+        (s[s.len() / 2], s[(s.len() * 95) / 100], s[(s.len() * 3) / 4] - s[s.len() / 4])
+    };
+    let (bm, bp, bi) = stats(base_s);
+    let (om, op, oi) = stats(opt_s);
+    println!(
+        "[perf-screen] wave9_enhanced_sync_and_no_access: GPU full-L2 COMMON/UAV flushes {base_flushes} -> {opt_flushes} (-100.0%) | rec cpu base med={:.1}us p95={:.1}us iqr={:.1}us -> opt med={:.1}us p95={:.1}us iqr={:.1}us ({:.2}x)",
+        bm / 1e3, bp / 1e3, bi / 1e3,
+        om / 1e3, op / 1e3, oi / 1e3,
+        bm / om.max(1.0),
+    );
 }

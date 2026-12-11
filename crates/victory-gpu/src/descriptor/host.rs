@@ -258,8 +258,8 @@ pub(crate) fn shared_root_srv_enabled() -> bool {
 }
 
 const SHARED_ROOT_SHARDS: usize = 16;
-const SHARED_ROOT_MAX_SLOTS: usize = 32_768;
-const SHARED_ROOT_IDLE_FRAMES: u64 = 16;
+const SHARED_ROOT_MAX_SLOTS: usize = 65_536;
+const SHARED_ROOT_IDLE_FRAMES: u64 = 64;
 
 struct SharedRootSlot {
     slot: u32,
@@ -314,10 +314,55 @@ impl SharedRootSrvs {
     }
 }
 
+const TLS_SHARED_ROOT_L1_LEN: usize = 1024;
+
+#[inline]
+fn tls_shared_root_l1_idx(key: u64) -> usize {
+    ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 54) as usize
+}
+
 struct TlsSharedRootSrvs {
     heap_id: u64,
     evict_gen: u64,
-    map: FastMap<u64, std::sync::Arc<SharedRootSlot>>,
+    map: FastMap<u64, u32>,
+    entries: Vec<std::sync::Arc<SharedRootSlot>>,
+    l1: [(u64, u32); TLS_SHARED_ROOT_L1_LEN],
+}
+
+impl TlsSharedRootSrvs {
+    #[inline]
+    fn clear(&mut self) {
+        self.map.clear();
+        self.entries.clear();
+        self.l1 = [(0, u32::MAX); TLS_SHARED_ROOT_L1_LEN];
+    }
+
+    #[inline]
+    fn get(&mut self, key: u64) -> Option<&std::sync::Arc<SharedRootSlot>> {
+        let li = tls_shared_root_l1_idx(key);
+        let (k, idx) = self.l1[li];
+        let idx = if idx != u32::MAX && k == key {
+            idx
+        } else {
+            let &found = self.map.get(&key)?;
+            self.l1[li] = (key, found);
+            found
+        };
+        self.entries.get(idx as usize)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64, slot: std::sync::Arc<SharedRootSlot>) {
+        if let Some(&idx) = self.map.get(&key) {
+            self.entries[idx as usize] = slot;
+            self.l1[tls_shared_root_l1_idx(key)] = (key, idx);
+            return;
+        }
+        let idx = self.entries.len() as u32;
+        self.entries.push(slot);
+        self.map.insert(key, idx);
+        self.l1[tls_shared_root_l1_idx(key)] = (key, idx);
+    }
 }
 
 thread_local! {
@@ -328,6 +373,8 @@ thread_local! {
             heap_id: 0,
             evict_gen: 0,
             map: FastMap::default(),
+            entries: Vec::new(),
+            l1: [(0, u32::MAX); TLS_SHARED_ROOT_L1_LEN],
         });
 }
 
@@ -3277,6 +3324,29 @@ impl HostHeap {
         if start >= end {
             return;
         }
+        // Fast thread-local skip cache matching the 4-frame stamp window below:
+        // avoids 170K+ shared atomic loads per frame across 8 worker threads on
+        // unchanged fresh-table spans.
+        #[derive(Clone, Copy)]
+        struct TabledSkip {
+            heap_id: u64,
+            first: u32,
+            count: u32,
+            bucket: u64,
+        }
+        thread_local! {
+            static TABLED_SKIP_TLS: [std::cell::Cell<TabledSkip>; 512] =
+                const { [const { std::cell::Cell::new(TabledSkip { heap_id: 0, first: 0, count: 0, bucket: u64::MAX }) }; 512] };
+        }
+        let bucket = frame >> 2;
+        let slot_idx = ((first as usize).wrapping_mul(2654435761) >> 23) & 511;
+        let hit = TABLED_SKIP_TLS.with(|arr| {
+            let e = arr[slot_idx].get();
+            e.heap_id == self.id && e.first == first && e.count == count && e.bucket == bucket
+        });
+        if hit {
+            return;
+        }
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         for stamp in &self.tabled[start..end] {
             let old = stamp.load(Relaxed);
@@ -3285,6 +3355,9 @@ impl HostHeap {
                 stamp.store(now, Relaxed);
             }
         }
+        TABLED_SKIP_TLS.with(|arr| {
+            arr[slot_idx].set(TabledSkip { heap_id: self.id, first, count, bucket });
+        });
     }
 
     /// The title slots that hold buffer views.
@@ -3506,12 +3579,27 @@ impl HostHeap {
         self.copied_view_address_known(index, handle, [0, 0, 0], false);
     }
 
+    /// Decodes the guest view address for `[VIEW_TAG, i, generation]`, using
+    /// lock-free `CONSTANT` and inline `PLACED` buffer fast paths before
+    /// falling back to `VIEW_SHARDS`.
+    #[inline]
+    fn record_view_address(words: [u32; 3]) -> u64 {
+        if let Some((addr, _)) = super::constant_from_record(words) {
+            return addr;
+        }
+        if let Some((unordered, base, _len, desc10)) = super::placed_buffer_ref(words[1], words[2]) {
+            return placed_view_address(unordered, true, base, desc10).unwrap_or(0);
+        }
+        super::with_view_at(words[1], words[2], view_address).flatten().unwrap_or(0)
+    }
+
     /// A raw CPU copy can change the guest address before a draw needs the
     /// physical descriptor. Fast-paths already-consistent slots lock-free using
     /// the freshly read `words` (`[VIEW_TAG, i, generation]`) and skips
     /// `soft_read` on in-place descriptor heap pages.
     pub(super) fn copied_view_address_known(&self, index: u32, handle: u64, words: [u32; 3], in_place: bool) {
         let [tag, i, generation] = words;
+        let mut precomputed: Option<([u32; 3], u64)> = None;
         if tag == VIEW_TAG {
             let key = u64::from(generation) << 32 | u64::from(i);
             let quick_ok = self.quick.get(index as usize).is_none_or(|q| {
@@ -3519,10 +3607,11 @@ impl HostHeap {
                 cur == 0 || cur == key
             });
             if quick_ok {
-                let addr = super::with_view_at(i, generation, view_address).flatten().unwrap_or(0);
+                let addr = Self::record_view_address(words);
                 if self.view_address_shadow.get(index as usize).is_some_and(|c| c.load(Ordering::Relaxed) == addr) {
                     return;
                 }
+                precomputed = Some((words, addr));
             }
         }
         let _held = self.made.lock(index);
@@ -3533,8 +3622,11 @@ impl HostHeap {
         } else {
             crate::host::read_into(handle as *const u8, record.as_flattened_mut())
         };
-        let (key, address) = if read_ok && let [VIEW_TAG, i, generation] = record.map(u32::from_le_bytes) {
-            let address = super::with_view_at(i, generation, view_address).flatten().unwrap_or(0);
+        let (key, address) = if read_ok && let w @ [VIEW_TAG, i, generation] = record.map(u32::from_le_bytes) {
+            let address = match precomputed {
+                Some((pw, addr)) if pw == w => addr,
+                _ => Self::record_view_address(w),
+            };
             (u64::from(generation) << 32 | u64::from(i), address)
         } else {
             (0, 0)
@@ -4184,14 +4276,13 @@ impl HostHeap {
         let shared = &self.shared_root_srvs;
         let cur_frame = crate::frame::current();
         let evict_gen = shared.evict_gen.load(Acquire);
-        let cur_bgen = crate::shadow::buf_layout_generation();
         let cur_egen = crate::shadow::buf_exist_generation();
 
         // 1. Lock-free thread-local fast path (zero mutex, zero Arc clone/drop).
         // Placed-buffer shadows (`!is_window`) only revalidate when an existing
         // buffer is unregistered or overlapped (`cur_egen`), avoiding global
-        // revalidation storms on disjoint streaming allocations; loose windows
-        // still revalidate against `cur_bgen` and `LOOSE_CHANGED`.
+        // revalidation storms and avoiding loading `buf_layout_generation()` on
+        // the ~99% placed-buffer hot path.
         enum TlsState<T> {
             Hit(T),
             Revalidate(std::sync::Arc<SharedRootSlot>),
@@ -4201,16 +4292,16 @@ impl HostHeap {
         let tls_state = TLS_SHARED_ROOT_SRVS.with(|cell| {
             let mut tls = cell.borrow_mut();
             if tls.heap_id != self.id || tls.evict_gen != evict_gen {
-                tls.map.clear();
+                tls.clear();
                 tls.heap_id = self.id;
                 tls.evict_gen = evict_gen;
                 return TlsState::Miss;
             }
-            let Some(entry) = tls.map.get(&key) else {
+            let Some(entry) = tls.get(key) else {
                 return TlsState::Miss;
             };
             let gen_ok = if entry.is_window {
-                entry.bgen.load(Relaxed) == cur_bgen
+                entry.bgen.load(Relaxed) == crate::shadow::buf_layout_generation()
                     && entry.lgen.load(Relaxed) == crate::shadow::loose_generation()
             } else {
                 entry.bgen.load(Relaxed) == cur_egen
@@ -4255,6 +4346,7 @@ impl HostHeap {
         let shard_idx = SharedRootSrvs::shard_of(key);
 
         // 2. Shared shard read path (only when TLS missed, not when revalidating a changed shadow).
+        let cur_bgen = crate::shadow::buf_layout_generation();
         if stale_candidate.is_none() {
             let shared_hit = {
                 let map = shared.shards[shard_idx].read().unwrap_or_else(|e| e.into_inner());
@@ -4293,7 +4385,7 @@ impl HostHeap {
                     TLS_SHARED_ROOT_SRVS.with(|cell| {
                         let mut tls = cell.borrow_mut();
                         if tls.heap_id == self.id && tls.evict_gen == cur_ev {
-                            tls.map.insert(key, entry);
+                            tls.insert(key, entry);
                         }
                     });
                     return Some(res);
@@ -4387,11 +4479,11 @@ impl HostHeap {
         TLS_SHARED_ROOT_SRVS.with(|cell| {
             let mut tls = cell.borrow_mut();
             if tls.heap_id != self.id || tls.evict_gen != cur_ev {
-                tls.map.clear();
+                tls.clear();
                 tls.heap_id = self.id;
                 tls.evict_gen = cur_ev;
             }
-            tls.map.insert(key, chosen);
+            tls.insert(key, chosen);
         });
         Some(res)
     }
@@ -5487,3 +5579,7 @@ mod view_limit_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/descriptor/host/changed_records_tests.rs"]
 mod changed_records_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/descriptor/host/perf_screen.rs"]
+mod perf_screen;

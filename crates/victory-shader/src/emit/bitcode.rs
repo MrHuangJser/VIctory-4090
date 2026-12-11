@@ -411,6 +411,22 @@ impl Module {
         }
     }
 
+    /// Peels a single `Bin::Add(base, const)` (in either operand order) to
+    /// canonicalize constant-offset pointer bases for `Lower::look_before`.
+    pub(crate) fn strip_const_add(&self, v: V) -> V {
+        if let V::Inst(i) = v
+            && let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op
+        {
+            if self.int_value(b).is_some() {
+                return a;
+            }
+            if self.int_value(a).is_some() {
+                return b;
+            }
+        }
+        v
+    }
+
     /// The raw IEEE-754 bits of an `f32` constant (direct or bitcast from `i32`);
     /// `None` for anything else.
     pub fn float_k(&self, v: V) -> Option<u32> {
@@ -1582,40 +1598,92 @@ impl Module {
                 _ => None,
             }
         }
-        let (flat, floor_entry): (Option<u32>, usize) = if mesh {
+        let reached = self.reached();
+        // For mesh shaders, locate the unique reachable `setMeshOutputCounts`
+        // (which may sit in a post-load block `counts_blk != 0` under
+        // `GS_ALLOC_REQ`, and may end in a `p == 0` early-ret branch into
+        // `live_blk`) and compute the set of blocks strictly dominated by that
+        // hoisting root so no hoisted `storeVertexOutput` ever runs before
+        // `setMeshOutputCounts` or on an empty `p == 0` meshlet path.
+        let (flat, flat_floor_entry, root_blk, floor_root): (Option<u32>, usize, usize, usize) = if mesh {
             let (Some(counts), Some(flat)) = (
                 named(self, "dx.op.setMeshOutputCounts"),
                 named(self, "dx.op.flattenedThreadIdInGroup.i32"),
             ) else {
                 return 0;
             };
-            let mut counted = false;
-            let mut floor = None::<usize>;
+            let mut flat_pos = None::<usize>;
             for (k, &i) in self.blocks[0].body.iter().enumerate() {
                 if let Some((f, _)) = call_of(self, i)
-                    && (f == counts || f == flat)
+                    && f == flat
                 {
-                    if f == counts {
-                        counted = true;
-                    }
-                    floor = Some(floor.map_or(k, |x| x.max(k)));
+                    flat_pos = Some(flat_pos.map_or(k, |x| x.max(k)));
                 }
             }
-            if !counted {
-                return 0;
-            }
-            let Some(floor) = floor else {
+            let Some(flat_pos) = flat_pos else {
                 return 0;
             };
-            (Some(flat), floor + 1)
+            let mut counts_site: Option<(usize, usize)> = None;
+            let mut multi_counts = false;
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for (k, &i) in blk.body.iter().enumerate() {
+                    if let Some((f, _)) = call_of(self, i)
+                        && f == counts
+                    {
+                        if counts_site.is_some() {
+                            multi_counts = true;
+                        } else {
+                            counts_site = Some((b, k));
+                        }
+                    }
+                }
+            }
+            if multi_counts {
+                return 0;
+            }
+            let Some((counts_blk, counts_pos)) = counts_site else {
+                return 0;
+            };
+            let (root_blk, floor_root) = if let Some(Term::CondBr(_, live_blk, empty_ret_blk)) =
+                self.blocks[counts_blk].term
+                && self.blocks[empty_ret_blk].body.is_empty()
+                && matches!(self.blocks[empty_ret_blk].term, Some(Term::Ret))
+            {
+                (live_blk, 0)
+            } else {
+                let floor = if counts_blk == 0 {
+                    (counts_pos + 1).max(flat_pos + 1)
+                } else {
+                    counts_pos + 1
+                };
+                (counts_blk, floor)
+            };
+            (Some(flat), flat_pos + 1, root_blk, floor_root)
         } else {
-            (None, 0)
+            (None, 0, 0, 0)
+        };
+        let dominated_by_root: Vec<bool> = if root_blk == 0 {
+            reached.clone()
+        } else {
+            let mut without_root = vec![false; self.blocks.len()];
+            let mut work = vec![0usize];
+            while let Some(x) = work.pop() {
+                if x == root_blk || std::mem::replace(&mut without_root[x], true) {
+                    continue;
+                }
+                work.extend(successors(self.blocks[x].term).iter().copied());
+            }
+            (0..self.blocks.len())
+                .map(|b| reached[b] && (b == root_blk || !without_root[b]))
+                .collect()
         };
         let pure_calls: Vec<u32> = ["dx.op.legacyF16ToF32", "dx.op.legacyF32ToF16"]
             .iter()
             .filter_map(|n| named(self, n))
             .collect();
-        let reached = self.reached();
         // Where each reachable instruction is: (block, index in body), phis at usize::MAX.
         let mut at: HashMap<u32, (usize, usize)> = HashMap::new();
         let mut preds = vec![Vec::new(); self.blocks.len()];
@@ -1660,7 +1728,7 @@ impl Module {
         let is_entry_flat = |m: &Self, v: V| match (flat, v) {
             (Some(flat_f), V::Inst(i)) => {
                 call_of(m, i).is_some_and(|(f, _)| f == flat_f)
-                    && at.get(&i).is_some_and(|&(fb, k)| fb == 0 && k < floor_entry)
+                    && at.get(&i).is_some_and(|&(fb, k)| fb == 0 && k < flat_floor_entry)
             }
             _ => false,
         };
@@ -1735,7 +1803,9 @@ impl Module {
                 v: V,
                 depth: u32,
                 at: &HashMap<u32, (usize, usize)>,
-                floor_entry: usize,
+                root_blk: usize,
+                floor_root: usize,
+                dominated_by_root: &[bool],
                 preds: &[Vec<usize>],
                 on_cycle: &mut dyn FnMut(&Module, usize) -> bool,
                 out: &mut Vec<(V, usize, usize)>,
@@ -1745,11 +1815,11 @@ impl Module {
                     return false;
                 };
                 if k != usize::MAX {
-                    if on_cycle(m, b) {
+                    if on_cycle(m, b) || !dominated_by_root[b] {
                         return false;
                     }
-                    let pos = if b == 0 {
-                        (k + 1).max(floor_entry)
+                    let pos = if b == root_blk {
+                        (k + 1).max(floor_root)
                     } else {
                         k + 1
                     };
@@ -1769,22 +1839,25 @@ impl Module {
                 let direct = |from: usize| matches!(m.blocks[from].term, Some(Term::Br(t)) if t == b);
                 let end_of = |from: usize| {
                     let end = m.blocks[from].body.len();
-                    if from == 0 {
-                        end.max(floor_entry)
+                    if from == root_blk {
+                        end.max(floor_root)
                     } else {
                         end
                     }
                 };
                 if made.len() != 1 {
-                    if !inc.iter().all(|&(_, from)| direct(from) && !on_cycle(m, from)) {
+                    if !inc
+                        .iter()
+                        .all(|&(_, from)| direct(from) && !on_cycle(m, from) && dominated_by_root[from])
+                    {
                         return false;
                     }
                     for &(x, from) in inc {
                         let k = match x {
                             V::Inst(i) => match at.get(&i) {
                                 Some(&(bb, k)) if bb == from && k != usize::MAX => {
-                                    if from == 0 {
-                                        (k + 1).max(floor_entry)
+                                    if from == root_blk {
+                                        (k + 1).max(floor_root)
                                     } else {
                                         k + 1
                                     }
@@ -1799,20 +1872,33 @@ impl Module {
                 }
                 for &(x, from) in inc {
                     if let V::Const(_) = x {
-                        if !direct(from) || on_cycle(m, from) {
+                        if !direct(from) || on_cycle(m, from) || !dominated_by_root[from] {
                             return false;
                         }
                         out.push((x, from, end_of(from)));
                     }
                 }
-                plan(m, made[0].0, depth - 1, at, floor_entry, preds, on_cycle, out)
+                plan(
+                    m,
+                    made[0].0,
+                    depth - 1,
+                    at,
+                    root_blk,
+                    floor_root,
+                    dominated_by_root,
+                    preds,
+                    on_cycle,
+                    out,
+                )
             }
             if !plan(
                 self,
                 roots[0],
                 4,
                 &at,
-                floor_entry,
+                root_blk,
+                floor_root,
+                &dominated_by_root,
                 &preds,
                 &mut on_cycle,
                 &mut places,

@@ -592,10 +592,16 @@ pub(super) fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
 /// free ([`keeps_under_pressure`]); else down to a hot floor, all of them
 /// gone only when commit is critical ([`spare_trim_to_for`]).
 pub(super) fn trim_spare_uploads() {
-    let most = spare_trim_to_for(
-        keeps_under_pressure(),
+    let phys_free = crate::residency::physical_free();
+    let most = spare_trim_to_phys(
+        keeps_under_pressure_for(
+            crate::residency::small_host_ram(),
+            phys_free,
+            crate::residency::critical_commit(),
+        ),
         crate::residency::critical_commit(),
         crate::residency::small_host_ram(),
+        phys_free,
     );
     for spare in &UPLOAD_SPARE {
         let freed = lock_recover(spare).trim_to(most);
@@ -603,10 +609,23 @@ pub(super) fn trim_spare_uploads() {
     }
 }
 
-/// Hot floor kept on `>= 24 GiB` hosts even when physical free RAM dips below
-/// the full [`SPARE_MOST`] threshold (non-critical commit), preventing 8-thread
-/// list recording from thrashing `CreateCommittedResource` at 1 Hz.
-pub(super) const SPARE_FLOOR_WARM: u64 = 64 << 20;
+/// Hot floor (`64 MiB`) kept per spare pool on `>= 24 GiB` hosts when `>= 3.0 GiB`
+/// physical RAM is free (`#267` B4: eliminates `0.7/f` `Map()` stalls up to `36.7 ms`
+/// on `victory-list-*` while stepping down cleanly to `32 -> 16 -> 0 MiB` before
+/// `RAM REAL SYS` can reach `29.5 GB`).
+pub(super) const SPARE_FLOOR_HIGH: u64 = 64 << 20;
+
+/// Hot floor (`32 MiB`) kept per spare pool on `>= 24 GiB` hosts when
+/// `2.0..3.0 GiB` physical RAM is free (non-critical commit).
+pub(super) const SPARE_FLOOR_WARM: u64 = 32 << 20;
+
+/// Physical-RAM high (`< 3.0 GiB`), low (`< 2.0 GiB`), and critical (`< 1.25 GiB`)
+/// thresholds used to shed pinned WDDM L0 spares before Windows forces hard
+/// page-faults on 32 GiB hosts (where `critical_commit()` stays false due to
+/// NVMe pagefile `commit_growth()`, `#204`/`#267`).
+pub(super) const PHYS_HIGH_BYTES: u64 = 3 << 30;
+pub(super) const PHYS_LOW_BYTES: u64 = 2 << 30;
+pub(super) const PHYS_CRIT_BYTES: u64 = 1280 << 20;
 
 /// The bytes spares of copy sources are trimmed to. With plenty of the PC's
 /// memory free ([`keeps_under_pressure`]) the usual [`SPARE_MOST`]; with
@@ -627,35 +646,42 @@ pub(super) fn spare_trim_to(keeps: bool, critical: bool) -> u64 {
 }
 
 /// Host-RAM-aware spare trim ceiling: matches [`spare_trim_to`] on small
-/// (`< 24 GiB`) hosts and under critical commit, while retaining a warm
-/// [`SPARE_FLOOR_WARM`] (64 MiB) floor on `>= 24 GiB` hosts when non-critical
-/// so 8 concurrent recording threads do not stall on WDDM `CreateCommittedResource`
-/// locks every sweep cadence (Nsight Systems `nsys01` measured 518 calls / 10.72 ms/f).
-pub(super) fn spare_trim_to_for(keeps: bool, critical: bool, small_ram: bool) -> u64 {
-    if critical {
+/// (`< 24 GiB`) hosts and under critical commit, while stepping down across
+/// `physical_free` tiers on `>= 24 GiB` hosts (`64 MiB` at `>= 3.0 GiB`,
+/// `32 MiB` at `2.0..3.0 GiB`, `16 MiB` at `1.25..2.0 GiB`, `0` below `1.25 GiB`).
+pub(super) fn spare_trim_to_phys(keeps: bool, critical: bool, small_ram: bool, physical_free: u64) -> u64 {
+    let low_phys = physical_free > 0 && physical_free < PHYS_LOW_BYTES;
+    let crit_phys = physical_free > 0 && physical_free < PHYS_CRIT_BYTES;
+    if critical || crit_phys {
         0
     } else if keeps {
         SPARE_MOST
-    } else if small_ram {
+    } else if small_ram || low_phys {
         SPARE_FLOOR
+    } else if physical_free >= PHYS_HIGH_BYTES {
+        SPARE_FLOOR_HIGH
     } else {
         SPARE_FLOOR_WARM
     }
+}
+
+/// Host-RAM-aware spare trim ceiling without physical-RAM tiering (kept for tests).
+#[cfg(test)]
+pub(super) fn spare_trim_to_for(keeps: bool, critical: bool, small_ram: bool) -> u64 {
+    spare_trim_to_phys(keeps, critical, small_ram, 0)
 }
 
 /// Pure threshold logic for [`keeps_under_pressure`].
 ///
 /// On `< 24 GiB` hosts (`small_ram == true`), keeps the strict `8 GiB` free
 /// physical RAM gate (PR #57 / issue #1520). On `>= 24 GiB` hosts (32/64 GiB),
-/// retains [`SPARE_MOST`] whenever commit is non-critical and at least `2 GiB`
-/// of physical RAM is free — preventing 32 GiB hosts running a ~20 GiB title
-/// from wiping `SPARE_SHARED`, `UPLOAD_SPARE`, and `UAV_SPARE` to zero every
-/// 0.5–1.0 s sweep.
+/// retains [`SPARE_MOST`] whenever commit is non-critical and at least `3.5 GiB`
+/// of physical RAM is free (`#204`).
 pub(super) fn keeps_under_pressure_for(small_ram: bool, physical_free: u64, critical: bool) -> bool {
     if critical {
         return false;
     }
-    let threshold = if small_ram { 8 << 30 } else { 2 << 30 };
+    let threshold = if small_ram { 8 << 30 } else { 3584 << 20 };
     physical_free >= threshold
 }
 
@@ -673,33 +699,62 @@ pub(crate) fn drop_spare_chunks() {
     trim_spare_chunks();
 }
 
+/// Per-pool trim floors `[SPARE_SHARED, SPARE]` under host memory pressure.
+/// Each pool gets its own independent `physical_free`-tiered floor (`64 MiB` at
+/// `>= 3.0 GiB`, `32 MiB` at `2.0..3.0 GiB`, `16 MiB` at `1.25..2.0 GiB`, `0`
+/// below `1.25 GiB` or `critical_commit()`) so `victory-list-*` stays free of
+/// `Map()` stalls during normal gameplay while shedding pinned L0 RAM before
+/// Windows hard-faults (`#204`/`#267`).
+pub(super) fn spare_pool_floors(
+    _keeps_under_pressure: bool,
+    critical_commit: bool,
+    small_ram: bool,
+    physical_free: u64,
+) -> [u64; 2] {
+    let low_phys = physical_free > 0 && physical_free < PHYS_LOW_BYTES;
+    let crit_phys = physical_free > 0 && physical_free < PHYS_CRIT_BYTES;
+    let floor = if critical_commit || crit_phys {
+        0
+    } else if small_ram || low_phys {
+        SPARE_FLOOR
+    } else if physical_free >= PHYS_HIGH_BYTES {
+        SPARE_FLOOR_HIGH
+    } else {
+        SPARE_FLOOR_WARM
+    };
+    [floor, floor]
+}
+
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
-/// to [`spare_trim_to_for`]'s line, over both pools, prioritising the hotter
-/// `SPARE_SHARED` pool used by `VICTORY_SCRATCH_SHARED=1`).
+/// to [`spare_pool_floors`]'s independent per-pool floor for `SPARE_SHARED`
+/// and `SPARE`).
 /// Returns the bytes freed; zero if the pools were already empty.
 pub fn trim_spare_chunks() -> u64 {
     uav_pool::trim_uav_spare_pressure();
-    let mut left = spare_trim_to_for(
-        keeps_under_pressure(),
-        crate::residency::critical_commit(),
-        crate::residency::small_host_ram(),
+    let phys_free = crate::residency::physical_free();
+    let small_ram = crate::residency::small_host_ram();
+    let critical = crate::residency::critical_commit();
+    let floors = spare_pool_floors(
+        keeps_under_pressure_for(small_ram, phys_free, critical),
+        critical,
+        small_ram,
+        phys_free,
     );
     let mut freed: Vec<(Chunk, u64)> = Vec::new();
-    for pool in [&SPARE_SHARED, &SPARE] {
+    for (pool, floor) in [&SPARE_SHARED, &SPARE].into_iter().zip(floors) {
         let mut spare = lock_recover(pool);
-        if left == 0 {
+        if floor == 0 {
             spare.bytes = 0;
             spare.low = 0;
             freed.append(&mut spare.kept);
         } else {
             // The chunks given last are kept.
-            while spare.bytes > left && !spare.kept.is_empty() {
+            while spare.bytes > floor && !spare.kept.is_empty() {
                 let (chunk, size) = spare.kept.remove(0);
                 spare.bytes -= size;
                 freed.push((chunk, size));
             }
             spare.low = spare.low.min(spare.bytes);
-            left = left.saturating_sub(spare.bytes);
         }
     }
     if freed.is_empty() {

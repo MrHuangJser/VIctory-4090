@@ -161,6 +161,9 @@ impl State {
     /// `CS_RayMiss` must run so missed/window reflection rays do not leave stale UAV pixels
     /// (verified in runs a163a/a164a, 2026-12-06).
     pub(super) fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        if p.stages.first().and_then(|s| s.shader.ambient) != Some(crate::ambient::Role::Miss) {
+            return false;
+        }
         static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         let override_keep = *OVERRIDE.get_or_init(|| match std::env::var("VICTORY_RAYMISS_KEEP") {
             Ok(v) if v.trim() == "1" => Some(true),
@@ -168,9 +171,7 @@ impl State {
             _ => None,
         });
         let keep = override_keep.unwrap_or_else(|| crate::hwrt::active() || crate::pipeline::builder_runs());
-        !keep
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+        !keep && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -967,22 +968,21 @@ impl State {
         let img_stores_on = IMAGE_STORES.get();
         let declare_once = crate::host::declare_once();
         let same_on = table_same();
-        let read_ready_epoch = || {
-            list.epoch()
-                .wrapping_add(crate::watch::changes().rotate_left(32))
-        };
-        let read_write_ready_epoch = || {
-            list.write_epoch()
-                .wrapping_add(crate::watch::changes().rotate_left(32))
+        let mut watch_hi = crate::watch::changes().rotate_left(32);
+        let refresh_epochs = |watch_hi: &mut u64| {
+            *watch_hi = crate::watch::changes().rotate_left(32);
+            (
+                list.epoch().wrapping_add(*watch_hi),
+                list.write_epoch().wrapping_add(*watch_hi),
+            )
         };
         if any_direct && !plan.direct.is_empty() {
-            let mut cur_epoch = read_ready_epoch();
-            let mut cur_w_epoch = read_write_ready_epoch();
+            let mut cur_epoch = list.epoch().wrapping_add(watch_hi);
+            let mut cur_w_epoch = list.write_epoch().wrapping_add(watch_hi);
             let l1_on = same_on && direct_l1_on();
+            let mut depth_before = TESTED_DEPTH.get();
             SAME_BUF_L1.with_borrow_mut(|l1| {
-            SAME_TEX_L1.with_borrow_mut(|l1_tex| {
-            SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
-                SAME_BUF_ENTRIES.with_borrow_mut(|(bat, bseen)| {
+                SAME_TEX_L1.with_borrow_mut(|l1_tex| {
                     for &(g, e) in &plan.direct {
                         let group = &plan.groups[g];
                         if selected_slot(&fresh, group.slot) {
@@ -1012,19 +1012,17 @@ impl State {
                                 continue;
                             }
                             let te = l1_tex[direct_tex_l1_idx(handle)];
-                            if te.0 == cur_epoch && te.1 == handle && te.2 == dkey {
-                                let depth_before = TESTED_DEPTH.get();
-                                if te.3 == depth_before.0 {
-                                    if te.4 != 0 {
-                                        TESTED_DEPTH.set((depth_before.0, true));
-                                    }
-                                    #[cfg(feature = "diagnostics")]
-                                    {
-                                        crate::copystat::add(crate::copystat::C::TableEntries, 1);
-                                        crate::copystat::add(crate::copystat::C::TableEntriesSame, 1);
-                                    }
-                                    continue;
+                            if te.0 == cur_epoch && te.1 == handle && te.2 == dkey && te.3 == depth_before.0 {
+                                if te.4 != 0 && !depth_before.1 {
+                                    depth_before.1 = true;
+                                    TESTED_DEPTH.set(depth_before);
                                 }
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    crate::copystat::add(crate::copystat::C::TableEntries, 1);
+                                    crate::copystat::add(crate::copystat::C::TableEntriesSame, 1);
+                                }
+                                continue;
                             }
                         }
                         let (heap, host, index) = match heap.index(handle) {
@@ -1045,7 +1043,6 @@ impl State {
                         let used_idx = group.used_indices[e];
                         let buf_writes = stores_on && written.writes_used_buffer(used_idx);
                         let img_writes = img_stores_on && written.writes_used_image(used_idx);
-                        let depth_before = TESTED_DEPTH.get();
                         // Never cache UAV entries: repeated buffer UAV writes in
                         // the same command list must always invoke
                         // `shadow.shader_writes` -> `list.note_pending_write` so
@@ -1053,10 +1050,16 @@ impl State {
                         // refreshed between two dispatches.
                         if let Some(dkey) = desc_key {
                             if u.kind == ResourceType::Srv {
-                                if *bat != cur_w_epoch {
-                                    *bat = cur_w_epoch;
-                                    bseen.clear();
-                                } else if !bseen.is_empty() && bseen.contains(&(handle, dkey)) {
+                                let buf_hit = SAME_BUF_ENTRIES.with_borrow_mut(|(bat, bseen)| {
+                                    if *bat != cur_w_epoch {
+                                        *bat = cur_w_epoch;
+                                        bseen.clear();
+                                        false
+                                    } else {
+                                        !bseen.is_empty() && bseen.contains(&(handle, dkey))
+                                    }
+                                });
+                                if buf_hit {
                                     if l1_on {
                                         l1[direct_l1_idx(handle)] = (cur_w_epoch, handle, dkey);
                                     }
@@ -1067,16 +1070,23 @@ impl State {
                             }
                             let flags = (u8::from(buf_writes) << 1) | u8::from(img_writes);
                             let key: SameEntry = (handle, dkey, u.kind, depth_before.0, flags);
-                            if *at != cur_epoch {
-                                *at = cur_epoch;
-                                seen.clear();
-                            } else if let Some(&depth) = seen.get(&key) {
+                            let seen_hit = SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
+                                if *at != cur_epoch {
+                                    *at = cur_epoch;
+                                    seen.clear();
+                                    None
+                                } else {
+                                    seen.get(&key).copied()
+                                }
+                            });
+                            if let Some(depth) = seen_hit {
                                 if l1_on && u.kind == ResourceType::Srv && flags == 0 {
                                     l1_tex[direct_tex_l1_idx(handle)] =
                                         (cur_epoch, handle, dkey, depth_before.0, u8::from(depth));
                                 }
-                                if depth {
-                                    TESTED_DEPTH.set((depth_before.0, true));
+                                if depth && !depth_before.1 {
+                                    depth_before.1 = true;
+                                    TESTED_DEPTH.set(depth_before);
                                 }
                                 #[cfg(feature = "diagnostics")]
                                 crate::copystat::add(crate::copystat::C::TableEntriesSame, 1);
@@ -1095,30 +1105,34 @@ impl State {
                                 u.kind == ResourceType::Srv
                                     && crate::descriptor::host::is_buffer_srv_view(view)
                             }) {
-                                cur_epoch = read_ready_epoch();
-                                cur_w_epoch = read_write_ready_epoch();
+                                (cur_epoch, cur_w_epoch) = refresh_epochs(&mut watch_hi);
                                 let depth = TESTED_DEPTH.get().1;
-                                TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
+                                depth_before.1 |= depth;
+                                TESTED_DEPTH.set(depth_before);
                                 if !crate::residency::take_staging_deferred() {
                                     if is_buf_srv {
-                                        if *bat != cur_w_epoch {
-                                            *bat = cur_w_epoch;
-                                            bseen.clear();
-                                        }
-                                        if bseen.len() < 4096 {
-                                            bseen.insert((handle, dkey));
-                                        }
+                                        SAME_BUF_ENTRIES.with_borrow_mut(|(bat, bseen)| {
+                                            if *bat != cur_w_epoch {
+                                                *bat = cur_w_epoch;
+                                                bseen.clear();
+                                            }
+                                            if bseen.len() < 4096 {
+                                                bseen.insert((handle, dkey));
+                                            }
+                                        });
                                         if l1_on {
                                             l1[direct_l1_idx(handle)] = (cur_w_epoch, handle, dkey);
                                         }
                                     } else {
-                                        if *at != cur_epoch {
-                                            *at = cur_epoch;
-                                            seen.clear();
-                                        }
-                                        if seen.len() < 4096 {
-                                            seen.insert(key, depth);
-                                        }
+                                        SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
+                                            if *at != cur_epoch {
+                                                *at = cur_epoch;
+                                                seen.clear();
+                                            }
+                                            if seen.len() < 4096 {
+                                                seen.insert(key, depth);
+                                            }
+                                        });
                                         if l1_on && u.kind == ResourceType::Srv && flags == 0 {
                                             l1_tex[direct_tex_l1_idx(handle)] =
                                                 (cur_epoch, handle, dkey, depth_before.0, u8::from(depth));
@@ -1139,13 +1153,10 @@ impl State {
                             })
                             .is_some()
                         {
-                            cur_epoch = read_ready_epoch();
-                            cur_w_epoch = read_write_ready_epoch();
+                            (cur_epoch, cur_w_epoch) = refresh_epochs(&mut watch_hi);
                         }
                     }
                 });
-            });
-            });
             });
         }
         #[cfg(feature = "diagnostics")]
@@ -1171,19 +1182,21 @@ impl State {
                 continue;
             }
             let mut selected: Few<u32, 16> = Few::default();
-            for index in &group.indexed {
-                let constant = self.user_value(
-                    compute,
-                    index.constant_slot,
-                    RootType::Constants,
-                    index.constant_dword,
-                );
-                // The shader adds i32 byte offsets and shifts by 5.
-                selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
-            }
-            if selected.len() > 1 {
-                selected.sort_unstable();
-                selected.dedup();
+            if !group.indexed.is_empty() {
+                for index in &group.indexed {
+                    let constant = self.user_value(
+                        compute,
+                        index.constant_slot,
+                        RootType::Constants,
+                        index.constant_dword,
+                    );
+                    // The shader adds i32 byte offsets and shifts by 5.
+                    selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+                }
+                if selected.len() > 1 {
+                    selected.sort_unstable();
+                    selected.dedup();
+                }
             }
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
@@ -1193,27 +1206,11 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            // The table and what its entries hold (record words). Cache up to
-            // 64 slot headers on the stack without pre-zeroing unused slots so
-            // the miss path avoids re-reading title memory for every slot.
-            let mut rec_words = [const { std::mem::MaybeUninit::<[u32; 3]>::uninit() }; 64];
-            let stack_n = (n as usize).min(rec_words.len());
-            let key = {
-                let mut h = RecordHash::default();
-                for (k, dst) in rec_words.iter_mut().enumerate().take(stack_n) {
-                    let at = table + (k as u64) * 32;
-                    // SAFETY: a descriptor slot in title memory.
-                    let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
-                    dst.write(w);
-                    h.add(w);
-                }
-                for k in (stack_n as u32)..n {
-                    let at = table + u64::from(k) * 32;
-                    // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
-                }
-                (table, n, h.0)
-            };
+            // Hash the `n` 32-byte slot headers directly in two parallel lanes
+            // without spilling 768 bytes to the stack on the ~85% hit path; on
+            // misses the slot headers are still hot in L1D.
+            // SAFETY: `table..table + n * 32` is validated inside `heap` above.
+            let key = (table, n, unsafe { RecordHash::hash_slots(table, n) });
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = ReadyReader {
                 plan: std::ptr::from_ref(plan) as usize,
@@ -1224,11 +1221,6 @@ impl State {
                 depth: false,
             };
             let heap_ptr = std::ptr::from_ref(heap) as usize;
-            let (dyn_buf_writes, dyn_img_writes) = if !selected.is_empty() {
-                group.dynamic_uav_writes(written)
-            } else {
-                (false, false)
-            };
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("tables.key", &mut mark);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
@@ -1239,13 +1231,7 @@ impl State {
                 if needs_table_strides && !known.strides_written {
                     for k in 0..n {
                         let at = table + u64::from(k) * 32;
-                        let rec = if (k as usize) < stack_n {
-                            // SAFETY: `rec_words[..stack_n]` was initialized above.
-                            let w = unsafe { rec_words[k as usize].assume_init() };
-                            (w[0] == crate::descriptor::VIEW_TAG).then_some(w)
-                        } else {
-                            crate::descriptor::record_at(at)
-                        };
+                        let rec = crate::descriptor::record_at(at);
                         host.backfill_dynamic_stride(first + k, rec, at);
                     }
                     known.strides_written = true;
@@ -1254,8 +1240,12 @@ impl State {
                 // list changed since: nothing to do again.
                 let once = selected.is_empty() && (!group.has_uav || declare_once);
                 let use_buf_epoch = once && known.buf_only && !group.has_uav;
-                let mut cur_ready_epoch = read_ready_epoch();
-                let mut cur_w_ready_epoch = if use_buf_epoch { read_write_ready_epoch() } else { 0 };
+                let mut cur_ready_epoch = list.epoch().wrapping_add(watch_hi);
+                let mut cur_w_ready_epoch = if use_buf_epoch {
+                    list.write_epoch().wrapping_add(watch_hi)
+                } else {
+                    0
+                };
                 let hit_ready = if use_buf_epoch {
                     let mut buf_reader = reader;
                     buf_reader.tested_depth = 0;
@@ -1278,6 +1268,11 @@ impl State {
                     made.push((slot, first * 32));
                     continue;
                 }
+                let (dyn_buf_writes, dyn_img_writes) = if !selected.is_empty() {
+                    group.dynamic_uav_writes(written)
+                } else {
+                    (false, false)
+                };
                 let _ = crate::residency::take_staging_deferred();
                 let mut any_deferred = false;
                 let depth_before = TESTED_DEPTH.get();
@@ -1285,17 +1280,10 @@ impl State {
                 let mut cur_write_epoch = list.write_epoch();
                 crate::descriptor::host::with_listed_entries(|lookup| {
                     let mut key_readable =
-                        |handle: u64, slot_k: Option<usize>, kind: Option<ResourceType>, buf_w: bool, img_w: bool| {
+                        |handle: u64, kind: Option<ResourceType>, buf_w: bool, img_w: bool| {
                             let bw = stores_on && buf_w;
                             let iw = img_stores_on && img_w;
-                            let rec = match slot_k {
-                                Some(k) if k < stack_n => {
-                                    // SAFETY: `rec_words[..stack_n]` was initialized above.
-                                    let w = unsafe { rec_words[k].assume_init() };
-                                    (w[0] == crate::descriptor::VIEW_TAG).then_some(w)
-                                }
-                                _ => crate::descriptor::record_at(handle),
-                            };
+                            let rec = crate::descriptor::record_at(handle);
                             if let Some(words) = rec
                                 && lookup
                                     .with_entry(words, |listed, pooled| {
@@ -1306,6 +1294,14 @@ impl State {
                                             && listed.is_buffer_srv()
                                             && listed.ready_buf() == cur_write_epoch
                                         {
+                                            return;
+                                        }
+                                        if kind == ResourceType::Srv
+                                            && listed.is_buffer_srv()
+                                            && let Some((shadow, address, len)) = listed.buf_copy_arc(pooled)
+                                        {
+                                            shadow.refresh(list, address, len);
+                                            listed.set_ready_buf(cur_write_epoch);
                                             return;
                                         }
                                         let tested = TESTED_DEPTH.get();
@@ -1335,10 +1331,11 @@ impl State {
                                             bw,
                                             iw,
                                         );
-                                        cur_ready_epoch = read_ready_epoch();
+                                        let (re, we) = refresh_epochs(&mut watch_hi);
+                                        cur_ready_epoch = re;
                                         cur_write_epoch = list.write_epoch();
                                         if use_buf_epoch {
-                                            cur_w_ready_epoch = read_write_ready_epoch();
+                                            cur_w_ready_epoch = we;
                                         }
                                         let d = TESTED_DEPTH.get().1;
                                         TESTED_DEPTH.set((tested.0, tested.1 || d));
@@ -1362,10 +1359,11 @@ impl State {
                                 && let Some(kind) = kind.or_else(|| view_kind(&view))
                             {
                                 readable_uav(list, kind, &view, bw, iw);
-                                cur_ready_epoch = read_ready_epoch();
+                                let (re, we) = refresh_epochs(&mut watch_hi);
+                                cur_ready_epoch = re;
                                 cur_write_epoch = list.write_epoch();
                                 if use_buf_epoch {
-                                    cur_w_ready_epoch = read_write_ready_epoch();
+                                    cur_w_ready_epoch = we;
                                 }
                                 any_deferred |= crate::residency::take_staging_deferred();
                             }
@@ -1376,11 +1374,9 @@ impl State {
                         .filter(|(_, u)| u.kind != ResourceType::Cbv)
                     {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        let slot_k = (u.table_offset_dwords % 8 == 0).then_some((u.table_offset_dwords / 8) as usize);
                         let used_idx = group.used_indices[ei];
                         key_readable(
                             handle,
-                            slot_k,
                             Some(u.kind),
                             written.writes_used_buffer(used_idx),
                             written.writes_used_image(used_idx),
@@ -1391,7 +1387,7 @@ impl State {
                             continue;
                         }
                         let handle = table + u64::from(k) * 32;
-                        key_readable(handle, Some(k as usize), None, dyn_buf_writes, dyn_img_writes);
+                        key_readable(handle, None, dyn_buf_writes, dyn_img_writes);
                     }
                 });
                 let depth = TESTED_DEPTH.get().1;
@@ -1465,13 +1461,19 @@ impl State {
             let mut stage_cold_ns = 0u64;
             let mut rd_run_ns = 0u64;
             let mut tabled_ns = 0u64;
+            let (dyn_buf_writes, dyn_img_writes) = if !selected.is_empty() {
+                group.dynamic_uav_writes(written)
+            } else {
+                (false, false)
+            };
             let tabled_reread = crate::descriptor::host::tabled_reread();
-            let mut cur_ready_epoch = read_ready_epoch();
+            let mut cur_ready_epoch = list.epoch().wrapping_add(watch_hi);
             let mut cur_write_epoch = list.write_epoch();
             let mut entry_cursor = 0usize;
             let mut sel_cursor = 0usize;
             let _ = crate::residency::take_staging_deferred();
             let mut miss_any_deferred = false;
+            let mut miss_has_cbv = false;
             let mut miss_buf_only = !group.has_uav && selected.is_empty();
             let miss_depth_before = TESTED_DEPTH.get();
             TESTED_DEPTH.set((miss_depth_before.0, false));
@@ -1501,13 +1503,7 @@ impl State {
                         sel_cursor += 1;
                     }
                     let is_selected = sel_cursor < selected.len() && selected[sel_cursor] == k;
-                    let record_words = if (k as usize) < stack_n {
-                        // SAFETY: `rec_words[..stack_n]` was initialized above.
-                        let w = unsafe { rec_words[k as usize].assume_init() };
-                        (w[0] == crate::descriptor::VIEW_TAG).then_some(w)
-                    } else {
-                        crate::descriptor::record_at(at)
-                    };
+                    let record_words = crate::descriptor::record_at(at);
                     // A view this list has made before: its descriptor staged for
                     // one coalesced CopyDescriptors call, and nothing more if
                     // nothing changed in the list since. Non-listable views
@@ -1571,7 +1567,7 @@ impl State {
                                                     false,
                                                     false,
                                                 );
-                                                cur_ready_epoch = read_ready_epoch();
+                                                (cur_ready_epoch, _) = refresh_epochs(&mut watch_hi);
                                                 cur_write_epoch = list.write_epoch();
                                                 let depth = TESTED_DEPTH.get().1;
                                                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
@@ -1592,17 +1588,22 @@ impl State {
                                             if prof {
                                                 TABLES_PROF_N[7].fetch_add(1, Ordering::Relaxed);
                                             }
-                                            readable_listed_uav(
-                                                list,
-                                                kind,
-                                                listed.view_ref(),
-                                                listed.buf_copy_arc(pooled),
-                                                false,
-                                                false,
-                                            );
-                                            cur_ready_epoch = read_ready_epoch();
-                                            cur_write_epoch = list.write_epoch();
-                                            listed.set_ready_buf(cur_write_epoch);
+                                            if let Some((shadow, address, len)) = listed.buf_copy_arc(pooled) {
+                                                shadow.refresh(list, address, len);
+                                                listed.set_ready_buf(cur_write_epoch);
+                                            } else {
+                                                readable_listed_uav(
+                                                    list,
+                                                    kind,
+                                                    listed.view_ref(),
+                                                    None,
+                                                    false,
+                                                    false,
+                                                );
+                                                (cur_ready_epoch, _) = refresh_epochs(&mut watch_hi);
+                                                cur_write_epoch = list.write_epoch();
+                                                listed.set_ready_buf(cur_write_epoch);
+                                            }
                                             if let Some(rt) = rd_t {
                                                 rd_run_ns += rt.elapsed().as_nanos() as u64;
                                             }
@@ -1638,7 +1639,7 @@ impl State {
                                                     bw,
                                                     iw,
                                                 );
-                                                cur_ready_epoch = read_ready_epoch();
+                                                (cur_ready_epoch, _) = refresh_epochs(&mut watch_hi);
                                                 cur_write_epoch = list.write_epoch();
                                                 let depth = TESTED_DEPTH.get().1;
                                                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
@@ -1692,15 +1693,14 @@ impl State {
                                 crate::descriptor::host::ListedOutcome::Empty => None,
                             }
                         }
-                    } else if (k as usize) < stack_n {
-                        // `rec_words[k]` was already read above and had `w[0] != VIEW_TAG`,
-                        // so `descriptor::view(at)` is guaranteed to return `None`.
-                        None
                     } else {
-                        crate::descriptor::view(at)
+                        // `record_at(at)` already verified `w[0] != VIEW_TAG`, so
+                        // `descriptor::view(at)` is guaranteed to return `None`.
+                        None
                     };
                     match direct_view {
                         Some(View::Constant(address, size)) => {
+                            miss_has_cbv = true;
                             // Renderer port 5: title memory in place is the
                             // card's to read where it is; nothing is copied.
                             if crate::port_cbv::in_place_on() {
@@ -1793,7 +1793,7 @@ impl State {
                                     stores_on && buf_w,
                                     img_stores_on && img_w,
                                 );
-                                cur_ready_epoch = read_ready_epoch();
+                                (cur_ready_epoch, _) = refresh_epochs(&mut watch_hi);
                                 cur_write_epoch = list.write_epoch();
                                 miss_any_deferred |= crate::residency::take_staging_deferred();
                             }
@@ -1831,7 +1831,7 @@ impl State {
                 if miss_buf_only {
                     let mut buf_reader = reader;
                     buf_reader.tested_depth = 0;
-                    ft.note_ready(read_write_ready_epoch(), buf_reader, false);
+                    ft.note_ready(list.write_epoch().wrapping_add(watch_hi), buf_reader, false);
                 } else {
                     ft.note_ready(cur_ready_epoch, reader, miss_depth);
                 }
@@ -1841,6 +1841,7 @@ impl State {
             batch.finish();
             self.push_dynamic(heap_ptr, host.id(), first, n);
             if prof {
+                note_fresh_miss_reuse(ctx.frame(), n, key.2, miss_has_cbv);
                 if listed_ns > 0 {
                     TABLES_PROF[3].fetch_add(listed_ns, Ordering::Relaxed);
                 }

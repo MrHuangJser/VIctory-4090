@@ -287,3 +287,208 @@ fn pack_upload_batches_splits_at_slab_limit_and_keeps_single_batch_when_small() 
     // Single item larger than slab_limit forms its own standalone batch without looping.
     assert_eq!(pack_upload_batches(&[4, 40, 5, 6], 32), vec![(0, 1, 4), (1, 2, 40), (2, 4, 11)]);
 }
+
+#[test]
+fn bar_vram_fits_and_tight_allow_90pct_with_reserve_on_high_vram_gpus() {
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    let budget_24g = 21 * GIB;
+    // At 86–89% of 21 GiB (~2.2–2.9 GiB free), BAR 32 MiB must fit and not be tight.
+    assert!(bar_vram_fits(budget_24g, 18 * GIB, 32 * MIB));
+    assert!(bar_vram_fits(budget_24g, 18 * GIB + 800 * MIB, 32 * MIB));
+    assert!(!bar_vram_tight(budget_24g, 18 * GIB + 800 * MIB));
+    // At >= 90% or < 1.5 GiB reserve, new BAR alloc is refused; >= 92% is tight.
+    assert!(!bar_vram_fits(budget_24g, 19 * GIB + 500 * MIB, 32 * MIB));
+    assert!(bar_vram_tight(budget_24g, 19 * GIB + 800 * MIB));
+    // Smaller (< 14 GiB) GPUs keep the conservative 82% / 85% thresholds.
+    let budget_12g = 11 * GIB;
+    assert!(bar_vram_fits(budget_12g, 8 * GIB, 32 * MIB));
+    assert!(!bar_vram_fits(budget_12g, 9 * GIB + 100 * MIB, 32 * MIB));
+    assert!(bar_vram_tight(budget_12g, 9 * GIB + 500 * MIB));
+}
+
+#[test]
+fn clearing_pre_front_spans_stops_refresh_front_from_overwriting_staged_shadow() {
+    let mut title = vec![0xAAu8; 4096];
+    let mut host_mem = vec![0x11u8; 4096];
+    let start = title.as_mut_ptr() as usize;
+    let shadow = crate::shadow::Shadow::unbacked(start as u64, host_mem.as_mut_ptr(), 4096, false);
+    let key = std::sync::Arc::as_ptr(&shadow) as usize;
+
+    let mut batch = super::Batch::default();
+    batch.pre_front_ready = true;
+    batch.spans.push((shadow.clone(), start, start + 4096));
+    batch.spans_at.insert(key, 0);
+    batch.pre_front_spans.push((start, start + 4096));
+    batch.front_given.push(0);
+    batch.front_post_refresh.push(false);
+
+    // Simulate `stage_noncarded_conflicts` claiming index 0 and clearing `pre_front_spans[0]`.
+    assert_eq!(batch.pre_front_spans.first().copied(), Some((start, start + 4096)));
+    batch.pre_front_spans[0] = (usize::MAX, 0);
+    batch.ahead.insert(key, (start, start + 4096));
+
+    batch.refresh_front(&[], &[]);
+    assert_eq!(batch.ahead_spans[0], (usize::MAX, 0));
+    assert_eq!(host_mem[0], 0x11, "refresh_front must not overwrite a shadow cleared by cross");
+}
+
+#[test]
+fn cross_plan_prefilter_and_noncarded_sig_match_baseline_bit_exact() {
+    // 40 sorted non-overlapping writer intervals across a 4 GiB VA range.
+    let latest: Vec<(usize, usize, usize, Option<usize>)> = (0..40usize)
+        .map(|i| {
+            let lo = 0x1_0000_0000usize + i * 0x0400_0000;
+            (lo, lo + 0x0010_0000, 0x1000 + i * 64, Some(i))
+        })
+        .collect();
+    let latest_min = latest[0].0;
+    let latest_max = latest.last().unwrap().1;
+    // Mix of disjoint spans, same-shadow overlaps, and cross-shadow overlaps.
+    let mut queries = Vec::new();
+    for i in 0..640usize {
+        let base = 0x1_0000_0000usize + (i * 0x0037_0000) % 0xA000_0000;
+        let rid = if i % 19 == 0 { 0x1000 + (i % 40) * 64 } else { 0x9000_0000 + i * 64 };
+        queries.push((rid, base, base + 0x0008_0000));
+    }
+    let mut base_out = Vec::new();
+    let mut opt_out = Vec::new();
+    for &(rid, from, to) in &queries {
+        if to > latest_min && from < latest_max {
+            for (w, lo, hi) in query_latest_writers(&latest, rid, from, to) {
+                base_out.push((rid, w.copied(), lo, hi));
+            }
+        }
+        if to <= latest_min || from >= latest_max {
+            continue;
+        }
+        let p = latest.partition_point(|s| s.1 <= from);
+        if p == latest.len() || latest[p].0 >= to {
+            continue;
+        }
+        if latest[p].2 == rid && (p + 1 == latest.len() || latest[p + 1].0 >= to) {
+            continue;
+        }
+        for (w, lo, hi) in query_latest_writers(&latest[p..], rid, from, to) {
+            opt_out.push((rid, w.copied(), lo, hi));
+        }
+    }
+    assert_eq!(base_out, opt_out, "prefilter must produce bit-exact query_latest_writers results");
+
+    // Verify 64-bit `noncarded_sig` never produces false negatives against `NoncardedBloom`.
+    let mut bloom = super::NoncardedBloom::default();
+    let mut sig = 0u64;
+    let keys: Vec<usize> = (0..16usize).map(|i| 0x7FF0_0000_0000usize + i * 0x1370).collect();
+    for &k in &keys {
+        bloom.insert(k);
+        sig |= 1u64 << ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & 63);
+    }
+    for &k in &keys {
+        let bit = 1u64 << ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & 63);
+        assert_ne!(sig & bit, 0);
+        assert!(bloom.might_contain(k));
+    }
+}
+
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave6_cross_plan_prefilter() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const WARMUP: usize = 6;
+    const SAMPLES: usize = 25;
+    // Simulate 615 shadows/submission × 38 submissions/frame = 23,370 spans
+    // against 40 sorted non-overlapping writer intervals across title VA space.
+    struct FakeShadow {
+        start: u64,
+        len: u64,
+        _pad: [u64; 14], // 128B per shadow (matches cold cacheline deref cost)
+    }
+    let shadows: Vec<Box<FakeShadow>> = (0..23_370usize)
+        .map(|i| {
+            let start = 0x1_0000_0000u64 + ((i.wrapping_mul(0x0013_7000)) % 0x9F00_0000) as u64;
+            Box::new(FakeShadow { start, len: 0x0008_0000, _pad: [i as u64; 14] })
+        })
+        .collect();
+    let spans: Vec<(&FakeShadow, usize, usize)> = shadows
+        .iter()
+        .map(|s| (&**s, s.start as usize, (s.start + s.len) as usize))
+        .collect();
+    let latest: Vec<(usize, usize, usize, Option<usize>)> = (0..40usize)
+        .map(|i| {
+            let lo = 0x1_0000_0000usize + i * 0x0400_0000;
+            (lo, lo + 0x0004_0000, 0x1000 + i * 64, Some(i))
+        })
+        .collect();
+    let latest_min = latest[0].0;
+    let latest_max = latest.last().unwrap().1;
+
+    let run_base = || -> usize {
+        let mut hits = 0usize;
+        for &(reader, r_from, r_to) in &spans {
+            if r_from >= r_to || r_to <= latest_min || r_from >= latest_max {
+                continue;
+            }
+            let (r_start, r_size) = (reader.start, reader.len);
+            let (from, to) = (r_from.max(r_start as usize), r_to.min((r_start + r_size) as usize));
+            if from >= to || to <= latest_min || from >= latest_max {
+                continue;
+            }
+            let rid = (reader as *const FakeShadow) as usize;
+            for (w, lo, hi) in query_latest_writers(&latest, rid, from, to) {
+                hits += lo ^ hi ^ w.copied().unwrap_or(0);
+            }
+        }
+        hits
+    };
+    let run_opt = || -> usize {
+        let mut hits = 0usize;
+        for &(reader, r_from, r_to) in &spans {
+            if r_from >= r_to || r_to <= latest_min || r_from >= latest_max {
+                continue;
+            }
+            let p = latest.partition_point(|s| s.1 <= r_from);
+            if p == latest.len() || latest[p].0 >= r_to {
+                continue;
+            }
+            let rid = (reader as *const FakeShadow) as usize;
+            if latest[p].2 == rid && (p + 1 == latest.len() || latest[p + 1].0 >= r_to) {
+                continue;
+            }
+            let (r_start, r_size) = (reader.start, reader.len);
+            let (from, to) = (r_from.max(r_start as usize), r_to.min((r_start + r_size) as usize));
+            if from >= to || to <= latest_min || from >= latest_max {
+                continue;
+            }
+            for (w, lo, hi) in query_latest_writers(&latest[p..], rid, from, to) {
+                hits += lo ^ hi ^ w.copied().unwrap_or(0);
+            }
+        }
+        hits
+    };
+    assert_eq!(run_base(), run_opt(), "bit-exact equivalence required");
+    for _ in 0..WARMUP {
+        black_box(run_base());
+        black_box(run_opt());
+    }
+    let mut b_us = Vec::with_capacity(SAMPLES);
+    let mut o_us = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        black_box(run_base());
+        b_us.push(t0.elapsed().as_nanos() as f64 / 1e3);
+        let t1 = Instant::now();
+        black_box(run_opt());
+        o_us.push(t1.elapsed().as_nanos() as f64 / 1e3);
+    }
+    b_us.sort_by(f64::total_cmp);
+    o_us.sort_by(f64::total_cmp);
+    let (bm, bp95) = (b_us[SAMPLES / 2], b_us[SAMPLES * 95 / 100]);
+    let (om, op95, oiqr) = (o_us[SAMPLES / 2], o_us[SAMPLES * 95 / 100], o_us[SAMPLES * 3 / 4] - o_us[SAMPLES / 4]);
+    let pct = (bm - om) / bm * 100.0;
+    println!(
+        "perf_screen_wave6_cross_plan_prefilter (23,370 spans/f): base med={bm:.1}us (p95={bp95:.1}) -> opt med={om:.1}us (p95={op95:.1}, iqr={oiqr:.1}) ({pct:+.1}%)"
+    );
+    assert!(om < bm, "prefilter must be faster than deref-first baseline");
+}

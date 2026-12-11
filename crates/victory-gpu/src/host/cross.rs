@@ -247,6 +247,39 @@ fn cross_bar_on() -> bool {
     })
 }
 
+/// Returns whether allocating `alloc` bytes in Resizable BAR VRAM fits within
+/// local VRAM headroom (`< 90%` and `>= 1.5 GiB` reserve on `>= 14 GiB` DXGI
+/// budgets, `< 82%` on smaller GPUs).
+fn bar_vram_fits(budget: u64, used: u64, alloc: u64) -> bool {
+    if budget == 0 {
+        return true;
+    }
+    const FOURTEEN_GIB: u64 = 14 << 30;
+    const RESERVE: u64 = 1536 << 20;
+    let after = used.saturating_add(alloc);
+    if budget >= FOURTEEN_GIB {
+        u128::from(after) * 100 < u128::from(budget) * 90 && budget.saturating_sub(after) >= RESERVE
+    } else {
+        u128::from(after) * 100 < u128::from(budget) * 82
+    }
+}
+
+/// Returns whether local VRAM is tight enough to evict idle BAR slabs
+/// (`>= 92%` or `< 1.25 GiB` free on `>= 14 GiB` budgets, `>= 85%` on smaller
+/// GPUs — 2% hysteresis above [`bar_vram_fits`]).
+fn bar_vram_tight(budget: u64, used: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    const FOURTEEN_GIB: u64 = 14 << 30;
+    const TIGHT_RESERVE: u64 = 1280 << 20;
+    if budget >= FOURTEEN_GIB {
+        u128::from(used) * 100 >= u128::from(budget) * 92 || budget.saturating_sub(used) < TIGHT_RESERVE
+    } else {
+        u128::from(used) * 100 >= u128::from(budget) * 85
+    }
+}
+
 fn cross_bar_room(host: &Host, alloc: u64) -> bool {
     if !host.mapped_card_memory() {
         return false;
@@ -255,7 +288,7 @@ fn cross_bar_room(host: &Host, alloc: u64) -> bool {
         return false;
     }
     host.video_memory()
-        .is_none_or(|[budget, used, ..]| budget == 0 || u128::from(used + alloc) * 100 < u128::from(budget) * 82)
+        .is_none_or(|[budget, used, ..]| bar_vram_fits(budget, used, alloc))
 }
 
 /// How many completely idle slabs of a given backing (`on_card` BAR VRAM vs
@@ -288,7 +321,7 @@ fn vram_tight_cached() -> bool {
     {
         let tight = crate::host::host()
             .and_then(|h| h.video_memory())
-            .is_some_and(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 85);
+            .is_some_and(|[budget, used, ..]| bar_vram_tight(budget, used));
         TIGHT.store(tight, Ordering::Relaxed);
         return tight;
     }
@@ -1210,17 +1243,19 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
     if !on() || batch.spans.is_empty() {
         return out;
     }
-    let mut batch_min = usize::MAX;
-    let mut batch_max = 0usize;
-    for (reader, r_from, r_to) in &batch.spans {
-        let (r_start, r_size) = reader.span();
-        let from = (*r_from).max(r_start as usize);
-        let to = (*r_to).min((r_start + r_size) as usize);
-        if from < to {
-            batch_min = batch_min.min(from);
-            batch_max = batch_max.max(to);
+    let (batch_min, batch_max) = if batch.spans_min < batch.spans_max {
+        (batch.spans_min, batch.spans_max)
+    } else {
+        let mut lo = usize::MAX;
+        let mut hi = 0usize;
+        for &(_, r_from, r_to) in &batch.spans {
+            if r_from < r_to {
+                lo = lo.min(r_from);
+                hi = hi.max(r_to);
+            }
         }
-    }
+        (lo, hi)
+    };
     if batch_min >= batch_max {
         return out;
     }
@@ -1337,13 +1372,27 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
     let mut candidates = PLAN_CANDS_TLS.with_borrow_mut(std::mem::take);
     candidates.clear();
     for (span_idx, (reader, r_from, r_to)) in batch.spans.iter().enumerate() {
+        // Inline `[r_from, r_to)` is a superset of `[from, to)` after clamping
+        // to `reader.span()`, so binary-search `latest` BEFORE dereferencing
+        // `Arc<Shadow>` (eliminating ~95–98% of L3 cache misses in `cross::plan`
+        // and avoiding a redundant binary search inside `query_latest_writers`).
+        if *r_from >= *r_to || *r_to <= latest_min || *r_from >= latest_max {
+            continue;
+        }
+        let p = latest.partition_point(|s| s.1 <= *r_from);
+        if p == latest.len() || latest[p].0 >= *r_to {
+            continue;
+        }
+        let reader_id = Arc::as_ptr(reader) as usize;
+        if latest[p].2 == reader_id && (p + 1 == latest.len() || latest[p + 1].0 >= *r_to) {
+            continue;
+        }
         let (r_start, r_size) = reader.span();
         let (from, to) = ((*r_from).max(r_start as usize), (*r_to).min((r_start + r_size) as usize));
         if from >= to || to <= latest_min || from >= latest_max {
             continue;
         }
-        let reader_id = Arc::as_ptr(reader) as usize;
-        for (writer_opt, lo, hi) in query_latest_writers(&latest, reader_id, from, to) {
+        for (writer_opt, lo, hi) in query_latest_writers(&latest[p..], reader_id, from, to) {
             let Some(&writer_idx) = writer_opt else {
                 out.other_waits.push((lo, hi));
                 continue;
@@ -1849,7 +1898,7 @@ pub(super) fn stage_noncarded_conflicts(
         }
         let has_gpu_write = batch.pre_front_written.contains_key(&key);
         let has_post = batch.front_post_refresh.get(idx).copied().unwrap_or(true);
-        let span_matches = batch.front_spans.get(idx).copied() == Some((key, r_from, r_to));
+        let span_matches = batch.pre_front_spans.get(idx).copied() == Some((r_from, r_to));
         let landing_touches =
             !landing_ranges.is_empty() && landing_ranges.iter().any(|&(a, b)| a < ov_hi && b > ov_lo);
         // Ultra-fast skip before touching `alias_writes`: when no `Step::Copy`
@@ -1916,8 +1965,8 @@ pub(super) fn stage_noncarded_conflicts(
         // title memory first and `stage_deferred_preuploads` uploads the final
         // dirty slices on the GPU after `F1` finishes.
         if !has_gpu_write && !batch.front_has_run && !dst.in_place() && u_from < u_to {
-            if batch.pre_front_ready && idx < batch.front_spans.len() {
-                batch.front_spans[idx] = (key, usize::MAX, 0);
+            if batch.pre_front_ready && idx < batch.pre_front_spans.len() {
+                batch.pre_front_spans[idx] = (usize::MAX, 0);
             }
             batch.deferred_preupload.insert(key, (dst.clone(), u_from, u_to, fence));
             continue;
@@ -2018,7 +2067,7 @@ pub(super) fn stage_noncarded_conflicts(
             };
             if job.is_case_a {
                 if dirty.runs.is_empty() {
-                    batch.front_spans[job.idx] = (job.key, usize::MAX, 0);
+                    batch.pre_front_spans[job.idx] = (usize::MAX, 0);
                     batch.ahead.insert(job.key, (job.r_from, job.r_to));
                     continue;
                 }
@@ -2042,7 +2091,7 @@ pub(super) fn stage_noncarded_conflicts(
                 }
             } else if dirty.runs.is_empty() {
                 if job.only_front {
-                    batch.front_spans[job.idx] = (job.key, usize::MAX, 0);
+                    batch.pre_front_spans[job.idx] = (usize::MAX, 0);
                     batch.ahead.insert(job.key, (job.r_from, job.r_to));
                 }
             } else {
@@ -2085,7 +2134,7 @@ pub(super) fn stage_noncarded_conflicts(
                         runs.push((a, b, off));
                         off += len;
                     }
-                    batch.front_spans[s.idx] = (s.key, usize::MAX, 0);
+                    batch.pre_front_spans[s.idx] = (usize::MAX, 0);
                     batch.ahead.insert(s.key, (s.r_from, s.r_to));
                     items.push((s.dst.clone(), runs));
                     to_commit.push((s.dst, s.dirty));

@@ -121,6 +121,49 @@ fn vcache_submit_keeps_memory_sweepers_on_vcache_ccd() {
     }
 }
 
+#[test]
+fn streaming_spill_is_enabled_by_default_and_disabled_only_by_zero() {
+    assert!(streaming_spill_for(None));
+    assert!(streaming_spill_for(Some("1")));
+    assert!(streaming_spill_for(Some("true")));
+    assert!(!streaming_spill_for(Some("0")));
+    assert!(!streaming_spill_for(Some(" 0 ")));
+}
+
+#[test]
+fn submit_sibling_is_disabled_by_default_and_enabled_only_by_one() {
+    assert!(!submit_sibling_for(None));
+    assert!(!submit_sibling_for(Some("0")));
+    assert!(!submit_sibling_for(Some("true")));
+    assert!(submit_sibling_for(Some("1")));
+    assert!(submit_sibling_for(Some(" 1 ")));
+}
+
+#[test]
+fn vcache_carve_excludes_both_submit_core_and_send_sibling_from_streaming_spill() {
+    // 12C/24T dual-CCD (e.g. Ryzen 9 7900X3D): CCD0 LPs 0..12, CCD1 LPs 12..24.
+    let sets: Vec<(u32, u8, u8, u8)> = (0..24u8)
+        .map(|lp| (256 + u32::from(lp), 0, lp, lp / 2))
+        .collect();
+    let big: Vec<u32> = (0..12u32).map(|lp| 256 + lp).collect();
+    let rest: Vec<u32> = (12..24u32).map(|lp| 256 + lp).collect();
+    let (sub_id, sub_mask, title_sets, title_mask) = carve_last_core(&sets, &big).expect("carved");
+    let (sib_id, sib_mask) = submit_sibling_of(&sets, &big).expect("sibling");
+    let workers_mask = sets
+        .iter()
+        .filter(|s| rest.contains(&s.0))
+        .fold(0usize, |m, s| m | (1usize << s.2));
+    let spill_mask = title_mask | workers_mask;
+    // Submit core (LP 10) and victory-send/ask/heap-sync sibling (LP 11) are strictly excluded.
+    assert_eq!(sub_id, 256 + 10);
+    assert_eq!(sib_id, 256 + 11);
+    assert_eq!(spill_mask & sub_mask, 0);
+    assert_eq!(spill_mask & sib_mask, 0);
+    assert!(!title_sets.contains(&sub_id));
+    assert!(!title_sets.contains(&sib_id));
+    assert_eq!(spill_mask.count_ones(), 22);
+}
+
 /// Stand-ins for the title's threads beside the cost tests after this one: `VICTORY_TEST_LOAD=<n>` (none
 /// without), each through 4 MB of its own; prints their passes a second and one more thread's time for 256.
 #[test]

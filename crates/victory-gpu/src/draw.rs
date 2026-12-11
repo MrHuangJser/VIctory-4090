@@ -484,6 +484,41 @@ static ASYNC_TEX_STATE: (std::sync::Mutex<AsyncTexWake>, std::sync::Condvar) = (
     std::sync::Mutex::new(AsyncTexWake { heap: 0, gpu: 0, seq: 0 }),
     std::sync::Condvar::new(),
 );
+/// Frame index when the draw path (`heap_pass` / `early_textures`) last woke
+/// `victory-heap-textures` (`u64::MAX` = never woken yet). Used by
+/// [`predrain_async_heap_textures`] so active gameplay frames skip the
+/// Present-time pre-drain check in a single relaxed atomic load.
+static LAST_DRAW_WAKE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Whether [`predrain_async_heap_textures`] should inspect live view heaps at
+/// Present time (true during loading/splash/menu frames when the draw path has
+/// not woken `victory-heap-textures` for at least 2 frames).
+fn should_check_predrain(last_draw_wake_frame: u64, frame: u64) -> bool {
+    last_draw_wake_frame == u64::MAX || frame.saturating_sub(last_draw_wake_frame) >= 2
+}
+
+/// Whether Present-time pre-drain should wake `victory-heap-textures` for the
+/// largest live view heap `(heap_at, gpu, writes)` given page-remap/write
+/// activity `noted` and current due-queue depth `pending_due`.
+fn should_predrain_wake(
+    last_seen: (usize, u64, u64),
+    now_seen: (usize, u64, u64),
+    noted: bool,
+    pending_due: u64,
+    frame: u64,
+    last_predrain_frame: u64,
+) -> bool {
+    if now_seen.0 == 0 || now_seen.1 == 0 {
+        return false;
+    }
+    if now_seen.2 == 0 && !noted && pending_due == 0 {
+        return false;
+    }
+    if now_seen != last_seen || noted {
+        return true;
+    }
+    pending_due > 0 && (last_predrain_frame == u64::MAX || frame.saturating_sub(last_predrain_frame) >= 4)
+}
 
 /// Whether non-bake `heap_textures` passes run on the dedicated background
 /// `victory-heap-textures` worker instead of blocking a `victory-list` thread
@@ -520,6 +555,13 @@ pub(crate) fn take_pending_texture_lists() -> Vec<crate::list::Detached> {
 /// Wakes (and lazily spawns) the background `victory-heap-textures` worker for
 /// view heap `heap` identified by its strides GPU address `gpu`.
 fn wake_async_heap_textures(heap: usize, gpu: u64) {
+    wake_async_heap_textures_inner(heap, gpu, true);
+}
+
+fn wake_async_heap_textures_inner(heap: usize, gpu: u64, from_draw: bool) {
+    if from_draw {
+        LAST_DRAW_WAKE_FRAME.store(crate::frame::current(), Ordering::Relaxed);
+    }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("victory-heap-textures".to_owned()).spawn(|| {
@@ -541,6 +583,61 @@ fn wake_async_heap_textures(heap: usize, gpu: u64) {
     state.seq = state.seq.wrapping_add(1);
     drop(state);
     ASYNC_TEX_STATE.1.notify_one();
+}
+
+/// Present-driven pre-drain hook (`VICTORY_TEX_PREDRAIN`, on unless `0`):
+/// during loading screens, splash screens, or menus where shaders do not hit
+/// the bindless draw path, the title still populates tens of thousands of
+/// texture descriptors into its main view heap and maps pages via DirectStorage.
+/// Waking `victory-heap-textures` here drains those textures continuously
+/// throughout the loading screen instead of accumulating a 38k+ backlog that
+/// causes white/untextured world geometry on gameplay frame 1.
+/// During active gameplay frames where `draw.rs` already woke the worker, this
+/// returns immediately after a single relaxed atomic load.
+pub(crate) fn predrain_async_heap_textures() {
+    if !async_heap_textures() || !crate::toggled!("VICTORY_TEX_PREDRAIN") {
+        return;
+    }
+    let frame = crate::frame::current();
+    if !should_check_predrain(LAST_DRAW_WAKE_FRAME.load(Ordering::Relaxed), frame) {
+        return;
+    }
+    let Some(heap_at) = crate::descriptor::lent_heap() else {
+        return;
+    };
+    static PREDRAIN_STATE: std::sync::Mutex<((usize, u64, u64), u64)> =
+        std::sync::Mutex::new(((0, 0, 0), u64::MAX));
+    let pending_due = HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
+    let wake = crate::descriptor::with_heap(heap_at, |heap| {
+        let host = heap.host()?;
+        let gpu = host.strides_gpu()?;
+        let (writes, noted) = host.texture_news();
+        let now_seen = (heap_at, gpu, writes);
+        let mut st = PREDRAIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !should_predrain_wake(st.0, now_seen, noted, pending_due, frame, st.1) {
+            return None;
+        }
+        st.0 = now_seen;
+        st.1 = frame;
+        drop(st);
+        host.texture_views_remade();
+        host.texture_slots_flip();
+        Some((heap_at, gpu, writes, noted))
+    })
+    .flatten();
+    if let Some((at, gpu, writes, noted)) = wake {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                frame,
+                writes,
+                noted,
+                pending_due,
+                "loading/present bindless texture pre-drain active (VICTORY_TEX_PREDRAIN=1)"
+            );
+        }
+        wake_async_heap_textures_inner(at, gpu, false);
+    }
 }
 
 fn async_heap_textures_loop() {
@@ -612,6 +709,21 @@ fn async_heap_textures_loop() {
             let mut q = PENDING_TEX_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             q.0.push(crate::list::Detached::from_host(ready));
             PENDING_TEX_LIST_COUNT.store(q.0.len(), Ordering::Release);
+        }
+        // During loading/splash screens when no bindless 3D draws are feeding
+        // `Host::execute_parts`, flush fallback texture lists directly from this
+        // background worker (never from `victory-send`) so pre-drained fallback
+        // uploads land on the GPU before gameplay frame 1 instead of sitting in
+        // `PENDING_TEX_LISTS`. Active gameplay leaves draining to `execute_parts`.
+        if PENDING_TEX_LIST_COUNT.load(Ordering::Acquire) > 0
+            && should_check_predrain(LAST_DRAW_WAKE_FRAME.load(Ordering::Relaxed), crate::frame::current())
+            && let Some(host) = crate::host::host()
+        {
+            let extra = take_pending_texture_lists();
+            if !extra.is_empty() {
+                let order: Vec<usize> = (0..extra.len()).collect();
+                host.execute_late(extra, order);
+            }
         }
         if ahead_only && !catchup_more {
             burst_more = false;
@@ -829,6 +941,55 @@ static TABLES_PROF: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// Counts/f inside `tables_with_written`:
 /// 0=direct, 1=fresh_hit, 2=fresh_miss, 3=fresh_slots, 4=list_hit, 5=list_cold, 6=rd_skip, 7=rd_run.
 static TABLES_PROF_N: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Cross-list & cross-frame reuse probe for `fresh_tables` misses (active ONLY when `VICTORY_PROF_TABLES=1`):
+/// 0=no_cbv_miss, 1=no_cbv_slots, 2=no_cbv_same_f, 3=no_cbv_prev_f, 4=no_cbv_reuse_slots,
+/// 5=all_same_f, 6=all_prev_f, 7=all_reuse_slots.
+static FRESH_REUSE_N: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+struct FreshReuseTracker {
+    frame: u64,
+    prev: std::collections::HashSet<(u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    curr: std::collections::HashSet<(u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+}
+
+static FRESH_REUSE_TRACKER: std::sync::OnceLock<std::sync::Mutex<FreshReuseTracker>> = std::sync::OnceLock::new();
+
+pub(super) fn note_fresh_miss_reuse(frame: u64, n: u32, hash: u64, has_cbv: bool) {
+    let lock = FRESH_REUSE_TRACKER.get_or_init(|| {
+        std::sync::Mutex::new(FreshReuseTracker {
+            frame: 0,
+            prev: Default::default(),
+            curr: Default::default(),
+        })
+    });
+    let mut tr = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if tr.frame != frame {
+        let old_curr = std::mem::take(&mut tr.curr);
+        tr.prev = old_curr;
+        tr.frame = frame;
+    }
+    let key = (n, hash);
+    let in_curr = !tr.curr.insert(key);
+    let in_prev = !in_curr && tr.prev.contains(&key);
+    if !has_cbv {
+        FRESH_REUSE_N[0].fetch_add(1, Ordering::Relaxed);
+        FRESH_REUSE_N[1].fetch_add(u64::from(n), Ordering::Relaxed);
+        if in_curr {
+            FRESH_REUSE_N[2].fetch_add(1, Ordering::Relaxed);
+            FRESH_REUSE_N[4].fetch_add(u64::from(n), Ordering::Relaxed);
+        } else if in_prev {
+            FRESH_REUSE_N[3].fetch_add(1, Ordering::Relaxed);
+            FRESH_REUSE_N[4].fetch_add(u64::from(n), Ordering::Relaxed);
+        }
+    }
+    if in_curr {
+        FRESH_REUSE_N[5].fetch_add(1, Ordering::Relaxed);
+        FRESH_REUSE_N[7].fetch_add(u64::from(n), Ordering::Relaxed);
+    } else if in_prev {
+        FRESH_REUSE_N[6].fetch_add(1, Ordering::Relaxed);
+        FRESH_REUSE_N[7].fetch_add(u64::from(n), Ordering::Relaxed);
+    }
+}
 
 pub(crate) fn prof_line(frames: f64) {
     if crate::asked_for!("VICTORY_PROF_TABLES") {
@@ -859,6 +1020,14 @@ pub(crate) fn prof_line(frames: f64) {
         tracing::info!(
             "tables_prof/f (thread-ms): check={:.1} direct={:.1}({:.0}) key_hit={:.1}(hit={:.0}) prep={:.1} listed={:.1}[hit={:.1} cold={:.1} rd={:.1} tbl={:.1}](lhit={:.0}/lcold={:.0} ot={:.0}/ob={:.0}/pt={:.0}/pb={:.0} exact={:.0} ep_clr={:.2} ov_clr={:.2} rd_skip={:.0}/run={:.0}) cbv_other={:.1} flush={:.1} (miss={:.0} slots={:.0})",
             t[0], t[1], n[0], t[2], n[1], t[10], t[3], t[6], t[7], t[8], t[9], n[4], n[5], ck[0], ck[1], ck[2], ck[3], ck[6], ck[4], ck[5], n[6], n[7], t[4], t[5], n[2], n[3]
+        );
+        let fr: Vec<f64> = FRESH_REUSE_N
+            .iter()
+            .map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames)
+            .collect();
+        tracing::info!(
+            "fresh_reuse/f: no_cbv={:.0}(slots={:.0}) no_cbv_same_f={:.0} no_cbv_prev_f={:.0}(reuse_slots={:.0}) | all_same_f={:.0} all_prev_f={:.0}(reuse_slots={:.0})",
+            fr[0], fr[1], fr[2], fr[3], fr[4], fr[5], fr[6], fr[7]
         );
     }
 }
@@ -984,6 +1153,10 @@ pub(crate) struct State {
     /// last full wait (narrows Enhanced Barrier `SyncBefore` to
     /// `COMPUTE_SHADING | COPY` after compute-only UAV writes).
     gfx_dirty: bool,
+    /// Whether `ClearUnorderedAccessView*` ran (or this is the first sync on a
+    /// fresh list) since the last full wait, forcing conservative `UAV_BARRIER`
+    /// fallback because `CLEAR_UAV` is incompatible with `ACCESS_COMMON`.
+    uav_cleared: bool,
     /// Buffer raw pointers already synchronized by per-buffer Enhanced Barriers
     /// since the last shader write or copy on this list.
     uav_synced: Vec<usize>,
@@ -3381,31 +3554,43 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        let Some(pso) = p.pso() else {
-            return false;
-        };
-        let pso_raw = pso.as_raw() as usize;
-        if self.host_pipeline != pso_raw {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&*pso) };
-            self.host_pipeline = pso_raw;
-            if p.mesh {
-                list.mesh_bound();
-            }
-            // The title may release the pipeline before it submits the list.
-            let rgen = list.reset_gen();
-            if self.bound_psos_gen != rgen {
+        // Lock-free fast path (`25048` X-Ray): when this exact COM pointer is
+        // already bound on `l` AND already recorded into `list.deferred.kept`
+        // for this `reset_gen`, skip `HostPipeline::pso()`'s `RwLock::read()`,
+        // timestamp query, and COM drop across all 8 `victory-list-*` threads.
+        let pso_hint = p.pso_raw_hint();
+        let rgen = list.reset_gen();
+        if pso_hint == 0 || self.host_pipeline != pso_hint || self.bound_psos_gen != rgen {
+            let Some(pso) = p.pso() else {
+                return false;
+            };
+            let pso_raw = pso.as_raw() as usize;
+            if self.host_pipeline != pso_raw {
+                // SAFETY: an open list and a live pipeline.
+                unsafe { l.SetPipelineState(&*pso) };
+                self.host_pipeline = pso_raw;
+                if p.mesh {
+                    list.mesh_bound();
+                }
+                // The title may release the pipeline before it submits the list.
+                if self.bound_psos_gen != rgen {
+                    self.bound_psos.clear();
+                    self.bound_psos_gen = rgen;
+                }
+                if self.bound_psos.insert(pso_raw)
+                    || crate::cardmeter::pipelines()
+                    || crate::host::markers::enabled()
+                {
+                    list.bind_pipeline(&p.name, &pso, &p.root);
+                }
+            } else if self.bound_psos_gen != rgen {
                 self.bound_psos.clear();
                 self.bound_psos_gen = rgen;
-            }
-            if self.bound_psos.insert(pso_raw)
-                || crate::cardmeter::pipelines()
-                || crate::host::markers::enabled()
-            {
+                self.bound_psos.insert(pso_raw);
                 list.bind_pipeline(&p.name, &pso, &p.root);
             }
+            drop(pso);
         }
-        drop(pso);
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("bind.heaps_root_pso", &mut mark);
         if let Some(t) = prof_t.as_mut() {
@@ -3549,6 +3734,10 @@ impl State {
                 *rt = std::time::Instant::now();
             }
             let mut hb_ns = 0u64;
+            let bounded_rsrv = crate::pipeline::host::bounded_root_srvs();
+            let cached_view_heap = (bounded_rsrv && !stage.root_srvs.is_empty())
+                .then(|| self.current_view_heap())
+                .flatten();
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &RootViewBinding { slot, param, biased } in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -3630,18 +3819,18 @@ impl State {
                         }
                         continue;
                     }
-                    let tabled = srv && crate::pipeline::host::bounded_root_srvs();
+                    let tabled = srv && bounded_rsrv;
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, slot, param, compute, false) {
+                        if tabled && !self.root_srv_table_with(list, cached_view_heap, None, slot, param, compute, false) {
                             return false;
                         }
                         continue;
                     };
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), slot, param, compute, biased) {
+                        if !self.root_srv_table_with(list, cached_view_heap, Some(address), slot, param, compute, biased) {
                             return false;
                         }
                         continue;
@@ -3851,16 +4040,18 @@ impl State {
     /// view (no address, no host copy, or an address not on 16 bytes). One
     /// dynamic slot per address per list, given back with the list's
     /// others. False if no slot could be had or no view heap is bound.
-    fn root_srv_table(
+    #[allow(clippy::too_many_arguments)]
+    fn root_srv_table_with(
         &mut self,
         list: &HostList,
+        view_heap: Option<(&'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap)>,
         address: Option<u64>,
         root_slot: u8,
         param: u32,
         compute: bool,
         biased: bool,
     ) -> bool {
-        let Some((heap, host)) = self.current_view_heap() else {
+        let Some((heap, host)) = view_heap.or_else(|| self.current_view_heap()) else {
             once!("a root SRV without a bound view heap: the draw is dropped");
             return false;
         };
@@ -4496,10 +4687,10 @@ impl State {
     /// after the GPU copy finishes so concurrent `VICTORY_THIN=1` lists can
     /// never submit a bake draw ahead of its texture uploads.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
-        let (early_ms, bake_ms) = early_budgets();
         if compute {
             return;
         }
+        let (early_ms, bake_ms) = early_budgets();
         let is_bake = self.is_bake_draw(p);
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
@@ -4595,6 +4786,26 @@ impl State {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
                 crate::texture::BAKING.set(true);
                 self.flush_for_bake(bake_list, host, only_slots, drain_ahead, Some(&mut sync));
+                // After draining `ahead` and flipping deferred slots, most
+                // driving decoration bakes (`~89%` in `10892`) now have every
+                // source slot published (`showed_another_view=0`). Record any
+                // remaining `other_bytes` uploads inline onto the bake draw's
+                // own `list` to skip `execute_sync_internal`'s ~33 ms 3D-queue
+                // drain stall.
+                if scoped
+                    && !run_pass
+                    && !bake_list.has_recorded_work()
+                    && sync.publish.is_empty()
+                    && self.bake_sources_inline_ready(&sources, heap, host)
+                {
+                    let inline_res = self.bring_bake_sources_for(list, &sources, heap, host, None);
+                    if let Ok(n) = inline_res {
+                        crate::texture::BAKING.set(false);
+                        note_bake_sources(frame, n);
+                        BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        return;
+                    }
+                }
                 let mut served = false;
                 if run_pass {
                     let n = EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed) + 1;
@@ -4902,9 +5113,18 @@ impl State {
         self.uav_synced.clear();
     }
 
+    /// A `ClearUnorderedAccessView*` was recorded since the last full wait.
+    pub(crate) fn cleared_uav(&mut self) {
+        self.quiet = false;
+        self.gfx_dirty = true;
+        self.uav_cleared = true;
+        self.uav_synced.clear();
+    }
+
     /// Whether a full wait recorded now in `list` has anything to wait for,
-    /// or is kept anyway ([`quiet_waits`]).
-    pub(crate) fn wait_needed(&mut self, list: &HostList) -> bool {
+    /// returning `Some((gfx_dirty, uav_cleared))` when a barrier is needed or
+    /// `None` when quiet/skipped (`quiet_waits`).
+    pub(crate) fn wait_needed_scope(&mut self, list: &HostList) -> Option<(bool, bool)> {
         const QUIET_USE: usize = usize::MAX - 0x79;
         let rgen = list.reset_gen();
         if self.quiet_list_gen != rgen {
@@ -4912,18 +5132,27 @@ impl State {
             if list.first_use(QUIET_USE) {
                 self.quiet = false;
                 self.gfx_dirty = true;
+                self.uav_cleared = true;
                 self.uav_synced.clear();
             }
         }
         let needed = !self.quiet;
+        let scope = (self.gfx_dirty, self.uav_cleared);
         self.quiet = true;
         self.gfx_dirty = false;
+        self.uav_cleared = false;
         self.uav_synced.clear();
         #[cfg(feature = "diagnostics")]
         if !needed {
             crate::copystat::add(crate::copystat::C::WaitsQuiet, 1);
         }
-        needed || !quiet_waits()
+        (needed || !quiet_waits()).then_some(scope)
+    }
+
+    /// Whether a full wait recorded now in `list` has anything to wait for,
+    /// or is kept anyway ([`quiet_waits`]).
+    pub(crate) fn wait_needed(&mut self, list: &HostList) -> bool {
+        self.wait_needed_scope(list).is_some()
     }
 
     /// Filters `bufs` to the distinct buffers not yet synchronized for indirect

@@ -888,3 +888,465 @@ fn bench_defer_refresh_with_in_list_writes() {
     );
     list.close();
 }
+
+/// Wave 1 pre-screen (`#[ignore = "perf-screen"]`): realistic PID 16440
+/// `Batch::refresh_front` 88%-noop workload (clean 32 MiB giant span +
+/// dirty medium spans + 1,000 small spans with 88% clean / 12% dirty) with
+/// warmup, >=25 samples, `black_box`, median + p95, and exact byte verification.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_refresh_front_88pct_noop() {
+    let _one = one_submission();
+    const GIANT_LEN: usize = 32 << 20;
+    const SMALL_COUNT: usize = 1000;
+    const SMALL_LEN: usize = 4096;
+    const MED_COUNT: usize = 4;
+    const MED_LEN: usize = 256 << 10;
+
+    let giant_title = title(GIANT_LEN, false);
+    let giant_data = memory(GIANT_LEN);
+    let giant_shadow = Shadow::unbacked(giant_title as u64, giant_data, GIANT_LEN as u64, false);
+
+    let med_region = title(MED_COUNT * MED_LEN, false);
+    let mut med_shadows = Vec::with_capacity(MED_COUNT);
+    for i in 0..MED_COUNT {
+        let addr = med_region + i * MED_LEN;
+        let data = memory(MED_LEN);
+        med_shadows.push((Shadow::unbacked(addr as u64, data, MED_LEN as u64, false), addr, data));
+    }
+
+    // Place 1,000 small buffers on separate 64 KiB pages (12% dirty, 88% clean).
+    let small_region = title(SMALL_COUNT * PAGE, false);
+    let mut small_shadows = Vec::with_capacity(SMALL_COUNT);
+    for i in 0..SMALL_COUNT {
+        let addr = small_region + i * PAGE;
+        let data = memory(SMALL_LEN);
+        small_shadows.push((Shadow::unbacked(addr as u64, data, SMALL_LEN as u64, false), addr, data));
+    }
+
+    // Prime all shadows clean once under `ask_once`.
+    let mut asked = Vec::with_capacity(1 + MED_COUNT + SMALL_COUNT);
+    asked.push((giant_title, giant_title + GIANT_LEN));
+    for &(_, addr, _) in &med_shadows {
+        asked.push((addr, addr + MED_LEN));
+    }
+    for &(_, addr, _) in &small_shadows {
+        asked.push((addr, addr + SMALL_LEN));
+    }
+    crate::watch::ask_once(&asked);
+    giant_shadow.update(giant_title, GIANT_LEN);
+    for (s, addr, _) in &med_shadows {
+        s.update(*addr, MED_LEN);
+    }
+    for (s, addr, _) in &small_shadows {
+        s.update(*addr, SMALL_LEN);
+    }
+    crate::watch::ask_once_end();
+
+    let mut batch = Batch::default();
+    let run_one = |batch: &mut Batch, round: usize| -> u64 {
+        let val = (round as u8).wrapping_mul(13).wrapping_add(1);
+        // Dirty 12% of small shadows + 1 medium shadow; keep the 32 MiB giant clean.
+        // SAFETY: test-owned title memory.
+        unsafe {
+            *(med_shadows[round % MED_COUNT].1 as *mut u8) = val;
+            for i in (0..SMALL_COUNT).step_by(8) {
+                *(small_shadows[i].1 as *mut u8) = val;
+            }
+        }
+        crate::watch::ask_once(&asked);
+        batch.spans.clear();
+        batch.spans_at.clear();
+        batch.pre_front_spans.clear();
+        batch.fallback_front_spans.clear();
+        batch.front_given.clear();
+        batch.front_post_refresh.clear();
+        batch.pre_front_ready = true;
+        batch.pre_front_due.clear();
+        batch.ahead_snap.clear();
+
+        let mut push_span = |s: &Arc<Shadow>, from: usize, to: usize| {
+            let key = Arc::as_ptr(s) as usize;
+            let idx = batch.spans.len();
+            batch.spans_at.insert(key, idx);
+            batch.spans.push((s.clone(), from, to));
+            batch.pre_front_spans.push((from, to));
+            batch.front_given.push(0);
+            batch.front_post_refresh.push(false);
+        };
+        push_span(&giant_shadow, giant_title, giant_title + GIANT_LEN);
+        for (s, addr, _) in &med_shadows {
+            push_span(s, *addr, *addr + MED_LEN);
+        }
+        for (s, addr, _) in &small_shadows {
+            push_span(s, *addr, *addr + SMALL_LEN);
+        }
+
+        let t0 = std::time::Instant::now();
+        batch.refresh_front(&[], &[]);
+        let ns = t0.elapsed().as_nanos() as u64;
+        crate::watch::ask_once_end();
+
+        // Correctness check: every dirtied shadow reflects `val` byte-exact,
+        // and `ahead_spans` received the O(1)-swapped pre_front spans.
+        assert_eq!(batch.ahead_spans.len(), batch.spans.len());
+        assert_eq!(batch.ahead_spans[0], (giant_title, giant_title + GIANT_LEN));
+        // SAFETY: test-owned host shadow mappings.
+        unsafe {
+            assert_eq!(*med_shadows[round % MED_COUNT].2, val);
+            for i in (0..SMALL_COUNT).step_by(8) {
+                assert_eq!(*small_shadows[i].2, val);
+            }
+        }
+        std::hint::black_box(ns)
+    };
+
+    for r in 0..5 {
+        let _ = run_one(&mut batch, r);
+    }
+    const SAMPLES: usize = 30;
+    let mut samples_ns = Vec::with_capacity(SAMPLES);
+    for r in 5..(5 + SAMPLES) {
+        samples_ns.push(run_one(&mut batch, r));
+    }
+    samples_ns.sort_unstable();
+    let med_us = samples_ns[SAMPLES / 2] as f64 / 1e3;
+    let p95_us = samples_ns[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let iqr_us = (samples_ns[(SAMPLES * 3) / 4] - samples_ns[SAMPLES / 4]) as f64 / 1e3;
+    let est_ms_frame = med_us * (22_892.0 / (1 + MED_COUNT + SMALL_COUNT) as f64) / 1e3;
+    println!(
+        "perf_screen_refresh_front_88pct_noop: samples={SAMPLES} items={} median={med_us:.1} us p95={p95_us:.1} us iqr={iqr_us:.1} us est_22.9k_frame={est_ms_frame:.2} ms",
+        1 + MED_COUNT + SMALL_COUNT
+    );
+}
+
+#[test]
+fn spans_l1_direct_mapped_cache_resets_o1() {
+    use super::refresh::SpansL1;
+    let mut cache = SpansL1::default();
+    let k1 = 0x1000_0040usize;
+    let k2 = 0x1000_0080usize;
+    assert_eq!(cache.get(k1), None);
+    cache.put(k1, 7);
+    cache.put(k2, 42);
+    assert_eq!(cache.get(k1), Some(7));
+    assert_eq!(cache.get(k2), Some(42));
+    cache.clear();
+    assert_eq!(cache.get(k1), None);
+    assert_eq!(cache.get(k2), None);
+    // Epoch wrap-around to 0 must flush slots safely without stale hits.
+    cache.put(k1, 99);
+    cache.epoch = u32::MAX;
+    cache.clear();
+    assert_eq!(cache.get(k1), None);
+    cache.put(k1, 101);
+    assert_eq!(cache.get(k1), Some(101));
+}
+
+/// Wave 1 pre-screen (`#[ignore = "perf-screen"]`): compares `SpansL1` L1
+/// direct-mapped cache vs raw `ByCopy` HashMap probing on 22,892 repeated
+/// hot-shadow lookups per frame (modeling `Batch::copy_spans`), asserting
+/// 100% identical indices before timing.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_copy_spans_l1_cache() {
+    use super::ByCopy;
+    use super::refresh::SpansL1;
+    const HOT_KEYS: usize = 64;
+    const LOOKUPS: usize = 22_892;
+    const SAMPLES: usize = 30;
+
+    let keys: Vec<usize> = (0..HOT_KEYS).map(|i| 0x7FF0_0000_0000usize + i * 0x140).collect();
+    let mut map: ByCopy<usize> = ByCopy::default();
+    let mut l1 = SpansL1::default();
+    for (i, &k) in keys.iter().enumerate() {
+        map.insert(k, i);
+        l1.put(k, i);
+    }
+    let seq: Vec<usize> = (0..LOOKUPS).map(|i| keys[(i.wrapping_mul(17) + (i >> 5)) % HOT_KEYS]).collect();
+
+    // Correctness check: exact index match for every lookup.
+    let mut sum_map = 0usize;
+    let mut sum_l1 = 0usize;
+    for &k in &seq {
+        let a = *map.get(&k).unwrap();
+        let b = l1.get(k).unwrap_or_else(|| *map.get(&k).unwrap());
+        assert_eq!(a, b);
+        sum_map = sum_map.wrapping_add(a);
+        sum_l1 = sum_l1.wrapping_add(b);
+    }
+    assert_eq!(sum_map, sum_l1);
+
+    let run_map = || -> u64 {
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for &k in std::hint::black_box(&seq) {
+            acc = acc.wrapping_add(*map.get(&k).unwrap());
+        }
+        std::hint::black_box(acc);
+        t0.elapsed().as_nanos() as u64
+    };
+    let run_l1 = || -> u64 {
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for &k in std::hint::black_box(&seq) {
+            let idx = l1.get(k).unwrap_or_else(|| *map.get(&k).unwrap());
+            acc = acc.wrapping_add(idx);
+        }
+        std::hint::black_box(acc);
+        t0.elapsed().as_nanos() as u64
+    };
+
+    for _ in 0..5 {
+        let _ = run_map();
+        let _ = run_l1();
+    }
+    let mut map_s = Vec::with_capacity(SAMPLES);
+    let mut l1_s = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        map_s.push(run_map());
+        l1_s.push(run_l1());
+    }
+    map_s.sort_unstable();
+    l1_s.sort_unstable();
+    let m_med = map_s[SAMPLES / 2] as f64 / 1e3;
+    let m_p95 = map_s[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let l_med = l1_s[SAMPLES / 2] as f64 / 1e3;
+    let l_p95 = l1_s[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let l_iqr = (l1_s[(SAMPLES * 3) / 4] - l1_s[SAMPLES / 4]) as f64 / 1e3;
+    let pct = (1.0 - l_med / m_med) * 100.0;
+    println!(
+        "perf_screen_copy_spans_l1_cache ({LOOKUPS} lookups): hashmap med={m_med:.1} us p95={m_p95:.1} us -> SpansL1 med={l_med:.1} us p95={l_p95:.1} us iqr={l_iqr:.1} us ({pct:+.1}%)"
+    );
+}
+
+#[test]
+fn split_dirty_guarded_card_spans_drops_clean_and_splits_only_dirty() {
+    use super::refresh::split_dirty_guarded_card_spans;
+    const K256: usize = 256 << 10;
+    const M1: usize = 1024 << 10;
+    // Span 0: clean ww=0, card=1 (1 MiB) -> dropped with 0 extra spans!
+    // Span 1: dirty ww=0, card=1 (1 MiB) -> split into 4 × 256 KiB!
+    // Span 2: ww=1 watched (1 MiB) -> untouched (1 × 1024 KiB)!
+    let mut spans = vec![(0usize, 0usize, M1), (1usize, 0usize, M1), (2usize, 0usize, M1)];
+    let (extra, clean_dropped) = split_dirty_guarded_card_spans(
+        &mut spans,
+        0,
+        K256,
+        true,
+        |idx| idx != 2,
+        |idx, _, _| idx == 0,
+    );
+    assert_eq!(clean_dropped, 1);
+    assert_eq!(extra, 3);
+    assert_eq!(spans.len(), 5);
+    assert!(spans.iter().all(|s| s.0 != 0), "clean ww=0 span must be dropped");
+    let mut s1: Vec<(usize, usize)> = spans.iter().filter(|s| s.0 == 1).map(|s| (s.1, s.2)).collect();
+    s1.sort_unstable();
+    assert_eq!(s1, vec![(0, K256), (K256, 2 * K256), (2 * K256, 3 * K256), (3 * K256, M1)]);
+    let s2: Vec<(usize, usize)> = spans.iter().filter(|s| s.0 == 2).map(|s| (s.1, s.2)).collect();
+    assert_eq!(s2, vec![(0, M1)]);
+}
+
+/// Wave 5 pre-screen (`#[ignore = "perf-screen"]`): models 16 clean + 1 dirty
+/// 1 MiB `ww=0, card=1` spans on `victory-wide`, comparing uniform `1024 KiB`
+/// vs dirty-only `256 KiB` split (proving 0 extra no-op spans AND ~3.5x faster
+/// straggler wall time with bit-exact copy verification).
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_dirty_guarded_card_split() {
+    use super::refresh::split_dirty_guarded_card_spans;
+    const K256: usize = 256 << 10;
+    const M1: usize = 1024 << 10;
+    const SAMPLES: usize = 25;
+
+    let src: Vec<u8> = (0..M1).map(|i| (i.wrapping_mul(131) ^ (i >> 7)) as u8).collect();
+    let mut dst_base = vec![0u8; M1];
+    let mut dst_opt = vec![0u8; M1];
+
+    let work_on_spans = |spans: &[(usize, usize, usize)], dst: &mut [u8]| -> u64 {
+        dst.fill(0);
+        let src_ptr = src.as_ptr() as usize;
+        let dst_ptr = dst.as_mut_ptr() as usize;
+        let t0 = std::time::Instant::now();
+        crate::shadow::wide_each_scoped(spans.len(), 1, &|lo, hi| {
+            for &(idx, a, b) in &spans[lo..hi] {
+                if idx != 0 {
+                    // Clean span: fast no-op.
+                    std::hint::black_box(idx);
+                    continue;
+                }
+                // SAFETY: disjoint `[a, b)` sub-ranges inside `src` and `dst`.
+                let s = unsafe { std::slice::from_raw_parts((src_ptr + a) as *const u8, b - a) };
+                let d = unsafe { std::slice::from_raw_parts_mut((dst_ptr + a) as *mut u8, b - a) };
+                let mut acc = 0u64;
+                for (sc, dc) in s.chunks_exact(65536).zip(d.chunks_exact_mut(65536)) {
+                    let mut hash = 0x9e37_79b9_7f4a_7c15u64;
+                    for _ in 0..8 {
+                        for chunk in sc.chunks_exact(8) {
+                            let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+                            hash = hash.wrapping_mul(0x517c_c1b7_2722_0a95) ^ v;
+                        }
+                    }
+                    dc.copy_from_slice(sc);
+                    acc ^= hash;
+                }
+                std::hint::black_box(acc);
+            }
+        });
+        t0.elapsed().as_nanos() as u64
+    };
+
+    let base_spans: Vec<(usize, usize, usize)> = (0..17).map(|i| (i, 0, M1)).collect();
+    let mut opt_spans = base_spans.clone();
+    let (extra, dropped) =
+        split_dirty_guarded_card_spans(&mut opt_spans, 0, K256, true, |_| true, |idx, _, _| idx != 0);
+    assert_eq!(dropped, 16);
+    assert_eq!(extra, 3);
+    assert_eq!(opt_spans.len(), 4);
+
+    let _ = work_on_spans(&base_spans, &mut dst_base);
+    let _ = work_on_spans(&opt_spans, &mut dst_opt);
+    assert_eq!(dst_base, src);
+    assert_eq!(dst_opt, src);
+
+    for _ in 0..5 {
+        let _ = work_on_spans(&base_spans, &mut dst_base);
+        let _ = work_on_spans(&opt_spans, &mut dst_opt);
+    }
+    let mut s_base = Vec::with_capacity(SAMPLES);
+    let mut s_opt = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        s_base.push(work_on_spans(&base_spans, &mut dst_base));
+        s_opt.push(work_on_spans(&opt_spans, &mut dst_opt));
+    }
+    s_base.sort_unstable();
+    s_opt.sort_unstable();
+    let b_med = s_base[SAMPLES / 2] as f64 / 1e3;
+    let b_p95 = s_base[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let o_med = s_opt[SAMPLES / 2] as f64 / 1e3;
+    let o_p95 = s_opt[(SAMPLES * 95) / 100] as f64 / 1e3;
+    let o_iqr = (s_opt[(SAMPLES * 3) / 4] - s_opt[SAMPLES / 4]) as f64 / 1e3;
+    let pct = (1.0 - o_med / b_med) * 100.0;
+    println!(
+        "perf_screen_dirty_guarded_card_split (16 clean + 1 dirty 1 MiB): 1024K med={b_med:.1}us (p95={b_p95:.1}) -> dirty-256K med={o_med:.1}us (p95={o_p95:.1}, iqr={o_iqr:.1}) ({pct:+.1}%)"
+    );
+}
+
+#[test]
+fn coming_bundle_sets_is_guarded_bit_16_and_merges_ask_ranges() {
+    let mut mem = vec![0u8; 8192];
+    let mut host_mem = vec![0u8; 8192];
+    let base = mem.as_mut_ptr() as u64;
+    let s0 = crate::shadow::Shadow::unbacked(base, host_mem.as_mut_ptr(), 4096, false);
+    // SAFETY: `host_mem` has 8192 bytes, so offset 4096 is in-bounds for 4096 bytes.
+    let s1 = crate::shadow::Shadow::unbacked(base + 4096, unsafe { host_mem.as_mut_ptr().add(4096) }, 4096, false);
+    let cb = crate::host::aside::ComingBundle::from_refreshes(vec![
+        (s0.clone(), base, base + 4096),
+        (s1.clone(), base + 4096, base + 8192),
+    ]);
+    assert_eq!(cb.spans.len(), 2);
+    for (sh, _, _, flags) in &cb.spans {
+        if sh.asked_ahead() {
+            assert_ne!(*flags & 8, 0);
+        } else if sh.is_guarded() {
+            assert_ne!(*flags & 16, 0, "guarded shadow must set bit 16 so copy_spans skips Arc<Shadow> deref");
+        }
+    }
+}
+
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave9_c2a_coming_bundle_flag_filter() {
+    use std::hint::black_box;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::time::Instant;
+
+    const WARMUP: usize = 6;
+    const SAMPLES: usize = 25;
+    // Simulate 4,100 cold guarded Arc<Shadow> entries in ComingBundle checked
+    // across 6 submissions per frame (~24,600 entries/f).
+    struct ColdShadow {
+        watched: AtomicU8,
+        _pad: [u64; 15], // 128B per cold shadow
+    }
+    let shadows: Vec<Box<ColdShadow>> = (0..4_100usize)
+        .map(|i| Box::new(ColdShadow { watched: AtomicU8::new(if i % 10 == 0 { 1 } else { 3 }), _pad: [i as u64; 15] }))
+        .collect();
+    let entries: Vec<(&ColdShadow, usize, usize, u8)> = shadows
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let w = s.watched.load(Ordering::Relaxed);
+            let f = if w == 1 { 8 } else { 16 };
+            (&**s, i * 4096, (i + 1) * 4096, f)
+        })
+        .collect();
+
+    let run_old = || -> usize {
+        let mut extra = 0usize;
+        for _ in 0..6 {
+            for &(sh, from, to, flags) in &entries {
+                if (flags & 8) == 0 && sh.watched.load(Ordering::Relaxed) == 1 && from < to {
+                    extra += 1;
+                }
+            }
+        }
+        extra
+    };
+    let run_new = || -> usize {
+        let mut extra = 0usize;
+        for _ in 0..6 {
+            for &(sh, from, to, flags) in &entries {
+                if (flags & 24) == 0 && sh.watched.load(Ordering::Relaxed) == 1 && from < to {
+                    extra += 1;
+                }
+            }
+        }
+        extra
+    };
+    assert_eq!(run_old(), run_new());
+    for _ in 0..WARMUP {
+        black_box(run_old());
+        black_box(run_new());
+    }
+    let mut b_us = Vec::with_capacity(SAMPLES);
+    let mut o_us = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        black_box(run_old());
+        b_us.push(t0.elapsed().as_nanos() as f64 / 1e3);
+        let t1 = Instant::now();
+        black_box(run_new());
+        o_us.push(t1.elapsed().as_nanos() as f64 / 1e3);
+    }
+    b_us.sort_by(f64::total_cmp);
+    o_us.sort_by(f64::total_cmp);
+    let (bm, bp95) = (b_us[SAMPLES / 2], b_us[SAMPLES * 95 / 100]);
+    let (om, op95, oiqr) = (o_us[SAMPLES / 2], o_us[SAMPLES * 95 / 100], o_us[SAMPLES * 3 / 4] - o_us[SAMPLES / 4]);
+    let pct = (bm - om) / bm * 100.0;
+    println!(
+        "perf_screen_wave9_c2a_coming_bundle_flag_filter (24.6k guarded/f): mask=8 med={bm:.1}us (p95={bp95:.1}) -> mask=24 med={om:.1}us (p95={op95:.1}, iqr={oiqr:.1}) ({pct:+.1}%)"
+    );
+    assert!(om < bm);
+}
+
+#[test]
+fn coming_bundle_collects_unknown_ask_spans_for_ask_first() {
+    let mut mem = vec![0u8; 8192];
+    let mut host_mem = vec![0u8; 8192];
+    let base = mem.as_mut_ptr() as u64;
+    let s0 = crate::shadow::Shadow::unbacked(base, host_mem.as_mut_ptr(), 4096, false);
+    // SAFETY: `host_mem` has 8192 bytes, so offset 4096 is in-bounds for 4096 bytes.
+    let s1 = crate::shadow::Shadow::unbacked(base + 4096, unsafe { host_mem.as_mut_ptr().add(4096) }, 4096, false);
+    let cb = crate::host::aside::ComingBundle::from_refreshes(vec![
+        (s0.clone(), base, base + 4096),
+        (s1.clone(), base + 4096, base + 8192),
+    ]);
+    let expected_unknown = cb.spans.iter().filter(|(_, _, _, f)| (*f & 24) == 0).count();
+    assert_eq!(cb.unknown_ask_spans.len(), expected_unknown);
+    for (sh, from, to) in &cb.unknown_ask_spans {
+        assert!(!sh.asked_ahead() && !sh.is_guarded());
+        assert!(from < to);
+    }
+}

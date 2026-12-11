@@ -363,3 +363,443 @@ fn bench_write() {
         );
     }
 }
+
+/// Quantitative pre-screen for Wave 8 `#267` A1 + A2 (100% strict IEEE `0xbc`,
+/// zero `FMAD` changes, zero title SRV/UAV non-aliasing assumptions):
+/// - A1: Translator-owned synthetic metadata root SRVs (`SLOT_MEMORY`,
+///   `SLOT_VIEW_ADDRESSES`, `SLOT_STRIDES`, `SLOT_TABLE_STRIDES`) coalesce &
+///   CSE across UAV stores, while title `ResourceDescriptorHeap` SRVs (`IsUAV == 0`)
+///   NEVER reorder or coalesce across UAV stores.
+/// - A2: Loop-invariant `cbufferLoadLegacy` + `getDimensions` + pure integer
+///   decode chains hoist to non-cycle preheaders, capped at `<= 6` per preheader.
+#[test]
+fn wave8_a1_a2_opt_pre_screen() {
+    use super::super::fast_float;
+    use super::super::shader::{ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_VIEW_ADDRESSES};
+
+    assert_eq!(fast_float::DEFAULT_PROD, 0xbc, "Wave 8 A1+A2 must keep strict IEEE 0xbc");
+
+    let decl = |m: &mut Module, name: &str, attr: Option<Attr>, ret: Ty, params: Vec<Ty>| -> V {
+        let ft = m.func_ty(ret, params);
+        m.function(name, ft, attr, false)
+    };
+
+    // --- A1: Synthetic root SRV (`SLOT_MEMORY`) coalesces across UAV store,
+    //     while title `ResourceDescriptorHeap` SRV (`IsUAV == 0`) MUST NOT! ---
+    let mut m = Module::default();
+    let i32_t = m.int(32);
+    let i8_t = m.int(8);
+    let i1_t = m.int(1);
+    let void_t = m.void();
+    let p_i8 = m.ptr(i8_t);
+    let handle_t = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let bind_t = m.named_struct("dx.types.ResBind", vec![i32_t, i32_t, i32_t, i8_t]);
+    let props_t = m.named_struct("dx.types.ResourceProperties", vec![i32_t, i32_t]);
+    let resret_t = m.named_struct("dx.types.ResRet.i32", vec![i32_t, i32_t, i32_t, i32_t, i32_t]);
+
+    let create_bind = decl(
+        &mut m,
+        "dx.op.createHandleFromBinding",
+        Some(Attr::ReadNone),
+        handle_t,
+        vec![i32_t, bind_t, i32_t, i1_t],
+    );
+    let create_heap = decl(
+        &mut m,
+        "dx.op.createHandleFromHeap",
+        Some(Attr::ReadNone),
+        handle_t,
+        vec![i32_t, i32_t, i1_t, i1_t],
+    );
+    let annotate_h = decl(
+        &mut m,
+        "dx.op.annotateHandle",
+        Some(Attr::ReadNone),
+        handle_t,
+        vec![i32_t, handle_t, props_t],
+    );
+    let raw_load = decl(
+        &mut m,
+        "dx.op.rawBufferLoad.i32",
+        Some(Attr::ReadOnly),
+        resret_t,
+        vec![i32_t, handle_t, i32_t, i32_t, i8_t, i32_t],
+    );
+    let raw_store = decl(
+        &mut m,
+        "dx.op.rawBufferStore.i32",
+        Some(Attr::NoUnwind),
+        void_t,
+        vec![i32_t, handle_t, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i8_t, i32_t],
+    );
+
+    let b0 = m.new_block();
+    let b1 = m.new_block();
+    let k0 = m.i32(0);
+    let k1 = m.i32(1);
+    let k4 = m.i32(4);
+    let f_no = m.bool(false);
+    let op217 = m.i32(217);
+    let op218 = m.i32(218);
+    let op216 = m.i32(216);
+    let op139 = m.i32(139);
+    let op140 = m.i32(140);
+    let m1 = m.int_const(i8_t, 1);
+    let cls_srv = m.int_const(i8_t, 0);
+    let undef_i32 = m.undef(i32_t);
+    let srv_p0 = m.i32(11);
+    let srv_props = m.aggregate(props_t, &[srv_p0, k0]);
+
+    // Translator-owned `SLOT_MEMORY` root SRV handle
+    let mem_slot = m.i32(u32::from(SLOT_MEMORY));
+    let sp_root = m.i32(ROOT_CBV_SPACE);
+    let mem_bind = m.aggregate(bind_t, &[mem_slot, mem_slot, sp_root, cls_srv]);
+    let raw_mem = m.call(b0, create_bind, vec![op217, mem_bind, mem_slot, f_no]);
+    let mem_h = m.call(b0, annotate_h, vec![op216, raw_mem, srv_props]);
+
+    // Title `ResourceDescriptorHeap` SRV handle (IsUAV == 0, MAY alias title UAV!)
+    let raw_title_srv = m.call(b0, create_heap, vec![op218, k0, f_no, f_no]);
+    let title_srv = m.call(b0, annotate_h, vec![op216, raw_title_srv, srv_props]);
+
+    // Title UAV handle
+    let raw_uav = m.call(b0, create_heap, vec![op218, k1, f_no, f_no]);
+    let uav_p0 = m.i32(11 | 0x1000);
+    let uav_props = m.aggregate(props_t, &[uav_p0, k0]);
+    let uav_h = m.call(b0, annotate_h, vec![op216, raw_uav, uav_props]);
+
+    // Load off=0 from both SLOT_MEMORY and title_srv, then UAV store, then off=4 from both
+    let ml0 = m.call(b0, raw_load, vec![op139, mem_h, k0, undef_i32, m1, k4]);
+    let mv0 = m.extract(b0, ml0, 0);
+    let tl0 = m.call(b0, raw_load, vec![op139, title_srv, k0, undef_i32, m1, k4]);
+    let tv0 = m.extract(b0, tl0, 0);
+    m.call(b0, raw_store, vec![op140, uav_h, k0, undef_i32, mv0, undef_i32, undef_i32, undef_i32, m1, k4]);
+    let ml4 = m.call(b0, raw_load, vec![op139, mem_h, k4, undef_i32, m1, k4]);
+    let mv4 = m.extract(b0, ml4, 0);
+    let tl4 = m.call(b0, raw_load, vec![op139, title_srv, k4, undef_i32, m1, k4]);
+    let tv4 = m.extract(b0, tl4, 0);
+    let s0 = m.bin(b0, Bin::Add, mv4, tv0);
+    let s1 = m.bin(b0, Bin::Add, s0, tv4);
+    m.terminate(b0, Term::Br(b1));
+
+    // Duplicate SLOT_MEMORY off=0 in dominated b1 -> must CSE; duplicate title_srv off=0 -> must NOT CSE!
+    let ml0_dup = m.call(b1, raw_load, vec![op139, mem_h, k0, undef_i32, m1, k4]);
+    let mv0_dup = m.extract(b1, ml0_dup, 0);
+    let tl0_dup = m.call(b1, raw_load, vec![op139, title_srv, k0, undef_i32, m1, k4]);
+    let tv0_dup = m.extract(b1, tl0_dup, 0);
+    let s2 = m.bin(b1, Bin::Add, s1, mv0_dup);
+    let s3 = m.bin(b1, Bin::Add, s2, tv0_dup);
+    m.call(b1, raw_store, vec![op140, uav_h, k4, undef_i32, s3, undef_i32, undef_i32, undef_i32, m1, k4]);
+    m.terminate(b1, Term::Ret);
+
+    m.optimise(opt::ALL);
+
+    let mut mem_loads = 0usize;
+    let mut mem_mask3 = 0usize;
+    let mut title_srv_loads = 0usize;
+    for blk in &m.blocks {
+        for &id in &blk.body {
+            if let Op::Call(f, args) = &m.insts[id as usize].op
+                && m.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32"
+            {
+                if args[1] == mem_h {
+                    mem_loads += 1;
+                    if m.int_k(args[4]) == Some((8, 3)) {
+                        mem_mask3 += 1;
+                    }
+                } else if args[1] == title_srv {
+                    title_srv_loads += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(mem_loads, 1, "A1: 3 SLOT_MEMORY loads across UAV store must coalesce+CSE to 1");
+    assert_eq!(mem_mask3, 1, "A1: coalesced SLOT_MEMORY load must have mask=3");
+    assert_eq!(
+        title_srv_loads, 3,
+        "A1 soundness: title ResourceDescriptorHeap SRV loads MUST NOT coalesce or CSE across UAV store"
+    );
+
+    // --- A2: Loop-invariant cbufferLoadLegacy + getDimensions + SLOT_VIEW_ADDRESSES(0)
+    //     hoist to non-cycle preheader, capped at <= 6 CBV/dim loads per preheader ---
+    let mut mc = Module::default();
+    let ci32 = mc.int(32);
+    let cf32 = mc.float();
+    let ci8 = mc.int(8);
+    let ci1 = mc.int(1);
+    let cvoid = mc.void();
+    let cp_i8 = mc.ptr(ci8);
+    let ch = mc.named_struct("dx.types.Handle", vec![cp_i8]);
+    let cbind_t = mc.named_struct("dx.types.ResBind", vec![ci32, ci32, ci32, ci8]);
+    let cprops_t = mc.named_struct("dx.types.ResourceProperties", vec![ci32, ci32]);
+    let cbret = mc.named_struct("dx.types.CBufRet.f32", vec![cf32, cf32, cf32, cf32]);
+    let dimret = mc.named_struct("dx.types.Dimensions", vec![ci32, ci32, ci32, ci32]);
+    let cresret = mc.named_struct("dx.types.ResRet.i32", vec![ci32, ci32, ci32, ci32, ci32]);
+
+    let cb_create = decl(&mut mc, "dx.op.createHandleFromHeap", Some(Attr::ReadNone), ch, vec![ci32, ci32, ci1, ci1]);
+    let cb_bind = decl(&mut mc, "dx.op.createHandleFromBinding", Some(Attr::ReadNone), ch, vec![ci32, cbind_t, ci32, ci1]);
+    let cb_ann = decl(&mut mc, "dx.op.annotateHandle", Some(Attr::ReadNone), ch, vec![ci32, ch, cprops_t]);
+    let cb_load = decl(&mut mc, "dx.op.cbufferLoadLegacy.f32", Some(Attr::ReadNone), cbret, vec![ci32, ch, ci32]);
+    let get_dim = decl(&mut mc, "dx.op.getDimensions", Some(Attr::ReadNone), dimret, vec![ci32, ch, ci32]);
+    let c_raw_load = decl(&mut mc, "dx.op.rawBufferLoad.i32", Some(Attr::ReadOnly), cresret, vec![ci32, ch, ci32, ci32, ci8, ci32]);
+    let cb_store = decl(&mut mc, "dx.op.storeOutput.i32", Some(Attr::NoUnwind), cvoid, vec![ci32, ci32, ci32, ci8, ci32]);
+
+    let [pre, lp, ex] = [(); 3].map(|()| mc.new_block());
+    let ck0 = mc.i32(0);
+    let ck1 = mc.i32(1);
+    let ck2 = mc.i32(2);
+    let ck4 = mc.i32(4);
+    let cf_no = mc.bool(false);
+    let cop217 = mc.i32(217);
+    let cop218 = mc.i32(218);
+    let cop216 = mc.i32(216);
+    let cop59 = mc.i32(59);
+    let cop72 = mc.i32(72);
+    let cop139 = mc.i32(139);
+    let cop5 = mc.i32(5);
+    let col0 = mc.int_const(ci8, 0);
+    let cm1 = mc.int_const(ci8, 1);
+    let cundef = mc.undef(ci32);
+
+    let cb_cls = mc.int_const(ci8, 2); // CBV class
+    let cb_bind_agg = mc.aggregate(cbind_t, &[ck0, ck0, ck0, cb_cls]);
+    let cb_h = mc.call(pre, cb_bind, vec![cop217, cb_bind_agg, ck0, cf_no]);
+    let heap_cb_h = mc.call(pre, cb_create, vec![cop218, ck0, cf_no, cf_no]);
+    let va_slot = mc.i32(u32::from(SLOT_VIEW_ADDRESSES));
+    let csp_root = mc.i32(ROOT_CBV_SPACE);
+    let va_bind = mc.aggregate(cbind_t, &[va_slot, va_slot, csp_root, col0]);
+    let raw_va = mc.call(pre, cb_bind, vec![cop217, va_bind, va_slot, cf_no]);
+    let va_p0 = mc.i32(11);
+    let va_props = mc.aggregate(cprops_t, &[va_p0, ck0]);
+    let va_h = mc.call(pre, cb_ann, vec![cop216, raw_va, va_props]);
+    mc.terminate(pre, Term::Br(lp));
+
+    let iv = mc.phi(lp, ci32);
+    let acc = mc.phi(lp, ci32);
+    let mut cur = acc;
+    // 17 distinct loop-invariant root-binding cbufferLoadLegacy loads + 1 getDimensions = 18 total (cap=16!)
+    // plus 1 heap-handle cbufferLoadLegacy (MUST NOT hoist out of loop for speculation safety!)
+    // plus 1 SLOT_VIEW_ADDRESSES(0) header load (uses SRV load cap, so hoists too!).
+    for reg in 0..17u32 {
+        let kr = mc.i32(reg);
+        let cbv = mc.call(lp, cb_load, vec![cop59, cb_h, kr]);
+        let xf = mc.extract(lp, cbv, 0);
+        let xi = mc.cast(lp, Cast::Bitcast, xf, ci32);
+        let shifted = mc.bin(lp, Bin::Shl, xi, ck2);
+        cur = mc.bin(lp, Bin::Add, cur, shifted);
+    }
+    let heap_cbv = mc.call(lp, cb_load, vec![cop59, heap_cb_h, ck0]);
+    let hxf = mc.extract(lp, heap_cbv, 0);
+    let hxi = mc.cast(lp, Cast::Bitcast, hxf, ci32);
+    cur = mc.bin(lp, Bin::Add, cur, hxi);
+    let dims = mc.call(lp, get_dim, vec![cop72, cb_h, ck0]);
+    let w = mc.extract(lp, dims, 0);
+    cur = mc.bin(lp, Bin::Add, cur, w);
+    let va_hdr = mc.call(lp, c_raw_load, vec![cop139, va_h, ck0, cundef, cm1, ck4]);
+    let va_cnt = mc.extract(lp, va_hdr, 0);
+    let acc2 = mc.bin(lp, Bin::Add, cur, va_cnt);
+    let iv2 = mc.bin(lp, Bin::Add, iv, ck1);
+    let cond = mc.cmp(lp, pred::IULT, iv2, ck4);
+    mc.terminate(lp, Term::CondBr(cond, lp, ex));
+    mc.set_phi(iv, vec![(ck0, pre), (iv2, lp)]);
+    mc.set_phi(acc, vec![(ck0, pre), (acc2, lp)]);
+
+    mc.call(ex, cb_store, vec![cop5, ck0, ck0, col0, acc2]);
+    mc.terminate(ex, Term::Ret);
+
+    mc.optimise(opt::ALL);
+
+    let count_cbv_dim = |b: usize| {
+        mc.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(
+                    &mc.insts[id as usize].op,
+                    Op::Call(f, _)
+                        if mc.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy")
+                            || mc.funcs[*f as usize].name == "dx.op.getDimensions"
+                )
+            })
+            .count()
+    };
+    let heap_cbv_in_pre = mc.blocks[pre]
+        .body
+        .iter()
+        .filter(|&&id| {
+            matches!(&mc.insts[id as usize].op, Op::Call(f, args) if mc.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy") && args[1] == heap_cb_h)
+        })
+        .count();
+    let va_in_pre = mc.blocks[pre]
+        .body
+        .iter()
+        .filter(|&&id| {
+            matches!(&mc.insts[id as usize].op, Op::Call(f, args) if mc.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32" && args[1] == va_h)
+        })
+        .count();
+    let shl_in_pre = mc.blocks[pre]
+        .body
+        .iter()
+        .filter(|&&id| matches!(&mc.insts[id as usize].op, Op::Bin(Bin::Shl, ..)))
+        .count();
+    assert_eq!(count_cbv_dim(pre), 16, "A2+G2b: at most 16 root-binding CBV/getDimensions loads hoist to preheader");
+    assert_eq!(count_cbv_dim(lp), 3, "A2+G2b: remaining 2 root CBV/dim + 1 heap CBV stay in loop");
+    assert_eq!(heap_cbv_in_pre, 0, "A2 soundness: createHandleFromHeap CBV load MUST NOT speculatively hoist");
+    assert_eq!(va_in_pre, 1, "A1: SLOT_VIEW_ADDRESSES(0) header load hoists to preheader");
+    assert_eq!(shl_in_pre, 16, "A2: pure integer Shl decode cascades with hoisted CBV loads");
+
+    eprintln!(
+        "[DXIL-PRE-SCREEN] Wave8C+9 A1+A2 (0xbc strict IEEE): SLOT_MEMORY coalesce+CSE (3->1 mask=3), title SRV untouched (3->3), root CBV/dim hoist (pre=16, lp=3, heap_cbv_pre=0, cascaded Shl=16), SLOT_VIEW_ADDRESSES(0) hoist (pre=1)"
+    );
+}
+
+/// Quantitative pre-screen for Wave 9 `#301` G2a + G2b + G2c:
+/// - G2a: 4x scalar `rawBufferLoad` separated by >30 insts + `Add(Add(x, k1), k2)`
+///   coalesces into 1 `mask=15` (`LDG.E.128`) load (impossible under old 24-inst cap).
+/// - G2b: 2-step `b0` user-data `cbufferLoadLegacy(binding)` -> `Extract` -> `Add`
+///   -> `createHandleFromHeap(nonUniform=false)` cascades out of loop in one pass.
+/// - G2c: `Module::strip_const_add` canonicalizes `base + const` in either order.
+#[test]
+fn wave9_g2_opt_pre_screen() {
+    let decl = |m: &mut Module, name: &str, attr: Option<Attr>, ret: Ty, params: Vec<Ty>| -> V {
+        let ft = m.func_ty(ret, params);
+        m.function(name, ft, attr, false)
+    };
+
+    // --- G2a: Wide-span (>30 insts apart) + nested Add(Add(x, 16), 4..12) -> mask=15 ---
+    let mut m = Module::default();
+    let i32_t = m.int(32);
+    let i8_t = m.int(8);
+    let i1_t = m.int(1);
+    let void_t = m.void();
+    let p_i8 = m.ptr(i8_t);
+    let handle_t = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let resret_t = m.named_struct("dx.types.ResRet.i32", vec![i32_t, i32_t, i32_t, i32_t, i32_t]);
+    let create_h = decl(&mut m, "dx.op.createHandleFromHeap", Some(Attr::ReadNone), handle_t, vec![i32_t, i32_t, i1_t, i1_t]);
+    let tid_fn = decl(&mut m, "dx.op.threadId.i32", Some(Attr::ReadNone), i32_t, vec![i32_t, i32_t]);
+    let raw_load = decl(&mut m, "dx.op.rawBufferLoad.i32", Some(Attr::ReadOnly), resret_t, vec![i32_t, handle_t, i32_t, i32_t, i8_t, i32_t]);
+    let raw_store = decl(&mut m, "dx.op.rawBufferStore.i32", Some(Attr::NoUnwind), void_t, vec![i32_t, handle_t, i32_t, i32_t, i32_t, i32_t, i32_t, i32_t, i8_t, i32_t]);
+
+    let b0 = m.new_block();
+    let k0 = m.i32(0);
+    let k4 = m.i32(4);
+    let k16 = m.i32(16);
+    let k255 = m.i32(255);
+    let f_no = m.bool(false);
+    let op218 = m.i32(218);
+    let op93 = m.i32(93);
+    let op139 = m.i32(139);
+    let op140 = m.i32(140);
+    let m1 = m.int_const(i8_t, 1);
+    let undef = m.undef(i32_t);
+
+    let h = m.call(b0, create_h, vec![op218, k0, f_no, f_no]);
+    let raw_tid = m.call(b0, tid_fn, vec![op93, k0]);
+    let bounded_tid = m.bin(b0, Bin::And, raw_tid, k255); // max_u32_bound = 255 (wrap-free!)
+    let base_plus_16 = m.bin(b0, Bin::Add, bounded_tid, k16);
+    // G2c check on strip_const_add
+    assert_eq!(m.strip_const_add(base_plus_16), bounded_tid);
+
+    let mut acc = k0;
+    for lane in 0..4u32 {
+        let addr = if lane == 0 {
+            base_plus_16
+        } else {
+            let dk = m.i32(lane * 4);
+            m.bin(b0, Bin::Add, base_plus_16, dk)
+        };
+        let ld = m.call(b0, raw_load, vec![op139, h, addr, undef, m1, k4]);
+        let v = m.extract(b0, ld, 0);
+        // Pad 12 pure ALU ops between loads so total span > 45 (> old MAX_COALESCE_SPAN=24)
+        let mut t = v;
+        for step in 1..=12u32 {
+            let ks = m.i32(step);
+            t = m.bin(b0, Bin::Xor, t, ks);
+        }
+        acc = m.bin(b0, Bin::Add, acc, t);
+    }
+    m.call(b0, raw_store, vec![op140, h, k0, undef, acc, undef, undef, undef, m1, k4]);
+    m.terminate(b0, Term::Ret);
+    m.optimise(opt::ALL);
+
+    let loads: Vec<Option<(u32, u64)>> = m.blocks[b0]
+        .body
+        .iter()
+        .filter_map(|&id| match &m.insts[id as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32" => Some(m.int_k(args[4])),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(loads.len(), 1, "G2a: 4 wide-span nested-Add loads must coalesce to 1 LDG.E.128");
+    assert_eq!(loads[0], Some((8, 15)), "G2a: coalesced load must have mask=15");
+
+    // --- G2b: 2-step b0 CBV(binding) -> Extract -> Add -> createHandleFromHeap hoist ---
+    let mut mc = Module::default();
+    let ci32 = mc.int(32);
+    let ci8 = mc.int(8);
+    let ci1 = mc.int(1);
+    let cvoid = mc.void();
+    let cp_i8 = mc.ptr(ci8);
+    let ch = mc.named_struct("dx.types.Handle", vec![cp_i8]);
+    let cbind = mc.named_struct("dx.types.ResBind", vec![ci32, ci32, ci32, ci8]);
+    let cbret = mc.named_struct("dx.types.CBufRet.i32", vec![ci32, ci32, ci32, ci32]);
+    let cresret = mc.named_struct("dx.types.ResRet.i32", vec![ci32, ci32, ci32, ci32, ci32]);
+    let f_bind = decl(&mut mc, "dx.op.createHandleFromBinding", Some(Attr::ReadNone), ch, vec![ci32, cbind, ci32, ci1]);
+    let f_heap = decl(&mut mc, "dx.op.createHandleFromHeap", Some(Attr::ReadNone), ch, vec![ci32, ci32, ci1, ci1]);
+    let f_cb = decl(&mut mc, "dx.op.cbufferLoadLegacy.i32", Some(Attr::ReadNone), cbret, vec![ci32, ch, ci32]);
+    let f_ld = decl(&mut mc, "dx.op.rawBufferLoad.i32", Some(Attr::ReadOnly), cresret, vec![ci32, ch, ci32, ci32, ci8, ci32]);
+    let f_st = decl(&mut mc, "dx.op.storeOutput.i32", Some(Attr::NoUnwind), cvoid, vec![ci32, ci32, ci32, ci8, ci32]);
+
+    let [pre, lp, ex] = [(); 3].map(|()| mc.new_block());
+    let ck0 = mc.i32(0);
+    let ck1 = mc.i32(1);
+    let ck4 = mc.i32(4);
+    let cf_no = mc.bool(false);
+    let cop217 = mc.i32(217);
+    let cop218 = mc.i32(218);
+    let cop59 = mc.i32(59);
+    let cop139 = mc.i32(139);
+    let cop5 = mc.i32(5);
+    let cm1 = mc.int_const(ci8, 1);
+    let ccol0 = mc.int_const(ci8, 0);
+    let ccls_cbv = mc.int_const(ci8, 2);
+    let cundef = mc.undef(ci32);
+    let b0_agg = mc.aggregate(cbind, &[ck0, ck0, ck0, ccls_cbv]);
+    let b0_h = mc.call(pre, f_bind, vec![cop217, b0_agg, ck0, cf_no]);
+    mc.terminate(pre, Term::Br(lp));
+
+    let iv = mc.phi(lp, ci32);
+    let acc_lp = mc.phi(lp, ci32);
+    let cbv = mc.call(lp, f_cb, vec![cop59, b0_h, ck0]);
+    let base_slot = mc.extract(lp, cbv, 0);
+    let slot_idx = mc.bin(lp, Bin::Add, base_slot, ck1);
+    let heap_h = mc.call(lp, f_heap, vec![cop218, slot_idx, cf_no, cf_no]);
+    let byte_off = mc.bin(lp, Bin::Shl, iv, ck1);
+    let ld = mc.call(lp, f_ld, vec![cop139, heap_h, byte_off, cundef, cm1, ck4]);
+    let lv = mc.extract(lp, ld, 0);
+    let acc2 = mc.bin(lp, Bin::Add, acc_lp, lv);
+    let iv2 = mc.bin(lp, Bin::Add, iv, ck1);
+    let cond = mc.cmp(lp, pred::IULT, iv2, ck4);
+    mc.terminate(lp, Term::CondBr(cond, lp, ex));
+    mc.set_phi(iv, vec![(ck0, pre), (iv2, lp)]);
+    mc.set_phi(acc_lp, vec![(ck0, pre), (acc2, lp)]);
+    mc.call(ex, f_st, vec![cop5, ck0, ck0, ccol0, acc2]);
+    mc.terminate(ex, Term::Ret);
+    mc.optimise(opt::ALL);
+
+    let heap_in_pre = mc.blocks[pre]
+        .body
+        .iter()
+        .filter(|&&id| matches!(&mc.insts[id as usize].op, Op::Call(f, _) if mc.funcs[*f as usize].name == "dx.op.createHandleFromHeap"))
+        .count();
+    let heap_in_lp = mc.blocks[lp]
+        .body
+        .iter()
+        .filter(|&&id| matches!(&mc.insts[id as usize].op, Op::Call(f, _) if mc.funcs[*f as usize].name == "dx.op.createHandleFromHeap"))
+        .count();
+    assert_eq!(heap_in_pre, 1, "G2b: 2-step b0 CBV -> Extract -> Add -> createHandleFromHeap must hoist to preheader");
+    assert_eq!(heap_in_lp, 0, "G2b: hoisted createHandleFromHeap must be removed from loop body");
+
+    eprintln!(
+        "[DXIL-PRE-SCREEN] Wave9 G2a+G2b+G2c (0xbc strict IEEE): G2a wide-span(45>24)+nested-Add 4->1 LDG.E.128(mask=15), G2b b0->Extract->Add->createHandleFromHeap hoist (pre=1, lp=0), G2c strip_const_add OK"
+    );
+}
