@@ -4668,6 +4668,8 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                                 last: 0,
                             });
                         }
+                    } else if enhanced && crate::toggled!("VICTORY_NO_EMPTY_GLOBAL_UAV") {
+                        push_global(globals, b.sync_before, b.sync_after, b.access_before, b.access_after);
                     } else {
                         need_global_uav = true;
                     }
@@ -4842,6 +4844,7 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                             }
                         })
                     });
+                    let no_empty_global = crate::toggled!("VICTORY_NO_EMPTY_GLOBAL_UAV");
                     match visited {
                         Some(None) if enhanced => {
                             for (bidx, prev) in buf_undo.drain(..).rev() {
@@ -4853,6 +4856,14 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                             push_global(globals, b.sync_before, b.sync_after, b.access_before, b.access_after);
                         }
                         Some(Some(n)) if n > 0 => {}
+                        Some(Some(0)) if no_empty_global => {
+                            // Zero host `Shadow` buffers overlap `[data, data + size)`:
+                            // no host GPU bytes exist to sync, so skip without discarding
+                            // narrowed buffer barriers or issuing a full-GPU legacy UAV barrier.
+                        }
+                        None if enhanced && no_empty_global => {
+                            push_global(globals, b.sync_before, b.sync_after, b.access_before, b.access_after);
+                        }
                         _ => {
                             for (bidx, prev) in buf_undo.drain(..).rev() {
                                 buffers[bidx] = prev;

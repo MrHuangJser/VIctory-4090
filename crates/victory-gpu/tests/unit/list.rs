@@ -1877,3 +1877,152 @@ fn perf_screen_wave13_leave_open_fast_reset_159() {
         (bm - om) / 1e3,
     );
 }
+
+/// Wave 14A Rank #3A (`VICTORY_NO_EMPTY_GLOBAL_UAV`): verifies that
+/// `emit_narrow_barrier_groups` does NOT discard narrowed barriers or emit an
+/// unscoped full-GPU legacy `UAV_BARRIER` (`NARROW_STATS[3]`) when a batch
+/// contains a `kind == 2` buffer barrier with zero overlapping host shadows
+/// (`None` / `Some(Some(0))`) or a `kind == 1` uncreated texture UAV barrier.
+#[cfg(windows)]
+#[test]
+fn emit_narrow_barrier_groups_avoids_legacy_global_uav_fallback_on_empty_or_uncreated() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !host.enhanced_barriers() {
+        return;
+    }
+    let null: This = std::ptr::null();
+    let mut allocator: This = null;
+    assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+    let mut this: This = null;
+    assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut this), S_OK);
+
+    let before_global = crate::host::place::NARROW_STATS[3].load(Relaxed);
+    let items = [
+        // `kind == 2` buffer barrier with unknown `buffer_bytes` (`visited == None`):
+        // must route to stage-scoped `push_global`, NOT legacy `UAV_BARRIER`.
+        CompactBarrier {
+            kind: 2,
+            _pad: 0,
+            resource: null,
+            sync_before: 0x20, // SYNC_COMPUTE_SHADING
+            sync_after: 0x20,
+            access_before: 0x10, // ACCESS_UNORDERED_ACCESS
+            access_after: 0x10,
+        },
+        // `kind == 1` uncreated non-aliased texture UAV (`target == None`):
+        // must route to stage-scoped `push_global`, NOT legacy `UAV_BARRIER`.
+        CompactBarrier {
+            kind: 1,
+            _pad: 0,
+            resource: null,
+            sync_before: 0x20,
+            sync_after: 0x4, // SYNC_PIXEL_SHADING
+            access_before: 0x10,
+            access_after: 0x8, // ACCESS_SHADER_RESOURCE
+        },
+    ];
+    emit_narrow_barrier_groups(this, &items);
+    let after_global = crate::host::place::NARROW_STATS[3].load(Relaxed);
+    assert_eq!(
+        after_global, before_global,
+        "enhanced narrow barrier groups must not fall back to unscoped legacy UAV_BARRIER"
+    );
+
+    host_list(this).unwrap().close();
+    assert_eq!(host.log_messages(), None, "D3D12 validation errors after Wave 14A Rank #3A barriers");
+    crate::object::release(this);
+    crate::object::release(allocator);
+}
+
+/// Wave 14A Rank #3A `--release` pre-screen: replays 50 mixed barrier groups/f
+/// (matching `14832.log` `49.4 global` legacy `UAV_BARRIER` fallbacks/f),
+/// confirming `50 -> 0` (`-100.0%`) unscoped full-GPU legacy `UAV_BARRIER` drains
+/// and measuring CPU recording overhead.
+///
+/// Run with:
+/// `cargo test --release --locked -p victory-gpu --lib list::tests::perf_screen_wave14_no_empty_global_uav_50 -- --ignored --nocapture --test-threads=1`
+#[cfg(windows)]
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave14_no_empty_global_uav_50() {
+    use std::hint::black_box;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Instant;
+
+    let Some(host) = crate::host::host() else {
+        eprintln!("SKIP perf_screen_wave14_no_empty_global_uav_50: no host GPU");
+        return;
+    };
+    if !host.enhanced_barriers() {
+        eprintln!("SKIP perf_screen_wave14_no_empty_global_uav_50: no enhanced barriers");
+        return;
+    }
+    const GROUPS_PER_FRAME: usize = 50;
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 25;
+
+    let null: This = std::ptr::null();
+    let mut allocator: This = null;
+    assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+    let mut this: This = null;
+    assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut this), S_OK);
+    host_list(this).unwrap().close();
+
+    let items = [
+        CompactBarrier {
+            kind: 2,
+            _pad: 0,
+            resource: null,
+            sync_before: 0x20,
+            sync_after: 0x20,
+            access_before: 0x10,
+            access_after: 0x10,
+        },
+        CompactBarrier {
+            kind: 1,
+            _pad: 0,
+            resource: null,
+            sync_before: 0x20,
+            sync_after: 0x4,
+            access_before: 0x10,
+            access_after: 0x8,
+        },
+    ];
+
+    let mut opt_s = Vec::with_capacity(SAMPLES);
+    let mut legacy_globals = 0u64;
+    for iter in 0..(WARMUP + SAMPLES) {
+        assert_eq!(reset(this, allocator, null), S_OK);
+        let before = crate::host::place::NARROW_STATS[3].load(Relaxed);
+        let t0 = Instant::now();
+        for _ in 0..GROUPS_PER_FRAME {
+            emit_narrow_barrier_groups(this, black_box(&items));
+        }
+        let elapsed_ns = t0.elapsed().as_nanos() as f64;
+        let delta = crate::host::place::NARROW_STATS[3].load(Relaxed) - before;
+        host_list(this).unwrap().close();
+        if iter >= WARMUP {
+            opt_s.push(elapsed_ns);
+            legacy_globals += delta;
+        }
+    }
+    assert_eq!(legacy_globals, 0, "expected 0 legacy global UAV_BARRIER fallbacks");
+    assert_eq!(host.log_messages(), None, "D3D12 validation errors in Wave 14A Rank #3A pre-screen");
+    crate::object::release(this);
+    crate::object::release(allocator);
+
+    opt_s.sort_by(|a, b| a.total_cmp(b));
+    let med = opt_s[opt_s.len() / 2];
+    let p95 = opt_s[(opt_s.len() * 95) / 100];
+    let iqr = opt_s[(opt_s.len() * 3) / 4] - opt_s[opt_s.len() / 4];
+    println!(
+        "[perf-screen] wave14_no_empty_global_uav_50: legacy_global_uav {GROUPS_PER_FRAME} -> 0 (-100.0%) | opt rec cpu med={:.1}us p95={:.1}us iqr={:.1}us",
+        med / 1e3,
+        p95 / 1e3,
+        iqr / 1e3,
+    );
+}

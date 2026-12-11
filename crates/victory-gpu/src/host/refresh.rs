@@ -135,6 +135,10 @@ pub(super) struct Batch {
     /// never rescan carded shadows.
     pub(super) noncarded_spans: Vec<(usize, u32)>,
     pub(super) noncarded_bloom: NoncardedBloom,
+    /// Indices into `spans` whose `Shadow::writes_pending()` was true during
+    /// `copy_spans` (~15–25 entries vs ~4,500 total spans), replacing two
+    /// full-`spans` L3/DRAM pointer chases with one O(pending) scan.
+    pub(super) pending_spans: Vec<u32>,
     /// Conservative `[min, max)` title-address bounds of `spans` collected
     /// inline during `copy_spans` so `cross::plan` avoids a 25,000-element
     /// `reader.span()` pre-scan.
@@ -536,6 +540,7 @@ impl Batch {
         self.seen_coming_bundles.clear();
         self.noncarded_spans.clear();
         self.noncarded_bloom.clear();
+        self.pending_spans.clear();
         self.spans_min = usize::MAX;
         self.spans_max = 0;
         self.ranges.clear();
@@ -603,6 +608,9 @@ impl Batch {
                     self.noncarded_spans.push((key, idx as u32));
                     self.noncarded_bloom.insert(key);
                 }
+                if shadow.writes_pending() {
+                    self.pending_spans.push(idx as u32);
+                }
                 self.spans.push((shadow.clone(), from, to));
                 self.pre_front_spans.push((usize::MAX, 0));
                 let given = if self.pre_front_written.is_empty() {
@@ -634,6 +642,7 @@ impl Batch {
         self.ahead_spans.clear();
         self.noncarded_spans.clear();
         self.noncarded_bloom.clear();
+        self.pending_spans.clear();
         self.spans_min = usize::MAX;
         self.spans_max = 0;
         self.fallback_front_spans.clear();
@@ -1105,21 +1114,31 @@ impl Batch {
         }
     }
 
-    /// [`stale_under_flights`] of the submission's refreshes, from
-    /// [`Batch::copy_spans`]: the copies shaders may be writing now, in the
-    /// order they first come, with the span of all their refreshes, plus any
-    /// concurrent title CPU writes inside pre-coalesced cross-shadow sync
-    /// source ranges (`cross_writers`) before `cross_copy` reads them on the GPU.
-    pub(super) fn stale_under_flights_with(
+    /// Collects stale-under-flight candidate spans from `self.pending_spans`
+    /// (O(pending) ~15–25 entries instead of scanning all ~4,500 `self.spans`)
+    /// plus `cross_writers` in a single pass before `wait_send_taken()`.
+    pub(super) fn stale_candidates_with(
         &self,
         cross_writers: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
     ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = self
-            .spans
-            .iter()
-            .filter(|s| s.0.writes_pending_in(s.1, s.2) && !s.0.nothing_new_raw(&self.ahead_snap, s.1, s.2 - s.1))
-            .cloned()
-            .collect();
+        static FAST: OnceLock<bool> = OnceLock::new();
+        let use_pending = *FAST.get_or_init(|| crate::toggled!("VICTORY_PENDING_SPANS_FAST"));
+        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = if use_pending {
+            self.pending_spans
+                .iter()
+                .filter_map(|&idx| {
+                    let s = &self.spans[idx as usize];
+                    (s.0.writes_pending_in(s.1, s.2) && !s.0.nothing_new_raw(&self.ahead_snap, s.1, s.2 - s.1))
+                        .then(|| s.clone())
+                })
+                .collect()
+        } else {
+            self.spans
+                .iter()
+                .filter(|s| s.0.writes_pending_in(s.1, s.2) && !s.0.nothing_new_raw(&self.ahead_snap, s.1, s.2 - s.1))
+                .cloned()
+                .collect()
+        };
         for &(ref writer, lo, hi) in cross_writers {
             if !writer.writes_pending_in(lo, hi) || writer.nothing_new_raw(&self.ahead_snap, lo, hi - lo) {
                 continue;
@@ -1137,7 +1156,30 @@ impl Batch {
                 spans.push((writer.clone(), lo, hi));
             }
         }
-        stale_of_with(&self.ahead_snap, spans)
+        spans
+    }
+
+    /// Merges candidate spans collected by [`Batch::stale_candidates_with`]
+    /// after `wait_send_taken()`.
+    pub(super) fn finish_stale_under_flights(
+        &self,
+        candidates: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+        stale_of_with(&self.ahead_snap, candidates)
+    }
+
+    /// [`stale_under_flights`] of the submission's refreshes, from
+    /// [`Batch::copy_spans`]: the copies shaders may be writing now, in the
+    /// order they first come, with the span of all their refreshes, plus any
+    /// concurrent title CPU writes inside pre-coalesced cross-shadow sync
+    /// source ranges (`cross_writers`) before `cross_copy` reads them on the GPU.
+    #[allow(dead_code)]
+    pub(super) fn stale_under_flights_with(
+        &self,
+        cross_writers: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+    ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+        let candidates = self.stale_candidates_with(cross_writers);
+        self.finish_stale_under_flights(candidates)
     }
 
     pub(super) fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {

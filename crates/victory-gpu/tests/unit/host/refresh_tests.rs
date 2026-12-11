@@ -1599,3 +1599,209 @@ fn perf_screen_wave11_refresh_steal() {
         "perf_screen_wave11_refresh_steal (4 MiB dirty + 40x16K): serial med={bm:.1}us (p95={bp95:.1}) -> steal-128K med={om:.1}us (p95={op95:.1}, iqr={oiqr:.1}) ({speedup:.2}x)"
     );
 }
+
+#[test]
+fn pending_spans_tracks_only_writers_and_stale_candidates_matches_full_scan() {
+    let _one = one_submission();
+    const N: usize = 64;
+    let region = title(N * PAGE, false);
+    let mut shadows = Vec::with_capacity(N);
+    let mut batch = Batch::default();
+    for i in 0..N {
+        let addr = region + i * PAGE;
+        let dst = memory(PAGE);
+        let sh = Shadow::unbacked(addr as u64, dst, PAGE as u64, false);
+        if i == 7 || i == 29 || i == 55 {
+            sh.writing(addr, PAGE);
+        }
+        // Touch title memory so `nothing_new_raw` is false.
+        // SAFETY: `region` is our test allocation.
+        unsafe { (addr as *mut u8).write_volatile((i as u8).wrapping_add(1)) };
+        let idx = batch.spans.len();
+        if sh.writes_pending() {
+            batch.pending_spans.push(idx as u32);
+        }
+        batch.spans.push((sh.clone(), addr, addr + PAGE));
+        shadows.push((sh, addr));
+    }
+    assert_eq!(batch.pending_spans, vec![7, 29, 55]);
+    let cands = batch.stale_candidates_with(&[]);
+    let full: Vec<_> = batch
+        .spans
+        .iter()
+        .filter(|s| s.0.writes_pending_in(s.1, s.2) && !s.0.nothing_new_raw(&batch.ahead_snap, s.1, s.2 - s.1))
+        .cloned()
+        .collect();
+    assert_eq!(cands.len(), 3);
+    assert_eq!(cands.len(), full.len());
+    for ((a, a0, a1), (b, b0, b1)) in cands.iter().zip(full.iter()) {
+        assert!(Arc::ptr_eq(a, b));
+        assert_eq!((a0, a1), (b0, b1));
+    }
+    batch.give_back();
+    let reused = Batch::reused();
+    assert!(reused.pending_spans.is_empty());
+    reused.give_back();
+}
+
+#[test]
+fn should_use_wide_noncarded_inlines_small_batches_below_256k() {
+    use super::cross::should_use_wide_noncarded;
+    const K256: usize = 256 << 10;
+    assert!(!should_use_wide_noncarded(1, K256 * 2, true, K256));
+    assert!(!should_use_wide_noncarded(4, K256 - 1, true, K256));
+    assert!(should_use_wide_noncarded(2, K256, true, K256));
+    assert!(should_use_wide_noncarded(8, K256 * 4, true, K256));
+    // Kill-switch (`inline_small = false`) restores legacy `jobs >= 2`.
+    assert!(should_use_wide_noncarded(2, 4096, false, K256));
+}
+
+/// Wave 14A Rank #2 pre-screen (`#[ignore = "perf-screen"]`):
+/// (A) 2× full 4,500-span `writes_pending_in` scan vs 1× 20-entry `pending_spans` scan (6 subs/f);
+/// (B) 40 small `4 × 16 KiB = 64 KiB` non-carded copy batches/f via `wide_each_scoped` vs inline.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave14_r2_pending_spans_and_small_inline() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const N_SPANS: usize = 4_500;
+    const N_PENDING: usize = 20;
+    const SUBS: usize = 6;
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 25;
+
+    // Part A: 4,500 real Shadow entries in `Batch::spans`, 20 with pending writes.
+    let _one = one_submission();
+    let region = title(PAGE * 64, false);
+    let mut batch = Batch::default();
+    let mut pending_indices = Vec::with_capacity(N_PENDING);
+    for i in 0..N_SPANS {
+        let addr = region + (i % 64) * PAGE;
+        let dst = memory(4096);
+        let sh = Shadow::unbacked(addr as u64, dst, 4096, false);
+        if i % (N_SPANS / N_PENDING) == 0 && pending_indices.len() < N_PENDING {
+            sh.writing(addr, 4096);
+            pending_indices.push(i as u32);
+        }
+        batch.spans.push((sh, addr, addr + 4096));
+    }
+    batch.pending_spans = pending_indices;
+
+    let run_old_scan = || -> usize {
+        let mut total = 0usize;
+        for _ in 0..SUBS {
+            let any = batch
+                .spans
+                .iter()
+                .any(|s| s.0.writes_pending_in(s.1, s.2) && !s.0.nothing_new_raw(&batch.ahead_snap, s.1, s.2 - s.1));
+            if any {
+                let c: Vec<_> = batch
+                    .spans
+                    .iter()
+                    .filter(|s| {
+                        s.0.writes_pending_in(s.1, s.2) && !s.0.nothing_new_raw(&batch.ahead_snap, s.1, s.2 - s.1)
+                    })
+                    .cloned()
+                    .collect();
+                total += c.len();
+            }
+        }
+        total
+    };
+    let run_new_scan = || -> usize {
+        let mut total = 0usize;
+        for _ in 0..SUBS {
+            let c = batch.stale_candidates_with(&[]);
+            total += c.len();
+        }
+        total
+    };
+    assert_eq!(run_old_scan(), run_new_scan());
+    for _ in 0..WARMUP {
+        black_box(run_old_scan());
+        black_box(run_new_scan());
+    }
+    let mut a_base = Vec::with_capacity(SAMPLES);
+    let mut a_opt = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        black_box(run_old_scan());
+        a_base.push(t0.elapsed().as_nanos() as f64 / 1e3);
+        let t1 = Instant::now();
+        black_box(run_new_scan());
+        a_opt.push(t1.elapsed().as_nanos() as f64 / 1e3);
+    }
+    a_base.sort_by(f64::total_cmp);
+    a_opt.sort_by(f64::total_cmp);
+    let (abm, abp95) = (a_base[SAMPLES / 2], a_base[SAMPLES * 95 / 100]);
+    let (aom, aop95, aoiqr) = (a_opt[SAMPLES / 2], a_opt[SAMPLES * 95 / 100], a_opt[SAMPLES * 3 / 4] - a_opt[SAMPLES / 4]);
+    println!(
+        "perf_screen_wave14_r2_partA_pending_spans (4500 spans x 6 subs/f): 2xfull med={abm:.1}us (p95={abp95:.1}) -> 1xpending med={aom:.1}us (p95={aop95:.1}, iqr={aoiqr:.1}) ({:.2}x)",
+        abm / aom
+    );
+
+    // Part B: 40 small `4 x 16 KiB = 64 KiB` copy batches/f: wide_each_scoped vs inline.
+    const BATCHES: usize = 40;
+    const CHUNK: usize = 16 << 10;
+    const CHUNKS: usize = 4;
+    let src: Vec<u8> = (0..CHUNK * CHUNKS).map(|i| (i.wrapping_mul(73) ^ (i >> 5)) as u8).collect();
+    let mut dst_wide = vec![0u8; CHUNK * CHUNKS];
+    let mut dst_inline = vec![0u8; CHUNK * CHUNKS];
+    let run_wide = |dst: &mut [u8]| {
+        let s_ptr = src.as_ptr() as usize;
+        let d_ptr = dst.as_mut_ptr() as usize;
+        for _ in 0..BATCHES {
+            crate::shadow::wide_each_scoped(CHUNKS, 1, &|lo, hi| {
+                for c in lo..hi {
+                    let off = c * CHUNK;
+                    // SAFETY: disjoint `CHUNK` slices inside `src` and `dst`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping((s_ptr + off) as *const u8, (d_ptr + off) as *mut u8, CHUNK);
+                    }
+                }
+            });
+        }
+    };
+    let run_inline = |dst: &mut [u8]| {
+        let s_ptr = src.as_ptr() as usize;
+        let d_ptr = dst.as_mut_ptr() as usize;
+        for _ in 0..BATCHES {
+            for c in 0..CHUNKS {
+                let off = c * CHUNK;
+                // SAFETY: disjoint `CHUNK` slices inside `src` and `dst`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping((s_ptr + off) as *const u8, (d_ptr + off) as *mut u8, CHUNK);
+                }
+            }
+        }
+    };
+    run_wide(&mut dst_wide);
+    run_inline(&mut dst_inline);
+    assert_eq!(dst_wide, src);
+    assert_eq!(dst_inline, src);
+    for _ in 0..WARMUP {
+        run_wide(&mut dst_wide);
+        run_inline(&mut dst_inline);
+    }
+    let mut b_base = Vec::with_capacity(SAMPLES);
+    let mut b_opt = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        run_wide(&mut dst_wide);
+        black_box(dst_wide[0]);
+        b_base.push(t0.elapsed().as_nanos() as f64 / 1e3);
+        let t1 = Instant::now();
+        run_inline(&mut dst_inline);
+        black_box(dst_inline[0]);
+        b_opt.push(t1.elapsed().as_nanos() as f64 / 1e3);
+    }
+    b_base.sort_by(f64::total_cmp);
+    b_opt.sort_by(f64::total_cmp);
+    let (bbm, bbp95) = (b_base[SAMPLES / 2], b_base[SAMPLES * 95 / 100]);
+    let (bom, bop95, boiqr) = (b_opt[SAMPLES / 2], b_opt[SAMPLES * 95 / 100], b_opt[SAMPLES * 3 / 4] - b_opt[SAMPLES / 4]);
+    println!(
+        "perf_screen_wave14_r2_partB_small_inline (40x 64KiB batches/f): wide med={bbm:.1}us (p95={bbp95:.1}) -> inline med={bom:.1}us (p95={bop95:.1}, iqr={boiqr:.1}) ({:.2}x)",
+        bbm / bom
+    );
+}

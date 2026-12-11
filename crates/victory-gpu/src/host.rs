@@ -5993,12 +5993,15 @@ impl Host {
         number
     }
 
-    /// [`sender`]: the rest of [`Host::submit`] for a published submission
-    /// ([`split_send`]), without the submission lock.
-    fn send_published(&self, mut h: Handoff) {
+    /// Pure-CPU command-list recording half of [`Host::send_published`]
+    /// (`VICTORY_SEND_PRESENT_PACE` pre-recording): records preludes, `own`,
+    /// `cross_copy`, `card_sync`, and `card_check` without touching
+    /// `self.queue` or `HostHeap` slots, so `victory-send` can overlap
+    /// Frame N+1 Wave 1 recording with Frame N's `Present` pacing window.
+    fn prepare_published(&self, mut h: Handoff) -> PreparedHandoff {
         let began = std::time::Instant::now();
         let split = Split::begin_sending();
-        let mut stage = crate::timeline::span("sending: copies in the card's memory");
+        let _stage = crate::timeline::span("sending: copies in the card's memory");
         // Kick off parallel recording of `own_record`, `cross_copy`, and
         // `prelude_jobs` on `victory-prelude-0..3` BEFORE `send::take` and
         // `card_record` so independent D3D12 command lists record concurrently
@@ -6145,7 +6148,16 @@ impl Host {
             }
         }
         split.part(4);
-        stage.next("sending: waiting for the heaps' records");
+        PreparedHandoff { h, check_cut, began, split }
+    }
+
+    /// GPU submission half of [`Host::send_published`]: waits on `HostHeap`
+    /// records, writes `card_steps` slots, executes the pre-recorded command
+    /// lists on `self.queue`, and signals `h.fence` in strict monotonic order.
+    fn execute_prepared(&self, prepared: PreparedHandoff) {
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
+        let PreparedHandoff { mut h, mut check_cut, began, split } = prepared;
+        let mut stage = crate::timeline::span("sending: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
         drop(h.heaps);
         if crate::heap_marks::on() {
@@ -6260,6 +6272,13 @@ impl Host {
         split.part(5);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
         SEND_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// [`sender`]: the rest of [`Host::submit`] for a published submission
+    /// ([`split_send`]), without the submission lock.
+    fn send_published(&self, h: Handoff) {
+        let prepared = self.prepare_published(h);
+        self.execute_prepared(prepared);
     }
 
     /// Waits for the card to run every flight in the air ([`late`]) and
@@ -6883,24 +6902,22 @@ impl Host {
                 SPLIT1_PROF[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
             let t_s1_1 = prof_sub.then(std::time::Instant::now);
-            // Defer `wait_send_taken()` until we know `stale_under_flights_with`
-            // has candidate spans to merge (overlapping `victory-take` with
-            // `ahead_snapshot_into`, span filtering, and `stage_noncarded_conflicts`).
-            let has_stale_candidates = behind
-                && (batch.spans.iter().any(|s| {
-                    s.0.writes_pending_in(s.1, s.2)
-                        && !s.0.nothing_new_raw(&batch.ahead_snap, s.1, s.2 - s.1)
-                }) || cross_plan.writers.iter().any(|(w, lo, hi)| {
-                    w.writes_pending_in(*lo, *hi)
-                        && !w.nothing_new_raw(&batch.ahead_snap, *lo, *hi - *lo)
-                }));
-            let stale = if has_stale_candidates {
+            // Defer `wait_send_taken()` until we know `stale_candidates_with`
+            // (O(pending) ~20-entry scan of `batch.pending_spans` + `cross_plan.writers`)
+            // has candidate spans to merge, overlapping `victory-take` with
+            // `ahead_snapshot_into`, span filtering, and `stage_noncarded_conflicts`.
+            let stale_cands = if behind {
+                batch.stale_candidates_with(&cross_plan.writers)
+            } else {
+                Vec::new()
+            };
+            let stale = if !stale_cands.is_empty() {
                 // Ensure any prior published submission's async `send::take` has
                 // finished reading `Card::staging` before `stale_under_flights`
                 // mutates CPU mirrors.
                 wait_send_taken();
                 send_waited = true;
-                batch.stale_under_flights_with(&cross_plan.writers)
+                batch.finish_stale_under_flights(stale_cands)
             } else {
                 Vec::new()
             };

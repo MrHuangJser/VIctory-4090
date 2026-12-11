@@ -917,6 +917,16 @@ pub(super) fn wait_sent() {
     SEND_STATS[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
+/// Pre-recorded half of a [`Handoff`] produced by `Host::prepare_published`
+/// while `victory-send` paces a preceding `SendItem::Present`, ready for
+/// immediate `Host::execute_prepared` right after `DXGI::Present` returns.
+pub(super) struct PreparedHandoff {
+    pub(super) h: Handoff,
+    pub(super) check_cut: Option<usize>,
+    pub(super) began: std::time::Instant,
+    pub(super) split: Split,
+}
+
 /// Whether adaptive inter-present pacing runs on `victory-send` right before
 /// `DXGI::Present` (`VICTORY_SEND_PRESENT_PACE`, default ON), decoupling
 /// `victory-submit` so Frame N+1 Wave 1 prepares in parallel while the GPU
@@ -926,8 +936,8 @@ pub(crate) fn send_present_pace_on() -> bool {
     crate::toggled!("VICTORY_SEND_PRESENT_PACE")
 }
 
-fn send_present_pace_params() -> Option<(u64, u64, u64)> {
-    static PARAMS: OnceLock<Option<(u64, u64, u64)>> = OnceLock::new();
+fn send_present_pace_params() -> Option<(u64, u64, u64, u64)> {
+    static PARAMS: OnceLock<Option<(u64, u64, u64, u64)>> = OnceLock::new();
     *PARAMS.get_or_init(|| {
         if !send_present_pace_on() {
             return None;
@@ -943,9 +953,13 @@ fn send_present_pace_params() -> Option<(u64, u64, u64)> {
         let ratio_pct = std::env::var("VICTORY_SEND_PRESENT_PACE_RATIO_PCT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(90)
+            .unwrap_or(93)
             .clamp(50, 98);
-        (max_us > 0).then_some((min_us.min(max_us), max_us, ratio_pct))
+        let lead_flights = std::env::var("VICTORY_SEND_PRESENT_PACE_LEAD")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(3);
+        (max_us > 0).then_some((min_us.min(max_us), max_us, ratio_pct, lead_flights))
     })
 }
 
@@ -989,6 +1003,9 @@ pub(super) fn sender() {
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut last_present: Option<std::time::Instant> = None;
         let mut present_ema_us: u64 = 0;
+        let mut prepared_q: std::collections::VecDeque<PreparedHandoff> =
+            std::collections::VecDeque::with_capacity(2);
+        let preprep_on = crate::toggled!("VICTORY_SEND_PRESENT_PACE_PREPREP");
         loop {
             let item = {
                 let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1003,21 +1020,42 @@ pub(super) fn sender() {
                 SendItem::Submit(handoff) => host.send_published(*handoff),
                 SendItem::Present { number, fence, run } => {
                     if let Some(prev) = last_present
-                        && let Some((min_us, max_us, ratio_pct)) = send_present_pace_params()
+                        && let Some((min_us, max_us, ratio_pct, lead_flights)) = send_present_pace_params()
                     {
                         let floor_us = send_present_pace_floor_us(present_ema_us, min_us, max_us, ratio_pct);
                         if floor_us > 0 {
                             let deadline = prev + std::time::Duration::from_micros(floor_us);
-                            let wait_fence = fence.saturating_sub(1);
-                            // Pace strictly while the actual 3D GPU queue (`host.fence`)
-                            // is still executing Frame N's work — never waiting on
-                            // `victory-relay` Copy-Queue DMA — while `victory-submit`
-                            // prepares Frame N+1 Wave 1 in parallel.
+                            // Wave 14 Rank #1: lead-fence release (`fence - 1 - lead_flights`)
+                            // wakes while ~3 flights (~2ms) of Frame N are still executing on
+                            // `host.queue`, and pre-records up to 2 queued Frame N+1 `Handoff`s
+                            // on CPU during the wait instead of sleeping cold.
+                            let wait_fence = fence.saturating_sub(1 + lead_flights);
                             // SAFETY: plain D3D12 fence completion query.
                             while unsafe { host.fence.GetCompletedValue() } < wait_fence {
                                 let now = std::time::Instant::now();
                                 if now >= deadline {
                                     break;
+                                }
+                                if preprep_on && prepared_q.len() < 2 {
+                                    let next_submit = {
+                                        let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                                        let can_pop = matches!(
+                                            sends.0.front(),
+                                            Some(SendItem::Submit(h)) if !(h.flown && host.card_results_low())
+                                        );
+                                        if can_pop {
+                                            match sends.0.pop_front() {
+                                                Some(SendItem::Submit(h)) => Some(h),
+                                                _ => None,
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(h) = next_submit {
+                                        prepared_q.push_back(host.prepare_published(*h));
+                                        continue;
+                                    }
                                 }
                                 let rem = deadline.saturating_duration_since(now);
                                 if rem > std::time::Duration::from_micros(1_200) {
@@ -1051,6 +1089,14 @@ pub(super) fn sender() {
             }
             SENDS.lock().unwrap_or_else(|e| e.into_inner()).2 += 1;
             SENDS_MOVED.notify_all();
+            // Immediately execute any Frame N+1 handoffs pre-recorded during Present
+            // pacing (< 50 us after `DXGI::Present` returns), preserving exact
+            // FIFO `SENDS.2` completion counts for `wait_sent()`.
+            while let Some(prepared) = prepared_q.pop_front() {
+                host.execute_prepared(prepared);
+                SENDS.lock().unwrap_or_else(|e| e.into_inner()).2 += 1;
+                SENDS_MOVED.notify_all();
+            }
         }
     }));
     if ended.is_err() {

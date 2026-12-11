@@ -68,6 +68,20 @@ pub(super) fn same_list_sync_on() -> bool {
     crate::toggled!("VICTORY_SAME_LIST_SYNC")
 }
 
+/// Whether small (`< 256 KiB`) non-carded conflict scan/copy batches in
+/// `stage_noncarded_conflicts` run inline on `victory-submit` instead of waking
+/// `victory-wide` across CCDs (`VICTORY_CROSS_SMALL_INLINE=0` disables).
+pub(super) fn wide_noncarded_inline_on() -> bool {
+    crate::toggled!("VICTORY_CROSS_SMALL_INLINE")
+}
+
+/// Pure threshold decision for waking `victory-wide` on `dirty_jobs` in
+/// `stage_noncarded_conflicts`.
+#[inline]
+pub(super) fn should_use_wide_noncarded(jobs: usize, total_bytes: usize, inline_small: bool, min_bytes: usize) -> bool {
+    jobs >= 2 && (!inline_small || total_bytes >= min_bytes)
+}
+
 /// One GPU-to-GPU copy from `writer.buffer` to `reader.buffer` covering title
 /// memory `[lo, hi)`.
 pub(super) struct CrossOp {
@@ -2084,7 +2098,10 @@ pub(super) fn stage_noncarded_conflicts(
                 unsafe { slots.write(i, dirty) };
             }
         };
-        if dirty_jobs.len() >= 2 {
+        const WIDE_NONCARDED_MIN_BYTES: usize = 256 << 10;
+        let inline_small = wide_noncarded_inline_on();
+        let total_scan_bytes: usize = dirty_jobs.iter().map(|j| j.u_to.saturating_sub(j.u_from)).sum();
+        if should_use_wide_noncarded(dirty_jobs.len(), total_scan_bytes, inline_small, WIDE_NONCARDED_MIN_BYTES) {
             let grain = (dirty_jobs.len() / 12).clamp(1, 4);
             crate::shadow::wide_each_scoped(dirty_jobs.len(), grain, &probe);
         } else {
@@ -2184,8 +2201,11 @@ pub(super) fn stage_noncarded_conflicts(
                 }
                 let base_ptr = upload.ptr as usize;
                 let upload_on_card = upload.on_card;
+                const WIDE_NONCARDED_MIN_BYTES: usize = 256 << 10;
+                let inline_small = wide_noncarded_inline_on();
+                let copy_min_bytes = if inline_small { WIDE_NONCARDED_MIN_BYTES } else { 64 << 10 };
                 let mut tasks: Vec<(usize, usize)> = Vec::new();
-                if batch_bytes >= (64 << 10) && chunks.len() >= 2 {
+                if batch_bytes >= copy_min_bytes && chunks.len() >= 2 {
                     // Pack small 4 KiB runs into >= 32 KiB worker tasks to cut
                     // atomic claim traffic on the wide pool.
                     let mut start = 0usize;
@@ -2200,7 +2220,11 @@ pub(super) fn stage_noncarded_conflicts(
                     }
                 }
                 let n_copy_tasks = tasks.len();
-                let n_commit_tasks = if to_commit.len() >= 8 { to_commit.len().div_ceil(8) } else { 0 };
+                let n_commit_tasks = if (!inline_small || batch_bytes >= WIDE_NONCARDED_MIN_BYTES) && to_commit.len() >= 8 {
+                    to_commit.len().div_ceil(8)
+                } else {
+                    0
+                };
                 if n_copy_tasks >= 2 || n_commit_tasks >= 2 {
                     let chunks_ref = &chunks;
                     let tasks_ref = &tasks;
