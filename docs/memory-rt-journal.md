@@ -3353,6 +3353,44 @@ Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-vis
 ### 4. Remaining Bottleneck for Wave 10 (`31.3 -> 40+ FPS`, `1% Low -> 30+ FPS`)
 - GPU is now sub-20 ms (`title = 19.64 ms`, `gpu_busy = 20.27 ms` — `49.3 FPS` hardware ceiling), while **`gpu_gap_ms = 9.10 ms`** (`cpu_submit_ms = 21.02 ms`: `refreshes 9.97 ms` + `watch 4.28 ms` + `under_flights 2.94 ms` + `copies_fills 1.25 ms`, plus `SEND 6.57 ms`) is the primary remaining wall.
 
+---
+
+## Milestone 10: Swarm Architectural Waves 10–15 (`34.07 FPS` All-Time Record, `40.00 FPS` Peak, `0` Defects Across `2,278` Frames) & Wave 16 Rollback (`e553666d`) (2026-12-11)
+
+### 1. Measured Progression (Native 1440p, `dlss_mode=off`, `framegen_mult=0`, `rt_mode=hw-rt`, Strict IEEE `0xbc`)
+| Milestone / Run | `ALL_PLAY` / `SPIN` / `DRIVE` FPS | `PERF` `max` / `DRIVE p50` | `gpu_busy` (`title`) | `PREP` (`under_fl` / `refr`) | `cpu_back` (`RELAY`) | `gpu_gap` (`behind`) | Visual QA (6-Cat + `20×20` Stat) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Wave 9-AB (`28280`) | `31.32` / — / `30.21` | `46.4` / `32.3 ms` | `20.27` (`19.64`) | `21.22` (`2.94` / `9.97`) | `9.69` (`10.41`) | `9.10` (`7.28`) | 2/2 PASS (`1,943` u) |
+| Wave 11C (`26324`) | `31.30` / `31.05` / `31.53` | `37.0` / `31.0 ms` | **`19.98` (`19.36`)** | `20.18` (`2.65` / `9.81`) | `7.65` (`8.27`) | `8.96` (`7.13`) | PASS (`1,032` u, `Blooms=0`) |
+| Wave 13 (`14832`) | `33.67` / `35.78` / `31.96` | `39.5` / `30.3 ms` | `20.99` (`20.29`) | `19.88` (`2.94` / `9.25`) | `8.08` (`8.44`) | `6.56` (`4.39`) | PASS (`1,101` u) |
+| Wave 14A (`11072`) | `33.46` / `34.72` / `32.32` | `39.8` / `29.9 ms` | `21.32` (`20.45`) | `20.29` (`2.97` / `9.44`) | `8.19` (`8.58`) | **`5.86` (`4.27`)** | PASS (`1,076` u, `>80=0`) |
+| **Wave 15 (`14620` + `7752`, `e553666d`)** | **`34.07` / `35.42` / `32.74`** | **`40.0–40.6` / `28.0–29.2 ms`** | **`20.22` (`19.60`)** | **`19.23` (`1.95` / `9.06–9.32`)** | **`7.78` (`8.11`)** | `6.46` (`4.29`) | **2/2 PASS (`2,278` u, `0` defects)** |
+| Wave 16 (`5424`, **ROLLED BACK**) | `30.69` / `29.41` / `31.83` | `saw50=52` | `20.17` (`19.23`) | `21.71` (`—` / `10.42`) | `9.88` (`10.37`) | `9.26` | **REJECT** (end-of-clip black flash) |
+
+### 2. Landed & Verified Architectural Wins in `e553666d`
+- **GPU-Resident Forwarding & Readback Cut (`shadow.rs`, `host.rs`, `host/cross.rs`, `host/card_steps.rs`, `hwrt/abi.rs`)**:
+  - `GPU_RESIDENT_MAP` GPU->GPU cross-shadow forwarding + `VICTORY_WC_NO_BACK_MIN_KB = 64` KiB (`fetched_mb -62%`, `LAND merge_wall 3.34 -> 1.83 ms`, `cpu_back 9.69 -> 7.78 ms`, `0` exposure regressions).
+  - `LearnedPieces` 64 KiB piece bitmap wired into `writes_pending_in`, `merge_under_writes_shared`, and `update_ranges` (`under_flights` hit first sub-2 ms record `1.95 ms`).
+- **Decoupled Pacing & Fast Reset (`host/flight.rs`, `host.rs`, `queue/behind.rs`, `list.rs`, `host/refresh.rs`)**:
+  - Moved adaptive inter-present pacing off `victory-submit` onto `victory-send` (`VICTORY_SEND_PRESENT_PACE`, `lead=3`, `ratio_pct=93`, `prepare_published` / `execute_prepared` pre-recording during `Present`, gated on real 3D `host.fence` instead of `victory-relay`), unlocking `+2.7 FPS` ALL_PLAY / `+4.4 FPS` SPIN while holding `>80 ms = 0–1`.
+  - Fixed `list.rs:1085` `HostList::leave_open` off-by-one bug (`0.0% -> 99.1%` fast-reset hit rate across ~150 lists/f, `144x` pre-screen).
+  - `Batch::pending_spans` O(pending) stale scan (`13.9x`), `cross` `<256 KiB` inline (`6.9x`), `VICTORY_ASYNC_CROSS_COPY` on `victory-take` (`1.62x`), `VICTORY_CARD_STEPS_BEFORE_ASK` + 256-entry L1 `ask_ranges` dedup (`ask_more 5.51/f -> 0.00/f`), and `WATCH_STRIPE_EPOCHS` (`15.6x` pre-screen).
+- **Strict-IEEE `0xbc` Universal Mesh/Pixel DXIL Wins (`crates/victory-shader/src/emit/`)**:
+  - Universal `VICTORY_MESH_LINK` default ON + `PsoReloader` persistence, `Lower::flat` vectorized `rawBufferLoad`, `VICTORY_TBUF_BRANCHLESS` (`NULL_RAW_SLOT = 999_999` on `tbuffer_load_format_*` + 8/16-bit meshlet index loads while keeping 100% of CBVs on Ada `LDC`), `VICTORY_MESH_SINGLE_EMIT` (single-pass branchless `emitIndices`, `-50%` export-ring writes), and `VICTORY_SPINE_HANDLE_CACHE` (`-17.6%` pre-opt insts).
+
+### 3. Hypotheses Eliminated / Rolled Back (Do Not Repeat)
+- `VICTORY_OFF_TITLE_CCD=vcache`: contended with title threads on CCD0 (`DRIVE -1.45 FPS`, `refreshes +1.08 ms`).
+- `VICTORY_WC_NO_BACK_MIN_KB=0`: starved title CPU of `<64 KiB` culling/exposure readbacks -> 100% 3D world blackout (`64 KiB` is the verified safe floor).
+- `VICTORY_LAZY_BACK_BESIDE=1` (default OFF): `PAGE_NOACCESS` VAD fragmentation slowed `refreshes +1.0 ms` and `HWRT` probes.
+- `VICTORY_HEAP_CBV_RAW=1` (default OFF): replaced NVIDIA Ada 1-cycle `LDC` constant cache with `LDG` (`+0.80 ms` GPU).
+- `VICTORY_REFRESH_STEAL=1` (default OFF): `0.65x` regression at pre-screen.
+- Wave 10 `P2` (`NO_ACCESS` WAR barrier) & `P5` (disjoint `GpuWrite` hoist): `0 ms` gain + stationary trailer fender pitch-black flash -> reverted.
+- Wave 16 (`5424`, rolled back via `git reset --hard e553666d`): `preprep=6 / ratio=85 / lead=5` saturated CCD1 (`THIN +17%`, `RELAY +2.26 ms`) and broke pacing (`saw50=52`); `CARD_STEPS_BEFORE_ASK=off` brought back `4.20/f` `ask_more`; end-of-clip black flash caught by user & Visual QA.
+
+### 4. Current Verified State
+- Repository cleanly restored to `e553666d` (Wave 15, 2/2 consecutive full-speed zero-defect runs `14620` + `7752` = `2,278` unique frames, `0` defects, `34.07 FPS` avg / `35.42` SPIN / `32.74` DRIVE / `40.00` peak at native 1440p `dlss=off` HWRT ON strict IEEE `0xbc`).
+
+
 
 
 
