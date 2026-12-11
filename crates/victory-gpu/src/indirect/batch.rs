@@ -766,8 +766,9 @@ pub(super) fn record_enhanced(
         pre[pre_n] = D3D12_BUFFER_BARRIER {
             SyncBefore: source_sync_before,
             SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                | D3D12_BARRIER_ACCESS_COPY_DEST,
+            // D3D12 forbids combining a write access bit (`UAV`) with another
+            // access bit (`COPY_DEST`) on a `D3D12_BUFFER_BARRIER`.
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
             AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             pResource: p_res,
             Offset: 0,

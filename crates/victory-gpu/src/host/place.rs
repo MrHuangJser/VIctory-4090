@@ -851,7 +851,8 @@ impl HostList {
                     &from.buffer,
                     cbv_shading | D3D12_BARRIER_SYNC_COPY,
                     D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                    // D3D12 forbids combining `UNORDERED_ACCESS | COPY_DEST` on one buffer barrier.
+                    D3D12_BARRIER_ACCESS_COMMON,
                     D3D12_BARRIER_ACCESS_COPY_SOURCE,
                 ));
                 if was_used {

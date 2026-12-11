@@ -10,6 +10,10 @@ fn buffers_up_to_four_mib_are_cut_at_multiples_of_64_kib() {
     assert_eq!(buffer_piece(BUFFER_MOST), Some(BUFFER_MOST));
     assert_eq!(buffer_piece(BUFFER_MOST + 1), None);
     assert_eq!(buffer_piece(64 << 20), None);
+    assert_eq!(SHARED_BLOCK, 16 << 20);
+    assert_eq!(TEX_BLOCK, 16 << 20);
+    assert_eq!(SMALL_TEX_BLOCK, 8 << 20);
+    const { assert!(BUFFER_MOST * 4 <= SHARED_BLOCK) };
 }
 
 /// Upload and shared buffers cut from blocks: apart, mapped, all zeros
@@ -299,9 +303,9 @@ fn empty_blocks_stay_while_the_card_has_room() {
 fn empty_texture_blocks_scale_only_when_opted_in() {
     for (gib, without_ripe, with_ripe) in [
         // Without a ripe target: a 32nd of the card, at least STAGING_KEPT (2),
-        // capped at TEXTURE_SPARE_CAP (3 = 192 MiB) unless ripe_ahead asks higher.
+        // capped at TEXTURE_SPARE_CAP (6 = 96 MiB) unless ripe_ahead asks higher.
         (1u64, 2, DEFAULT_RIPE_BLOCKS),
-        (8, TEXTURE_SPARE_CAP, DEFAULT_RIPE_BLOCKS),
+        (8, 4, DEFAULT_RIPE_BLOCKS),
         (12, TEXTURE_SPARE_CAP, DEFAULT_RIPE_BLOCKS),
         (16, TEXTURE_SPARE_CAP, DEFAULT_RIPE_BLOCKS),
         (24, TEXTURE_SPARE_CAP, DEFAULT_RIPE_BLOCKS),
@@ -738,8 +742,8 @@ fn threads_that_place_textures_at_once_make_blocks_and_keep_their_pieces_apart()
             }
             at = start + len;
         }
-        if at < BLOCK {
-            taken.push((i, at, BLOCK));
+        if at < pool.block_size {
+            taken.push((i, at, pool.block_size));
         }
     }
     let held: u64 = taken.iter().map(|&(_, a, b)| b - a).sum();
@@ -1098,4 +1102,798 @@ fn upload_recycle_perf_screen() {
         "upload_recycle_perf_screen 8T (8x16 uploads 64-512 KiB, contended): baseline med={bm_med:.1} us p95={bm_p95:.1} us iqr={bm_iqr:.1} us | candidate med={cm_med:.1} us p95={cm_p95:.1} us iqr={cm_iqr:.1} us | speedup={:.2}x",
         bm_med / cm_med.max(1e-9),
     );
+}
+
+/// Deterministic splitmix64 PRNG for repeatable zero-asset long-play simulations.
+fn sim_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Realistic 4-chapter long-play simulator for `Pool::Streamed` (`TEXTURES` + `SMALL`)
+/// and `Pool::Shared` (PC-spill L0 commit), exercising the real `Pool<()>` allocator
+/// with empirically calibrated 10-min 4K size distributions (`#925`):
+/// - 68.0% <= 16 KiB (`SMALL`), 20.0% 16-64 KiB (`SMALL`)
+/// - 7.1% 64-256 KiB (`TEXTURES`), 4.2% 256 KiB-1 MiB, 0.7% 1-4 MiB, 0.05% 4-8 MiB
+/// - 15% permanent pinned survivors across all 4 chapters + 85% chapter transients
+///   (with 57% of chapter transients bindless-slot-blocked for 1 extra chapter)
+///
+/// Compares `64 MiB` (Baseline) vs `32/16 MiB` (Wave 21B) vs `16/8 MiB` (Wave 22)
+/// vs 2-class Lifetime-Segregated (`16/8 MiB` Persistent + Transient ideal) and
+/// asserts zero overlapping live spans and strict waste reductions.
+#[test]
+fn long_play_streamed_texture_and_shared_pool_simulator() {
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Copy)]
+    struct TexOp {
+        size: u64,
+        align: u64,
+        small: bool,
+        survivor: bool,
+        bindless_blocked: bool,
+    }
+
+    // Generate deterministic 4-chapter texture workload (~320 MiB working set/chapter,
+    // exact empirical size distribution from #925, fast <0.5s in debug builds).
+    let mut rng = 0x51a7_2026_0001_u64;
+    let mut chapters: Vec<Vec<TexOp>> = Vec::with_capacity(4);
+    for ch in 0..4usize {
+        let target_bytes: u64 = if ch == 0 { 280 << 20 } else { 320 << 20 };
+        let mut ops = Vec::new();
+        let mut acc = 0u64;
+        while acc < target_bytes {
+            let p = (sim_next(&mut rng) % 10_000) as u32;
+            let (size, align, small) = if p < 6800 {
+                // <= 16 KiB (4 KiB..16 KiB)
+                let kb = 4 + (sim_next(&mut rng) % 13);
+                (kb << 10, 4 << 10, true)
+            } else if p < 8800 {
+                // 16..64 KiB
+                let kb = 20 + (sim_next(&mut rng) % 45);
+                (kb << 10, 4 << 10, true)
+            } else if p < 9510 {
+                // 64..256 KiB
+                let kb = 64 + ((sim_next(&mut rng) % 4) * 64);
+                (kb << 10, 64 << 10, false)
+            } else if p < 9930 {
+                // 256 KiB..1 MiB
+                let kb = 256 + ((sim_next(&mut rng) % 13) * 64);
+                (kb << 10, 64 << 10, false)
+            } else if p < 9995 {
+                // 1..4 MiB
+                let mb = 1 + (sim_next(&mut rng) % 4);
+                (mb << 20, 64 << 10, false)
+            } else {
+                // 4..8 MiB
+                let mb = 5 + (sim_next(&mut rng) % 4);
+                (mb << 20, 64 << 10, false)
+            };
+            let survivor = (sim_next(&mut rng) % 100) < 15;
+            let bindless_blocked = !survivor && (sim_next(&mut rng) % 100) < 57;
+            ops.push(TexOp { size, align, small, survivor, bindless_blocked });
+            acc += size;
+        }
+        chapters.push(ops);
+    }
+
+    struct TexSimResult {
+        label: &'static str,
+        trough_live_mb: f64,
+        trough_heap_mb: f64,
+        trough_free_mb: f64,
+        waste_pct: f64,
+        survivor_pinned_blocks: usize,
+        bindless_pinned_blocks: usize,
+        spare_empty_blocks: usize,
+        reclaimed_blocks: usize,
+    }
+
+    let run_tex_sim = |label: &'static str,
+                       tex_block: u64,
+                       small_block: u64,
+                       tex_spares: usize,
+                       small_spares: usize,
+                       segregate_lifetimes: bool,
+                       release_bindless: bool|
+     -> TexSimResult {
+        let mut tex_main: Pool<()> = Pool::with_budget_and_block(tex_spares, &SPARES, tex_block);
+        let mut small_main: Pool<()> = Pool::with_budget_and_block(small_spares, &SPARES, small_block);
+        let mut tex_surv: Pool<()> = Pool::with_budget_and_block(tex_spares, &SPARES, tex_block);
+        let mut small_surv: Pool<()> = Pool::with_budget_and_block(small_spares, &SPARES, small_block);
+
+        // Track live pieces + verify zero overlapping spans inside every block.
+        let mut live_spans: BTreeMap<(u8, usize, u64), u64> = BTreeMap::new();
+        let mut survivors: Vec<(u8, Piece, u64)> = Vec::new();
+        let mut bindless_held: Vec<(u8, Piece, u64)> = Vec::new();
+        let mut active_transients: Vec<(u8, Piece, u64)> = Vec::new();
+        let mut peak_blocks = 0usize;
+        let mut tick = 10_000u64;
+
+        let check_insert = |map: &mut BTreeMap<(u8, usize, u64), u64>, pool_id: u8, p: &Piece| {
+            let key = (pool_id, p.block, p.start);
+            if let Some((&(pid_prev, b_prev, at_prev), &len_prev)) = map.range(..key).next_back()
+                && pid_prev == pool_id
+                && b_prev == p.block
+            {
+                assert!(at_prev + len_prev <= p.start, "overlapping live pool spans detected!");
+            }
+            if let Some((&(pid_next, b_next, at_next), _)) = map.range(key..).next()
+                && pid_next == pool_id
+                && b_next == p.block
+            {
+                assert!(p.start + p.len <= at_next, "overlapping live pool spans detected!");
+            }
+            assert!(map.insert(key, p.len).is_none(), "duplicate live pool span!");
+        };
+
+        let mut trough_live_bytes = 0u64;
+        let mut trough_heap_bytes = 0u64;
+        let mut trough_free_bytes = 0u64;
+        let mut trough_surv_pinned = 0usize;
+        let mut trough_bindless_pinned = 0usize;
+        let mut trough_empty = 0usize;
+
+        for (ch_idx, ch_ops) in chapters.iter().enumerate() {
+            // Allocate chapter working set.
+            for op in ch_ops {
+                let pool_id = match (op.small, segregate_lifetimes && op.survivor) {
+                    (false, false) => 0u8,
+                    (true, false) => 1u8,
+                    (false, true) => 2u8,
+                    (true, true) => 3u8,
+                };
+                let pool = match pool_id {
+                    0 => &mut tex_main,
+                    1 => &mut small_main,
+                    2 => &mut tex_surv,
+                    _ => &mut small_surv,
+                };
+                if let Some((piece, _, _)) = pool.take(op.size, op.align, tick, || Some(())) {
+                    check_insert(&mut live_spans, pool_id, &piece);
+                    if op.survivor {
+                        survivors.push((pool_id, piece, op.size));
+                    } else if op.bindless_blocked {
+                        bindless_held.push((pool_id, piece, op.size));
+                    } else {
+                        active_transients.push((pool_id, piece, op.size));
+                    }
+                }
+            }
+            peak_blocks = peak_blocks.max(
+                tex_main.blocks() + small_main.blocks() + tex_surv.blocks() + small_surv.blocks(),
+            );
+
+            // Chapter transition: free previous chapter's unblocked transients +
+            // older bindless-held textures from chapter-2, then run 15s of sweeps.
+            for (pool_id, piece, _) in active_transients.drain(..) {
+                assert!(live_spans.remove(&(pool_id, piece.block, piece.start)).is_some());
+                match pool_id {
+                    0 => tex_main.give(piece, tick),
+                    1 => small_main.give(piece, tick),
+                    2 => tex_surv.give(piece, tick),
+                    _ => small_surv.give(piece, tick),
+                }
+            }
+            if release_bindless {
+                for (pool_id, piece, _) in bindless_held.drain(..) {
+                    assert!(live_spans.remove(&(pool_id, piece.block, piece.start)).is_some());
+                    match pool_id {
+                        0 => tex_main.give(piece, tick),
+                        1 => small_main.give(piece, tick),
+                        2 => tex_surv.give(piece, tick),
+                        _ => small_surv.give(piece, tick),
+                    }
+                }
+            } else if ch_idx >= 1 {
+                // Release half of older bindless-held textures after 1 chapter delay.
+                let release_n = bindless_held.len() / 2;
+                for (pool_id, piece, _) in bindless_held.drain(..release_n) {
+                    assert!(live_spans.remove(&(pool_id, piece.block, piece.start)).is_some());
+                    match pool_id {
+                        0 => tex_main.give(piece, tick),
+                        1 => small_main.give(piece, tick),
+                        2 => tex_surv.give(piece, tick),
+                        _ => small_surv.give(piece, tick),
+                    }
+                }
+            }
+            // Simulate 16 seconds of 2s sweeps (`REST = 500ms`, `min_idle_ms = 10_000ms`),
+            // byte-paced (`64 MiB / sweep` equivalent) so steady-state fragmentation is clear.
+            let tex_drop = ((64u64 << 20) / tex_block).max(2) as usize;
+            let small_drop = ((64u64 << 20) / small_block).max(2) as usize;
+            for _ in 0..10 {
+                tick += 2_000;
+                tex_main.reclaim_paced(tick, tex_spares, true, tex_drop, 10_000);
+                small_main.reclaim_paced(tick, small_spares, true, small_drop, 10_000);
+                tex_surv.reclaim_paced(tick, tex_spares, true, tex_drop, 10_000);
+                small_surv.reclaim_paced(tick, small_spares, true, small_drop, 10_000);
+            }
+
+            // Capture post-chapter trough snapshot on the final chapter transition.
+            if ch_idx == 3 {
+                let mut surv_blocks: std::collections::HashSet<(u8, usize)> = Default::default();
+                let mut bind_blocks: std::collections::HashSet<(u8, usize)> = Default::default();
+                for &(pid, ref p, sz) in &survivors {
+                    surv_blocks.insert((pid, p.block));
+                    trough_live_bytes += sz;
+                }
+                for &(pid, ref p, sz) in &bindless_held {
+                    bind_blocks.insert((pid, p.block));
+                    trough_live_bytes += sz;
+                }
+                trough_surv_pinned = surv_blocks.len();
+                trough_bindless_pinned = bind_blocks.difference(&surv_blocks).count();
+                let pools = [
+                    (&tex_main, tex_block),
+                    (&small_main, small_block),
+                    (&tex_surv, tex_block),
+                    (&small_surv, small_block),
+                ];
+                for (p, bsz) in pools {
+                    let c = p.census();
+                    trough_heap_bytes += c.blocks * bsz;
+                    trough_free_bytes += c.free;
+                    trough_empty += c.empty as usize;
+                }
+            }
+        }
+
+        let final_blocks =
+            tex_main.blocks() + small_main.blocks() + tex_surv.blocks() + small_surv.blocks();
+        let reclaimed = peak_blocks.saturating_sub(final_blocks);
+        let live_mb = trough_live_bytes as f64 / 1_048_576.0;
+        let heap_mb = trough_heap_bytes as f64 / 1_048_576.0;
+        let free_mb = trough_free_bytes as f64 / 1_048_576.0;
+        let waste_pct = if heap_mb > 0.0 { 100.0 * free_mb / heap_mb } else { 0.0 };
+        TexSimResult {
+            label,
+            trough_live_mb: live_mb,
+            trough_heap_mb: heap_mb,
+            trough_free_mb: free_mb,
+            waste_pct,
+            survivor_pinned_blocks: trough_surv_pinned,
+            bindless_pinned_blocks: trough_bindless_pinned,
+            spare_empty_blocks: trough_empty,
+            reclaimed_blocks: reclaimed,
+        }
+    };
+
+    let r_64 = run_tex_sim("Baseline 64/64 MiB", 64 << 20, 64 << 20, 3, 1, false, false);
+    let r_32 = run_tex_sim("Wave 21B 32/16 MiB", 32 << 20, 16 << 20, 4, 2, false, false);
+    let r_16 = run_tex_sim("Wave 22  16/8  MiB", TEX_BLOCK, SMALL_TEX_BLOCK, 6, 4, false, false);
+    let r_seg = run_tex_sim("2-Class Only 16/8", TEX_BLOCK, SMALL_TEX_BLOCK, 6, 4, true, false);
+    let r_ideal = run_tex_sim("Ideal 2-Class+Bind", TEX_BLOCK, SMALL_TEX_BLOCK, 6, 4, true, true);
+
+    eprintln!("\n=== [SIM-1] 4-Chapter Streamed Texture Pool (N=4 chapters, 15% survivors, 57% bindless-held) ===");
+    for r in [&r_64, &r_32, &r_16, &r_seg, &r_ideal] {
+        eprintln!(
+            "  {:<20} | live={:6.0} MB | heap={:6.0} MB | stranded_free={:6.0} MB ({:4.1}%) | surv_blks={:3} bind_blks={:3} empty={:2} | reclaimed={:3}",
+            r.label, r.trough_live_mb, r.trough_heap_mb, r.trough_free_mb, r.waste_pct,
+            r.survivor_pinned_blocks, r.bindless_pinned_blocks, r.spare_empty_blocks, r.reclaimed_blocks
+        );
+    }
+
+    // Hard regression assertions: Wave 22 (16/8 MiB) must materially beat 64/64 MiB baseline,
+    // and Ideal (2-class + bindless release) proves the remaining bindless+survivor gap.
+    assert!(
+        r_16.trough_free_mb < r_64.trough_free_mb,
+        "16/8 MiB must reduce stranded texture free slack vs 64/64 MiB ({:.0} vs {:.0} MB)",
+        r_16.trough_free_mb, r_64.trough_free_mb
+    );
+    assert!(
+        r_ideal.trough_free_mb < r_16.trough_free_mb,
+        "2-class + bindless release must expose remaining pinning gap ({:.0} vs {:.0} MB)",
+        r_ideal.trough_free_mb, r_16.trough_free_mb
+    );
+
+    // Part 2: `Pool::Shared` PC-spill burst (`64 MiB` vs `16 MiB` SHARED_BLOCK).
+    let run_shared_sim = |block_sz: u64| -> (f64, f64) {
+        let mut p: Pool<()> = Pool::with_budget_and_block(BUFFERS_KEPT, &SPARES, block_sz);
+        let mut live = Vec::new();
+        let mut rng2 = 0xfeed_face_0002_u64;
+        let mut tick = 1_000u64;
+        // Spill 120 transient 4 MiB windows (480 MiB), keep 12 scattered survivors (48 MiB).
+        for i in 0..120usize {
+            let sz = if sim_next(&mut rng2).is_multiple_of(3) { 6 << 20 } else { 4 << 20 };
+            if let Some((piece, _, _)) = p.take(sz, 64 << 10, tick, || Some(())) {
+                live.push((piece, i % 10 == 0, sz));
+            }
+        }
+        let mut live_bytes = 0u64;
+        for (piece, keep, sz) in live {
+            if keep {
+                live_bytes += sz;
+            } else {
+                p.give(piece, tick);
+            }
+        }
+        for _ in 0..8 {
+            tick += 2_000;
+            p.reclaim_paced(tick, 1, true, 4, 5_000);
+        }
+        let heap_mb = ((p.blocks() as u64) * block_sz) as f64 / 1_048_576.0;
+        let live_mb = live_bytes as f64 / 1_048_576.0;
+        (live_mb, heap_mb)
+    };
+    let (s_live, s_64) = run_shared_sim(64 << 20);
+    let (_, s_16) = run_shared_sim(SHARED_BLOCK);
+    eprintln!(
+        "=== [SIM-2] Pool::Shared PC-Spill Burst (live={s_live:.0} MB): 64 MiB={s_64:.0} MB -> 16 MiB={s_16:.0} MB (saved {:.0} MB / {:.1}x) ===",
+        s_64 - s_16,
+        s_64 / s_16.max(1.0),
+    );
+    assert!(s_16 < s_64 * 0.65, "16 MiB SHARED_BLOCK must slash PC-spill L0 commit amplification");
+}
+
+/// Realistic 4-chapter long-play simulator for `BAR_HEAPS` (`64 MiB` vs `24 MiB` vs
+/// `12 MiB` + superseded-tail eviction + sparse-heap eviction bias vs 2-class
+/// lifetime-segregated ideal) AND 12 GB / 16 GB / 24 GB `VramZone` hysteresis.
+#[test]
+fn long_play_bar_heap_fragmentation_and_vram_zone_simulator() {
+    use std::collections::BTreeMap;
+
+    #[derive(Clone)]
+    struct SimBarBlock {
+        id: u64,
+        size: u64,
+        bump: u64,
+        free: Vec<(u64, u64)>,
+        cached: Vec<(u64, u64, u64)>, // (offset, len, cached_at_ms)
+        in_use: u64,
+        empty_since_ms: u64,
+    }
+
+    impl SimBarBlock {
+        fn new(id: u64, size: u64) -> Self {
+            Self { id, size, bump: 0, free: Vec::new(), cached: Vec::new(), in_use: 0, empty_since_ms: 0 }
+        }
+        fn free_bytes(&self) -> u64 {
+            self.size - self.in_use
+        }
+        fn alloc_cached(&mut self, len: u64) -> Option<u64> {
+            let pos = self.cached.iter().position(|&(_, l, _)| l == len)?;
+            let (off, _, _) = self.cached.swap_remove(pos);
+            self.in_use += len;
+            self.empty_since_ms = 0;
+            Some(off)
+        }
+        fn can_fit_direct(&self, len: u64) -> bool {
+            self.bump + len <= self.size || self.free.iter().any(|&(_, l)| l >= len)
+        }
+        fn can_fit_after_drain(&self, len: u64) -> bool {
+            if self.can_fit_direct(len) {
+                return true;
+            }
+            if self.cached.is_empty() || self.free_bytes() < len {
+                return false;
+            }
+            let mut spans: Vec<(u64, u64)> = Vec::with_capacity(self.free.len() + self.cached.len() + 1);
+            spans.extend_from_slice(&self.free);
+            for &(o, l, _) in &self.cached {
+                spans.push((o, l));
+            }
+            if self.bump < self.size {
+                spans.push((self.bump, self.size - self.bump));
+            }
+            spans.sort_unstable_by_key(|&(o, _)| o);
+            let (mut co, mut cl) = (0u64, 0u64);
+            for (o, l) in spans {
+                if cl > 0 && co + cl == o {
+                    cl += l;
+                } else {
+                    co = o;
+                    cl = l;
+                }
+                if cl >= len {
+                    return true;
+                }
+            }
+            false
+        }
+        fn free_range(&mut self, off: u64, len: u64) {
+            let pos = self.free.partition_point(|&(o, _)| o < off);
+            self.free.insert(pos, (off, len));
+            // Coalesce neighbours.
+            if pos + 1 < self.free.len() && self.free[pos].0 + self.free[pos].1 == self.free[pos + 1].0 {
+                self.free[pos].1 += self.free[pos + 1].1;
+                self.free.remove(pos + 1);
+            }
+            if pos > 0 && self.free[pos - 1].0 + self.free[pos - 1].1 == self.free[pos].0 {
+                self.free[pos - 1].1 += self.free[pos].1;
+                self.free.remove(pos);
+            }
+            while let Some(&(o, l)) = self.free.last()
+                && o + l == self.bump
+            {
+                self.bump = o;
+                self.free.pop();
+            }
+        }
+        fn drain_cached_into_free(&mut self) {
+            let drained = std::mem::take(&mut self.cached);
+            for (o, l, _) in drained {
+                self.free_range(o, l);
+            }
+        }
+        fn drain_idle_cached(&mut self, now_ms: u64, idle_ms: u64) {
+            let mut i = 0;
+            while i < self.cached.len() {
+                if now_ms.saturating_sub(self.cached[i].2) >= idle_ms {
+                    let (o, l, _) = self.cached.swap_remove(i);
+                    self.free_range(o, l);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        fn alloc_direct(&mut self, len: u64) -> Option<u64> {
+            if let Some((idx, _)) = self
+                .free
+                .iter()
+                .enumerate()
+                .filter(|&(_, &(_, l))| l >= len)
+                .min_by_key(|&(_, &(_, l))| l)
+            {
+                let (off, flen) = self.free[idx];
+                if flen == len {
+                    self.free.remove(idx);
+                } else {
+                    self.free[idx] = (off + len, flen - len);
+                }
+                self.in_use += len;
+                self.empty_since_ms = 0;
+                return Some(off);
+            }
+            if self.bump + len <= self.size {
+                let off = self.bump;
+                self.bump += len;
+                self.in_use += len;
+                self.empty_since_ms = 0;
+                return Some(off);
+            }
+            None
+        }
+        fn release(&mut self, off: u64, len: u64, now_ms: u64) {
+            self.in_use -= len;
+            self.cached.push((off, len, now_ms));
+            if self.in_use == 0 {
+                self.empty_since_ms = now_ms;
+            }
+        }
+    }
+
+    struct SimBarPool {
+        heap_bytes: u64,
+        next_id: u64,
+        blocks: Vec<SimBarBlock>,
+        reclaimed: usize,
+        live_audit: BTreeMap<(u64, u64), u64>, // (heap_id, offset) -> len
+    }
+
+    impl SimBarPool {
+        fn new(heap_bytes: u64) -> Self {
+            Self { heap_bytes, next_id: 1, blocks: Vec::new(), reclaimed: 0, live_audit: BTreeMap::new() }
+        }
+        fn alloc(&mut self, len: u64) -> (u64, u64) {
+            // Exact production priority from `shadow/bar_pool.rs`:
+            // 1. Exact cached_slots hit in fullest non-empty block.
+            if let Some((i, _)) = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.in_use > 0 && b.cached.iter().any(|&(_, l, _)| l == len))
+                .max_by_key(|(_, b)| b.in_use)
+            {
+                let off = self.blocks[i].alloc_cached(len).unwrap();
+                let id = self.blocks[i].id;
+                self.audit_insert(id, off, len);
+                return (id, off);
+            }
+            // 2. Direct fit in fullest non-empty block.
+            if let Some((i, _)) = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.in_use > 0 && b.can_fit_direct(len))
+                .max_by_key(|(_, b)| b.in_use)
+            {
+                let off = self.blocks[i].alloc_direct(len).unwrap();
+                let id = self.blocks[i].id;
+                self.audit_insert(id, off, len);
+                return (id, off);
+            }
+            // 3. Loop non-empty blocks sorted by in_use descending with `can_fit_after_drain`.
+            let mut order: Vec<usize> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.in_use > 0 && !b.cached.is_empty() && b.can_fit_after_drain(len))
+                .map(|(i, _)| i)
+                .collect();
+            order.sort_unstable_by_key(|&i| std::cmp::Reverse(self.blocks[i].in_use));
+            for i in order {
+                self.blocks[i].drain_cached_into_free();
+                if let Some(off) = self.blocks[i].alloc_direct(len) {
+                    let id = self.blocks[i].id;
+                    self.audit_insert(id, off, len);
+                    return (id, off);
+                }
+            }
+            // 4. Warm empty block (in_use == 0).
+            if let Some(i) = self.blocks.iter().position(|b| b.in_use == 0) {
+                self.blocks[i].drain_cached_into_free();
+                if let Some(off) = self.blocks[i].alloc_direct(len) {
+                    let id = self.blocks[i].id;
+                    self.audit_insert(id, off, len);
+                    return (id, off);
+                }
+            }
+            // 5. New heap block.
+            let id = self.next_id;
+            self.next_id += 1;
+            let mut blk = SimBarBlock::new(id, self.heap_bytes);
+            let off = blk.alloc_direct(len).unwrap();
+            self.blocks.push(blk);
+            self.audit_insert(id, off, len);
+            (id, off)
+        }
+        fn audit_insert(&mut self, id: u64, off: u64, len: u64) {
+            if let Some((&(prev_id, prev_off), &prev_len)) = self.live_audit.range(..(id, off)).next_back()
+                && prev_id == id
+            {
+                assert!(prev_off + prev_len <= off, "BAR heap overlap detected!");
+            }
+            if let Some((&(next_id, next_off), _)) = self.live_audit.range((id, off)..).next()
+                && next_id == id
+            {
+                assert!(off + len <= next_off, "BAR heap overlap detected!");
+            }
+            assert!(self.live_audit.insert((id, off), len).is_none(), "BAR duplicate live slot!");
+        }
+        fn free(&mut self, id: u64, off: u64, len: u64, now_ms: u64) {
+            assert!(self.live_audit.remove(&(id, off)).is_some(), "BAR double-free detected!");
+            let blk = self.blocks.iter_mut().find(|b| b.id == id).expect("heap block exists");
+            blk.release(off, len, now_ms);
+        }
+        fn trim(&mut self, now_ms: u64, byte_paced: bool) {
+            for b in &mut self.blocks {
+                b.drain_idle_cached(now_ms, 10_000);
+            }
+            // Match `trim_bar_heaps`: either fixed 1 block/sweep (`!dropped_one`,
+            // which drains only 6 MiB/s at 12 MiB blocks!) or byte-paced
+            // `64 MiB/sweep` (`>= 1` block/sweep, keeping drain rate constant at 32 MiB/s).
+            let max_drop = if byte_paced {
+                ((64u64 << 20) / self.heap_bytes).max(1) as usize
+            } else {
+                1usize
+            };
+            let mut kept_empty = 0usize;
+            let mut dropped = 0usize;
+            let mut i = 0;
+            while i < self.blocks.len() {
+                let b = &self.blocks[i];
+                if b.in_use == 0 {
+                    if kept_empty == 0 {
+                        kept_empty += 1;
+                        i += 1;
+                    } else if now_ms.saturating_sub(b.empty_since_ms) >= 10_000 && dropped < max_drop {
+                        self.blocks.swap_remove(i);
+                        dropped += 1;
+                        self.reclaimed += 1;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        fn totals(&self) -> (u64, u64, usize) {
+            let live: u64 = self.blocks.iter().map(|b| b.in_use).sum();
+            let heap: u64 = (self.blocks.len() as u64) * self.heap_bytes;
+            let empty_left = self.blocks.iter().filter(|b| b.in_use == 0).count();
+            (live, heap, empty_left)
+        }
+    }
+
+    // Build deterministic 4-chapter BAR loose-window workload (~4,200 MiB peak, 15% survivors).
+    #[derive(Clone, Copy)]
+    struct WinOp {
+        len: u64,
+        survivor: bool,
+        grows_tail: bool,
+    }
+    let mut rng = 0xba40_2026_0003_u64;
+    let mut chapters: Vec<Vec<WinOp>> = Vec::with_capacity(4);
+    for ch in 0..4u64 {
+        let mut ops = Vec::new();
+        let mut acc = 0u64;
+        let target: u64 = if ch == 0 { 3_400 << 20 } else { 3_800 << 20 };
+        while acc < target {
+            let p = (sim_next(&mut rng) % 100) as u32;
+            let (len, grows_tail) = if p < 45 {
+                (4 << 20, false)
+            } else if p < 80 {
+                (6 << 20, false)
+            } else {
+                // 256 KiB..3.75 MiB tail, half grow into 4 MiB in the same cell.
+                let steps = 1 + (sim_next(&mut rng) % 15);
+                (steps * (256 << 10), sim_next(&mut rng).is_multiple_of(2))
+            };
+            let survivor = (sim_next(&mut rng) % 100) < 15;
+            ops.push(WinOp { len, survivor, grows_tail });
+            acc += if grows_tail { 4 << 20 } else { len };
+        }
+        chapters.push(ops);
+    }
+
+    struct BarSimResult {
+        label: &'static str,
+        trough_live_mb: f64,
+        trough_heap_mb: f64,
+        waste_mb: f64,
+        waste_pct: f64,
+        reclaimed: usize,
+        empty_left: usize,
+    }
+
+    let run_bar_sim = |label: &'static str,
+                       heap_bytes: u64,
+                       evict_superseded_tails: bool,
+                       sparse_bias: bool,
+                       segregate_lifetimes: bool,
+                       byte_paced_trim: bool|
+     -> BarSimResult {
+        let mut main_pool = SimBarPool::new(heap_bytes);
+        let mut surv_pool = SimBarPool::new(heap_bytes);
+        // (is_surv_pool, heap_id, off, len, last_used_ms, is_survivor)
+        let mut live_wins: Vec<(bool, u64, u64, u64, u64, bool)> = Vec::new();
+        let mut tick = 10_000u64;
+
+        for (ch_idx, ch_ops) in chapters.iter().enumerate() {
+            for op in ch_ops {
+                let use_surv = segregate_lifetimes && op.survivor;
+                let pool = if use_surv { &mut surv_pool } else { &mut main_pool };
+                if op.grows_tail {
+                    let (id1, off1) = pool.alloc(op.len);
+                    let (id2, off2) = pool.alloc(4 << 20);
+                    if evict_superseded_tails {
+                        // Immediate/1s superseded-tail eviction (`#924`).
+                        pool.free(id1, off1, op.len, tick);
+                    } else {
+                        live_wins.push((use_surv, id1, off1, op.len, tick, false));
+                    }
+                    live_wins.push((use_surv, id2, off2, 4 << 20, tick, op.survivor));
+                } else {
+                    let (id, off) = pool.alloc(op.len);
+                    live_wins.push((use_surv, id, off, op.len, tick, op.survivor));
+                }
+            }
+
+            // Chapter transition: free non-survivor windows of previous chapters.
+            // With `sparse_bias`, idle windows in sparse heaps (in_use <= 4 MiB) also evict at 10s
+            // instead of lingering 60s.
+            tick += 12_000;
+            let sparse_ids: std::collections::HashSet<u64> = if sparse_bias {
+                main_pool
+                    .blocks
+                    .iter()
+                    .filter(|b| b.in_use > 0 && b.in_use <= (4 << 20))
+                    .map(|b| b.id)
+                    .collect()
+            } else {
+                Default::default()
+            };
+            let mut kept = Vec::with_capacity(live_wins.len());
+            for (use_surv, id, off, len, born, is_surv) in live_wins.drain(..) {
+                let age = tick.saturating_sub(born);
+                let evict_transient = !is_surv && (age >= 12_000 || (sparse_bias && sparse_ids.contains(&id)));
+                // Also allow old non-current-chapter survivors in sparse heaps to remain pinned (never evict live survivors!).
+                if evict_transient && ch_idx < 4 {
+                    if use_surv {
+                        surv_pool.free(id, off, len, tick);
+                    } else {
+                        main_pool.free(id, off, len, tick);
+                    }
+                } else {
+                    kept.push((use_surv, id, off, len, born, is_surv));
+                }
+            }
+            live_wins = kept;
+
+            // Simulate 120 seconds of 2s sweeps after chapter transition (60 sweeps)
+            // so steady-state fragmentation is cleanly separated from trim-rate throttling.
+            for _ in 0..60 {
+                tick += 2_000;
+                main_pool.trim(tick, byte_paced_trim);
+                surv_pool.trim(tick, byte_paced_trim);
+            }
+        }
+
+        let (l1, h1, e1) = main_pool.totals();
+        let (l2, h2, e2) = surv_pool.totals();
+        let live_mb = (l1 + l2) as f64 / 1_048_576.0;
+        let heap_mb = (h1 + h2) as f64 / 1_048_576.0;
+        let waste_mb = (heap_mb - live_mb).max(0.0);
+        let waste_pct = if heap_mb > 0.0 { 100.0 * waste_mb / heap_mb } else { 0.0 };
+        BarSimResult {
+            label,
+            trough_live_mb: live_mb,
+            trough_heap_mb: heap_mb,
+            waste_mb,
+            waste_pct,
+            reclaimed: main_pool.reclaimed + surv_pool.reclaimed,
+            empty_left: e1 + e2,
+        }
+    };
+
+    let b_64 = run_bar_sim("Baseline 64 MiB (1/swp)", 64 << 20, false, false, false, false);
+    let b_24 = run_bar_sim("Wave 21B 24 MiB (1/swp)", 24 << 20, false, false, false, false);
+    let b_12_1 = run_bar_sim("Wave 22  12 MiB (1/swp)", 12 << 20, true, true, false, false);
+    let b_12_bp = run_bar_sim("Wave 22  12 MiB (64M/sw)", 12 << 20, true, true, false, true);
+    let b_seg = run_bar_sim("Ideal 2-Class 12M (64M)", 12 << 20, true, true, true, true);
+
+    eprintln!("\n=== [SIM-3] 4-Chapter BAR_HEAPS Loose-Window Pool (15% survivors, 4/6 MiB + growing tails) ===");
+    for r in [&b_64, &b_24, &b_12_1, &b_12_bp, &b_seg] {
+        eprintln!(
+            "  {:<25} | live={:6.0} MB | heap={:6.0} MB | waste={:6.0} MB ({:4.1}%) | reclaimed={:4} | empty_left={:3}",
+            r.label, r.trough_live_mb, r.trough_heap_mb, r.waste_mb, r.waste_pct, r.reclaimed, r.empty_left
+        );
+    }
+
+    assert!(
+        b_12_bp.waste_pct < b_64.waste_pct,
+        "12 MiB BAR_HEAPS + byte-paced trim must cut waste% vs 64 MiB ({:.1}% vs {:.1}%)",
+        b_12_bp.waste_pct, b_64.waste_pct
+    );
+    assert!(
+        b_12_bp.waste_pct < b_24.waste_pct,
+        "12 MiB BAR_HEAPS + byte-paced trim must cut waste% vs 24 MiB ({:.1}% vs {:.1}%)",
+        b_12_bp.waste_pct, b_24.waste_pct
+    );
+    assert!(
+        b_seg.waste_pct < b_12_bp.waste_pct,
+        "2-class lifetime segregation proves remaining survivor-pinning gap ({:.1}% vs {:.1}%)",
+        b_seg.waste_pct, b_12_bp.waste_pct
+    );
+
+    // Part 4: 12 GB / 16 GB / 24 GB `VramZone` Hysteresis & Stability Simulation
+    // under +/- 256 MiB jitter and a -2 GiB external WDDM desktop budget dip.
+    eprintln!("\n=== [SIM-4] 12/16/24 GB VramZone Hysteresis & Zero-Thrash Check ===");
+    for (name, budget_gib, steady_used_gib) in [
+        ("12 GB GPU (11.2 GiB)", 11_468u64 << 20, 9_800u64 << 20),
+        ("16 GB GPU (14.8 GiB)", 15_155u64 << 20, 13_400u64 << 20),
+        ("24 GB GPU (22.5 GiB)", 23_040u64 << 20, 17_800u64 << 20),
+    ] {
+        let mut zone = crate::host::VramZone::Green;
+        let mut transitions = 0usize;
+        // Oscillate +/- 256 MiB around steady_used_gib for 40 ticks -> must NOT flip-flop!
+        for step in 0..40u64 {
+            let delta = if step % 2 == 0 { 256u64 << 20 } else { 0 };
+            let next = crate::host::vram_zone_step(zone, budget_gib, steady_used_gib + delta);
+            if next != zone {
+                transitions += 1;
+                zone = next;
+            }
+        }
+        assert!(
+            transitions <= 1,
+            "{name} thrashing under +/-256 MiB jitter: {transitions} transitions"
+        );
+        // Simulate a -2 GiB external WDDM dip (e.g. Chrome video decode).
+        let dipped = crate::host::vram_zone_step(zone, budget_gib - (2 << 30), steady_used_gib);
+        eprintln!(
+            "  {:<22} | steady_zone={:?} (jitter_flips={}) | after -2 GiB dip -> {:?}",
+            name, zone, transitions, dipped
+        );
+        // On 24 GB GPU at 17.8 GiB used, even after a -2 GiB dip (20.5 GiB budget),
+        // 2.7 GiB remains free -> must stay Green and NEVER trigger the 90% PC-spill cliff!
+        if budget_gib >= (22 << 30) {
+            assert_eq!(dipped, crate::host::VramZone::Green);
+        }
+    }
 }

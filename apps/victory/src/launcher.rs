@@ -3166,8 +3166,8 @@ fn build_controls(st: &mut LauncherState) {
     ));
     p0.push(mk(
         "BUTTON",
-        "跳过开场动画 (-skipToIIS / VICTORY_SKIP_BINK=1)",
-        "Skip Intro Movies (-skipToIIS / VICTORY_SKIP_BINK=1)",
+        "跳过开场动画 (-skipToIIS)",
+        "Skip Intro Movies (-skipToIIS)",
         BS_AUTOCHECKBOX | wm::WS_TABSTOP,
         0,
         44,

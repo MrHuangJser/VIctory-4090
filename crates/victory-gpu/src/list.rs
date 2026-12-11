@@ -1425,6 +1425,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 sc.seen_bufs.clear();
                 for b in barriers {
                     if let Some(hb) = host_barrier(list, b) {
+                        if hb.kind == 0 && sc.host.iter().any(|prev| prev.kind == 0 && prev.first == hb.first) {
+                            submit(&sc.host);
+                            sc.host.clear();
+                        }
                         sc.host.push(hb);
                     }
                 }
@@ -1463,12 +1467,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     let visited = crate::shadow::for_each_overlapping_capped(data as u64, size, 32, |shadow| {
                         let raw = shadow.buffer.as_raw().cast_const().cast();
                         if enhanced {
-                            let merged = sc.seen_bufs.iter().rev().find_map(|&(r, bidx)| {
-                                if r != raw {
-                                    return None;
-                                }
-                                let dst = &sc.buffers[bidx];
-                                let bits = try_merge_buffer_barrier_bits(
+                            if let Some(&(_, bidx)) = sc.seen_bufs.iter().rev().find(|&&(r, _)| r == raw) {
+                                let dst = &mut sc.buffers[bidx];
+                                let (msb, msa, mab, maa) = merge_or_widen_buffer_barrier_bits(
                                     (
                                         dst.SyncBefore.0 as u32,
                                         dst.SyncAfter.0 as u32,
@@ -1476,11 +1477,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                                         dst.AccessAfter.0 as u32,
                                     ),
                                     (sb, sa, ab, aa),
-                                )?;
-                                Some((bidx, bits))
-                            });
-                            if let Some((bidx, (msb, msa, mab, maa))) = merged {
-                                let dst = &mut sc.buffers[bidx];
+                                    list.is_compute,
+                                );
                                 dst.SyncBefore = D3D12_BARRIER_SYNC(msb as i32);
                                 dst.SyncAfter = D3D12_BARRIER_SYNC(msa as i32);
                                 dst.AccessBefore = D3D12_BARRIER_ACCESS(mab as i32);
@@ -2243,7 +2241,7 @@ extern "system" fn copy_texture_region(
             (unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() }[7] >> 16).max(1)
         });
         for (twin, twin_levels) in crate::resource::placed_twins(dst.resource) {
-            // The same level and layer in the twin, which may have fewer levels.
+            // The same level and layer in the twin, which may have fewer levels or slices.
             let sub = dst.footprint.offset as u32;
             let (level, layer) = (sub % dst_levels, sub / dst_levels);
             if level >= twin_levels.max(1) {
@@ -2255,13 +2253,52 @@ extern "system" fn copy_texture_region(
                 crate::resource::want_level(twin, 0);
             }
             let Some(other) = crate::resource::host_resource(twin) else { continue };
+            // Validate subresource index and destination coordinates against
+            // `other.GetDesc()` so an out-of-bounds twin copy can never poison
+            // `ID3D12GraphicsCommandList::Close()` with `E_INVALIDARG`.
+            // SAFETY: `other` is a live `ID3D12Resource`.
+            let tdesc = unsafe { other.GetDesc() };
+            let twin_mips = u32::from(tdesc.MipLevels).max(1).min(twin_levels.max(1));
+            let is_3d = tdesc.Dimension
+                == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            let twin_slices = if is_3d {
+                1u32
+            } else {
+                u32::from(tdesc.DepthOrArraySize).max(1)
+            };
+            if level >= twin_mips || layer >= twin_slices {
+                continue;
+            }
+            let mip_w = ((tdesc.Width as u32).checked_shr(level).unwrap_or(1)).max(1);
+            let mip_h = (tdesc.Height.checked_shr(level).unwrap_or(1)).max(1);
+            let mip_d = if is_3d {
+                (u32::from(tdesc.DepthOrArraySize).checked_shr(level).unwrap_or(1)).max(1)
+            } else {
+                1u32
+            };
+            if x >= mip_w || y >= mip_h || z >= mip_d {
+                continue;
+            }
+            if let Some(b_ptr) = host_box {
+                // SAFETY: `host_box` is a valid non-null `D3D12_BOX` pointer from `source_box`.
+                let b = unsafe { *b_ptr };
+                let bw = b.right.saturating_sub(b.left);
+                let bh = b.bottom.saturating_sub(b.top);
+                let bd = b.back.saturating_sub(b.front);
+                if x.saturating_add(bw) > mip_w
+                    || y.saturating_add(bh) > mip_h
+                    || z.saturating_add(bd) > mip_d
+                {
+                    continue;
+                }
+            }
             crate::texture::host_written(twin);
             crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
             let mut location = dst;
             location.resource = other.as_raw().cast_const().cast();
-            location.footprint.offset = u64::from(level + layer * twin_levels.max(1));
-            // SAFETY: as above; the twin is laid out as the destination.
+            location.footprint.offset = u64::from(level + layer * twin_mips);
+            // SAFETY: validated subresource index and destination bounds against `other.GetDesc()`.
             unsafe {
                 list.list.CopyTextureRegion(
                     (&raw const location).cast(),
@@ -3932,14 +3969,10 @@ fn safe_sync(bits: u32) -> u32 {
 /// while remaining unconditionally valid with both `COMMON` and `NO_ACCESS`.
 fn sanitize_sync_for_access(sync: u32, access: u32) -> u32 {
     const NO_ACCESS: u32 = 0x8000_0000;
-    const SYNC_CLEAR_UAV: u32 = 0x8000;
     if (sync & 1) != 0 {
         return 1;
     }
-    if access == 0 && (sync & SYNC_FORBID_COMMON) != 0 {
-        return 1;
-    }
-    if access == NO_ACCESS && (sync & SYNC_CLEAR_UAV) != 0 {
+    if (access == 0 || access == NO_ACCESS) && (sync & SYNC_FORBID_COMMON) != 0 {
         return 1;
     }
     sync
@@ -4016,12 +4049,48 @@ fn sanitize_barrier_sync_access(
     raw_aa: u32,
     is_buffer: bool,
 ) -> (u32, u32, u32, u32) {
-    let sb0 = safe_sync(raw_sb);
-    let sa0 = safe_sync(raw_sa);
+    // Texture-only sync stages (`DEPTH_STENCIL`, `RENDER_TARGET`, `RESOLVE`)
+    // are illegal on `D3D12_BUFFER_BARRIER` even with `COMMON`/`NO_ACCESS`.
+    const TEX_ONLY_SYNC: u32 = 0x20 | 0x40 | 0x400;
+    let strip_buf_sync = |s: u32| -> u32 {
+        if !is_buffer || s == 0 || (s & 1) != 0 {
+            return s;
+        }
+        let out = s & !TEX_ONLY_SYNC;
+        if out == 0 { 1 } else { out }
+    };
+    let sb0 = strip_buf_sync(safe_sync(raw_sb));
+    let sa0 = strip_buf_sync(safe_sync(raw_sa));
     let (ab, aa) = safe_access_pair(raw_ab, raw_aa, sb0, sa0, is_buffer);
     let sb = sanitize_sync_for_access(sb0, ab);
     let sa = sanitize_sync_for_access(sa0, aa);
     (sb, sa, ab, aa)
+}
+
+/// Merges two `D3D12_BUFFER_BARRIER` tuples for the same `ID3D12Resource` in
+/// the same `D3D12_BARRIER_GROUP`, widening to `(merged_sb, merged_sa, COMMON, COMMON)`
+/// whenever exact access merging would combine incompatible write bits — ensuring
+/// no duplicate `pResource` ever appears in one `D3D12_BARRIER_GROUP`.
+#[cfg(windows)]
+fn merge_or_widen_buffer_barrier_bits(
+    a: (u32, u32, u32, u32),
+    b: (u32, u32, u32, u32),
+    is_compute: bool,
+) -> (u32, u32, u32, u32) {
+    if let Some(merged) = try_merge_buffer_barrier_bits(a, b) {
+        return merged;
+    }
+    let merge_sync = |x: u32, y: u32| -> u32 {
+        let u = x | y;
+        if u == 0 || (u & 1) != 0 { 1 } else { u }
+    };
+    let sb = sanitize_sync_for_access(merge_sync(a.0, b.0), 0);
+    let sa = sanitize_sync_for_access(merge_sync(a.1, b.1), 0);
+    if is_compute {
+        clamp_compute_sync_access(sb, sa, 0, 0)
+    } else {
+        (sb, sa, 0, 0)
+    }
 }
 
 /// Returns the `D3D12_BARRIER_ACCESS` bits valid with a single `D3D12_BARRIER_SYNC`
@@ -4992,12 +5061,14 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                         crate::shadow::for_each_overlapping_capped(data as u64, size, 32, |shadow| {
                             let raw = shadow.buffer.as_raw().cast_const().cast();
                             if enhanced {
-                                let merged = seen_bufs.iter().rev().find_map(|&(r, bidx)| {
-                                    if r != raw {
-                                        return None;
+                                if let Some(&(_, bidx)) = seen_bufs.iter().rev().find(|&&(r, _)| r == raw) {
+                                    if bidx < buf_start {
+                                        // SAFETY: non-owning copy of `D3D12_BUFFER_BARRIER` whose `pResource`
+                                        // is `ManuallyDrop`; restored if this item overflows to global.
+                                        buf_undo.push((bidx, unsafe { std::ptr::read(&buffers[bidx]) }));
                                     }
-                                    let dst = &buffers[bidx];
-                                    let bits = try_merge_buffer_barrier_bits(
+                                    let dst = &mut buffers[bidx];
+                                    let (msb, msa, mab, maa) = merge_or_widen_buffer_barrier_bits(
                                         (
                                             dst.SyncBefore.0 as u32,
                                             dst.SyncAfter.0 as u32,
@@ -5005,16 +5076,8 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                                             dst.AccessAfter.0 as u32,
                                         ),
                                         (sb_u, sa_u, ab, aa),
-                                    )?;
-                                    Some((bidx, bits))
-                                });
-                                if let Some((bidx, (msb, msa, mab, maa))) = merged {
-                                    if bidx < buf_start {
-                                        // SAFETY: non-owning copy of `D3D12_BUFFER_BARRIER` whose `pResource`
-                                        // is `ManuallyDrop`; restored if this item overflows to global.
-                                        buf_undo.push((bidx, unsafe { std::ptr::read(&buffers[bidx]) }));
-                                    }
-                                    let dst = &mut buffers[bidx];
+                                        is_compute,
+                                    );
                                     dst.SyncBefore = D3D12_BARRIER_SYNC(msb as i32);
                                     dst.SyncAfter = D3D12_BARRIER_SYNC(msa as i32);
                                     dst.AccessBefore = D3D12_BARRIER_ACCESS(mab as i32);

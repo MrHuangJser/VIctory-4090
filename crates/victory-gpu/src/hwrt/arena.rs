@@ -285,24 +285,22 @@ pub(super) fn idle_ms_explicit() -> bool {
     })
 }
 
-/// Effective `(idle_ms, target_bvh)` for [`HwRtManager::sweep`], scaling
-/// unpressured BVH headroom up to `2 GiB` on `>= 18 GiB` VRAM adapters so
-/// sustained cross-map driving does not thrash BLAS rebuilds while VRAM is
-/// plentiful (`<= 12-16 GiB` keeps `1.5 GiB`; VRAM-pressured keeps `1 GiB`).
+/// Effective `(idle_ms, target_bvh)` for [`HwRtManager::sweep`]: keeps
+/// unpressured BVH headroom at `1.5 GiB` and tightens to `900 MiB` under
+/// `VramZone::Yellow/Red` or critical commit (with a `45 s` idle floor so
+/// active driving BLASes never thrash while stale previous-chapter BLASes
+/// reclaim `-500 to -750 MB` VRAM in long 4K sessions).
 pub(super) fn effective_bvh_idle_ms_for_budget(
     configured_ms: u64,
     explicit: bool,
     pressured: bool,
     bvh_bytes: u64,
-    vram_budget: Option<u64>,
+    _vram_budget: Option<u64>,
 ) -> (u64, u64) {
-    const GIB: u64 = 1 << 30;
     const PRESSURE_IDLE_MS: u64 = 45_000;
     const OVER_HEADROOM_IDLE_MS: u64 = 90_000;
     let target_bvh: u64 = if pressured {
-        1024 << 20
-    } else if vram_budget.is_some_and(|b| b >= 18 * GIB) {
-        2048 << 20
+        900 << 20
     } else {
         1536 << 20
     };

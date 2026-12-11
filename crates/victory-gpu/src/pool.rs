@@ -25,14 +25,18 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Bytes of a staging/upload/shared block; pieces of more than half of one are not pooled.
+/// Bytes of a staging/upload block; pieces of more than half of one are not pooled.
 const BLOCK: u64 = 64 << 20;
-/// Bytes of a standard streamed-texture block (`Wave 21B-1`: 32 MiB pools all
-/// textures `<= 16 MiB` while reclaiming empty blocks 2× finer than `64 MiB`).
-const TEX_BLOCK: u64 = 32 << 20;
-/// Bytes of a small (4 KiB-aligned) streamed-texture block (`Wave 21B-1`:
-/// 16 MiB reclaims empty small-texture blocks 4× finer than `64 MiB`).
-const SMALL_TEX_BLOCK: u64 = 16 << 20;
+/// Bytes of a `SHARED` L0 CPU-buffer pool block (`16 MiB` fits `4 × BUFFER_MOST`
+/// (`4 MiB`) while cutting L0 system-RAM commit amplification 4× vs `64 MiB` on
+/// PC spill).
+const SHARED_BLOCK: u64 = 16 << 20;
+/// Bytes of a standard streamed-texture block (`16 MiB` pools all textures
+/// `<= 8 MiB` while reclaiming empty blocks 4× finer than `64 MiB`).
+const TEX_BLOCK: u64 = 16 << 20;
+/// Bytes of a small (4 KiB-aligned) streamed-texture block (`8 MiB` reclaims
+/// empty small-texture blocks 8× finer than `64 MiB`).
+const SMALL_TEX_BLOCK: u64 = 8 << 20;
 /// Device-local UAV buffer pool block size (16 MiB) and max pooled item size (4 MiB).
 const BUF_BLOCK: u64 = 16 << 20;
 const BUF_MAX_ITEM: u64 = 4 << 20;
@@ -42,12 +46,12 @@ const BUF_SPARE_KEPT: usize = 1;
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
 const SPARE_KEPT: usize = 64;
-/// Default Green-zone cap on empty 32 MiB blocks kept in `TEXTURES` (128 MiB)
-/// when `VICTORY_SPARE_BLOCKS` is unset (`Wave 21B-1`).
-const TEXTURE_SPARE_CAP: usize = 4;
-/// Default Green-zone cap on empty 16 MiB blocks kept in `SMALL` (32 MiB)
-/// when `VICTORY_SPARE_BLOCKS` is unset (`Wave 21B-1`).
-const SMALL_SPARE_CAP: usize = 2;
+/// Default Green-zone cap on empty 16 MiB blocks kept in `TEXTURES` (96 MiB)
+/// when `VICTORY_SPARE_BLOCKS` is unset.
+const TEXTURE_SPARE_CAP: usize = 6;
+/// Default Green-zone cap on empty 8 MiB blocks kept in `SMALL` (32 MiB)
+/// when `VICTORY_SPARE_BLOCKS` is unset.
+const SMALL_SPARE_CAP: usize = 4;
 /// The same of blocks of staging buffers, which are the PC's memory. Keep
 /// this cache to 128 MiB of host RAM while idle;
 /// host-memory pressure reduces it further to one block or none.
@@ -685,7 +689,7 @@ impl<B: Clone> Pool<B> {
     fn fullness(&self) -> [u64; 4] {
         let mut n = [0u64; 4];
         for block in self.blocks.iter().flatten() {
-            n[((block.held * 4 / BLOCK) as usize).min(3)] += 1;
+            n[((block.held * 4 / self.block_size) as usize).min(3)] += 1;
         }
         n
     }
@@ -740,7 +744,8 @@ fn pool_for(alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, b
 }
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES));
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
-static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
+static SHARED: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::with_budget_and_block(BUFFERS_KEPT, &BUFFER_SPARES, SHARED_BLOCK));
 /// 16 MiB device-local buffer heaps for internal UAV scratch / hash / budget buffers.
 static LOCAL_UAVS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget_and_block(BUF_SPARE_KEPT, &LOCAL_UAV_SPARES, BUF_BLOCK));
 
@@ -964,7 +969,8 @@ pub(crate) fn report_texture_owners() {
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 2] {
     [
-        (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * (BLOCK >> 20),
+        (lock(&TEXTURES).blocks() as u64 * (TEX_BLOCK >> 20))
+            + (lock(&SMALL).blocks() as u64 * (SMALL_TEX_BLOCK >> 20)),
         lock(&STAGING).blocks() as u64 * (BLOCK >> 20),
     ]
 }
@@ -1811,7 +1817,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             },
         };
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: if kind == CpuBuffer::Shared { SHARED_BLOCK } else { BLOCK },
             Properties: properties,
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),

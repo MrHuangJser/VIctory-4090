@@ -431,7 +431,9 @@ impl LauncherConfig {
     /// Command-line arguments forwarded to the title executable (after `--`).
     ///
     /// When `skip_intro` is enabled, passes `-skipToIIS` so the title skips
-    /// startup logo/intro sequences (paired with `VICTORY_SKIP_BINK=1`).
+    /// startup logo/intro sequences without stubbing in-game Bink cutscenes or
+    /// phone videos (which `VICTORY_SKIP_BINK=1` leaves with uninitialized YUV
+    /// planes).
     pub fn title_args(&self) -> Vec<String> {
         if self.skip_intro {
             vec!["-skipToIIS".to_owned()]
@@ -556,9 +558,6 @@ impl LauncherConfig {
         }
         if self.fullscreen {
             set("VICTORY_FULLSCREEN", "1");
-        }
-        if self.skip_intro {
-            set("VICTORY_SKIP_BINK", "1");
         }
         let mut owned = Vec::new();
         if self.ultimate_edition {

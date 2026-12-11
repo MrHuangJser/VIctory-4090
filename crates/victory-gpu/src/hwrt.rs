@@ -2390,7 +2390,7 @@ impl HwRtManager {
                             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
                             SYNC_AS_READ,
                             D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                            ACCESS_AS_RW,
+                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
                         ));
                     }
                 }
@@ -2557,19 +2557,16 @@ impl HwRtManager {
                                 buf,
                                 shading | D3D12_BARRIER_SYNC_COPY,
                                 D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                                    | D3D12_BARRIER_ACCESS_COPY_DEST,
+                                D3D12_BARRIER_ACCESS_COMMON,
                                 D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
                             ));
                         }
                         for buf in &as_bufs {
                             barriers.push(buf_barrier(
                                 buf,
-                                D3D12_BARRIER_SYNC_RAYTRACING
-                                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
-                                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                                SYNC_AS_READ,
                                 D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                                ACCESS_AS_RW,
+                                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
                                 ACCESS_AS_RW,
                             ));
                         }
@@ -3787,7 +3784,7 @@ impl HwRtManager {
                             &dest_as.buffer,
                             SYNC_AS_READ,
                             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                            ACCESS_AS_RW,
+                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
                             D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
                         );
                         if let (Some((seen, _)), Some(rb)) = (&target, &sample_rb) {
@@ -3892,7 +3889,7 @@ impl HwRtManager {
                             &dest_as.buffer,
                             SYNC_AS_READ,
                             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                            ACCESS_AS_RW,
+                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
                             D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
                         );
                         emit_buffer_barriers(list7, &[sync_tlas]);
@@ -3949,7 +3946,7 @@ impl HwRtManager {
                         D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
                         SYNC_AS_READ,
                         D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                        ACCESS_AS_RW,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
                     );
                     let scratch_done = buf_barrier(
                         &scratch,
@@ -4496,7 +4493,7 @@ impl HwRtManager {
                             D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
                             SYNC_AS_READ,
                             D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                            ACCESS_AS_RW,
+                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
                         )
                     })
                     .collect();
@@ -4606,7 +4603,7 @@ impl HwRtManager {
                                             D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
                                             SYNC_AS_READ,
                                             D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                                            ACCESS_AS_RW,
+                                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
                                         );
                                         emit_buffer_barriers(&list7, &[barrier]);
                                     }

@@ -3571,6 +3571,32 @@ Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-vis
 - **Visual QA (2/2 consecutive runs: `5664` + `21744` = `2,791` unique frames, `8` scene cuts beating `30432`'s `9`)**: **`0` confirmed defects**.
 - **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `cargo test --locked -p victory-gpu --lib -- --test-threads=1` (`1,091/1,091` passed), `cargo xtask policy --staged` pass.
 
+---
+
+## 2026-12-12 (Wave 22 P0): Cutscene/Phone Bink Fix, `0x80070057` Barrier/Bounds Hardening, Long-Play Memory/VRAM Fix, & Long-Play Fragmentation Simulator
+
+### 1. Root Causes & Fixes Landed
+- **Track 1 (Garbled Cutscenes & Phone Screen Fix — `crates/victory-core/src/launcher_config.rs`, `apps/victory/src/launcher.rs`)**:
+  - Forensic log triage proved `VICTORY_SKIP_BINK=1` (`mode=NotLooping`) skipped in-game `2560x1440` cutscenes and `720x1280` portrait phone videos without initializing GPU YUV/alpha texture planes (and left the skipped `3840x2160` intro open, spinning `movie plane gate` `16.4M` times).
+  - Removed `VICTORY_SKIP_BINK=1` from `skip_intro`, keeping ONLY `-skipToIIS` in `title_args()` (`Bink skip=false`, `1 closed, 0 still open` verified live).
+- **Track 2 (`0x80070057` `Close()` Crash Hardening — `hwrt.rs`, `list.rs`, `host/list_ops.rs`, `indirect.rs`, `indirect/batch.rs`, `host/place.rs`, `host/check.rs`)**:
+  - Fixed 5 unfixed illegal multi-write `D3D12_BUFFER_BARRIER`s (`D3D12_BARRIER_ACCESS_COMMON`) and all 6 `hwrt.rs` `ACCESS_AS_RW`/`SYNC_AS_READ` mismatches (`26/26` `hwrt::` tests incl. 4 live RTX 4090 DXR 1.1 hardware tests pass).
+  - Hardened `list.rs` Enhanced Barrier sanitizer (strip texture-only sync bits when `is_buffer == true`, promote `CLEAR_UAV | COPY_AS` on `COMMON`/`NO_ACCESS`), widened incompatible duplicate `Shadow` barriers in-place (`merge_or_widen_buffer_barrier_bits`), flushed `sc.host` before duplicate `TRANSITION`, bounds-checked `CopyTextureRegion` `placed_twins` `layer < twin_slices`, and added zero-cost cold `Close()` crash diagnostics in `host/list_ops.rs`.
+- **Track 3 (10-Min Long-Play VRAM/RAM Fragmentation & PC-Spill Fix — `shadow.rs`, `shadow/bar_pool.rs`, `pool.rs`, `hwrt/arena.rs`)**:
+  - Shrunk `BAR_HEAP_BYTES` `24 -> 12 MiB` (`LCM(4, 6 MiB)` = `0%` slack, `BAR_SPARE_HEAPS_MAX = 4`), added byte-paced Green-zone `BAR_TRIM_BYTES_PER_SWEEP = 64 MiB` (fixing the 5.3× drain-rate bug caught by the simulator, recovering `-996 MB` stuck empty heaps!), added 4-frame + `!written` + `superseded` safe shorter-tail reclamation via `recycle_loose_windows`, and added sparse BAR heap (`<= 4 MiB` in-use) eviction bias.
+  - Shrunk `SHARED_BLOCK = 16 MiB` (4× less L0 Commit amplification on PC spill), `TEXTURES = 16 MiB` (`cap 6`), `SMALL = 8 MiB` (`cap 4`), tightened PC-spilled loose window sweep (`5s` / `512 MiB` when `shared > 2 GiB`), and tightened pressured `HWRT` `target_bvh` to `900 MiB` (`>= 45s` idle floor, `remap_missed = 0`).
+- **Long-Play Memory/VRAM Simulator (`crates/victory-gpu/tests/unit/pool.rs`)**:
+  - Added `< 1s` deterministic multi-chapter simulator (`long_play_streamed_texture_and_shared_pool_simulator` + `long_play_bar_heap_fragmentation_and_vram_zone_simulator`) modeling `15%` survivors, `57%` bindless pinning, growing tails, `12/16/24 GB` `VramZone` hysteresis, and zero-overlap safety audits. Quantified next Wave 23 gap: 2-class lifetime segregation on `BAR_HEAPS` unlocks another **`-1,740 MB`** (`47.5% -> 9.7%` waste).
+
+### 2. Clean-GPU Verification vs Official Baseline `PID 30432` & 2/2 Zero-Flicker Sign-Off
+- **Wave 22 P0 Run 2 (`PID 28780`, clean `1%` pre-flight GPU) vs Official Baseline `PID 30432` (`W18-2b`)**:
+  - **Pipeline**: `CARDMETER title = 17.77 vs 18.46 ms` (**`-0.69 ms`**), `gpu_busy = 18.84 vs 19.58 ms` (**`-0.74 ms`**), `cpu_submit = 19.33 vs 19.96 ms` (**`-0.63 ms`**), `refreshes = 7.91 vs 8.50 ms` (**`-0.59 ms`**), `ask_watch = 4.29 vs 4.56 ms` (**`-0.27 ms`**).
+  - **Pacing & Sprint**: `ALL BEACH 1% Low = 16.03 vs 15.10 FPS` (**`+0.93`**), `MaxMs = 69.75 vs 84.50 ms` (**`-14.75 ms`**), `Sprint = 37.74 Avg / 39.69 p50 / 22.08 1% Low` (**`+1.36` Avg / `+0.93` 1%L**).
+  - **Memory & VRAM**: `Peak Local VRAM = 17.06–17.13 GB` (`-0.74 GB` vs `30432`, `no_room = 0`), `Peak Commit = 28.07–28.21 GB` (`3.88–4.02 GB` margin), `PSO resident = 3,464` (`-48%` vs `6,639`), `Bink skip=false`, `0` errors, `remap_missed = 0`.
+- **Visual QA (2/2 consecutive runs: `4420` + `28780` = `2,490` unique frames, `0` stutter-cuts across 360° orbit + sprint)**: **`0` confirmed defects**.
+- **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `victory-core` (`34/34`), `victory-gpu` (`1,096/1,096`), `cargo xtask policy --staged` pass.
+
+
 
 
 

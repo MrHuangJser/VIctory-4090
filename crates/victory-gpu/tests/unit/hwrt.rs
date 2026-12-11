@@ -2317,19 +2317,19 @@ fn effective_bvh_idle_ms_scales_under_pressure_and_respects_explicit_override() 
     assert_eq!(effective_bvh_idle_ms(300_000, false, false, 1536 * MIB), (300_000, 1536 * MIB));
     // Unpressured over 1.5 GiB: steps down to 90 s.
     assert_eq!(effective_bvh_idle_ms(300_000, false, false, 1600 * MIB), (90_000, 1536 * MIB));
-    // Pressured below 1 GiB: still keeps 300 s.
-    assert_eq!(effective_bvh_idle_ms(300_000, false, true, 1024 * MIB), (300_000, 1024 * MIB));
-    // Pressured over 1 GiB: steps down to 45 s so streamed-out BLASes reclaim before OOM.
-    assert_eq!(effective_bvh_idle_ms(300_000, false, true, 1100 * MIB), (45_000, 1024 * MIB));
+    // Pressured below 900 MiB: still keeps 300 s.
+    assert_eq!(effective_bvh_idle_ms(300_000, false, true, 900 * MIB), (300_000, 900 * MIB));
+    // Pressured over 900 MiB: steps down to 45 s so stale chapter BLASes reclaim before OOM.
+    assert_eq!(effective_bvh_idle_ms(300_000, false, true, 950 * MIB), (45_000, 900 * MIB));
     // Explicit override (including 0 = never) is always honoured verbatim.
-    assert_eq!(effective_bvh_idle_ms(0, true, true, 3000 * MIB), (0, 1024 * MIB));
-    assert_eq!(effective_bvh_idle_ms(180_000, true, true, 3000 * MIB), (180_000, 1024 * MIB));
+    assert_eq!(effective_bvh_idle_ms(0, true, true, 3000 * MIB), (0, 900 * MIB));
+    assert_eq!(effective_bvh_idle_ms(180_000, true, true, 3000 * MIB), (180_000, 900 * MIB));
     assert_eq!(effective_bvh_idle_ms(15_000, true, false, 500 * MIB), (15_000, 1536 * MIB));
-    // Large VRAM adapters (>= 18 GiB, e.g. 24 GiB cards) expand unpressured BVH headroom to 2 GiB.
+    // Large VRAM adapters (>= 18 GiB) also cap unpressured headroom at 1.5 GiB and pressured at 900 MiB.
     const GIB: u64 = 1 << 30;
-    assert_eq!(effective_bvh_idle_ms_for_budget(300_000, false, false, 1800 * MIB, Some(21 * GIB)), (300_000, 2048 * MIB));
-    assert_eq!(effective_bvh_idle_ms_for_budget(300_000, false, false, 2100 * MIB, Some(21 * GIB)), (90_000, 2048 * MIB));
-    assert_eq!(effective_bvh_idle_ms_for_budget(300_000, false, true, 1100 * MIB, Some(21 * GIB)), (45_000, 1024 * MIB));
+    assert_eq!(effective_bvh_idle_ms_for_budget(300_000, false, false, 1500 * MIB, Some(21 * GIB)), (300_000, 1536 * MIB));
+    assert_eq!(effective_bvh_idle_ms_for_budget(300_000, false, false, 1600 * MIB, Some(21 * GIB)), (90_000, 1536 * MIB));
+    assert_eq!(effective_bvh_idle_ms_for_budget(300_000, false, true, 950 * MIB, Some(21 * GIB)), (45_000, 900 * MIB));
 }
 
 #[test]

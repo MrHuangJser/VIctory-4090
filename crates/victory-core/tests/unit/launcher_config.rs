@@ -292,28 +292,20 @@ fn record_video_and_live_dlss_fg_standby_env_behaviour() {
 }
 
 #[test]
-fn skip_intro_defaults_true_round_trips_and_emits_bink_and_title_args() {
+fn skip_intro_defaults_true_round_trips_and_emits_only_title_args() {
     let mut cfg = LauncherConfig::default();
     assert!(cfg.skip_intro);
     assert_eq!(cfg.title_args(), vec!["-skipToIIS".to_owned()]);
+    // Must NOT emit `VICTORY_SKIP_BINK`: stubbing non-looping Bink movies breaks
+    // in-game cutscenes and phone video planes with uninitialized VRAM static.
     let env = cfg.build_launch_env(None, None, None);
-    assert_eq!(env.get("VICTORY_SKIP_BINK").map(String::as_str), Some("1"));
+    assert_eq!(env.get("VICTORY_SKIP_BINK"), None);
 
     // Legacy TOML omitting `skip_intro` defaults to true.
     let legacy: LauncherConfig = toml::from_str("console = \"series-x\"\n").unwrap();
     assert!(legacy.skip_intro);
 
-    // Explicit `custom_env` override beats GUI `skip_intro`.
-    cfg.custom_env.push(EnvOverride {
-        enabled: true,
-        key: "VICTORY_SKIP_BINK".to_owned(),
-        value: "0".to_owned(),
-    });
-    let overridden = cfg.build_launch_env(None, None, None);
-    assert_eq!(overridden.get("VICTORY_SKIP_BINK").map(String::as_str), Some("0"));
-    cfg.custom_env.clear();
-
-    // Disabling `skip_intro` round-trips cleanly and clears both env and title_args.
+    // Disabling `skip_intro` round-trips cleanly and clears `title_args()`.
     cfg.skip_intro = false;
     let text = toml::to_string_pretty(&cfg).unwrap();
     assert!(text.contains("skip_intro = false"));

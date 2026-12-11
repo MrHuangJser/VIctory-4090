@@ -263,6 +263,10 @@ pub(crate) struct Shadow {
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
+    /// Set when a strictly longer `VICTORY_WINDOW_TAILS` window covering this
+    /// tail's end is inserted into `LOOSE`, so `let_go_idle` reclaims it as
+    /// soon as `IDLE_FRAMES` + `evictable` pass (~1s) instead of waiting 15-60s.
+    superseded: std::sync::atomic::AtomicBool,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -2153,17 +2157,87 @@ pub(crate) fn copies_card_breakdown() -> [u64; 5] {
     bar_pool::copies_card_breakdown()
 }
 
+/// Per-window idle eviction timeout (ms) for a loose window in `let_go_idle`:
+/// - Unwritten windows superseded by a longer tail (`superseded && !written`)
+///   evict after `0 ms` (still gated on `IDLE_FRAMES = 4` + `evictable(s)`).
+/// - Card-copied (`DEFAULT` VRAM) windows use `card_idle_ms`.
+/// - BAR-mapped (`GPU_UPLOAD`) windows pinning a sparse (`<= 4 MiB` used) BAR
+///   heap while `sparse_bias` is active tighten to `<= 10_000 ms` so pinned
+///   `12 MiB` BAR heaps empty and return to Windows instead of holding `2+ GiB`
+///   of slack.
+/// - PC-spilled (`SHARED` L0) loose windows tighten to `<= 5_000 ms` whenever
+///   DXGI shared GPU memory exceeds `2 GiB` (`shared_high`), preventing the
+///   4+ GiB system-RAM spill seen once VRAM nears 90%.
+#[allow(clippy::too_many_arguments)]
+fn loose_window_idle_ms(
+    is_card: bool,
+    is_mapped: bool,
+    in_sparse_bar_heap: bool,
+    superseded: bool,
+    written: bool,
+    idle_ms: u64,
+    card_idle_ms: u64,
+    sparse_bias: bool,
+    shared_high: bool,
+) -> u64 {
+    if superseded && !written {
+        0
+    } else if is_card {
+        card_idle_ms
+    } else if is_mapped {
+        if sparse_bias && in_sparse_bar_heap {
+            idle_ms.min(card_idle_ms).min(10_000)
+        } else {
+            idle_ms
+        }
+    } else if shared_high {
+        idle_ms.min(5_000)
+    } else {
+        idle_ms
+    }
+}
+
+/// Keys in `keys` that are strictly shorter tails ending at `start + len`
+/// (`s2 > start && s2 + l2 == start + len`), superseded once `(start, len)`
+/// is inserted into `LOOSE`.
+fn superseded_tail_keys(
+    keys: impl IntoIterator<Item = (u64, u64)>,
+    start: u64,
+    len: u64,
+) -> Vec<(u64, u64)> {
+    let end = start.saturating_add(len);
+    keys.into_iter()
+        .filter(|&(s2, l2)| s2 > start && l2 > 0 && s2.saturating_add(l2) == end)
+        .collect()
+}
+
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called on `victory-sweep` (or before submission if fallback).
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     const RED_ZONE_MIN_AGE_MS: u64 = 1_500;
     const RED_ZONE_EVICT_CAP: u64 = 256 << 20;
+    const SHARED_HIGH_EVICT_CAP: u64 = 512 << 20;
+    const SPARSE_BAR_MAX_IN_USE: u64 = 4 << 20;
+    const BAR_SLACK_BIAS_BYTES: u64 = 768 << 20;
+    const SHARED_HIGH_BYTES: u64 = 2 << 30;
     if CardCpu::file_enabled() { file_cpu::report(); }
     report_bar_heaps();
     let (zone, idle_ms) = crate::host::ram_watermark();
     let active_pressure = crate::residency::pressured() || zone != crate::host::MemoryZone::Green;
     let card_pressured = !crate::resource::room_lately() || crate::residency::critical_commit();
+    let (bar_slack, sparse_heaps) = bar_pool::sparse_bar_heap_ids(SPARSE_BAR_MAX_IN_USE);
+    let sparse_bias = !sparse_heaps.is_empty()
+        && (bar_slack > BAR_SLACK_BIAS_BYTES
+            || crate::host::current_vram_zone() != crate::host::VramZone::Green);
+    let shared_high = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[_, _, _, shared_used]| shared_used > SHARED_HIGH_BYTES);
+    let red_evict_cap = if shared_high {
+        SHARED_HIGH_EVICT_CAP
+    } else {
+        RED_ZONE_EVICT_CAP
+    };
     // GPU-side BAR/EXACT slab pools live in VRAM/shared-BAR: only flush them
     // aggressively when VRAM is tight or commit is critical, not every second
     // under normal 32 GiB driving.
@@ -2215,7 +2289,21 @@ pub(crate) fn let_go_idle() {
             for (&key, s) in map.iter() {
                 let used = s.used.load(Ordering::Relaxed);
                 let is_card = s.card.is_some();
-                let ms = if is_card { card_idle_ms } else { idle_ms };
+                let in_sparse = s
+                    .bar_slot
+                    .as_ref()
+                    .is_some_and(|slot| sparse_heaps.contains(&slot.heap_id));
+                let ms = loose_window_idle_ms(
+                    is_card,
+                    s.mapped,
+                    in_sparse,
+                    s.superseded.load(Ordering::Relaxed),
+                    s.written.load(Ordering::Relaxed),
+                    idle_ms,
+                    card_idle_ms,
+                    sparse_bias,
+                    shared_high,
+                );
                 if crate::host::long_ago(used, ms, IDLE_FRAMES) {
                     if evictable(s) {
                         maybe.push(key);
@@ -2253,8 +2341,8 @@ pub(crate) fn let_go_idle() {
                 tracing::info!(windows = map.len(), idle_ms, shadow_ref_bytes = bytes[0], recent_bytes = bytes[1],
                     resource_ref_bytes = bytes[2], evictable_bytes = bytes[3], "loose window eviction census");
             }
-            // Only collect Red-zone LRU top-up up to `RED_ZONE_EVICT_CAP` total per sweep.
-            let red_budget = RED_ZONE_EVICT_CAP.saturating_sub(age_bytes);
+            // Only collect Red-zone LRU top-up up to `red_evict_cap` total per sweep.
+            let red_budget = red_evict_cap.saturating_sub(age_bytes);
             if red_budget == 0 {
                 red.clear();
             }
@@ -2273,14 +2361,28 @@ pub(crate) fn let_go_idle() {
             let mut evicted_bytes = 0u64;
             for key in maybe_evict {
                 let Some(s) = map.get(&key) else { continue };
-                let ms = if s.card.is_some() { card_idle_ms } else { idle_ms };
+                let in_sparse = s
+                    .bar_slot
+                    .as_ref()
+                    .is_some_and(|slot| sparse_heaps.contains(&slot.heap_id));
+                let ms = loose_window_idle_ms(
+                    s.card.is_some(),
+                    s.mapped,
+                    in_sparse,
+                    s.superseded.load(Ordering::Relaxed),
+                    s.written.load(Ordering::Relaxed),
+                    idle_ms,
+                    card_idle_ms,
+                    sparse_bias,
+                    shared_high,
+                );
                 if crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES) && evictable(s) {
                     evicted_bytes = evicted_bytes.saturating_add(s.len);
                     idle.push(key);
                 }
             }
             if zone == crate::host::MemoryZone::Red && !red_candidates.is_empty() {
-                let remaining = RED_ZONE_EVICT_CAP.saturating_sub(evicted_bytes);
+                let remaining = red_evict_cap.saturating_sub(evicted_bytes);
                 if remaining > 0 {
                     let mut verified: Vec<(u64, u64, (u64, u64))> = red_candidates
                         .into_iter()
@@ -2300,7 +2402,21 @@ pub(crate) fn let_go_idle() {
             if report {
                 let mut bytes = [0u64; 4];
                 for (&key, s) in map.iter() {
-                    let ms = if s.card.is_some() { card_idle_ms } else { idle_ms };
+                    let in_sparse = s
+                        .bar_slot
+                        .as_ref()
+                        .is_some_and(|slot| sparse_heaps.contains(&slot.heap_id));
+                    let ms = loose_window_idle_ms(
+                        s.card.is_some(),
+                        s.mapped,
+                        in_sparse,
+                        s.superseded.load(Ordering::Relaxed),
+                        s.written.load(Ordering::Relaxed),
+                        idle_ms,
+                        card_idle_ms,
+                        sparse_bias,
+                        shared_high,
+                    );
                     if !crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES) {
                         bytes[usize::from(Arc::strong_count(s) == 1)] += s.len;
                     } else if idle.contains(&key) {
@@ -2704,6 +2820,7 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
+            superseded: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -8024,20 +8141,53 @@ fn loose_cached(
     let Some(created) = made_window(start, len) else {
         return guard.finish(None);
     };
-    let (result, surplus) = {
+    let (result, surplus, superseded) = {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         let key = pick_key(&map);
         if let Some(existing) = map.get(&key) {
             note(existing);
-            (existing.clone(), Some(created))
+            (existing.clone(), Some(created), Vec::new())
         } else {
             note(&created);
             LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
             map.insert((start, len), created.clone());
-            (created, None)
+            // When `VICTORY_WINDOW_TAILS` is active, a longer tail `[start, start+len)`
+            // supersedes any strictly shorter tail `[s2, start+len)` (`s2 > start`).
+            // Evict idle superseded tails immediately under the same write lock (after
+            // bumping `LOOSE_CHANGED`) so they do not pin BAR/shared heaps for 15-60s.
+            let mut dropped_tails = Vec::new();
+            if tails() && len > 0 {
+                let end = start.saturating_add(len);
+                let candidates = superseded_tail_keys(
+                    map.range((start.saturating_add(1), 0)..(end, 0)).map(|(&k, _)| k),
+                    start,
+                    len,
+                );
+                for old_key in candidates {
+                    let Some(old) = map.get(&old_key) else { continue };
+                    let can_evict_now = crate::host::long_ago(old.used.load(Ordering::Relaxed), 0, 4)
+                        && !old.written.load(Ordering::Relaxed)
+                        && Arc::strong_count(old) == 1
+                        && crate::host::references(&old.buffer) == 1
+                        && !old.card.as_ref().is_some_and(|c| {
+                            c.staging.shared().is_some_and(|b| crate::host::references(b) != 1)
+                        });
+                    if can_evict_now {
+                        if let Some(old) = map.remove(&old_key) {
+                            dropped_tails.push(old);
+                        }
+                    } else {
+                        old.superseded.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            (created, None, dropped_tails)
         }
     };
     drop(surplus);
+    if !superseded.is_empty() {
+        recycle_loose_windows(superseded, false);
+    }
     guard.finish(Some(result))
 }
 

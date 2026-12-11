@@ -2239,3 +2239,26 @@ fn async_compute_cross_queue_bridge_and_compute_barriers_ok() {
     compute_hl.reset();
     d_after.reset();
 }
+
+#[cfg(windows)]
+#[test]
+fn buffer_barrier_sanitizer_strips_texture_sync_and_widens_incompatible_duplicates() {
+    // Texture-only sync bits (`DEPTH_STENCIL 0x20`, `RENDER_TARGET 0x40`, `RESOLVE 0x400`)
+    // must be stripped on buffer barriers (promoting to `SYNC_ALL (1)` if empty).
+    let (sb, sa, ab, aa) = sanitize_barrier_sync_access(0x20 | 0x40, 0x400 | 0x80, 0, 0, true);
+    assert_eq!(sb, 1, "pure texture-only sync on buffer must promote to SYNC_ALL");
+    assert_eq!(sa, 0x80, "RESOLVE stripped while keeping COMPUTE_SHADING");
+    assert_eq!((ab, aa), (0, 0));
+
+    // `COPY_AS (0x100_0000)` paired with `NO_ACCESS (0x8000_0000)` must promote to `SYNC_ALL (1)`.
+    assert_eq!(sanitize_sync_for_access(0x100_0000, 0x8000_0000), 1);
+
+    // Incompatible multi-write buffer barriers on the same resource (`UAV` + `COPY_DEST`)
+    // must widen in-place to `(merged_sb, merged_sa, COMMON, COMMON)` instead of duplicating.
+    let widened = merge_or_widen_buffer_barrier_bits(
+        (0x80, 0x80, 0x10, 0x80),   // COMPUTE UAV -> SRV
+        (0x200, 0x80, 0x400, 0x80), // COPY COPY_DEST -> SRV
+        false,
+    );
+    assert_eq!(widened, (0x80 | 0x200, 0x80, 0, 0));
+}

@@ -502,18 +502,23 @@ pub(super) fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 pub(super) static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Suballocation of loose `GPU_UPLOAD` BAR windows inside 24 MiB `ID3D12Heap`s
-/// (`VICTORY_BAR_WINDOW_HEAP`, default on via `toggled!`). `24 MiB` =
-/// `LCM(4, 6, 8, 12 MiB)` packs both `4 MiB` and `6 MiB` (`WINDOW + reach`)
-/// windows with 0% waste while reclaiming empty heaps 2.67× finer than `64 MiB`.
-pub(super) const BAR_HEAP_BYTES: u64 = 24 << 20;
+/// Suballocation of loose `GPU_UPLOAD` BAR windows inside 12 MiB `ID3D12Heap`s
+/// (`VICTORY_BAR_WINDOW_HEAP`, default on via `toggled!`). `12 MiB` =
+/// `LCM(4, 6 MiB)` packs both `4 MiB` and `6 MiB` (`WINDOW + reach`) windows
+/// with 0% waste while reclaiming empty heaps 2× finer than `24 MiB` and 5.3×
+/// finer than `64 MiB`.
+pub(super) const BAR_HEAP_BYTES: u64 = 12 << 20;
 pub(super) const BAR_HEAP_ALIGN: u64 = 64 << 10;
-/// Cap prewarmed spare BAR heaps to `2` (48 MiB, async-prewarmed on
+/// Cap prewarmed spare BAR heaps to `4` (48 MiB, async-prewarmed on
 /// `victory-bar-heaps`).
-pub(super) const BAR_SPARE_HEAPS_MAX: usize = 2;
+pub(super) const BAR_SPARE_HEAPS_MAX: usize = 4;
 /// Minimum idle duration (10 s) before a Green-zone empty BAR heap block or
 /// idle `cached_slots` entry is drained/released back to Windows.
 pub(super) const BAR_EMPTY_IDLE_MS: u64 = 10_000;
+/// Maximum empty BAR heap bytes released per Green-zone sweep (`64 MiB` = up to
+/// `5 × 12 MiB` blocks), preserving the original `64 MiB/sweep` drain rate after
+/// shrinking `BAR_HEAP_BYTES` from `64 -> 12 MiB`.
+pub(super) const BAR_TRIM_BYTES_PER_SWEEP: u64 = 64 << 20;
 
 pub(super) fn bar_window_heap_enabled() -> bool {
     crate::toggled!("VICTORY_BAR_WINDOW_HEAP")
@@ -926,6 +931,26 @@ pub(super) fn copies_card_breakdown() -> [u64; 5] {
     ]
 }
 
+/// Returns `(bar_slack_bytes, sparse_heap_ids)` where `bar_slack_bytes` is
+/// `total_heap_bytes - WINDOW_MAPPED_BYTES` and `sparse_heap_ids` contains the
+/// IDs of active `BarHeapBlock`s that are non-empty (`in_use > 0`) yet hold at
+/// most `max_in_use` bytes (`<= 4 MiB` on a `12 MiB` heap = `<= 33%` full).
+/// Non-blocking (`try_lock`) so `victory-sweep` never stalls draw threads.
+pub(super) fn sparse_bar_heap_ids(max_in_use: u64) -> (u64, std::collections::HashSet<u64>) {
+    let Ok(pool) = BAR_HEAPS.0.try_lock() else {
+        return (0, std::collections::HashSet::new());
+    };
+    let mapped = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+    let slack = pool.total_heap_bytes.saturating_sub(mapped);
+    let mut ids = std::collections::HashSet::new();
+    for b in &pool.blocks {
+        if b.in_use > 0 && b.in_use <= max_in_use {
+            ids.insert(b.id);
+        }
+    }
+    (slack, ids)
+}
+
 pub(super) fn trim_bar_heaps(pressured: bool) {
     let mut dropped_res: Vec<ID3D12Resource> = Vec::new();
     let mut dropped: Vec<Arc<SendHeap>> = Vec::new();
@@ -952,12 +977,13 @@ pub(super) fn trim_bar_heaps(pressured: bool) {
             }
         } else {
             // Even in Green (`!card_pressured`), release empty blocks idle >= 10 s
-            // down to 1 warm empty block (at most 1/sweep) and drain idle
+            // down to 1 warm empty block (byte-paced up to `BAR_TRIM_BYTES_PER_SWEEP`
+            // = 64 MiB/sweep, i.e. up to 5 × 12 MiB blocks) and drain idle
             // `cached_slots` (>= 10 s) on BOTH empty and partially-full blocks
             // so dead odd-sized tail slots coalesce into reusable 4/6 MiB runs.
             let now_ms = crate::host::now_ms();
             let mut empty_blocks = pool.blocks.iter().filter(|b| b.in_use == 0).count();
-            let mut dropped_one = false;
+            let mut dropped_bytes = 0u64;
             let mut i = 0;
             while i < pool.blocks.len() {
                 let b = &mut pool.blocks[i];
@@ -966,14 +992,16 @@ pub(super) fn trim_bar_heaps(pressured: bool) {
                         b.empty_since_ms = now_ms.max(1);
                     }
                     let idle = now_ms.saturating_sub(b.empty_since_ms) >= BAR_EMPTY_IDLE_MS;
-                    if idle && empty_blocks > 1 && !dropped_one {
+                    let fits_budget = dropped_bytes == 0
+                        || dropped_bytes.saturating_add(b.size) <= BAR_TRIM_BYTES_PER_SWEEP;
+                    if idle && empty_blocks > 1 && fits_budget {
                         let b = pool.blocks.swap_remove(i);
                         pool.total_heap_bytes = pool.total_heap_bytes.saturating_sub(b.size);
                         BAR_HEAP_STATS[3].fetch_add(1, Ordering::Relaxed);
+                        dropped_bytes = dropped_bytes.saturating_add(b.size);
                         dropped_res.extend(b.cached_slots.into_iter().map(|s| s.buffer));
                         dropped.push(b.heap);
                         empty_blocks -= 1;
-                        dropped_one = true;
                         continue;
                     }
                     if idle && !b.cached_slots.is_empty() {

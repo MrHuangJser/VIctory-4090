@@ -425,8 +425,9 @@ fn card_window_evict_policy_protects_vram_windows_from_soft_host_red_zone() {
     assert_eq!(card_window_evict_policy(MemoryZone::Red, 1_500, 0, false), (15_000, false));
     assert_eq!(card_window_evict_policy(MemoryZone::Green, 300_000, 0, false), (60_000, false));
     assert_eq!(card_window_evict_policy(MemoryZone::Red, 1_500, 20_000, false), (20_000, false));
-    assert_eq!(super::bar_pool::BAR_HEAP_BYTES, 24 << 20);
-    assert_eq!(super::bar_pool::BAR_SPARE_HEAPS_MAX, 2);
+    assert_eq!(super::bar_pool::BAR_HEAP_BYTES, 12 << 20);
+    assert_eq!(super::bar_pool::BAR_SPARE_HEAPS_MAX, 4);
+    assert_eq!(super::bar_pool::BAR_TRIM_BYTES_PER_SWEEP, 64 << 20);
 
     // Under actual VRAM pressure or critical OS commit, Red-zone eviction activates.
     assert_eq!(card_window_evict_policy(MemoryZone::Red, 1_500, 0, true), (1_500, true));
@@ -449,4 +450,44 @@ fn bar_window_vram_fits_allows_90pct_with_reserve_on_high_vram_gpus() {
     let budget_12g = 11 * GIB;
     assert!(bar_window_vram_fits(budget_12g, 8 * GIB, 64 * MIB));
     assert!(!bar_window_vram_fits(budget_12g, 9 * GIB, 64 * MIB));
+}
+
+#[test]
+fn loose_window_idle_ms_tightens_sparse_bar_heaps_and_pc_spill() {
+    use super::loose_window_idle_ms;
+
+    // Unwritten superseded shorter tail evicts after 0ms (still gated on IDLE_FRAMES=4 + evictable).
+    assert_eq!(loose_window_idle_ms(false, true, false, true, false, 300_000, 60_000, false, false), 0);
+    // Written superseded tail does NOT fast-evict; falls back to normal policy.
+    assert_eq!(loose_window_idle_ms(false, true, false, true, true, 300_000, 60_000, false, false), 300_000);
+    // Card-copied windows always honor card_idle_ms.
+    assert_eq!(loose_window_idle_ms(true, false, false, false, false, 300_000, 60_000, true, true), 60_000);
+    // BAR-mapped window in a sparse heap tightens to 10s when sparse_bias is active.
+    assert_eq!(loose_window_idle_ms(false, true, true, false, false, 300_000, 60_000, true, false), 10_000);
+    assert_eq!(loose_window_idle_ms(false, true, true, false, false, 3_000, 60_000, true, false), 3_000);
+    // BAR-mapped window in a well-packed heap keeps normal idle_ms even when sparse_bias is active.
+    assert_eq!(loose_window_idle_ms(false, true, false, false, false, 300_000, 60_000, true, true), 300_000);
+    // PC-spilled loose window tightens to 5s when DXGI shared > 2 GiB, otherwise keeps idle_ms.
+    assert_eq!(loose_window_idle_ms(false, false, false, false, false, 300_000, 60_000, false, true), 5_000);
+    assert_eq!(loose_window_idle_ms(false, false, false, false, false, 1_500, 15_000, false, true), 1_500);
+    assert_eq!(loose_window_idle_ms(false, false, false, false, false, 300_000, 60_000, false, false), 300_000);
+}
+
+#[test]
+fn superseded_tail_keys_selects_only_strictly_shorter_same_end_tails() {
+    use super::superseded_tail_keys;
+    const MIB: u64 = 1 << 20;
+    let base = 0x1_0000_0000u64;
+    let keys = [
+        (base, 6 * MIB),                  // exact same key -> not superseded
+        (base + 2 * MIB, 4 * MIB),        // shorter tail ending at base+6M -> superseded
+        (base + 4 * MIB, 2 * MIB),        // shorter tail ending at base+6M -> superseded
+        (base + 2 * MIB, 2 * MIB),        // ends earlier (base+4M) -> keep
+        (base + 2 * MIB, 6 * MIB),        // extends past base+6M -> keep
+        (base + 6 * MIB, 4 * MIB),        // starts at end -> keep
+    ];
+    assert_eq!(
+        superseded_tail_keys(keys, base, 6 * MIB),
+        vec![(base + 2 * MIB, 4 * MIB), (base + 4 * MIB, 2 * MIB)]
+    );
 }

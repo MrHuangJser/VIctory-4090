@@ -196,6 +196,24 @@ impl HostList {
         self.wbi_close();
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            // Cold crash path only (0 ns on normal frames): capture list
+            // metadata and any D3D12 InfoQueue message before aborting.
+            let states_n = self.states.lock().unwrap_or_else(|e| e.into_inner()).len();
+            let (copies_n, texture_backs_n) = {
+                let d = self.deferred();
+                (d.copies.len(), d.texture_backs.len())
+            };
+            let debug_msg = host().and_then(|h| h.log_messages());
+            tracing::error!(
+                is_compute = self.is_compute,
+                title_calls = self.title_calls(),
+                states = states_n,
+                copies = copies_n,
+                texture_backs = texture_backs_n,
+                has_twins = self.has_twins.load(Ordering::Relaxed),
+                debug = ?debug_msg,
+                "host command list Close() failure context"
+            );
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
