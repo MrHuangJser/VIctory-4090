@@ -3366,3 +3366,155 @@ fn mark_gpu_resident_blocks_coalesces_contiguous_beside_runs() {
     drop_views(section, &[one, two], BYTES);
     crate::title_memory_section_gone(section);
 }
+
+/// Wave 15 Rank #4: `WATCH_STRIPE_EPOCHS` invalidates monotonically on every
+/// `note_global_page` (including out-of-order asking epochs), and
+/// `is_covered_by_ahead_lockfree` matches `ahead_contains`.
+#[test]
+fn watch_stripe_epoch_invalidates_on_note_global_page_and_out_of_order_epochs() {
+    const EP48: u64 = 0x0000_FFFF_FFFF_FFFF;
+    let va_stripe = 0x400usize; // 1 GiB aligned 1 MiB stripe
+    let page = va_stripe << 4; // 64 KiB page inside `va_stripe`
+    let (idx, ep0) = watch_stripe_epoch(va_stripe);
+    assert!(watch_stripe_epoch_unchanged(idx, ep0 & EP48));
+
+    let now_hi = next_asking().saturating_add(10);
+    note_global_page(page, WHOLE, now_hi);
+    assert!(
+        !watch_stripe_epoch_unchanged(idx, ep0 & EP48),
+        "note_global_page must invalidate cached 1 MiB watch stripe epoch"
+    );
+
+    let (idx1, ep1) = watch_stripe_epoch(va_stripe);
+    assert_eq!(idx1, idx);
+    assert!(watch_stripe_epoch_unchanged(idx1, ep1 & EP48));
+
+    // Even an older asking epoch arriving out-of-order must still invalidate!
+    note_global_page(page + 1, WHOLE, now_hi.saturating_sub(5).max(1));
+    assert!(
+        !watch_stripe_epoch_unchanged(idx1, ep1 & EP48),
+        "out-of-order older asking epoch must still invalidate watch stripe epoch"
+    );
+
+    let ahead = vec![(page, page + 32)];
+    assert!(is_covered_by_ahead_lockfree(&ahead, page * PAGE, (page + 16) * PAGE));
+    assert!(!is_covered_by_ahead_lockfree(&ahead, page * PAGE, (page + 33) * PAGE));
+}
+
+/// Pre-screen 11 (Wave 15 Rank #4 `#462`): Models `11072.log` `MEM_WRITE_WATCH`
+/// (`watched == 1`) clean-check cost on a 174 MiB heap (`2,784` × 64 KiB pages,
+/// `174` × 1 MiB stripes) checked across 200 spans/frame (mix of 1–16 MiB
+/// sub-spans + whole-heap checks), comparing:
+/// - Baseline: `watch::nothing_new_with` walking `PageEpochs` + `copied[]` per page
+/// - Candidate R4: `is_covered_by_ahead_lockfree` + 1 MiB `BIT63`-tagged
+///   `WATCH_STRIPE_EPOCHS` short-circuit.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave15_r4_watch_clean_stripes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const WATCH_TAG: u64 = 1u64 << 63;
+    const EP48_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+    const ID12_MASK: u64 = 0x0FFF;
+    const STRIPES: usize = 174; // 174 MiB heap
+    const PAGES: usize = STRIPES * 16; // 2,784 x 64 KiB pages
+    const WARMUP: usize = 10;
+    const SAMPLES: usize = 40;
+
+    let base_va_stripe = 0x500usize;
+    let base_page = base_va_stripe << 4;
+    let start = base_page * PAGE;
+    let ahead = vec![(base_page, base_page + PAGES)];
+
+    // Touch every page once in `WRITTEN_EPOCHS` so `PageEpochs` leaves exist
+    // (matching live 174 MiB heap), then mark all pages copied at `committed`.
+    let init_now = next_asking();
+    for p in 0..PAGES {
+        note_global_page(base_page + p, WHOLE, init_now);
+    }
+    advance_journal_committed(init_now);
+    let committed = JOURNAL_COMMITTED.load(Ordering::Acquire);
+    let prev_ahead_asked = AHEAD_ASKED.swap(committed, Ordering::AcqRel);
+    let prev_kept = KEPT.swap(true, Ordering::AcqRel);
+    let copied: Vec<AtomicU64> = (0..PAGES).map(|_| AtomicU64::new(committed)).collect();
+    let clean_stripe_epochs: Vec<AtomicU64> = (0..STRIPES)
+        .map(|s| {
+            let (idx, ep) = watch_stripe_epoch(base_va_stripe + s);
+            AtomicU64::new(WATCH_TAG | (((idx as u64) & ID12_MASK) << 48) | (ep & EP48_MASK))
+        })
+        .collect();
+
+    // 200 spans/frame: 14 whole-heap checks (174 MiB) + 186 sub-spans (1..8 MiB).
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(200);
+    for i in 0..200 {
+        if i % 14 == 0 {
+            spans.push((start, start + PAGES * PAGE));
+        } else {
+            let s0 = (i * 13) % (STRIPES - 8);
+            let len_stripes = 1 + (i % 8);
+            spans.push((start + s0 * (1 << 20), start + (s0 + len_stripes) * (1 << 20)));
+        }
+    }
+
+    let mut base_samples = Vec::with_capacity(SAMPLES);
+    let mut opt_samples = Vec::with_capacity(SAMPLES);
+    for iter in 0..(WARMUP + SAMPLES) {
+        let t0 = std::time::Instant::now();
+        let mut hits_base = 0usize;
+        for &(from, to) in std::hint::black_box(&spans) {
+            if nothing_new_with(&ahead, from, to, base_page, &copied, 0) {
+                hits_base += 1;
+            }
+        }
+        let ns_base = t0.elapsed().as_nanos() as u64;
+        assert_eq!(std::hint::black_box(hits_base), spans.len());
+
+        let t1 = std::time::Instant::now();
+        let mut hits_opt = 0usize;
+        for &(from, to) in std::hint::black_box(&spans) {
+            if is_covered_by_ahead_lockfree(&ahead, from, to) {
+                let s0 = (from >> 20) - base_va_stripe;
+                let s1 = ((to - 1) >> 20) - base_va_stripe;
+                let mut ok = true;
+                for s in s0..=s1 {
+                    let packed = clean_stripe_epochs[s].load(Ordering::Acquire);
+                    if (packed & WATCH_TAG) == 0
+                        || !watch_stripe_epoch_unchanged(((packed >> 48) & ID12_MASK) as u16, packed & EP48_MASK)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    hits_opt += 1;
+                }
+            }
+        }
+        let ns_opt = t1.elapsed().as_nanos() as u64;
+        assert_eq!(std::hint::black_box(hits_opt), spans.len());
+
+        if iter >= WARMUP {
+            base_samples.push(ns_base);
+            opt_samples.push(ns_opt);
+        }
+    }
+
+    // Correctness check: dirtying 1 page in stripe 42 immediately invalidates stripe 42.
+    let dirty_now = next_asking();
+    note_global_page(base_page + 42 * 16 + 3, WHOLE, dirty_now);
+    let p42 = clean_stripe_epochs[42].load(Ordering::Acquire);
+    assert!(!watch_stripe_epoch_unchanged(((p42 >> 48) & ID12_MASK) as u16, p42 & EP48_MASK));
+
+    AHEAD_ASKED.store(prev_ahead_asked, Ordering::Release);
+    KEPT.store(prev_kept, Ordering::Release);
+
+    let (bp50, bp95, biqr) = perf_screen_stats(&mut base_samples);
+    let (op50, op95, oiqr) = perf_screen_stats(&mut opt_samples);
+    let delta = (1.0 - (op50 as f64 / bp50 as f64)) * 100.0;
+    println!(
+        "[perf-screen] wave15_r4_watch_clean_stripes (174 MiB heap, 200 spans/f):\n  baseline(PageEpochs walk): p50={:.1}us p95={:.1}us iqr={:.1}us\n  cand_R4 (1MiB stripe ep) : p50={:.1}us p95={:.1}us iqr={:.1}us | delta={:+.1}% ({:.1}x)",
+        bp50 as f64 / 1e3, bp95 as f64 / 1e3, biqr as f64 / 1e3,
+        op50 as f64 / 1e3, op95 as f64 / 1e3, oiqr as f64 / 1e3,
+        delta, bp50 as f64 / op50.max(1) as f64,
+    );
+}

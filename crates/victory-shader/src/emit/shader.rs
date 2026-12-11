@@ -309,6 +309,10 @@ thread_local! {
     pub(crate) static HEAP_CBV_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For a test's thread alone: [`tbuf_branchless`].
     pub(crate) static TBUF_BRANCHLESS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`mesh_single_emit`].
+    pub(crate) static MESH_SINGLE_EMIT_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`spine_handle_cache`].
+    pub(crate) static SPINE_HANDLE_CACHE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Unify heap-resident `View::Constant` descriptors as in-place `RAW` SRVs on
@@ -357,6 +361,50 @@ pub fn tbuf_branchless() -> bool {
 /// RAW` SRV) alongside the Texture2D `null_view` at `view_heap_limit()`.
 pub fn needs_null_raw_slot() -> bool {
     heap_cbv_raw() || tbuf_branchless()
+}
+
+/// Single-pass branchless `emitIndices` in mesh shaders when `threads >=
+/// max_primitives` and a single `exp prim` post-dominates `GS_ALLOC_REQ`
+/// (`VICTORY_MESH_SINGLE_EMIT`, default ON unless `=0`; `false` in unit tests
+/// unless overridden). Skips the prologue zero-cull `emitIndices(flat,0,0,0)`
+/// pass and folds the lane `guard` directly into `culled`, cutting 50% of
+/// PolyMorph export-ring writes and 2 divergent `CondBr` diamonds per mesh
+/// shader. Part of the translation: keyed in `translation_fingerprint()` and
+/// `shader_cache`.
+pub fn mesh_single_emit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = MESH_SINGLE_EMIT_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            false
+        } else {
+            !std::env::var("VICTORY_MESH_SINGLE_EMIT").is_ok_and(|v| v.trim() == "0")
+        }
+    })
+}
+
+/// IR-block dominating-spine caching of `SLOT_STRIDES` (`slot_word`),
+/// `slot_buffer_kind`, `handle`, and `raw_heap_handle_or_null` across
+/// `begin_guarded` / `begin_guarded_either` join splits within the same IR
+/// block (`VICTORY_SPINE_HANDLE_CACHE`, default ON unless `=0`; `false` in
+/// unit tests unless overridden). Part of the translation: keyed in
+/// `translation_fingerprint()` and `shader_cache`.
+pub fn spine_handle_cache() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SPINE_HANDLE_CACHE_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            false
+        } else {
+            !std::env::var("VICTORY_SPINE_HANDLE_CACHE").is_ok_and(|v| v.trim() == "0")
+        }
+    })
 }
 
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw

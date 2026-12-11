@@ -164,6 +164,25 @@ struct MergeWriteGuards<'a> {
     _guards: [Option<std::sync::RwLockWriteGuard<'a, ()>>; MERGE_SHARDS],
 }
 
+/// Inline-first snapshot of 1 MiB `MEM_WRITE_WATCH` stripe epochs taken before
+/// `watch::nothing_new_with` and committed only if still unchanged after
+/// (`VICTORY_WATCH_CLEAN_STRIPES`, 100% TOCTOU-free).
+#[allow(clippy::large_enum_variant)]
+enum WatchStripeSnaps {
+    Inline([(usize, u16, u64); 16], usize),
+    Heap(Vec<(usize, u16, u64)>),
+}
+
+impl WatchStripeSnaps {
+    #[inline]
+    fn as_slice(&self) -> &[(usize, u16, u64)] {
+        match self {
+            Self::Inline(arr, n) => &arr[..*n],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
@@ -197,11 +216,12 @@ pub(crate) struct Shadow {
     ranged: [(AtomicUsize, AtomicUsize, AtomicU64); 2],
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
-    /// Exact per-1 MiB-stripe guard epoch cache (`#267` B3a): packs
-    /// `(shard as u64) << 56 | (epoch & 0x00FF_FFFF_FFFF_FFFF)`. Every 1 MiB
-    /// slot lies inside one 4 MiB guard shard, so full shadows, 1 MiB split
-    /// stripes, and sub-spans of clean 1 MiB slots all prove unchanged in
-    /// 1 `AtomicU64` load per covered 1 MiB stripe.
+    /// Exact per-1 MiB-VA-stripe clean epoch cache (`#267` B3a + `#462` R4):
+    /// - `GUARDED` (`bit 63 == 0`): `(shard << 48) | (epoch & 0xFFFF_FFFF_FFFF)`.
+    /// - `MEM_WRITE_WATCH` (`bit 63 == 1`): `(1 << 63) | (idx12 << 48) | (epoch & 0xFFFF_FFFF_FFFF)`.
+    ///
+    /// Every slot is 1 MiB VA-aligned, so full shadows and sub-spans prove
+    /// unchanged in 1 `AtomicU64` load per covered 1 MiB stripe.
     clean_stripe_epochs: Box<[AtomicU64]>,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
@@ -2447,9 +2467,12 @@ impl Shadow {
                 start as usize,
                 start.saturating_add(len) as usize,
             ))),
-            clean_stripe_epochs: (0..(len as usize).div_ceil(1 << 20).max(1))
-                .map(|_| AtomicU64::new(0))
-                .collect(),
+            clean_stripe_epochs: {
+                let start_u = start as usize;
+                let end_u = start.saturating_add(len.max(1)) as usize;
+                let count = ((end_u - 1) >> 20).saturating_sub(start_u >> 20) + 1;
+                (0..count).map(|_| AtomicU64::new(0)).collect()
+            },
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
             flights: Mutex::default(),
@@ -3858,21 +3881,21 @@ impl Shadow {
 
     #[inline]
     fn clean_stripes_unchanged(&self, from: usize, to: usize) -> bool {
-        const STRIPE: usize = 1 << 20;
-        const EP_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
-        let start = self.start as usize;
-        let s0 = (from - start) / STRIPE;
-        let s1 = (to - 1 - start) / STRIPE;
+        const WATCH_TAG: u64 = 1u64 << 63;
+        const EP48_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+        let base_stripe = (self.start as usize) >> 20;
+        let s0 = (from >> 20) - base_stripe;
+        let s1 = ((to - 1) >> 20) - base_stripe;
         for s in s0..=s1 {
             let Some(cell) = self.clean_stripe_epochs.get(s) else {
                 return false;
             };
             let packed = cell.load(Ordering::Acquire);
-            if packed == 0 {
+            if packed == 0 || (packed & WATCH_TAG) != 0 {
                 return false;
             }
-            let shard = (packed >> 56) as u8;
-            let ep = packed & EP_MASK;
+            let shard = ((packed >> 48) & 0xFF) as u8;
+            let ep = packed & EP48_MASK;
             if !crate::watch::shard_epoch_unchanged(shard, ep) {
                 cell.store(0, Ordering::Relaxed);
                 return false;
@@ -3883,25 +3906,26 @@ impl Shadow {
 
     #[inline]
     fn snapshot_clean_stripes_before(&self, from: usize, to: usize) -> ([(usize, u8, u64); 8], usize) {
-        const STRIPE: usize = 1 << 20;
-        const EP_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
+        const EP48_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let s0 = (from - start) / STRIPE;
-        let s1 = (to - 1 - start) / STRIPE;
+        let base_stripe = start >> 20;
+        let s0 = (from >> 20) - base_stripe;
+        let s1 = ((to - 1) >> 20) - base_stripe;
         let mut out = [(0usize, 0u8, 0u64); 8];
         let mut n = 0usize;
         for s in s0..=s1 {
             if n >= out.len() {
                 break;
             }
-            let slot_lo = start + s * STRIPE;
-            let slot_hi = (slot_lo + STRIPE).min(end);
+            let va_stripe = base_stripe + s;
+            let slot_lo = (va_stripe << 20).max(start);
+            let slot_hi = ((va_stripe + 1) << 20).min(end);
             if from <= slot_lo
                 && to >= slot_hi
                 && s < self.clean_stripe_epochs.len()
                 && let Some((shard, ep)) = crate::watch::clean_shard_epoch(slot_lo, slot_hi)
             {
-                let masked = ep & EP_MASK;
+                let masked = ep & EP48_MASK;
                 if masked != 0 {
                     out[n] = (s, shard, masked);
                     n += 1;
@@ -3915,7 +3939,95 @@ impl Shadow {
     fn commit_clean_stripes_if_unchanged(&self, snaps: &[(usize, u8, u64)]) {
         for &(s, shard, ep) in snaps {
             if crate::watch::shard_epoch_unchanged(shard, ep) {
-                self.clean_stripe_epochs[s].store(((shard as u64) << 56) | ep, Ordering::Release);
+                self.clean_stripe_epochs[s].store(((shard as u64) << 48) | ep, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn watch_clean_stripes_enabled() -> bool {
+        crate::toggled!("VICTORY_WATCH_CLEAN_STRIPES")
+    }
+
+    #[inline]
+    fn watch_clean_stripes_unchanged(&self, from: usize, to: usize) -> bool {
+        const WATCH_TAG: u64 = 1u64 << 63;
+        const EP48_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+        const ID12_MASK: u64 = 0x0FFF;
+        let base_stripe = (self.start as usize) >> 20;
+        let s0 = (from >> 20) - base_stripe;
+        let s1 = ((to - 1) >> 20) - base_stripe;
+        for s in s0..=s1 {
+            let Some(cell) = self.clean_stripe_epochs.get(s) else {
+                return false;
+            };
+            let packed = cell.load(Ordering::Acquire);
+            if (packed & WATCH_TAG) == 0 {
+                return false;
+            }
+            let idx = ((packed >> 48) & ID12_MASK) as u16;
+            let ep48 = packed & EP48_MASK;
+            if !crate::watch::watch_stripe_epoch_unchanged(idx, ep48) {
+                cell.store(0, Ordering::Relaxed);
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn snapshot_watch_stripes_before(&self, from: usize, to: usize) -> WatchStripeSnaps {
+        const EP48_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let base_stripe = start >> 20;
+        let s0 = (from >> 20) - base_stripe;
+        let s1 = ((to - 1) >> 20) - base_stripe;
+        let count = s1 - s0 + 1;
+        if count <= 16 {
+            let mut out = [(0usize, 0u16, 0u64); 16];
+            let mut n = 0usize;
+            for s in s0..=s1 {
+                let va_stripe = base_stripe + s;
+                let slot_lo = (va_stripe << 20).max(start);
+                let slot_hi = ((va_stripe + 1) << 20).min(end);
+                if from <= slot_lo && to >= slot_hi && s < self.clean_stripe_epochs.len() {
+                    let (idx, ep) = crate::watch::watch_stripe_epoch(va_stripe);
+                    let ep48 = ep & EP48_MASK;
+                    if ep48 != 0 {
+                        out[n] = (s, idx, ep48);
+                        n += 1;
+                    }
+                }
+            }
+            WatchStripeSnaps::Inline(out, n)
+        } else {
+            let mut out = Vec::with_capacity(count);
+            for s in s0..=s1 {
+                let va_stripe = base_stripe + s;
+                let slot_lo = (va_stripe << 20).max(start);
+                let slot_hi = ((va_stripe + 1) << 20).min(end);
+                if from <= slot_lo && to >= slot_hi && s < self.clean_stripe_epochs.len() {
+                    let (idx, ep) = crate::watch::watch_stripe_epoch(va_stripe);
+                    let ep48 = ep & EP48_MASK;
+                    if ep48 != 0 {
+                        out.push((s, idx, ep48));
+                    }
+                }
+            }
+            WatchStripeSnaps::Heap(out)
+        }
+    }
+
+    #[inline]
+    fn commit_watch_stripes_if_unchanged(&self, snaps: &[(usize, u16, u64)]) {
+        const WATCH_TAG: u64 = 1u64 << 63;
+        const ID12_MASK: u64 = 0x0FFF;
+        for &(s, idx, ep48) in snaps {
+            if crate::watch::watch_stripe_epoch_unchanged(idx, ep48) {
+                self.clean_stripe_epochs[s].store(
+                    WATCH_TAG | (((idx as u64) & ID12_MASK) << 48) | ep48,
+                    Ordering::Release,
+                );
             }
         }
     }
@@ -3942,10 +4054,28 @@ impl Shadow {
             }
             return true;
         }
-        // Snapshot shard epochs BEFORE `nothing_new_with` and commit only if
+        let watch_stripes_on = watched == 1 && Self::watch_clean_stripes_enabled();
+        let watch_covered = watch_stripes_on
+            && !self.has_pending.load(Ordering::Acquire)
+            && crate::watch::is_covered_by_ahead_lockfree(ahead, from, to);
+        if watch_covered && self.watch_clean_stripes_unchanged(from, to) {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Checked, (to - from) as u64);
+                add(C::Unchanged, (to - from) as u64);
+            }
+            return true;
+        }
+        // Snapshot stripe epochs BEFORE `nothing_new_with` and commit only if
         // STILL unchanged AFTER `nothing_new_with == true` (100% TOCTOU-free, `#291`).
         let pre_snaps = if watched == GUARDED && !self.has_pending.load(Ordering::Acquire) {
             Some(self.snapshot_clean_stripes_before(from, to))
+        } else {
+            None
+        };
+        let pre_watch_snaps = if watch_covered {
+            Some(self.snapshot_watch_stripes_before(from, to))
         } else {
             None
         };
@@ -3956,6 +4086,13 @@ impl Shadow {
             && !self.has_pending.load(Ordering::Acquire)
         {
             self.commit_clean_stripes_if_unchanged(&snaps[..n]);
+        }
+        if same
+            && let Some(snaps) = pre_watch_snaps
+            && !snaps.as_slice().is_empty()
+            && !self.has_pending.load(Ordering::Acquire)
+        {
+            self.commit_watch_stripes_if_unchanged(snaps.as_slice());
         }
         #[cfg(feature = "diagnostics")]
         if same {

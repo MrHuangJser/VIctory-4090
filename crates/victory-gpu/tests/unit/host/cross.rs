@@ -492,3 +492,105 @@ fn perf_screen_wave6_cross_plan_prefilter() {
     );
     assert!(om < bm, "prefilter must be faster than deref-first baseline");
 }
+
+#[test]
+fn async_cross_copy_copies_chunks_bit_exact_across_multiple_batches_and_wc_sfence() {
+    const TOTAL: usize = (256 << 10) + 137;
+    let src: Vec<u8> = (0..TOTAL).map(|i| (i.wrapping_mul(193) ^ (i >> 6)) as u8).collect();
+    for on_card in [false, true] {
+        let mut dst = vec![0u8; TOTAL];
+        let base_src = src.as_ptr() as usize;
+        let base_dst = dst.as_mut_ptr() as usize;
+        let chunks1 = vec![(base_src, 0, 128 << 10)];
+        let chunks2 = vec![(base_src + (128 << 10), 128 << 10, 64 << 10), (base_src + (192 << 10), 192 << 10, (64 << 10) + 137)];
+        crate::host::queue_cross_copy_async(base_dst, on_card, chunks1);
+        crate::host::queue_cross_copy_async(base_dst, on_card, chunks2);
+        crate::host::wait_cross_copied();
+        assert_eq!(dst, src, "on_card={on_card}: async cross copy mismatch");
+        // Second wait when already drained is an instant no-op.
+        crate::host::wait_cross_copied();
+    }
+}
+
+/// Wave 15 Rank #2 pre-screen (`#[ignore = "perf-screen"]`): models a `2 MiB`
+/// (`16 x 128 KiB`) non-carded `CROSS_RING` copy followed by `refresh_front`
+/// work on `victory-submit`, comparing synchronous copy vs `VICTORY_ASYNC_CROSS_COPY`
+/// offloaded onto `victory-take` in parallel.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave15_r2_async_cross_copy_overlap() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const TOTAL: usize = 2 << 20;
+    const CHUNK: usize = 128 << 10;
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 25;
+
+    let src: Vec<u8> = (0..TOTAL).map(|i| (i.wrapping_mul(131) ^ (i >> 7)) as u8).collect();
+    let mut dst_sync = vec![0u8; TOTAL];
+    let mut dst_async = vec![0u8; TOTAL];
+    let base_src = src.as_ptr() as usize;
+
+    // Simulate ~400us of independent `refresh_front` CPU work on `victory-submit`.
+    let submit_work = |seed: u64| -> u64 {
+        let mut h = seed ^ 0x9E37_79B9_7F4A_7C15;
+        for i in 0..80_000u64 {
+            h = h.wrapping_mul(0x517C_C1B7_2722_0A95) ^ i;
+        }
+        h
+    };
+
+    let make_chunks = || -> Vec<(usize, usize, usize)> {
+        (0..TOTAL / CHUNK).map(|i| (base_src + i * CHUNK, i * CHUNK, CHUNK)).collect()
+    };
+
+    let run_sync = |dst: &mut [u8], seed: u64| -> u64 {
+        let base_dst = dst.as_mut_ptr() as usize;
+        for (a, dst_off, len) in make_chunks() {
+            // SAFETY: disjoint slices inside `src` and `dst`.
+            let dst_ptr = unsafe { (base_dst as *mut u8).add(dst_off) };
+            crate::host::copy_mapped_wc(dst_ptr, a as *const u8, len);
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `sfence` is guaranteed on x86-64.
+        unsafe { std::arch::x86_64::_mm_sfence() };
+        submit_work(seed)
+    };
+
+    let run_async = |dst: &mut [u8], seed: u64| -> u64 {
+        let base_dst = dst.as_mut_ptr() as usize;
+        crate::host::queue_cross_copy_async(base_dst, true, make_chunks());
+        let h = submit_work(seed);
+        crate::host::wait_cross_copied();
+        h
+    };
+
+    assert_eq!(run_sync(&mut dst_sync, 1), run_async(&mut dst_async, 1));
+    assert_eq!(dst_sync, src);
+    assert_eq!(dst_async, src);
+
+    for w in 0..WARMUP {
+        black_box(run_sync(&mut dst_sync, w as u64));
+        black_box(run_async(&mut dst_async, w as u64));
+    }
+    let mut b_us = Vec::with_capacity(SAMPLES);
+    let mut o_us = Vec::with_capacity(SAMPLES);
+    for s in 0..SAMPLES {
+        let t0 = Instant::now();
+        black_box(run_sync(&mut dst_sync, s as u64));
+        b_us.push(t0.elapsed().as_nanos() as f64 / 1e3);
+        let t1 = Instant::now();
+        black_box(run_async(&mut dst_async, s as u64));
+        o_us.push(t1.elapsed().as_nanos() as f64 / 1e3);
+    }
+    b_us.sort_by(f64::total_cmp);
+    o_us.sort_by(f64::total_cmp);
+    let (bm, bp95) = (b_us[SAMPLES / 2], b_us[SAMPLES * 95 / 100]);
+    let (om, op95, oiqr) = (o_us[SAMPLES / 2], o_us[SAMPLES * 95 / 100], o_us[SAMPLES * 3 / 4] - o_us[SAMPLES / 4]);
+    println!(
+        "perf_screen_wave15_r2_async_cross_copy_overlap (2 MiB WC copy + submit work): sync med={bm:.1}us (p95={bp95:.1}) -> async-take med={om:.1}us (p95={op95:.1}, iqr={oiqr:.1}) ({:.2}x)",
+        bm / om
+    );
+    assert!(om < bm, "async cross copy must overlap submit work faster than sync");
+}

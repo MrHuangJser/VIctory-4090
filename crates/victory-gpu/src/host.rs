@@ -6560,35 +6560,83 @@ impl Host {
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut batch = Batch::reused();
+        // Wave 15 Rank #3 (`VICTORY_CARD_STEPS_BEFORE_ASK`, default ON): run
+        // `self.card_steps` (~0.5ms, independent of `asked_first`) BEFORE
+        // `watch::ask_first` so `own.list()` joins the single async `ask_first`
+        // call instead of forcing ~5.8/f synchronous `watch::ask_more` syscalls.
+        let card_steps_before_ask = crate::toggled!("VICTORY_CARD_STEPS_BEFORE_ASK");
+        let (mut own, card_steps_clear) = if late && card_steps_before_ask {
+            next("submit: steps given to the card");
+            let res = match self.card_steps(runs, publish && off_line()) {
+                card_steps::CardSteps::Clear => (None, true),
+                card_steps::CardSteps::Taken(taken) => (Some(taken), false),
+                card_steps::CardSteps::Fallback => (None, false),
+            };
+            #[cfg(feature = "diagnostics")]
+            wbi::probe(&self.device, "submit_after_card_steps");
+            ahead.part(12);
+            res
+        } else {
+            (None, false)
+        };
         // `VICTORY_ASK_FIRST`: kick off the submission's write-watch asking
         // immediately from pre-built `DeferredSummary::ask_ranges` (~0.02 ms),
-        // overlapping `victory-ask` with `card_steps`, `Batch::copy_spans`, and
-        // `cross::plan` instead of waiting for `copy_spans` first.
+        // overlapping `victory-ask` with `Batch::copy_spans` and `cross::plan`.
         let mut spans_built_early = false;
+        let mut own_in_early_spans = false;
         let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
             let t_sp = crate::watch::prof_refresh().then(std::time::Instant::now);
             batch.ranges.clear();
+            // 256-entry stack direct-mapped `(first_page, last_page)` tag cache
+            // drops ~70–80% of duplicate cross-list global-CBV `ask_ranges` in ~1ns.
+            let mut dedup_tags = [(usize::MAX, 0usize); 256];
+            let push_dedup = |ranges: &mut Vec<(usize, usize)>,
+                              tags: &mut [(usize, usize); 256],
+                              from: usize,
+                              to: usize| {
+                if from >= to {
+                    return;
+                }
+                let first_page = from >> 16;
+                let last_page = (to - 1) >> 16;
+                let slot = (first_page.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) & 255;
+                if tags[slot] == (first_page, last_page) {
+                    return;
+                }
+                tags[slot] = (first_page, last_page);
+                ranges.push((from, to));
+            };
             let mut all_summarized = true;
             let mut last_cb = 0usize;
-            for list in runs {
+            for list in own
+                .as_ref()
+                .filter(|_| card_steps_before_ask)
+                .map(|o| o.list())
+                .into_iter()
+                .chain(runs.iter().copied())
+            {
                 let def = list.deferred();
                 if let Some((_, cb)) = &def.coming_bundle {
                     let cb_ptr = std::sync::Arc::as_ptr(cb) as usize;
                     if cb_ptr != last_cb {
                         last_cb = cb_ptr;
-                        batch.ranges.extend_from_slice(&cb.ask_ranges);
+                        for &(from, to) in &cb.ask_ranges {
+                            push_dedup(&mut batch.ranges, &mut dedup_tags, from, to);
+                        }
                         for (shadow, from, to) in &cb.unknown_ask_spans {
                             if shadow.asked_ahead() {
-                                batch.ranges.push((*from, *to));
+                                push_dedup(&mut batch.ranges, &mut dedup_tags, *from, *to);
                             }
                         }
                     }
                 }
                 if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
-                    batch.ranges.extend_from_slice(&summary.ask_ranges);
+                    for &(from, to) in &summary.ask_ranges {
+                        push_dedup(&mut batch.ranges, &mut dedup_tags, from, to);
+                    }
                     for (shadow, from, to) in &summary.unknown_ask_spans {
                         if shadow.asked_ahead() {
-                            batch.ranges.push((*from, *to));
+                            push_dedup(&mut batch.ranges, &mut dedup_tags, *from, *to);
                         }
                     }
                 } else if !def.copies.is_empty() {
@@ -6598,6 +6646,13 @@ impl Host {
             }
             if !all_summarized {
                 batch.copy_spans(runs, parts);
+                if card_steps_before_ask
+                    && let Some(o) = &own
+                {
+                    let mut tmp = Vec::new();
+                    batch.add_copy_spans_of(o.list(), &mut tmp);
+                    own_in_early_spans = true;
+                }
                 let Batch { spans, ranges, pre_front_due, .. } = &mut batch;
                 ranges.clear();
                 ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -6617,23 +6672,21 @@ impl Host {
         });
         // Whether flights were settled for the sweep meanwhile.
         let mut settled_for_sweep = false;
-        next("submit: steps given to the card");
-        // Flights in the air ([`late`]): a submission that is waited for
-        // settles them first, one sent ahead only if preparing it reads
-        // what they write.
-        // Or the reads are done on the card, behind the flights.
-        let (mut own, card_steps_clear) = if late {
-            match self.card_steps(runs, publish && off_line()) {
+        let card_steps_clear = if late && !card_steps_before_ask {
+            next("submit: steps given to the card");
+            let (o, clear) = match self.card_steps(runs, publish && off_line()) {
                 card_steps::CardSteps::Clear => (None, true),
                 card_steps::CardSteps::Taken(taken) => (Some(taken), false),
                 card_steps::CardSteps::Fallback => (None, false),
-            }
+            };
+            own = o;
+            #[cfg(feature = "diagnostics")]
+            wbi::probe(&self.device, "submit_after_card_steps");
+            ahead.part(12);
+            clear
         } else {
-            (None, false)
+            card_steps_clear
         };
-        #[cfg(feature = "diagnostics")]
-        wbi::probe(&self.device, "submit_after_card_steps");
-        ahead.part(12);
         next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
         if !late {
@@ -6765,17 +6818,21 @@ impl Host {
             if asked_first.is_some() && spans_built_early {
                 // `batch.spans` and `batch.ranges` already cover every list
                 // submitted by the title; only merge `own.list()` if card_steps
-                // prepended one, avoiding a duplicate 216-list scan.
-                if let Some(own) = &own {
+                // prepended one after `asked_first`.
+                if !own_in_early_spans
+                    && let Some(own) = &own
+                {
                     batch.add_copy_spans_of(own.list(), &mut extra_ranges);
                     batch.ranges.extend_from_slice(&extra_ranges);
                 }
             } else if asked_first.is_some() {
                 // `ask_first` was launched early from `summary.ask_ranges`; build
-                // `batch.spans` (including prepended `own.list()`) now while
-                // `victory-ask` runs concurrently, and collect any newly-watched
-                // or `own.list()` ranges into `extra_ranges` for `ask_more`.
-                if let Some(own) = &own {
+                // `batch.spans` now while `victory-ask` runs concurrently, and
+                // collect any newly-watched (or post-ask `own.list()`) ranges
+                // into `extra_ranges` for `ask_more`.
+                if !card_steps_before_ask
+                    && let Some(own) = &own
+                {
                     let def = own.list().deferred();
                     if let Some(s) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
                         extra_ranges.extend_from_slice(&s.ask_ranges);
@@ -6902,15 +6959,39 @@ impl Host {
                 SPLIT1_PROF[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
             let t_s1_1 = prof_sub.then(std::time::Instant::now);
-            // Defer `wait_send_taken()` until we know `stale_candidates_with`
-            // (O(pending) ~20-entry scan of `batch.pending_spans` + `cross_plan.writers`)
-            // has candidate spans to merge, overlapping `victory-take` with
-            // `ahead_snapshot_into`, span filtering, and `stage_noncarded_conflicts`.
+            // Wave 15 Rank #3: run `stage_noncarded_conflicts` (which touches ONLY
+            // non-carded shadows) BEFORE `wait_send_taken()` (which drains carded
+            // `Card::staging`), overlapping `1.35ms` `wait_send_taken()` even on
+            // submissions that also have `stale_cands`.
             let stale_cands = if behind {
                 batch.stale_candidates_with(&cross_plan.writers)
             } else {
                 Vec::new()
             };
+            let mut noncarded_staged = false;
+            if behind && cross::on() {
+                noncarded_staged = true;
+                if let Some(wait_val) = cross::stage_noncarded_conflicts(
+                    self,
+                    &mut batch,
+                    &cross_plan.writers,
+                    &mut cross_plan.uploads,
+                ) {
+                    cross::note_noncarded_wait();
+                    let waiting = std::time::Instant::now();
+                    if publish {
+                        wait_sent();
+                    }
+                    // SAFETY: `self.fence` and `self.event` are serialised under `submitted`.
+                    unsafe { wait_host_fence(&self.fence, wait_val, self.event, "cross_noncarded") };
+                    let waited = waiting.elapsed();
+                    if prof_sub {
+                        SPLIT1_PROF[6].fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    SUBMISSION_US[1].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                    settled += waited;
+                }
+            }
             let stale = if !stale_cands.is_empty() {
                 // Ensure any prior published submission's async `send::take` has
                 // finished reading `Card::staging` before `stale_under_flights`
@@ -6932,6 +7013,7 @@ impl Host {
                 behind = late && flying();
                 if (behind || crate::shadow::has_gpu_resident()) && cross::on() {
                     cross_plan = cross::plan(&batch, runs);
+                    noncarded_staged = false;
                     if cross_plan.has_waits() {
                         let settling = std::time::Instant::now();
                         self.settle(&mut submitted, WHY_STALE);
@@ -6952,25 +7034,32 @@ impl Host {
                     SPLIT1_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             }
-        }
-        if behind && cross::on()
-            && let Some(wait_val) = cross::stage_noncarded_conflicts(self, &mut batch, &cross_plan.writers, &mut cross_plan.uploads)
-        {
-            cross::note_noncarded_wait();
-            let waiting = std::time::Instant::now();
-            if publish {
-                wait_sent();
+            if !noncarded_staged
+                && behind
+                && cross::on()
+                && let Some(wait_val) = cross::stage_noncarded_conflicts(
+                    self,
+                    &mut batch,
+                    &cross_plan.writers,
+                    &mut cross_plan.uploads,
+                )
+            {
+                cross::note_noncarded_wait();
+                let waiting = std::time::Instant::now();
+                if publish {
+                    wait_sent();
+                }
+                // Fallback wait only if a non-carded conflict could not be staged
+                // as a GPU-ordered transient upload copy.
+                // SAFETY: `self.fence` and `self.event` are serialised under `submitted`.
+                unsafe { wait_host_fence(&self.fence, wait_val, self.event, "cross_noncarded") };
+                let waited = waiting.elapsed();
+                if prof_sub {
+                    SPLIT1_PROF[6].fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
+                }
+                SUBMISSION_US[1].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                settled += waited;
             }
-            // Fallback wait only if a non-carded conflict could not be staged
-            // as a GPU-ordered transient upload copy.
-            // SAFETY: `self.fence` and `self.event` are serialised under `submitted`.
-            unsafe { wait_host_fence(&self.fence, wait_val, self.event, "cross_noncarded") };
-            let waited = waiting.elapsed();
-            if prof_sub {
-                SPLIT1_PROF[6].fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
-            }
-            SUBMISSION_US[1].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-            settled += waited;
         }
         split.part(1);
         #[cfg(feature = "diagnostics")]
@@ -7164,6 +7253,10 @@ impl Host {
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
+        // Ensure any async `CROSS_RING` BAR WC copies queued on `victory-take`
+        // during `stage_noncarded_conflicts` have completed + `_mm_sfence()`d
+        // before `card_take` queues the next `TakeJob` or `publish` submits to GPU.
+        self.wait_cross_copied();
         let (mut card, take) = if publish {
             (
                 None,

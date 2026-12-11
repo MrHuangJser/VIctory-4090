@@ -437,6 +437,9 @@ impl PageEpochs {
             leaf[leaf_base + bit].fetch_max(now, AcqRel);
         }
         bump_shard_epoch(word & (GUARD_SHARDS - 1));
+        for sub in 0..4 {
+            bump_watch_stripe_epoch(word_base + (sub << 4));
+        }
     }
 
     fn collect_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
@@ -639,6 +642,7 @@ fn advance_journal_committed(now: u64) {
 #[inline]
 fn note_global_page(page: usize, parts: u16, now: u64) -> u64 {
     bump_shard_epoch(guard_shard(page));
+    bump_watch_stripe_epoch(page);
     if parts == WHOLE {
         if HAS_PARTIAL.any(page, page + 1) {
             let mut shard = PARTS_SHARDS[parts_shard_idx(page)]
@@ -2690,6 +2694,44 @@ struct AlignedEpoch(std::sync::atomic::AtomicU64);
 static SHARD_EPOCH: [AlignedEpoch; GUARD_SHARDS] =
     [const { AlignedEpoch(std::sync::atomic::AtomicU64::new(1)) }; GUARD_SHARDS];
 
+/// 4096-entry L1/L2-resident (`32 KiB`) per-1-MiB-stripe monotonic write epoch
+/// table for `MEM_WRITE_WATCH` (`watched == 1`) shadows (`VICTORY_WATCH_CLEAN_STRIPES`).
+/// Bumped via `fetch_add(1, Release)` on every `note_global_page` so out-of-order
+/// asking epochs can never miss an invalidation.
+const WATCH_STRIPE_BUCKETS: usize = 4096;
+static WATCH_STRIPE_EPOCHS: [std::sync::atomic::AtomicU64; WATCH_STRIPE_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(1) }; WATCH_STRIPE_BUCKETS];
+
+#[inline]
+fn watch_stripe_bucket(stripe_1mb: usize) -> usize {
+    (stripe_1mb.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) & (WATCH_STRIPE_BUCKETS - 1)
+}
+
+#[inline]
+fn bump_watch_stripe_epoch(page: usize) {
+    WATCH_STRIPE_EPOCHS[watch_stripe_bucket(page >> 4)]
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Snapshots the `(bucket_idx, epoch)` for a 1 MiB virtual-address stripe
+/// (`stripe_1mb = va >> 20`).
+#[inline]
+pub(crate) fn watch_stripe_epoch(stripe_1mb: usize) -> (u16, u64) {
+    let idx = watch_stripe_bucket(stripe_1mb);
+    (idx as u16, WATCH_STRIPE_EPOCHS[idx].load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// Fast 1-load check: returns `true` iff no `note_global_page` touched bucket
+/// `idx` since `watch_stripe_epoch` returned `(idx, epoch)` (masked to 48 bits).
+#[inline]
+pub(crate) fn watch_stripe_epoch_unchanged(idx: u16, epoch48: u64) -> bool {
+    const EP48_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+    (WATCH_STRIPE_EPOCHS[(idx as usize) & (WATCH_STRIPE_BUCKETS - 1)]
+        .load(std::sync::atomic::Ordering::Acquire)
+        & EP48_MASK)
+        == epoch48
+}
+
 #[inline]
 fn bump_shard_epoch(shard: usize) {
     SHARD_EPOCH[shard & (GUARD_SHARDS - 1)]
@@ -2714,6 +2756,13 @@ fn bump_shard_epochs(first: usize, last: usize) {
             bump_shard_epoch(w & (GUARD_SHARDS - 1));
         }
     }
+}
+
+/// Lock-free check whether `[start, end)` is covered by the pre-snapshotted
+/// `ahead` list (without walking `PageEpochs`).
+#[inline]
+pub(crate) fn is_covered_by_ahead_lockfree(ahead: &[(usize, usize)], start: usize, end: usize) -> bool {
+    lockfree_known_epoch(ahead, start, end).is_some()
 }
 
 /// Lock-free per-shard guard-epoch snapshot for `[start, end)` when the range

@@ -392,6 +392,21 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// Per-DXIL-block cache for [`Self::raw_heap_handle_or_null`] (`Source::Loaded`).
+    raw_null_handles: HashMap<(usize, Site, u8, V), V>,
+    /// Dominating-spine DXIL block of the current IR block (`#1B`): advanced
+    /// strictly across `head -> join` of `end_guarded`/`end_guarded_either`
+    /// and linear splits so any value emitted while `self.cur == self.spine_block`
+    /// dominates the remainder of the current IR block.
+    spine_block: usize,
+    /// Per-IR-block dominating-spine cache for `SLOT_STRIDES` (`slot_word`).
+    spine_strides: HashMap<(Site, u8), V>,
+    /// Per-IR-block dominating-spine cache for `slot_buffer_kind`.
+    spine_buf_kind: HashMap<(Site, u8), (V, V, V)>,
+    /// Per-IR-block dominating-spine cache for `handle` (`Source::Loaded`).
+    spine_handles: HashMap<(Site, u8, bool, (u32, u32)), V>,
+    /// Per-IR-block dominating-spine cache for `raw_heap_handle_or_null`.
+    spine_raw_null_handles: HashMap<(Site, u8, V), V>,
     /// The title's heap index of each texture handle made from the heap,
     /// for [`Lower::mark_sampled`].
     heap_indices: HashMap<V, (V, bool)>,
@@ -430,6 +445,10 @@ struct Lower<'a> {
     /// Mesh: clamped vertex count from `GS_ALLOC_REQ` (`min(M0[9:0], max_v, threads)`)
     /// used by `emit_indices` to cull triangles referencing unwritten vertices.
     dynamic_mesh_verts: Option<V>,
+    /// Mesh (`#1A`): clamped primitive count from `GS_ALLOC_REQ` when a single
+    /// `exp prim` post-dominates `GS_ALLOC_REQ` (`passes == 1`), skipping the
+    /// prologue `emit_mesh_cull_loop` and emitting one branchless `emitIndices`.
+    dynamic_mesh_prims: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -1747,6 +1766,12 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            raw_null_handles: HashMap::new(),
+            spine_block: 0,
+            spine_strides: HashMap::new(),
+            spine_buf_kind: HashMap::new(),
+            spine_handles: HashMap::new(),
+            spine_raw_null_handles: HashMap::new(),
             heap_indices: HashMap::new(),
             pending_marks: Vec::new(),
             strides: HashMap::new(),
@@ -1759,6 +1784,7 @@ impl<'a> Lower<'a> {
             console_lanes,
             mesh_alloc_site: None,
             dynamic_mesh_verts: None,
+            dynamic_mesh_prims: None,
             split_lds,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
@@ -2587,6 +2613,11 @@ impl<'a> Lower<'a> {
             }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            self.spine_block = self.cur;
+            self.spine_strides.clear();
+            self.spine_buf_kind.clear();
+            self.spine_handles.clear();
+            self.spine_raw_null_handles.clear();
             self.lds_run = None;
             let preds: Vec<usize> = p.blocks[b]
                 .preds
@@ -6390,6 +6421,9 @@ impl<'a> Lower<'a> {
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;
+        if head == self.spine_block {
+            self.spine_block = join;
+        }
         values
             .iter()
             .map(|&(inside, outside)| {
@@ -6403,37 +6437,44 @@ impl<'a> Lower<'a> {
 
     /// Starts a mutually-exclusive `if (cond_a) { ... } else if (cond_b) { ... } else { default }`
     /// chain: lanes taking `cond_a` jump straight to `join`, skipping the second branch and phi.
-    fn begin_guarded_either(&mut self, cond_a: V, cond_b: V) -> (usize, usize, usize, V) {
+    fn begin_guarded_either(&mut self, cond_a: V, cond_b: V) -> (usize, usize, usize, usize, V) {
+        let head = self.cur;
         let arm_a = self.s.m.new_block();
         let check_b = self.s.m.new_block();
         let arm_b = self.s.m.new_block();
         let join = self.s.m.new_block();
-        self.s.m.terminate(self.cur, Term::CondBr(cond_a, arm_a, check_b));
+        self.s.m.terminate(head, Term::CondBr(cond_a, arm_a, check_b));
         self.cur = arm_a;
-        (check_b, arm_b, join, cond_b)
+        (head, check_b, arm_b, join, cond_b)
     }
 
     /// Finishes the first arm of [`Self::begin_guarded_either`] and enters the second arm.
-    fn else_guarded_either(&mut self, state: (usize, usize, usize, V)) -> (usize, usize, usize) {
-        let (check_b, arm_b, join, cond_b) = state;
+    fn else_guarded_either(
+        &mut self,
+        state: (usize, usize, usize, usize, V),
+    ) -> (usize, usize, usize, usize) {
+        let (head, check_b, arm_b, join, cond_b) = state;
         let end_a = self.cur;
         self.s.m.terminate(end_a, Term::Br(join));
         self.s.m.terminate(check_b, Term::CondBr(cond_b, arm_b, join));
         self.cur = arm_b;
-        (end_a, check_b, join)
+        (head, end_a, check_b, join)
     }
 
     /// Finishes the second arm of [`Self::begin_guarded_either`]; each `(a, b, fallback)` becomes
     /// a 3-way phi in `join`.
     fn end_guarded_either(
         &mut self,
-        state: (usize, usize, usize),
+        state: (usize, usize, usize, usize),
         values: &[(V, V, V)],
     ) -> Vec<V> {
-        let (end_a, check_b, join) = state;
+        let (head, end_a, check_b, join) = state;
         let end_b = self.cur;
         self.s.m.terminate(end_b, Term::Br(join));
         self.cur = join;
+        if head == self.spine_block {
+            self.spine_block = join;
+        }
         values
             .iter()
             .map(|&(va, vb, vd)| {
@@ -6630,6 +6671,7 @@ impl<'a> Lower<'a> {
                     || (!matches!(inst.fields, Fields::Ds { .. })
                         && (name.contains("store") || name.contains("atomic")))
             });
+            let single_emit = self.can_mesh_single_emit(mesh);
             if !has_mem_writes {
                 let z = self.s.m.i32(0);
                 let has_prims = self.s.m.cmp(c, pred::NE, p, z);
@@ -6641,18 +6683,137 @@ impl<'a> Lower<'a> {
                 self.s.m.terminate(c, Term::CondBr(has_prims, live_blk, empty_ret_blk));
                 self.s.m.terminate(empty_ret_blk, Term::Ret);
                 self.cur = live_blk;
-                self.emit_mesh_cull_loop(mesh, p, true);
+                if c == self.spine_block {
+                    self.spine_block = live_blk;
+                }
+                if single_emit {
+                    self.dynamic_mesh_prims = Some(p);
+                } else {
+                    self.emit_mesh_cull_loop(mesh, p, true);
+                }
                 return Ok(());
             }
             self.s
                 .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v_live, p]);
-            self.emit_mesh_cull_loop(mesh, p, true);
+            if single_emit {
+                self.dynamic_mesh_prims = Some(p);
+            } else {
+                self.emit_mesh_cull_loop(mesh, p, true);
+            }
             return Ok(());
         }
         self.s
             .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v_clamped, p]);
-        self.emit_mesh_cull_loop(mesh, p, true);
+        if self.can_mesh_single_emit(mesh) {
+            self.dynamic_mesh_prims = Some(p);
+        } else {
+            self.emit_mesh_cull_loop(mesh, p, true);
+        }
         Ok(())
+    }
+
+    /// True when the mesh shader can skip `emit_mesh_cull_loop` (`#1A`) and emit
+    /// every primitive `0..p` exactly once in `emit_indices` with the lane guard
+    /// folded into `culled`.
+    fn can_mesh_single_emit(&self, mesh: super::shader::Mesh) -> bool {
+        if !super::shader::mesh_single_emit() {
+            return false;
+        }
+        let Some(threads) = self.s.threads.map(|t| t[0]) else {
+            return false;
+        };
+        if threads < mesh.max_primitives || !self.rq.by_header.is_empty() {
+            return false;
+        }
+        let mut prim_block = None;
+        for (&(b, _), e) in &self.exports {
+            if e.target == Target::Primitive {
+                if prim_block.is_some() {
+                    return false;
+                }
+                prim_block = Some(b);
+            }
+        }
+        let Some(b_exp) = prim_block else {
+            return false;
+        };
+        if self.block.get(b_exp).copied().flatten().is_none() {
+            return false;
+        }
+        // Every loop header must have an `exit_caps` entry so `abort_block`
+        // (`Term::Ret`) can never bypass `b_exp`.
+        if self
+            .counters
+            .keys()
+            .any(|&h| !self.exit_caps.values().any(|&(eh, _)| eh == h))
+        {
+            return false;
+        }
+        let exits = &self.x.st.exits;
+        let n = exits.len();
+        // Verify `b_exp` post-dominates entry block `0` (no path from `0` to
+        // `End`/`Indirect` bypasses `b_exp`).
+        if b_exp != 0 {
+            let mut seen = vec![false; n];
+            let mut stack = vec![0usize];
+            seen[0] = true;
+            while let Some(u) = stack.pop() {
+                match exits[u] {
+                    LaneExit::End | LaneExit::Indirect => return false,
+                    LaneExit::Jump(t) => {
+                        if t != b_exp && t < n && !seen[t] {
+                            seen[t] = true;
+                            stack.push(t);
+                        }
+                    }
+                    LaneExit::Branch { taken, not_taken, .. } => {
+                        for t in [taken, not_taken] {
+                            if t != b_exp && t < n && !seen[t] {
+                                seen[t] = true;
+                                stack.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Verify `b_exp` cannot be revisited (not inside a cycle).
+        let mut seen = vec![false; n];
+        let mut stack = Vec::new();
+        match exits[b_exp] {
+            LaneExit::Jump(t) if t < n => stack.push(t),
+            LaneExit::Branch { taken, not_taken, .. } => {
+                if taken < n {
+                    stack.push(taken);
+                }
+                if not_taken < n {
+                    stack.push(not_taken);
+                }
+            }
+            _ => {}
+        }
+        while let Some(u) = stack.pop() {
+            if u == b_exp {
+                return false;
+            }
+            if seen[u] {
+                continue;
+            }
+            seen[u] = true;
+            match exits[u] {
+                LaneExit::Jump(t) if t < n => stack.push(t),
+                LaneExit::Branch { taken, not_taken, .. } => {
+                    if taken < n {
+                        stack.push(taken);
+                    }
+                    if not_taken < n {
+                        stack.push(not_taken);
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     /// Zero-culls primitives `0..p` (`emitIndices(index, 0, 0, 0)`) so any
@@ -7731,7 +7892,11 @@ impl<'a> Lower<'a> {
                                 self.lds_reads += 1;
                             }
                         }
-                        self.cur = self.order_waves(self.cur, self.reached_by_group());
+                        let prev = self.cur;
+                        self.cur = self.order_waves(prev, self.reached_by_group());
+                        if prev == self.spine_block {
+                            self.spine_block = self.cur;
+                        }
                     }
                     self.lds_run = Some(run);
                 } else {
@@ -7777,7 +7942,11 @@ impl<'a> Lower<'a> {
                     if needs_uav_fence {
                         self.memory_fence();
                     }
-                    self.cur = self.order_waves(self.cur, false);
+                    let prev = self.cur;
+                    self.cur = self.order_waves(prev, false);
+                    if prev == self.spine_block {
+                        self.spine_block = self.cur;
+                    }
                 } else {
                     let mode = self.s.m.i32(mode);
                     let void = self.s.t.void;
@@ -7951,7 +8120,11 @@ impl<'a> Lower<'a> {
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
         if self.half_meet {
-            self.cur = self.order_waves(self.cur, self.reached_by_group());
+            let prev = self.cur;
+            self.cur = self.order_waves(prev, self.reached_by_group());
+            if prev == self.spine_block {
+                self.spine_block = self.cur;
+            }
         } else if self.pairs.is_some()
             && !self.had_pair_meet
             && self.group_blocks.as_ref().is_some_and(|g| g.get(self.cur_ir).copied().unwrap_or(false))
@@ -9763,6 +9936,12 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
+                let spine_on = super::shader::spine_handle_cache();
+                if spine_on
+                    && let Some(&h) = self.spine_handles.get(&(*load, *first, sampler, props))
+                {
+                    return Ok(h);
+                }
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
@@ -9773,7 +9952,11 @@ impl<'a> Lower<'a> {
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
                 let h = self.heap_handle_noted(index, sampler, per_lane, props, bounded);
-                self.handles.insert(key, h);
+                if spine_on && self.cur == self.spine_block {
+                    self.spine_handles.insert((*load, *first, sampler, props), h);
+                } else {
+                    self.handles.insert(key, h);
+                }
                 Ok(h)
             }
             Source::Constant(words) if sampler => {
@@ -9859,6 +10042,17 @@ impl<'a> Lower<'a> {
     /// `!is_buffer`, and emits `heap_handle_noted(..., bounded: true)` so the
     /// sentinel slot is never clamped back down to the Texture2D null slot.
     fn raw_heap_handle_or_null(&mut self, src: &Source, is_buffer: V) -> Result<V, Why> {
+        let spine_on = super::shader::spine_handle_cache();
+        if let Source::Loaded { load, first } = src {
+            if spine_on
+                && let Some(&h) = self.spine_raw_null_handles.get(&(*load, *first, is_buffer))
+            {
+                return Ok(h);
+            }
+            if let Some(&h) = self.raw_null_handles.get(&(self.cur, *load, *first, is_buffer)) {
+                return Ok(h);
+            }
+        }
         let (index, per_lane) = match src {
             Source::Loaded { load, first } => (
                 self.heap_index(*load, *first, false)?,
@@ -9896,7 +10090,17 @@ impl<'a> Lower<'a> {
             .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[index, limit]);
         let null_raw = self.s.m.i32(lim + 1);
         let safe_slot = self.s.m.select(c, is_buffer, clamped, null_raw);
-        Ok(self.heap_handle_noted(safe_slot, false, per_lane, (11, 0), true))
+        let h = self.heap_handle_noted(safe_slot, false, per_lane, (11, 0), true);
+        if let Source::Loaded { load, first } = src {
+            if spine_on && self.cur == self.spine_block {
+                self.spine_raw_null_handles
+                    .insert((*load, *first, is_buffer), h);
+            } else {
+                self.raw_null_handles
+                    .insert((self.cur, *load, *first, is_buffer), h);
+            }
+        }
+        Ok(h)
     }
 
     /// The heap index to read descriptor `src` at, `index` being the title's:
@@ -10122,6 +10326,13 @@ impl<'a> Lower<'a> {
     /// in the current block (`is_buffer`: `stride != 0`; `is_cbv`: `VIEW_CONSTANT`
     /// set; neither: null, unmade, or texture slot).
     fn slot_buffer_kind(&mut self, src: &Source) -> Result<Option<(V, V, V)>, Why> {
+        let spine_on = super::shader::spine_handle_cache();
+        if spine_on
+            && let Source::Loaded { load, first } = src
+            && let Some(&cached) = self.spine_buf_kind.get(&(*load, *first))
+        {
+            return Ok(Some(cached));
+        }
         let Some(word) = self.slot_word(src, false)? else {
             return Ok(None);
         };
@@ -10133,7 +10344,14 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let is_buffer = self.s.m.cmp(c, pred::NE, stride, zero);
         let is_cbv = self.s.m.cmp(c, pred::NE, cbv, zero);
-        Ok(Some((stride, is_buffer, is_cbv)))
+        let out = (stride, is_buffer, is_cbv);
+        if spine_on
+            && self.cur == self.spine_block
+            && let Source::Loaded { load, first } = src
+        {
+            self.spine_buf_kind.insert((*load, *first), out);
+        }
+        Ok(Some(out))
     }
 
     /// Whether the typed buffer view `src` names is one of an integer format,
@@ -10167,6 +10385,12 @@ impl<'a> Lower<'a> {
                 Some(RootType::Table) if allow_table => super::shader::SLOT_TABLE_STRIDES,
                 _ => return Ok(None),
             };
+            let spine_on = super::shader::spine_handle_cache();
+            if spine_on
+                && let Some(&v) = self.spine_strides.get(&(*load, *first))
+            {
+                return Ok(Some(v));
+            }
             let key = (self.cur, *load, *first);
             if let Some(&v) = self.strides.get(&key) {
                 return Ok(Some(v));
@@ -10218,7 +10442,11 @@ impl<'a> Lower<'a> {
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
         if let Some(key) = cache_key {
-            self.strides.insert(key, v);
+            if super::shader::spine_handle_cache() && self.cur == self.spine_block {
+                self.spine_strides.insert((key.1, key.2), v);
+            } else {
+                self.strides.insert(key, v);
+            }
         }
         Ok(Some(v))
     }
@@ -14832,10 +15060,13 @@ impl<'a> Lower<'a> {
                 let align = self.s.m.i32(4);
                 if let Some((_, is_buffer, is_cbv)) = slot_info {
                     let zero = self.s.m.i32(0);
-                    if super::shader::heap_cbv_raw() && super::shader::raw_views() == 0 {
+                    if (super::shader::heap_cbv_raw()
+                        || (!uav && super::shader::tbuf_branchless()))
+                        && super::shader::raw_views() == 0
+                    {
                         let x = if !uav {
                             let h = self.raw_heap_handle_or_null(src, is_buffer)?;
-                            self.load_subword(byte, bits, signed, |l, at| {
+                            let raw = self.load_subword(byte, bits, signed, |l, at| {
                                 let b = l.cur;
                                 let r = l.s.op(
                                     b,
@@ -14847,7 +15078,8 @@ impl<'a> Lower<'a> {
                                 );
                                 let f = l.s.m.extract(b, r, 0);
                                 l.as_int(f)
-                            })
+                            });
+                            self.s.m.select(self.cur, is_buffer, raw, zero)
                         } else {
                             let g = and_guard(self, is_buffer);
                             let at = self.begin_guarded(g);
@@ -15704,25 +15936,36 @@ impl<'a> Lower<'a> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
-            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            if threads > mesh.max_primitives {
-                let p = self.s.m.i32(mesh.max_primitives);
-                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p);
-                match guard {
-                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
-                    None => Some(in_bounds),
+        let (outer_guard, fold_guard) = if let Some(p) = self.dynamic_mesh_prims {
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p);
+            (Some(in_bounds), guard)
+        } else {
+            let g = if let Some(mesh) = self.s.mesh {
+                let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
+                if threads > mesh.max_primitives {
+                    let p = self.s.m.i32(mesh.max_primitives);
+                    let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p);
+                    match guard {
+                        Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                        None => Some(in_bounds),
+                    }
+                } else {
+                    guard
                 }
             } else {
                 guard
-            }
-        } else {
-            guard
+            };
+            (g, None)
         };
-        let at = self.begin_guarded(guard);
+        let at = self.begin_guarded(outer_guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
         let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+        if let Some(g) = fold_guard {
+            let t = self.s.m.bool(true);
+            let inactive = self.s.m.bin(c, Bin::Xor, g, t);
+            culled = self.s.m.bin(c, Bin::Or, culled, inactive);
+        }
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.

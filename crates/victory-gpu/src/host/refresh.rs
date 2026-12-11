@@ -670,18 +670,21 @@ impl Batch {
         let mut front_tw_max = 0usize;
         let mut cb_state = (false, 0usize, 0usize);
         for list in runs {
-            let def = list.deferred();
+            let mut def = list.deferred();
             let coming_split = def.coming_bundle.as_ref().and_then(|(at, cb)| {
                 let split = (*at).min(def.copies.len());
                 let has_pre_write = def.copies[..split]
                     .iter()
                     .any(|s| matches!(s, Step::Copy(..) | Step::Placed(_) | Step::Run(_) | Step::GpuWrite(..)));
-                has_pre_write.then_some((split, cb))
+                has_pre_write.then_some((split, cb.clone()))
             });
             if let Some((split, cb)) = coming_split {
-                if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
-                    for (shadow, all_from, all_to, _, _, flags) in &summary.spans {
+                let copies_len = def.copies.len();
+                if let Some(summary) = def.summary.as_mut().filter(|s| s.copies_len == copies_len) {
+                    for (shadow, all_from, all_to, _, _, flags) in &mut summary.spans {
                         if (*flags & 24) == 0 && shadow.asked_ahead() && *all_from < *all_to {
+                            *flags |= 8;
+                            summary.ask_ranges.push((*all_from, *all_to));
                             self.extra_ask_ranges.push((*all_from, *all_to));
                         }
                     }
@@ -878,9 +881,12 @@ impl Batch {
                     }
                 }
             }
-            if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
-                for (shadow, all_from, all_to, pre_from, pre_to, flags) in &summary.spans {
+            let copies_len = def.copies.len();
+            if let Some(summary) = def.summary.as_mut().filter(|s| s.copies_len == copies_len) {
+                for (shadow, all_from, all_to, pre_from, pre_to, flags) in &mut summary.spans {
                     if (*flags & 24) == 0 && shadow.asked_ahead() && *all_from < *all_to {
+                        *flags |= 8;
+                        summary.ask_ranges.push((*all_from, *all_to));
                         self.extra_ask_ranges.push((*all_from, *all_to));
                     }
                     let key = std::sync::Arc::as_ptr(shadow) as usize;

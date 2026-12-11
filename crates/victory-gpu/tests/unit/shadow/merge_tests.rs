@@ -611,28 +611,41 @@ fn clean_stripe_epochs_hits_subspans_and_1mib_stripes_and_invalidates_on_pending
     use std::sync::atomic::Ordering;
     // Allocate a 2 MiB shadow covering two 1 MiB stripe slots.
     const TWO_MIB: usize = 2 << 20;
-    const ONE_MIB: usize = 1 << 20;
     let mut title = vec![0u8; TWO_MIB];
     let mut host_mem = vec![0u8; TWO_MIB];
     let start = title.as_mut_ptr() as usize;
     let shadow = Shadow::unbacked(start as u64, host_mem.as_mut_ptr(), TWO_MIB as u64, false);
-    assert_eq!(shadow.clean_stripe_epochs.len(), 2);
-    assert!(!shadow.clean_stripes_unchanged(start, start + ONE_MIB));
+    let base_stripe = start >> 20;
+    let expected_stripes = ((start + TWO_MIB - 1) >> 20) - base_stripe + 1;
+    assert_eq!(shadow.clean_stripe_epochs.len(), expected_stripes);
+    let stripe0_end = ((base_stripe + 1) << 20).min(start + TWO_MIB);
+    assert!(!shadow.clean_stripes_unchanged(start, stripe0_end));
 
     // Simulate stripe 0 stamped with a live epoch matching shard 0's current epoch
-    // (using `shard_epoch_unchanged` oracle): slot 0 hits for both full 1 MiB
-    // stripe and a 64 KiB sub-span, while unstamped slot 1 misses!
+    // (using `shard_epoch_unchanged` oracle): slot 0 hits for both full VA stripe 0
+    // and a sub-span inside it, while unstamped slot 1 misses!
     let ep0 = (1..=64u64).find(|&e| crate::watch::shard_epoch_unchanged(0, e)).unwrap_or(0);
     if ep0 != 0 {
-        shadow.clean_stripe_epochs[0].store(ep0 & 0x00FF_FFFF_FFFF_FFFF, Ordering::Release);
-        assert!(shadow.clean_stripes_unchanged(start, start + ONE_MIB));
-        assert!(shadow.clean_stripes_unchanged(start + 0x10000, start + 0x20000));
-        assert!(!shadow.clean_stripes_unchanged(start + ONE_MIB, start + TWO_MIB));
+        shadow.clean_stripe_epochs[0].store(ep0 & 0x0000_FFFF_FFFF_FFFF, Ordering::Release);
+        assert!(shadow.clean_stripes_unchanged(start, stripe0_end));
+        assert!(shadow.clean_stripes_unchanged(start, (start + 0x10000).min(stripe0_end)));
+        assert!(!shadow.watch_clean_stripes_unchanged(start, stripe0_end), "GUARDED stamp must not match WATCHED");
+        assert!(!shadow.clean_stripes_unchanged(stripe0_end, start + TWO_MIB));
         assert!(!shadow.clean_stripes_unchanged(start, start + TWO_MIB));
         // Clearing stripes on pending GPU write invalidates slot 0 immediately.
         shadow.clear_clean_stripes();
-        assert!(!shadow.clean_stripes_unchanged(start, start + ONE_MIB));
+        assert!(!shadow.clean_stripes_unchanged(start, stripe0_end));
     }
+
+    // Verify BIT63-tagged `MEM_WRITE_WATCH` (`watched == 1`) clean-stripe round-trip.
+    let (idx, wep) = crate::watch::watch_stripe_epoch(base_stripe);
+    let wep48 = wep & 0x0000_FFFF_FFFF_FFFF;
+    shadow.commit_watch_stripes_if_unchanged(&[(0, idx, wep48)]);
+    assert!(shadow.watch_clean_stripes_unchanged(start, stripe0_end));
+    assert!(!shadow.clean_stripes_unchanged(start, stripe0_end), "WATCHED BIT63 stamp must not match GUARDED");
+    assert!(!shadow.watch_clean_stripes_unchanged(stripe0_end, start + TWO_MIB));
+    shadow.clear_clean_stripes();
+    assert!(!shadow.watch_clean_stripes_unchanged(start, stripe0_end));
 }
 
 #[test]

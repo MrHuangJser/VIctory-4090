@@ -322,6 +322,9 @@ fn every_switch_of_the_translator_is_in_the_key() {
         // Keyed semantically when active (`raw_views() == 0`).
         "VICTORY_HEAP_CBV_RAW",
         "VICTORY_TBUF_BRANCHLESS",
+        // Keyed semantically (default on in production).
+        "VICTORY_MESH_SINGLE_EMIT",
+        "VICTORY_SPINE_HANDLE_CACHE",
     ];
     // What it says or writes out beside a translation, the host it is told
     // of (`host_settings` holds what it learns of it), and where its tools are.
@@ -415,6 +418,8 @@ fn semantic_defaults_and_diagnostics_do_not_bust_cache_or_fingerprint() {
         "VICTORY_EARLY_DEPTH",
         "VICTORY_HEAP_CBV_RAW",
         "VICTORY_TBUF_BRANCHLESS",
+        "VICTORY_MESH_SINGLE_EMIT",
+        "VICTORY_SPINE_HANDLE_CACHE",
         "VICTORY_ADAPTER",
         "VICTORY_WAVE_WHY",
         "VICTORY_SHADER_CENSUS",
@@ -462,4 +467,14 @@ fn semantic_defaults_and_diagnostics_do_not_bust_cache_or_fingerprint() {
     let tbuf_zero = key_with(ME, &clear, &[("VICTORY_TBUF_BRANCHLESS", "0")]);
     assert_eq!(base, tbuf_one, "unset and explicit TBUF_BRANCHLESS=1 must share one key");
     assert_ne!(base, tbuf_zero, "disabling TBUF_BRANCHLESS=0 must produce a distinct key");
+
+    let mesh_emit_one = key_with(ME, &clear, &[("VICTORY_MESH_SINGLE_EMIT", "1")]);
+    let mesh_emit_zero = key_with(ME, &clear, &[("VICTORY_MESH_SINGLE_EMIT", "0")]);
+    assert_eq!(base, mesh_emit_one, "unset and explicit MESH_SINGLE_EMIT=1 must share one key");
+    assert_ne!(base, mesh_emit_zero, "disabling MESH_SINGLE_EMIT=0 must produce a distinct key");
+
+    let spine_one = key_with(ME, &clear, &[("VICTORY_SPINE_HANDLE_CACHE", "1")]);
+    let spine_zero = key_with(ME, &clear, &[("VICTORY_SPINE_HANDLE_CACHE", "0")]);
+    assert_eq!(base, spine_one, "unset and explicit SPINE_HANDLE_CACHE=1 must share one key");
+    assert_ne!(base, spine_zero, "disabling SPINE_HANDLE_CACHE=0 must produce a distinct key");
 }

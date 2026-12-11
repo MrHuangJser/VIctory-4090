@@ -191,6 +191,18 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::tbuf_branchless() {
             bytes.extend_from_slice(b"VICTORY_TBUF_BRANCHLESS=1\0");
         }
+        // Single-pass branchless `emitIndices` (`VICTORY_MESH_SINGLE_EMIT`,
+        // default on in production): keyed semantically so unset and `=1`
+        // share the default key and `=0` is distinct.
+        if victory_shader::emit::mesh_single_emit() {
+            bytes.extend_from_slice(b"VICTORY_MESH_SINGLE_EMIT=1\0");
+        }
+        // IR-block dominating-spine handle/stride cache
+        // (`VICTORY_SPINE_HANDLE_CACHE`, default on in production): keyed
+        // semantically so unset and `=1` share the default key and `=0` is distinct.
+        if victory_shader::emit::spine_handle_cache() {
+            bytes.extend_from_slice(b"VICTORY_SPINE_HANDLE_CACHE=1\0");
+        }
         // PC-HLSL fast-float mode (`VICTORY_FAST_FLOAT`): keyed only when
         // non-zero so strict-IEEE default caches keep their key.
         let ff = victory_shader::emit::fast_float();

@@ -2891,3 +2891,255 @@ fn wave12_tbuf_branchless_dxil_pre_screen() {
         "[DXIL-PRE-SCREEN] Wave12 Reserve 12-C (0xbc strict IEEE): tbuf_load_format insts {insts_off}->{insts_on} (0 phi, NULL_RAW_SLOT={expected_null_raw}, dxil.dll=OK) | buffer_load preserves Ada LDC (cbufferLoadLegacy=OK)"
     );
 }
+
+#[test]
+fn wave15_rank1_dxil_pre_screen() {
+    use super::census::{self, KINDS};
+    use super::shader::{
+        HEAP_CBV_RAW_HERE, MESH_SINGLE_EMIT_HERE, RAW_VIEWS_HERE, SPINE_HANDLE_CACHE_HERE,
+        TBUF_BRANCHLESS_HERE,
+    };
+    use crate::native::{ComputeIo, HwStage, MeshIo, NativeProgram, RootParam, RootType, StageIo};
+
+    assert_eq!(super::fast_float::DEFAULT_PROD, 0xbc, "Wave 15 Rank #1 must keep strict IEEE 0xbc");
+
+    let c_of = |c: &census::Census, kind: &str| -> u32 {
+        c.counts[KINDS.iter().position(|k| *k == kind).expect("census kind")]
+    };
+    let validate_dxil = |dxil: &[u8], label: &str| {
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(None) {
+            let mut buf = dxil.to_vec();
+            v.validate(&mut buf)
+                .unwrap_or_else(|e| panic!("{label} dxil.dll validation failed: {e}"));
+        }
+        #[cfg(not(windows))]
+        let _ = (dxil, label);
+    };
+    let empty_dxbc = crate::dxbc::build(&[]);
+    let empty_c = Container::parse(&empty_dxbc).unwrap();
+
+    // --- #1A: Single-pass branchless emitIndices in mesh shaders ---
+    let prim: u32 = (1 << 10) | (2 << 20);
+    let m0_val: u32 = (48 << 12) | 64;
+    let mesh_words = [
+        0xBEFC_03FF, // s_mov_b32 m0, literal
+        m0_val,
+        0xBF90_0009, // s_sendmsg GS_ALLOC_REQ
+        0x7E08_02F2, // v_mov_b32 v4, 1.0
+        0x7E0A_02F2, // v_mov_b32 v5, 1.0
+        0x7E0C_02F2, // v_mov_b32 v6, 1.0
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0x7E12_02FF, // v_mov_b32 v9, prim
+        prim,
+        0xF800_0941, // exp prim v9
+        0x0000_0009,
+        0xF800_08CF, // exp pos0 v4..v7
+        0x0706_0504,
+        0xBF81_0000, // s_endpgm
+    ];
+    let mesh_native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: false,
+        vgprs: 10,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ms(MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads: 64,
+            max_vertices: 64,
+            max_primitives: 64,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code: mesh_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let sig_pos = SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    };
+    let osg1 = container::signature(&[sig_pos], false);
+    let mesh_dxbc = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+    let mesh_c = Container::parse(&mesh_dxbc).unwrap();
+    let mp = ir::build(&mesh_native.code, false, 10).unwrap();
+    let mst = structure::structure(&mp).unwrap();
+    let mres = resource::track(&mp, &mesh_native.layout, HwStage::Ms, Some(&mst)).unwrap();
+    let mio = io::raise(&mp, &mesh_native).unwrap();
+
+    let emit_1a = |on: bool| -> (Vec<u8>, census::Census) {
+        let old = MESH_SINGLE_EMIT_HERE.replace(Some(on));
+        let res = census::counting(|| {
+            let s = emit(&mesh_c, &mesh_native, &mp, &mst, &mio, &mres).unwrap();
+            let counts = census::take(&s.dxil).expect("census");
+            (s.dxil, counts)
+        });
+        MESH_SINGLE_EMIT_HERE.set(old);
+        res
+    };
+    let (dxil_1a_off, cen_1a_off) = emit_1a(false);
+    let (dxil_1a_on, cen_1a_on) = emit_1a(true);
+    validate_dxil(&dxil_1a_off, "1A mesh_single_emit=off");
+    validate_dxil(&dxil_1a_on, "1A mesh_single_emit=on");
+    let m_off = c_of(&cen_1a_off, "total");
+    let m_on = c_of(&cen_1a_on, "total");
+    assert!(m_on < m_off, "Rank #1A must shrink mesh DXIL insts ({m_off} -> {m_on})");
+    #[cfg(windows)]
+    if let (Some(ir_off), Some(ir_on)) = (dump_dxil(&dxil_1a_off), dump_dxil(&dxil_1a_on)) {
+        let off_emits = ir_off.matches("call void @dx.op.emitIndices").count();
+        let on_emits = ir_on.matches("call void @dx.op.emitIndices").count();
+        assert_eq!(off_emits, 2, "sanity: mesh_single_emit=off emits 2 emitIndices:\n{ir_off}");
+        assert_eq!(on_emits, 1, "Rank #1A: mesh_single_emit=on must emit 1 emitIndices:\n{ir_on}");
+    }
+
+    // --- #1B: IR-block dominating-spine caching across guarded splits ---
+    // 2x buffer_load_dwordx4 (each splits via begin_guarded_either) + 2x tbuffer_load_format_xyzw
+    // all from the SAME ResourceHeap descriptor s[4:7] in one IR block.
+    let spine_words: [u32; 17] = [
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xF408_0100, // s_load_dwordx4 s[4:7], s[0:1], 0
+        0xFA00_0000,
+        0xE038_1000, // buffer_load_dwordx4 v[0:3], v4, s[4:7], 0 offen
+        0x8001_0004,
+        0xE038_1010, // buffer_load_dwordx4 v[8:11], v4, s[4:7], 16 offen
+        0x8001_0804,
+        0xEA6B_1000, // tbuffer_load_format_xyzw v[12:15], v4, s[4:7], 0 format:77 offen
+        0x8001_0C04,
+        0xEA6B_1010, // tbuffer_load_format_xyzw v[16:19], v4, s[4:7], 16 format:77 offen
+        0x8001_1004,
+        0x0600_1100, // v_add_f32 v0, v0, v8
+        0x0600_1900, // v_add_f32 v0, v0, v12
+        0x0600_2100, // v_add_f32 v0, v0, v16
+        0xDC70_8000, // global_store_dword v[6:7], v0, off
+        0x007D_0006,
+        0xBF81_0000, // s_endpgm
+    ];
+    let spine_native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 20,
+        layout: vec![RootParam {
+            root: RootType::ResourceHeap,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 0,
+            threads: [32, 1, 1],
+        }),
+        code: spine_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let sp = ir::build(&spine_native.code, false, 20).unwrap();
+    let sst = structure::structure(&sp).unwrap();
+    let sres = resource::track(&sp, &spine_native.layout, HwStage::Cs, Some(&sst)).unwrap();
+    let sio = io::raise(&sp, &spine_native).unwrap();
+
+    // Test #1B at lowering level (`shader_opt=0`) AND validate final optimized DXIL (`opt=ALL`):
+    // `spine_handle_cache` deduplicates SLOT_STRIDES + handle emission across guarded splits
+    // right in `Lower`, eliminating redundant pre-opt IR and surviving barriers/stores.
+    let emit_1b = |on: bool, opt_bits: u32| -> (Vec<u8>, census::Census) {
+        let old_raw = RAW_VIEWS_HERE.replace(Some(0));
+        let old_cbv = HEAP_CBV_RAW_HERE.replace(Some(false));
+        let old_tbuf = TBUF_BRANCHLESS_HERE.replace(Some(true));
+        let old_spine = SPINE_HANDLE_CACHE_HERE.replace(Some(on));
+        let res = super::with_shader_opt(opt_bits, || {
+            census::counting(|| {
+                let s = emit(&empty_c, &spine_native, &sp, &sst, &sio, &sres).unwrap();
+                let counts = census::take(&s.dxil).expect("census");
+                (s.dxil, counts)
+            })
+        });
+        SPINE_HANDLE_CACHE_HERE.set(old_spine);
+        TBUF_BRANCHLESS_HERE.set(old_tbuf);
+        HEAP_CBV_RAW_HERE.set(old_cbv);
+        RAW_VIEWS_HERE.set(old_raw);
+        res
+    };
+    let (dxil_1b_off, cen_1b_off) = emit_1b(false, 0);
+    let (dxil_1b_on, cen_1b_on) = emit_1b(true, 0);
+    let (dxil_1b_opt, _) = emit_1b(true, super::bitcode::opt::DEFAULT);
+    validate_dxil(&dxil_1b_off, "1B spine_handle_cache=off");
+    validate_dxil(&dxil_1b_on, "1B spine_handle_cache=on");
+    validate_dxil(&dxil_1b_opt, "1B spine_handle_cache=on (opt)");
+    let s_off = c_of(&cen_1b_off, "total");
+    let s_on = c_of(&cen_1b_on, "total");
+    assert!(s_on < s_off, "Rank #1B must shrink DXIL insts ({s_off} -> {s_on})");
+    #[cfg(windows)]
+    if let (Some(ir_off), Some(ir_on)) = (dump_dxil(&dxil_1b_off), dump_dxil(&dxil_1b_on)) {
+        let off_loads = ir_off.matches("call %dx.types.ResRet.f32 @dx.op.rawBufferLoad").count();
+        let on_loads = ir_on.matches("call %dx.types.ResRet.f32 @dx.op.rawBufferLoad").count();
+        let off_h = ir_off.matches("call %dx.types.Handle @dx.op.createHandleFromHeap").count();
+        let on_h = ir_on.matches("call %dx.types.Handle @dx.op.createHandleFromHeap").count();
+        assert!(
+            on_loads < off_loads && on_h < off_h,
+            "Rank #1B must deduplicate SLOT_STRIDES loads ({off_loads}->{on_loads}) and heap handles ({off_h}->{on_h}):\n{ir_on}"
+        );
+    }
+
+    // --- #1C: Branchless 8/16-bit meshlet index load (buffer_load_ushort) ---
+    // MUBUF opcode 10 (buffer_load_ushort): 0xE000_0000 | (10 << 18) | (1 << 12) = 0xE028_1000
+    let u16_words: [u32; 8] = [
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xF408_0100, // s_load_dwordx4 s[4:7], s[0:1], 0
+        0xFA00_0000,
+        0xE028_1000, // buffer_load_ushort v0, v4, s[4:7], 0 offen
+        0x8001_0004,
+        0xDC70_8000, // global_store_dword v[6:7], v0, off
+        0x007D_0006,
+        0xBF81_0000, // s_endpgm
+    ];
+    let u16_native = NativeProgram {
+        vgprs: 8,
+        code: u16_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        ..spine_native
+    };
+    let up = ir::build(&u16_native.code, false, 8).unwrap();
+    let ust = structure::structure(&up).unwrap();
+    let ures = resource::track(&up, &u16_native.layout, HwStage::Cs, Some(&ust)).unwrap();
+    let uio = io::raise(&up, &u16_native).unwrap();
+    let expected_null_raw = (super::view_heap_limit() + 1).to_string();
+    let emit_1c = |on: bool| -> (Vec<u8>, census::Census) {
+        let old_raw = RAW_VIEWS_HERE.replace(Some(0));
+        let old_cbv = HEAP_CBV_RAW_HERE.replace(Some(false));
+        let old_tbuf = TBUF_BRANCHLESS_HERE.replace(Some(on));
+        let res = census::counting(|| {
+            let s = emit(&empty_c, &u16_native, &up, &ust, &uio, &ures).unwrap();
+            let counts = census::take(&s.dxil).expect("census");
+            (s.dxil, counts)
+        });
+        TBUF_BRANCHLESS_HERE.set(old_tbuf);
+        HEAP_CBV_RAW_HERE.set(old_cbv);
+        RAW_VIEWS_HERE.set(old_raw);
+        res
+    };
+    let (dxil_1c_off, cen_1c_off) = emit_1c(false);
+    let (dxil_1c_on, cen_1c_on) = emit_1c(true);
+    validate_dxil(&dxil_1c_off, "1C u16 tbuf_branchless=off");
+    validate_dxil(&dxil_1c_on, "1C u16 tbuf_branchless=on");
+    let u_off = c_of(&cen_1c_off, "total");
+    let u_on = c_of(&cen_1c_on, "total");
+    assert!(u_on < u_off, "Rank #1C must shrink u16 load DXIL insts ({u_off} -> {u_on})");
+    #[cfg(windows)]
+    if let (Some(ir_off), Some(ir_on)) = (dump_dxil(&dxil_1c_off), dump_dxil(&dxil_1c_on)) {
+        assert!(ir_off.contains(" = phi "), "sanity: 1C off emits phi:\n{ir_off}");
+        assert!(!ir_on.contains(" = phi "), "Rank #1C: 1C on must eliminate phi:\n{ir_on}");
+        let sel_pat = format!(", i32 {expected_null_raw}");
+        assert!(ir_on.contains(&sel_pat), "Rank #1C: must redirect to NULL_RAW_SLOT:\n{ir_on}");
+    }
+
+    eprintln!(
+        "[DXIL-PRE-SCREEN] Wave15 Rank#1 (0xbc strict IEEE): 1A mesh emitIndices 2->1 (insts {m_off}->{m_on}) | 1B spine cache insts {s_off}->{s_on} | 1C u16 meshlet load insts {u_off}->{u_on} (0 phi, NULL_RAW_SLOT={expected_null_raw}, dxil.dll=OK)"
+    );
+}

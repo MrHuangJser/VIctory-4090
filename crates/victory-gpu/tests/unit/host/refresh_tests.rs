@@ -1805,3 +1805,111 @@ fn perf_screen_wave14_r2_pending_spans_and_small_inline() {
         bbm / bom
     );
 }
+
+#[test]
+fn ask_first_l1_page_tag_dedup_preserves_every_unique_page_span() {
+    // Verify the 256-entry direct-mapped `(first_page, last_page)` tag cache
+    // used in `Host::submit` `asked_first` never drops a unique 64 KiB page span
+    // while deduplicating repeated cross-list global-CBV spans.
+    let mut dedup_tags = [(usize::MAX, 0usize); 256];
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let push_dedup = |ranges: &mut Vec<(usize, usize)>,
+                      tags: &mut [(usize, usize); 256],
+                      from: usize,
+                      to: usize| {
+        if from >= to {
+            return;
+        }
+        let first_page = from >> 16;
+        let last_page = (to - 1) >> 16;
+        let slot = (first_page.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) & 255;
+        if tags[slot] == (first_page, last_page) {
+            return;
+        }
+        tags[slot] = (first_page, last_page);
+        ranges.push((from, to));
+    };
+    let unique: Vec<(usize, usize)> = (0..64)
+        .map(|i| (0x4000_0000 + i * 0x2_0000, 0x4000_0000 + i * 0x2_0000 + 0x1_0000))
+        .collect();
+    // 160 command lists repeating the same 64 global-CBV spans = 10,240 raw entries.
+    for _ in 0..160 {
+        for &(from, to) in &unique {
+            push_dedup(&mut out, &mut dedup_tags, from, to);
+        }
+    }
+    assert!(out.len() <= 256, "dedup must collapse 10,240 repeated spans (got {})", out.len());
+    let mut covered: Vec<(usize, usize)> = out.iter().map(|&(a, b)| (a >> 16, (b - 1) >> 16)).collect();
+    covered.sort_unstable();
+    covered.dedup();
+    let expected: Vec<(usize, usize)> = unique.iter().map(|&(a, b)| (a >> 16, (b - 1) >> 16)).collect();
+    assert_eq!(covered, expected);
+}
+
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave15_r3_ask_first_l1_dedup() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const WARMUP: usize = 6;
+    const SAMPLES: usize = 25;
+    // 160 lists x 64 global-CBV spans = 10,240 raw ranges per submission.
+    let per_list: Vec<(usize, usize)> = (0..64)
+        .map(|i| (0x4000_0000 + i * 0x3_0000, 0x4000_0000 + i * 0x3_0000 + 0x1_0000))
+        .collect();
+    let mut raw: Vec<(usize, usize)> = Vec::with_capacity(160 * 64);
+    let mut dedup: Vec<(usize, usize)> = Vec::with_capacity(256);
+
+    let mut run_raw = || -> usize {
+        raw.clear();
+        for _ in 0..160 {
+            raw.extend_from_slice(black_box(&per_list));
+        }
+        raw.sort_unstable();
+        raw.dedup();
+        raw.len()
+    };
+    let mut run_dedup = || -> usize {
+        dedup.clear();
+        let mut tags = [(usize::MAX, 0usize); 256];
+        for _ in 0..160 {
+            for &(from, to) in black_box(&per_list) {
+                let first_page = from >> 16;
+                let last_page = (to - 1) >> 16;
+                let slot = (first_page.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) & 255;
+                if tags[slot] != (first_page, last_page) {
+                    tags[slot] = (first_page, last_page);
+                    dedup.push((from, to));
+                }
+            }
+        }
+        dedup.sort_unstable();
+        dedup.dedup();
+        dedup.len()
+    };
+    assert_eq!(run_raw(), run_dedup());
+
+    for _ in 0..WARMUP {
+        black_box(run_raw());
+        black_box(run_dedup());
+    }
+    let mut b_us = Vec::with_capacity(SAMPLES);
+    let mut o_us = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        black_box(run_raw());
+        b_us.push(t0.elapsed().as_nanos() as f64 / 1e3);
+        let t1 = Instant::now();
+        black_box(run_dedup());
+        o_us.push(t1.elapsed().as_nanos() as f64 / 1e3);
+    }
+    b_us.sort_by(f64::total_cmp);
+    o_us.sort_by(f64::total_cmp);
+    let (bm, bp95) = (b_us[SAMPLES / 2], b_us[SAMPLES * 95 / 100]);
+    let (om, op95, oiqr) = (o_us[SAMPLES / 2], o_us[SAMPLES * 95 / 100], o_us[SAMPLES * 3 / 4] - o_us[SAMPLES / 4]);
+    println!(
+        "perf_screen_wave15_r3_ask_first_l1_dedup (160 lists x 64 spans): raw+sort med={bm:.1}us (p95={bp95:.1}) -> l1_dedup+sort med={om:.1}us (p95={op95:.1}, iqr={oiqr:.1}) ({:.2}x)",
+        bm / om
+    );
+}

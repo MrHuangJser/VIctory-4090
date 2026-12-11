@@ -203,25 +203,108 @@ pub(super) struct TakeJob {
 // SAFETY: `Shadow` and `send::Own` are `Send`; `TakeJob` transfers ownership to `victory-take`.
 unsafe impl Send for TakeJob {}
 
-pub(super) static TAKE_QUEUE: Mutex<std::collections::VecDeque<TakeJob>> = Mutex::new(std::collections::VecDeque::new());
+pub(super) enum TakeMsg {
+    SendTake(TakeJob),
+    CrossCopy {
+        seq: u64,
+        base_ptr: usize,
+        on_card: bool,
+        chunks: Vec<(usize, usize, usize)>,
+    },
+}
+
+// SAFETY: `TakeJob` is `Send`; `CrossCopy` carries a raw BAR/upload address kept alive
+// in `cross::Plan::uploads` until `wait_cross_copied()` completes.
+unsafe impl Send for TakeMsg {}
+
+pub(super) static TAKE_QUEUE: Mutex<std::collections::VecDeque<TakeMsg>> = Mutex::new(std::collections::VecDeque::new());
 pub(super) static TAKE_WAKE: std::sync::Condvar = std::sync::Condvar::new();
 
-pub(super) fn start_async_send_take(
-    dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)>,
-    placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
-) -> AsyncSendTake {
+fn ensure_take_worker() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("victory-take".into()).spawn(take_worker) {
             fail(format_args!("no thread to run async send::take: {e}"));
         }
     });
+}
+
+pub(super) fn start_async_send_take(
+    dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)>,
+    placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
+) -> AsyncSendTake {
+    ensure_take_worker();
     let seq = TAKE_PUBLISHED.fetch_add(1, Ordering::AcqRel) + 1;
     let result = std::sync::Arc::new((Mutex::new(None), std::sync::Condvar::new()));
     let job = TakeJob { seq, dirty, placed, result: std::sync::Arc::clone(&result) };
-    TAKE_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+    TAKE_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(TakeMsg::SendTake(job));
     TAKE_WAKE.notify_one();
     AsyncSendTake { result }
+}
+
+/// Whether `stage_noncarded_conflicts` offloads `CROSS_RING` BAR WC copies onto
+/// `victory-take` (`VICTORY_ASYNC_CROSS_COPY=0` disables; on by default).
+pub(super) fn async_cross_copy_on() -> bool {
+    crate::toggled!("VICTORY_ASYNC_CROSS_COPY")
+}
+
+static CROSS_COPY_PUBLISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CROSS_COPY_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CROSS_COPY_LOCK: Mutex<u64> = Mutex::new(0);
+static CROSS_COPY_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn mark_cross_copied(seq: u64) {
+    let mut done = CROSS_COPY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if seq > *done {
+        *done = seq;
+    }
+    CROSS_COPY_DONE.store(*done, Ordering::Release);
+    drop(done);
+    CROSS_COPY_MOVED.notify_all();
+}
+
+/// Enqueues a non-carded `CROSS_RING` upload copy onto `victory-take` so it
+/// overlaps `refresh_front` + `run_deferred` off `victory-submit` and CCD1.
+pub(super) fn queue_cross_copy_async(base_ptr: usize, on_card: bool, chunks: Vec<(usize, usize, usize)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    ensure_take_worker();
+    let seq = CROSS_COPY_PUBLISHED.fetch_add(1, Ordering::AcqRel) + 1;
+    TAKE_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(TakeMsg::CrossCopy { seq, base_ptr, on_card, chunks });
+    TAKE_WAKE.notify_one();
+}
+
+/// Waits until all queued `TakeMsg::CrossCopy` jobs have finished copying into
+/// `CROSS_RING` (and executed `_mm_sfence()` for WC BAR buffers).
+pub(super) fn wait_cross_copied() {
+    let target = CROSS_COPY_PUBLISHED.load(Ordering::Acquire);
+    if target == 0 || CROSS_COPY_DONE.load(Ordering::Acquire) >= target {
+        return;
+    }
+    let _waiting = crate::timeline::span("waiting for async cross copy");
+    crate::shadow::spin_for(crate::shadow::wait_spin().min(200), || {
+        CROSS_COPY_DONE.load(Ordering::Acquire) >= target
+    });
+    if CROSS_COPY_DONE.load(Ordering::Acquire) < target {
+        let mut done = CROSS_COPY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        while *done < target {
+            done = CROSS_COPY_MOVED.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Host {
+    pub(super) fn queue_cross_copy_async(&self, base_ptr: usize, on_card: bool, chunks: Vec<(usize, usize, usize)>) {
+        queue_cross_copy_async(base_ptr, on_card, chunks);
+    }
+
+    pub(super) fn wait_cross_copied(&self) {
+        wait_cross_copied();
+    }
 }
 
 pub(super) fn take_worker() {
@@ -230,32 +313,59 @@ pub(super) fn take_worker() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     crate::cores::keep_on_fast_cores("victory-take");
     crate::queue::no_drain_here();
-    let Some(host) = host() else {
-        return;
-    };
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         loop {
-            let job = {
+            let msg = {
                 let mut q = TAKE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if let Some(job) = q.pop_front() {
-                        break job;
+                    if let Some(msg) = q.pop_front() {
+                        break msg;
                     }
                     q = TAKE_WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let taking = crate::timeline::span("copies in the card's memory: taken (async)");
-            let own = send::take(host, &job.dirty);
-            taking.end();
-            for (shadow, at, bytes) in job.placed {
-                shadow.placed_copy(at, &bytes);
+            match msg {
+                TakeMsg::SendTake(job) => {
+                    let own = if let Some(host) = host() {
+                        let taking = crate::timeline::span("copies in the card's memory: taken (async)");
+                        let own = send::take(host, &job.dirty);
+                        taking.end();
+                        own
+                    } else {
+                        None
+                    };
+                    for (shadow, at, bytes) in job.placed {
+                        shadow.placed_copy(at, &bytes);
+                    }
+                    {
+                        let (lock, cv) = &*job.result;
+                        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(own);
+                        cv.notify_all();
+                    }
+                    mark_send_taken(job.seq);
+                }
+                TakeMsg::CrossCopy { seq, base_ptr, on_card, chunks } => {
+                    let copying = crate::timeline::span("non-carded cross upload copy (async)");
+                    for (a, dst_off, len) in chunks {
+                        // SAFETY: `base_ptr + dst_off..dst_off + len` lies inside a live
+                        // `PooledUpload` held in `cross::Plan::uploads` until `wait_cross_copied`.
+                        let dst_ptr = unsafe { (base_ptr as *mut u8).add(dst_off) };
+                        if on_card {
+                            crate::host::copy_mapped_wc(dst_ptr, a as *const u8, len);
+                        } else {
+                            crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
+                        }
+                    }
+                    if on_card {
+                        #[cfg(target_arch = "x86_64")]
+                        // SAFETY: `sfence` is guaranteed on all x86-64 CPUs; flushes
+                        // Write-Combined BAR store buffers before signaling completion.
+                        unsafe { std::arch::x86_64::_mm_sfence() };
+                    }
+                    copying.end();
+                    mark_cross_copied(seq);
+                }
             }
-            {
-                let (lock, cv) = &*job.result;
-                *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(own);
-                cv.notify_all();
-            }
-            mark_send_taken(job.seq);
         }
     }));
     if ended.is_err() {
