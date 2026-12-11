@@ -4,6 +4,17 @@ on:
   push:
     branches: [main-4090]
   workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git commit SHA, tag, or branch to build (defaults to main-4090)'
+        required: false
+        default: ''
+        type: string
+      tag:
+        description: 'Optional custom release tag (e.g. wave18-2b; defaults to build-YYYYMMDD-shortsha)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -20,6 +31,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
         with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
           fetch-depth: 0
 
       # Install the pinned Rust toolchain and components from rust-toolchain.toml.
@@ -41,7 +53,8 @@ jobs:
           $shortSha = (git rev-parse --short=7 HEAD).Trim()
           $fullSha = (git rev-parse HEAD).Trim()
           $dateUtc = [DateTime]::UtcNow.ToString('yyyyMMdd')
-          $baseTag = "build-$dateUtc-$shortSha"
+          $customTag = "${{ github.event.inputs.tag }}".Trim()
+          $baseTag = if ($customTag) { $customTag } else { "build-$dateUtc-$shortSha" }
           $tag = $baseTag
 
           # Avoid tag collision if workflow_dispatch is re-run on the same commit/day.
@@ -115,6 +128,7 @@ jobs:
           )
           $notes | Set-Content -Path $notesPath -Encoding utf8
 
+          "target_sha=$fullSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "title=VIctory-4090 $tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -130,7 +144,7 @@ jobs:
           gh release create "${{ steps.package.outputs.tag }}" `
             "${{ steps.package.outputs.zip_path }}" `
             "${{ steps.package.outputs.sums_path }}" `
-            --target "${{ github.sha }}" `
+            --target "${{ steps.package.outputs.target_sha }}" `
             --title "${{ steps.package.outputs.title }}" `
             --notes-file "${{ steps.package.outputs.notes_path }}" `
             --generate-notes
