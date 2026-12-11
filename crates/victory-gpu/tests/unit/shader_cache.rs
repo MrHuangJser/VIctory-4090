@@ -321,6 +321,7 @@ fn every_switch_of_the_translator_is_in_the_key() {
         "VICTORY_FAST_FLOAT",
         // Keyed semantically when active (`raw_views() == 0`).
         "VICTORY_HEAP_CBV_RAW",
+        "VICTORY_TBUF_BRANCHLESS",
     ];
     // What it says or writes out beside a translation, the host it is told
     // of (`host_settings` holds what it learns of it), and where its tools are.
@@ -413,6 +414,7 @@ fn semantic_defaults_and_diagnostics_do_not_bust_cache_or_fingerprint() {
         "VICTORY_NAN_SCRUB",
         "VICTORY_EARLY_DEPTH",
         "VICTORY_HEAP_CBV_RAW",
+        "VICTORY_TBUF_BRANCHLESS",
         "VICTORY_ADAPTER",
         "VICTORY_WAVE_WHY",
         "VICTORY_SHADER_CENSUS",
@@ -455,4 +457,9 @@ fn semantic_defaults_and_diagnostics_do_not_bust_cache_or_fingerprint() {
     let cbv_raw_zero = key_with(ME, &clear, &[("VICTORY_HEAP_CBV_RAW", "0")]);
     assert_eq!(base, cbv_raw_zero, "unset and explicit HEAP_CBV_RAW=0 must share one key");
     assert_ne!(base, cbv_raw_one, "enabling HEAP_CBV_RAW=1 must produce a distinct key");
+
+    let tbuf_one = key_with(ME, &clear, &[("VICTORY_TBUF_BRANCHLESS", "1")]);
+    let tbuf_zero = key_with(ME, &clear, &[("VICTORY_TBUF_BRANCHLESS", "0")]);
+    assert_eq!(base, tbuf_one, "unset and explicit TBUF_BRANCHLESS=1 must share one key");
+    assert_ne!(base, tbuf_zero, "disabling TBUF_BRANCHLESS=0 must produce a distinct key");
 }

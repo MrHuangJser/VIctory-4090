@@ -15139,7 +15139,9 @@ impl<'a> Lower<'a> {
                     off
                 };
                 let zero = self.s.m.i32(0);
-                if super::shader::heap_cbv_raw() && super::shader::raw_views() == 0 {
+                if (super::shader::heap_cbv_raw() || super::shader::tbuf_branchless())
+                    && super::shader::raw_views() == 0
+                {
                     let words = if !uav {
                         let h = self.raw_heap_handle_or_null(src, is_buffer)?;
                         self.raw_dwords(h, read_off, word_count)

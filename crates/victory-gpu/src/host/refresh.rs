@@ -1939,12 +1939,18 @@ impl Batch {
         // from what the submission's asking found, before anything is asked
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
-        const FEW: usize = 32;
+        // Wave 13 Rank #3: raise serial lock-free sift threshold `32 -> 256`
+        // (88.8%-clean spans sift in <2us on `victory-submit` vs ~18 cross-CCD
+        // `wide_each_scoped` wake/join barriers/frame), and reuse `ahead_snap`
+        // across mid-submission flushes while `watch::is_kept()` holds.
+        const FEW: usize = 256;
         let kept = crate::watch::is_kept();
         // Flush pending heap-hook remap/unmap notifications once before any
         // worker checks `Shadow::clean_shard_epoch` or `guard_ahead_ranges`.
         crate::heap_hooks::tell_watch();
-        crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        if !kept || self.ahead_snap.is_empty() {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        }
         if self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();

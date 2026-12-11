@@ -185,6 +185,12 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::heap_cbv_raw() {
             bytes.extend_from_slice(b"VICTORY_HEAP_CBV_RAW=1\0");
         }
+        // Branchless `tbuffer_load_format_*` (`VICTORY_TBUF_BRANCHLESS`,
+        // default on in production when `raw_views() == 0`): keyed semantically
+        // so unset and explicit `=1` share the default key and `=0` is distinct.
+        if victory_shader::emit::tbuf_branchless() {
+            bytes.extend_from_slice(b"VICTORY_TBUF_BRANCHLESS=1\0");
+        }
         // PC-HLSL fast-float mode (`VICTORY_FAST_FLOAT`): keyed only when
         // non-zero so strict-IEEE default caches keep their key.
         let ff = victory_shader::emit::fast_float();

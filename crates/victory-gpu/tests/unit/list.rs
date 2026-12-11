@@ -1735,3 +1735,145 @@ fn perf_screen_wave9_enhanced_sync_and_no_access() {
         bm / om.max(1.0),
     );
 }
+
+/// Wave 13 Rank #2 (`list.rs::reset`): verifies `reset` does not call
+/// `list.title_call()` before `host.reset()`, preserving `HostList::leave_open()`
+/// fast-path eligibility (`title_calls` stays 0 across reset) while still cleanly
+/// resetting lists that actually received commands after `leave_open()`.
+#[cfg(windows)]
+#[test]
+fn reset_preserves_leave_open_fast_path_without_incrementing_title_calls() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let null: This = std::ptr::null();
+    let mut allocator: This = null;
+    assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+    let mut this: This = null;
+    assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut this), S_OK);
+    assert!(!this.is_null());
+    // Replace host list with a fresh open list marked `leave_open()`, matching
+    // `detach()` / `lazy` handoff.
+    {
+        // SAFETY: freshly created `List` owned exclusively by this test.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let fresh = host.new_list().expect("fresh host list");
+        fresh.leave_open();
+        list.host = Some(fresh);
+    }
+    let before_calls = host_list_held(this).unwrap().title_calls();
+    assert_eq!(reset(this, allocator, null), S_OK);
+    let after_calls = host_list_held(this).unwrap().title_calls();
+    assert_eq!(
+        after_calls, before_calls,
+        "reset must not increment title_calls before HostList::reset() checks still_left_open()"
+    );
+    // Subsequent command + close must succeed cleanly on the fast-reset open list.
+    host_list(this).unwrap().close();
+
+    // Fallback check: if a command WAS recorded after `leave_open()`, `reset()`
+    // must close and reset the list cleanly without D3D12 errors.
+    {
+        // SAFETY: owned exclusively by this test.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let fresh = host.new_list().expect("fresh host list 2");
+        fresh.leave_open();
+        fresh.title_call();
+        list.host = Some(fresh);
+    }
+    assert_eq!(reset(this, allocator, null), S_OK);
+    host_list(this).unwrap().close();
+    assert_eq!(host.log_messages(), None, "D3D12 validation errors after fast/fallback reset");
+
+    crate::object::release(this);
+    crate::object::release(allocator);
+}
+
+/// Wave 13 Rank #2 `--release` pre-screen: compares 159 `HostList` resets/frame
+/// (matching `26324.log` `new host lists left open per frame: 159.0`) with the
+/// old `title_call()` off-by-one bug (`0%` fast-path hit rate -> redundant
+/// `Close()` + 8 mutex locks + allocator/list `Reset()`) vs the fixed
+/// `host_list_held` path (`100%` fast-path hit rate).
+///
+/// Run with:
+/// `cargo test --release --locked -p victory-gpu --lib list::tests::perf_screen_wave13_leave_open_fast_reset_159 -- --ignored --nocapture --test-threads=1`
+#[cfg(windows)]
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave13_leave_open_fast_reset_159() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let Some(host) = crate::host::host() else {
+        eprintln!("SKIP perf_screen_wave13_leave_open_fast_reset_159: no host GPU");
+        return;
+    };
+    const LISTS_PER_FRAME: usize = 159;
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 25;
+
+    let lists: Vec<_> = (0..LISTS_PER_FRAME)
+        .map(|_| host.new_list().expect("host list"))
+        .collect();
+
+    let mut base_s = Vec::with_capacity(SAMPLES);
+    let mut opt_s = Vec::with_capacity(SAMPLES);
+
+    for iter in 0..(WARMUP + SAMPLES) {
+        // Baseline (old off-by-one bug): `title_call()` before `reset()` forces
+        // `still_left_open() == false`, closing + resetting allocator & list.
+        for hl in &lists {
+            hl.leave_open();
+        }
+        let t0 = Instant::now();
+        for hl in &lists {
+            hl.title_call();
+            hl.reset();
+            black_box(hl.epoch());
+        }
+        let base_ns = t0.elapsed().as_nanos() as f64;
+
+        // Candidate (Wave 13 Rank #2 fix): `host_list_held` skips `title_call()`,
+        // so `still_left_open() == true` hits the fast path 159/159 times.
+        for hl in &lists {
+            hl.leave_open();
+        }
+        let t1 = Instant::now();
+        for hl in &lists {
+            hl.reset();
+            black_box(hl.epoch());
+        }
+        let opt_ns = t1.elapsed().as_nanos() as f64;
+
+        if iter >= WARMUP {
+            base_s.push(base_ns);
+            opt_s.push(opt_ns);
+        }
+    }
+    for hl in &lists {
+        hl.close();
+    }
+    assert_eq!(host.log_messages(), None, "D3D12 validation errors in Wave 13 Rank #2 pre-screen");
+
+    let stats = |mut s: Vec<f64>| -> (f64, f64, f64) {
+        s.sort_by(|a, b| a.total_cmp(b));
+        (
+            s[s.len() / 2],
+            s[(s.len() * 95) / 100],
+            s[(s.len() * 3) / 4] - s[s.len() / 4],
+        )
+    };
+    let (bm, bp, bi) = stats(base_s);
+    let (om, op, oi) = stats(opt_s);
+    println!(
+        "[perf-screen] wave13_leave_open_fast_reset_159: base med={:.1}us p95={:.1}us iqr={:.1}us -> opt med={:.1}us p95={:.1}us iqr={:.1}us ({:.2}x, -{:.1}us/f)",
+        bm / 1e3,
+        bp / 1e3,
+        bi / 1e3,
+        om / 1e3,
+        op / 1e3,
+        oi / 1e3,
+        bm / om.max(1.0),
+        (bm - om) / 1e3,
+    );
+}

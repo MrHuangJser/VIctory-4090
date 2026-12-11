@@ -917,6 +917,63 @@ pub(super) fn wait_sent() {
     SEND_STATS[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
+/// Whether adaptive inter-present pacing runs on `victory-send` right before
+/// `DXGI::Present` (`VICTORY_SEND_PRESENT_PACE`, default ON), decoupling
+/// `victory-submit` so Frame N+1 Wave 1 prepares in parallel while the GPU
+/// finishes Frame N, and gating strictly on actual 3D GPU completion
+/// (`host.fence.GetCompletedValue()`) rather than `victory-relay` DMA.
+pub(crate) fn send_present_pace_on() -> bool {
+    crate::toggled!("VICTORY_SEND_PRESENT_PACE")
+}
+
+fn send_present_pace_params() -> Option<(u64, u64, u64)> {
+    static PARAMS: OnceLock<Option<(u64, u64, u64)>> = OnceLock::new();
+    *PARAMS.get_or_init(|| {
+        if !send_present_pace_on() {
+            return None;
+        }
+        let min_us = std::env::var("VICTORY_SEND_PRESENT_PACE_MIN_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(12_000);
+        let max_us = std::env::var("VICTORY_SEND_PRESENT_PACE_MAX_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(48_000);
+        let ratio_pct = std::env::var("VICTORY_SEND_PRESENT_PACE_RATIO_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(90)
+            .clamp(50, 98);
+        (max_us > 0).then_some((min_us.min(max_us), max_us, ratio_pct))
+    })
+}
+
+/// Computes the target inter-present pacing floor in microseconds from the
+/// running EMA (`ratio_pct` default `90` so the floor glides smoothly downward
+/// whenever scenes speed up and never ratchets at a slow scene's frame time).
+pub(super) fn send_present_pace_floor_us(ema_us: u64, min_us: u64, max_us: u64, ratio_pct: u64) -> u64 {
+    if ema_us == 0 || max_us == 0 {
+        return 0;
+    }
+    let scaled = ema_us.saturating_mul(ratio_pct.clamp(50, 98)) / 100;
+    scaled.clamp(min_us.min(max_us), max_us)
+}
+
+/// Asymmetric smooth EMA for `victory-send` inter-present intervals: responds
+/// faster downward (`alpha = 1/4`) than upward (`alpha = 1/8`) so recovery from
+/// transient spikes or heavy scenes is rapid while steady pacing stays flat.
+pub(super) fn update_send_present_ema_us(prev_ema_us: u64, dt_us: u64) -> u64 {
+    let clamped = dt_us.clamp(8_000, 100_000);
+    if prev_ema_us == 0 {
+        clamped
+    } else if clamped < prev_ema_us {
+        (prev_ema_us * 3 + clamped) / 4
+    } else {
+        (prev_ema_us * 7 + clamped) / 8
+    }
+}
+
 /// The thread that sends published submissions ([`split_send`]), in order.
 pub(super) fn sender() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
@@ -930,6 +987,8 @@ pub(super) fn sender() {
         return;
     };
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut last_present: Option<std::time::Instant> = None;
+        let mut present_ema_us: u64 = 0;
         loop {
             let item = {
                 let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -943,8 +1002,39 @@ pub(super) fn sender() {
             match item {
                 SendItem::Submit(handoff) => host.send_published(*handoff),
                 SendItem::Present { number, fence, run } => {
+                    if let Some(prev) = last_present
+                        && let Some((min_us, max_us, ratio_pct)) = send_present_pace_params()
+                    {
+                        let floor_us = send_present_pace_floor_us(present_ema_us, min_us, max_us, ratio_pct);
+                        if floor_us > 0 {
+                            let deadline = prev + std::time::Duration::from_micros(floor_us);
+                            let wait_fence = fence.saturating_sub(1);
+                            // Pace strictly while the actual 3D GPU queue (`host.fence`)
+                            // is still executing Frame N's work — never waiting on
+                            // `victory-relay` Copy-Queue DMA — while `victory-submit`
+                            // prepares Frame N+1 Wave 1 in parallel.
+                            // SAFETY: plain D3D12 fence completion query.
+                            while unsafe { host.fence.GetCompletedValue() } < wait_fence {
+                                let now = std::time::Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                let rem = deadline.saturating_duration_since(now);
+                                if rem > std::time::Duration::from_micros(1_200) {
+                                    std::thread::sleep(std::time::Duration::from_micros(400));
+                                } else {
+                                    std::hint::spin_loop();
+                                }
+                            }
+                        }
+                    }
                     SENDER_PRESENT_TICKET.set(Some((number, fence)));
                     run();
+                    let now = std::time::Instant::now();
+                    if let Some(prev) = last_present.replace(now) {
+                        let dt_us = now.saturating_duration_since(prev).as_micros() as u64;
+                        present_ema_us = update_send_present_ema_us(present_ema_us, dt_us);
+                    }
                     if let Some((_, unspent_fence)) = SENDER_PRESENT_TICKET.take() {
                         // Defensive fallback if `present_placed` returned early:
                         // always signal the reserved monotonic fence so `line()`

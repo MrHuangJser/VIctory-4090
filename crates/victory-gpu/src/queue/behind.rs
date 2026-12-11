@@ -770,7 +770,11 @@ impl<W: Work> Lane<W> {
                     let dt_us = now.saturating_duration_since(prev).as_micros() as u64;
                     state.present_ema_us = update_present_ema_us(state.present_ema_us, dt_us);
                 }
-                let floor_us = if W::pre_present_pace_bounds_us().is_some() { 0 } else { W::post_present_floor_us() };
+                let floor_us = if W::pre_present_pace_bounds_us().is_some() || crate::host::send_present_pace_on() {
+                    0
+                } else {
+                    W::post_present_floor_us()
+                };
                 if floor_us > 0
                     && let Some(prev) = prev
                     && state.presents == 0
@@ -928,7 +932,10 @@ impl Work for Job {
     fn pre_present_pace_bounds_us() -> Option<(u64, u64)> {
         static BOUNDS: OnceLock<Option<(u64, u64)>> = OnceLock::new();
         *BOUNDS.get_or_init(|| {
-            if !crate::toggled!("VICTORY_PRESENT_PACE") {
+            // Wave 13 Rank #1: when `VICTORY_SEND_PRESENT_PACE` is ON (default),
+            // pacing runs on `victory-send` right before `DXGI::Present` gated on
+            // actual 3D GPU completion (`host.fence`), never sleeping `victory-submit`.
+            if crate::host::send_present_pace_on() || !crate::toggled!("VICTORY_PRESENT_PACE") {
                 return None;
             }
             let min_us = number("VICTORY_PRESENT_PACE_MIN_US").map_or(16_000, |v| v as u64);

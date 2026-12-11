@@ -1017,6 +1017,111 @@ fn learned_pieces_filters_disjoint_pending_writes_and_resets_on_expansion() {
 }
 
 #[test]
+fn push_effective_pending_exact_partition_across_word_boundaries() {
+    use super::{PIECE, Shadow};
+    let len = 32u64 << 20; // 512 pieces (8 u64 words)
+    let base = 0x5200_0000usize;
+    let s = Shadow::unbacked(base as u64, std::ptr::null_mut(), len, true);
+    s.writing(base, 24 << 20);
+    // Pieces 63 and 64 straddle a 64-bit word boundary; 200 is isolated.
+    s.note_gpu_written_piece(63);
+    s.note_gpu_written_piece(64);
+    s.note_gpu_written_piece(200);
+    // Before warmup: full pending range returned untouched.
+    let mut busy = Vec::new();
+    s.push_effective_pending(base, base + (24 << 20), &mut busy);
+    assert_eq!(busy, vec![(base, base + (24 << 20))]);
+
+    for _ in 0..4 {
+        s.note_card_plan_completed();
+    }
+    busy.clear();
+    s.push_effective_pending(base, base + (24 << 20), &mut busy);
+    // 63..=64 with +/-1 halo => pieces 62..=65; 200 with +/-1 halo => pieces 199..=201.
+    assert_eq!(
+        busy,
+        vec![
+            (base + 62 * PIECE, base + 66 * PIECE),
+            (base + 199 * PIECE, base + 202 * PIECE),
+        ]
+    );
+    // Partial query clipping at sub-piece offsets.
+    busy.clear();
+    s.push_effective_pending(base + 62 * PIECE + 128, base + 63 * PIECE + 256, &mut busy);
+    assert_eq!(busy, vec![(base + 62 * PIECE + 128, base + 63 * PIECE + 256)]);
+}
+
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave12a_effective_pending_narrowing() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    use super::{PIECE, Shadow};
+
+    const WARMUP: usize = 6;
+    const SAMPLES: usize = 25;
+    let len = 174u64 << 20;
+    let base = 0x6200_0000usize;
+    let s_base = Shadow::unbacked(base as u64, std::ptr::null_mut(), len, true);
+    let s_opt = Shadow::unbacked(base as u64, std::ptr::null_mut(), len, true);
+    s_base.writing(base, 131 << 20);
+    s_opt.writing(base, 131 << 20);
+    // 160 contiguous skinning-output pieces in [1000..1160) on `s_opt`.
+    for p in 1000..1160u32 {
+        s_opt.note_gpu_written_piece(p);
+    }
+    for _ in 0..4 {
+        s_opt.note_card_plan_completed();
+    }
+    let mut out_base = Vec::new();
+    let mut out_opt = Vec::new();
+    s_base.push_effective_pending(base, base + (174 << 20), &mut out_base);
+    s_opt.push_effective_pending(base, base + (174 << 20), &mut out_opt);
+    let pages_base: usize = out_base.iter().map(|&(a, b)| (b - a) / PIECE).sum();
+    let pages_opt: usize = out_opt.iter().map(|&(a, b)| (b - a) / PIECE).sum();
+    assert_eq!(pages_base, 2096);
+    assert_eq!(pages_opt, 162, "160 skinning pieces + +/-1 halo = 162 pieces (92.3% reduction!)");
+
+    for _ in 0..WARMUP {
+        out_base.clear();
+        s_base.push_effective_pending(black_box(base), black_box(base + (174 << 20)), &mut out_base);
+        black_box(out_base.len());
+        out_opt.clear();
+        s_opt.push_effective_pending(black_box(base), black_box(base + (174 << 20)), &mut out_opt);
+        black_box(out_opt.len());
+    }
+    let mut b_ns = Vec::with_capacity(SAMPLES);
+    let mut o_ns = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            out_base.clear();
+            s_base.push_effective_pending(black_box(base), black_box(base + (174 << 20)), &mut out_base);
+            black_box(out_base.len());
+        }
+        b_ns.push(t0.elapsed().as_nanos() as f64 / 100.0);
+
+        let t1 = Instant::now();
+        for _ in 0..100 {
+            out_opt.clear();
+            s_opt.push_effective_pending(black_box(base), black_box(base + (174 << 20)), &mut out_opt);
+            black_box(out_opt.len());
+        }
+        o_ns.push(t1.elapsed().as_nanos() as f64 / 100.0);
+    }
+    b_ns.sort_by(f64::total_cmp);
+    o_ns.sort_by(f64::total_cmp);
+    println!(
+        "perf_screen_wave12a_effective_pending_narrowing (174 MiB heap): under_flights_pages {pages_base} -> {pages_opt} (-{:.1}%) | narrow_cost base med={:.0}ns -> opt med={:.0}ns (p95={:.0}ns, iqr={:.0}ns)",
+        (pages_base - pages_opt) as f64 / pages_base as f64 * 100.0,
+        b_ns[SAMPLES / 2],
+        o_ns[SAMPLES / 2],
+        o_ns[SAMPLES * 95 / 100],
+        o_ns[SAMPLES * 3 / 4] - o_ns[SAMPLES / 4],
+    );
+}
+
+#[test]
 #[ignore = "perf-screen"]
 fn perf_screen_wave11_r1_learned_pieces_and_resident_map() {
     use std::hint::black_box;

@@ -307,6 +307,8 @@ thread_local! {
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For a test's thread alone: [`heap_cbv_raw`].
     pub(crate) static HEAP_CBV_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`tbuf_branchless`].
+    pub(crate) static TBUF_BRANCHLESS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Unify heap-resident `View::Constant` descriptors as in-place `RAW` SRVs on
@@ -324,6 +326,37 @@ pub fn heap_cbv_raw() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_HEAP_CBV_RAW").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Branchless bindless `tbuffer_load_format_*` on hosts without raw twins
+/// (`raw_views() == 0`, NVIDIA): collapses `!uav` typed/vertex format loads
+/// (which never read CBVs) from 4-block divergent `begin_guarded_either`
+/// diamonds + Phis into single-block straight-line
+/// `select(is_buffer, clamped, NULL_RAW_SLOT)` -> `rawBufferLoad`, while
+/// keeping all `View::Constant` CBVs on native `cbufferLoadLegacy` (Ada `LDC`).
+/// Default ON unless `VICTORY_TBUF_BRANCHLESS=0` (`false` in unit tests unless
+/// overridden). Part of the translation: keyed in `translation_fingerprint()`
+/// and `shader_cache`.
+pub fn tbuf_branchless() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TBUF_BRANCHLESS_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            false
+        } else {
+            !std::env::var("VICTORY_TBUF_BRANCHLESS").is_ok_and(|v| v.trim() == "0")
+        }
+    })
+}
+
+/// Whether hosts without raw twins (`raw_views() == 0`) must reserve
+/// `NULL_RAW_SLOT = view_heap_limit() + 1` (`null_buffer_view`, `R32_TYPELESS |
+/// RAW` SRV) alongside the Texture2D `null_view` at `view_heap_limit()`.
+pub fn needs_null_raw_slot() -> bool {
+    heap_cbv_raw() || tbuf_branchless()
 }
 
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw

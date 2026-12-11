@@ -57,7 +57,7 @@ fn shader_visible_view_heap_stays_within_device_limit() {
     let chosen_null = victory_shader::emit::view_heap_limit();
     let chosen_raw = victory_shader::emit::raw_views();
     let chosen_total = if chosen_raw == 0 {
-        if victory_shader::emit::heap_cbv_raw() {
+        if needs_null_raw_slot() {
             chosen_null + 2
         } else {
             chosen_null + 1

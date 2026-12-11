@@ -1099,6 +1099,66 @@ impl LearnedPieces {
         }
         false
     }
+
+    /// Appends contiguous title-VA intervals of set 64 KiB pieces overlapping
+    /// `[lo, hi)` into `out` via word-level bit scanning.
+    fn push_busy_runs(&self, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
+        if lo >= hi || self.total_pieces == 0 {
+            return;
+        }
+        let p_lo = (lo / PIECE).saturating_sub(self.first_piece);
+        let p_hi = ((hi - 1) / PIECE)
+            .saturating_sub(self.first_piece)
+            .min(self.total_pieces - 1);
+        if p_lo > p_hi {
+            return;
+        }
+        let w_lo = p_lo / 64;
+        let w_hi = p_hi / 64;
+        let mut run: Option<(usize, usize)> = None;
+        for w in w_lo..=w_hi {
+            let lo_bit = if w == w_lo { p_lo % 64 } else { 0 };
+            let hi_bit = if w == w_hi { p_hi % 64 } else { 63 };
+            let mask = if hi_bit - lo_bit == 63 {
+                u64::MAX
+            } else {
+                ((1u64 << (hi_bit - lo_bit + 1)) - 1) << lo_bit
+            };
+            let mut bits = self.bits[w].load(Ordering::Acquire) & mask;
+            if bits == 0 {
+                if let Some((ra, rb)) = run.take() {
+                    out.push((ra, rb));
+                }
+                continue;
+            }
+            let word_base = self.first_piece + w * 64;
+            while bits != 0 {
+                let start_bit = bits.trailing_zeros() as usize;
+                let shifted = bits >> start_bit;
+                let len_bits = shifted.trailing_ones() as usize;
+                let r_lo = ((word_base + start_bit) * PIECE).max(lo);
+                let r_hi = ((word_base + start_bit + len_bits) * PIECE).min(hi);
+                if r_lo < r_hi {
+                    match run.as_mut() {
+                        Some((_, prev_hi)) if *prev_hi == r_lo => *prev_hi = r_hi,
+                        Some(_) => {
+                            let (ra, rb) = run.replace((r_lo, r_hi)).unwrap();
+                            out.push((ra, rb));
+                        }
+                        None => run = Some((r_lo, r_hi)),
+                    }
+                }
+                let clear_end = start_bit + len_bits;
+                if clear_end >= 64 {
+                    break;
+                }
+                bits &= !(((1u64 << len_bits) - 1) << start_bit);
+            }
+        }
+        if let Some((ra, rb)) = run {
+            out.push((ra, rb));
+        }
+    }
 }
 
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
@@ -2914,6 +2974,30 @@ impl Shadow {
         }
     }
 
+    /// Appends effective pending GPU-write intervals overlapping `[from, to)`
+    /// into `out`, narrowed by `LearnedPieces` when `lazy_back()` is active and
+    /// warmed up. Shared by BOTH `merge_under_writes_shared` and `update_ranges`
+    /// so their busy/gap partition of `[from, to)` is 100% exact (zero dropped
+    /// CPU writes).
+    fn push_effective_pending(&self, from: usize, to: usize, out: &mut Vec<(usize, usize)>) {
+        let learned = if lazy_back() {
+            self.gpu_written_pieces.as_ref().filter(|l| l.is_ready())
+        } else {
+            None
+        };
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for &(a, e) in pending.iter() {
+            if a < to && e > from {
+                let (lo, hi) = (a.max(from), e.min(to));
+                if let Some(l) = learned {
+                    l.push_busy_runs(lo, hi, out);
+                } else {
+                    out.push((lo, hi));
+                }
+            }
+        }
+    }
+
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
@@ -3044,14 +3128,7 @@ impl Shadow {
         }
         let mut busy = BUSY_TLS.with_borrow_mut(std::mem::take);
         busy.clear();
-        {
-            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            for &(a, e) in pending.iter() {
-                if a < to && e > from {
-                    busy.push((a.max(from), e.min(to)));
-                }
-            }
-        }
+        self.push_effective_pending(from, to, &mut busy);
         if busy.is_empty() {
             BUSY_TLS.with_borrow_mut(|slot| *slot = busy);
             return false;
@@ -3561,14 +3638,8 @@ impl Shadow {
             return 0;
         }
         if self.has_pending.load(Ordering::Acquire) {
-            let mut busy: Vec<(usize, usize)> = self
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .copied()
-                .filter(|&(a, e)| a < to && e > from)
-                .collect();
+            let mut busy: Vec<(usize, usize)> = Vec::new();
+            self.push_effective_pending(from, to, &mut busy);
             if !busy.is_empty() {
                 // Around ranges shaders are writing: the gaps, each as below
                 // (in the world most submissions have such ranges; copying the
@@ -3608,14 +3679,8 @@ impl Shadow {
         }
         let mut gaps: Vec<(usize, usize)> = Vec::new();
         if self.has_pending.load(Ordering::Acquire) {
-            let mut busy: Vec<(usize, usize)> = self
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .copied()
-                .filter(|&(a, e)| a < to && e > from)
-                .collect();
+            let mut busy: Vec<(usize, usize)> = Vec::new();
+            self.push_effective_pending(from, to, &mut busy);
             if !busy.is_empty() {
                 busy.sort_unstable();
                 let mut at = from;

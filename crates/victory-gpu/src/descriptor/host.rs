@@ -1040,6 +1040,15 @@ pub(crate) fn device_removed() -> Option<String> {
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether `NULL_RAW_SLOT` (`view_heap_limit() + 1`, holding a null `RAW` SRV)
+/// is needed at the end of shader-visible view heaps without raw twins:
+/// active for either `VICTORY_TBUF_BRANCHLESS` (default ON) or opt-in
+/// `VICTORY_HEAP_CBV_RAW=1`.
+#[inline]
+pub(super) fn needs_null_raw_slot() -> bool {
+    victory_shader::emit::tbuf_branchless() || victory_shader::emit::heap_cbv_raw()
+}
+
 /// Whether heap-resident constant buffers are emitted in place as `RAW` buffer
 /// SRVs (`VICTORY_HEAP_CBV_RAW`, active only on hosts without raw twins).
 #[inline]
@@ -1525,7 +1534,8 @@ pub(crate) fn probe_view_limit() {
         } else {
             PORTABLE_VIEWS
         };
-        let null_limit = if !twins && victory_shader::emit::heap_cbv_raw() {
+        let null_raw_slot = !twins && needs_null_raw_slot();
+        let null_limit = if null_raw_slot {
             // Reserve `views - 2` for Texture2D `null_view` and `views - 1`
             // (`NULL_RAW_SLOT = view_heap_limit() + 1`) for `null_buffer_view`
             // so total heap size stays `== views` (`<= PORTABLE_VIEWS` on NVIDIA).
@@ -1537,6 +1547,8 @@ pub(crate) fn probe_view_limit() {
             views,
             null_limit,
             raw_twins = twins,
+            null_raw_slot,
+            tbuf_branchless = !twins && victory_shader::emit::tbuf_branchless(),
             heap_cbv_raw = !twins && victory_shader::emit::heap_cbv_raw(),
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
@@ -1715,7 +1727,7 @@ impl HostHeap {
                 }
             }
         } else {
-            let null_raw = raw == 0 && null_override.is_none() && victory_shader::emit::heap_cbv_raw();
+            let null_raw = raw == 0 && null_override.is_none() && needs_null_raw_slot();
             let size = if raw == 0 {
                 null + 1 + u32::from(null_raw)
             } else {
@@ -1882,10 +1894,10 @@ impl HostHeap {
             let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: start.ptr + (i * self.step) as usize,
             };
-            // (The twins are null buffer views; when `heap_cbv_raw` is active
-            // without twins, the final slot `null + 1` is `NULL_RAW_SLOT`.)
+            // (The twins are null buffer views; when `needs_null_raw_slot` is
+            // active without twins, the final slot `null + 1` is `NULL_RAW_SLOT`.)
             let ends = if self.raw == 0 {
-                if !self.sampler && victory_shader::emit::heap_cbv_raw() && total > 1 {
+                if !self.sampler && needs_null_raw_slot() && total > 1 {
                     [total - 1, total]
                 } else {
                     [total, total]

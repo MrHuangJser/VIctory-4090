@@ -2743,3 +2743,151 @@ fn wave11_rank2_dxil_pre_screen() {
         "[DXIL-PRE-SCREEN] Wave11 Rank#2 (0xbc strict IEEE): 2A mesh_link=ON + depth-only prune=true | 2B heap_cbv_raw insts {insts_off}->{insts_on} (0 phi, NULL_RAW_SLOT={expected_null_raw}, dxil.dll=OK) | 2C Lower::flat x4 mask=15 (dxil.dll=OK)"
     );
 }
+
+#[test]
+fn wave12_tbuf_branchless_dxil_pre_screen() {
+    use super::census::{self, KINDS};
+    use super::shader::{HEAP_CBV_RAW_HERE, RAW_VIEWS_HERE, TBUF_BRANCHLESS_HERE};
+    use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+
+    let c_of = |c: &census::Census, kind: &str| -> u32 {
+        c.counts[KINDS.iter().position(|k| *k == kind).expect("census kind")]
+    };
+    let validate_dxil = |dxil: &[u8], label: &str| {
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(None) {
+            let mut buf = dxil.to_vec();
+            v.validate(&mut buf)
+                .unwrap_or_else(|e| panic!("{label} dxil.dll validation failed: {e}"));
+        }
+        #[cfg(not(windows))]
+        let _ = (dxil, label);
+    };
+
+    // tbuffer_load_format_xyzw v[0:3], v4, s[4:7], 0 format:[BUF_FMT_32_32_32_32_FLOAT=77] offen
+    // word0: 0xE800_0000 | (77 << 19) | (3 << 16) | (1 << 12) = 0xEA6B_1000
+    // word1: soffset=0x80(0), srsrc=1(s[4:7]), vdata=0(v[0:3]), vaddr=4(v4) = 0x8001_0004
+    let tbuf_words: [u32; 10] = [
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xF408_0100, // s_load_dwordx4 s[4:7], s[0:1], 0
+        0xFA00_0000,
+        0xEA6B_1000, // tbuffer_load_format_xyzw v[0:3], v4, s[4:7], 0 format:77 offen
+        0x8001_0004,
+        0x0600_0300, // v_add_f32 v0, v0, v1
+        0x0600_0500, // v_add_f32 v0, v0, v2
+        0xDC70_8000, // global_store_dword v[6:7], v0, off
+        0x007D_0006,
+        0xBF81_0000, // s_endpgm
+    ];
+    let tbuf_native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::ResourceHeap,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 0,
+            threads: [32, 1, 1],
+        }),
+        code: tbuf_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let empty_dxbc = crate::dxbc::build(&[]);
+    let empty_c = Container::parse(&empty_dxbc).unwrap();
+    let tp = ir::build(&tbuf_native.code, false, 8).unwrap();
+    let tst = structure::structure(&tp).unwrap();
+    let tres = resource::track(&tp, &tbuf_native.layout, HwStage::Cs, Some(&tst)).unwrap();
+    let tio = io::raise(&tp, &tbuf_native).unwrap();
+
+    let expected_null_raw = (super::view_heap_limit() + 1).to_string();
+    let emit_12c = |tbuf_on: bool| -> (Vec<u8>, census::Census) {
+        let old_raw = RAW_VIEWS_HERE.replace(Some(0));
+        let old_cbv = HEAP_CBV_RAW_HERE.replace(Some(false));
+        let old_tbuf = TBUF_BRANCHLESS_HERE.replace(Some(tbuf_on));
+        let res = census::counting(|| {
+            let s = emit(&empty_c, &tbuf_native, &tp, &tst, &tio, &tres).unwrap();
+            let counts = census::take(&s.dxil).expect("census");
+            (s.dxil, counts)
+        });
+        TBUF_BRANCHLESS_HERE.set(old_tbuf);
+        HEAP_CBV_RAW_HERE.set(old_cbv);
+        RAW_VIEWS_HERE.set(old_raw);
+        res
+    };
+    let (dxil_off, cen_off) = emit_12c(false);
+    let (dxil_on, cen_on) = emit_12c(true);
+    validate_dxil(&dxil_off, "12C tbuf_branchless=off");
+    validate_dxil(&dxil_on, "12C tbuf_branchless=on");
+    let insts_off = c_of(&cen_off, "total");
+    let insts_on = c_of(&cen_on, "total");
+    assert!(
+        insts_on < insts_off,
+        "Reserve 12-C must shrink tbuffer_load_format DXIL insts ({insts_off} -> {insts_on})"
+    );
+    #[cfg(windows)]
+    if let (Some(ir_off), Some(ir_on)) = (dump_dxil(&dxil_off), dump_dxil(&dxil_on)) {
+        let off_cb = ir_off.matches("dx.op.cbufferLoadLegacy").count();
+        let on_cb = ir_on.matches("dx.op.cbufferLoadLegacy").count();
+        assert!(
+            off_cb > on_cb && ir_off.contains(" = phi "),
+            "sanity: tbuf_branchless=off emits extra cbufferLoadLegacy ({off_cb} vs {on_cb}) + phi diamond:\n{ir_off}"
+        );
+        assert!(
+            !ir_on.contains(" = phi "),
+            "Reserve 12-C: tbuf_branchless=on must eliminate phi diamond:\n{ir_on}"
+        );
+        let sel_pat = format!(", i32 {expected_null_raw}");
+        assert!(
+            ir_on.contains(&sel_pat),
+            "Reserve 12-C: tbuf_branchless=on must redirect !is_buffer to NULL_RAW_SLOT ({expected_null_raw}):\n{ir_on}"
+        );
+    }
+
+    // Confirm regular buffer_load_dwordx4 STILL keeps cbufferLoadLegacy (Ada LDC)
+    // when heap_cbv_raw=false and tbuf_branchless=true!
+    let buf_words: [u32; 10] = [
+        0xBE81_0380,
+        0xF408_0100,
+        0xFA00_0000,
+        0xE038_1000, // buffer_load_dwordx4 v[0:3], v4, s[4:7], 0 offen
+        0x8001_0004,
+        0x0600_0300,
+        0x0600_0500,
+        0xDC70_8000,
+        0x007D_0006,
+        0xBF81_0000,
+    ];
+    let buf_native = NativeProgram {
+        code: buf_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        ..tbuf_native
+    };
+    let bp = ir::build(&buf_native.code, false, 8).unwrap();
+    let bst = structure::structure(&bp).unwrap();
+    let bres = resource::track(&bp, &buf_native.layout, HwStage::Cs, Some(&bst)).unwrap();
+    let bio = io::raise(&bp, &buf_native).unwrap();
+    let old_raw = RAW_VIEWS_HERE.replace(Some(0));
+    let old_cbv = HEAP_CBV_RAW_HERE.replace(Some(false));
+    let old_tbuf = TBUF_BRANCHLESS_HERE.replace(Some(true));
+    let bshader = emit(&empty_c, &buf_native, &bp, &bst, &bio, &bres).unwrap();
+    TBUF_BRANCHLESS_HERE.set(old_tbuf);
+    HEAP_CBV_RAW_HERE.set(old_cbv);
+    RAW_VIEWS_HERE.set(old_raw);
+    validate_dxil(&bshader.dxil, "12C buffer_load keeps Ada LDC");
+    #[cfg(windows)]
+    if let Some(ir_buf) = dump_dxil(&bshader.dxil) {
+        assert!(
+            ir_buf.contains(" = phi ") && ir_buf.matches("dx.op.cbufferLoadLegacy").count() >= 2,
+            "Reserve 12-C: non-tbuf heap loads must preserve cbufferLoadLegacy (Ada LDC):\n{ir_buf}"
+        );
+    }
+
+    eprintln!(
+        "[DXIL-PRE-SCREEN] Wave12 Reserve 12-C (0xbc strict IEEE): tbuf_load_format insts {insts_off}->{insts_on} (0 phi, NULL_RAW_SLOT={expected_null_raw}, dxil.dll=OK) | buffer_load preserves Ada LDC (cbufferLoadLegacy=OK)"
+    );
+}

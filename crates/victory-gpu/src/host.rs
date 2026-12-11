@@ -4040,6 +4040,7 @@ pub(crate) use flight::wide_write;
 pub(crate) use flight::{JOIN_STOP, WHY_SYNC, async_present_enabled_for, flights_in_air, joinable, joins, land_before_remap, late_met, late_met_known, late_signal, off_line, publish_present, settle_for_fence, settle_for_present, settle_now, wait_published_sent, will_meet};
 #[allow(unused_imports)]
 use flight::*;
+pub(crate) use flight::send_present_pace_on;
 
 pub(crate) mod aside;
 mod frame_log;

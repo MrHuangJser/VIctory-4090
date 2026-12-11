@@ -1082,10 +1082,21 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         }
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
+    {
+        // Avoid `host_list(this)` (`list.title_call()`) before `host.reset()`:
+        // `fresh.leave_open()` recorded `title_calls + 1`, so incrementing
+        // `title_calls` here caused `still_left_open()` to miss 100% of resets
+        // (159 redundant `Close()` + allocator/list `Reset()` + 8 mutex locks/f).
+        let host = if crate::toggled!("VICTORY_FAST_LIST_RESET") {
+            host_list_held(this)
+        } else {
+            host_list(this)
+        };
+        with_state_on(host, this, "reset", |host, state| {
+            host.reset();
+            state.reset(pipeline);
+        });
+    }
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;

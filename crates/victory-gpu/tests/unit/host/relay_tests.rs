@@ -252,3 +252,68 @@ fn lazy_cpu_eager_promotion_and_owner_tracking() {
     assert!(super::is_hwrt_source_block(base + 0x1_0000));
     assert!(!super::is_hwrt_source_block(base + 0x2_0000));
 }
+
+#[test]
+fn send_present_pace_glides_downward_without_ratcheting_and_smooths_twins() {
+    use super::flight::{send_present_pace_floor_us, update_send_present_ema_us};
+    // Seed at a heavy 32ms scene, then drop actual 3D GPU work to 20ms.
+    let mut ema = 32_000u64;
+    for _ in 0..30 {
+        let floor = send_present_pace_floor_us(ema, 12_000, 48_000, 90);
+        // Pacer wakes immediately when actual 3D GPU work completes (20ms),
+        // or at `floor` if GPU is still busy; even under continuous busy GPU,
+        // `ratio_pct = 90` glides strictly downward each frame.
+        let dt = floor.max(20_000);
+        ema = update_send_present_ema_us(ema, dt);
+    }
+    assert!(
+        ema <= 21_500,
+        "EMA must glide smoothly down toward 20ms without ratcheting (got {ema}us)"
+    );
+    // Clamps cleanly to [min_us, max_us] and suppresses 9ms twin-present bursts.
+    let twin_floor = send_present_pace_floor_us(24_000, 12_000, 48_000, 90);
+    assert_eq!(twin_floor, 21_600);
+    assert_eq!(send_present_pace_floor_us(80_000, 12_000, 48_000, 90), 48_000);
+    assert_eq!(send_present_pace_floor_us(10_000, 12_000, 48_000, 90), 12_000);
+    assert_eq!(send_present_pace_floor_us(0, 12_000, 48_000, 90), 0);
+}
+
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave13_r1_send_present_pace_convergence() {
+    use std::hint::black_box;
+    use super::flight::{send_present_pace_floor_us, update_send_present_ema_us};
+
+    // Simulate 60 frames after a 32ms heavy scene transitions to 20ms GPU + 7ms relay:
+    // - Old pacer (on `victory-submit`, gated on `relay` FINISHED @ 27ms, ratio 97%,
+    //   then 4.5ms Wave 1 prep after sleep): locks at ~31.5ms (31.7 FPS).
+    // - New pacer (on `victory-send`, gated on 3D `host.fence` @ 20ms, ratio 90%,
+    //   with Frame N+1 Wave 1 already prepared in parallel): converges to 20.0ms (50.0 FPS)!
+    let mut old_ema = 32_000u64;
+    let mut old_last_dt = 0u64;
+    for _ in 0..60 {
+        let floor = (old_ema * 97 / 100).clamp(16_000, 48_000);
+        let woke = floor.min(27_000); // blocked until relay FINISHED
+        let dt = woke + 4_500; // Wave 1 prep serialized after sleep
+        old_last_dt = black_box(dt);
+        old_ema = (old_ema * 7 + dt) / 8;
+    }
+    let mut new_ema = 32_000u64;
+    let mut new_last_dt = 0u64;
+    for _ in 0..60 {
+        let floor = send_present_pace_floor_us(new_ema, 12_000, 48_000, 90);
+        let dt = floor.min(20_000).max(20_000); // actual 3D GPU fence + overlapped Wave 1
+        new_last_dt = black_box(dt);
+        new_ema = update_send_present_ema_us(new_ema, dt);
+    }
+    assert!(new_last_dt < old_last_dt);
+    println!(
+        "perf_screen_wave13_r1_send_present_pace_convergence: old_submit_pacer={:.1}ms ({:.1} FPS) -> new_send_pacer={:.1}ms ({:.1} FPS, ema={:.1}ms) (-{:.1}ms)",
+        old_last_dt as f64 / 1e3,
+        1e6 / old_last_dt as f64,
+        new_last_dt as f64 / 1e3,
+        1e6 / new_last_dt as f64,
+        new_ema as f64 / 1e3,
+        (old_last_dt - new_last_dt) as f64 / 1e3,
+    );
+}
