@@ -94,6 +94,6 @@ fn commit_dlss_frame_generation(
 
 The launcher already uses `VICTORY_STREAMLINE_DIR` to find the NVIDIA SDK DLLs, including `sl.interposer.dll`, `sl.dlss_g.dll`, and `nvngx_dlssg.dll`. This proposal uses that setup and the existing Streamline multiplier limits. With a live proxy the choice takes effect on the next present. Otherwise the launcher reads it on the next start. [NVIDIA fork DLL setup](https://github.com/trustno1-coder/VIctory-NVIDIA/blob/main/docs/dlss.md#setup)
 
-[F1 menu implementation](../crates/victory-gpu/src/host/menu.rs) ·
+[Upstream F1 menu implementation](https://github.com/trustno1-coder/VIctory-NVIDIA/blob/main/crates/victory-gpu/src/host/menu.rs) (replaced by the native GUI launcher in VIctory-4090) ·
 [Upstream prototype](https://github.com/Marvisak/VIctory/pull/2863) ·
 [Native Graphics design discussion](https://github.com/Marvisak/VIctory/issues/2862)

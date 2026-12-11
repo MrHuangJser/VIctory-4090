@@ -12,6 +12,7 @@
 - [Highlights of This Fork](#highlights-of-this-fork)
 - [System Requirements](#system-requirements)
 - [Building & Pre-Compiling](#building--pre-compiling)
+  - [0. Pre-Built Releases (GitHub Actions)](#0-pre-built-releases-github-actions)
   - [1. Building `victory.exe` from Source](#1-building-victoryexe-from-source)
   - [2. Fetching Third-Party Runtime SDKs (Optional)](#2-fetching-third-party-runtime-sdks-optional)
   - [3. Offline Shader & Pipeline Pre-Compilation](#3-offline-shader--pipeline-pre-compilation)
@@ -100,6 +101,14 @@ This repository builds directly upon the work of several open-source projects (s
 > ```
 >
 > Alternatively, copy `victory.example.toml` to `victory.toml` (git-ignored) and set `game_dir`, `cache_dir`, and `data_dir` to paths strictly outside the repository.
+
+### 0. Pre-Built Releases (GitHub Actions)
+
+Every push to `main-4090` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) on `windows-latest`, running `cargo xtask policy` and `cargo build --release --locked -p victory`, then publishing a uniquely tagged release (`build-<YYYYMMDD>-<short-sha>`) on **[GitHub Releases](https://github.com/MrHuangJser/VIctory-4090/releases)**:
+
+- **`victory-windows-x86_64-<short-sha>.zip`**: contains `victory.exe`, `victory.example.toml`, `README.md`, `README_EN.md`, and `LICENSE` (**strictly zero vendor SDK DLLs and zero game assets**);
+- **`SHA256SUMS.txt`**: SHA-256 checksums for both the zip archive and `victory.exe`;
+- After unpacking, fetch optional runtime SDKs on demand with `victory.exe get-dlss` / `get-fsr` / `get-d3d12` (see Step 2 below).
 
 ### 1. Building `victory.exe` from Source
 
@@ -276,16 +285,21 @@ For the Steam overlay or Steam Input controller mapping: in Steam choose **Add a
 
 ## Further Documentation
 
-- [docs/launcher-guide_en.md](docs/launcher-guide_en.md) / [docs/launcher-guide.md](docs/launcher-guide.md) — full illustrated bilingual Native GUI Launcher guide (annotated 4-tab screenshots & hardware presets)
-- [docs/architecture.md](docs/architecture.md) — cross-crate architecture and execution flow
-- [docs/testing-layout.md](docs/testing-layout.md) — 3-tier test layout standard (`src/` production-only + `<crate>/tests/unit/` mirror + `xtask` static gate)
-- [docs/asset-policy.md](docs/asset-policy.md) — Rule #1 zero-asset repository policy & enforcement
-- [docs/dlss.md](docs/dlss.md) — DLSS, Frame Generation, and Streamline details
-- [docs/env-switches.md](docs/env-switches.md) — environment switches & built-in production defaults reference
-- [docs/memory-rt-journal.md](docs/memory-rt-journal.md) — 32 GB RAM, HWRT, and performance engineering journal
-- [docs/troubleshooting.md](docs/troubleshooting.md) — common issues and fixes
-- [docs/windows-memory.md](docs/windows-memory.md) — troubleshooting 32 GB RAM / 8 GB VRAM setups
-- [docs/README-foxhound.md](docs/README-foxhound.md) / [docs/findings.md](docs/findings.md) — upstream foxhound notes & historical measurements
+See **[docs/README.md](docs/README.md)** for the complete 32-document master index. Key guides:
+
+| Category | Document | Description |
+| --- | --- | --- |
+| **Guides & Config** | [docs/launcher-guide_en.md](docs/launcher-guide_en.md) / [docs/launcher-guide.md](docs/launcher-guide.md) | Illustrated bilingual Native GUI Launcher walkthrough (4-tab screenshots & hardware presets) |
+| | [docs/env-switches.md](docs/env-switches.md) | Complete `VICTORY_*` environment switches & built-in production defaults reference |
+| | [docs/troubleshooting.md](docs/troubleshooting.md) / [docs/windows-memory.md](docs/windows-memory.md) | Common issues and 32 GB RAM / 8 GB VRAM troubleshooting |
+| **Architecture & GFX** | [docs/architecture.md](docs/architecture.md) | Cross-crate architecture, execution flow, and import resolution |
+| | [docs/dlss.md](docs/dlss.md) / [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) | DLSS / Frame Generation / Streamline and DXR 1.1 HWRT details |
+| | [docs/replay.md](docs/replay.md) / [docs/wave64-folded.md](docs/wave64-folded.md) | Single-frame capture/replay (`diag` build) and Wave64 folding |
+| **Policy & Testing** | [docs/asset-policy.md](docs/asset-policy.md) | Rule #1 zero-asset repository policy & `cargo xtask policy` enforcement |
+| | [docs/testing-layout.md](docs/testing-layout.md) | Mandatory 3-tier test layout standard (`src/` production-only + `<crate>/tests/unit/`) |
+| | [docs/ai-research-guide.md](docs/ai-research-guide.md) | External spec matrix, sanitized search rules, and video/visual QA workflow |
+| **Journals & Archives** | [docs/memory-rt-journal.md](docs/memory-rt-journal.md) | Primary 32 GB RAM, DXR 1.1 HWRT, and Wave-by-Wave performance engineering journal |
+| | [docs/findings.md](docs/findings.md) / [docs/README-foxhound.md](docs/README-foxhound.md) | Cross-GPU measurements and archived upstream foxhound notes |
 
 ---
 

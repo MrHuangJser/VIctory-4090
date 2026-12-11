@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    branches: [main-4090]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # Install the pinned Rust toolchain and components from rust-toolchain.toml.
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked -p victory
+
+      - name: Package release archive and SHA-256 checksums
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $shortSha = (git rev-parse --short=7 HEAD).Trim()
+          $fullSha = (git rev-parse HEAD).Trim()
+          $dateUtc = [DateTime]::UtcNow.ToString('yyyyMMdd')
+          $baseTag = "build-$dateUtc-$shortSha"
+          $tag = $baseTag
+
+          # Avoid tag collision if workflow_dispatch is re-run on the same commit/day.
+          $existingTag = git tag -l $tag
+          if ($existingTag) {
+            $tag = "$baseTag-r$env:GITHUB_RUN_NUMBER"
+          }
+
+          $stageDir = Join-Path $env:RUNNER_TEMP "victory-release-stage"
+          $outDir = Join-Path $env:RUNNER_TEMP "victory-release-out"
+          New-Item -ItemType Directory -Force -Path $stageDir, $outDir | Out-Null
+
+          $exePath = "target\release\victory.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Expected release binary not found: $exePath"
+          }
+
+          Copy-Item $exePath -Destination $stageDir
+          foreach ($doc in @('victory.example.toml', 'README.md', 'README_EN.md', 'LICENSE')) {
+            if (Test-Path $doc) {
+              Copy-Item $doc -Destination $stageDir
+            }
+          }
+
+          $zipName = "victory-windows-x86_64-$shortSha.zip"
+          $zipPath = Join-Path $outDir $zipName
+          Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          $exeHash = (Get-FileHash -Algorithm SHA256 -Path $exePath).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+
+          $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
+          @(
+            "$zipHash  $zipName"
+            "$exeHash  victory.exe"
+          ) | Set-Content -Path $sumsPath -Encoding ascii
+
+          $commitSubject = (git log -1 --format='%s').Trim()
+          $commitBody = (git log -1 --format='%b').Trim()
+          $notesPath = Join-Path $outDir 'release-notes.md'
+
+          $notes = @(
+            "Automated Windows x86-64 release build from ``main-4090`` (``$shortSha``)."
+            ""
+            "### Commit Summary"
+            "- **Commit**: ``$fullSha``"
+            "- **Subject**: $commitSubject"
+          )
+          if ($commitBody) {
+            $notes += ""
+            $notes += $commitBody
+          }
+          $notes += @(
+            ""
+            "### Package Contents"
+            "- ``$zipName``: ``victory.exe``, ``victory.example.toml``, ``README.md``, ``README_EN.md``, ``LICENSE``"
+            "- ``SHA256SUMS.txt``: SHA-256 checksums for both the zip archive and ``victory.exe``"
+            ""
+            "### Runtime SDKs & Asset Policy"
+            "- This release contains **zero copyrighted game files** and **no third-party closed-source SDK DLLs**."
+            "- Fetch optional runtime SDKs on demand after unpacking:"
+            "  - NVIDIA Streamline / DLSS / Frame Generation: ``victory.exe get-dlss``"
+            "  - AMD FidelityFX FSR 3 Frame Generation: ``victory.exe get-fsr``"
+            "  - Microsoft D3D12 Agility SDK (Windows 10 only): ``victory.exe get-d3d12``"
+            ""
+            "### Checksums (SHA-256)"
+            "``````text"
+            "$zipHash  $zipName"
+            "$exeHash  victory.exe"
+            "``````"
+          )
+          $notes | Set-Content -Path $notesPath -Encoding utf8
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "title=VIctory-4090 $tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sums_path=$sumsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "notes_path=$notesPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release create "${{ steps.package.outputs.tag }}" `
+            "${{ steps.package.outputs.zip_path }}" `
+            "${{ steps.package.outputs.sums_path }}" `
+            --target "${{ github.sha }}" `
+            --title "${{ steps.package.outputs.title }}" `
+            --notes-file "${{ steps.package.outputs.notes_path }}" `
+            --generate-notes

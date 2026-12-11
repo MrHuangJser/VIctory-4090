@@ -12,6 +12,7 @@
 - [核心特性与本分支优化](#核心特性与本分支优化)
 - [运行环境要求](#运行环境要求)
 - [预编译方式](#预编译方式)
+  - [0. 直接下载 GitHub Actions 自动构建发布包](#0-直接下载-github-actions-自动构建发布包)
   - [1. 从源码编译 `victory.exe`](#1-从源码编译-victoryexe)
   - [2. 获取第三方运行时 SDK（按需）](#2-获取第三方运行时-sdk按需)
   - [3. 离线预编译着色器与管线缓存](#3-离线预编译着色器与管线缓存)
@@ -101,6 +102,14 @@
 > ```
 >
 > 也可复制 `victory.example.toml` 为 `victory.toml`（已被 `.gitignore` 忽略），配置 `game_dir`、`cache_dir`、`data_dir`。所有路径必须位于仓库目录之外。
+
+### 0. 直接下载 GitHub Actions 自动构建发布包
+
+每次向主分支 `main-4090` 推送代码时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 都会在 `windows-latest` 上自动执行 `cargo xtask policy` 合规校验与 `cargo build --release --locked -p victory`，并在 **[GitHub Releases](https://github.com/MrHuangJser/VIctory-4090/releases)** 自动发布唯一标签（`build-<YYYYMMDD>-<short-sha>`）的构建产物：
+
+- **`victory-windows-x86_64-<short-sha>.zip`**：仅包含 `victory.exe`、`victory.example.toml`、`README.md`、`README_EN.md` 与 `LICENSE`（**严禁包含任何第三方闭源 SDK DLL 或游戏文件**）；
+- **`SHA256SUMS.txt`**：同时提供压缩包与 `victory.exe` 的 SHA-256 校验值，便于核验完整性；
+- 解压后按下方步骤 2 通过 `victory.exe get-dlss` / `get-fsr` / `get-d3d12` 按需拉取运行时 SDK 即可使用。
 
 ### 1. 从源码编译 `victory.exe`
 
@@ -277,16 +286,21 @@ $env:VICTORY_HW_RT = '1'
 
 ## 延伸文档
 
-- [docs/launcher-guide.md](docs/launcher-guide.md) / [docs/launcher-guide_en.md](docs/launcher-guide_en.md)：原生双语 GUI 启动器完整图解操作指南（含 4 标签页标注截图与硬件推荐配置）
-- [docs/architecture.md](docs/architecture.md)：跨 crate 架构与数据流总览
-- [docs/testing-layout.md](docs/testing-layout.md)：三层测试目录规范（`src/` 纯实现代码 + `<crate>/tests/unit/` 白盒单测镜像 + `xtask` 静态门禁）
-- [docs/asset-policy.md](docs/asset-policy.md)：第一准则——零游戏资产仓库策略与静态检查规则
-- [docs/dlss.md](docs/dlss.md)：DLSS、帧生成与 Streamline 详细开关说明
-- [docs/env-switches.md](docs/env-switches.md)：完整环境变量与内置生产默认值参考
-- [docs/memory-rt-journal.md](docs/memory-rt-journal.md)：本分支 32 GB 内存优化、DXR 硬件光追与性能迭代实验日志
-- [docs/troubleshooting.md](docs/troubleshooting.md)：常见报错与排查指引
-- [docs/windows-memory.md](docs/windows-memory.md)：32 GB 内存 / 8 GB 显存系统排查指南
-- [docs/README-foxhound.md](docs/README-foxhound.md) / [docs/findings.md](docs/findings.md)：上游 foxhound 原版说明与历史实测数据
+完整 32 篇技术文档与归档总目录请参阅 **[docs/README.md](docs/README.md)**。核心常用文档如下：
+
+| 类别 | 文档 | 说明 |
+| --- | --- | --- |
+| **使用与配置** | [docs/launcher-guide.md](docs/launcher-guide.md) / [docs/launcher-guide_en.md](docs/launcher-guide_en.md) | 原生双语 GUI 启动器完整图解操作指南（4 标签页标注截图与硬件预设） |
+| | [docs/env-switches.md](docs/env-switches.md) | 完整 `VICTORY_*` 环境变量与内置生产默认值参考 |
+| | [docs/troubleshooting.md](docs/troubleshooting.md) / [docs/windows-memory.md](docs/windows-memory.md) | 常见报错排查与 32 GB 内存 / 8 GB 显存系统指南 |
+| **架构与图形** | [docs/architecture.md](docs/architecture.md) | 跨 crate 架构、执行数据流与导入解析总览 |
+| | [docs/dlss.md](docs/dlss.md) / [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) | DLSS / 帧生成 / Streamline 与 DXR 1.1 硬件光追说明 |
+| | [docs/replay.md](docs/replay.md) / [docs/wave64-folded.md](docs/wave64-folded.md) | 单帧录制回放（`diag` 构建）与 Wave64 折叠转译 |
+| **规范与测试** | [docs/asset-policy.md](docs/asset-policy.md) | 第一准则——零游戏资产仓库策略与 `cargo xtask policy` 门禁 |
+| | [docs/testing-layout.md](docs/testing-layout.md) | 三层测试目录规范（`src/` 纯实现代码 + `<crate>/tests/unit/` 白盒单测镜像） |
+| | [docs/ai-research-guide.md](docs/ai-research-guide.md) | 外部规范检索矩阵、脱敏检索规则与视频/画质 QA 工作流 |
+| **日志与归档** | [docs/memory-rt-journal.md](docs/memory-rt-journal.md) | 本分支 32 GB 内存优化、DXR 硬件光追与 Wave 级性能迭代日志 |
+| | [docs/findings.md](docs/findings.md) / [docs/README-foxhound.md](docs/README-foxhound.md) | 跨显卡实测数据与上游 foxhound 历史归档说明 |
 
 ---
 
