@@ -56,7 +56,15 @@ fn shader_visible_view_heap_stays_within_device_limit() {
     probe_view_limit();
     let chosen_null = victory_shader::emit::view_heap_limit();
     let chosen_raw = victory_shader::emit::raw_views();
-    let chosen_total = if chosen_raw == 0 { chosen_null + 1 } else { 2 * chosen_raw };
+    let chosen_total = if chosen_raw == 0 {
+        if victory_shader::emit::heap_cbv_raw() {
+            chosen_null + 2
+        } else {
+            chosen_null + 1
+        }
+    } else {
+        2 * chosen_raw
+    };
     if let Some(limit) = max {
         assert!(
             chosen_total <= limit,
@@ -88,5 +96,42 @@ fn shader_visible_view_heap_stays_within_device_limit() {
             q.ClearStoredMessages();
         }
         assert!(bad.is_empty(), "unexpected D3D12 heap validation errors: {bad:?}");
+    }
+}
+
+#[test]
+fn heap_cbv_stride_and_raw_srv_descriptor_contract() {
+    assert_eq!(heap_cbv_stride_word(0, false), 0);
+    assert_eq!(heap_cbv_stride_word(0, true), 0);
+    assert_eq!(heap_cbv_stride_word(256, false), victory_shader::emit::VIEW_CONSTANT);
+    assert_eq!(heap_cbv_stride_word(256, true), 16);
+
+    let Some(host) = host() else {
+        return;
+    };
+    let Some((buf, _)) = host.upload_buffer(1024) else {
+        return;
+    };
+    // SAFETY: live upload buffer and CPU-only 2-slot descriptor heap.
+    unsafe {
+        let heap: ID3D12DescriptorHeap = host
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                ..Default::default()
+            })
+            .expect("test descriptor heap");
+        let start = heap.GetCPUDescriptorHandleForHeapStart();
+        let step = host
+            .device
+            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            as usize;
+        let base_gpu = buf.GetGPUVirtualAddress();
+        // Slot 0: live 256-byte constant range written as in-place RAW SRV.
+        write_heap_cbv(&host.device, &buf, base_gpu, base_gpu + 256, 256, true, start);
+        // Slot 1: zero-byte fallback written as null RAW SRV.
+        let slot1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + step };
+        write_heap_cbv(&host.device, &buf, base_gpu, base_gpu, 0, true, slot1);
     }
 }

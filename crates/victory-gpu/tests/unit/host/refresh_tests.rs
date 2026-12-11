@@ -1350,3 +1350,252 @@ fn coming_bundle_collects_unknown_ask_spans_for_ask_first() {
         assert!(from < to);
     }
 }
+
+#[test]
+fn push_steal_chunks_splits_dirty_large_spans_on_128k_boundaries_without_gaps_or_overlap() {
+    use super::refresh::{STEAL_CHUNK, push_steal_chunks};
+    assert_eq!(STEAL_CHUNK, 128 << 10);
+
+    let mut out = Vec::new();
+    // Empty / reversed range pushes nothing.
+    push_steal_chunks(&mut out, 1, 0x2000, 0x2000, STEAL_CHUNK);
+    push_steal_chunks(&mut out, 1, 0x3000, 0x2000, STEAL_CHUNK);
+    assert!(out.is_empty());
+
+    // Exact 128 KiB aligned range stays 1 chunk.
+    push_steal_chunks(&mut out, 2, 0, STEAL_CHUNK, STEAL_CHUNK);
+    assert_eq!(out, vec![(2, 0, STEAL_CHUNK)]);
+    out.clear();
+
+    // Aligned 1 MiB range splits into 8 exact 128 KiB chunks.
+    let base = 0x100_0000usize;
+    let m1 = 1 << 20;
+    push_steal_chunks(&mut out, 7, base, base + m1, STEAL_CHUNK);
+    assert_eq!(out.len(), 8);
+    for (i, &(idx, a, b)) in out.iter().enumerate() {
+        assert_eq!(idx, 7);
+        assert_eq!(a, base + i * STEAL_CHUNK);
+        assert_eq!(b, a + STEAL_CHUNK);
+    }
+    out.clear();
+
+    // Unaligned range: interior cuts are all 128 KiB-aligned, exact coverage, 0 gaps/overlap.
+    let from = 0x1000usize;
+    let to = 0x55000usize;
+    push_steal_chunks(&mut out, 9, from, to, STEAL_CHUNK);
+    assert_eq!(out, vec![(9, 0x1000, 0x20000), (9, 0x20000, 0x40000), (9, 0x40000, 0x55000)]);
+    assert_eq!(out.first().unwrap().1, from);
+    assert_eq!(out.last().unwrap().2, to);
+    for w in out.windows(2) {
+        assert_eq!(w[0].2, w[1].1);
+        assert_eq!(w[1].1 % STEAL_CHUNK, 0);
+    }
+    out.clear();
+
+    // Overflow-safe near usize::MAX.
+    let near_max = usize::MAX - 1024;
+    push_steal_chunks(&mut out, 3, near_max, usize::MAX, STEAL_CHUNK);
+    assert_eq!(out, vec![(3, near_max, usize::MAX)]);
+}
+
+#[test]
+fn refresh_steal_phase_b_copies_giant_dirty_shadow_bit_exact() {
+    const LEN: usize = 4 << 20;
+    for view in [false, true] {
+        let region = title(LEN, view);
+        let data = memory(LEN);
+        let shadow = Shadow::unbacked(region as u64, data, LEN as u64, false);
+        // Write deterministic pattern across all 4 MiB.
+        // SAFETY: `region` is a 4 MiB test allocation we own.
+        let src = unsafe { std::slice::from_raw_parts_mut(region as *mut u8, LEN) };
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 7)) ^ (usize::from(view) * 0x5A)) as u8;
+        }
+        // Full 4 MiB refresh (exercises Phase A + Phase B work-stealing).
+        submission(&[(shadow.clone(), region, LEN)], 1);
+        // SAFETY: `data` is our 4 MiB host copy; `submission` has completed.
+        let dst = unsafe { std::slice::from_raw_parts(data, LEN) };
+        assert_eq!(dst, src, "view={view}: initial 4 MiB refresh mismatch");
+
+        // Mutate an unaligned 384 KiB interior slice and re-refresh.
+        let sub_off = 0x12345usize;
+        let sub_len = 384 << 10;
+        for b in &mut src[sub_off..sub_off + sub_len] {
+            *b = b.wrapping_add(0x37);
+        }
+        submission(&[(shadow.clone(), region + sub_off, sub_len)], 1);
+        let dst2 = unsafe { std::slice::from_raw_parts(data, LEN) };
+        assert_eq!(
+            &dst2[sub_off..sub_off + sub_len],
+            &src[sub_off..sub_off + sub_len],
+            "view={view}: unaligned 384 KiB dirty refresh mismatch"
+        );
+    }
+}
+
+/// Wave 11 Rank #3A pre-screen (`#[ignore = "perf-screen"]`): models
+/// `Batch::refresh_front` with 40 small `16 KiB` spans + 1 giant `4 MiB` dirty
+/// write-watched `Shadow` on `victory-wide`, comparing 1-thread serial straggler
+/// vs two-phase `VICTORY_REFRESH_STEAL` (`128 KiB` chunk work-stealing).
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave11_refresh_steal() {
+    use super::refresh::{STEAL_CHUNK, push_steal_chunks};
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const GIANT: usize = 4 << 20;
+    const SMALL: usize = 16 << 10;
+    const N_SMALL: usize = 40;
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 25;
+
+    let _one = one_submission();
+
+    let giant_region = title(GIANT, false);
+    let giant_base_dst = memory(GIANT);
+    let giant_opt_dst = memory(GIANT);
+    let giant_base = Shadow::unbacked(giant_region as u64, giant_base_dst, GIANT as u64, false);
+    let giant_opt = Shadow::unbacked(giant_region as u64, giant_opt_dst, GIANT as u64, false);
+
+    let small_region = title(N_SMALL * PAGE, false);
+    let mut small_base = Vec::with_capacity(N_SMALL);
+    let mut small_opt = Vec::with_capacity(N_SMALL);
+    for i in 0..N_SMALL {
+        let addr = small_region + i * PAGE;
+        let d0 = memory(SMALL);
+        let d1 = memory(SMALL);
+        small_base.push((Shadow::unbacked(addr as u64, d0, SMALL as u64, false), addr, SMALL));
+        small_opt.push((Shadow::unbacked(addr as u64, d1, SMALL as u64, false), addr, SMALL));
+    }
+
+    let mut asked: Vec<(usize, usize)> = Vec::with_capacity(N_SMALL + 1);
+    asked.push((giant_region, giant_region + GIANT));
+    for i in 0..N_SMALL {
+        let addr = small_region + i * PAGE;
+        asked.push((addr, addr + SMALL));
+    }
+
+    let dirty_all = |tag: u8| {
+        // Touch every 4 KiB OS page of the 4 MiB giant shadow so `GetWriteWatch`
+        // + `parts_written` mark all 4 MiB dirty (not just 1/16th), plus each small span.
+        // SAFETY: `giant_region` and `small_region` are test allocations we own.
+        unsafe {
+            const OS_PAGE: usize = 4096;
+            for p in 0..(GIANT / OS_PAGE) {
+                ((giant_region + p * OS_PAGE) as *mut u8).write_volatile(tag.wrapping_add(p as u8));
+            }
+            for i in 0..N_SMALL {
+                ((small_region + i * PAGE) as *mut u8).write_volatile(tag.wrapping_add(i as u8));
+            }
+        }
+    };
+
+    let mut ahead_snap: Vec<(usize, usize)> = Vec::new();
+
+    let run_baseline = |tag: u8, ahead_snap: &mut Vec<(usize, usize)>| -> u64 {
+        dirty_all(tag);
+        crate::watch::ask_once(&asked);
+        crate::watch::ahead_snapshot_into(ahead_snap);
+        let snap: &[(usize, usize)] = ahead_snap;
+        let t0 = Instant::now();
+        // Baseline: 1 giant span + 40 small spans in a single wide_each_scoped (giant runs on 1 thread).
+        crate::shadow::wide_each_scoped(1 + N_SMALL, 1, &|lo, hi| {
+            let _in_wide = crate::shadow::enter_refresh_wide();
+            for idx in lo..hi {
+                if idx == 0 {
+                    if !giant_base.nothing_new_raw(snap, giant_region, GIANT) {
+                        black_box(giant_base.update_with_ahead(snap, giant_region, GIANT));
+                    }
+                } else {
+                    let (ref sh, addr, len) = small_base[idx - 1];
+                    if !sh.nothing_new_raw(snap, addr, len) {
+                        black_box(sh.update_with_ahead(snap, addr, len));
+                    }
+                }
+            }
+        });
+        let ns = t0.elapsed().as_nanos() as u64;
+        crate::watch::ask_once_end();
+        ns
+    };
+
+    let run_steal = |tag: u8, ahead_snap: &mut Vec<(usize, usize)>| -> u64 {
+        dirty_all(tag);
+        crate::watch::ask_once(&asked);
+        crate::watch::ahead_snapshot_into(ahead_snap);
+        let snap: &[(usize, usize)] = ahead_snap;
+        let t0 = Instant::now();
+        // Phase A: metadata sift + small spans + push 128 KiB chunks for confirmed-dirty giant span.
+        let dirty_chunks = std::sync::Mutex::new(Vec::<(usize, usize, usize)>::new());
+        crate::shadow::wide_each_scoped(1 + N_SMALL, 1, &|lo, hi| {
+            let _in_wide = crate::shadow::enter_refresh_wide();
+            let mut local = Vec::new();
+            for idx in lo..hi {
+                if idx == 0 {
+                    if !giant_opt.nothing_new_raw(snap, giant_region, GIANT) {
+                        push_steal_chunks(&mut local, 0, giant_region, giant_region + GIANT, STEAL_CHUNK);
+                    }
+                } else {
+                    let (ref sh, addr, len) = small_opt[idx - 1];
+                    if !sh.nothing_new_raw(snap, addr, len) {
+                        black_box(sh.update_with_ahead(snap, addr, len));
+                    }
+                }
+            }
+            if !local.is_empty() {
+                dirty_chunks.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
+            }
+        });
+        // Phase B: work-steal all confirmed-dirty 128 KiB chunks across all victory-wide workers.
+        let chunks = dirty_chunks.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !chunks.is_empty() {
+            crate::shadow::wide_each_scoped(chunks.len(), 1, &|lo, hi| {
+                let _in_wide = crate::shadow::enter_refresh_wide();
+                for &(_, c_from, c_to) in &chunks[lo..hi] {
+                    black_box(giant_opt.update_with_ahead(snap, c_from, c_to - c_from));
+                }
+            });
+        }
+        let ns = t0.elapsed().as_nanos() as u64;
+        crate::watch::ask_once_end();
+        ns
+    };
+
+    // Bit-exact correctness verification before timing.
+    let _ = run_baseline(0x41, &mut ahead_snap);
+    let _ = run_steal(0x41, &mut ahead_snap);
+    // SAFETY: both 4 MiB host copies are valid after `ask_once_end`.
+    unsafe {
+        assert_eq!(
+            std::slice::from_raw_parts(giant_region as *const u8, GIANT),
+            std::slice::from_raw_parts(giant_base_dst, GIANT),
+            "baseline 4 MiB mismatch"
+        );
+        assert_eq!(
+            std::slice::from_raw_parts(giant_region as *const u8, GIANT),
+            std::slice::from_raw_parts(giant_opt_dst, GIANT),
+            "steal 4 MiB mismatch"
+        );
+    }
+
+    for w in 0..WARMUP {
+        let _ = run_baseline((w as u8).wrapping_add(1), &mut ahead_snap);
+        let _ = run_steal((w as u8).wrapping_add(1), &mut ahead_snap);
+    }
+    let mut b_us = Vec::with_capacity(SAMPLES);
+    let mut o_us = Vec::with_capacity(SAMPLES);
+    for s in 0..SAMPLES {
+        let tag = (s as u8).wrapping_add(0x80);
+        b_us.push(run_baseline(tag, &mut ahead_snap) as f64 / 1e3);
+        o_us.push(run_steal(tag, &mut ahead_snap) as f64 / 1e3);
+    }
+    b_us.sort_by(f64::total_cmp);
+    o_us.sort_by(f64::total_cmp);
+    let (bm, bp95) = (b_us[SAMPLES / 2], b_us[SAMPLES * 95 / 100]);
+    let (om, op95, oiqr) = (o_us[SAMPLES / 2], o_us[SAMPLES * 95 / 100], o_us[SAMPLES * 3 / 4] - o_us[SAMPLES / 4]);
+    let speedup = bm / om;
+    println!(
+        "perf_screen_wave11_refresh_steal (4 MiB dirty + 40x16K): serial med={bm:.1}us (p95={bp95:.1}) -> steal-128K med={om:.1}us (p95={op95:.1}, iqr={oiqr:.1}) ({speedup:.2}x)"
+    );
+}

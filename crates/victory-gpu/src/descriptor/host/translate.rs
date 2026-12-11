@@ -1404,15 +1404,34 @@ pub(super) fn make_twinned_pinned(
                 );
                 return None;
             }
-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                BufferLocation: gpu,
-                SizeInBytes: cbv_size,
-            };
-            // SAFETY: slots of our heap; the range lies in the host copy.
-            unsafe {
-                device.CreateConstantBufferView(Some(&desc), at);
-                if let Some(twin) = twin {
-                    device.CreateConstantBufferView(Some(&desc), twin);
+            if heap_cbv_as_raw() {
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: offset / 4,
+                            NumElements: cbv_size / 4,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                // SAFETY: slot of our heap; `offset` is 256-byte (hence 16-byte)
+                // aligned and `[offset, offset + cbv_size)` lies in `shadow.buffer`.
+                unsafe { device.CreateShaderResourceView(&shadow.buffer, Some(&raw), at) };
+            } else {
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu,
+                    SizeInBytes: cbv_size,
+                };
+                // SAFETY: slots of our heap; the range lies in the host copy.
+                unsafe {
+                    device.CreateConstantBufferView(Some(&desc), at);
+                    if let Some(twin) = twin {
+                        device.CreateConstantBufferView(Some(&desc), twin);
+                    }
                 }
             }
             let kept = Some(shadow.buffer.clone());
@@ -2101,6 +2120,9 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
         View::Constant(..) => {
+            if heap_cbv_as_raw() {
+                return null_buffer_view(at);
+            }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
             // SAFETY: a slot of our heap; a zero location makes a null view.
             return unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
@@ -2437,7 +2459,13 @@ pub(super) fn cached_null_for(view: &View) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE
                 NullViews::TEX2D_SRV
             }
         }
-        View::Constant(..) => NullViews::CBV,
+        View::Constant(..) => {
+            if heap_cbv_as_raw() {
+                NullViews::BUFFER_SRV
+            } else {
+                NullViews::CBV
+            }
+        }
         _ => NullViews::TEX2D_SRV,
     };
     Some(nulls.handle(slot))

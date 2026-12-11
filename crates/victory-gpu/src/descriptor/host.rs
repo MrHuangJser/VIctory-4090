@@ -1040,6 +1040,70 @@ pub(crate) fn device_removed() -> Option<String> {
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether heap-resident constant buffers are emitted in place as `RAW` buffer
+/// SRVs (`VICTORY_HEAP_CBV_RAW`, active only on hosts without raw twins).
+#[inline]
+pub(super) fn heap_cbv_as_raw() -> bool {
+    victory_shader::emit::raw_views() == 0 && victory_shader::emit::heap_cbv_raw()
+}
+
+/// Writes a heap-resident constant buffer descriptor at `at`: as an in-place
+/// `R32_TYPELESS | RAW` buffer SRV when `as_raw` is true (eliminating per-load
+/// `is_cbv` branching in bindless shaders), or as a `CBV` otherwise.
+#[inline]
+pub(super) fn write_heap_cbv(
+    device: &ID3D12Device,
+    buffer: &ID3D12Resource,
+    buffer_gpu: u64,
+    gpu: u64,
+    bytes: u32,
+    as_raw: bool,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    if as_raw {
+        if bytes > 0 {
+            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: (gpu - buffer_gpu) / 4,
+                        NumElements: bytes / 4,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            // SAFETY: live buffer covering `[gpu - buffer_gpu, +bytes)` and valid descriptor slot.
+            unsafe { device.CreateShaderResourceView(buffer, Some(&raw), at) };
+        } else {
+            null_buffer_view(at);
+        }
+    } else {
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu,
+            SizeInBytes: bytes,
+        };
+        // SAFETY: valid descriptor slot and caller-owned constant buffer range.
+        unsafe { device.CreateConstantBufferView(Some(&desc), at) };
+    }
+}
+
+/// Packed `SLOT_STRIDES` word for a heap-resident constant buffer of `bytes`.
+#[inline]
+pub(super) fn heap_cbv_stride_word(bytes: u32, as_raw: bool) -> u32 {
+    if bytes == 0 {
+        0
+    } else if as_raw {
+        // Console CBVs have a 16-byte row stride; `stride != 0` also marks
+        // `is_buffer = true` in `SLOT_STRIDES` so bindless loads skip `is_cbv`.
+        16
+    } else {
+        victory_shader::emit::VIEW_CONSTANT
+    }
+}
+
 /// Bytes per element and typed integer / constant-buffer kind bits of a buffer
 /// view, decoded in a single pass over the view descriptor; `(None, 0)` if not
 /// a live buffer or constant buffer view.
@@ -1047,7 +1111,11 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     use victory_shader::emit::{VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED};
     if let &View::Constant(address, size) = view {
         return if address != 0 && size != 0 {
-            (Some(0), VIEW_CONSTANT)
+            if heap_cbv_as_raw() {
+                (Some(16), 0)
+            } else {
+                (Some(0), VIEW_CONSTANT)
+            }
         } else {
             (None, 0)
         };
@@ -1457,12 +1525,22 @@ pub(crate) fn probe_view_limit() {
         } else {
             PORTABLE_VIEWS
         };
+        let null_limit = if !twins && victory_shader::emit::heap_cbv_raw() {
+            // Reserve `views - 2` for Texture2D `null_view` and `views - 1`
+            // (`NULL_RAW_SLOT = view_heap_limit() + 1`) for `null_buffer_view`
+            // so total heap size stays `== views` (`<= PORTABLE_VIEWS` on NVIDIA).
+            views - 2
+        } else {
+            views - 1
+        };
         tracing::info!(
             views,
+            null_limit,
             raw_twins = twins,
+            heap_cbv_raw = !twins && victory_shader::emit::heap_cbv_raw(),
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
-        victory_shader::emit::set_view_heap_limit(views - 1);
+        victory_shader::emit::set_view_heap_limit(null_limit);
     });
 }
 
@@ -1637,7 +1715,12 @@ impl HostHeap {
                 }
             }
         } else {
-            let size = if raw == 0 { null + 1 } else { 2 * raw };
+            let null_raw = raw == 0 && null_override.is_none() && victory_shader::emit::heap_cbv_raw();
+            let size = if raw == 0 {
+                null + 1 + u32::from(null_raw)
+            } else {
+                2 * raw
+            };
             let fitted = if count + extra <= null {
                 count
             } else {
@@ -1799,8 +1882,17 @@ impl HostHeap {
             let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: start.ptr + (i * self.step) as usize,
             };
-            // (The twins are null buffer views.)
-            let ends = if self.raw == 0 { [total, total] } else { [self.raw.min(total), total] };
+            // (The twins are null buffer views; when `heap_cbv_raw` is active
+            // without twins, the final slot `null + 1` is `NULL_RAW_SLOT`.)
+            let ends = if self.raw == 0 {
+                if !self.sampler && victory_shader::emit::heap_cbv_raw() && total > 1 {
+                    [total - 1, total]
+                } else {
+                    [total, total]
+                }
+            } else {
+                [self.raw.min(total), total]
+            };
             let mut done = 0;
             for (twin, end) in ends.into_iter().enumerate() {
                 if done == end {
@@ -1813,9 +1905,10 @@ impl HostHeap {
                 } else {
                     null_view(start);
                 }
+                let fill_to = BLOCK.min(end - done);
                 let mut filled = 1;
-                while filled < BLOCK {
-                    let n = filled.min(BLOCK - filled);
+                while filled < fill_to {
+                    let n = filled.min(fill_to - filled);
                     host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                     filled += n;
                 }
@@ -4887,18 +4980,18 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
         let Some(host) = host() else { return };
-        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-            BufferLocation: gpu,
-            SizeInBytes: constant_bytes(size),
+        let bytes = constant_bytes(size);
+        let as_raw = self.raw == 0 && victory_shader::emit::heap_cbv_raw();
+        let buffer_gpu = if as_raw && bytes > 0 {
+            // SAFETY: a live buffer that holds the range.
+            unsafe { buffer.GetGPUVirtualAddress() }
+        } else {
+            0
         };
-        // SAFETY: a slot of our heap; the memory is the caller's.
-        unsafe {
-            host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
-        };
+        write_heap_cbv(&host.device, buffer, buffer_gpu, gpu, bytes, as_raw, self.at(index));
         self.put(index);
         // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
+        let twin = self.twin(index).filter(|_| bytes > 0);
         if let Some(twin) = twin {
             // SAFETY: a live buffer that holds the range.
             let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
@@ -4909,7 +5002,7 @@ impl HostHeap {
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
                         FirstElement: first,
-                        NumElements: desc.SizeInBytes / 4,
+                        NumElements: bytes / 4,
                         StructureByteStride: 0,
                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     },
@@ -4919,14 +5012,7 @@ impl HostHeap {
             unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
         }
         self.twin_made(index, twin.is_some());
-        self.write_stride(
-            index,
-            if desc.SizeInBytes > 0 {
-                victory_shader::emit::VIEW_CONSTANT
-            } else {
-                0
-            },
-        );
+        self.write_stride(index, heap_cbv_stride_word(bytes, as_raw));
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep_ref(index, Some(buffer));
@@ -4956,6 +5042,7 @@ impl HostHeap {
         const BATCH: u32 = 64;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let twins_len = self.twins.len() as u32;
+        let as_raw = self.raw == 0 && victory_shader::emit::heap_cbv_raw();
         let mut run_start = 0u32;
         let mut run_len = 0u32;
         let mut run_twin = false;
@@ -5014,15 +5101,10 @@ impl HostHeap {
                 run_twin = want_twin;
             }
             let k = run_len as usize;
-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                BufferLocation: gpu,
-                SizeInBytes: bytes,
-            };
             let cbv_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: stage_start + k * stage_step,
             };
-            // SAFETY: valid slot inside this thread's CPU staging heap.
-            unsafe { host.device.CreateConstantBufferView(Some(&desc), cbv_handle) };
+            write_heap_cbv(&host.device, buffer, buffer_gpu, gpu, bytes, as_raw, cbv_handle);
             if want_twin {
                 let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_TYPELESS,
@@ -5043,14 +5125,7 @@ impl HostHeap {
                 // SAFETY: live buffer covering range and valid staging slot.
                 unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin_handle) };
             }
-            self.write_stride(
-                index,
-                if bytes > 0 {
-                    victory_shader::emit::VIEW_CONSTANT
-                } else {
-                    0
-                },
-            );
+            self.write_stride(index, heap_cbv_stride_word(bytes, as_raw));
             run_len += 1;
         }
         flush(run_start, run_len, run_twin);

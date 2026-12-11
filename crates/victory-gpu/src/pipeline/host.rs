@@ -1016,26 +1016,47 @@ impl HostPipeline {
             let linked_ps;
             let mut ms = stage_bytes(0);
             let mut ps = stage_bytes(1);
-            if mesh_shader.translated()?.mesh_requires_link {
+            let requires_link = mesh_shader.translated()?.mesh_requires_link;
+            let wants_link = requires_link
+                || (victory_shader::emit::mesh_link_enabled()
+                    && victory_shader::emit::mesh_benefits_from_link(
+                        ms,
+                        (!ps.is_empty()).then_some(ps),
+                    )
+                    .unwrap_or(false));
+            let mut linked = false;
+            if wants_link {
                 use crate::shader_cache::{linked_shader, MeshLink};
-                linked_ps = stages
-                    .get(1)
-                    .map(|(pixel, _)| {
-                        linked_shader(
-                            &pixel.container,
-                            MeshLink::Pixel { masked: pixel.masked },
-                        )
-                    })
-                    .transpose()
-                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
-                    .ok()?;
-                let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
-                linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
-                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
-                    .ok()?;
-                ms = &linked_ms.dxil;
-                if let Some(shader) = &linked_ps {
-                    ps = &shader.dxil;
+                let pair = (|| -> Option<_> {
+                    let lp = stages
+                        .get(1)
+                        .map(|(pixel, _)| {
+                            linked_shader(
+                                &pixel.container,
+                                MeshLink::Pixel { masked: pixel.masked },
+                            )
+                        })
+                        .transpose()
+                        .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
+                        .ok()?;
+                    let pixel_dxil = lp.as_ref().map(|pixel| pixel.dxil.as_slice());
+                    let lm = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
+                        .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
+                        .ok()?;
+                    Some((lm, lp))
+                })();
+                match pair {
+                    Some((lm, lp)) => {
+                        linked_ms = lm;
+                        linked_ps = lp;
+                        ms = &linked_ms.dxil;
+                        if let Some(shader) = &linked_ps {
+                            ps = &shader.dxil;
+                        }
+                        linked = true;
+                    }
+                    None if requires_link => return None,
+                    None => {}
                 }
             }
             let name = super::library::name(
@@ -1052,21 +1073,33 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::info!(?shaders, "host mesh pipeline");
+            tracing::info!(?shaders, linked, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let linked = mesh_shader.translated().is_some_and(|t| t.mesh_requires_link);
-            let (lib_name, reload): (Option<String>, Option<PsoReloader>) = if backed && !linked {
+            let (lib_name, reload): (Option<String>, Option<PsoReloader>) = if backed {
                 let r_root = SendRoot(root.clone());
-                let r_ms = Arc::clone(stages[0].0);
-                let r_ps = stages.get(1).map(|&(s, _)| Arc::clone(s));
+                let r_ms_bytes: Option<Arc<[u8]>> = linked.then(|| Arc::from(ms));
+                let r_ps_bytes: Option<Arc<[u8]>> = linked.then(|| Arc::from(ps));
+                let r_ms = (!linked).then(|| Arc::clone(stages[0].0));
+                let r_ps = (!linked)
+                    .then(|| stages.get(1).map(|&(s, _)| Arc::clone(s)))
+                    .flatten();
                 let r_g = SendGraphicsState(g.clone());
                 let r_name = name.clone();
                 (
                     Some(name),
                     Some(Box::new(move || {
                         let host = crate::host::host()?;
-                        let ms_bytes = r_ms.translated()?.host.dxil.as_slice();
-                        let ps_bytes = r_ps.as_ref().and_then(|s| s.translated()).map_or(&[][..], |t| t.host.dxil.as_slice());
+                        let ms_bytes = match &r_ms_bytes {
+                            Some(b) => b.as_ref(),
+                            None => r_ms.as_ref()?.translated()?.host.dxil.as_slice(),
+                        };
+                        let ps_bytes = match &r_ps_bytes {
+                            Some(b) => b.as_ref(),
+                            None => r_ps
+                                .as_ref()
+                                .and_then(|s| s.translated())
+                                .map_or(&[][..], |t| t.host.dxil.as_slice()),
+                        };
                         let bc = |b: &[u8]| if b.is_empty() {
                             D3D12_SHADER_BYTECODE::default()
                         } else {

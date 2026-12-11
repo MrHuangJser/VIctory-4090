@@ -179,6 +179,12 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Heap CBV-as-raw-SRV (`VICTORY_HEAP_CBV_RAW=1`, opt-in when
+        // `raw_views() == 0`): keyed semantically so unset and explicit `=0`
+        // share the default key and `=1` produces a distinct key.
+        if victory_shader::emit::heap_cbv_raw() {
+            bytes.extend_from_slice(b"VICTORY_HEAP_CBV_RAW=1\0");
+        }
         // PC-HLSL fast-float mode (`VICTORY_FAST_FLOAT`): keyed only when
         // non-zero so strict-IEEE default caches keep their key.
         let ff = victory_shader::emit::fast_float();

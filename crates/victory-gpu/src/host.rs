@@ -1472,7 +1472,10 @@ pub(crate) fn host_made() -> Option<&'static Host> {
 
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            crate::watch::set_gpu_resident_materializer(materialize_gpu_resident_block);
+            Some(host)
+        }
         Err(e) => {
             tracing::warn!(error = %format_args!("{e:#}"), "no host D3D12 device; command lists will not run");
             None
@@ -3540,12 +3543,355 @@ fn range_has_flagged(
     })
 }
 
+/// Wave 11 Rank #1 Layer 2: lazy `PAGE_NOACCESS` GPU-resident piece tracking
+/// for `BESIDE` physical-page views, plus permanent fault-once `CPU_EAGER_SET`
+/// promotion and a dedicated deadlock-free `LAZY_FETCH` Copy-Queue readback.
+struct LazyPiece {
+    shadow: std::sync::Weak<crate::shadow::Shadow>,
+    shadow_id: u64,
+    piece: u32,
+    off_lo: usize,
+    off_hi: usize,
+    title_lo: usize,
+}
+
+const LAZY_PIECE_BYTES: usize = 64 << 10;
+
+static CPU_EAGER_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CPU_EAGER_SET: OnceLock<std::sync::RwLock<std::collections::HashSet<(u64, u32)>>> = OnceLock::new();
+static GPU_RESIDENT_BLOCKS: OnceLock<
+    std::sync::RwLock<std::collections::HashMap<usize, LazyPiece, std::hash::BuildHasherDefault<AddressHash>>>,
+> = OnceLock::new();
+/// `[0]` = lazy-skipped pieces, `[1]` = VEH fault-materialized pieces, `[2]` = promoted eager keys.
+static LAZY_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn cpu_eager_set() -> &'static std::sync::RwLock<std::collections::HashSet<(u64, u32)>> {
+    CPU_EAGER_SET.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
+}
+
+fn gpu_resident_blocks()
+-> &'static std::sync::RwLock<std::collections::HashMap<usize, LazyPiece, std::hash::BuildHasherDefault<AddressHash>>> {
+    GPU_RESIDENT_BLOCKS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::default()))
+}
+
+#[inline]
+fn is_cpu_eager(shadow_id: u64, piece: u32) -> bool {
+    CPU_EAGER_COUNT.load(Ordering::Acquire) != 0
+        && cpu_eager_set()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(shadow_id, piece))
+}
+
+fn promote_cpu_eager(shadow_id: u64, piece: u32) {
+    let mut set = cpu_eager_set().write().unwrap_or_else(|e| e.into_inner());
+    if set.insert((shadow_id, piece)) {
+        CPU_EAGER_COUNT.store(set.len(), Ordering::Release);
+        LAZY_STATS[2].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Independent opt-in switch for Layer 2 `BESIDE` `PAGE_NOACCESS` lazy parking
+/// (`VICTORY_LAZY_BACK_BESIDE=1`, default OFF — Layer 1 `WC_NO_BACK_MIN_KB=64` +
+/// `GPU_RESIDENT_MAP` + Layer 3 `LearnedPieces` remain default ON via `VICTORY_LAZY_BACK`).
+#[inline]
+fn lazy_back_beside() -> bool {
+    crate::shadow::lazy_back() && crate::asked_for!("VICTORY_LAZY_BACK_BESIDE")
+}
+
+static HWRT_SOURCE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static HWRT_SOURCE_BLOCKS: OnceLock<
+    std::sync::RwLock<std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>>,
+> = OnceLock::new();
+
+fn hwrt_source_blocks()
+-> &'static std::sync::RwLock<std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>> {
+    HWRT_SOURCE_BLOCKS.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::default()))
+}
+
+#[inline]
+fn is_hwrt_source_block(block_va: usize) -> bool {
+    HWRT_SOURCE_COUNT.load(Ordering::Acquire) != 0
+        && hwrt_source_blocks()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&block_va)
+}
+
+/// Wave 11B-2: marks 64 KiB blocks in `[lo, hi)` as CPU-read HWRT geometry
+/// source ranges so `stage_lazy_piece` never stamps `PAGE_NOACCESS` on them,
+/// and materializes any already-parked block in `[lo, hi)` once.
+pub(crate) fn mark_hwrt_source_range(lo: usize, hi: usize) {
+    if lo >= hi || (!cfg!(test) && !lazy_back_beside()) {
+        return;
+    }
+    let first = lo & !(LAZY_PIECE_BYTES - 1);
+    let mut b = first;
+    let mut added_any = false;
+    while b < hi {
+        if !is_hwrt_source_block(b) {
+            let mut set = hwrt_source_blocks().write().unwrap_or_else(|e| e.into_inner());
+            if set.insert(b) {
+                HWRT_SOURCE_COUNT.store(set.len(), Ordering::Release);
+                added_any = true;
+            }
+        }
+        let Some(next) = b.checked_add(LAZY_PIECE_BYTES) else {
+            break;
+        };
+        b = next;
+    }
+    if added_any {
+        crate::watch::materialize_gpu_resident_range(lo, hi);
+    }
+}
+
+/// Returns `true` iff `block_va` (64 KiB aligned) is currently parked as
+/// GPU-resident and owned by `shadow_id`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn is_gpu_resident_owner(block_va: usize, shadow_id: u64) -> bool {
+    let Some(blocks) = GPU_RESIDENT_BLOCKS.get() else {
+        return false;
+    };
+    blocks
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&block_va)
+        .is_some_and(|e| e.shadow_id == shadow_id)
+}
+
+/// Dedicated deadlock-free Copy-Queue readback engine for Layer 2 VEH fault
+/// materialization. Shares ZERO locks with `Host::submitted`, `relay::LINE`,
+/// `RelayFetch`, or `Shadow::copy_lock`.
+struct LazyFetch {
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    event: HANDLE,
+    fence_val: u64,
+    readback: ID3D12Resource,
+    mapped: *const u8,
+}
+
+// SAFETY: `LazyFetch` is guarded by a `Mutex` and its D3D12 objects + Win32
+// event handle are exclusively used under that lock.
+unsafe impl Send for LazyFetch {}
+
+impl LazyFetch {
+    fn create(device: &ID3D12Device) -> Option<Self> {
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COPY,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: valid D3D12 Copy-Queue, allocator, list, fence, event, and
+        // 64 KiB `READBACK` buffer creation on live `device`.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&queue_desc).ok()?;
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+            let _ = list.Close();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+            let event = CreateEventW(None, false, false, None).ok()?;
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: LAZY_PIECE_BYTES as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut readback: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+                .ok()?;
+            let readback = readback?;
+            let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut ptr)).ok()?;
+            Some(Self {
+                queue,
+                allocator,
+                list,
+                fence,
+                event,
+                fence_val: 0,
+                readback,
+                mapped: ptr.cast(),
+            })
+        }
+    }
+
+    fn fetch_piece(&mut self, src: &ID3D12Resource, src_off: u64, len: usize) -> Option<&[u8]> {
+        if len == 0 || len > LAZY_PIECE_BYTES {
+            return None;
+        }
+        // SAFETY: `self` is exclusively locked; `src` is a live GPU buffer
+        // whose writing flight has already completed its main-queue GPU fence.
+        unsafe {
+            self.allocator.Reset().ok()?;
+            self.list.Reset(&self.allocator, None).ok()?;
+            self.list.CopyBufferRegion(&self.readback, 0, src, src_off, len as u64);
+            self.list.Close().ok()?;
+            let cmd: ID3D12CommandList = self.list.cast().ok()?;
+            self.queue.ExecuteCommandLists(&[Some(cmd)]);
+            self.fence_val += 1;
+            self.queue.Signal(&self.fence, self.fence_val).ok()?;
+            if self.fence.GetCompletedValue() < self.fence_val {
+                let _ = self.fence.SetEventOnCompletion(self.fence_val, self.event);
+                WaitForSingleObject(self.event, INFINITE);
+            }
+            Some(std::slice::from_raw_parts(self.mapped, len))
+        }
+    }
+}
+
+static LAZY_FETCH: Mutex<Option<LazyFetch>> = Mutex::new(None);
+
+/// Returns `Some((block_va, off_lo, off_hi))` iff `(shadow, piece)` is eligible
+/// for Layer 2 lazy `PAGE_NOACCESS` GPU-residency (`BESIDE` physical-page view
+/// ONLY, carded, not yet in `CPU_EAGER_SET`, not in `suspects`).
+fn is_lazy_eligible(
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    piece: u32,
+    span: &crate::shadow::CardSpan,
+    suspects: Option<&torn::Suspects>,
+) -> Option<(usize, usize, usize)> {
+    if !lazy_back_beside() || upcheck::on() || !shadow.carded() {
+        return None;
+    }
+    if is_cpu_eager(shadow.id(), piece) {
+        return None;
+    }
+    if suspects.is_some_and(|s| s.wanted((shadow.id(), piece), false)) {
+        return None;
+    }
+    let p = piece.checked_sub(span.first)?;
+    let (lo, hi) = shadow.card_piece(span, p);
+    if lo >= hi {
+        return None;
+    }
+    let title_lo = shadow.span().0 as usize + lo;
+    let title_hi = shadow.span().0 as usize + hi;
+    let block_va = title_lo & !(LAZY_PIECE_BYTES - 1);
+    if title_hi > block_va + LAZY_PIECE_BYTES {
+        return None;
+    }
+    if is_hwrt_source_block(block_va) {
+        return None;
+    }
+    crate::inplace::beside_page(block_va)?;
+    Some((block_va, lo, hi))
+}
+
+/// Stages a flagged `BESIDE` piece as GPU-resident (`GPU_RESIDENT_BLOCKS` +
+/// `GPU_RESIDENT_MAP`), appending `block_va` to `pending_blocks` ONLY if it is
+/// not already `PAGE_NOACCESS` so the caller can protect contiguous runs via
+/// ONE coalesced `watch::mark_gpu_resident_blocks(&pending_blocks)` call.
+fn stage_lazy_piece(
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    piece: u32,
+    span: &crate::shadow::CardSpan,
+    suspects: Option<&torn::Suspects>,
+    pending_blocks: &mut Vec<usize>,
+) -> bool {
+    let Some((block_va, off_lo, off_hi)) = is_lazy_eligible(shadow, piece, span, suspects) else {
+        return false;
+    };
+    let title_lo = shadow.span().0 as usize + off_lo;
+    let title_hi = shadow.span().0 as usize + off_hi;
+    {
+        let mut blocks = gpu_resident_blocks().write().unwrap_or_else(|e| e.into_inner());
+        blocks.insert(
+            block_va,
+            LazyPiece {
+                shadow: std::sync::Arc::downgrade(shadow),
+                shadow_id: shadow.id(),
+                piece,
+                off_lo,
+                off_hi,
+                title_lo,
+            },
+        );
+    }
+    crate::shadow::gpu_resident_record(shadow, title_lo, title_hi);
+    if !crate::watch::is_gpu_resident(block_va) {
+        pending_blocks.push(block_va);
+    }
+    LAZY_STATS[0].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Layer 2 VEH materializer callback registered with `watch.rs`. Called under
+/// `watch`'s per-shard `LAZY_LOCK` while `block_va` (and all aliases) remain
+/// `PAGE_NOACCESS`: DMA-reads the 64 KiB piece from VRAM via the deadlock-free
+/// `LAZY_FETCH` Copy-Queue, merges into `inplace::beside_page(block_va)`, and
+/// permanently promotes `(shadow_id, piece)` to `CPU_EAGER_SET`.
+pub(crate) fn materialize_gpu_resident_block(block_va: usize) {
+    let entry = gpu_resident_blocks()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&block_va);
+    crate::shadow::gpu_resident_invalidate_range(block_va, block_va + LAZY_PIECE_BYTES);
+    let Some(entry) = entry else {
+        return;
+    };
+    promote_cpu_eager(entry.shadow_id, entry.piece);
+    let Some(shadow) = entry.shadow.upgrade() else {
+        return;
+    };
+    let Some((beside_va, _)) = crate::inplace::beside_page(block_va) else {
+        return;
+    };
+    let beside_ptr = beside_va as *mut u8;
+    let Some(host) = host_made() else {
+        return;
+    };
+    let mut fetch_guard = LAZY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+    let fetch = match fetch_guard.as_mut() {
+        Some(f) => f,
+        None => {
+            *fetch_guard = LazyFetch::create(&host.device);
+            let Some(f) = fetch_guard.as_mut() else {
+                return;
+            };
+            f
+        }
+    };
+    let len = entry.off_hi.saturating_sub(entry.off_lo);
+    if let Some(gpu_bytes) = fetch.fetch_piece(&shadow.buffer, entry.off_lo as u64, len) {
+        let block_off = entry.title_lo.saturating_sub(block_va);
+        // SAFETY: `beside_ptr` is a valid writable 64 KiB `beside_page` alias
+        // and `watch`'s `LAZY_LOCK` keeps `block_va` `PAGE_NOACCESS`.
+        unsafe {
+            shadow.lazy_merge_into_beside(entry.off_lo, gpu_bytes, beside_ptr, block_off);
+        }
+        LAZY_STATS[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Whether `flight` has any GPU->CPU card/buffer/texture writeback work that
 /// must complete before following `Late::Write`/`Late::Signal` items fire.
 ///
 /// Inspects the already-completed `CARD_SHARED.differs` dwords in SysRAM so
-/// pure-upload / 0-changed `CardPlan` flights do NOT block leading fence
-/// signals behind a later flight's Copy-Queue DMA + CPU merge.
+/// pure-upload, 0-changed, or Layer-2 lazy-only `CardPlan` flights do NOT block
+/// leading fence signals behind a later flight's Copy-Queue DMA + CPU merge.
 fn flight_needs_writeback(
     flight: &Flight,
     differs: Option<&[u32]>,
@@ -3564,8 +3910,26 @@ fn flight_needs_writeback(
         let Some(differs) = differs else {
             return true;
         };
+        let lazy_on = lazy_back_beside();
+        let mut probe: Vec<(usize, u32)> = Vec::new();
         for r in plan.ranges.iter().filter(|r| !r.picked) {
-            if range_has_flagged(
+            let span = FlaggedSpan {
+                copy: std::sync::Arc::as_ptr(&r.shadow) as usize,
+                id: r.shadow.id(),
+                first: r.span.first,
+                pieces: r.span.pieces,
+                at: r.at,
+                compared: r.compared,
+            };
+            if !range_has_flagged(span, differs, suspects) {
+                continue;
+            }
+            if !lazy_on {
+                return true;
+            }
+            probe.clear();
+            collect_flagged_range(
+                &mut probe,
                 FlaggedSpan {
                     copy: std::sync::Arc::as_ptr(&r.shadow) as usize,
                     id: r.shadow.id(),
@@ -3576,8 +3940,11 @@ fn flight_needs_writeback(
                 },
                 differs,
                 suspects,
-            ) {
-                return true;
+            );
+            for &(_, piece) in &probe {
+                if is_lazy_eligible(&r.shadow, piece, &r.span, suspects).is_none() {
+                    return true;
+                }
             }
         }
     }
@@ -4490,6 +4857,7 @@ impl Host {
             let mut seen: std::collections::HashSet<(usize, usize, usize)> =
                 std::collections::HashSet::new();
             let mut fetched: Vec<(usize, u32)> = Vec::new();
+            let mut lazy_blocks: Vec<usize> = Vec::new();
             for (plan, behind) in &plans {
                 let behind = *behind;
                 plan.picked_found(differs);
@@ -4517,9 +4885,13 @@ impl Host {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
                     for &(_, piece) in flagged_in_range(&fetched, copy, r.span.first, r.span.pieces) {
+                        r.shadow.note_gpu_written_piece(piece);
                         let p = piece - r.span.first;
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && seen.insert((copy, lo, hi)) {
+                            if stage_lazy_piece(&r.shadow, piece, &r.span, suspects, &mut lazy_blocks) {
+                                continue;
+                            }
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
                                 land::count(land::stat::HAD, 1);
@@ -4535,8 +4907,12 @@ impl Host {
                             total += (hi - lo) as u64;
                         }
                     }
+                    r.shadow.note_card_plan_completed();
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
+            }
+            if !lazy_blocks.is_empty() {
+                let _ = crate::watch::mark_gpu_resident_blocks(&lazy_blocks);
             }
         }
         if land::on() {
@@ -4884,6 +5260,40 @@ impl Host {
                             }
                             if let Some(card) = flight.card.take() {
                                 if let Some(d) = early_differs {
+                                    if lazy_back_beside() {
+                                        let mut early_probe: Vec<(usize, u32)> = Vec::new();
+                                        let mut early_lazy_blocks: Vec<usize> = Vec::new();
+                                        for r in card.ranges.iter().filter(|r| !r.picked) {
+                                            early_probe.clear();
+                                            collect_flagged_range(
+                                                &mut early_probe,
+                                                FlaggedSpan {
+                                                    copy: std::sync::Arc::as_ptr(&r.shadow) as usize,
+                                                    id: r.shadow.id(),
+                                                    first: r.span.first,
+                                                    pieces: r.span.pieces,
+                                                    at: r.at,
+                                                    compared: r.compared,
+                                                },
+                                                d,
+                                                early_suspects,
+                                            );
+                                            for &(_, piece) in &early_probe {
+                                                r.shadow.note_gpu_written_piece(piece);
+                                                let _ = stage_lazy_piece(
+                                                    &r.shadow,
+                                                    piece,
+                                                    &r.span,
+                                                    early_suspects,
+                                                    &mut early_lazy_blocks,
+                                                );
+                                            }
+                                            r.shadow.note_card_plan_completed();
+                                        }
+                                        if !early_lazy_blocks.is_empty() {
+                                            let _ = crate::watch::mark_gpu_resident_blocks(&early_lazy_blocks);
+                                        }
+                                    }
                                     card.picked_found(d);
                                 }
                                 self.card_done(card);
@@ -6378,7 +6788,7 @@ impl Host {
             }
             let t_xplan = prof_sub.then(std::time::Instant::now);
             cross::check_intra_raw(runs);
-            if behind && cross::on() {
+            if (behind || crate::shadow::has_gpu_resident()) && cross::on() {
                 cross_plan = cross::plan(&batch, runs);
                 if cross_plan.has_waits() {
                     cross::note_fallback_wait();
@@ -6502,7 +6912,7 @@ impl Host {
                 self.settle_stale(&mut submitted, runs, stale, &batch.ranges);
                 settled += settling.elapsed();
                 behind = late && flying();
-                if behind && cross::on() {
+                if (behind || crate::shadow::has_gpu_resident()) && cross::on() {
                     cross_plan = cross::plan(&batch, runs);
                     if cross_plan.has_waits() {
                         let settling = std::time::Instant::now();

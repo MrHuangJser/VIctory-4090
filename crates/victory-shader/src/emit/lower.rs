@@ -1990,6 +1990,14 @@ impl<'a> Lower<'a> {
                 }
             }
         };
+        if let (Some(h), None) = (h, sub)
+            && n > 1
+        {
+            for (k, x) in self.raw_dwords(h, off, n).into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
+            }
+            return Ok(());
+        }
         for k in 0..n {
             let x = match sub {
                 None => {
@@ -8831,6 +8839,14 @@ impl<'a> Lower<'a> {
             Some(_) => None,
         };
         if let Some((_, is_buffer, is_cbv)) = picked {
+            if super::shader::heap_cbv_raw() && super::shader::raw_views() == 0 {
+                let h = self.raw_heap_handle_or_null(src, is_buffer)?;
+                let vals = self.raw_dwords(h, addr, count);
+                for (k, x) in vals.into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             let zero = self.s.m.i32(0);
             let either = self.begin_guarded_either(is_buffer, is_cbv);
             let h = self.handle(site, src, false, (11, 0))?;
@@ -9050,11 +9066,13 @@ impl<'a> Lower<'a> {
     /// Anything else (a descriptor built otherwise, or chosen between kinds of
     /// parameter) stays a constant buffer.
     fn constants_raw(&mut self, site: Site, src: &Source) -> Result<Option<V>, Why> {
-        if !super::shader::constants_raw() {
+        let port_cbv = super::shader::constants_raw();
+        let heap_raw = super::shader::heap_cbv_raw() && super::shader::raw_views() == 0;
+        if !port_cbv && !heap_raw {
             return Ok(None);
         }
         if let Source::Built { address, .. } = src {
-            if self.root_copy.is_some() {
+            if !port_cbv || self.root_copy.is_some() {
                 return Ok(None);
             }
             let Some(&rp) = self.x.native.layout.get(address.param) else {
@@ -9072,7 +9090,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(None);
         }
-        if super::shader::raw_views() == 0 {
+        if !heap_raw && super::shader::raw_views() == 0 {
             return Ok(None);
         }
         let x = self.x;
@@ -9832,6 +9850,53 @@ impl<'a> Lower<'a> {
                 Ok(self.heap_handle_noted(index, sampler, true, props, bounded))
             }
         }
+    }
+
+    /// Branchless `RawBuffer` SRV handle for a `ResourceHeap` descriptor when
+    /// `heap_cbv_raw()` is active (`raw_views() == 0`): pre-clamps `index` to
+    /// `view_heap_limit()` (`999_998`), selects `view_heap_limit() + 1`
+    /// (`NULL_RAW_SLOT`, a valid D3D12 Null `RAW` SRV returning 0) when
+    /// `!is_buffer`, and emits `heap_handle_noted(..., bounded: true)` so the
+    /// sentinel slot is never clamped back down to the Texture2D null slot.
+    fn raw_heap_handle_or_null(&mut self, src: &Source, is_buffer: V) -> Result<V, Why> {
+        let (index, per_lane) = match src {
+            Source::Loaded { load, first } => (
+                self.heap_index(*load, *first, false)?,
+                self.x.res.waterfall.loads.contains(load),
+            ),
+            Source::Phi { block, args } => (self.descriptor_phi(*block, args, false, 8)?, false),
+            Source::Select { scc, args } => {
+                let [
+                    Source::Loaded { load: a, first: fa },
+                    Source::Loaded { load: b, first: fb },
+                ] = args[..]
+                else {
+                    return Err("a descriptor chosen by a condition");
+                };
+                let cond = match self.get(*scc)? {
+                    Val::Bit(x) => x,
+                    _ => return Err("SCC without a value"),
+                };
+                let set = self.heap_index(a, fa, false)?;
+                let clear = self.heap_index(b, fb, false)?;
+                (self.s.m.select(self.cur, cond, set, clear), false)
+            }
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
+                (self.lane_heap_index(src, false)?, true)
+            }
+            Source::Constant(_) | Source::Built { .. } => {
+                return Err("a non-heap descriptor in raw_heap_handle_or_null");
+            }
+        };
+        let c = self.cur;
+        let lim = super::shader::view_heap_limit();
+        let limit = self.s.m.i32(lim);
+        let clamped = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[index, limit]);
+        let null_raw = self.s.m.i32(lim + 1);
+        let safe_slot = self.s.m.select(c, is_buffer, clamped, null_raw);
+        Ok(self.heap_handle_noted(safe_slot, false, per_lane, (11, 0), true))
     }
 
     /// The heap index to read descriptor `src` at, `index` being the title's:
@@ -14689,7 +14754,11 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             if let Some((bits, signed)) = narrow {
-                let x = self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at));
+                let x = if raw.is_some() {
+                    self.load_subword(byte, bits, signed, |l, at| l.raw_dwords(h, at, 1)[0])
+                } else {
+                    self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at))
+                };
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
@@ -14763,6 +14832,44 @@ impl<'a> Lower<'a> {
                 let align = self.s.m.i32(4);
                 if let Some((_, is_buffer, is_cbv)) = slot_info {
                     let zero = self.s.m.i32(0);
+                    if super::shader::heap_cbv_raw() && super::shader::raw_views() == 0 {
+                        let x = if !uav {
+                            let h = self.raw_heap_handle_or_null(src, is_buffer)?;
+                            self.load_subword(byte, bits, signed, |l, at| {
+                                let b = l.cur;
+                                let r = l.s.op(
+                                    b,
+                                    "rawBufferLoad.f32",
+                                    Attr::ReadOnly,
+                                    l.s.t.res_ret,
+                                    139,
+                                    &[h, at, iu, mask, align],
+                                );
+                                let f = l.s.m.extract(b, r, 0);
+                                l.as_int(f)
+                            })
+                        } else {
+                            let g = and_guard(self, is_buffer);
+                            let at = self.begin_guarded(g);
+                            let h = self.handle(site, src, false, (11 | u, 0))?;
+                            let raw = self.load_subword(byte, bits, signed, |l, at| {
+                                let b = l.cur;
+                                let r = l.s.op(
+                                    b,
+                                    "rawBufferLoad.f32",
+                                    Attr::ReadOnly,
+                                    l.s.t.res_ret,
+                                    139,
+                                    &[h, at, iu, mask, align],
+                                );
+                                let f = l.s.m.extract(b, r, 0);
+                                l.as_int(f)
+                            });
+                            self.end_guarded(at, &[(raw, zero)])[0]
+                        };
+                        self.write(inst, Reg::V(reg), x, guard);
+                        return Ok(());
+                    }
                     let g_buf = and_cond(self, is_buffer);
                     let g_cbv = and_cond(self, is_cbv);
                     let either = self.begin_guarded_either(g_buf, g_cbv);
@@ -15032,6 +15139,28 @@ impl<'a> Lower<'a> {
                     off
                 };
                 let zero = self.s.m.i32(0);
+                if super::shader::heap_cbv_raw() && super::shader::raw_views() == 0 {
+                    let words = if !uav {
+                        let h = self.raw_heap_handle_or_null(src, is_buffer)?;
+                        self.raw_dwords(h, read_off, word_count)
+                    } else {
+                        let g = and_guard(self, is_buffer);
+                        let at = self.begin_guarded(g);
+                        let h = self.handle(site, src, false, (11 | u, 0))?;
+                        let raw = self.raw_dwords(h, read_off, word_count);
+                        let pairs: Vec<(V, V)> = raw.into_iter().map(|r| (r, zero)).collect();
+                        self.end_guarded(at, &pairs)
+                    };
+                    let mut xs = self.format_convert(off, f, count, &words)?;
+                    if d16 {
+                        xs = self.d16_channels(f, xs)?;
+                    }
+                    for (k, x) in xs.into_iter().enumerate() {
+                        let x = self.s.m.select(self.cur, is_buffer, x, zero);
+                        self.write(inst, Reg::V(reg + k as u16), x, guard);
+                    }
+                    return Ok(());
+                }
                 let g_buf = and_cond(self, is_buffer);
                 let g_cbv = and_cond(self, is_cbv);
                 let either = self.begin_guarded_either(g_buf, g_cbv);
@@ -15140,6 +15269,47 @@ impl<'a> Lower<'a> {
             }
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
+            if super::shader::heap_cbv_raw() && super::shader::raw_views() == 0 {
+                let vals = if !uav {
+                    let h = self.raw_heap_handle_or_null(src, is_buffer)?;
+                    let r = self.s.op(
+                        self.cur,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, off, iu, mask, align],
+                    );
+                    let mut raw = Vec::with_capacity(count as usize);
+                    for k in 0..count {
+                        let f = self.s.m.extract(self.cur, r, k);
+                        raw.push(self.as_int(f));
+                    }
+                    raw
+                } else {
+                    let g = and_guard(self, is_buffer);
+                    let at = self.begin_guarded(g);
+                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let r = self.s.op(
+                        self.cur,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, off, iu, mask, align],
+                    );
+                    let mut pairs = Vec::with_capacity(count as usize);
+                    for k in 0..count {
+                        let f = self.s.m.extract(self.cur, r, k);
+                        pairs.push((self.as_int(f), zero));
+                    }
+                    self.end_guarded(at, &pairs)
+                };
+                for (k, x) in vals.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u16), x, guard);
+                }
+                return Ok(());
+            }
             let g_buf = and_cond(self, is_buffer);
             let g_cbv = and_cond(self, is_cbv);
             let either = self.begin_guarded_either(g_buf, g_cbv);

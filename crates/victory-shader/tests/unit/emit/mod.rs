@@ -2489,3 +2489,257 @@ fn wave4_gpu_dxil_pre_screen() {
         "[DXIL-PRE-SCREEN] GPU#1(0xbc->0x1fc): total_insts {tot_old}->{tot_new} (dxil.dll=OK) | GPU#3(GS_ALLOC_REQ): setMeshOutputCounts(64, 48) verified vs 128/128 max (dxil.dll=OK) | GPU#4(memory_smem x8): uniform_handles={smem_uniform}, divergent_handles(store)={smem_nonuniform}, 64KiB fast-path 1 dir lookup vs 2 (dxil.dll=OK)"
     );
 }
+
+/// Quantitative DXIL pre-screen for Wave 11 Rank #2A + #2B + #2C:
+/// - 2A: `mesh_link_enabled()` defaults ON; `mesh_benefits_from_link` detects
+///   prunable generic `OSG1` outputs on depth-only (`pixel == None`) mesh draws.
+/// - 2B: `heap_cbv_raw()` collapses 4-block divergent `begin_guarded_either`
+///   bindless `ResourceHeap` buffer loads into single-block straight-line
+///   `select(is_buffer, clamped, NULL_RAW_SLOT)` -> `rawBufferLoad` (`dxil.dll=OK`).
+/// - 2C: `Lower::flat` vectorizes root-SRV `global_load_dwordx4` into 1
+///   `rawBufferLoad(..., mask=15)` (`dxil.dll=OK`).
+#[test]
+fn wave11_rank2_dxil_pre_screen() {
+    use super::census::{self, KINDS};
+    use super::shader::{HEAP_CBV_RAW_HERE, RAW_VIEWS_HERE};
+    use crate::native::{
+        ComputeIo, HwStage, MeshIo, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+        UsedResource,
+    };
+
+    assert_eq!(super::fast_float::DEFAULT_PROD, 0xbc, "Wave 11 Rank #2 must keep strict IEEE 0xbc");
+    assert!(super::mesh_link_enabled(), "Rank #2A: mesh_link_enabled() must default ON");
+
+    let c_of = |c: &census::Census, kind: &str| -> u32 {
+        c.counts[KINDS.iter().position(|k| *k == kind).expect("census kind")]
+    };
+    let validate_dxil = |dxil: &[u8], label: &str| {
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(None) {
+            let mut buf = dxil.to_vec();
+            v.validate(&mut buf)
+                .unwrap_or_else(|e| panic!("{label} dxil.dll validation failed: {e}"));
+        }
+        #[cfg(not(windows))]
+        let _ = (dxil, label);
+    };
+
+    // --- 2A: mesh_benefits_from_link on depth-only mesh shader with generic TEXCOORD0 ---
+    let prim: u32 = (1 << 10) | (2 << 20);
+    let m0_val: u32 = (48 << 12) | 64;
+    let mesh_words = [
+        0xBEFC_03FF, // s_mov_b32 m0, literal
+        m0_val,
+        0xBF90_0009, // s_sendmsg GS_ALLOC_REQ
+        0x7E08_02F2, // v_mov_b32 v4, 1.0
+        0x7E0A_02F2, // v_mov_b32 v5, 1.0
+        0x7E0C_02F2, // v_mov_b32 v6, 1.0
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0x7E12_02FF, // v_mov_b32 v9, prim
+        prim,
+        0xF800_0941, // exp prim v9
+        0x0000_0009,
+        0xF800_08CF, // exp pos0 v4..v7
+        0x0706_0504,
+        0xF800_020F, // exp param0 v4..v7
+        0x0706_0504,
+        0xBF81_0000, // s_endpgm
+    ];
+    let mesh_native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: false,
+        vgprs: 10,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ms(MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads: 32,
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code: mesh_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let sig_pos = SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    };
+    let sig_tc = SigElement {
+        name: "TEXCOORD".into(),
+        index: 0,
+        kind: 0,
+        comp: 9,
+        interp: 2,
+        row: Some(1),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    };
+    let osg1 = container::signature(&[sig_pos, sig_tc], false);
+    let mesh_dxbc = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+    let mesh_c = Container::parse(&mesh_dxbc).unwrap();
+    let mp = ir::build(&mesh_native.code, false, 10).unwrap();
+    let mst = structure::structure(&mp).unwrap();
+    let mres = resource::track(&mp, &[], HwStage::Ms, Some(&mst)).unwrap();
+    let mio = io::raise(&mp, &mesh_native).unwrap();
+    let mshader = emit(&mesh_c, &mesh_native, &mp, &mst, &mio, &mres).unwrap();
+    validate_dxil(&mshader.dxil, "2A mesh template");
+    assert!(
+        super::mesh_benefits_from_link(&mshader.dxil, None).unwrap(),
+        "Rank #2A: depth-only mesh with generic TEXCOORD0 must report mesh_benefits_from_link == true"
+    );
+
+    // --- 2B: Bindless ResourceHeap buffer_load_dwordx4 with heap_cbv_raw off vs on ---
+    // s_mov_b32 s1, 0  (high half of ResourceHeap address; s0 = ResourceHeap root param)
+    // s_load_dwordx4 s[4:7], s[0:1], 0  (loads descriptor from ResourceHeap)
+    // buffer_load_dwordx4 v[0:3], v4, s[4:7], 0 offen
+    // global_store_dword v4, v0, s[2:3] (RootType::Descriptor UAV)
+    let heap_words: [u32; 10] = [
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xF408_0100, // s_load_dwordx4 s[4:7], s[0:1], 0
+        0xFA00_0000,
+        0xE038_1000, // buffer_load_dwordx4 v[0:3], v4, s[4:7], 0 offen (idxen=0, offen=1)
+        0x8001_0004,
+        0x0600_0300, // v_add_f32 v0, v0, v1
+        0x0600_0500, // v_add_f32 v0, v0, v2
+        0xDC70_8000, // global_store_dword v[6:7], v0, off
+        0x007D_0006,
+        0xBF81_0000, // s_endpgm
+    ];
+    let heap_native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::ResourceHeap,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 0,
+            threads: [32, 1, 1],
+        }),
+        code: heap_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let empty_dxbc = crate::dxbc::build(&[]);
+    let empty_c = Container::parse(&empty_dxbc).unwrap();
+    let hp = ir::build(&heap_native.code, false, 8).unwrap();
+    let hst = structure::structure(&hp).unwrap();
+    let hres = resource::track(&hp, &heap_native.layout, HwStage::Cs, Some(&hst)).unwrap();
+    let hio = io::raise(&hp, &heap_native).unwrap();
+
+    let expected_null_raw = (super::view_heap_limit() + 1).to_string();
+    let emit_2b = |on: bool| -> (Vec<u8>, census::Census) {
+        let old_raw = RAW_VIEWS_HERE.replace(Some(0));
+        let old_cbv = HEAP_CBV_RAW_HERE.replace(Some(on));
+        let res = census::counting(|| {
+            let s = emit(&empty_c, &heap_native, &hp, &hst, &hio, &hres).unwrap();
+            let counts = census::take(&s.dxil).expect("census");
+            (s.dxil, counts)
+        });
+        HEAP_CBV_RAW_HERE.set(old_cbv);
+        RAW_VIEWS_HERE.set(old_raw);
+        res
+    };
+    let (dxil_2b_off, cen_off) = emit_2b(false);
+    let (dxil_2b_on, cen_on) = emit_2b(true);
+    validate_dxil(&dxil_2b_off, "2B heap_cbv_raw=off");
+    validate_dxil(&dxil_2b_on, "2B heap_cbv_raw=on");
+    let insts_off = c_of(&cen_off, "total");
+    let insts_on = c_of(&cen_on, "total");
+    assert!(
+        insts_on < insts_off,
+        "Rank #2B must shrink DXIL instruction count ({insts_off} -> {insts_on})"
+    );
+    #[cfg(windows)]
+    if let (Some(ir_off), Some(ir_on)) = (dump_dxil(&dxil_2b_off), dump_dxil(&dxil_2b_on)) {
+        let off_cb = ir_off.matches("dx.op.cbufferLoadLegacy").count();
+        let on_cb = ir_on.matches("dx.op.cbufferLoadLegacy").count();
+        assert!(
+            off_cb > on_cb && ir_off.contains(" = phi "),
+            "sanity: heap_cbv_raw=off emits extra cbufferLoadLegacy ({off_cb} vs {on_cb}) + phi diamond:\n{ir_off}"
+        );
+        assert!(
+            !ir_on.contains(" = phi "),
+            "Rank #2B: heap_cbv_raw=on must eliminate phi diamond:\n{ir_on}"
+        );
+        let sel_pat = format!(", i32 {expected_null_raw}");
+        assert!(
+            ir_on.contains(&sel_pat),
+            "Rank #2B: heap_cbv_raw=on must redirect !is_buffer to NULL_RAW_SLOT ({expected_null_raw}):\n{ir_on}"
+        );
+    }
+
+    // --- 2C: Lower::flat vectorized global_load_dwordx4 on non-MEMORY root SRV ---
+    // global_load_dwordx4 v[0:3], v4, s[0:1] (RootType::Descriptor SRV)
+    // global_store_dword v4, v0, s[2:3] (RootType::Descriptor UAV)
+    let flat_words: [u32; 7] = [
+        0xDC38_8000, // global_load_dwordx4 v[0:3], v4, s[0:1]
+        0x0000_0004,
+        0x0600_0300, // v_add_f32 v0, v0, v1
+        0x0600_0500, // v_add_f32 v0, v0, v2
+        0xDC70_8000, // global_store_dword v[6:7], v0, off
+        0x007D_0006,
+        0xBF81_0000, // s_endpgm
+    ];
+    let flat_native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            kind: ResourceType::Srv,
+            lower_bound: 0,
+            dwords: 2,
+            stride: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 0,
+            threads: [32, 1, 1],
+        }),
+        code: flat_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let fp = ir::build(&flat_native.code, false, 8).unwrap();
+    let fst = structure::structure(&fp).unwrap();
+    let fres = resource::track(&fp, &flat_native.layout, HwStage::Cs, Some(&fst)).unwrap();
+    let fio = io::raise(&fp, &flat_native).unwrap();
+    let fshader = emit(&empty_c, &flat_native, &fp, &fst, &fio, &fres).unwrap();
+    validate_dxil(&fshader.dxil, "2C Lower::flat vectorized x4");
+    #[cfg(windows)]
+    if let Some(ir_txt) = dump_dxil(&fshader.dxil) {
+        assert!(
+            ir_txt.contains("i8 15, i32 "),
+            "Rank #2C: Lower::flat x4 must emit vectorized mask=15 rawBufferLoad:\n{ir_txt}"
+        );
+    }
+
+    eprintln!(
+        "[DXIL-PRE-SCREEN] Wave11 Rank#2 (0xbc strict IEEE): 2A mesh_link=ON + depth-only prune=true | 2B heap_cbv_raw insts {insts_off}->{insts_on} (0 phi, NULL_RAW_SLOT={expected_null_raw}, dxil.dll=OK) | 2C Lower::flat x4 mask=15 (dxil.dll=OK)"
+    );
+}

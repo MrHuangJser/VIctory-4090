@@ -1839,6 +1839,14 @@ impl Host {
                 shadow: w.shadow.clone(),
                 ..*w
             }));
+            crate::shadow::gpu_resident_for_each_overlapping(0, usize::MAX, |shadow, from, to| {
+                all.push(Writer {
+                    shadow: Some(shadow.clone()),
+                    from,
+                    to,
+                    copy: false,
+                });
+            });
             compact_writers(all)
         };
         thread_local! {
@@ -2284,6 +2292,14 @@ impl Host {
                 shadow: w.shadow.clone(),
                 ..*w
             }));
+            crate::shadow::gpu_resident_for_each_overlapping(0, usize::MAX, |shadow, from, to| {
+                all.push(Writer {
+                    shadow: Some(shadow.clone()),
+                    from,
+                    to,
+                    copy: false,
+                });
+            });
             compact_writers(all)
         };
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());

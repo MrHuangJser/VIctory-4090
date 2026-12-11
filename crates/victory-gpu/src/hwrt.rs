@@ -3389,6 +3389,7 @@ impl HwRtManager {
                                             (tx_off, true)
                                         }
                                     } else {
+                                        abi::mark_hwrt_read(transform3x4, 48);
                                         let tx_off = align_stage(&mut stage);
                                         // SAFETY: `title_readable(transform3x4, 48)` verified and not a soft view.
                                         let slice = unsafe {

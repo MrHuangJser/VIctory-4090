@@ -794,9 +794,11 @@ fn views_off_their_elements_are_told() {
 
 #[test]
 fn constant_views_mark_view_constant_and_align_for_cbv_without_twins() {
-    use victory_shader::emit::VIEW_CONSTANT;
-    assert_eq!(view_stride_word(&View::Constant(0x20a5_c150, 256)), VIEW_CONSTANT);
-    assert_eq!(view_stride(&View::Constant(0x20a5_c150, 256)), Some(0));
+    let as_raw = heap_cbv_as_raw();
+    let expected_word = heap_cbv_stride_word(256, as_raw);
+    let expected_stride = if as_raw { Some(16) } else { Some(0) };
+    assert_eq!(view_stride_word(&View::Constant(0x20a5_c150, 256)), expected_word);
+    assert_eq!(view_stride(&View::Constant(0x20a5_c150, 256)), expected_stride);
     assert_eq!(view_stride_word(&View::Constant(0, 0)), 0);
     assert_eq!(view_stride(&View::Constant(0, 0)), None);
 
@@ -831,7 +833,6 @@ fn constant_views_mark_view_constant_and_align_for_cbv_without_twins() {
 
 #[test]
 fn deferred_buffer_mirror_keeps_stride_zero_until_materialized_and_typed_null_srv() {
-    use victory_shader::emit::VIEW_CONSTANT;
     let Some(host) = host() else {
         return; // no host GPU here
     };
@@ -858,9 +859,13 @@ fn deferred_buffer_mirror_keeps_stride_zero_until_materialized_and_typed_null_sr
     assert_eq!(read_stride(1), 0, "deferred buffer mirror must keep SLOT_STRIDES=0");
     assert!(heap.buffer_slots().contains(&1), "deferred slot must stay tracked in buffers");
 
-    // Materializing (`for_draw = true`) publishes VIEW_CONSTANT after `put`.
+    // Materializing (`for_draw = true`) publishes `heap_cbv_stride_word` after `put`.
     assert!(heap.mirror(1, handle, true).is_some());
-    assert_eq!(read_stride(1), VIEW_CONSTANT, "materialized CBV must publish VIEW_CONSTANT");
+    assert_eq!(
+        read_stride(1),
+        heap_cbv_stride_word(256, heap_cbv_as_raw()),
+        "materialized CBV must publish expected SLOT_STRIDES word"
+    );
 
     // Typed buffer SRV (`R16_UINT`, format 57) and raw buffer SRV null stand-ins.
     let mut typed_desc = [0u32; 10];

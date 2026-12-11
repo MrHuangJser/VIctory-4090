@@ -9,9 +9,11 @@ use super::{
 use crate::dxbc::u32_at;
 use crate::{Container, FourCC, ShaderError};
 
-/// Enable linking for oversized mesh shaders.
+/// Enable linking mesh shaders against their paired pixel shader (or depth-only
+/// draw when `pixel == None`): on unless `VICTORY_MESH_LINK=0`.
 pub fn mesh_link_enabled() -> bool {
-    std::env::var_os("VICTORY_MESH_LINK").is_some_and(|v| v == "1")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_MESH_LINK").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// Whether a translated mesh template needs its pixel signature before PSO creation.
@@ -43,6 +45,50 @@ pub fn mesh_requires_link(dxil: &[u8]) -> Result<bool, ShaderError> {
         bytes(FourCC::OSG1, limits & 0xffff)? + bytes(FourCC::PSG1, limits >> 16)?
             > container::MESH_OUTPUT_LIMIT,
     )
+}
+
+/// Whether linking `mesh_dxil` against `pixel_dxil` (`None` for depth-only
+/// draws) will prune at least one unread generic `OSG1`/`PSG1` column (or is
+/// required by the 32 KiB output limit).
+pub fn mesh_benefits_from_link(
+    mesh_dxil: &[u8],
+    pixel_dxil: Option<&[u8]>,
+) -> Result<bool, ShaderError> {
+    if mesh_requires_link(mesh_dxil)? {
+        return Ok(true);
+    }
+    let mc = Container::parse(mesh_dxil)?;
+    let mut inputs = Vec::new();
+    if let Some(pixel) = pixel_dxil {
+        let pc = Container::parse(pixel)?;
+        if let Some(part) = pc.part(FourCC::ISG1) {
+            inputs = super::signature(part.data)?;
+            let base = u32_at(part.data, 4)? as usize;
+            for (i, input) in inputs.iter_mut().enumerate() {
+                input.usage = part.data[base + i * 32 + 25] >> input.col;
+            }
+        }
+    }
+    for tag in [FourCC::OSG1, FourCC::PSG1] {
+        let Some(part) = mc.part(tag) else { continue };
+        for o in super::signature(part.data)? {
+            if o.kind != 0 {
+                continue;
+            }
+            let used = inputs
+                .iter()
+                .filter(|i| {
+                    i.kind == 0 && i.index == o.index && i.name.eq_ignore_ascii_case(&o.name)
+                })
+                .map(|i| i.usage)
+                .fold(0u8, |a, b| a | b);
+            let live_cols = o.cols.min((8 - used.leading_zeros()) as u8);
+            if live_cols < o.cols {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Materialize the mesh variant for a specific translated pixel shader, or a depth-only draw.

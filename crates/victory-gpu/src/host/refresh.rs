@@ -225,6 +225,52 @@ pub(super) fn split_giant_spans_enabled() -> bool {
     *ON.get_or_init(|| crate::toggled!("VICTORY_SPLIT_GIANT_SPANS"))
 }
 
+/// Chunk size (`128 KiB` = `2 * 64 KiB` pages) for Phase B work-stealing of
+/// confirmed-dirty large spans in [`Batch::refresh_front`]. Power-of-two page
+/// alignment ensures every interior chunk satisfies `all_whole_pages` in
+/// `Shadow::copy_stale_lockfree` without touching `Shadow::copy_lock`.
+pub(super) const STEAL_CHUNK: usize = 128 << 10;
+
+/// Minimum span size (`> 256 KiB`, yielding `>= 3` chunks) to defer a
+/// confirmed-dirty large span to Phase B work-stealing so smaller `128..=256 KiB`
+/// spans execute inline without paying a second `wide_each_scoped` barrier.
+pub(super) const STEAL_MIN_SPAN: usize = 256 << 10;
+
+/// Opt-in (`VICTORY_REFRESH_STEAL=1`, default off): whether confirmed-dirty
+/// large spans (`> 256 KiB`) in [`Batch::refresh_front`] are split into
+/// `128 KiB` chunks after Phase A metadata sift and drained in Phase B across
+/// all `victory-wide` workers. Kept opt-in after Wave 11 pre-screen (`#370`)
+/// measured `0.65–0.68x` (`80.1 -> 118.5 us`) due to the second
+/// `wide_each_scoped` barrier (`~38–47 us`).
+pub(super) fn refresh_steal_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::asked_for!("VICTORY_REFRESH_STEAL"))
+}
+
+/// Splits `[from, to)` along `chunk`-aligned (power-of-two) boundaries and
+/// appends `(span_idx, c_from, c_to)` entries to `out` with zero gaps or
+/// overlap.
+pub(super) fn push_steal_chunks(
+    out: &mut Vec<(usize, usize, usize)>,
+    span_idx: usize,
+    from: usize,
+    to: usize,
+    chunk: usize,
+) {
+    debug_assert!(chunk.is_power_of_two());
+    if from >= to {
+        return;
+    }
+    let first_end = ((from / chunk) + 1).saturating_mul(chunk).min(to);
+    out.push((span_idx, from, first_end));
+    let mut at = first_end;
+    while at < to {
+        let next = at.saturating_add(chunk).min(to);
+        out.push((span_idx, at, next));
+        at = next;
+    }
+}
+
 /// Power-of-two byte stripe for [`split_giant_spans`] (`VICTORY_GIANT_STRIPE_KB`,
 /// default `1024` = 1 MiB, clamped to `256 KiB ..= 16 MiB`).
 pub(super) fn giant_stripe() -> usize {
@@ -1568,6 +1614,8 @@ impl Batch {
         let max_item = std::sync::atomic::AtomicU64::new(0);
         let max_tex = std::sync::atomic::AtomicU64::new(0);
         let max_large = std::sync::atomic::AtomicU64::new(0);
+        let steal = refresh_steal_enabled();
+        let dirty_chunks = std::sync::Mutex::new(Vec::<(usize, usize, usize)>::new());
         if fused_sift {
             const CHUNK: usize = 16;
             let n_due = due.len();
@@ -1575,12 +1623,29 @@ impl Batch {
             crate::shadow::wide_each_scoped(n_large + n_due + small_chunks, 1, &|lo, hi| {
                 let _in_wide = crate::shadow::enter_refresh_wide();
                 let mut noops = 0u64;
+                let mut local_chunks: Vec<(usize, usize, usize)> = Vec::new();
                 for idx in lo..hi {
                     if idx < n_large {
                         let (span_idx, from, to) = spans[n_small + idx];
                         let shadow = &all_spans[span_idx].0;
                         if shadow.nothing_new_raw(ahead_snap, from, to - from) {
                             noops += 1;
+                            continue;
+                        }
+                        if steal && to - from > STEAL_MIN_SPAN {
+                            // For non-write-watched (`!asked_ahead`) spans, run
+                            // `ensure_asked` once on the whole span so `PUBLISHED`
+                            // is committed before Phase B (0 `ensure_asked` /
+                            // `GUARDS` locks per 128 KiB chunk) and clean guarded
+                            // views drop immediately without entering Phase B.
+                            if !shadow.asked_ahead() && !shadow.unwatched() {
+                                let _ = crate::watch::ensure_asked(from, to, true);
+                                if shadow.nothing_new_raw(ahead_snap, from, to - from) {
+                                    noops += 1;
+                                    continue;
+                                }
+                            }
+                            push_steal_chunks(&mut local_chunks, span_idx, from, to, STEAL_CHUNK);
                             continue;
                         }
                         let ti = prof.then(std::time::Instant::now);
@@ -1628,6 +1693,9 @@ impl Batch {
                         }
                     }
                 }
+                if !local_chunks.is_empty() {
+                    dirty_chunks.lock().unwrap_or_else(|e| e.into_inner()).extend(local_chunks);
+                }
                 if noops > 0 {
                     FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
                 }
@@ -1637,6 +1705,7 @@ impl Batch {
             let n_due = due.len();
             crate::shadow::wide_each_scoped(spans.len() + n_due, 1, &|lo, hi| {
                 let _in_wide = crate::shadow::enter_refresh_wide();
+                let mut local_chunks: Vec<(usize, usize, usize)> = Vec::new();
                 for i in lo..hi {
                     let Some(s) = i.checked_sub(n_due) else {
                         let ti = prof.then(std::time::Instant::now);
@@ -1651,6 +1720,16 @@ impl Batch {
                     };
                     let (span_idx, from, to) = if s < n_large { spans[n_small + s] } else { spans[s - n_large] };
                     let shadow = &all_spans[span_idx].0;
+                    if steal && s < n_large && to - from > STEAL_MIN_SPAN {
+                        if !shadow.asked_ahead() && !shadow.unwatched() {
+                            let _ = crate::watch::ensure_asked(from, to, true);
+                            if shadow.nothing_new_raw(ahead_snap, from, to - from) {
+                                continue;
+                            }
+                        }
+                        push_steal_chunks(&mut local_chunks, span_idx, from, to, STEAL_CHUNK);
+                        continue;
+                    }
                     let ti = prof.then(std::time::Instant::now);
                     Self::update_with(ahead_snap, shadow, from, to);
                     if let Some(t) = ti {
@@ -1664,7 +1743,37 @@ impl Batch {
                         max_item.fetch_max(ns, Ordering::Relaxed);
                     }
                 }
+                if !local_chunks.is_empty() {
+                    dirty_chunks.lock().unwrap_or_else(|e| e.into_inner()).extend(local_chunks);
+                }
             });
+        }
+        if steal {
+            let chunks = dirty_chunks.into_inner().unwrap_or_else(|e| e.into_inner());
+            if !chunks.is_empty() {
+                crate::shadow::wide_each_scoped(chunks.len(), 1, &|lo, hi| {
+                    let _in_wide = crate::shadow::enter_refresh_wide();
+                    for &(span_idx, c_from, c_to) in &chunks[lo..hi] {
+                        let shadow = &all_spans[span_idx].0;
+                        let ti = prof.then(std::time::Instant::now);
+                        Self::update_with(ahead_snap, shadow, c_from, c_to);
+                        if let Some(t) = ti {
+                            let ns = t.elapsed().as_nanos() as u64;
+                            FRONT_DETAIL[2].fetch_add(ns, Ordering::Relaxed);
+                            max_item.fetch_max(ns, Ordering::Relaxed);
+                            max_large.fetch_max(ns, Ordering::Relaxed);
+                            if ns > FRONT_LARGE_MAX[0].load(Ordering::Relaxed)
+                                && FRONT_LARGE_MAX[0].fetch_max(ns, Ordering::Relaxed) < ns
+                            {
+                                FRONT_LARGE_MAX[1].store((c_to - c_from) as u64, Ordering::Relaxed);
+                                let fl = u64::from(shadow.asked_ahead())
+                                    | (u64::from(shadow.carded()) << 1);
+                                FRONT_LARGE_MAX[2].store(fl, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
+            }
         }
         if prof {
             FRONT_DETAIL[4].fetch_add(max_item.load(Ordering::Relaxed), Ordering::Relaxed);

@@ -98,7 +98,11 @@ fn fresh_table_batch_coalesces_cbv_null_and_stride_shadow_across_chunks() {
     }
     for k in 0..n {
         let idx = first + k;
-        let want_stride = if k % 3 == 0 { victory_shader::emit::VIEW_CONSTANT } else { 0 };
+        let want_stride = if k % 3 == 0 {
+            heap_cbv_stride_word(256, heap.raw == 0 && victory_shader::emit::heap_cbv_raw())
+        } else {
+            0
+        };
         assert_eq!(
             heap.stride_shadow[idx as usize].load(std::sync::atomic::Ordering::Relaxed),
             want_stride

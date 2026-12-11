@@ -319,6 +319,8 @@ fn every_switch_of_the_translator_is_in_the_key() {
         "VICTORY_HW_RT",
         // Keyed only when non-zero, likewise.
         "VICTORY_FAST_FLOAT",
+        // Keyed semantically when active (`raw_views() == 0`).
+        "VICTORY_HEAP_CBV_RAW",
     ];
     // What it says or writes out beside a translation, the host it is told
     // of (`host_settings` holds what it learns of it), and where its tools are.
@@ -410,6 +412,7 @@ fn semantic_defaults_and_diagnostics_do_not_bust_cache_or_fingerprint() {
         "VICTORY_FAST_FLOAT",
         "VICTORY_NAN_SCRUB",
         "VICTORY_EARLY_DEPTH",
+        "VICTORY_HEAP_CBV_RAW",
         "VICTORY_ADAPTER",
         "VICTORY_WAVE_WHY",
         "VICTORY_SHADER_CENSUS",
@@ -447,4 +450,9 @@ fn semantic_defaults_and_diagnostics_do_not_bust_cache_or_fingerprint() {
     assert_eq!(base, ff_dec, "unset and explicit FAST_FLOAT=188 must share one key");
     assert_eq!(ff_dec, ff_hex, "equivalent decimal and hex FAST_FLOAT masks must share one key");
     assert_ne!(base, ff_zero, "Safe-preset FAST_FLOAT=0 must produce a distinct key");
+
+    let cbv_raw_one = key_with(ME, &clear, &[("VICTORY_HEAP_CBV_RAW", "1")]);
+    let cbv_raw_zero = key_with(ME, &clear, &[("VICTORY_HEAP_CBV_RAW", "0")]);
+    assert_eq!(base, cbv_raw_zero, "unset and explicit HEAP_CBV_RAW=0 must share one key");
+    assert_ne!(base, cbv_raw_one, "enabling HEAP_CBV_RAW=1 must produce a distinct key");
 }

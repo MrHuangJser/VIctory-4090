@@ -927,3 +927,169 @@ fn perf_screen_wave10_p3_page_merge_runs() {
         "perf_screen_wave10_p3_page_merge_runs (168 pages x 4KiB): read_into+Vec med={bm:.1}us (p95={bp95:.1}) -> safecopy+PageRuns med={om:.1}us (p95={op95:.1}, iqr={oiqr:.1}) ({pct:+.1}%)"
     );
 }
+
+#[test]
+fn gpu_resident_map_record_override_invalidate_and_drop_cleanup() {
+    use super::{
+        Shadow, gpu_resident_for_each_overlapping, gpu_resident_invalidate_range, gpu_resident_record,
+    };
+    let mut buf_a = vec![0u8; 256 << 10];
+    let mut buf_b = vec![0u8; 256 << 10];
+    let base = 0x7000_0000_0000usize;
+    let sa = Shadow::unbacked(base as u64, buf_a.as_mut_ptr(), 256 << 10, true);
+    let sb = Shadow::unbacked((base + (64 << 10)) as u64, buf_b.as_mut_ptr(), 128 << 10, true);
+
+    gpu_resident_record(&sa, base, base + (128 << 10));
+    // Adjacent same-writer merges cleanly.
+    gpu_resident_record(&sa, base + (128 << 10), base + (192 << 10));
+    // Newer writer B overrides middle [64K, 128K).
+    gpu_resident_record(&sb, base + (64 << 10), base + (128 << 10));
+
+    let mut got: Vec<(u64, usize, usize)> = Vec::new();
+    gpu_resident_for_each_overlapping(base, base + (256 << 10), |s, lo, hi| {
+        got.push((s.id(), lo - base, hi - base));
+    });
+    assert_eq!(
+        got,
+        vec![
+            (sa.id(), 0, 64 << 10),
+            (sb.id(), 64 << 10, 128 << 10),
+            (sa.id(), 128 << 10, 192 << 10),
+        ]
+    );
+
+    // Partial invalidation clips the range.
+    gpu_resident_invalidate_range(base + (32 << 10), base + (96 << 10));
+    got.clear();
+    gpu_resident_for_each_overlapping(base, base + (256 << 10), |s, lo, hi| {
+        got.push((s.id(), lo - base, hi - base));
+    });
+    assert_eq!(
+        got,
+        vec![
+            (sa.id(), 0, 32 << 10),
+            (sb.id(), 96 << 10, 128 << 10),
+            (sa.id(), 128 << 10, 192 << 10),
+        ]
+    );
+
+    // Cleanup for test isolation.
+    gpu_resident_invalidate_range(base, base + (256 << 10));
+    got.clear();
+    gpu_resident_for_each_overlapping(base, base + (256 << 10), |s, lo, hi| {
+        got.push((s.id(), lo - base, hi - base));
+    });
+    assert!(got.is_empty());
+}
+
+#[test]
+fn learned_pieces_filters_disjoint_pending_writes_and_resets_on_expansion() {
+    use super::{PIECE, Shadow};
+    let len = 32u64 << 20; // 32 MiB (>= 16 MiB threshold) -> 512 pieces
+    let base = 0x5000_0000usize;
+    let s = Shadow::unbacked(base as u64, std::ptr::null_mut(), len, true);
+    // Declare a wide 24 MiB UAV pending range [0..384 pieces).
+    s.writing(base, 24 << 20);
+    // Before 4 completed flights, must stay 100% conservative everywhere in pending.
+    assert!(s.writes_pending_in(base + 10 * PIECE, base + 11 * PIECE));
+    assert!(s.writes_pending_in(base + 100 * PIECE, base + 101 * PIECE));
+
+    // Shaders only modify pieces 100 and 101 across 4 completed flights.
+    s.note_gpu_written_piece(100);
+    s.note_gpu_written_piece(101);
+    for _ in 0..4 {
+        s.note_card_plan_completed();
+    }
+    // Written pieces + +/- 1 halo (99, 100, 101, 102) MUST stay pending!
+    assert!(s.writes_pending_in(base + 99 * PIECE, base + 100 * PIECE));
+    assert!(s.writes_pending_in(base + 100 * PIECE, base + 101 * PIECE));
+    assert!(s.writes_pending_in(base + 101 * PIECE, base + 102 * PIECE));
+    assert!(s.writes_pending_in(base + 102 * PIECE, base + 103 * PIECE));
+    // Disjoint constant-ring pieces (0..99, 103..384) skip under_flights!
+    assert!(!s.writes_pending_in(base + 10 * PIECE, base + 11 * PIECE));
+    assert!(!s.writes_pending_in(base + 98 * PIECE, base + 99 * PIECE));
+    assert!(!s.writes_pending_in(base + 103 * PIECE, base + 104 * PIECE));
+    assert!(!s.writes_pending_in(base + 300 * PIECE, base + 301 * PIECE));
+
+    // Expanding the declared UAV envelope resets warmup -> conservative again!
+    s.writing(base, 28 << 20);
+    assert!(s.writes_pending_in(base + 10 * PIECE, base + 11 * PIECE));
+}
+
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave11_r1_learned_pieces_and_resident_map() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    use super::{PIECE, Shadow, gpu_resident_for_each_overlapping, gpu_resident_invalidate_range, gpu_resident_record};
+
+    const WARMUP: usize = 6;
+    const SAMPLES: usize = 25;
+    let len = 174u64 << 20;
+    let base = 0x6000_0000usize;
+    let s_base = Shadow::unbacked(base as u64, std::ptr::null_mut(), len, true);
+    let s_opt = Shadow::unbacked(base as u64, std::ptr::null_mut(), len, true);
+    s_base.writing(base, 131 << 20);
+    s_opt.writing(base, 131 << 20);
+    // Simulate 160 skinning-output pieces in [1000..1160) on `s_opt`.
+    for p in 1000..1160u32 {
+        s_opt.note_gpu_written_piece(p);
+    }
+    for _ in 0..4 {
+        s_opt.note_card_plan_completed();
+    }
+    // 200 disjoint CPU constant-ring writes in [0..500) pieces per frame.
+    let queries: Vec<(usize, usize)> = (0..200).map(|i| (base + i * 2 * PIECE, base + i * 2 * PIECE + 4096)).collect();
+
+    let count_base = || -> usize {
+        queries.iter().filter(|&&(lo, hi)| s_base.writes_pending_in(black_box(lo), black_box(hi))).count()
+    };
+    let count_opt = || -> usize {
+        queries.iter().filter(|&&(lo, hi)| s_opt.writes_pending_in(black_box(lo), black_box(hi))).count()
+    };
+    assert_eq!(count_base(), 200);
+    assert_eq!(count_opt(), 0, "all 200 disjoint constant-ring writes must skip under_flights");
+    assert!(s_opt.writes_pending_in(base + 1000 * PIECE, base + 1001 * PIECE));
+
+    // Also populate 64 entries in GPU_RESIDENT_MAP to measure lookup overhead.
+    for i in 0..64usize {
+        let lo = base + (2000 + i * 2) * PIECE;
+        gpu_resident_record(&s_opt, lo, lo + PIECE);
+    }
+    for _ in 0..WARMUP {
+        black_box(count_base());
+        black_box(count_opt());
+    }
+    let mut b_us = Vec::with_capacity(SAMPLES);
+    let mut o_us = Vec::with_capacity(SAMPLES);
+    let mut m_ns = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        black_box(count_base());
+        b_us.push(t0.elapsed().as_nanos() as f64 / 1e3);
+
+        let t1 = Instant::now();
+        black_box(count_opt());
+        o_us.push(t1.elapsed().as_nanos() as f64 / 1e3);
+
+        let t2 = Instant::now();
+        let mut hits = 0usize;
+        gpu_resident_for_each_overlapping(black_box(base), black_box(base + (2200 * PIECE)), |_, lo, hi| {
+            hits += hi - lo;
+        });
+        black_box(hits);
+        m_ns.push(t2.elapsed().as_nanos() as f64);
+    }
+    gpu_resident_invalidate_range(base, base + (len as usize));
+    b_us.sort_by(f64::total_cmp);
+    o_us.sort_by(f64::total_cmp);
+    m_ns.sort_by(f64::total_cmp);
+    println!(
+        "perf_screen_wave11_r1_learned_pieces_and_resident_map: false_under_flights 200 -> 0 (-100.0%) | check base med={:.1}us -> opt med={:.1}us (iqr={:.1}us) | resident_map_64_scan med={:.0}ns (p95={:.0}ns)",
+        b_us[SAMPLES / 2],
+        o_us[SAMPLES / 2],
+        o_us[SAMPLES * 3 / 4] - o_us[SAMPLES / 4],
+        m_ns[SAMPLES / 2],
+        m_ns[SAMPLES * 95 / 100],
+    );
+}

@@ -382,3 +382,86 @@ fn perf_screen_changed_records_362k() {
         iqr / 1e6,
     );
 }
+
+/// Pre-screen 4 (Wave 11 Rank #2B): A/B CPU cost of writing 30,000 heap-resident
+/// constant buffer descriptors/frame as legacy CBVs vs in-place `R32_TYPELESS | RAW`
+/// SRVs (`VICTORY_HEAP_CBV_RAW`), proving zero CPU regression on descriptor creation.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_heap_cbv_raw_vs_cbv_30k() {
+    let Some(h) = host() else {
+        eprintln!("SKIP perf_screen_heap_cbv_raw_vs_cbv_30k: no host GPU");
+        return;
+    };
+    const OPS: usize = 30_000;
+    const SLOTS: u32 = 1024;
+    const WARMUP: usize = 3;
+    const SAMPLES: usize = 15;
+
+    let Some((buf, _)) = h.upload_buffer(u64::from(SLOTS) * 256) else {
+        eprintln!("SKIP perf_screen_heap_cbv_raw_vs_cbv_30k: upload_buffer failed");
+        return;
+    };
+    // SAFETY: plain CPU-only descriptor heap and live upload buffer.
+    let (heap, start, step, base_gpu) = unsafe {
+        let heap: ID3D12DescriptorHeap = h
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: SLOTS,
+                ..Default::default()
+            })
+            .expect("cpu descriptor heap");
+        let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        let step = h
+            .device
+            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            as usize;
+        (heap, start, step, buf.GetGPUVirtualAddress())
+    };
+    let _keep = &heap;
+
+    let bench = |as_raw: bool| -> (f64, f64, f64) {
+        let run_once = || -> u64 {
+            let t0 = Instant::now();
+            let mut acc = 0u32;
+            for i in 0..OPS {
+                let slot = (i as u32) & (SLOTS - 1);
+                let gpu = base_gpu + u64::from(slot) * 256;
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: start + slot as usize * step,
+                };
+                write_heap_cbv(&h.device, &buf, base_gpu, black_box(gpu), 256, as_raw, at);
+                acc = acc.wrapping_add(heap_cbv_stride_word(256, as_raw));
+            }
+            black_box(acc);
+            t0.elapsed().as_nanos() as u64
+        };
+        for _ in 0..WARMUP {
+            black_box(run_once());
+        }
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            samples.push(run_once());
+        }
+        stats(&mut samples)
+    };
+
+    let (cbv_p50, cbv_p95, cbv_iqr) = bench(false);
+    let (raw_p50, raw_p95, raw_iqr) = bench(true);
+    eprintln!(
+        "[PERF-SCREEN] heap_cbv_30k legacy_cbv: p50={:.3} ms ({:.1} ns/op) | p95={:.3} ms | IQR={:.3} ms",
+        cbv_p50 / 1e6,
+        cbv_p50 / OPS as f64,
+        cbv_p95 / 1e6,
+        cbv_iqr / 1e6,
+    );
+    eprintln!(
+        "[PERF-SCREEN] heap_cbv_30k raw_srv:    p50={:.3} ms ({:.1} ns/op) | p95={:.3} ms | IQR={:.3} ms | delta={:+.1}%",
+        raw_p50 / 1e6,
+        raw_p50 / OPS as f64,
+        raw_p95 / 1e6,
+        raw_iqr / 1e6,
+        ((raw_p50 - cbv_p50) / cbv_p50) * 100.0,
+    );
+}

@@ -244,6 +244,10 @@ pub(crate) struct Shadow {
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
+    /// Wave 11 Rank #1 Layer 3: learned 64 KiB GPU-written piece bitmap (+1
+    /// piece halo) for `>= 16 MiB` carded heaps so disjoint CPU constant-ring
+    /// writes skip `under_flights` when shaders only write a stable sub-region.
+    gpu_written_pieces: Option<LearnedPieces>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up
@@ -820,15 +824,297 @@ fn wc_no_back() -> bool {
     crate::prod_default!("VICTORY_WC_NO_BACK")
 }
 
+/// Master kill-switch for Wave 11 Rank #1 (`VICTORY_LAZY_BACK`, default ON):
+/// persistent `GPU_RESIDENT_MAP` GPU->GPU forwarding, lazy `PAGE_NOACCESS`
+/// `BESIDE` readback, and learned piece-bitmap `writes_pending_in` on `>= 16 MiB`
+/// carded heaps.
+pub(crate) fn lazy_back() -> bool {
+    crate::toggled!("VICTORY_LAZY_BACK")
+}
+
+/// Persistent interval map of title-memory ranges whose authoritative bytes
+/// live on the GPU in a retired `Shadow` (either a `wc_no_back` WC buffer or a
+/// Layer 2 lazy `PAGE_NOACCESS` `BESIDE` piece), kept sorted and non-overlapping.
+struct ResidentEntry {
+    lo: usize,
+    hi: usize,
+    writer: std::sync::Weak<Shadow>,
+    writer_id: u64,
+}
+
+static GPU_RESIDENT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static GPU_RESIDENT_MAP: RwLock<Vec<ResidentEntry>> = RwLock::new(Vec::new());
+
+/// Fast lock-free check: `true` iff at least one range is tracked in `GPU_RESIDENT_MAP`.
+#[inline]
+pub(crate) fn has_gpu_resident() -> bool {
+    GPU_RESIDENT_COUNT.load(Ordering::Acquire) != 0
+}
+
+/// Records `[lo, hi)` as GPU-resident in `writer`, replacing any overlapping
+/// older intervals and merging adjacent spans of the same writer.
+pub(crate) fn gpu_resident_record(writer: &Arc<Shadow>, lo: usize, hi: usize) {
+    if lo >= hi || !lazy_back() {
+        return;
+    }
+    let writer_id = writer.id;
+    let weak = Arc::downgrade(writer);
+    let mut map = GPU_RESIDENT_MAP.write().unwrap_or_else(|e| e.into_inner());
+    let p = map.partition_point(|e| e.hi < lo);
+    if p < map.len() && map[p].writer_id == writer_id && map[p].lo <= lo && hi <= map[p].hi && map[p].writer.strong_count() > 0 {
+        return;
+    }
+    let mut next: Vec<ResidentEntry> = Vec::with_capacity(map.len() + 2);
+    let mut inserted = false;
+    let (mut new_lo, mut new_hi) = (lo, hi);
+    for entry in map.drain(..) {
+        if entry.writer.strong_count() == 0 {
+            continue;
+        }
+        if entry.hi < new_lo {
+            next.push(entry);
+            continue;
+        }
+        if entry.lo > new_hi {
+            if !inserted {
+                next.push(ResidentEntry { lo: new_lo, hi: new_hi, writer: weak.clone(), writer_id });
+                inserted = true;
+            }
+            next.push(entry);
+            continue;
+        }
+        if entry.writer_id == writer_id {
+            new_lo = new_lo.min(entry.lo);
+            new_hi = new_hi.max(entry.hi);
+        } else {
+            if entry.lo < new_lo {
+                next.push(ResidentEntry {
+                    lo: entry.lo,
+                    hi: new_lo,
+                    writer: entry.writer.clone(),
+                    writer_id: entry.writer_id,
+                });
+            }
+            if !inserted {
+                next.push(ResidentEntry { lo: new_lo, hi: new_hi, writer: weak.clone(), writer_id });
+                inserted = true;
+            }
+            if entry.hi > new_hi {
+                next.push(ResidentEntry {
+                    lo: new_hi,
+                    hi: entry.hi,
+                    writer: entry.writer,
+                    writer_id: entry.writer_id,
+                });
+            }
+        }
+    }
+    if !inserted {
+        next.push(ResidentEntry { lo: new_lo, hi: new_hi, writer: weak, writer_id });
+    }
+    let len = next.len();
+    *map = next;
+    GPU_RESIDENT_COUNT.store(len, Ordering::Release);
+}
+
+/// Removes/clips any `GPU_RESIDENT_MAP` entries overlapping `[lo, hi)`.
+pub(crate) fn gpu_resident_invalidate_range(lo: usize, hi: usize) {
+    if lo >= hi || !has_gpu_resident() {
+        return;
+    }
+    let mut map = GPU_RESIDENT_MAP.write().unwrap_or_else(|e| e.into_inner());
+    let p = map.partition_point(|e| e.hi <= lo);
+    if p == map.len() || map[p].lo >= hi {
+        return;
+    }
+    let mut next: Vec<ResidentEntry> = Vec::with_capacity(map.len() + 1);
+    for entry in map.drain(..) {
+        if entry.writer.strong_count() == 0 {
+            continue;
+        }
+        if entry.hi <= lo || entry.lo >= hi {
+            next.push(entry);
+            continue;
+        }
+        if entry.lo < lo {
+            next.push(ResidentEntry {
+                lo: entry.lo,
+                hi: lo,
+                writer: entry.writer.clone(),
+                writer_id: entry.writer_id,
+            });
+        }
+        if entry.hi > hi {
+            next.push(ResidentEntry {
+                lo: hi,
+                hi: entry.hi,
+                writer: entry.writer,
+                writer_id: entry.writer_id,
+            });
+        }
+    }
+    let len = next.len();
+    *map = next;
+    GPU_RESIDENT_COUNT.store(len, Ordering::Release);
+}
+
+/// Visits every live `GPU_RESIDENT_MAP` interval overlapping `[min, max)` with
+/// its clipped `[lo, hi)` title range.
+pub(crate) fn gpu_resident_for_each_overlapping(
+    min: usize,
+    max: usize,
+    mut f: impl FnMut(&Arc<Shadow>, usize, usize),
+) {
+    if min >= max || !has_gpu_resident() {
+        return;
+    }
+    let map = GPU_RESIDENT_MAP.read().unwrap_or_else(|e| e.into_inner());
+    let p = map.partition_point(|e| e.hi <= min);
+    for entry in &map[p..] {
+        if entry.lo >= max {
+            break;
+        }
+        if let Some(shadow) = entry.writer.upgrade() {
+            let lo = entry.lo.max(min);
+            let hi = entry.hi.min(max);
+            if lo < hi {
+                f(&shadow, lo, hi);
+            }
+        }
+    }
+}
+
+/// Wave 11 Rank #1 Layer 3: per-shadow learned 64 KiB piece bitmap for
+/// `>= 16 MiB` carded heaps (e.g. 174 MiB skinning+constants heap). Tracks
+/// which 64 KiB pieces shaders actually modify (+1 piece halo) and resets if
+/// the declared UAV envelope ever expands beyond previously observed bounds.
+struct LearnedPieces {
+    first_piece: usize,
+    total_pieces: usize,
+    bits: Box<[AtomicU64]>,
+    observed_flights: std::sync::atomic::AtomicU32,
+    seen_min: AtomicUsize,
+    seen_max: AtomicUsize,
+}
+
+impl LearnedPieces {
+    const WARMUP_FLIGHTS: u32 = 4;
+
+    fn new(start: u64, len: u64) -> Self {
+        let first_piece = start as usize / PIECE;
+        let last_piece = (start + len).saturating_sub(1) as usize / PIECE;
+        let total_pieces = last_piece.saturating_sub(first_piece) + 1;
+        let words = total_pieces.div_ceil(64);
+        Self {
+            first_piece,
+            total_pieces,
+            bits: (0..words).map(|_| AtomicU64::new(0)).collect(),
+            observed_flights: std::sync::atomic::AtomicU32::new(0),
+            seen_min: AtomicUsize::new(usize::MAX),
+            seen_max: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn is_ready(&self) -> bool {
+        self.observed_flights.load(Ordering::Acquire) >= Self::WARMUP_FLIGHTS
+    }
+
+    /// Resets warmup if a newly declared pending UAV range expands outside the
+    /// previously observed envelope.
+    fn note_pending_range(&self, lo: usize, hi: usize) {
+        let mut expanded = false;
+        let mut cur_min = self.seen_min.load(Ordering::Relaxed);
+        while lo < cur_min {
+            match self.seen_min.compare_exchange_weak(cur_min, lo, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    expanded = true;
+                    break;
+                }
+                Err(v) => cur_min = v,
+            }
+        }
+        let mut cur_max = self.seen_max.load(Ordering::Relaxed);
+        while hi > cur_max {
+            match self.seen_max.compare_exchange_weak(cur_max, hi, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    expanded = true;
+                    break;
+                }
+                Err(v) => cur_max = v,
+            }
+        }
+        if expanded {
+            self.observed_flights.store(0, Ordering::Release);
+        }
+    }
+
+    /// Marks `piece` plus a +/- 1 piece halo as GPU-written.
+    fn note_written(&self, piece: u32) {
+        let p = piece as usize;
+        let lo = p.saturating_sub(1);
+        let hi = (p + 1).min(self.total_pieces.saturating_sub(1));
+        for idx in lo..=hi {
+            self.bits[idx / 64].fetch_or(1u64 << (idx % 64), Ordering::Release);
+        }
+    }
+
+    fn note_flight_completed(&self) {
+        let cur = self.observed_flights.load(Ordering::Relaxed);
+        if cur < Self::WARMUP_FLIGHTS {
+            let _ = self.observed_flights.compare_exchange(
+                cur,
+                cur + 1,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// Returns `true` iff any 64 KiB piece overlapping `[from, to)` is marked.
+    fn any_set_in(&self, from: usize, to: usize) -> bool {
+        if from >= to || self.total_pieces == 0 {
+            return false;
+        }
+        let p_lo = (from / PIECE).saturating_sub(self.first_piece);
+        let p_hi = ((to - 1) / PIECE)
+            .saturating_sub(self.first_piece)
+            .min(self.total_pieces - 1);
+        if p_lo > p_hi {
+            return false;
+        }
+        let w_lo = p_lo / 64;
+        let w_hi = p_hi / 64;
+        for w in w_lo..=w_hi {
+            let lo_bit = if w == w_lo { p_lo % 64 } else { 0 };
+            let hi_bit = if w == w_hi { p_hi % 64 } else { 63 };
+            let mask = if hi_bit - lo_bit == 63 {
+                u64::MAX
+            } else {
+                ((1u64 << (hi_bit - lo_bit + 1)) - 1) << lo_bit
+            };
+            if (self.bits[w].load(Ordering::Acquire) & mask) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
-/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). With every copy
-/// left, the 4070 SUPER's cutscenes went near black (run xd-wcnoback,
-/// 2026-11-26: small results the title reads back, such as exposure, came
-/// back stale) while most of the saving is in a few ranges of hundreds of MB.
+/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). With `VICTORY_LAZY_BACK=1`
+/// (Wave 11 Rank #1 Layer 1), persistent `GPU_RESIDENT_MAP` GPU->GPU forwarding
+/// keeps cross-shadow reads coherent, lowering the default from `1024` to `64` KiB.
 fn wc_no_back_min() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
-        let default_kb = if cfg!(test) { 0 } else { 1024 };
+        let default_kb = if cfg!(test) {
+            0
+        } else if lazy_back() {
+            64
+        } else {
+            1024
+        };
         std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default_kb) * 1024
     })
 }
@@ -1281,6 +1567,9 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if self.written.load(Ordering::Relaxed) && has_gpu_resident() {
+            gpu_resident_invalidate_range(self.start as usize, (self.start + self.len) as usize);
+        }
         let window = self.window;
         if self.mapped && window {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
@@ -2116,6 +2405,7 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             card: None,
+            gpu_written_pieces: None,
             window: false,
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
@@ -2163,6 +2453,7 @@ impl Shadow {
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len, Ordering::Relaxed);
+            gpu_resident_record(self, address as usize, (address + len) as usize);
             list.note_committed_write(self, address as usize, len as usize);
             return;
         }
@@ -2190,6 +2481,7 @@ impl Shadow {
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len, Ordering::Relaxed);
+            gpu_resident_record(self, address as usize, (address + len) as usize);
             list.note_pending_write(self, address as usize, len as usize);
             return;
         }
@@ -2281,8 +2573,11 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            if let Some(learned) = &self.gpu_written_pieces {
+                learned.note_pending_range(range.0, range.1);
+            }
             self.clear_clean_stripes();
-        self.has_pending.store(true, Ordering::Release);
+            self.has_pending.store(true, Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -2603,11 +2898,39 @@ impl Shadow {
         self.has_pending.load(Ordering::Acquire)
     }
 
+    /// Records a GPU-written 64 KiB `piece` in the learned bitmap (Layer 3).
+    #[inline]
+    pub(crate) fn note_gpu_written_piece(&self, piece: u32) {
+        if let Some(learned) = &self.gpu_written_pieces {
+            learned.note_written(piece);
+        }
+    }
+
+    /// Marks one completed `CardPlan` flight for the learned bitmap (Layer 3).
+    #[inline]
+    pub(crate) fn note_card_plan_completed(&self) {
+        if let Some(learned) = &self.gpu_written_pieces {
+            learned.note_flight_completed();
+        }
+    }
+
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.has_pending.load(Ordering::Acquire)
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        if !self.has_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        let overlaps = self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from);
+        if !overlaps {
+            return false;
+        }
+        if lazy_back()
+            && let Some(learned) = &self.gpu_written_pieces
+            && learned.is_ready()
+        {
+            return learned.any_set_in(from, to);
+        }
+        true
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -3437,9 +3760,7 @@ impl Shadow {
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
-        if self.has_pending.load(Ordering::Acquire)
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
-        {
+        if self.writes_pending_in(from, to) {
             return false;
         }
         let same = crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to));
@@ -3596,9 +3917,7 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.has_pending.load(Ordering::Acquire)
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
-        {
+        if self.writes_pending_in(from, to) {
             return false;
         }
         let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to));
@@ -3815,6 +4134,8 @@ impl Shadow {
         // without `copy_lock`, so stamps must be published only after their bytes land.
         let mut stamp: Vec<usize> = Vec::new();
         let last = (to - 1) / PAGE;
+        let lazy_on = lazy_back() && self.card.is_some();
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         for page in from / PAGE..=last {
             let write = match writes.peek() {
                 Some(&&(p, w)) if p == page => {
@@ -3826,9 +4147,21 @@ impl Shadow {
             let cur = self.copied[page - base].load(Ordering::Relaxed);
             let taken = cur.max(ranged);
             if taken == 0 || write > taken {
+                // Wave 11B-1: on any carded shadow, skip reading a `PAGE_NOACCESS`
+                // GPU-resident 64 KiB block (even on `taken == 0` recycled sub-views),
+                // because `GPU_RESIDENT_MAP` + `cross::plan` already forwards live GPU
+                // bytes GPU->GPU without triggering synchronous `LAZY_FETCH` stalls.
+                if lazy_on && crate::watch::is_gpu_resident(page * PAGE) {
+                    if let Some((first, known)) = run.take() {
+                        runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                    }
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        stamp.push(page - base);
+                    }
+                    continue;
+                }
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     stamp.push(page - base);
                 }
@@ -3868,6 +4201,9 @@ impl Shadow {
             let b = self.take_all(&runs);
             if crate::watch::prof_refresh() {
                 REF_PROF[11].fetch_add(b as u64, Ordering::Relaxed);
+            }
+            if b > 0 && has_gpu_resident() {
+                gpu_resident_invalidate_range(from, to);
             }
             b
         };
@@ -3916,10 +4252,24 @@ impl Shadow {
         let is_guarded = self.watched.load(Ordering::Relaxed) == GUARDED;
         let first_page = from / PAGE;
         let last = (to - 1) / PAGE;
+        let lazy_on = lazy_back() && self.card.is_some();
         crate::watch::for_each_written_epoch(first_page, last + 1, |page, write| {
             let cur = self.copied[page - base].load(Ordering::Acquire);
             let taken = cur.max(ranged);
             if taken == 0 || write > taken {
+                // Wave 11B-1: on any carded shadow, skip reading a `PAGE_NOACCESS`
+                // GPU-resident 64 KiB block (even on `taken == 0` recycled sub-views),
+                // because `GPU_RESIDENT_MAP` + `cross::plan` already forwards live GPU
+                // bytes GPU->GPU without triggering synchronous `LAZY_FETCH` stalls.
+                if lazy_on && crate::watch::is_gpu_resident(page * PAGE) {
+                    if let Some((first, known)) = run.take() {
+                        runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                    }
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        stamp.push(page - base);
+                    }
+                    return;
+                }
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     stamp.push(page - base);
                 }
@@ -3959,6 +4309,9 @@ impl Shadow {
             };
             if crate::watch::prof_refresh() {
                 REF_PROF[11].fetch_add(b as u64, Ordering::Relaxed);
+            }
+            if b > 0 && has_gpu_resident() {
+                gpu_resident_invalidate_range(from, to);
             }
             b
         };
@@ -5238,6 +5591,38 @@ impl Shadow {
         }
         put_changed(start + at, &was, title)
     }
+
+    /// Layer 2 VEH materialization: merges `gpu` bytes (DMA'd from `self.buffer`
+    /// at offset `at`) into both `self`'s CPU mirror (`card.data`) and the
+    /// private writable `beside_page` alias of the physical 64 KiB block while
+    /// the title's VA remains `PAGE_NOACCESS` (zero torn reads for sibling threads).
+    ///
+    /// # Safety
+    /// `beside_block` must point to a writable 64 KiB `inplace::beside_page`
+    /// mapping with `block_off + gpu.len() <= PIECE`, and the caller must hold
+    /// `watch`'s per-shard `LAZY_LOCK` keeping `title_addr` `PAGE_NOACCESS`.
+    pub(crate) unsafe fn lazy_merge_into_beside(
+        &self,
+        at: usize,
+        gpu: &[u8],
+        beside_block: *mut u8,
+        block_off: usize,
+    ) -> usize {
+        if self.card.is_none() || at + gpu.len() > self.len as usize || block_off + gpu.len() > PIECE {
+            return 0;
+        }
+        let mapping = self.card_data_range(at, gpu.len());
+        // SAFETY: `mapping` covers `[at, at + gpu.len())` and `beside_block`
+        // covers `[block_off, block_off + gpu.len())` under `LAZY_LOCK`.
+        let held = unsafe { std::slice::from_raw_parts_mut(mapping.ptr_at(at), gpu.len()) };
+        // SAFETY: `beside_block` is valid writable 64 KiB memory per contract.
+        let beside = unsafe { std::slice::from_raw_parts_mut(beside_block.add(block_off), gpu.len()) };
+        if merge_piece(gpu, held, beside) {
+            gpu.len()
+        } else {
+            0
+        }
+    }
 }
 
 /// For tests: copies with no host buffer behind them, or backed by a caller-supplied D3D12 buffer.
@@ -5257,6 +5642,7 @@ impl Shadow {
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
+            shadow.gpu_written_pieces = (len >= (16 << 20)).then(|| LearnedPieces::new(start, len));
             shadow.card = Some(Card {
                 staging: CardCpu::Shared(none()),
                 before: std::sync::OnceLock::new(),
@@ -6922,6 +7308,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
+    shadow.gpu_written_pieces = (shadow.len >= (16 << 20)).then(|| LearnedPieces::new(shadow.start, shadow.len));
     shadow.card = Some(Card {
         staging,
         before: std::sync::OnceLock::new(),

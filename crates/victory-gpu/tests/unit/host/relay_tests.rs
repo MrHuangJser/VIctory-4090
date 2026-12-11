@@ -232,3 +232,23 @@ fn perf_screen_wave10_p1_range_has_flagged() {
         "perf_screen_wave10_p1_range_has_flagged (128 ranges x 8 pieces, 0-changed): collect med={bm:.1}ns (p95={bp95:.1}) -> range_has_flagged med={om:.1}ns (p95={op95:.1}, iqr={oiqr:.1}) ({pct:+.1}%)"
     );
 }
+
+#[test]
+fn lazy_cpu_eager_promotion_and_owner_tracking() {
+    use super::{is_cpu_eager, is_gpu_resident_owner, materialize_gpu_resident_block, promote_cpu_eager};
+    let shadow_id = 987_654_321u64;
+    let piece = 42u32;
+    assert!(!is_cpu_eager(shadow_id, piece));
+    promote_cpu_eager(shadow_id, piece);
+    assert!(is_cpu_eager(shadow_id, piece));
+    assert!(!is_gpu_resident_owner(0x7777_0000, shadow_id));
+    // Materializing an unknown block must be a clean no-op.
+    materialize_gpu_resident_block(0x7777_0000);
+    // Wave 11B-2: HWRT source ranges register all covered 64 KiB blocks.
+    let base = 0x8888_0000usize;
+    assert!(!super::is_hwrt_source_block(base));
+    super::mark_hwrt_source_range(base + 0x100, base + 0x1_0200);
+    assert!(super::is_hwrt_source_block(base));
+    assert!(super::is_hwrt_source_block(base + 0x1_0000));
+    assert!(!super::is_hwrt_source_block(base + 0x2_0000));
+}

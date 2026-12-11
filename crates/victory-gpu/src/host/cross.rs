@@ -1269,20 +1269,33 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
             const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut writer_shadows: Vec<Arc<Shadow>> = Vec::with_capacity(16);
+    let mut writer_in_flight: Vec<bool> = Vec::with_capacity(16);
     let mut writer_map = PLAN_WRITER_MAP_TLS.with_borrow_mut(std::mem::take);
     writer_map.clear();
-    let mut intern_writer = |shadow: &Arc<Shadow>| -> (usize, usize) {
+    let mut intern_writer = |shadow: &Arc<Shadow>, in_flight: bool| -> (usize, usize) {
         let ptr = Arc::as_ptr(shadow) as usize;
         let idx = *writer_map.entry(ptr).or_insert_with(|| {
             let idx = writer_shadows.len();
             writer_shadows.push(shadow.clone());
+            writer_in_flight.push(in_flight);
             idx
         });
+        if in_flight {
+            writer_in_flight[idx] = true;
+        }
         (ptr, idx)
     };
     let mut events = PLAN_EVENTS_TLS.with_borrow_mut(std::mem::take);
     events.clear();
     let mut has_back = false;
+    // 0. Wave 11 Rank #1 Layer 1: persistent GPU-resident retired writers
+    // (`wc_no_back` >= 64 KiB and Layer 2 lazy `BESIDE` pieces), chronologically
+    // older than in-flight submissions so newer flights naturally override them.
+    crate::shadow::gpu_resident_for_each_overlapping(batch_min, batch_max, |shadow, lo, hi| {
+        let (ptr, idx) = intern_writer(shadow, false);
+        events.push((WriteEvent::Back(ptr, idx), lo, hi));
+        has_back = true;
+    });
     {
         let line = super::line();
         // 1. Flights currently being landed by the relay worker (chronologically oldest).
@@ -1295,7 +1308,7 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
             if let Some(shadow) = &w.shadow
                 && !w.copy
             {
-                let (ptr, idx) = intern_writer(shadow);
+                let (ptr, idx) = intern_writer(shadow, true);
                 events.push((WriteEvent::Back(ptr, idx), lo, hi));
                 has_back = true;
             } else {
@@ -1312,7 +1325,7 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
                             let lo = from.max(batch_min);
                             let hi = to.min(batch_max);
                             if lo < hi {
-                                let (ptr, idx) = *interned.get_or_insert_with(|| intern_writer(shadow));
+                                let (ptr, idx) = *interned.get_or_insert_with(|| intern_writer(shadow, true));
                                 events.push((WriteEvent::Back(ptr, idx), lo, hi));
                                 has_back = true;
                             }
@@ -1453,7 +1466,23 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
             || reader.writes_pending_in(lo, hi)
             || written_now
         {
-            out.waits.push((writer.clone(), lo, hi));
+            if writer_in_flight.get(writer_idx).copied().unwrap_or(true) {
+                out.waits.push((writer.clone(), lo, hi));
+            } else {
+                // Retired GPU-resident writer (already completed on GPU):
+                // materialize any Layer 2 `PAGE_NOACCESS` BESIDE blocks to
+                // title RAM so `in_place` or hazarded readers see exact bytes
+                // without a futile flight settle.
+                crate::watch::materialize_gpu_resident_range(lo, hi);
+                if !reader.in_place() && !writer.in_place() {
+                    out.ops.push(CrossOp {
+                        reader: reader.clone(),
+                        writer: writer.clone(),
+                        lo,
+                        hi,
+                    });
+                }
+            }
         } else {
             if !reader.asked_ahead() && writer.asked_ahead() {
                 out.extra_ask.push((lo, hi));

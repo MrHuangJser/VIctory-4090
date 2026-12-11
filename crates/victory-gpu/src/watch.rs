@@ -3483,6 +3483,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     WATCHED_BLOCKS.clear_all(first, last);
     clear_diff_blocks(first, last);
     forget_watched_regions(first, last);
+    forget_gpu_resident_range(first, last);
     let mut cur = first;
     while cur < last {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
@@ -5390,7 +5391,7 @@ fn protect_cross_stripe_runs_unlocked(
     let mut i = 0usize;
     while i < blocks.len() {
         let b0 = blocks[i];
-        if !PENDING_PROTECT.has(b0) || block_left_alone(b0) || OPENING.has(b0) {
+        if !PENDING_PROTECT.has(b0) || block_left_alone(b0) || OPENING.has(b0) || GPU_RESIDENT_BITS.has(b0) {
             outcomes[i] = VpOutcome::Cancelled;
             i += 1;
             continue;
@@ -5401,7 +5402,7 @@ fn protect_cross_stripe_runs_unlocked(
         i += 1;
         while i < blocks.len() && blocks[i] == run_hi {
             let b = blocks[i];
-            if !PENDING_PROTECT.has(b) || block_left_alone(b) || OPENING.has(b) {
+            if !PENDING_PROTECT.has(b) || block_left_alone(b) || OPENING.has(b) || GPU_RESIDENT_BITS.has(b) {
                 break;
             }
             run_hi += 1;
@@ -6058,7 +6059,7 @@ fn protect_runs_unlocked(
     let mut runs_buf = [(0usize, 0usize); 32];
     let mut run_count = 0usize;
     for &b in need {
-        if !PENDING_PROTECT.any(b, b + 1) || block_left_alone(b) || OPENING.any(b, b + 1) {
+        if !PENDING_PROTECT.any(b, b + 1) || block_left_alone(b) || OPENING.any(b, b + 1) || GPU_RESIDENT_BITS.has(b) {
             outcomes[b - word_base] = VpOutcome::Cancelled;
             continue;
         }
@@ -6170,7 +6171,7 @@ fn protect_alias_runs_unlocked(
     results.extend(blocks.iter().map(|&b| (b, AliasVpOutcome::Cancelled)));
     active.clear();
     for (idx, &b) in blocks.iter().enumerate() {
-        if PENDING_PROTECT.has(b) && !block_left_alone(b) && !OPENING.has(b) {
+        if PENDING_PROTECT.has(b) && !block_left_alone(b) && !OPENING.has(b) && !GPU_RESIDENT_BITS.has(b) {
             active.push((b, idx));
         }
     }
@@ -6770,6 +6771,9 @@ fn open_range(start: usize, end: usize, timed: bool) -> usize {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
         return 0;
+    }
+    if GPU_RESIDENT_BITS.any(first, last) {
+        materialize_gpu_resident_range(start, end);
     }
     let _vp_gate = GUARD_VP_GATE.write().unwrap_or_else(|e| e.into_inner());
     let mut mask = shard_mask(first, last);
@@ -7465,6 +7469,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // before any unmap/free). Skipping redundant invalidation here prevents
     // open-world streaming from thrashing `hwrt`'s `readable_len` cache.
     crate::texback::remapped(at, len);
+    clear_gpu_resident_range(at, at.saturating_add(len));
     title_memory_changed(at, len);
     open_range(at, at.saturating_add(len), false);
 }
@@ -7505,6 +7510,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     WATCHED_BLOCKS.clear_all(first, last);
     clear_diff_blocks(first, last);
     forget_watched_regions(first, last);
+    forget_gpu_resident_range(first, last);
     let _vp_gate = GUARD_VP_GATE.write().unwrap_or_else(|e| e.into_inner());
     let mut cur = first;
     while cur < last {
@@ -7556,6 +7562,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         VIEW_BLOCKS.clear_all(first, end);
         WATCHED_BLOCKS.clear_all(first, end);
         forget_watched_regions(first, end);
+        forget_gpu_resident_range(first, end);
         let mut cur = first;
         let mut any_protected = false;
         while cur < end {
@@ -7619,6 +7626,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     VIEW_BLOCKS.clear_all(first, end);
     WATCHED_BLOCKS.clear_all(first, end);
     clear_diff_blocks(first, end);
+    forget_gpu_resident_range(first, end);
     let mut cur = first;
     while cur < end {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(end);
@@ -7808,6 +7816,374 @@ pub fn title_memory_made_real(at: usize, len: usize) {
     open_range(at, at.saturating_add(len), false);
 }
 
+/// Blocks currently kept GPU-resident (`PAGE_NOACCESS` on `BESIDE` section
+/// views, `VICTORY_LAZY_BACK`): any CPU read or write faults into VEH
+/// (`handle_gpu_resident_fault`), which serialises on `LAZY_LOCK[shard]`,
+/// materialises the 64 KiB GPU piece through `inplace::beside_page` while the
+/// title view(s) remain `PAGE_NOACCESS`, promotes the piece to `CPU_EAGER_SET`,
+/// and restores `PAGE_READONLY` / `PAGE_READWRITE`.
+static GPU_RESIDENT_BITS: Bits = Bits::new();
+
+/// Per-shard mutexes serialising `PAGE_NOACCESS` marking, VEH materialisation,
+/// and cleanup without ever contending with `GUARDS` or allocating on the heap.
+static LAZY_LOCK: [std::sync::Mutex<()>; GUARD_SHARDS] =
+    [const { std::sync::Mutex::new(()) }; GUARD_SHARDS];
+
+static GPU_RESIDENT_EVER_MARKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+static GPU_RESIDENT_MATERIALIZER: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+static TEST_GPU_RESIDENT_MATERIALIZER: std::sync::Mutex<Option<fn(usize)>> = std::sync::Mutex::new(None);
+
+#[inline]
+fn lazy_back_enabled() -> bool {
+    crate::toggled!("VICTORY_LAZY_BACK")
+}
+
+/// Registers the host callback that DMA-fetches a GPU-resident 64 KiB block and
+/// merges it through `crate::inplace::beside_page(block_va)` while all title
+/// views of that physical page remain `PAGE_NOACCESS`.
+pub(crate) fn set_gpu_resident_materializer(cb: fn(usize)) {
+    let _ = GPU_RESIDENT_MATERIALIZER.set(cb);
+}
+
+#[inline]
+fn run_gpu_resident_materializer(block_va: usize) {
+    #[cfg(test)]
+    {
+        if let Some(cb) = *TEST_GPU_RESIDENT_MATERIALIZER.lock().unwrap_or_else(|e| e.into_inner()) {
+            cb(block_va);
+            return;
+        }
+    }
+    if let Some(&cb) = GPU_RESIDENT_MATERIALIZER.get() {
+        cb(block_va);
+    }
+}
+
+/// Lock-free check whether `block_va`'s 64 KiB block is currently marked
+/// GPU-resident (`PAGE_NOACCESS`).
+#[inline]
+pub(crate) fn is_gpu_resident(block_va: usize) -> bool {
+    GPU_RESIDENT_BITS.has_acquire(block_va / BLOCK)
+}
+
+/// Stack-only collection of `aligned_va / BLOCK` plus any alias views of the
+/// same physical page from `shown` (zero heap allocations, safe inside VEH).
+#[inline]
+fn collect_lazy_blocks(aligned_va: usize, shown: &[usize; 8]) -> ([usize; 9], usize) {
+    let mut blocks = [0usize; 9];
+    let mut count = 1usize;
+    blocks[0] = aligned_va / BLOCK;
+    for &va in shown {
+        if va != 0 {
+            let b = va / BLOCK;
+            if !blocks[..count].contains(&b) {
+                blocks[count] = b;
+                count += 1;
+            }
+        }
+    }
+    (blocks, count)
+}
+
+/// Acquires unique `LAZY_LOCK` shards for `blocks` in ascending shard order
+/// without heap allocation (deadlock-free and VEH-safe).
+#[inline]
+fn lock_lazy_shards(blocks: &[usize]) -> [Option<std::sync::MutexGuard<'static, ()>>; 9] {
+    let mut shards = [usize::MAX; 9];
+    let mut count = 0usize;
+    for &b in blocks {
+        let s = guard_shard(b);
+        if !shards[..count].contains(&s) {
+            shards[count] = s;
+            count += 1;
+        }
+    }
+    shards[..count].sort_unstable();
+    let mut guards: [Option<std::sync::MutexGuard<'static, ()>>; 9] = [const { None }; 9];
+    for i in 0..count {
+        guards[i] = Some(LAZY_LOCK[shards[i]].lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    guards
+}
+
+/// Marks the 64 KiB `BESIDE` section block at `block_va` (and all its alias
+/// views) as GPU-resident (`PAGE_NOACCESS`). Returns `true` iff `block_va` is
+/// now GPU-resident; performs 0 syscalls when already resident, and refuses
+/// non-`BESIDE` pages (`inplace::beside_page(aligned).is_none()`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn mark_gpu_resident(block_va: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    if !lazy_back_enabled() {
+        return false;
+    }
+    let block = block_va / BLOCK;
+    let aligned = block * BLOCK;
+    if GPU_RESIDENT_BITS.has_acquire(block) {
+        return true;
+    }
+    let Some((_, shown)) = crate::inplace::beside_page(aligned) else {
+        return false;
+    };
+    let (blocks, count) = collect_lazy_blocks(aligned, &shown);
+    let _guards = lock_lazy_shards(&blocks[..count]);
+    if GPU_RESIDENT_BITS.has(block) {
+        return true;
+    }
+    install();
+    GPU_RESIDENT_EVER_MARKED.store(true, std::sync::atomic::Ordering::Release);
+    let mut prev_prots = [0u32; 9];
+    for (applied, &b) in blocks[..count].iter().enumerate() {
+        // Set the bit before `VirtualProtect` while holding `LAZY_LOCK`: any
+        // concurrent CPU fault on `b` blocks on `LAZY_LOCK` and materialises
+        // cleanly once we finish.
+        GPU_RESIDENT_BITS.set(b);
+        let mut old = 0u32;
+        // SAFETY: verified `BESIDE` title section view; VEH handles any access.
+        let ok = unsafe { VirtualProtect((b * BLOCK) as *const _, BLOCK, PAGE_NOACCESS, &mut old) } != 0;
+        if !ok || !matches!(old, PAGE_READWRITE | PAGE_READONLY | PAGE_NOACCESS) {
+            if ok {
+                // SAFETY: restore unexpected non-view protection.
+                unsafe { VirtualProtect((b * BLOCK) as *const _, BLOCK, old, &mut old) };
+            }
+            GPU_RESIDENT_BITS.clear(b);
+            for j in 0..applied {
+                let rb = blocks[j];
+                let mut tmp = 0u32;
+                // SAFETY: rolling back our own `PAGE_NOACCESS` on `rb`.
+                unsafe { VirtualProtect((rb * BLOCK) as *const _, BLOCK, prev_prots[j], &mut tmp) };
+                GPU_RESIDENT_BITS.clear(rb);
+            }
+            return false;
+        }
+        prev_prots[applied] = old;
+    }
+    true
+}
+
+/// Batch variant of [`mark_gpu_resident`]: filters `block_vas` to newly-resident
+/// `BESIDE` section blocks (plus all their alias views), sorts and deduplicates
+/// them, and coalesces contiguous 64 KiB runs into a single
+/// `VirtualProtect(run_lo, run_len, PAGE_NOACCESS)` per run to prevent Windows
+/// NT VAD-tree fragmentation. Returns the number of newly-protected blocks.
+pub(crate) fn mark_gpu_resident_blocks(block_vas: &[usize]) -> usize {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    if !lazy_back_enabled() || block_vas.is_empty() {
+        return 0;
+    }
+    let mut targets: Vec<usize> = Vec::new();
+    for &va in block_vas {
+        let block = va / BLOCK;
+        if GPU_RESIDENT_BITS.has_acquire(block) {
+            continue;
+        }
+        let aligned = block * BLOCK;
+        let Some((_, shown)) = crate::inplace::beside_page(aligned) else {
+            continue;
+        };
+        let (blocks, count) = collect_lazy_blocks(aligned, &shown);
+        targets.extend_from_slice(&blocks[..count]);
+    }
+    if targets.is_empty() {
+        return 0;
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    install();
+    GPU_RESIDENT_EVER_MARKED.store(true, std::sync::atomic::Ordering::Release);
+
+    let mut newly_protected = 0usize;
+    let mut i = 0usize;
+    while i < targets.len() {
+        let run_lo = targets[i];
+        let mut run_hi = run_lo + 1;
+        i += 1;
+        // Coalesce contiguous 64 KiB blocks (cap at 64 blocks = 4 MiB per run so
+        // each run locks at most 2 shards in ascending order).
+        while i < targets.len() && targets[i] == run_hi && (run_hi - run_lo) < 64 {
+            run_hi += 1;
+            i += 1;
+        }
+        // Acquire unique `LAZY_LOCK` shards for `[run_lo, run_hi)` in ascending order.
+        let s_lo = guard_shard(run_lo);
+        let s_hi = guard_shard(run_hi - 1);
+        let (_g0, _g1) = if s_lo == s_hi {
+            (Some(LAZY_LOCK[s_lo].lock().unwrap_or_else(|e| e.into_inner())), None)
+        } else if s_lo < s_hi {
+            (
+                Some(LAZY_LOCK[s_lo].lock().unwrap_or_else(|e| e.into_inner())),
+                Some(LAZY_LOCK[s_hi].lock().unwrap_or_else(|e| e.into_inner())),
+            )
+        } else {
+            (
+                Some(LAZY_LOCK[s_hi].lock().unwrap_or_else(|e| e.into_inner())),
+                Some(LAZY_LOCK[s_lo].lock().unwrap_or_else(|e| e.into_inner())),
+            )
+        };
+        // Partition `[run_lo, run_hi)` into sub-runs of blocks not yet marked.
+        let mut cur = run_lo;
+        while cur < run_hi {
+            while cur < run_hi && GPU_RESIDENT_BITS.has(cur) {
+                cur += 1;
+            }
+            if cur >= run_hi {
+                break;
+            }
+            let sub_lo = cur;
+            while cur < run_hi && !GPU_RESIDENT_BITS.has(cur) {
+                cur += 1;
+            }
+            let sub_hi = cur;
+            for b in sub_lo..sub_hi {
+                GPU_RESIDENT_BITS.set(b);
+            }
+            let mut old = 0u32;
+            // SAFETY: verified contiguous `BESIDE` title section views; VEH handles any access.
+            let ok = unsafe {
+                VirtualProtect(
+                    (sub_lo * BLOCK) as *const _,
+                    (sub_hi - sub_lo) * BLOCK,
+                    PAGE_NOACCESS,
+                    &mut old,
+                ) != 0
+            };
+            if ok && matches!(old, PAGE_READWRITE | PAGE_READONLY | PAGE_NOACCESS) {
+                newly_protected += sub_hi - sub_lo;
+            } else {
+                if ok {
+                    // SAFETY: restore unexpected non-view protection before per-block fallback.
+                    unsafe {
+                        VirtualProtect(
+                            (sub_lo * BLOCK) as *const _,
+                            (sub_hi - sub_lo) * BLOCK,
+                            old,
+                            &mut old,
+                        );
+                    }
+                }
+                for b in sub_lo..sub_hi {
+                    let mut b_old = 0u32;
+                    // SAFETY: verified `BESIDE` block; fallback per-block protection.
+                    let b_ok = unsafe {
+                        VirtualProtect((b * BLOCK) as *const _, BLOCK, PAGE_NOACCESS, &mut b_old) != 0
+                    };
+                    if b_ok && matches!(b_old, PAGE_READWRITE | PAGE_READONLY | PAGE_NOACCESS) {
+                        newly_protected += 1;
+                    } else {
+                        if b_ok {
+                            // SAFETY: restore unexpected non-view protection.
+                            unsafe { VirtualProtect((b * BLOCK) as *const _, BLOCK, b_old, &mut b_old) };
+                        }
+                        GPU_RESIDENT_BITS.clear(b);
+                    }
+                }
+            }
+        }
+    }
+    newly_protected
+}
+
+/// Restores protection on `blocks` (`PAGE_READONLY` if guarded/pending, else
+/// `PAGE_READWRITE`) and clears `GPU_RESIDENT_BITS`. Caller holds `LAZY_LOCK`
+/// for every shard in `blocks`.
+#[inline]
+fn unmask_lazy_blocks_locked(blocks: &[usize]) {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    for &b in blocks {
+        if GPU_RESIDENT_BITS.has(b) {
+            let prot = if PROTECTED.has(b) || PENDING_PROTECT.has(b) {
+                PAGE_READONLY
+            } else {
+                PAGE_READWRITE
+            };
+            let mut old = 0u32;
+            // SAFETY: mapped `BESIDE` view previously marked `PAGE_NOACCESS` by us.
+            unsafe { VirtualProtect((b * BLOCK) as *const _, BLOCK, prot, &mut old) };
+            GPU_RESIDENT_BITS.clear(b);
+        }
+    }
+}
+
+/// VEH handler for CPU read or write faults on GPU-resident `PAGE_NOACCESS`
+/// blocks (including `safecopy` RIPs). Zero heap allocations.
+fn handle_gpu_resident_fault(fault_addr: usize) -> bool {
+    let block = fault_addr / BLOCK;
+    if !GPU_RESIDENT_BITS.has_acquire(block) {
+        return false;
+    }
+    let aligned = block * BLOCK;
+    let shown = crate::inplace::beside_page(aligned).map_or([0usize; 8], |(_, s)| s);
+    let (blocks, count) = collect_lazy_blocks(aligned, &shown);
+    let _guards = lock_lazy_shards(&blocks[..count]);
+    if !GPU_RESIDENT_BITS.has(block) {
+        // Another thread already materialised and unmasked this block while we
+        // waited on `LAZY_LOCK`; retry immediately with zero double-fault.
+        return true;
+    }
+    // All alias views remain `PAGE_NOACCESS` throughout materialisation so no
+    // concurrent thread can observe torn bytes.
+    run_gpu_resident_materializer(aligned);
+    unmask_lazy_blocks_locked(&blocks[..count]);
+    true
+}
+
+/// Explicitly materialises any GPU-resident blocks in `[start, end)` before
+/// direct host/kernel access (e.g. `ReadFile` / `open_range`).
+pub(crate) fn materialize_gpu_resident_range(start: usize, end: usize) {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    if first >= last || !GPU_RESIDENT_BITS.any(first, last) {
+        return;
+    }
+    for b in first..last {
+        if GPU_RESIDENT_BITS.has_acquire(b) {
+            let _ = handle_gpu_resident_fault(b * BLOCK);
+        }
+    }
+}
+
+/// Clears GPU-resident state in `[start, end)` and restores normal protection
+/// (`PAGE_READONLY` / `PAGE_READWRITE`) without invoking GPU readback (used
+/// when memory is remapped or overwritten wholesale).
+pub(crate) fn clear_gpu_resident_range(start: usize, end: usize) {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    if first >= last || !GPU_RESIDENT_BITS.any(first, last) {
+        return;
+    }
+    for b in first..last {
+        if GPU_RESIDENT_BITS.has_acquire(b) {
+            let aligned = b * BLOCK;
+            let shown = crate::inplace::beside_page(aligned).map_or([0usize; 8], |(_, s)| s);
+            let (blocks, count) = collect_lazy_blocks(aligned, &shown);
+            let _guards = lock_lazy_shards(&blocks[..count]);
+            unmask_lazy_blocks_locked(&blocks[..count]);
+        }
+    }
+}
+
+/// Single-block convenience wrapper around [`clear_gpu_resident_range`].
+#[allow(dead_code)]
+pub(crate) fn clear_gpu_resident(block_va: usize) {
+    let aligned = block_va / BLOCK * BLOCK;
+    clear_gpu_resident_range(aligned, aligned.saturating_add(BLOCK));
+}
+
+/// Clears `GPU_RESIDENT_BITS` for `[first, last)` without touching page
+/// protections (memory is about to be unmapped or freed).
+fn forget_gpu_resident_range(first: usize, last: usize) {
+    if first >= last || !GPU_RESIDENT_BITS.any(first, last) {
+        return;
+    }
+    for b in first..last {
+        if GPU_RESIDENT_BITS.has_acquire(b) {
+            let _g = LAZY_LOCK[guard_shard(b)].lock().unwrap_or_else(|e| e.into_inner());
+            GPU_RESIDENT_BITS.clear(b);
+        }
+    }
+}
+
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 pub(crate) fn install() {
@@ -7858,11 +8234,30 @@ pub(crate) fn install() {
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // Lazy GPU-resident `BESIDE` block (`VICTORY_LAZY_BACK`): materialise on
+        // first CPU read OR write (including `safecopy` RIPs) BEFORE `safecopy`'s
+        // failing-exit redirect.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && (r.ExceptionInformation[0] == READ || r.ExceptionInformation[0] == WRITE)
+            && handle_gpu_resident_fault(r.ExceptionInformation[1])
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
         {
             return match ours {
+                Some(_)
+                    if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+                        && r.NumberParameters >= 2
+                        && r.ExceptionInformation[0] == READ
+                        && GPU_RESIDENT_EVER_MARKED.load(std::sync::atomic::Ordering::Acquire)
+                        && came_back(r.ExceptionInformation[1], false) =>
+                {
+                    EXCEPTION_CONTINUE_EXECUTION
+                }
                 Some(exit) => fail(exit),
                 None if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
                     && r.NumberParameters >= 2

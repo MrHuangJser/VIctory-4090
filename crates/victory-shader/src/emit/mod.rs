@@ -155,7 +155,8 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
-    constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    constants_raw, heap_cbv_raw, program_key, raw_views, set_raw_views, set_view_heap_limit,
+    view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -630,6 +631,8 @@ pub fn translation_fingerprint() -> Vec<u8> {
         "VICTORY_SHADER_LOOP_LIMIT",
         "VICTORY_GROUP_SYNC",
         "VICTORY_SHADER_OPT",
+        "VICTORY_HEAP_CBV_RAW",
+        "VICTORY_MESH_LINK",
     ];
     let mut out = Vec::new();
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
@@ -657,6 +660,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.push(u8::from(shader::heap_cbv_raw()));
     out
 }
 
@@ -771,7 +775,9 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 mod mesh_link;
-pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
+pub use mesh_link::{
+    link_mesh, link_pixel, mesh_benefits_from_link, mesh_link_enabled, mesh_requires_link,
+};
 mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {

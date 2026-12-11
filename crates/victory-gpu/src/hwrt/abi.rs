@@ -456,8 +456,22 @@ pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
             }
             if crate::safecopy::on() {
                 const OS_PAGE: u64 = 4096;
+                const BLOCK: u64 = 64 << 10;
                 let mut ok_gap = true;
                 while cur < gap_end {
+                    if crate::watch::is_gpu_resident(cur as usize) {
+                        // Every `GPU_RESIDENT` 64 KiB block is already a verified
+                        // committed `BESIDE` section view; advance across it
+                        // without probing so speculative `+0x7F` meshlet IB
+                        // probes never trigger synchronous `LAZY_FETCH` stalls.
+                        let next = (cur & !(BLOCK - 1)).saturating_add(BLOCK);
+                        if next <= cur {
+                            cur = gap_end;
+                            break;
+                        }
+                        cur = next.min(gap_end);
+                        continue;
+                    }
                     let mut byte = 0u8;
                     // SAFETY: `safecopy::on()` installed the VEH handler; a fault exits cleanly.
                     let ok = unsafe { crate::safecopy::copy(&mut byte, cur as *const u8, 1) };
@@ -501,9 +515,23 @@ pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     // zero syscalls and zero VAD lock contention.
     if crate::safecopy::on() {
         const OS_PAGE: u64 = 4096;
+        const BLOCK: u64 = 64 << 10;
         #[cfg(not(test))]
         let probe_start = cur;
         while cur < end {
+            if crate::watch::is_gpu_resident(cur as usize) {
+                // Every `GPU_RESIDENT` 64 KiB block is already a verified
+                // committed `BESIDE` section view; advance across it without
+                // probing so speculative `+0x7F` meshlet IB probes never
+                // trigger synchronous `LAZY_FETCH` stalls inside `readable_len`.
+                let next = (cur & !(BLOCK - 1)).saturating_add(BLOCK);
+                if next <= cur {
+                    cur = end;
+                    break;
+                }
+                cur = next.min(end);
+                continue;
+            }
             let mut byte = 0u8;
             // SAFETY: `safecopy::on()` installed the VEH handler; a fault on an
             // unmapped, `PAGE_NOACCESS`, or `PAGE_GUARD` page exits cleanly via
@@ -538,6 +566,16 @@ pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
         return cur.saturating_sub(addr);
     }
     while cur < end {
+        if crate::watch::is_gpu_resident(cur as usize) {
+            const BLOCK: u64 = 64 << 10;
+            let next = (cur & !(BLOCK - 1)).saturating_add(BLOCK);
+            if next <= cur {
+                cur = end;
+                break;
+            }
+            cur = next.min(end);
+            continue;
+        }
         let mut mbi = MemBasicInfo::default();
         // SAFETY: plain VirtualQuery on a process VA.
         let got = unsafe { VirtualQuery(cur as *const std::ffi::c_void, &mut mbi, size_of::<MemBasicInfo>()) };
@@ -562,6 +600,19 @@ pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
         cur = next.min(end);
     }
     cur.saturating_sub(addr)
+}
+
+/// Marks `[addr, addr + len)` as a CPU-read HWRT geometry source range so
+/// `host::try_park_lazy_piece` never stamps `PAGE_NOACCESS` on these 64 KiB
+/// blocks (and materializes any already-parked block once before CPU decode).
+#[inline]
+pub(super) fn mark_hwrt_read(addr: u64, len: u64) {
+    if let (Ok(lo), Ok(n)) = (usize::try_from(addr), usize::try_from(len))
+        && n > 0
+        && let Some(hi) = lo.checked_add(n)
+    {
+        crate::host::mark_hwrt_source_range(lo, hi);
+    }
 }
 
 pub(super) fn title_readable(addr: u64, len: u64) -> bool {
@@ -629,6 +680,7 @@ pub(super) fn decode_rockstar_meshlet_ib(
             return None;
         }
     } else {
+        mark_hwrt_read(ib, 12);
         // SAFETY: `title_readable(ib, 12)` verified and not a soft view.
         unsafe { std::ptr::copy_nonoverlapping(ib as *const u8, hdr.as_mut_ptr(), 12) };
     }
@@ -658,6 +710,7 @@ pub(super) fn decode_rockstar_meshlet_ib(
     let base_ptr: *const u8 = if head_soft {
         SOFT_HEAD.with_borrow(|buf| buf.as_ptr())
     } else {
+        mark_hwrt_read(ib, vertex_indices_off);
         ib as *const u8
     };
     // Scan the already-verified meshlet headers (`[12, packed_tris_off)`) for the
@@ -694,6 +747,7 @@ pub(super) fn decode_rockstar_meshlet_ib(
     let vi_ptr: *const u16 = if vi_soft {
         SOFT_VI.with_borrow(|buf| buf.as_ptr().cast::<u16>())
     } else {
+        mark_hwrt_read(vi_addr, vi_bytes);
         vi_addr as *const u16
     };
     let mut bad_tris = 0u32;
@@ -804,6 +858,7 @@ pub(super) fn decode_rockstar_quant24_vb(
             (buf.as_ptr().cast::<u32>(), unsafe { buf.as_ptr().add(0x20) })
         })
     } else {
+        mark_hwrt_read(vb_va - 0x20, total_vb);
         ((vb_va - 0x20) as *const u32, vb_va as *const u8)
     };
     // SAFETY: `hdr_ptr` covers `0x20` bytes (either TLS copy or `title_readable`).
@@ -941,6 +996,7 @@ pub(super) fn scan_std_ib_max(ib_va: u64, icount: u32, is_u16: bool) -> Option<u
             }
         });
     }
+    mark_hwrt_read(ib_va, ibytes);
     if is_u16 {
         // SAFETY: `title_readable` verified `ibytes`.
         Some(

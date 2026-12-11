@@ -3104,3 +3104,265 @@ fn perf_screen_wave9_ask_once_dedup_first() {
         delta, bp50 as f64 / op50.max(1) as f64,
     );
 }
+
+/// Wave 11 Rank #1 Layer 2: Multi-threaded concurrent READ + WRITE + `safecopy`
+/// VEH fault test on an aliased `BESIDE` section block marked `PAGE_NOACCESS`
+/// via `mark_gpu_resident`, proving:
+/// 1. Non-`BESIDE` pages are strictly refused (`mark_gpu_resident == false`).
+/// 2. 8 concurrent threads racing on both alias views see ZERO torn reads,
+///    ZERO double materialisations (`MATERIALIZE_COUNT == 1`), and `safecopy`
+///    materialises cleanly instead of returning `false`.
+/// 3. Write faults materialise first, then open the write-guard cleanly.
+#[test]
+fn gpu_resident_concurrent_read_write_and_safecopy_faults_zero_torn_zero_double_fault() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+
+    let _one = crate::watch::one_view_test();
+    REST_IN_TEST.set(std::time::Duration::ZERO);
+
+    // 1. Non-BESIDE private allocation must be refused.
+    // SAFETY: fresh private page freed below.
+    let plain = unsafe {
+        VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+    } as usize;
+    assert_ne!(plain, 0);
+    assert!(!mark_gpu_resident(plain), "non-BESIDE page must never be marked PAGE_NOACCESS");
+    assert!(!is_gpu_resident(plain));
+    // SAFETY: our private allocation.
+    unsafe { VirtualFree(plain as *mut _, 0, MEM_RELEASE) };
+
+    // 2. Two aliased views of one 64 KiB BESIDE section.
+    let (section, one, two) = two_views(BLOCK);
+    crate::title_memory_section(section, BLOCK as u64, true);
+    assert!(crate::inplace::beside_page(one).is_some());
+    assert!(guard_and_commit(one, one + BLOCK).is_some());
+    assert!(!writable(one) && !writable(two));
+
+    static MATERIALIZE_COUNT: AtomicUsize = AtomicUsize::new(0);
+    const PATTERN: u32 = 0xA55A_5AA5;
+    fn mock_materialize(block_va: usize) {
+        MATERIALIZE_COUNT.fetch_add(1, Ordering::AcqRel);
+        let (beside_va, _) = crate::inplace::beside_page(block_va).expect("beside page");
+        // SAFETY: host RW mapping of the same 64 KiB physical page while title views stay PAGE_NOACCESS.
+        let dst = unsafe { std::slice::from_raw_parts_mut(beside_va as *mut u32, BLOCK / 4) };
+        for chunk in dst.chunks_mut(1024) {
+            chunk.fill(PATTERN);
+            std::thread::yield_now();
+        }
+    }
+    MATERIALIZE_COUNT.store(0, Ordering::Release);
+    *TEST_GPU_RESIDENT_MATERIALIZER.lock().unwrap_or_else(|e| e.into_inner()) = Some(mock_materialize);
+
+    assert!(mark_gpu_resident(one), "BESIDE view must be marked GPU-resident");
+    assert!(mark_gpu_resident(one), "second call must be 0-syscall idempotent");
+    assert!(is_gpu_resident(one) && is_gpu_resident(two));
+    assert_eq!(protection(one), PAGE_NOACCESS);
+    assert_eq!(protection(two), PAGE_NOACCESS);
+
+    const WRITE_OFF_A: usize = 4096;
+    const WRITE_OFF_B: usize = 8192;
+    const WRITE_VAL_A: u32 = 0xDEAD_BEEF;
+    const WRITE_VAL_B: u32 = 0xCAFE_BABE;
+
+    let barrier = std::sync::Barrier::new(8);
+    let torn = AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        // 4 concurrent reader threads across both alias views (skip writer dwords).
+        for t in 0..4 {
+            let barrier = &barrier;
+            let torn = &torn;
+            sc.spawn(move || {
+                let va = if t % 2 == 0 { one } else { two };
+                barrier.wait();
+                // SAFETY: mapped title view; VEH materialises before read completes.
+                let words = unsafe { std::slice::from_raw_parts(va as *const u32, BLOCK / 4) };
+                for (i, &w) in words.iter().enumerate() {
+                    let off = i * 4;
+                    if off == WRITE_OFF_A || off == WRITE_OFF_B {
+                        continue;
+                    }
+                    if w != PATTERN {
+                        torn.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        // 2 concurrent `safecopy` reader threads (must materialise instead of failing!).
+        for t in 0..2 {
+            let barrier = &barrier;
+            let torn = &torn;
+            sc.spawn(move || {
+                let va = if t == 0 { one } else { two };
+                let mut buf = vec![0u32; BLOCK / 4];
+                barrier.wait();
+                // SAFETY: valid destination slice and mapped title view.
+                let ok = unsafe { crate::safecopy::copy(buf.as_mut_ptr().cast(), va as *const u8, BLOCK) };
+                if !ok {
+                    torn.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                for (i, &w) in buf.iter().enumerate() {
+                    let off = i * 4;
+                    if off == WRITE_OFF_A || off == WRITE_OFF_B {
+                        continue;
+                    }
+                    if w != PATTERN {
+                        torn.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        // 2 concurrent writer threads faulting on `one` and `two`.
+        for (va, off, val) in [(one, WRITE_OFF_A, WRITE_VAL_A), (two, WRITE_OFF_B, WRITE_VAL_B)] {
+            let barrier = &barrier;
+            sc.spawn(move || {
+                barrier.wait();
+                // SAFETY: mapped title view; VEH materialises then write-guard opens cleanly.
+                unsafe { ((va + off) as *mut u32).write_volatile(val) };
+            });
+        }
+    });
+
+    *TEST_GPU_RESIDENT_MATERIALIZER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+    assert_eq!(MATERIALIZE_COUNT.load(Ordering::Acquire), 1, "materialiser must run exactly once");
+    assert_eq!(torn.load(Ordering::Acquire), 0, "zero torn reads and zero safecopy failures allowed");
+    assert!(!is_gpu_resident(one) && !is_gpu_resident(two), "both aliases must be unmasked after promotion");
+    // SAFETY: both views are readable and unmasked.
+    unsafe {
+        assert_eq!(((one + WRITE_OFF_A) as *const u32).read_volatile(), WRITE_VAL_A);
+        assert_eq!(((one + WRITE_OFF_B) as *const u32).read_volatile(), WRITE_VAL_B);
+        assert_eq!(((two + 16) as *const u32).read_volatile(), PATTERN);
+    }
+
+    drop_views(section, &[one, two], BLOCK);
+    crate::title_memory_section_gone(section);
+}
+
+/// Pre-screen 10 (Wave 11 Rank #1 Layer 2): Steady-state 0-syscall cost of
+/// `mark_gpu_resident` on 535 already-resident 64 KiB `BESIDE` blocks vs
+/// baseline `VirtualProtect(PAGE_NOACCESS)` syscalls.
+#[test]
+#[ignore = "perf-screen"]
+fn perf_screen_wave11_lazy_gpu_resident_steady_state() {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
+
+    let _one = crate::watch::one_view_test();
+    const PIECES: usize = 64; // 4 MiB section (scaled to 535 calls/f via loop)
+    const CALLS_PER_FRAME: usize = 535;
+    const BYTES: usize = PIECES * BLOCK;
+    const WARMUP: usize = 8;
+    const SAMPLES: usize = 30;
+
+    let (section, one, two) = two_views(BYTES);
+    crate::title_memory_section(section, BYTES as u64, true);
+    for p in 0..PIECES {
+        assert!(mark_gpu_resident(one + p * BLOCK));
+    }
+
+    let mut base_samples = Vec::with_capacity(SAMPLES);
+    let mut opt_samples = Vec::with_capacity(SAMPLES);
+    for iter in 0..(WARMUP + SAMPLES) {
+        // Baseline: unconditional `VirtualProtect(PAGE_NOACCESS)` per flagged piece.
+        let t0 = std::time::Instant::now();
+        let mut old = 0u32;
+        let mut ok_base = 0usize;
+        for c in 0..CALLS_PER_FRAME {
+            let va = one + (c % PIECES) * BLOCK;
+            // SAFETY: our mapped BESIDE view.
+            if unsafe { VirtualProtect(va as *const _, BLOCK, PAGE_NOACCESS, &mut old) } != 0 {
+                ok_base += 1;
+            }
+        }
+        let ns_base = t0.elapsed().as_nanos() as u64;
+        assert_eq!(std::hint::black_box(ok_base), CALLS_PER_FRAME);
+
+        // Candidate: `mark_gpu_resident` 0-syscall steady-state fast path.
+        let t1 = std::time::Instant::now();
+        let mut ok_opt = 0usize;
+        for c in 0..CALLS_PER_FRAME {
+            let va = one + (c % PIECES) * BLOCK;
+            if std::hint::black_box(mark_gpu_resident(va)) {
+                ok_opt += 1;
+            }
+        }
+        let ns_opt = t1.elapsed().as_nanos() as u64;
+        assert_eq!(std::hint::black_box(ok_opt), CALLS_PER_FRAME);
+
+        if iter >= WARMUP {
+            base_samples.push(ns_base);
+            opt_samples.push(ns_opt);
+        }
+    }
+
+    clear_gpu_resident_range(one, one + BYTES);
+    drop_views(section, &[one, two], BYTES);
+    crate::title_memory_section_gone(section);
+
+    let (bp50, bp95, biqr) = perf_screen_stats(&mut base_samples);
+    let (op50, op95, oiqr) = perf_screen_stats(&mut opt_samples);
+    let delta = (1.0 - (op50 as f64 / bp50 as f64)) * 100.0;
+    println!(
+        "[perf-screen] wave11_lazy_gpu_resident_steady_state ({CALLS_PER_FRAME} pieces/f):\n  baseline(VP PAGE_NOACCESS): p50={:.1}us p95={:.1}us iqr={:.1}us\n  cand    (0-syscall check) : p50={:.1}us p95={:.1}us iqr={:.1}us | delta={:+.1}% ({:.1}x)",
+        bp50 as f64 / 1e3, bp95 as f64 / 1e3, biqr as f64 / 1e3,
+        op50 as f64 / 1e3, op95 as f64 / 1e3, oiqr as f64 / 1e3,
+        delta, bp50 as f64 / op50.max(1) as f64,
+    );
+}
+
+/// Wave 11B-4: `mark_gpu_resident_blocks` coalesces contiguous 64 KiB `BESIDE`
+/// blocks (plus all their alias views) into batched `PAGE_NOACCESS` runs, skips
+/// non-`BESIDE` pages, and is 0-syscall idempotent on repeat calls.
+#[test]
+fn mark_gpu_resident_blocks_coalesces_contiguous_beside_runs() {
+    use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+
+    let _one = crate::watch::one_view_test();
+    const COUNT: usize = 8;
+    const BYTES: usize = COUNT * BLOCK;
+
+    let (section, one, two) = two_views(BYTES);
+    crate::title_memory_section(section, BYTES as u64, true);
+
+    // SAFETY: plain private allocation (non-BESIDE), freed below.
+    let plain = unsafe {
+        VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+    } as usize;
+    assert_ne!(plain, 0);
+
+    // Unsorted contiguous 8-block slice mixed with a non-BESIDE page and a duplicate.
+    let mut input: Vec<usize> = (0..COUNT).rev().map(|i| one + i * BLOCK).collect();
+    input.push(plain);
+    input.push(one + 3 * BLOCK);
+
+    let marked = mark_gpu_resident_blocks(&input);
+    // 8 primary + 8 alias blocks = 16 newly protected blocks.
+    assert_eq!(marked, COUNT * 2);
+    assert!(!is_gpu_resident(plain), "non-BESIDE page must be skipped");
+    assert_eq!(protection(plain), PAGE_READWRITE);
+    for i in 0..COUNT {
+        assert!(is_gpu_resident(one + i * BLOCK));
+        assert!(is_gpu_resident(two + i * BLOCK));
+        assert_eq!(protection(one + i * BLOCK), PAGE_NOACCESS);
+        assert_eq!(protection(two + i * BLOCK), PAGE_NOACCESS);
+    }
+
+    // Second call on already-resident blocks must be a 0-syscall no-op.
+    assert_eq!(mark_gpu_resident_blocks(&input), 0);
+
+    clear_gpu_resident_range(one, one + BYTES);
+    for i in 0..COUNT {
+        assert!(!is_gpu_resident(one + i * BLOCK));
+        assert!(!is_gpu_resident(two + i * BLOCK));
+        assert_eq!(protection(one + i * BLOCK), PAGE_READWRITE);
+        assert_eq!(protection(two + i * BLOCK), PAGE_READWRITE);
+    }
+
+    // SAFETY: our private allocation.
+    unsafe { VirtualFree(plain as *mut _, 0, MEM_RELEASE) };
+    drop_views(section, &[one, two], BYTES);
+    crate::title_memory_section_gone(section);
+}

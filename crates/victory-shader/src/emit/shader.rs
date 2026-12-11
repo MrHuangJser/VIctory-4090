@@ -305,6 +305,25 @@ pub fn set_raw_views(first: u32) {
 thread_local! {
     /// For a test's thread alone: [`constants_raw`].
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`heap_cbv_raw`].
+    pub(crate) static HEAP_CBV_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Unify heap-resident `View::Constant` descriptors as in-place `RAW` SRVs on
+/// hosts without raw twins (`raw_views() == 0`, NVIDIA), collapsing 4-block
+/// divergent `begin_guarded_either` bindless buffer loads into single-block
+/// straight-line `select(is_buffer, clamped, NULL_RAW_SLOT)` -> `rawBufferLoad`
+/// (opt-in via `VICTORY_HEAP_CBV_RAW=1`, default OFF: Wave 11B `7624` showed
+/// converting heap CBVs from Ada `LDC` constant-cache loads to `LDG` regressed
+/// `CARDMETER title` by `+0.80ms`).
+/// Part of the translation: keyed in `translation_fingerprint()` and `shader_cache`.
+pub fn heap_cbv_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = HEAP_CBV_RAW_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HEAP_CBV_RAW").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw

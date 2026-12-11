@@ -2063,6 +2063,7 @@ impl FreshTableSession<'_, '_> {
             && self.batch.stage.is_some()
         {
             let bytes = constant_bytes(size);
+            let as_raw = self.batch.host.raw == 0 && victory_shader::emit::heap_cbv_raw();
             let is_dynamic = index >= self.batch.host.count;
             let cur_pin = (self.batch.host.id << 32) | (self.batch.frame & 0xFFFF_FFFF);
             let res_raw = windows::core::Interface::as_raw(buffer) as usize;
@@ -2096,12 +2097,13 @@ impl FreshTableSession<'_, '_> {
                     let slot = views.cbv_next;
                     views.cbv_next = slot + 1;
                     let h = views.cbv_slot(slot);
-                    let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                        BufferLocation: gpu,
-                        SizeInBytes: bytes,
+                    let buffer_gpu = if as_raw && bytes > 0 {
+                        // SAFETY: live buffer covering `[gpu, gpu + bytes)`.
+                        unsafe { buffer.GetGPUVirtualAddress() }
+                    } else {
+                        0
                     };
-                    // SAFETY: valid CPU-only CBV slot inside this thread's `ListViews::heap`.
-                    unsafe { device.CreateConstantBufferView(Some(&desc), h) };
+                    write_heap_cbv(device, buffer, buffer_gpu, gpu, bytes, as_raw, h);
                     views.cbv_made.insert((gpu, bytes), (slot, res_raw, if is_dynamic { cur_pin } else { 0 }));
                     if is_dynamic {
                         cached_handle = Some(CachedCbvHandle {
@@ -2115,12 +2117,13 @@ impl FreshTableSession<'_, '_> {
                     Some(h)
                 }
             } else if let Some(stage_h) = self.pending.alloc_stage(self.batch.host, self.batch.stage, index) {
-                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                    BufferLocation: gpu,
-                    SizeInBytes: bytes,
+                let buffer_gpu = if as_raw && bytes > 0 {
+                    // SAFETY: live buffer covering `[gpu, gpu + bytes)`.
+                    unsafe { buffer.GetGPUVirtualAddress() }
+                } else {
+                    0
                 };
-                // SAFETY: valid CPU-only staging slot in this thread's heap.
-                unsafe { device.CreateConstantBufferView(Some(&desc), stage_h) };
+                write_heap_cbv(device, buffer, buffer_gpu, gpu, bytes, as_raw, stage_h);
                 need_pin = true;
                 Some(stage_h)
             } else {
@@ -2129,14 +2132,9 @@ impl FreshTableSession<'_, '_> {
             if let Some(h) = src_h {
                 self.pending.push_src(self.batch.host, self.batch.device, index, h);
                 if !is_dynamic || self.batch.write_strides {
-                    self.batch.host.write_stride(
-                        index,
-                        if bytes > 0 {
-                            victory_shader::emit::VIEW_CONSTANT
-                        } else {
-                            0
-                        },
-                    );
+                    self.batch
+                        .host
+                        .write_stride(index, heap_cbv_stride_word(bytes, as_raw));
                 }
                 if need_pin {
                     if is_dynamic {
@@ -2269,21 +2267,17 @@ impl FreshTableBatch<'_> {
                 (self.device, pending.alloc_stage(self.host, self.stage, index))
             {
                 let bytes = constant_bytes(size);
-                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                    BufferLocation: gpu,
-                    SizeInBytes: bytes,
+                let as_raw = self.host.raw == 0 && victory_shader::emit::heap_cbv_raw();
+                let buffer_gpu = if as_raw && bytes > 0 {
+                    // SAFETY: live buffer covering `[gpu, gpu + bytes)`.
+                    unsafe { buffer.GetGPUVirtualAddress() }
+                } else {
+                    0
                 };
-                // SAFETY: valid CPU-only staging slot in this thread's heap.
-                unsafe { device.CreateConstantBufferView(Some(&desc), stage_h) };
+                write_heap_cbv(device, buffer, buffer_gpu, gpu, bytes, as_raw, stage_h);
                 pending.push_src(self.host, self.device, index, stage_h);
-                self.host.write_stride(
-                    index,
-                    if bytes > 0 {
-                        victory_shader::emit::VIEW_CONSTANT
-                    } else {
-                        0
-                    },
-                );
+                self.host
+                    .write_stride(index, heap_cbv_stride_word(bytes, as_raw));
                 if index >= self.host.count {
                     self.host.pin_dynamic_ref(buffer, retired);
                 } else {
