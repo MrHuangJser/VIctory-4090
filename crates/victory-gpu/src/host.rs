@@ -469,7 +469,7 @@ unsafe fn ensure_aside<'a>(
 ///
 /// # Safety
 /// `event` must be a valid, live Win32 event handle for the duration of the wait.
-pub(super) unsafe fn wait_event_watchdog(
+pub(crate) unsafe fn wait_event_watchdog(
     device: Option<&ID3D12Device>,
     event: HANDLE,
     stage: &str,
@@ -4269,7 +4269,7 @@ impl LazyFetch {
             self.queue.Signal(&self.fence, self.fence_val).ok()?;
             if self.fence.GetCompletedValue() < self.fence_val {
                 let _ = self.fence.SetEventOnCompletion(self.fence_val, self.event);
-                WaitForSingleObject(self.event, INFINITE);
+                wait_event_watchdog(host().map(|h| &h.device), self.event, "lazy_fetch_piece");
             }
             Some(std::slice::from_raw_parts(self.mapped, len))
         }
@@ -8551,7 +8551,7 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        wait_event_watchdog(Some(&self.device), self.event, "host_execute_sync");
                         stood(started);
                         working(true);
                     }

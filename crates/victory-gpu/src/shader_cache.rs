@@ -159,6 +159,12 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_SAMPLED_MARKS=1");
             bytes.push(0);
         }
+        // Convergent pixel quad-swizzle widening (`VICTORY_QUAD_HELPER`, default on;
+        // `=0` disables): unset and explicit `=1` share the same key.
+        if victory_shader::emit::quad_helper_on() {
+            bytes.extend_from_slice(b"VICTORY_QUAD_HELPER=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Ray-tracing node tests answering no hit (`VICTORY_BVH_NO_HIT=1`,

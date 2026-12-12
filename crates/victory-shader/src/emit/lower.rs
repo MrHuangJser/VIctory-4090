@@ -684,7 +684,8 @@ pub(in crate::emit) use analysis::once_per_thread;
 use analysis::{CLAMPED, CLAMPED_MESH, lds_mesh_free};
 pub(super) use analysis::{
     LdsOrder, all_lane_blocks, branches_around, lds_init_hoists, lds_order, loop_branches,
-    needs_every_lane, set_needs, take_needs, wave_local, wide_fallback_skipped,
+    needs_every_lane, pixel_quad_host_branches, set_needs, take_needs, wave_local,
+    wide_fallback_skipped,
 };
 #[cfg(test)]
 pub(super) use analysis::wave64_why_reasons;
@@ -6499,7 +6500,7 @@ impl<'a> Lower<'a> {
         if self.s.pixel
             && quad
             && !quad_divergent_on()
-            && !all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
+            && !analysis::all_host_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
         {
             return Err("a pixel quad read inside divergent control flow");
         }
@@ -6936,6 +6937,11 @@ impl<'a> Lower<'a> {
     /// the quad's four, by the host's quad operations.
     fn quad_read(&mut self, x: V, lanes: [u8; 4]) -> V {
         self.s.flags |= flags::WAVE_OPS;
+        let r = self.quad_read_raw(x, lanes);
+        self.quad_read_guarded(x, r, lanes)
+    }
+
+    fn quad_read_raw(&mut self, x: V, lanes: [u8; 4]) -> V {
         let c = self.cur;
         let i32t = self.s.t.i32;
         if lanes == [0, 1, 2, 3] {
@@ -6944,7 +6950,7 @@ impl<'a> Lower<'a> {
         // One lane for all.
         if lanes.iter().all(|&l| l == lanes[0]) {
             let n = self.s.m.i32(lanes[0].into());
-            let r = self.s.op(
+            return self.s.op(
                 c,
                 "quadReadLaneAt.i32",
                 Attr::NoUnwind,
@@ -6952,7 +6958,6 @@ impl<'a> Lower<'a> {
                 122,
                 &[x, n],
             );
-            return self.quad_read_guarded(x, r, lanes);
         }
         // Else each lane's own, its neighbour across in x (1) or y (2), or
         // the diagonal one (3).
@@ -6986,18 +6991,28 @@ impl<'a> Lower<'a> {
                 }
             });
         }
-        let r = r.unwrap_or(x);
-        self.quad_read_guarded(x, r, lanes)
+        r.unwrap_or(x)
     }
 
     /// In divergent control flow ([`quad_divergent_on`]), `r` (the quad read of `x`) where the
     /// lane it reads runs this code on the host, else this lane's own `x`. A lane of the quad that
     /// took the other way gives the host's leftover there: as a derivative's other half that was
     /// a garbage normal or mip, and the bloom spread the bright or NaN pixels over the screen
-    /// (the sun's glare). Its own value makes that derivative 0. A helper lane is not in the
-    /// host's ballot, so a read of one in such code takes its own value too.
+    /// (the sun's glare). Its own value makes that derivative 0.
+    ///
+    /// In divergent control flow ([`quad_divergent_on`]), `r` (the quad read of `x`) where the
+    /// lane it reads runs this code on the host, else this lane's own `x`. A lane of the quad that
+    /// took the other way gives the host's leftover there: as a derivative's other half that was
+    /// a garbage normal or mip, and the bloom spread the bright or NaN pixels over the screen
+    /// (the sun's glare). Its own value makes that derivative 0.
+    ///
+    /// Note: blocks inside a pixel `host_wide` branch (`all_host_lane_blocks`, e.g. widened by
+    /// `VICTORY_QUAD_HELPER=1` via `structure_wide_host`) execute all 4 quad lanes in convergent
+    /// lockstep and skip this guard entirely (zero UB, full helper-lane `ddx`/`ddy` support).
     fn quad_read_guarded(&mut self, x: V, r: V, lanes: [u8; 4]) -> V {
-        if !self.s.pixel || all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir]) {
+        if !self.s.pixel
+            || analysis::all_host_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
+        {
             return r;
         }
         let c = self.cur;

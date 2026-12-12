@@ -11,7 +11,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FENCE_FLAG_NONE, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
 };
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::CreateEventW;
 
 /// Locks `mutex`, recovering the inner guard if a previous holder panicked.
 #[inline]
@@ -67,7 +67,11 @@ impl FenceWaiter {
             queue.Signal(&self.fence, value)?;
             if self.fence.GetCompletedValue() < value {
                 self.fence.SetEventOnCompletion(value, self.event)?;
-                WaitForSingleObject(self.event, INFINITE);
+                crate::host::wait_event_watchdog(
+                    crate::host::host().map(|h| &h.device),
+                    self.event,
+                    "fence_waiter",
+                );
             }
         }
         Ok(value)

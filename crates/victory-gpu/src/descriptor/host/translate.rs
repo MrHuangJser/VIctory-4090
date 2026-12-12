@@ -1576,6 +1576,18 @@ pub(super) fn make_twinned_pinned(
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            let cmp = desc.ComparisonFunc.0;
+            let filter = desc.Filter.0 as u32;
+            if (2..=7).contains(&cmp) && ((filter & 0x80) == 0 || (filter & 0x7f) == 0) {
+                static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                    tracing::warn!(
+                        filter = format_args!("{filter:#x}"),
+                        cmp,
+                        "View::Sampler has ComparisonFunc in 2..=7 with non-comparison or point filter"
+                    );
+                }
+            }
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, None))

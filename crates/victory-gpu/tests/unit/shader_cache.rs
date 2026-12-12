@@ -325,6 +325,8 @@ fn every_switch_of_the_translator_is_in_the_key() {
         // Keyed semantically (default on in production).
         "VICTORY_MESH_SINGLE_EMIT",
         "VICTORY_SPINE_HANDLE_CACHE",
+        // Keyed semantically (default on in production, `=0` disables).
+        "VICTORY_QUAD_HELPER",
     ];
     // What it says or writes out beside a translation, the host it is told
     // of (`host_settings` holds what it learns of it), and where its tools are.

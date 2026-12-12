@@ -31,6 +31,107 @@ pub(super) fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<boo
     Some(all)
 }
 
+/// [`all_lane_blocks`]; in pixel shaders a `host_wide` branch is uniform across
+/// the entire host wave (and all 4 quad lanes), so both `st.wide` and
+/// `st.host_wide` branches keep every quad lane executing in lockstep.
+pub(super) fn all_host_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let mut all = vec![true; n];
+    for (_, region) in control_regions(st, true, true)? {
+        for b in (0..n).filter(|&b| region[b]) {
+            all[b] = false;
+        }
+    }
+    Some(all)
+}
+
+/// For `VICTORY_QUAD_HELPER` (default on; set `=0` to disable): finds per-lane
+/// branch blocks in a pixel shader whose divergent region contains a quad-local
+/// `ds_swizzle_b32` (or quad DPP) inside a pure-ALU, non-loop, wave-any-known
+/// body (no texture/memory/export/barrier/LDS/discard side effects).
+///
+/// Widening these branches via `structure::structure_wide_host` turns them into
+/// host-wave-uniform `dx.op.waveAllTrue` branches so all 4 lanes of every quad
+/// (covered + helper + dithered-out) execute `QuadReadLaneAt` in 100%
+/// convergent lockstep (zero inactive-lane UB) with exact RDNA2 `EXEC`
+/// predication.
+pub(in crate::emit) fn pixel_quad_host_branches(p: &Program, st: &Structured) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    let Some(regions) = lane_regions(st) else {
+        return out;
+    };
+    let n = p.blocks.len();
+    let mut rpo = vec![usize::MAX; n];
+    for (i, b) in crate::ir::reverse_postorder(&p.blocks).into_iter().enumerate() {
+        rpo[b] = i;
+    }
+    let is_quad_swizzle = |inst: &crate::ir::Inst| -> bool {
+        match &inst.fields {
+            crate::gfx10::Fields::Ds { offset1, .. } if inst.name() == "ds_swizzle_b32" => {
+                (*offset1 & 0x80) != 0
+            }
+            crate::gfx10::Fields::Valu(v) => v.dpp.is_some(),
+            _ => false,
+        }
+    };
+    let is_pure_alu_or_quad = |inst: &crate::ir::Inst| -> bool {
+        match &inst.fields {
+            crate::gfx10::Fields::Valu(_)
+            | crate::gfx10::Fields::Vintrp { .. }
+            | crate::gfx10::Fields::Sop { .. } => true,
+            crate::gfx10::Fields::Sopp { .. } => {
+                matches!(
+                    inst.name(),
+                    "s_nop"
+                        | "s_waitcnt"
+                        | "s_waitcnt_vscnt"
+                        | "s_waitcnt_depctr"
+                        | "s_clause"
+                        | "s_code_end"
+                ) || inst.name().starts_with("s_cbranch")
+            }
+            crate::gfx10::Fields::Ds { .. } => inst.name() == "ds_swizzle_b32",
+            _ => false,
+        }
+    };
+    let has_back_edge = |b: usize| -> bool {
+        match st.exits[b] {
+            LaneExit::Jump(t) => rpo[t] <= rpo[b],
+            LaneExit::Branch { taken, not_taken, .. } => rpo[taken] <= rpo[b] || rpo[not_taken] <= rpo[b],
+            _ => false,
+        }
+    };
+    for (d, region) in regions {
+        if st.wave_any.get(d).copied().flatten().is_none() || region[d] {
+            continue;
+        }
+        let mut saw_quad = false;
+        let mut pure = true;
+        for b in (0..n).filter(|&b| region[b]) {
+            if has_back_edge(b) {
+                pure = false;
+                break;
+            }
+            for inst in &p.blocks[b].insts {
+                if !is_pure_alu_or_quad(inst) {
+                    pure = false;
+                    break;
+                }
+                if is_quad_swizzle(inst) {
+                    saw_quad = true;
+                }
+            }
+            if !pure {
+                break;
+            }
+        }
+        if pure && saw_quad {
+            out.insert(d);
+        }
+    }
+    out
+}
+
 /// Per IR block: whatever the branches decide, a thread that runs to an end passes it exactly
 /// once – every way from the entry to an end goes through it (it post-dominates the entry) and
 /// no way leads from it back to it (it is on no cycle). None with an indirect exit.
@@ -82,14 +183,14 @@ pub(in crate::emit) fn once_per_thread(st: &Structured) -> Option<Vec<bool>> {
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
 pub(in crate::emit) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
-    control_regions(st, true)
+    control_regions(st, true, false)
 }
 
 /// [`lane_regions`]; with `group`, the wave-wide branches too ([`all_lane_blocks_of`]).
 /// A branch that closes a loop (the code leads back to it) is in its own region: a lane
 /// that left the loop does not run it again.
 fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>)>> {
-    control_regions(st, !group)
+    control_regions(st, !group, false)
 }
 
 /// Blocks every thread of the group reaches: not inside any branch, wave-wide ones included.
@@ -97,7 +198,7 @@ fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>
 pub(super) fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
-    for (_, region) in control_regions(st, false)? {
+    for (_, region) in control_regions(st, false, false)? {
         for b in (0..n).filter(|&b| region[b]) {
             all[b] = false;
         }
@@ -105,10 +206,16 @@ pub(super) fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
     Some(all)
 }
 
-/// Per-lane branch regions. `skip_wide` leaves out branches the wave takes together.
+/// Per-lane branch regions. `skip_wide` leaves out branches the wave takes together
+/// (and `skip_host_wide` also skips `st.host_wide` branches that are uniform across
+/// a host pixel wave).
 /// A branch that closes a loop (the code leads back to it) is in its own region: a lane
 /// that left the loop does not run it again.
-fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+fn control_regions(
+    st: &Structured,
+    skip_wide: bool,
+    skip_host_wide: bool,
+) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -150,7 +257,7 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
         // (a branch each host wave takes for itself separates the halves of a console wave)
-        if st.wide.contains(&d) && !st.host_wide.contains(&d) && skip_wide
+        if st.wide.contains(&d) && (skip_host_wide || !st.host_wide.contains(&d)) && skip_wide
             || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))
         {
             continue; // a wave-wide or uniform branch: all lanes go the same way

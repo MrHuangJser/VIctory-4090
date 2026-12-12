@@ -190,6 +190,22 @@ pub fn helper_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
+/// Convergent pixel quad-swizzle widening (`VICTORY_QUAD_HELPER`, default on;
+/// set `VICTORY_QUAD_HELPER=0` to disable): widens pure-ALU pixel branches
+/// containing quad-local `ds_swizzle_b32`/DPP via `structure_wide_host` so all
+/// 4 quad lanes (covered + helper + dithered-out) execute `QuadReadLaneAt` in
+/// convergent lockstep (zero inactive-lane UB) with exact RDNA2 `EXEC`
+/// predication. Fixes software `ddx`/`ddy` slope-bias stripes in `SV_Depth`
+/// local-light shadow-map pixel shaders.
+pub fn quad_helper_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = QUAD_HELPER_FOR_TESTS.with(std::cell::Cell::get) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_HELPER").is_none_or(|v| v != "0"))
+}
+
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
 /// depth and stencil tests (and the depth write) run before the program, as
 /// HLSL's `[earlydepthstencil]` asks.
@@ -202,6 +218,8 @@ const DEPTH_STENCIL_EXPORT: u32 = 0b111;
 thread_local! {
     /// [`early_depth`] for the tests of one thread.
     static EARLY_DEPTH_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`quad_helper_on`] for the tests of one thread.
+    static QUAD_HELPER_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_EARLY_DEPTH=1`: a pixel program whose console code tests depth and
@@ -636,6 +654,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
         "VICTORY_MESH_SINGLE_EMIT",
         "VICTORY_SPINE_HANDLE_CACHE",
         "VICTORY_MESH_LINK",
+        "VICTORY_QUAD_HELPER",
     ];
     let mut out = Vec::new();
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
@@ -667,6 +686,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(u8::from(shader::tbuf_branchless()));
     out.push(u8::from(shader::mesh_single_emit()));
     out.push(u8::from(shader::spine_handle_cache()));
+    if quad_helper_on() {
+        out.extend_from_slice(b"VICTORY_QUAD_HELPER=1\0");
+    }
     out
 }
 
@@ -2034,6 +2056,16 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    if native.stage == HwStage::Ps && quad_helper_on() && st.host_wide.is_empty() {
+        let quad_branches = lower::pixel_quad_host_branches(p, st);
+        if !quad_branches.is_empty()
+            && let Ok(st_wide) = structure::structure_wide_host(p, &st.wide, &quad_branches)
+            && let Ok(res_wide) = resource::track(p, &native.layout, native.stage, Some(&st_wide))
+            && let Ok(done) = emit_program_plain(c, native, p, &st_wide, io, &res_wide)
+        {
+            return Ok(done);
+        }
+    }
     let first = emit_program_plain(c, native, p, st, io, res);
     let Ok((_, Some(wave))) = &first else {
         return first;

@@ -1177,7 +1177,7 @@ impl Host {
             if fence.GetCompletedValue() < 1 {
                 let event = CreateEventW(None, false, false, None).ok()?;
                 fence.SetEventOnCompletion(1, event).ok()?;
-                WaitForSingleObject(event, INFINITE);
+                wait_event_watchdog(Some(&self.device), event, "defrag_counter_readback");
             }
             let mut data = std::ptr::null_mut();
             counter.readback.Map(0, None, Some(&mut data)).ok()?;

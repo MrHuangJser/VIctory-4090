@@ -3143,3 +3143,111 @@ fn wave15_rank1_dxil_pre_screen() {
         "[DXIL-PRE-SCREEN] Wave15 Rank#1 (0xbc strict IEEE): 1A mesh emitIndices 2->1 (insts {m_off}->{m_on}) | 1B spine cache insts {s_off}->{s_on} | 1C u16 meshlet load insts {u_off}->{u_on} (0 phi, NULL_RAW_SLOT={expected_null_raw}, dxil.dll=OK)"
     );
 }
+
+#[test]
+fn quad_helper_default_on_widens_pure_alu_quad_branch_and_can_disable() {
+    let validate_dxil = |dxil: &[u8], label: &str| {
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(None) {
+            let mut buf = dxil.to_vec();
+            v.validate(&mut buf)
+                .unwrap_or_else(|e| panic!("{label} dxil.dll validation failed: {e}"));
+        }
+    };
+    let translate_div_quad = |quad_helper: Option<bool>| {
+        QUAD_HELPER_FOR_TESTS.with(|c| c.set(quad_helper));
+        // v0 = SV_Position.x (input_addr: POS_X = 1 << 8).
+        // Divergent branch around `ds_swizzle_b32 v1, v0 offset:0x8000` (quad lane 0).
+        let words: [u32; 11] = [
+            0xBEFC_0380, // s_mov_b32 m0, 0
+            0x7E02_0300, // v_mov_b32 v1, v0
+            0x7C08_00F0, // v_cmp_gt_f32_e32 vcc_lo, 0.5, v0
+            0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+            0xBF84_0002, // s_cbranch_execz +2 (skips 2-dword ds_swizzle_b32)
+            0xD8D4_8000, // ds_swizzle_b32 v1, v0 offset:0x8000
+            0x0100_0000,
+            0x887E_0C7E, // s_or_b32 exec_lo, exec_lo, s12
+            0xF800_1881, // exp mrtz, v1, off, off, off done vm
+            0x0000_0001,
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 2,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 1 << 8,
+                db_shader_control: 0x0011,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let pos_sig = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 1,
+            half: false,
+        };
+        let depth_sig = SigElement {
+            name: "SV_Depth".into(),
+            index: 0,
+            kind: 17,
+            comp: 9,
+            interp: 0,
+            row: None,
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let isg1 = container::signature(&[pos_sig], true);
+        let osg1 = container::signature(&[depth_sig], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        QUAD_HELPER_FOR_TESTS.with(|c| c.set(None));
+        out.dxil
+    };
+
+    // Default (unset) must be ON (`quad_helper_on() == true`) and match explicit `Some(true)`.
+    let default_on = translate_div_quad(None);
+    let explicit_on = translate_div_quad(Some(true));
+    let off = translate_div_quad(Some(false));
+    assert_eq!(default_on, explicit_on, "VICTORY_QUAD_HELPER must be enabled by default");
+    validate_dxil(&default_on, "divergent quad_read_guarded default=on");
+    validate_dxil(&off, "divergent quad_read_guarded quad_helper=off");
+    assert_ne!(off, default_on, "VICTORY_QUAD_HELPER=0 must disable pure-ALU quad branch widening");
+    #[cfg(windows)]
+    if let (Some(ir_off), Some(ir_on)) = (dump_dxil(&off), dump_dxil(&default_on)) {
+        assert!(ir_off.contains("dx.op.waveActiveBallot"), "off uses waveActiveBallot:\n{ir_off}");
+        assert!(
+            ir_on.contains("dx.op.waveAllTrue"),
+            "default Scheme 2 widens pure-ALU quad branch to wave-uniform waveAllTrue:\n{ir_on}"
+        );
+        assert!(
+            !ir_on.contains("dx.op.waveActiveBallot"),
+            "default Scheme 2 convergent arm needs zero waveActiveBallot:\n{ir_on}"
+        );
+        assert!(
+            !ir_on.contains("dx.op.isHelperLane"),
+            "Scheme 2 must NOT emit unsound isHelperLane inside divergent arm:\n{ir_on}"
+        );
+        assert!(
+            ir_on.contains("dx.op.quadReadLaneAt.i32"),
+            "Scheme 2 keeps convergent quadReadLaneAt:\n{ir_on}"
+        );
+    }
+}
