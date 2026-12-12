@@ -3234,8 +3234,12 @@ fn quad_helper_default_on_widens_pure_alu_quad_branch_and_can_disable() {
     if let (Some(ir_off), Some(ir_on)) = (dump_dxil(&off), dump_dxil(&default_on)) {
         assert!(ir_off.contains("dx.op.waveActiveBallot"), "off uses waveActiveBallot:\n{ir_off}");
         assert!(
-            ir_on.contains("dx.op.waveAllTrue"),
-            "default Scheme 2 widens pure-ALU quad branch to wave-uniform waveAllTrue:\n{ir_on}"
+            ir_on.contains("dx.op.quadOp.i32"),
+            "default Scheme 2 widens pure-ALU quad branch using SM 6.0+ quadOp (AcrossX/AcrossY):\n{ir_on}"
+        );
+        assert!(
+            !ir_on.contains("dx.op.waveAllTrue") && !ir_on.contains("dx.op.waveAnyTrue"),
+            "pixel host_wide must NOT use SM 6.6 waveAllTrue/waveAnyTrue (undefined on helper lanes):\n{ir_on}"
         );
         assert!(
             !ir_on.contains("dx.op.waveActiveBallot"),
@@ -3250,4 +3254,66 @@ fn quad_helper_default_on_widens_pure_alu_quad_branch_and_can_disable() {
             "Scheme 2 keeps convergent quadReadLaneAt:\n{ir_on}"
         );
     }
+}
+
+#[test]
+fn quad_helper_matches_bitmode_quad_swizzle_and_skips_non_quad_dpp() {
+    let build_ps = |words: &[u32]| {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 2,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 1 << 8,
+                db_shader_control: 0x0011,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        (p, st)
+    };
+    // 1) Bitmode quad-local ds_swizzle_b32 (offset = 0x041F: and=0x1F, or=0, xor=1 -> lane ^ 1).
+    let bitmode_quad_words: [u32; 11] = [
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0x7E02_0300, // v_mov_b32 v1, v0
+        0x7C08_00F0, // v_cmp_gt_f32_e32 vcc_lo, 0.5, v0
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        0xBF84_0002, // s_cbranch_execz +2
+        0xD8D4_041F, // ds_swizzle_b32 v1, v0 offset:0x041F (bitmode lane ^ 1)
+        0x0100_0000,
+        0x887E_0C7E, // s_or_b32 exec_lo, exec_lo, s12
+        0xF800_1881, // exp mrtz, v1, off, off, off done vm
+        0x0000_0001,
+        0xBF81_0000, // s_endpgm
+    ];
+    let (p_bm, st_bm) = build_ps(&bitmode_quad_words);
+    assert!(
+        !lower::pixel_quad_host_branches(&p_bm, &st_bm).is_empty(),
+        "bitmode quad-local ds_swizzle_b32 (0x041F) must be selected"
+    );
+
+    // 2) Non-quad DPP16 row shift (ctrl = 0x101 = row_shl:1) must NOT be selected.
+    let non_quad_dpp_words: [u32; 11] = [
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0x7E02_0300, // v_mov_b32 v1, v0
+        0x7C08_00F0, // v_cmp_gt_f32_e32 vcc_lo, 0.5, v0
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        0xBF84_0002, // s_cbranch_execz +2
+        0x7E02_02FA, // v_mov_b32_dpp v1, v0 (src0=0xFA = DPP16)
+        0xFF01_0100, // dpp_ctrl=0x101 (row_shl:1), row_mask=0xF, bank_mask=0xF
+        0x887E_0C7E, // s_or_b32 exec_lo, exec_lo, s12
+        0xF800_1881, // exp mrtz, v1, off, off, off done vm
+        0x0000_0001,
+        0xBF81_0000, // s_endpgm
+    ];
+    let (p_dpp, st_dpp) = build_ps(&non_quad_dpp_words);
+    assert!(
+        lower::pixel_quad_host_branches(&p_dpp, &st_dpp).is_empty(),
+        "non-quad DPP (row_shl:1, ctrl=0x101) must NOT be selected"
+    );
 }

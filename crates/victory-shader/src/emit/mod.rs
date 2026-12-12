@@ -192,9 +192,10 @@ pub fn helper_own() -> bool {
 
 /// Convergent pixel quad-swizzle widening (`VICTORY_QUAD_HELPER`, default on;
 /// set `VICTORY_QUAD_HELPER=0` to disable): widens pure-ALU pixel branches
-/// containing quad-local `ds_swizzle_b32`/DPP via `structure_wide_host` so all
+/// containing quad-local `ds_swizzle_b32` or quad-permute DPP via
+/// `structure_wide_host` + SM 6.0+ `QuadReadAcrossX`/`QuadReadAcrossY` so all
 /// 4 quad lanes (covered + helper + dithered-out) execute `QuadReadLaneAt` in
-/// convergent lockstep (zero inactive-lane UB) with exact RDNA2 `EXEC`
+/// quad-uniform lockstep (zero helper-lane wave-op UB) with exact RDNA2 `EXEC`
 /// predication. Fixes software `ddx`/`ddy` slope-bias stripes in `SV_Depth`
 /// local-light shadow-map pixel shaders.
 pub fn quad_helper_on() -> bool {

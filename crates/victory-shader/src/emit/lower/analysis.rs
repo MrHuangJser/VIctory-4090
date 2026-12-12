@@ -31,9 +31,10 @@ pub(super) fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<boo
     Some(all)
 }
 
-/// [`all_lane_blocks`]; in pixel shaders a `host_wide` branch is uniform across
-/// the entire host wave (and all 4 quad lanes), so both `st.wide` and
-/// `st.host_wide` branches keep every quad lane executing in lockstep.
+/// [`all_lane_blocks`]; in pixel shaders a `host_wide` branch is lowered with
+/// SM 6.0+ quad-uniform `QuadReadAcrossX`/`QuadReadAcrossY` reduction (which
+/// includes helper lanes by spec), so both `st.wide` and `st.host_wide`
+/// branches keep all 4 quad lanes executing in lockstep.
 pub(super) fn all_host_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
@@ -47,14 +48,18 @@ pub(super) fn all_host_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 
 /// For `VICTORY_QUAD_HELPER` (default on; set `=0` to disable): finds per-lane
 /// branch blocks in a pixel shader whose divergent region contains a quad-local
-/// `ds_swizzle_b32` (or quad DPP) inside a pure-ALU, non-loop, wave-any-known
-/// body (no texture/memory/export/barrier/LDS/discard side effects).
+/// `ds_swizzle_b32` (quad-permute or bitmode quad-local) or quad-permute DPP
+/// (`Dpp::Row { ctrl: 0..=0xFF, .. }`) inside a pure-ALU, non-loop,
+/// wave-any-known body (no texture/memory/export/barrier/LDS/discard side
+/// effects) that is itself reached in quad-uniform control flow (not nested
+/// inside an unwidened per-lane branch).
 ///
-/// Widening these branches via `structure::structure_wide_host` turns them into
-/// host-wave-uniform `dx.op.waveAllTrue` branches so all 4 lanes of every quad
-/// (covered + helper + dithered-out) execute `QuadReadLaneAt` in 100%
-/// convergent lockstep (zero inactive-lane UB) with exact RDNA2 `EXEC`
-/// predication.
+/// Widening these branches via `structure::structure_wide_host` lowers their
+/// branch condition in pixel shaders with SM 6.0+ `dx.op.quadOp.i32`
+/// (`QuadReadAcrossX` + `QuadReadAcrossY`), which by spec includes helper lanes
+/// (unlike SM 6.6 `waveAllTrue`/`waveAnyTrue`), keeping all 4 lanes of every
+/// quad (covered + helper + dithered-out) in convergent lockstep with exact
+/// RDNA2 `EXEC` predication.
 pub(in crate::emit) fn pixel_quad_host_branches(p: &Program, st: &Structured) -> HashSet<usize> {
     let mut out = HashSet::new();
     let Some(regions) = lane_regions(st) else {
@@ -67,10 +72,18 @@ pub(in crate::emit) fn pixel_quad_host_branches(p: &Program, st: &Structured) ->
     }
     let is_quad_swizzle = |inst: &crate::ir::Inst| -> bool {
         match &inst.fields {
-            crate::gfx10::Fields::Ds { offset1, .. } if inst.name() == "ds_swizzle_b32" => {
-                (*offset1 & 0x80) != 0
+            crate::gfx10::Fields::Ds { offset0, offset1, .. }
+                if inst.name() == "ds_swizzle_b32" =>
+            {
+                let offset = u32::from(*offset0) | (u32::from(*offset1) << 8);
+                offset & 0x8000 != 0
+                    || offset & 0x1C == 0x1C
+                        && offset & 0x380 == 0
+                        && (offset >> 10) & 0x1F < 4
             }
-            crate::gfx10::Fields::Valu(v) => v.dpp.is_some(),
+            crate::gfx10::Fields::Valu(v) => {
+                matches!(v.dpp, Some(crate::gfx10::Dpp::Row { ctrl: 0..=0xFF, .. }))
+            }
             _ => false,
         }
     };
@@ -101,7 +114,7 @@ pub(in crate::emit) fn pixel_quad_host_branches(p: &Program, st: &Structured) ->
             _ => false,
         }
     };
-    for (d, region) in regions {
+    for &(d, ref region) in &regions {
         if st.wave_any.get(d).copied().flatten().is_none() || region[d] {
             continue;
         }
@@ -127,6 +140,20 @@ pub(in crate::emit) fn pixel_quad_host_branches(p: &Program, st: &Structured) ->
         }
         if pure && saw_quad {
             out.insert(d);
+        }
+    }
+    // Prune any branch nested inside an unwidened per-lane branch so that every
+    // selected branch `d` is guaranteed to execute its quad-uniform condition
+    // (`QuadReadAcrossX` / `QuadReadAcrossY`) in quad-uniform control flow.
+    loop {
+        let prev = out.clone();
+        out.retain(|&d| {
+            regions
+                .iter()
+                .all(|(outer, reg)| prev.contains(outer) || !reg[d])
+        });
+        if out.len() == prev.len() {
+            break;
         }
     }
     out

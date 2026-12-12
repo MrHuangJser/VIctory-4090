@@ -6137,15 +6137,34 @@ impl<'a> Lower<'a> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
         if self.x.st.host_wide.contains(&b) {
+            let c = self.cur;
+            let mine = self.boolean(when, c)?;
+            self.s.flags |= flags::WAVE_OPS;
+            if self.s.pixel {
+                // In SM 6.6 pixel shaders (without SM 6.7 WaveOpsIncludeHelperLanes),
+                // waveAllTrue / waveAnyTrue exclude helper lanes and return undefined
+                // values on them. Reduce across the 2x2 quad with QuadReadAcrossX +
+                // QuadReadAcrossY (`dx.op.quadOp.i32`), which includes helper lanes by
+                // spec and produces a bit-identical quad-uniform branch condition on
+                // all 4 lanes.
+                let i32t = self.s.t.i32;
+                let mine_i32 = self.s.m.cast(c, Cast::ZExt, mine, i32t);
+                let op = if any { Bin::Or } else { Bin::And };
+                let across_x = self.s.m.i8(0);
+                let rx = self.s.op(c, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[mine_i32, across_x]);
+                let qx = self.s.m.bin(c, op, mine_i32, rx);
+                let across_y = self.s.m.i8(1);
+                let ry = self.s.op(c, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[qx, across_y]);
+                let qxy = self.s.m.bin(c, op, qx, ry);
+                let zero = self.s.m.i32(0);
+                return Ok(self.s.m.cmp(c, pred::NE, qxy, zero));
+            }
             // A loop's branch each host wave takes for itself: the host wave's own answer.
             // Its lanes then leave the loop together and are one wave behind it. A host wave
             // whose lanes are all done goes on while the other half of its console wave
             // still loops: the console would run the loop's code with those lanes off, which
             // changes nothing of theirs.
-            let c = self.cur;
-            let mine = self.boolean(when, c)?;
             let i1t = self.s.t.i1;
-            self.s.flags |= flags::WAVE_OPS;
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
             return Ok(self.s.op(c, name, Attr::NoUnwind, i1t, code, &[mine]));
         }
@@ -7000,15 +7019,9 @@ impl<'a> Lower<'a> {
     /// a garbage normal or mip, and the bloom spread the bright or NaN pixels over the screen
     /// (the sun's glare). Its own value makes that derivative 0.
     ///
-    /// In divergent control flow ([`quad_divergent_on`]), `r` (the quad read of `x`) where the
-    /// lane it reads runs this code on the host, else this lane's own `x`. A lane of the quad that
-    /// took the other way gives the host's leftover there: as a derivative's other half that was
-    /// a garbage normal or mip, and the bloom spread the bright or NaN pixels over the screen
-    /// (the sun's glare). Its own value makes that derivative 0.
-    ///
     /// Note: blocks inside a pixel `host_wide` branch (`all_host_lane_blocks`, e.g. widened by
-    /// `VICTORY_QUAD_HELPER=1` via `structure_wide_host`) execute all 4 quad lanes in convergent
-    /// lockstep and skip this guard entirely (zero UB, full helper-lane `ddx`/`ddy` support).
+    /// `VICTORY_QUAD_HELPER=1` via `structure_wide_host` + `QuadReadAcrossX`/`QuadReadAcrossY`)
+    /// execute all 4 quad lanes (covered + helper) in quad-uniform lockstep and skip this guard.
     fn quad_read_guarded(&mut self, x: V, r: V, lanes: [u8; 4]) -> V {
         if !self.s.pixel
             || analysis::all_host_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
