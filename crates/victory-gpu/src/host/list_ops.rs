@@ -812,6 +812,57 @@ impl HostList {
         }
     }
 
+    /// Like [`Self::transition`], except when `resource` is not yet tracked in
+    /// `self.states` and `implicit_before` is legal for it (e.g.
+    /// `UNORDERED_ACCESS` for an earlier bindless UAV write on this list):
+    /// records `first = legal(implicit_before)` for the list's prelude and
+    /// `last = legal(wanted)`, returning `Some((texture, first))` so the caller
+    /// emits the explicit in-list `implicit_before -> wanted` transition (which
+    /// invalidates NVIDIA TMU L1 texture caches for subsequent bindless SRV
+    /// reads instead of hoisting `wanted` into the prelude before the UAV write).
+    pub(crate) fn transition_from_implicit(
+        &self,
+        resource: crate::object::This,
+        implicit_before: u32,
+        wanted: u32,
+    ) -> Option<(&'static ID3D12Resource, u32)> {
+        let copy = crate::resource::host_copy(resource)?;
+        // SAFETY: as in `crate::resource::host_resource`; the list's states
+        // hold the copy from here on.
+        let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+        let wanted = legal_for(copy.flags(), wanted);
+        let wanted = if self.is_compute {
+            compute_legal_state(wanted)
+        } else {
+            wanted
+        };
+        let implicit_before = legal_for(copy.flags(), implicit_before);
+        let implicit_before = if self.is_compute {
+            compute_legal_state(implicit_before)
+        } else {
+            implicit_before
+        };
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((implicit_before, wanted, copy));
+                if implicit_before != wanted {
+                    self.changed_something();
+                    Some((texture, implicit_before))
+                } else {
+                    None
+                }
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                if before != wanted {
+                    self.changed_something();
+                }
+                (before != wanted).then_some((texture, before))
+            }
+        }
+    }
+
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's

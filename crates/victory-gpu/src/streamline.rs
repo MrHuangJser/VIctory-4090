@@ -2156,7 +2156,10 @@ fn bypass_dlss_pass(
 /// title's list is now). Whether it recorded anything.
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
-    let camera = up.camera;
+    // FidelityFX takes near/far in either order when depth is inverted (the title
+    // passes near=10000, far=0.15); Streamline's `sl::Constants` and projection
+    // matrix always require the nearer plane as `cameraNear`.
+    let camera = up.camera.planes_in_order();
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");

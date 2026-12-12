@@ -2902,3 +2902,105 @@ fn bench_copy_texture_region_plan_and_bridge() {
         bridge_rec.as_nanos() as f64 / CHAINS as f64 / 1000.0,
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn coalesce_release_global_barriers_keeps_no_access_and_closes_cleanly_on_d3d12() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+
+    const NO_ACCESS: u32 = 0x8000_0000;
+
+    // 1. Narrow UAV release barrier stays `(CS, NONE, UAV, NO_ACCESS)`.
+    let mut g_narrow = Vec::new();
+    coalesce_global_barrier(&mut g_narrow, 0x80, 0, 0x10, NO_ACCESS, true);
+    assert_eq!(g_narrow.len(), 1);
+    assert_eq!(g_narrow[0].SyncBefore.0 as u32, 0x80);
+    assert_eq!(g_narrow[0].SyncAfter.0 as u32, 0);
+    assert_eq!(g_narrow[0].AccessBefore.0 as u32, 0x10);
+    assert_eq!(g_narrow[0].AccessAfter.0 as u32, NO_ACCESS);
+
+    // 2. Release barrier whose `AccessBefore` degrades to `COMMON (0)` (e.g.
+    //    `exact_acc=false`, layout-specific texture access like `RTV (0x8)`, or
+    //    merging `UAV (0x10)` + `COPY_DEST (0x400)` on `SYNC_CS`) MUST promote
+    //    `after` to `(SYNC_ALL, COMMON)` because D3D12 rejects `AccessBefore=COMMON`
+    //    with `AccessAfter=NO_ACCESS` on global barriers (`Close() -> E_INVALIDARG`).
+    assert_eq!(sanitize_barrier_sync_access(0x80, 0, 0, NO_ACCESS, false), (0x80, 1, 0, 0));
+    assert_eq!(sanitize_barrier_sync_access(0x40, 0, 0x8, NO_ACCESS, false), (0x40, 1, 0, 0));
+
+    let mut g_merged = Vec::new();
+    coalesce_global_barrier(&mut g_merged, 0x80, 0, 0x10, NO_ACCESS, true);
+    coalesce_global_barrier(&mut g_merged, 0x80, 0, 0, NO_ACCESS, true);
+    // The second barrier already promoted to `(0x80, 1, 0, 0)`; also test
+    // incompatible same-sync merge `(0x80, 0, 0x10, NO_ACCESS)` + `(0x80, 0, 0x4000, NO_ACCESS)`
+    // and `exact_acc = false` release barrier.
+    let mut g_incompat = Vec::new();
+    coalesce_global_barrier(&mut g_incompat, 0x280, 0, 0x10, NO_ACCESS, true);
+    coalesce_global_barrier(&mut g_incompat, 0x280, 0, 0x400, NO_ACCESS, true);
+    let mut g_no_acc = Vec::new();
+    coalesce_global_barrier(&mut g_no_acc, 0x80, 0, 0x10, NO_ACCESS, false);
+    assert_eq!(g_no_acc[0].SyncAfter.0 as u32, 1);
+    assert_eq!(g_no_acc[0].AccessAfter.0 as u32, 0);
+
+    // Also verify buffer barrier widen promotes to `(sb, 1, 0, 0)` when `AccessBefore` widens to `COMMON`.
+    assert_eq!(
+        merge_or_widen_buffer_barrier_bits((0x80, 0, 0x10, NO_ACCESS), (0x200, 0, 0x400, NO_ACCESS), false),
+        (0x280, 1, 0, 0)
+    );
+
+    // Verify all emitted global barrier sets directly against live D3D12 + Debug Layer.
+    let mut dbg: Option<ID3D12Debug> = None;
+    // SAFETY: optional debug layer query.
+    if unsafe { D3D12GetDebugInterface(&mut dbg) }.is_ok()
+        && let Some(l) = &dbg
+    {
+        // SAFETY: enables D3D12 Debug Layer before device creation.
+        unsafe { l.EnableDebugLayer() };
+    }
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: standard D3D12 device creation.
+    if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+        return;
+    }
+    let device = device.unwrap();
+    let info_q: Option<ID3D12InfoQueue> = device.cast().ok();
+    for (name, globals) in [
+        ("narrow_uav_release", &g_narrow),
+        ("merged_common_release", &g_merged),
+        ("incompat_merge_release", &g_incompat),
+        ("no_exact_acc_release", &g_no_acc),
+    ] {
+        // SAFETY: valid allocator and command list creation on live device.
+        let alloc: ID3D12CommandAllocator = unsafe {
+            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        }
+        .expect("CreateCommandAllocator");
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+        }
+        .expect("CreateCommandList");
+        let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+            return;
+        };
+        if let Some(q) = &info_q {
+            // SAFETY: clears prior messages before testing this group.
+            unsafe { q.ClearStoredMessages() };
+        }
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: globals.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr() },
+        };
+        // SAFETY: open command list and valid global barrier group.
+        let res = unsafe {
+            list7.Barrier(&[group]);
+            list.Close()
+        };
+        let n_msgs = info_q.as_ref().map_or(0, |q| unsafe { q.GetNumStoredMessages() });
+        assert!(
+            res.is_ok() && n_msgs == 0,
+            "{name} failed D3D12 validation: res={res:?}, debug_messages={n_msgs}, barriers={globals:?}"
+        );
+    }
+}
