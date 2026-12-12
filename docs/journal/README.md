@@ -8,6 +8,7 @@
 
 - **车灯条纹**：[J113 最近证据](graphics/2026-12-12-headlights.md#j113)。C1 已移除；C2 对路牌场景有改善，后续四像素归约尚无同场开关对照。
 - **长时间冻结**：[J112 锁顺序、驻留与看门狗](stability/2026-12-12-freeze.md#j112)。
+- **长玩 `Close()` 0x80070057**：[2026-12-13 跨格式 `CopyTextureRegion` 与 `placed_twins` 中转防护](stability/2026-12-13-close-copy-invalidarg.md)。
 - **文档维护**：[本次清理、迁移和验证](engineering/2026-12-12-docs.md)；[新增记录规则](../../AGENTS.md#journal-rules)。
 
 ## 稳定性与故障
@@ -18,9 +19,11 @@
 - [J011–J016 · 异步崩溃：提交时序与 DRED](stability/async-dred.md)
 - [J068–J073 · 关闭列表、界面、回读与页保护](stability/2026-12-08-runtime.md)
 - [J110–J112 · 长时间冻结、显存与 D16 误判](stability/2026-12-12-freeze.md)
+- [12-13 · 长玩 `Close()` 0x80070057：跨格式 `CopyTextureRegion` 与 `placed_twins` 中转防护](stability/2026-12-13-close-copy-invalidarg.md)
 
 ## 画面与着色器
 
+- [12-12 · 日照投影与人物闪黑（已修正缓冲归属，画面关联未证实）](graphics/2026-12-12-daylight-flicker.md)
 - [J022–J028 · 室外闪烁、人物画质与启动器](graphics/early-visuals.md)
 - [J049–J055 · 室内闪光、光追状态与地板回归](graphics/2026-12-06-interiors.md)
 - [J113 · 车灯条纹：C1 撤回与 C2 证据](graphics/2026-12-12-headlights.md)

@@ -14,6 +14,7 @@ pub(crate) const OP_RB: u8 = 5;
 pub(crate) const OP_CLEAR_RTV: u8 = 6;
 pub(crate) const OP_CLEAR_DSV: u8 = 7;
 pub(crate) const OP_CLEAR_UAV: u8 = 8;
+pub(crate) const OP_COPY_TWIN_TEX: u8 = 9;
 
 /// Lock-free 16-entry ring buffer of the most recent D3D12 commands recorded
 /// into a [`HostList`]. Zero heap allocations and ~1 ns (`Relaxed` atomics) on
@@ -80,6 +81,7 @@ impl OpRing {
                 OP_CLEAR_RTV => "ClearRTV",
                 OP_CLEAR_DSV => "ClearDSV",
                 OP_CLEAR_UAV => "ClearUAV",
+                OP_COPY_TWIN_TEX => "CopyTwinTex",
                 _ => "Op",
             };
             use std::fmt::Write;
@@ -2231,10 +2233,7 @@ impl HostList {
         if deferred.refreshed_last.remove(&ptr).is_some() {
             self.bump_refresh_gen();
         }
-        let key = (ptr, address, len);
-        if deferred.gpu_written.insert(key) || !declare_once() {
-            deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
-        }
+        deferred.declare_write(shadow, address, len, false);
     }
 
     /// Shaders of the list write `[address, address + len)` into a write-combined
@@ -2260,10 +2259,7 @@ impl HostList {
         if deferred.refreshed_last.remove(&ptr).is_some() {
             self.bump_refresh_gen();
         }
-        let key = (ptr, address, len);
-        if deferred.gpu_written.insert(key) || !declare_once() {
-            deferred.copies.push(Step::GpuWriteResident(shadow.clone(), address, len));
-        }
+        deferred.declare_write(shadow, address, len, true);
     }
 
     /// A batched clamp was recorded: what shaders are declared to write

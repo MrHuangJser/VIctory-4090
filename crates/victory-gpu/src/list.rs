@@ -1911,13 +1911,87 @@ const COPY_KIND_FOOTPRINT: u32 = 1;
 #[cfg(windows)]
 #[inline]
 fn is_bc_format(fmt: i32) -> bool {
-    matches!(fmt, 70..=78 | 80..=84 | 94..=99)
+    matches!(fmt, 70..=84 | 94..=99)
 }
 
-/// Validates that two host `ID3D12Resource` descriptions are dimensionally
-/// compatible for `ID3D12GraphicsCommandList::CopyResource`. Under `held_only()`,
-/// a placed texture whose host copy still has `base > 0` (fewer mip levels and
-/// smaller `Width`/`Height`) would otherwise poison `Close()` with `E_INVALIDARG`.
+/// Maps a `_TYPELESS` `DXGI_FORMAT` to a concrete copyable format in the same
+/// typeless family (D3D12 `D3D12_PLACED_SUBRESOURCE_FOOTPRINT` requires a typed
+/// format). Concrete formats are returned unchanged.
+#[cfg(windows)]
+#[inline]
+fn concrete_copy_format(fmt: u32) -> u32 {
+    match fmt {
+        1 => 2,   // R32G32B32A32_TYPELESS -> FLOAT
+        5 => 6,   // R32G32B32_TYPELESS -> FLOAT
+        9 => 10,  // R16G16B16A16_TYPELESS -> FLOAT
+        15 => 16, // R32G32_TYPELESS -> FLOAT
+        23 => 24, // R10G10B10A2_TYPELESS -> UNORM
+        27 => 28, // R8G8B8A8_TYPELESS -> UNORM
+        33 => 34, // R16G16_TYPELESS -> FLOAT
+        39 => 41, // R32_TYPELESS -> R32_FLOAT (40 is D32_FLOAT)
+        48 => 49, // R8G8_TYPELESS -> UNORM
+        53 => 54, // R16_TYPELESS -> FLOAT
+        60 => 61, // R8_TYPELESS -> UNORM
+        70 => 71, // BC1_TYPELESS -> BC1_UNORM
+        73 => 74, // BC2_TYPELESS -> BC2_UNORM
+        76 => 77, // BC3_TYPELESS -> BC3_UNORM
+        79 => 80, // BC4_TYPELESS -> BC4_UNORM
+        82 => 83, // BC5_TYPELESS -> BC5_UNORM
+        90 => 87, // B8G8R8A8_TYPELESS -> B8G8R8A8_UNORM
+        92 => 88, // B8G8R8X8_TYPELESS -> B8G8R8X8_UNORM
+        94 => 95, // BC6H_TYPELESS -> BC6H_UF16
+        97 => 98, // BC7_TYPELESS -> BC7_UNORM
+        f => f,
+    }
+}
+
+/// Returns whether two host `DXGI_FORMAT` values belong to the same typeless
+/// family and can be copied directly by D3D12 `CopyResource` / `CopyTextureRegion`.
+#[cfg(windows)]
+#[inline]
+fn copy_formats_same_family(a: i32, b: i32) -> bool {
+    a > 0 && b > 0 && crate::resource::family(a as u32) == crate::resource::family(b as u32)
+}
+
+/// Returns whether two cross-family host `DXGI_FORMAT` values are single-plane
+/// non-depth-stencil formats with identical `(element_bytes, block_side)` (e.g.
+/// `BC3_UNORM` <-> `BC7_UNORM` or `R32_UINT` <-> `R9G9B9E5`), so raw texel/block
+/// bytes can be legally bridged through a `DEFAULT`-heap scratch buffer.
+#[cfg(windows)]
+#[inline]
+fn copy_formats_bridgeable(a: i32, b: i32) -> bool {
+    if a <= 0 || b <= 0 {
+        return false;
+    }
+    let (au, bu) = (a as u32, b as u32);
+    let is_ds = |f: u32| matches!(f, 19..=22 | 40 | 44..=47 | 55);
+    if is_ds(au) || is_ds(bu) {
+        return false;
+    }
+    matches!(
+        (crate::resource::element(au), crate::resource::element(bu)),
+        (Some(ea), Some(eb)) if ea == eb
+    )
+}
+
+/// How to execute a validated `CopyTextureRegion` on D3D12.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyTexPlan {
+    /// Same typeless format family (or compatible buffer footprint): direct `CopyTextureRegion`.
+    Direct,
+    /// Cross-family texture-to-texture with identical `(element_bytes, block_side)` (e.g.
+    /// BC3 <-> BC7): bridge through a pooled `DEFAULT`-heap scratch buffer (`HostList::between`).
+    BridgeThroughBuffer,
+    /// Out-of-bounds subresource/box, unaligned BC rect, MSAA, or incompatible format: skip.
+    Invalid,
+}
+
+/// Validates that two host `ID3D12Resource` descriptions are dimensionally and
+/// format-family compatible for `ID3D12GraphicsCommandList::CopyResource`.
+/// Under `held_only()`, a placed texture whose host copy still has `base > 0`
+/// (fewer mip levels and smaller `Width`/`Height`), or a cross-family resource
+/// pair, would otherwise poison `Close()` with `E_INVALIDARG`.
 #[cfg(windows)]
 fn copy_resource_compatible(
     to: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
@@ -1930,14 +2004,16 @@ fn copy_resource_compatible(
         && to.MipLevels == from.MipLevels
         && to.SampleDesc.Count == from.SampleDesc.Count
         && to.SampleDesc.Quality == from.SampleDesc.Quality
+        && copy_formats_same_family(to.Format.0, from.Format.0)
 }
 
-/// Validates subresource indices, mip extents, box bounds, and 4-texel BC
-/// alignment for `ID3D12GraphicsCommandList::CopyTextureRegion` so an out-of-bounds
-/// or partial-mip copy can never poison `Close()` with `E_INVALIDARG`.
+/// Plans and validates subresource indices, mip extents, box bounds, 4-texel BC
+/// alignment (both left/top AND right/bottom), MSAA, footprint alignment, and
+/// format-family compatibility for `ID3D12GraphicsCommandList::CopyTextureRegion`
+/// so an invalid or cross-family copy can never poison `Close()` with `E_INVALIDARG`.
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
-fn copy_texture_region_valid(
+fn plan_copy_texture_region(
     dst_desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
     dst_kind: u32,
     dst_sub: u32,
@@ -1947,11 +2023,17 @@ fn copy_texture_region_valid(
     src_desc: Option<&windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>,
     src_kind: u32,
     src_sub: u32,
+    src_footprint: Option<&crate::resource::PlacedFootprint>,
     src_box: Option<windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
-) -> bool {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+) -> CopyTexPlan {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    };
     if dst_kind == COPY_KIND_FOOTPRINT {
-        return true;
+        return CopyTexPlan::Direct;
+    }
+    if dst_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || dst_desc.SampleDesc.Count > 1 {
+        return CopyTexPlan::Invalid;
     }
     let dst_mips = u32::from(dst_desc.MipLevels).max(1);
     let dst_is_3d = dst_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
@@ -1963,7 +2045,7 @@ fn copy_texture_region_valid(
     let dst_level = dst_sub % dst_mips;
     let dst_layer = dst_sub / dst_mips;
     if dst_layer >= dst_slices {
-        return false;
+        return CopyTexPlan::Invalid;
     }
     let dst_w = ((dst_desc.Width as u32).checked_shr(dst_level).unwrap_or(1)).max(1);
     let dst_h = (dst_desc.Height.checked_shr(dst_level).unwrap_or(1)).max(1);
@@ -1974,19 +2056,19 @@ fn copy_texture_region_valid(
     };
     let dst_bc = is_bc_format(dst_desc.Format.0);
     if dst_bc && ((x & 3) != 0 || (y & 3) != 0) {
-        return false;
+        return CopyTexPlan::Invalid;
     }
     let dst_w_eff = if dst_bc { (dst_w + 3) & !3 } else { dst_w };
     let dst_h_eff = if dst_bc { (dst_h + 3) & !3 } else { dst_h };
     if x >= dst_w_eff || y >= dst_h_eff || z >= dst_d {
-        return false;
+        return CopyTexPlan::Invalid;
     }
     if let Some(b) = src_box {
         if b.left >= b.right || b.top >= b.bottom || b.front >= b.back {
-            return false;
+            return CopyTexPlan::Invalid;
         }
-        if dst_bc && ((b.left & 3) != 0 || (b.top & 3) != 0) {
-            return false;
+        if dst_bc && ((b.left & 3) != 0 || (b.top & 3) != 0 || (b.right & 3) != 0 || (b.bottom & 3) != 0) {
+            return CopyTexPlan::Invalid;
         }
         let bw = b.right - b.left;
         let bh = b.bottom - b.top;
@@ -1995,12 +2077,51 @@ fn copy_texture_region_valid(
             || y.saturating_add(bh) > dst_h_eff
             || z.saturating_add(bd) > dst_d
         {
-            return false;
+            return CopyTexPlan::Invalid;
         }
     }
-    if src_kind != COPY_KIND_FOOTPRINT
-        && let Some(sd) = src_desc
-    {
+    if src_kind == COPY_KIND_FOOTPRINT {
+        if let Some(fp) = src_footprint {
+            if (fp.offset & 511) != 0
+                || (fp.row_pitch & 255) != 0
+                || fp.width == 0
+                || fp.height == 0
+                || fp.depth == 0
+            {
+                return CopyTexPlan::Invalid;
+            }
+            if dst_bc && ((fp.width & 3) != 0 || (fp.height & 3) != 0) {
+                return CopyTexPlan::Invalid;
+            }
+            let Some((elem, block)) = crate::resource::element(fp.format) else {
+                return CopyTexPlan::Invalid;
+            };
+            let min_row = u64::from(fp.width).div_ceil(block) * elem;
+            if u64::from(fp.row_pitch) < min_row {
+                return CopyTexPlan::Invalid;
+            }
+            if !copy_formats_same_family(dst_desc.Format.0, fp.format as i32)
+                && !copy_formats_bridgeable(dst_desc.Format.0, fp.format as i32)
+            {
+                return CopyTexPlan::Invalid;
+            }
+            if let Some(b) = src_box {
+                if b.right > fp.width || b.bottom > fp.height || b.back > fp.depth {
+                    return CopyTexPlan::Invalid;
+                }
+            } else if x.saturating_add(fp.width) > dst_w_eff
+                || y.saturating_add(fp.height) > dst_h_eff
+                || z.saturating_add(fp.depth) > dst_d
+            {
+                return CopyTexPlan::Invalid;
+            }
+        }
+        return CopyTexPlan::Direct;
+    }
+    if let Some(sd) = src_desc {
+        if sd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || sd.SampleDesc.Count > 1 {
+            return CopyTexPlan::Invalid;
+        }
         let src_mips = u32::from(sd.MipLevels).max(1);
         let src_is_3d = sd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         let src_slices = if src_is_3d {
@@ -2011,7 +2132,7 @@ fn copy_texture_region_valid(
         let src_level = src_sub % src_mips;
         let src_layer = src_sub / src_mips;
         if src_layer >= src_slices {
-            return false;
+            return CopyTexPlan::Invalid;
         }
         let src_w = ((sd.Width as u32).checked_shr(src_level).unwrap_or(1)).max(1);
         let src_h = (sd.Height.checked_shr(src_level).unwrap_or(1)).max(1);
@@ -2024,18 +2145,201 @@ fn copy_texture_region_valid(
         let src_w_eff = if src_bc { (src_w + 3) & !3 } else { src_w };
         let src_h_eff = if src_bc { (src_h + 3) & !3 } else { src_h };
         if let Some(b) = src_box {
-            if src_bc && ((b.left & 3) != 0 || (b.top & 3) != 0) {
-                return false;
+            if src_bc && ((b.left & 3) != 0 || (b.top & 3) != 0 || (b.right & 3) != 0 || (b.bottom & 3) != 0) {
+                return CopyTexPlan::Invalid;
             }
             if b.right > src_w_eff || b.bottom > src_h_eff || b.back > src_d {
-                return false;
+                return CopyTexPlan::Invalid;
             }
         } else if x.saturating_add(src_w) > dst_w_eff
             || y.saturating_add(src_h) > dst_h_eff
             || z.saturating_add(src_d) > dst_d
         {
-            return false;
+            return CopyTexPlan::Invalid;
         }
+        if copy_formats_same_family(dst_desc.Format.0, sd.Format.0) {
+            return CopyTexPlan::Direct;
+        }
+        if copy_formats_bridgeable(dst_desc.Format.0, sd.Format.0) {
+            return CopyTexPlan::BridgeThroughBuffer;
+        }
+        return CopyTexPlan::Invalid;
+    }
+    CopyTexPlan::Direct
+}
+
+/// Validates subresource indices, mip extents, box bounds, and 4-texel BC
+/// alignment for `ID3D12GraphicsCommandList::CopyTextureRegion`.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments, dead_code)]
+fn copy_texture_region_valid(
+    dst_desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    dst_kind: u32,
+    dst_sub: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    src_desc: Option<&windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>,
+    src_kind: u32,
+    src_sub: u32,
+    src_box: Option<windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+) -> bool {
+    plan_copy_texture_region(
+        dst_desc, dst_kind, dst_sub, x, y, z, src_desc, src_kind, src_sub, None, src_box,
+    ) != CopyTexPlan::Invalid
+}
+
+/// Bridges a cross-family same-block-size texture-to-texture `CopyTextureRegion`
+/// (e.g. `BC3_UNORM` -> `BC7_UNORM` placed makeup/decal twins, or `R32_UINT` ->
+/// `R9G9B9E5`) through a pooled `DEFAULT`-heap scratch buffer (`HostList::between`)
+/// so raw bytes are copied losslessly without violating D3D12's same-family rule.
+/// Returns `true` if the bridged copy was recorded.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn copy_texture_region_via_between(
+    list: &crate::host::HostList,
+    dst_res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    dst_desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    dst_sub: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    src_res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    src_desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    src_sub: u32,
+    host_box: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let Some((elem, block)) = crate::resource::element(src_desc.Format.0 as u32) else {
+        return false;
+    };
+    let src_mips = u32::from(src_desc.MipLevels).max(1);
+    let src_is_3d = src_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let src_level = src_sub % src_mips;
+    let src_w = ((src_desc.Width as u32).checked_shr(src_level).unwrap_or(1)).max(1);
+    let src_h = (src_desc.Height.checked_shr(src_level).unwrap_or(1)).max(1);
+    let src_d = if src_is_3d {
+        (u32::from(src_desc.DepthOrArraySize).checked_shr(src_level).unwrap_or(1)).max(1)
+    } else {
+        1u32
+    };
+    let (copy_w, copy_h, copy_d) = match host_box {
+        Some(ptr) => {
+            // SAFETY: caller validated `host_box` is a valid non-null `D3D12_BOX`.
+            let b = unsafe { *ptr };
+            (b.right - b.left, b.bottom - b.top, b.back - b.front)
+        }
+        None => (src_w, src_h, src_d),
+    };
+    let w_aligned = u64::from(copy_w).next_multiple_of(block);
+    let h_aligned = u64::from(copy_h).next_multiple_of(block);
+    let row_bytes = (w_aligned / block) * elem;
+    let row_pitch = row_bytes.next_multiple_of(256);
+    let rows = (h_aligned / block).max(1);
+    let total_bytes = row_pitch
+        .saturating_mul(rows)
+        .saturating_mul(u64::from(copy_d.max(1)))
+        .max(512);
+    let Ok(width_u32) = u32::try_from(w_aligned) else { return false };
+    let Ok(height_u32) = u32::try_from(h_aligned) else { return false };
+    let Ok(pitch_u32) = u32::try_from(row_pitch) else { return false };
+    let Some(between) = list.between(host, total_bytes) else {
+        return false;
+    };
+    let src_fmt = DXGI_FORMAT(concrete_copy_format(src_desc.Format.0 as u32) as i32);
+    let dst_fmt = DXGI_FORMAT(concrete_copy_format(dst_desc.Format.0 as u32) as i32);
+    let fp_loc = |fmt: DXGI_FORMAT| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: borrowed pointer kept alive by `list.deferred().between_uavs`.
+        pResource: unsafe { std::mem::transmute_copy(&between) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: fmt,
+                    Width: width_u32,
+                    Height: height_u32,
+                    Depth: copy_d,
+                    RowPitch: pitch_u32,
+                },
+            },
+        },
+    };
+    let sub_loc = |res: &ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: borrowed live texture resource pointer.
+        pResource: unsafe { std::mem::transmute_copy(res) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+    };
+    let to_buf = fp_loc(src_fmt);
+    let from_buf = fp_loc(dst_fmt);
+    let src_loc = sub_loc(src_res, src_sub);
+    let dst_loc = sub_loc(dst_res, dst_sub);
+    let same_res = windows::core::Interface::as_raw(src_res) == windows::core::Interface::as_raw(dst_res);
+    // SAFETY: `between` starts in `COMMON` (`uav_pool::take_uav`) and is left in
+    // `COPY_SOURCE` so `HostList::between_common` returns it to `COMMON` at `Close()`.
+    // When `src_res` and `dst_res` are the same `ID3D12Resource` (different subresources),
+    // temporarily transition it `COPY_DEST -> COPY_SOURCE` for the read and back to
+    // `COPY_DEST` for the write so `list.states` stays exact.
+    unsafe {
+        if same_res {
+            crate::barstat::rb(
+                &list.list,
+                &[
+                    crate::host::transition(
+                        src_res,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
+                    crate::host::transition(
+                        &between,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ),
+                ],
+            );
+        } else {
+            crate::barstat::rb(
+                &list.list,
+                &[crate::host::transition(
+                    &between,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )],
+            );
+        }
+        list.list.CopyTextureRegion(&to_buf, 0, 0, 0, &src_loc, host_box);
+        if same_res {
+            crate::barstat::rb(
+                &list.list,
+                &[
+                    crate::host::transition(
+                        dst_res,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ),
+                    crate::host::transition(
+                        &between,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
+                ],
+            );
+        } else {
+            crate::barstat::rb(
+                &list.list,
+                &[crate::host::transition(
+                    &between,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )],
+            );
+        }
+        list.list.CopyTextureRegion(&dst_loc, x, y, z, &from_buf, None);
     }
     true
 }
@@ -2342,6 +2646,7 @@ extern "system" fn copy_texture_region(
             };
             from.resource = buffer.as_raw().cast_const().cast();
             from.footprint.offset = offset;
+            from.footprint.format = concrete_copy_format(crate::resource::pc_format(from.footprint.format));
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
@@ -2441,7 +2746,8 @@ extern "system" fn copy_texture_region(
                 host_box.map(|b| *b),
             )
         };
-        if !copy_texture_region_valid(
+        let src_fp = (src.kind == FOOTPRINT).then_some(&from.footprint);
+        let mut plan = plan_copy_texture_region(
             &to_desc,
             dst.kind,
             dst.footprint.offset as u32,
@@ -2451,11 +2757,24 @@ extern "system" fn copy_texture_region(
             src_desc.as_ref(),
             src.kind,
             src.footprint.offset as u32,
+            src_fp,
             box_val,
-        ) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
+        );
+        // Same host `ID3D12Resource` with different subresources (e.g. in-place mip
+        // shift): route through `between` so whole-resource state tracking never leaves
+        // `src_sub` in `COPY_DEST` during the read.
+        if plan == CopyTexPlan::Direct
+            && src_texture.is_some_and(|t| t.as_raw() == to.as_raw())
+            && copy_formats_bridgeable(to_desc.Format.0, to_desc.Format.0)
+        {
+            plan = CopyTexPlan::BridgeThroughBuffer;
+        }
+        if plan == CopyTexPlan::Invalid {
+            static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 16 || n.is_multiple_of(1024) {
                 tracing::warn!(
+                    skipped = n + 1,
                     ?dst.resource,
                     ?src.resource,
                     dst_w = to_desc.Width,
@@ -2467,12 +2786,22 @@ extern "system" fn copy_texture_region(
                     y,
                     z,
                     src_kind = src.kind,
+                    src_fmt = src_desc.map_or(from.footprint.format as i32, |d| d.Format.0),
                     src_sub = src.footprint.offset as u32,
                     box_val = ?box_val,
-                    "CopyTextureRegion skipped: out-of-bounds subresource/box or unaligned BC rect (would poison Close() with E_INVALIDARG)"
+                    "CopyTextureRegion skipped: out-of-bounds subresource/box, unaligned BC rect, or incompatible format (would poison Close() with E_INVALIDARG)"
                 );
-            });
+            }
             return;
+        }
+        // If uploading from a buffer whose footprint format has the same block
+        // size as `to_desc` but a different typeless family (e.g. BC3 -> BC7),
+        // reinterpret the buffer footprint in `to_desc`'s concrete format.
+        let mut main_from = from;
+        if src.kind == FOOTPRINT
+            && !copy_formats_same_family(to_desc.Format.0, main_from.footprint.format as i32)
+        {
+            main_from.footprint.format = concrete_copy_format(to_desc.Format.0 as u32);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -2503,18 +2832,40 @@ extern "system" fn copy_texture_region(
             dst.resource as u64,
             (dst.footprint.offset << 32) | (src.footprint.offset & 0xffff_ffff),
         );
-        // SAFETY: an open list; both locations in the host's layout, naming
-        // live resources; the box is the title's (same layout).
-        unsafe {
-            list.list.CopyTextureRegion(
-                (&raw const to_location).cast(),
-                x,
-                y,
-                z,
-                (&raw const from).cast(),
-                host_box,
-            )
-        };
+        match plan {
+            CopyTexPlan::Direct => {
+                // SAFETY: an open list; both locations validated in the host's layout,
+                // naming live resources in the same typeless format family.
+                unsafe {
+                    list.list.CopyTextureRegion(
+                        (&raw const to_location).cast(),
+                        x,
+                        y,
+                        z,
+                        (&raw const main_from).cast(),
+                        host_box,
+                    )
+                };
+            }
+            CopyTexPlan::BridgeThroughBuffer => {
+                if let (Some(stex), Some(sdesc)) = (src_texture, src_desc.as_ref()) {
+                    let _ = copy_texture_region_via_between(
+                        list,
+                        to,
+                        &to_desc,
+                        dst.footprint.offset as u32,
+                        x,
+                        y,
+                        z,
+                        stex,
+                        sdesc,
+                        src.footprint.offset as u32,
+                        host_box,
+                    );
+                }
+            }
+            CopyTexPlan::Invalid => unreachable!(),
+        }
         // Views placed over the destination before this copy have resources
         // of their own (`crate::resource::placed_twins`): they get the copy too.
         let dst_levels = crate::resource::texture_memory(dst.resource).map_or(1, |(_, d)| {
@@ -2534,9 +2885,6 @@ extern "system" fn copy_texture_region(
                 crate::resource::want_level(twin, 0);
             }
             let Some(other) = crate::resource::host_resource(twin) else { continue };
-            // Validate subresource index and destination coordinates against
-            // `other.GetDesc()` so an out-of-bounds twin copy can never poison
-            // `ID3D12GraphicsCommandList::Close()` with `E_INVALIDARG`.
             // SAFETY: `other` is a live `ID3D12Resource`.
             let tdesc = unsafe { other.GetDesc() };
             let twin_mips = u32::from(tdesc.MipLevels).max(1).min(twin_levels.max(1));
@@ -2550,46 +2898,98 @@ extern "system" fn copy_texture_region(
             if level >= twin_mips || layer >= twin_slices {
                 continue;
             }
-            let mip_w = ((tdesc.Width as u32).checked_shr(level).unwrap_or(1)).max(1);
-            let mip_h = (tdesc.Height.checked_shr(level).unwrap_or(1)).max(1);
-            let mip_d = if is_3d {
-                (u32::from(tdesc.DepthOrArraySize).checked_shr(level).unwrap_or(1)).max(1)
-            } else {
-                1u32
-            };
-            if x >= mip_w || y >= mip_h || z >= mip_d {
-                continue;
-            }
-            if let Some(b_ptr) = host_box {
-                // SAFETY: `host_box` is a valid non-null `D3D12_BOX` pointer from `source_box`.
-                let b = unsafe { *b_ptr };
-                let bw = b.right.saturating_sub(b.left);
-                let bh = b.bottom.saturating_sub(b.top);
-                let bd = b.back.saturating_sub(b.front);
-                if x.saturating_add(bw) > mip_w
-                    || y.saturating_add(bh) > mip_h
-                    || z.saturating_add(bd) > mip_d
-                {
+            let twin_sub = level + layer * twin_mips;
+            let mut twin_plan = plan_copy_texture_region(
+                &tdesc,
+                dst.kind,
+                twin_sub,
+                x,
+                y,
+                z,
+                src_desc.as_ref(),
+                src.kind,
+                src.footprint.offset as u32,
+                src_fp,
+                box_val,
+            );
+            if twin_plan == CopyTexPlan::Direct
+                && src_texture.is_some_and(|t| t.as_raw() == other.as_raw())
+            {
+                if src.footprint.offset as u32 == twin_sub {
                     continue;
                 }
+                if copy_formats_bridgeable(tdesc.Format.0, tdesc.Format.0) {
+                    twin_plan = CopyTexPlan::BridgeThroughBuffer;
+                }
+            }
+            if twin_plan == CopyTexPlan::Invalid {
+                static TWIN_SKIPPED: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let n = TWIN_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 16 || n.is_multiple_of(1024) {
+                    tracing::warn!(
+                        skipped = n + 1,
+                        ?twin,
+                        twin_fmt = tdesc.Format.0,
+                        twin_sub,
+                        src_kind = src.kind,
+                        src_fmt = src_desc.map_or(from.footprint.format as i32, |d| d.Format.0),
+                        src_sub = src.footprint.offset as u32,
+                        "placed_twins CopyTextureRegion skipped: incompatible layout/format (would poison Close() with E_INVALIDARG)"
+                    );
+                }
+                continue;
             }
             crate::texture::host_written(twin);
             crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
-            let mut location = dst;
-            location.resource = other.as_raw().cast_const().cast();
-            location.footprint.offset = u64::from(level + layer * twin_mips);
-            // SAFETY: validated subresource index and destination bounds against `other.GetDesc()`.
-            unsafe {
-                list.list.CopyTextureRegion(
-                    (&raw const location).cast(),
-                    x,
-                    y,
-                    z,
-                    (&raw const from).cast(),
-                    host_box,
-                )
-            };
+            list.record_op(
+                crate::host::list_ops::OP_COPY_TWIN_TEX,
+                twin as u64,
+                (u64::from(twin_sub) << 32) | (src.footprint.offset & 0xffff_ffff),
+            );
+            match twin_plan {
+                CopyTexPlan::Direct => {
+                    let mut location = dst;
+                    location.resource = other.as_raw().cast_const().cast();
+                    location.footprint.offset = u64::from(twin_sub);
+                    let mut twin_from = from;
+                    if src.kind == FOOTPRINT
+                        && !copy_formats_same_family(tdesc.Format.0, twin_from.footprint.format as i32)
+                    {
+                        twin_from.footprint.format = concrete_copy_format(tdesc.Format.0 as u32);
+                    }
+                    // SAFETY: validated subresource, extents, BC alignment, and format family.
+                    unsafe {
+                        list.list.CopyTextureRegion(
+                            (&raw const location).cast(),
+                            x,
+                            y,
+                            z,
+                            (&raw const twin_from).cast(),
+                            host_box,
+                        )
+                    };
+                }
+                CopyTexPlan::BridgeThroughBuffer => {
+                    if let (Some(stex), Some(sdesc)) = (src_texture, src_desc.as_ref()) {
+                        let _ = copy_texture_region_via_between(
+                            list,
+                            other,
+                            &tdesc,
+                            twin_sub,
+                            x,
+                            y,
+                            z,
+                            stex,
+                            sdesc,
+                            src.footprint.offset as u32,
+                            host_box,
+                        );
+                    }
+                }
+                CopyTexPlan::Invalid => unreachable!(),
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -2629,6 +3029,48 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    // Validate source subresource, MSAA, box, and footprint format against the
+    // host texture before recording so an invalid read-back cannot poison Close().
+    // SAFETY: `texture` is a live `ID3D12Resource`; `source_box` is valid if non-null.
+    let sdesc = unsafe { texture.GetDesc() };
+    let src_sub = src.footprint.offset as u32;
+    let src_mips = u32::from(sdesc.MipLevels).max(1);
+    let src_is_3d = sdesc.Dimension
+        == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let src_slices = if src_is_3d {
+        1u32
+    } else {
+        u32::from(sdesc.DepthOrArraySize).max(1)
+    };
+    if sdesc.SampleDesc.Count > 1 || src_sub / src_mips >= src_slices {
+        return Err("read-back source subresource out of bounds or MSAA");
+    }
+    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+    if let Some(b_ptr) = host_box {
+        // SAFETY: `source_box` is non-null and valid for this call.
+        let b = unsafe { *b_ptr };
+        let src_level = src_sub % src_mips;
+        let src_w = ((sdesc.Width as u32).checked_shr(src_level).unwrap_or(1)).max(1);
+        let src_h = (sdesc.Height.checked_shr(src_level).unwrap_or(1)).max(1);
+        let src_d = if src_is_3d {
+            (u32::from(sdesc.DepthOrArraySize).checked_shr(src_level).unwrap_or(1)).max(1)
+        } else {
+            1u32
+        };
+        let src_bc = is_bc_format(sdesc.Format.0);
+        let src_w_eff = if src_bc { (src_w + 3) & !3 } else { src_w };
+        let src_h_eff = if src_bc { (src_h + 3) & !3 } else { src_h };
+        if b.left >= b.right
+            || b.top >= b.bottom
+            || b.front >= b.back
+            || b.right > src_w_eff
+            || b.bottom > src_h_eff
+            || b.back > src_d
+            || (src_bc && ((b.left & 3) != 0 || (b.top & 3) != 0 || (b.right & 3) != 0 || (b.bottom & 3) != 0))
+        {
+            return Err("read-back source box out of bounds or unaligned");
+        }
+    }
     let buffer = host.read_back(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -2642,7 +3084,14 @@ fn read_back(
     let mut to = dst;
     to.resource = buffer.resource().as_raw().cast_const().cast();
     to.footprint = footprint;
-    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+    to.footprint.format = concrete_copy_format(crate::resource::pc_format(to.footprint.format));
+    if !copy_formats_same_family(sdesc.Format.0, to.footprint.format as i32) {
+        if copy_formats_bridgeable(sdesc.Format.0, to.footprint.format as i32) {
+            to.footprint.format = concrete_copy_format(sdesc.Format.0 as u32);
+        } else {
+            return Err("read-back footprint format incompatible with source texture");
+        }
+    }
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
         format!(

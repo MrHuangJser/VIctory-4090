@@ -2415,3 +2415,390 @@ fn op_ring_records_last_16_entries_in_order_and_resets_cleanly() {
     ring.record(OP_COPY_TEX_REG, 1, 2);
     assert_eq!(ring.dump(), vec![(OP_COPY_TEX_REG, 1, 2)]);
 }
+
+#[cfg(windows)]
+#[test]
+fn plan_copy_texture_region_bridges_cross_family_and_rejects_unaligned_bc_right_msaa_and_bad_fp() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+    let mk_tex = |w: u64, h: u32, mips: u16, fmt: i32, samples: u32| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: w,
+        Height: h,
+        DepthOrArraySize: 1,
+        MipLevels: mips,
+        Format: DXGI_FORMAT(fmt),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+        ..Default::default()
+    };
+
+    let bc3_src = mk_tex(512, 512, 10, 77, 1); // BC3_UNORM (mips 0..9)
+    let bc3_dst = mk_tex(256, 256, 9, 77, 1);  // BC3_UNORM (mips 0..8)
+    let bc7_dst = mk_tex(256, 256, 9, 98, 1);  // BC7_UNORM (mips 0..8, same 16B/4x4 block)
+    let r8_dst = mk_tex(256, 256, 9, 61, 1);   // R8_UNORM (1B/1x1, incompatible)
+    let msaa_dst = mk_tex(256, 256, 1, 28, 4); // R8G8B8A8_UNORM MSAA 4x
+
+    // Same-family mip shift (dst_sub=0..8 <- src_sub=1..9): Direct.
+    for i in 0..9u32 {
+        assert_eq!(
+            plan_copy_texture_region(&bc3_dst, 0, i, 0, 0, 0, Some(&bc3_src), 0, i + 1, None, None),
+            CopyTexPlan::Direct,
+            "same-family mip {i} <- {}",
+            i + 1
+        );
+    }
+    // Cross-family same-block-size (BC3 -> BC7, placed_twins): BridgeThroughBuffer.
+    for i in 0..9u32 {
+        assert_eq!(
+            plan_copy_texture_region(&bc7_dst, 0, i, 0, 0, 0, Some(&bc3_src), 0, i + 1, None, None),
+            CopyTexPlan::BridgeThroughBuffer,
+            "cross-family BC3->BC7 mip {i} <- {}",
+            i + 1
+        );
+    }
+    // Incompatible block/texel size (BC3 -> R8): Invalid.
+    assert_eq!(
+        plan_copy_texture_region(&r8_dst, 0, 0, 0, 0, 0, Some(&bc3_src), 0, 1, None, None),
+        CopyTexPlan::Invalid
+    );
+    // CopyResource rejects cross-family (BC3 vs BC7) even with matching dimensions.
+    assert!(!copy_resource_compatible(&bc7_dst, &bc3_dst));
+    assert!(copy_resource_compatible(&bc3_dst, &bc3_dst));
+
+    // Unaligned BC box right/bottom (left=0, top=0, right=66, bottom=66): Invalid.
+    let bc1_atlas = mk_tex(5808, 5808, 1, 71, 1);
+    let box_bad_rb = D3D12_BOX { left: 0, top: 0, front: 0, right: 66, bottom: 66, back: 1 };
+    assert_eq!(
+        plan_copy_texture_region(&bc1_atlas, 0, 0, 0, 0, 0, Some(&bc1_atlas), 0, 0, None, Some(box_bad_rb)),
+        CopyTexPlan::Invalid
+    );
+
+    // MSAA texture rejected.
+    assert_eq!(
+        plan_copy_texture_region(&msaa_dst, 0, 0, 0, 0, 0, Some(&msaa_dst), 0, 0, None, None),
+        CopyTexPlan::Invalid
+    );
+
+    // Footprint alignment checks (offset % 512, row_pitch % 256, BC width % 4).
+    let good_fp = crate::resource::PlacedFootprint {
+        offset: 512,
+        format: 77,
+        width: 16,
+        height: 16,
+        depth: 1,
+        row_pitch: 256,
+    };
+    assert_eq!(
+        plan_copy_texture_region(&bc7_dst, 0, 0, 0, 0, 0, None, COPY_KIND_FOOTPRINT, 0, Some(&good_fp), None),
+        CopyTexPlan::Direct
+    );
+    let bad_pitch = crate::resource::PlacedFootprint { row_pitch: 64, ..good_fp };
+    assert_eq!(
+        plan_copy_texture_region(&bc7_dst, 0, 0, 0, 0, 0, None, COPY_KIND_FOOTPRINT, 0, Some(&bad_pitch), None),
+        CopyTexPlan::Invalid
+    );
+    let bad_bc_w = crate::resource::PlacedFootprint { width: 66, ..good_fp };
+    assert_eq!(
+        plan_copy_texture_region(&bc7_dst, 0, 0, 0, 0, 0, None, COPY_KIND_FOOTPRINT, 0, Some(&bad_bc_w), None),
+        CopyTexPlan::Invalid
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn d3d12_cross_family_bc3_to_bc7_mip_chain_bridges_cleanly_on_host_device() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let make_tex = |w: u64, h: u32, mips: u16, fmt: i32, init: D3D12_RESOURCE_STATES| {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: mips,
+            Format: DXGI_FORMAT(fmt),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: valid D3D12 committed resource creation on the live host device.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, init, None, &mut res)
+                .expect("create BC test texture");
+        }
+        (res.unwrap(), desc)
+    };
+
+    // 1. Reproduce the exact 2h51m crash signature: direct BC3 (10 mips) -> BC7 (9 mips)
+    //    CopyTextureRegion poisons Close() with E_INVALIDARG (0x80070057) even without Debug Layer.
+    let (src_bc3, src_desc) = make_tex(512, 512, 10, 77, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let (dst_bc7, dst_desc) = make_tex(256, 256, 9, 98, D3D12_RESOURCE_STATE_COPY_DEST);
+    let (src_typeless, src_tl_desc) = make_tex(512, 512, 10, 76, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let (dst_typeless, dst_tl_desc) = make_tex(256, 256, 9, 97, D3D12_RESOURCE_STATE_COPY_DEST);
+
+    // 2. Verify our HostList::between bridge copies all 9 mips (0<-1 .. 8<-9, including
+    //    2x2 and 1x1 tail mips) for both concrete (BC3_UNORM -> BC7_UNORM) and typeless
+    //    (BC3_TYPELESS -> BC7_TYPELESS) resources and closes cleanly with S_OK.
+    let list = host.new_list().expect("create HostList");
+    for i in 0..9u32 {
+        assert!(
+            copy_texture_region_via_between(
+                &list,
+                &dst_bc7,
+                &dst_desc,
+                i,
+                0,
+                0,
+                0,
+                &src_bc3,
+                &src_desc,
+                i + 1,
+                None,
+            ),
+            "bridged BC3->BC7 mip {i} <- {} failed to record",
+            i + 1
+        );
+        assert!(
+            copy_texture_region_via_between(
+                &list,
+                &dst_typeless,
+                &dst_tl_desc,
+                i,
+                0,
+                0,
+                0,
+                &src_typeless,
+                &src_tl_desc,
+                i + 1,
+                None,
+            ),
+            "bridged BC3_TYPELESS->BC7_TYPELESS mip {i} <- {} failed to record",
+            i + 1
+        );
+    }
+    list.close();
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "benchmark"]
+fn bench_copy_texture_region_plan_and_bridge() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+    let mk_tex = |w: u64, h: u32, mips: u16, fmt: i32| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: w,
+        Height: h,
+        DepthOrArraySize: 1,
+        MipLevels: mips,
+        Format: DXGI_FORMAT(fmt),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let bc3_src = mk_tex(512, 512, 10, 77);
+    let bc3_dst = mk_tex(256, 256, 9, 77);
+    let bc7_dst = mk_tex(256, 256, 9, 98);
+    let box_ok = D3D12_BOX { left: 0, top: 0, front: 0, right: 64, bottom: 64, back: 1 };
+    let fp_ok = crate::resource::PlacedFootprint {
+        offset: 512,
+        format: 77,
+        width: 64,
+        height: 64,
+        depth: 1,
+        row_pitch: 256,
+    };
+
+    const ITERS: u32 = 1_000_000;
+    let t0 = Instant::now();
+    let mut direct_hits = 0u64;
+    for i in 0..ITERS {
+        let sub = i % 9;
+        let p = plan_copy_texture_region(
+            black_box(&bc3_dst),
+            0,
+            black_box(sub),
+            0,
+            0,
+            0,
+            Some(black_box(&bc3_src)),
+            0,
+            black_box(sub + 1),
+            None,
+            None,
+        );
+        if p == CopyTexPlan::Direct {
+            direct_hits += 1;
+        }
+    }
+    let dt_t2t = t0.elapsed();
+
+    let t1 = Instant::now();
+    let mut fp_hits = 0u64;
+    for _ in 0..ITERS {
+        let p = plan_copy_texture_region(
+            black_box(&bc3_dst),
+            0,
+            0,
+            0,
+            0,
+            0,
+            None,
+            COPY_KIND_FOOTPRINT,
+            0,
+            Some(black_box(&fp_ok)),
+            Some(black_box(box_ok)),
+        );
+        if p == CopyTexPlan::Direct {
+            fp_hits += 1;
+        }
+    }
+    let dt_fp = t1.elapsed();
+
+    let t2 = Instant::now();
+    let mut bridge_hits = 0u64;
+    for i in 0..ITERS {
+        let sub = i % 9;
+        let p = plan_copy_texture_region(
+            black_box(&bc7_dst),
+            0,
+            black_box(sub),
+            0,
+            0,
+            0,
+            Some(black_box(&bc3_src)),
+            0,
+            black_box(sub + 1),
+            None,
+            None,
+        );
+        if p == CopyTexPlan::BridgeThroughBuffer {
+            bridge_hits += 1;
+        }
+    }
+    let dt_x = t2.elapsed();
+
+    assert_eq!(direct_hits, u64::from(ITERS));
+    assert_eq!(fp_hits, u64::from(ITERS));
+    assert_eq!(bridge_hits, u64::from(ITERS));
+
+    let ns_t2t = dt_t2t.as_nanos() as f64 / f64::from(ITERS);
+    let ns_fp = dt_fp.as_nanos() as f64 / f64::from(ITERS);
+    let ns_x = dt_x.as_nanos() as f64 / f64::from(ITERS);
+    eprintln!(
+        "plan_copy_texture_region CPU benchmark ({ITERS} iters): \
+         tex2tex={ns_t2t:.2} ns/call (500 copies = {:.3} us), \
+         footprint={ns_fp:.2} ns/call (500 copies = {:.3} us), \
+         cross_family={ns_x:.2} ns/call",
+        ns_t2t * 500.0 / 1000.0,
+        ns_fp * 500.0 / 1000.0,
+    );
+
+    // Real D3D12 device benchmark: direct vs bridged BC3->BC7 9-mip chain recording.
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let make_tex = |w: u64, h: u32, mips: u16, fmt: i32, init: D3D12_RESOURCE_STATES| {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = mk_tex(w, h, mips, fmt);
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: valid D3D12 committed resource creation on the live host device.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, init, None, &mut res)
+                .expect("create BC bench texture");
+        }
+        (res.unwrap(), desc)
+    };
+    let (src_bc3, sdesc) = make_tex(512, 512, 10, 77, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let (dst_bc3, _ddesc_same) = make_tex(256, 256, 9, 77, D3D12_RESOURCE_STATE_COPY_DEST);
+    let (dst_bc7, ddesc_cross) = make_tex(256, 256, 9, 98, D3D12_RESOURCE_STATE_COPY_DEST);
+
+    // Warm uav_pool with 1 chain so steady-state measures pool hit cost.
+    let warm = host.new_list().expect("warm list");
+    for i in 0..9u32 {
+        assert!(copy_texture_region_via_between(
+            &warm, &dst_bc7, &ddesc_cross, i, 0, 0, 0, &src_bc3, &sdesc, i + 1, None,
+        ));
+    }
+    warm.close();
+    drop(warm);
+
+    const CHAINS: usize = 20;
+    let list_direct = host.new_list().expect("direct list");
+    let td0 = Instant::now();
+    for _ in 0..CHAINS {
+        for i in 0..9u32 {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed live texture pointer.
+                pResource: unsafe { std::mem::transmute_copy(&dst_bc3) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed live texture pointer.
+                pResource: unsafe { std::mem::transmute_copy(&src_bc3) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i + 1 },
+            };
+            // SAFETY: open list and validated compatible BC3->BC3 copy.
+            unsafe { list_direct.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+    }
+    let direct_rec = td0.elapsed();
+    let td1 = Instant::now();
+    list_direct.close();
+    let direct_close = td1.elapsed();
+
+    let list_bridge = host.new_list().expect("bridge list");
+    let tb0 = Instant::now();
+    for _ in 0..CHAINS {
+        for i in 0..9u32 {
+            assert!(copy_texture_region_via_between(
+                &list_bridge,
+                &dst_bc7,
+                &ddesc_cross,
+                i,
+                0,
+                0,
+                0,
+                &src_bc3,
+                &sdesc,
+                i + 1,
+                None,
+            ));
+        }
+    }
+    let bridge_rec = tb0.elapsed();
+    let tb1 = Instant::now();
+    list_bridge.close();
+    let bridge_close = tb1.elapsed();
+
+    let mips = (CHAINS * 9) as f64;
+    eprintln!(
+        "D3D12 9-mip chain ({CHAINS} chains = {} mips): \
+         direct_rec={:.2} us/mip (close={:.1} us), \
+         bridged_rec={:.2} us/mip (close={:.1} us, per 9-mip chain={:.1} us)",
+        CHAINS * 9,
+        direct_rec.as_nanos() as f64 / mips / 1000.0,
+        direct_close.as_nanos() as f64 / 1000.0,
+        bridge_rec.as_nanos() as f64 / mips / 1000.0,
+        bridge_close.as_nanos() as f64 / 1000.0,
+        bridge_rec.as_nanos() as f64 / CHAINS as f64 / 1000.0,
+    );
+}

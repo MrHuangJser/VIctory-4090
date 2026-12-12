@@ -8,6 +8,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 - **Headlight bands**: [J113 evidence](graphics/2026-12-12-headlights.md#j113). C1 is gone. C2 improved the signpost scene; there is no matched toggle comparison for the later quad reduction.
 - **Long-session freeze**: [J112 lock order, residency and watchdog](stability/2026-12-12-freeze.md#j112).
+- **Long-play `Close()` 0x80070057**: [2026-12-13 cross-family `CopyTextureRegion` & `placed_twins` bridge](stability/2026-12-13-close-copy-invalidarg.md).
 - **Documentation**: [migration and checks](engineering/2026-12-12-docs.md); [new entry rules](../../../AGENTS.md#journal-rules).
 
 ## Stability and failures
@@ -18,9 +19,11 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 - [J011–J016 · Async faults: submission order and DRED](stability/async-dred.md)
 - [J068–J073 · List close, UI, readback and page protection](stability/2026-12-08-runtime.md)
 - [J110–J112 · Freezes, VRAM and the D16 false positive](stability/2026-12-12-freeze.md)
+- [12-13 · Long-play `Close()` 0x80070057: cross-family `CopyTextureRegion` & `placed_twins` bridge](stability/2026-12-13-close-copy-invalidarg.md)
 
 ## Rendering and shaders
 
+- [12-12 · Daylight shadows and character blackouts (buffer ownership corrected; visual link open)](graphics/2026-12-12-daylight-flicker.md)
 - [J022–J028 · Outdoor flicker, character rendering and the launcher](graphics/early-visuals.md)
 - [J049–J055 · Indoor flashes, RT state and floor regressions](graphics/2026-12-06-interiors.md)
 - [J113 · Headlight bands: C1 retirement and C2 evidence](graphics/2026-12-12-headlights.md)
