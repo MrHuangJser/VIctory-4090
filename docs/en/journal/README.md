@@ -6,6 +6,8 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Where to resume
 
+- **Grass terrain VT flicker**: [2026-12-13 bindless UAV enhanced barrier & DLSS plane-order fix](graphics/2026-12-13-terrain-vt-barrier-flicker.md).
+- **Per-shader audit**: [missing join input and three offline comparisons](graphics/2026-12-13-shader-audit.md). Next, record the fallback actually selected.
 - **Headlight bands**: [J113 evidence](graphics/2026-12-12-headlights.md#j113). C1 is gone. C2 improved the signpost scene; there is no matched toggle comparison for the later quad reduction.
 - **Long-session freeze**: [J112 lock order, residency and watchdog](stability/2026-12-12-freeze.md#j112).
 - **Long-play `Close()` 0x80070057**: [2026-12-13 cross-family `CopyTextureRegion` & `placed_twins` bridge](stability/2026-12-13-close-copy-invalidarg.md).
@@ -23,6 +25,8 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Rendering and shaders
 
+- [12-13 · Grass terrain VT tile blurry↔sharp flicker: bindless UAV enhanced barriers & DLSS planes](graphics/2026-12-13-terrain-vt-barrier-flicker.md)
+- [12-13 · Per-shader audit: default translation misses a missing join input](graphics/2026-12-13-shader-audit.md)
 - [12-12 · Daylight shadows and character blackouts (buffer ownership corrected; visual link open)](graphics/2026-12-12-daylight-flicker.md)
 - [J022–J028 · Outdoor flicker, character rendering and the launcher](graphics/early-visuals.md)
 - [J049–J055 · Indoor flashes, RT state and floor regressions](graphics/2026-12-06-interiors.md)

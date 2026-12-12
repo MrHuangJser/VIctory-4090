@@ -16371,35 +16371,39 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
-        // A join that only another join reads is read wherever that one is. Left
-        // unmarked, a value without a DXIL form coming into it became zero without a
-        // word (the looked-up tint of the material resolve programs, whose size
-        // computation had no value, was zero in every lane that way).
-        // shortcut: only with `VICTORY_STRICT_JOINS` set (the offline pack
-        // listing sets it to count them): 40 programs that translate today
-        // stop by name with it (vehicle paint pixel shaders at "the first
-        // half of an interpolation", foliage mesh shaders); until those are
-        // lowered they keep drawing with that zero.
-        static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
-        let mut work: Vec<Value> = if strict {
-            self.read_phis.iter().copied().collect()
-        } else {
-            Vec::new()
-        };
+        // A join that only another join reads is read wherever that one is.
+        // Always compute the transitive `live_phis` closure so valid incoming
+        // values (lazy root constants in `self.params`, `lazy_barycentric`,
+        // `mask_dword`, `scc_some`) and retryable `FIRST_HALF` interpolations
+        // are never silently zeroed through multi-hop joins in default mode.
+        //
+        // shortcut: rejecting non-retryable `Val::Missing` across transitive
+        // joins stays gated behind `VICTORY_STRICT_JOINS=1` (non-`"0"`): ~40
+        // historical programs stop by name under strict mode; until those
+        // missing ops are lowered they keep drawing with the fallback zero.
+        let strict = strict_joins();
+        let mut live_phis = self.read_phis.clone();
+        let mut work: Vec<Value> = live_phis.iter().copied().collect();
         while let Some(v) = work.pop() {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
                 continue;
             };
             for &a in &p.blocks[b].phis[i].args {
-                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+                if self.phi_at.contains_key(&a) && live_phis.insert(a) {
                     work.push(a);
                 }
             }
         }
+        let first_half_pairs = FIRST_HALF_PAIRS.get();
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
+            let is_live = live_phis.contains(&phi.value);
+            let reject_missing = if strict {
+                is_live
+            } else {
+                self.read_phis.contains(&phi.value)
+            };
             // A join of numbers with dead registers (`dead`): the paths that bring those
             // never read the result, so they bring zero. Not for a join that is itself a
             // lane mask (a ballot gives that one as data).
@@ -16419,7 +16423,7 @@ impl<'a> Lower<'a> {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
-                if self.read_phis.contains(&phi.value) && !self.vals.contains_key(&arg) {
+                if is_live && !self.vals.contains_key(&arg) {
                     let _ = self.lazy_barycentric(arg);
                     // A root parameter nothing read before the join (user
                     // data is loaded on first use, in the entry block).
@@ -16441,7 +16445,7 @@ impl<'a> Lower<'a> {
                     // a stack with its node numbers): the mask comes as the number it is, the
                     // ballot of its lanes where it is written.
                     (Some(Val::Missing(_)) | None, false)
-                        if self.read_phis.contains(&phi.value)
+                        if is_live
                             && self.mask_data == MaskData::Console
                             && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg)) =>
                     {
@@ -16458,7 +16462,7 @@ impl<'a> Lower<'a> {
                     // console has the skipped code's SCC. So the branch must be one the wave
                     // takes together; else its region is named for `emit`'s retry to widen it.
                     (Some(Val::Missing(_)) | None, true)
-                        if self.read_phis.contains(&phi.value)
+                        if is_live
                             && self.mask_data == MaskData::Console
                             && st.scc_some.contains_key(&arg) =>
                     {
@@ -16476,13 +16480,18 @@ impl<'a> Lower<'a> {
                             Err(why) => return Err(Stop::Retry(phi.value, why)),
                         }
                     }
-                    (Some(Val::Bit(_)), false) if self.read_phis.contains(&phi.value) => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
-                    }
-                    (Some(Val::Missing(why)), _) if self.read_phis.contains(&phi.value) => {
+                    (Some(Val::Missing(why)), _)
+                        if is_live && !first_half_pairs && why == FIRST_HALF =>
+                    {
                         return Err(Stop::Retry(phi.value, why));
                     }
-                    _ if self.read_phis.contains(&phi.value) => {
+                    (Some(Val::Bit(_)), false) if reject_missing => {
+                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                    }
+                    (Some(Val::Missing(why)), _) if reject_missing => {
+                        return Err(Stop::Retry(phi.value, why));
+                    }
+                    _ if reject_missing => {
                         return Err(Stop::Retry(phi.value, "a join of mismatched values"));
                     }
                     _ if bit => self.s.m.bool(false),
@@ -16526,6 +16535,16 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+/// Parses `VICTORY_STRICT_JOINS` (`"0"` disables; any other non-empty value enables).
+fn parse_strict_joins(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn strict_joins() -> bool {
+    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRICT.get_or_init(|| parse_strict_joins(std::env::var_os("VICTORY_STRICT_JOINS").as_deref()))
 }
 
 #[cfg(test)]

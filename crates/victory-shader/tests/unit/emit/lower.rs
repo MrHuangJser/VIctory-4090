@@ -960,6 +960,77 @@ fn a_missing_value_stays_missing_through_two_live_joins() {
 }
 
 #[test]
+fn strict_joins_switch_respects_zero() {
+    use std::ffi::OsStr;
+    assert!(!super::parse_strict_joins(None));
+    assert!(!super::parse_strict_joins(Some(OsStr::new(""))));
+    assert!(!super::parse_strict_joins(Some(OsStr::new("0"))));
+    assert!(super::parse_strict_joins(Some(OsStr::new("1"))));
+}
+
+#[test]
+fn root_constant_materializes_through_two_live_joins_in_default_mode() {
+    // Root constant s0 is NOT read before the first join (it stays lazy in
+    // `self.params`), is conditionally overwritten across two branches (creating
+    // a 2-hop SSA join chain `phi_inner -> phi_outer`), and is then tested in a
+    // live branch. In default mode (`VICTORY_STRICT_JOINS` unset), `phi_inner`
+    // MUST still materialize `self.user(param, 0)` (emitting `cbufferLoadLegacy`)
+    // instead of silently collapsing the lazy root constant to `0`.
+    let words = [
+        0xBF06_8001, // s_cmp_eq_u32 s1, 0 (s1 = group id X)
+        0xBF85_0001, // s_cbranch_scc1 +1 (skip first overwrite of s0)
+        0xBE80_0381, // s_mov_b32 s0, 1
+        0xBF06_8102, // s_cmp_eq_u32 s2, 1 (s2 = group id Y)
+        0xBF85_0001, // s_cbranch_scc1 +1 (skip second overwrite of s0)
+        0xBE80_0382, // s_mov_b32 s0, 2
+        0xBF07_8000, // s_cmp_lg_u32 s0, 0 (live read of outer phi!)
+        0xBF85_0001, // s_cbranch_scc1 +1
+        0xBE83_0380, // s_mov_b32 s3, 0
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (1 << 1) | (3 << 7), // 1 user SGPR (s0) + TGID X/Y (s1, s2)
+            threads: [32, 1, 1],
+        }),
+        code,
+    };
+    let p = spill::build(&native).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let lowered = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+    .expect("two-hop live root constant must lower cleanly");
+    assert!(
+        !lowered.user_data.is_empty(),
+        "lazy root constant flowing through two live joins was silently zeroed instead of materialized"
+    );
+}
+
+#[test]
 fn buffer_formats_by_number() {
     // The numbers the disassembler names 8_8_8_8_UNORM, 16_16_SNORM,
     // 2_10_10_10_UNORM, 16_FLOAT, 32_32_32_32_FLOAT.
