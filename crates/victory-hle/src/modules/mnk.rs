@@ -102,7 +102,10 @@ fn wheel() -> std::sync::MutexGuard<'static, Wheel> {
 /// A `WM_MOUSEWHEEL` delta from the window procedure. Only counted while mouse and keyboard
 /// are on and the game window has the focus.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
-    if enabled() && unsafe { wm::GetForegroundWindow() } == hwnd {
+    if enabled()
+        && !crate::modules::gameinput::script_runtime_input_muted()
+        && unsafe { wm::GetForegroundWindow() } == hwnd
+    {
         wheel().scroll(delta);
     }
 }
@@ -330,8 +333,10 @@ impl Mouse {
 pub(super) fn sample() -> Option<PadState> {
     let b = config()?;
     let mut m = mouse();
-    // Window being dragged/resized: leave the cursor free.
-    if crate::modules::lifecycle::mouse_dragging() {
+    // Window being dragged/resized or external script overlay active: leave the cursor free.
+    if crate::modules::lifecycle::mouse_dragging()
+        || crate::modules::gameinput::script_runtime_input_muted()
+    {
         *m = Mouse::default();
         *wheel() = Wheel::default();
         return Some(PadState::default());

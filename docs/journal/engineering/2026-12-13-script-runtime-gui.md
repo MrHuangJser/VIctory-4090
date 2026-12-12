@@ -16,3 +16,17 @@
   - `cargo clippy -p victory-core -p victory --all-targets --locked -- -D warnings`：**0 warnings**。
   - `cargo xtask policy --staged`：通过（仓库内不含任何游戏脚本、字体图集或运行时 DLL）。
 - **限制与下一步**：以上为代码检查、单元测试与离线构建验证；待用户在真机启动 GUI 勾选开关后验证运行时加载与菜单热键响应。
+
+## 2026-12-13-script-runtime-input-mute · 外部脚本叠层打开时的主机层游戏输入静音
+
+- **现象与原因**：在外部脚本运行时开启 DX12 叠层菜单时，脚本层通过游戏脚本线程每帧屏蔽控制键只能按 ~9 Hz 生效，且高风险角色控制 native 容易导致关闭菜单后人物原地卡死；需要从 `victory-hle::gameinput` 统一屏蔽传给游戏的手柄、键盘与鼠标输入，同时不干扰外部运行时读取原始宿主硬件输入。
+- **实现与文件符号**：
+  - `crates/victory-hle/src/modules/gameinput.rs`：新增通用 `script_mute` 监听模块与 `script_runtime_input_muted()`；仅在 `VICTORY_SCRIPT_RUNTIME_DIR` 非空时每 16 ms 检查 `<dir>\scripts\.data\*.json` 的顶层布尔键 `"input_muted"`（未配置时单次 `OnceLock` 直接返回 `false`，零文件 I/O）。通过启动时间戳过滤历史残留文件，遇到瞬时 I/O 错误或截断 JSON 时保留上次状态并重试；关闭静音时进入最多 220 ms 的按键/扳机/鼠标释放宽限（松手即刻解除），防止关闭键漏进游戏。静音期间保持已连接手柄返回中性 `PadState::default()`（不弹出“手柄已断开”提示）、清空键盘与滚轮、置零 `MouseLook` 与原始鼠标增量、并暂停手柄震动。
+  - `crates/victory-hle/src/modules/mnk.rs`：在 `sample()` 与 `wheel_scroll()` 中接入 `script_runtime_input_muted()`，静音时释放光标归中并丢弃滚轮累计。
+  - `crates/victory-hle/tests/unit/modules/gameinput.rs`：新增 `script_mute_json_parser_checks_top_level_boolean` 与 `script_mute_watcher_tracks_mtime_and_release_grace` 单元测试。
+- **验证与评审**：
+  - 独立评审（Codex `gpt-6.3-astra`）：无 P0/安全问题；已合入其提出的 P1/P2 加固（截断 JSON 与非 `NotFound` I/O 失败保留状态重试、`MouseLook` 平滑速度归零、宽限期覆盖鼠标按键与扳机、`mnk::wheel_scroll` 静音丢弃）。
+  - `cargo test --locked -p victory-hle --lib -- gameinput`：**76 passed, 0 failed, 2 ignored**。
+  - `cargo clippy -p victory-hle -p victory --all-targets --locked -- -D warnings`：**0 warnings**。
+  - `cargo xtask policy --staged`：通过。
+- **限制与下一步**：本次改动已通过单测、静态复审与 `--release` 构建；需关闭旧运行实例并重启新版 `victory.exe` 后在实机验证打开/操作/关闭叠层菜单时人物完全静止且关闭后无按键泄漏。

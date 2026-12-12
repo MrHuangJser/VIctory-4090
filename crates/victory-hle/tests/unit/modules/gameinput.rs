@@ -1089,3 +1089,98 @@ fn skip_xinput_allows_xbox_pad_coexistence_under_native_mnk() {
     assert!(skip_xinput(Controls::Keyboard, false, true));
     assert!(skip_xinput(Controls::Keyboard, true, true));
 }
+
+#[test]
+fn script_mute_json_parser_checks_top_level_boolean() {
+    use super::script_mute::parse_input_muted;
+
+    assert_eq!(parse_input_muted(r#"{"input_muted":true}"#), Some(true));
+    assert_eq!(
+        parse_input_muted(r#"{"p_nw":true, "input_muted" : true , "v_model":5}"#),
+        Some(true)
+    );
+    assert_eq!(parse_input_muted(r#"{"input_muted":false}"#), Some(false));
+    assert_eq!(parse_input_muted(r#"{"input_muted":"true"}"#), Some(false));
+    assert_eq!(parse_input_muted(r#"{"not_input_muted":true}"#), Some(false));
+    assert_eq!(parse_input_muted(r#"{"input_muted":true_story}"#), Some(false));
+    // Nested objects and escaped string literals must not trigger top-level mute.
+    assert_eq!(parse_input_muted(r#"{"nested":{"input_muted":true}}"#), Some(false));
+    assert_eq!(parse_input_muted(r#"{"label":"\"input_muted\":true"}"#), Some(false));
+    // Last top-level occurrence wins.
+    assert_eq!(
+        parse_input_muted(r#"{"input_muted":true,"input_muted":false}"#),
+        Some(false)
+    );
+    assert_eq!(
+        parse_input_muted(r#"{"input_muted":false,"input_muted":true}"#),
+        Some(true)
+    );
+    // Truncated/unbalanced JSON returns None so mid-write reads preserve prior state and retry.
+    assert_eq!(parse_input_muted(r#"{"input_muted""#), None);
+    assert_eq!(parse_input_muted(r#"{"input_muted":tru"#), None);
+    assert_eq!(parse_input_muted(r#"""#), None);
+    assert_eq!(parse_input_muted(""), None);
+}
+
+#[test]
+fn script_mute_watcher_tracks_mtime_and_release_grace() {
+    use super::script_mute::Watcher;
+    use std::time::{Duration, Instant, SystemTime};
+
+    let dir = std::env::temp_dir().join(format!(
+        "victory-script-mute-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("script_state.json");
+
+    // A stale file predating watcher startup is ignored so crashes never lock out input.
+    std::fs::write(&file, r#"{"input_muted":true}"#).unwrap();
+    let stale_cutoff = SystemTime::now() + Duration::from_secs(60);
+    let t0 = Instant::now();
+    let mut stale_watcher = Watcher::new(stale_cutoff);
+    assert!(!stale_watcher.poll(&dir, t0, false));
+
+    // A fresh file written during the run mutes immediately.
+    let fresh_cutoff = SystemTime::now() - Duration::from_secs(5);
+    let mut watcher = Watcher::new(fresh_cutoff);
+    // A truncated mid-write JSON preserves the prior muted state instead of falsely unmuting.
+    std::fs::write(&file, r#"{"input_muted":true}"#).unwrap();
+    let t_trunc0 = t0 + Duration::from_millis(10);
+    let _ = t_trunc0;
+    assert!(watcher.poll(&dir, t0, true));
+    assert!(!watcher.in_grace());
+    std::fs::write(&file, r#"{"input_muted":tru"#).unwrap();
+    let t0b = t0 + Duration::from_millis(20);
+    assert!(watcher.poll(&dir, t0b, true));
+    assert!(!watcher.in_grace());
+
+    // Flipping back to false enters release-grace while the close key is still held.
+    std::fs::write(&file, r#"{"input_muted":false}"#).unwrap();
+    let t1 = t0b + Duration::from_millis(20);
+    assert!(watcher.poll(&dir, t1, true));
+    assert!(watcher.in_grace());
+
+    // Still muted on next tick while close button/key remains held.
+    let t2 = t1 + Duration::from_millis(20);
+    assert!(watcher.poll(&dir, t2, true));
+    assert!(watcher.in_grace());
+
+    // Releases immediately once no button/key is held.
+    let t3 = t2 + Duration::from_millis(10);
+    assert!(!watcher.poll(&dir, t3, false));
+    assert!(!watcher.in_grace());
+
+    // Even if a button stays held continuously, grace expires after the ceiling.
+    std::fs::write(&file, r#"{"input_muted":true}"#).unwrap();
+    let t4 = t3 + Duration::from_millis(20);
+    assert!(watcher.poll(&dir, t4, true));
+    std::fs::write(&file, r#"{"input_muted":false}"#).unwrap();
+    let t5 = t4 + Duration::from_millis(20);
+    assert!(watcher.poll(&dir, t5, true));
+    let t6 = t5 + Duration::from_millis(250);
+    assert!(!watcher.poll(&dir, t6, true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

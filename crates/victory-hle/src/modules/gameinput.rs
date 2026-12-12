@@ -1118,7 +1118,14 @@ impl State {
         // shows its controller prompts (a keyboard with no keys down still turned them to keys).
         let pads_only = pads_only();
         let mouse = mouse.filter(|_| !pads_only);
-        let look = self.look.pad(mouse, &LOOK);
+        let look = if script_runtime_input_muted() {
+            self.look.last = mouse.map(|m| (m.position_x, m.position_y));
+            self.look.x = 0.0;
+            self.look.y = 0.0;
+            PadState::default()
+        } else {
+            self.look.pad(mouse, &LOOK)
+        };
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
         let base_fallback = fallback_for_seat(&keys, overlay.seat);
@@ -2377,12 +2384,353 @@ fn queue_wheel_scroll(ws: &mut WheelState, delta: i16, invert: bool) {
     }
 }
 
+/// True while an external script runtime overlay has requested gameplay input muting.
+pub(crate) fn script_runtime_input_muted() -> bool {
+    script_mute::is_muted()
+}
+
+/// External script runtime input mute watcher (`VICTORY_SCRIPT_RUNTIME_DIR`).
+///
+/// When an external script runtime is active, a script can set the top-level
+/// boolean `"input_muted": true` in its persisted JSON storage under
+/// `<VICTORY_SCRIPT_RUNTIME_DIR>\scripts\.data\*.json` while an overlay menu
+/// is open. `victory-hle` then delivers neutral pad/key/mouse state to the
+/// title (keeping connected pads alive so the title never shows a "controller
+/// disconnected" prompt) while the overlay continues reading raw host input.
+///
+/// When `VICTORY_SCRIPT_RUNTIME_DIR` is unset, every call takes a single
+/// `OnceLock` check with zero filesystem I/O. Files whose modification time
+/// predates watcher initialization are ignored so a stale `"input_muted": true`
+/// left behind by a crashed run can never lock out input on the next launch.
+mod script_mute {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant, SystemTime};
+
+    const ENV_DIR: &str = "VICTORY_SCRIPT_RUNTIME_DIR";
+    const POLL_INTERVAL: Duration = Duration::from_millis(16);
+    const RELEASE_GRACE: Duration = Duration::from_millis(220);
+    const MAX_JSON_BYTES: u64 = 64 * 1024;
+
+    #[cfg(windows)]
+    static DATA_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    #[cfg(windows)]
+    static IN_GRACE: AtomicBool = AtomicBool::new(false);
+    #[cfg(windows)]
+    static WATCHER: OnceLock<Mutex<Watcher>> = OnceLock::new();
+
+    #[derive(Debug)]
+    struct CachedFile {
+        path: PathBuf,
+        mtime: Option<SystemTime>,
+        len: u64,
+        muted: bool,
+    }
+
+    pub(super) struct Watcher {
+        min_mtime: SystemTime,
+        last_poll: Option<Instant>,
+        files: Vec<CachedFile>,
+        raw_muted: bool,
+        grace_until: Option<Instant>,
+    }
+
+    impl Watcher {
+        pub(super) fn new(min_mtime: SystemTime) -> Self {
+            Self {
+                min_mtime,
+                last_poll: None,
+                files: Vec::new(),
+                raw_muted: false,
+                grace_until: None,
+            }
+        }
+
+        /// Polls `dir` at most once every [`POLL_INTERVAL`], updates release-grace
+        /// state, and returns whether gameplay input should be muted on this tick.
+        pub(super) fn poll(
+            &mut self,
+            dir: &Path,
+            now: Instant,
+            any_button_or_key_held: bool,
+        ) -> bool {
+            let mut just_entered_grace = false;
+            let should_scan = self
+                .last_poll
+                .is_none_or(|prev| now.duration_since(prev) >= POLL_INTERVAL);
+            if should_scan {
+                self.last_poll = Some(now);
+                let prev_raw = self.raw_muted;
+                self.raw_muted = self.scan_dir(dir);
+                if prev_raw && !self.raw_muted {
+                    self.grace_until = Some(now + RELEASE_GRACE);
+                    just_entered_grace = true;
+                } else if self.raw_muted {
+                    self.grace_until = None;
+                }
+            }
+            if self.raw_muted {
+                return true;
+            }
+            if !just_entered_grace
+                && let Some(until) = self.grace_until
+                && (!any_button_or_key_held || now >= until)
+            {
+                self.grace_until = None;
+            }
+            self.grace_until.is_some()
+        }
+
+        #[cfg(any(windows, test))]
+        pub(super) fn in_grace(&self) -> bool {
+            !self.raw_muted && self.grace_until.is_some()
+        }
+
+        fn scan_dir(&mut self, dir: &Path) -> bool {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.files.clear();
+                    return false;
+                }
+                // Transient I/O / sharing errors: keep last known state and retry next tick.
+                Err(_) => return self.raw_muted,
+            };
+            let mut next_files = Vec::new();
+            let mut any_muted = false;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                {
+                    continue;
+                }
+                let prev = self.files.iter().find(|f| f.path == path);
+                let Ok(meta) = entry.metadata() else {
+                    if let Some(p) = prev {
+                        any_muted |= p.muted;
+                        next_files.push(CachedFile {
+                            path,
+                            mtime: p.mtime,
+                            len: p.len,
+                            muted: p.muted,
+                        });
+                    }
+                    continue;
+                };
+                if !meta.is_file() || meta.len() > MAX_JSON_BYTES {
+                    continue;
+                }
+                let mtime = meta.modified().ok();
+                let len = meta.len();
+                let fresh = mtime.is_some_and(|t| t >= self.min_mtime);
+                let cached = if let Some(p) = prev
+                    && p.mtime == mtime
+                    && p.len == len
+                {
+                    CachedFile {
+                        path,
+                        mtime,
+                        len,
+                        muted: if fresh { p.muted } else { false },
+                    }
+                } else if !fresh {
+                    CachedFile {
+                        path,
+                        mtime,
+                        len,
+                        muted: false,
+                    }
+                } else {
+                    match std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|text| parse_input_muted(&text))
+                    {
+                        Some(muted) => CachedFile {
+                            path,
+                            mtime,
+                            len,
+                            muted,
+                        },
+                        // Preserve prior state if the writer briefly holds/truncates the file.
+                        None => CachedFile {
+                            path,
+                            mtime: prev.and_then(|p| p.mtime),
+                            len: prev.map_or(0, |p| p.len),
+                            muted: prev.is_some_and(|p| p.muted),
+                        },
+                    }
+                };
+                any_muted |= cached.muted;
+                next_files.push(cached);
+            }
+            self.files = next_files;
+            any_muted
+        }
+    }
+
+    /// Parses a complete JSON object and returns whether its top-level
+    /// `"input_muted"` field is boolean `true` (last occurrence wins per RFC 8259).
+    /// Returns `None` for truncated or unbalanced JSON so mid-write reads retry.
+    pub(super) fn parse_input_muted(text: &str) -> Option<bool> {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+        let mut depth: i32 = 0;
+        let mut saw_root_object = false;
+        let mut expecting_key = false;
+        let mut result: Option<bool> = None;
+
+        let skip_ws = |idx: &mut usize| {
+            while *idx < len && bytes[*idx].is_ascii_whitespace() {
+                *idx += 1;
+            }
+        };
+
+        while i < len {
+            skip_ws(&mut i);
+            if i >= len {
+                break;
+            }
+            match bytes[i] {
+                b'{' => {
+                    if depth == 0 {
+                        saw_root_object = true;
+                    }
+                    depth += 1;
+                    expecting_key = depth == 1;
+                    i += 1;
+                }
+                b'}' => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                    expecting_key = false;
+                    i += 1;
+                }
+                b'[' => {
+                    depth += 1;
+                    expecting_key = false;
+                    i += 1;
+                }
+                b']' => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                    expecting_key = false;
+                    i += 1;
+                }
+                b',' => {
+                    expecting_key = depth == 1;
+                    i += 1;
+                }
+                b'"' => {
+                    let start = i + 1;
+                    i += 1;
+                    let mut escaped = false;
+                    let mut closed = false;
+                    while i < len {
+                        let b = bytes[i];
+                        i += 1;
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                    if depth == 1 && expecting_key {
+                        let end = i - 1;
+                        let is_target = &bytes[start..end] == b"input_muted";
+                        expecting_key = false;
+                        skip_ws(&mut i);
+                        if i < len && bytes[i] == b':' {
+                            i += 1;
+                            skip_ws(&mut i);
+                            if is_target {
+                                if bytes[i..].starts_with(b"true")
+                                    && bytes.get(i + 4).is_none_or(|b| {
+                                        matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+                                    })
+                                {
+                                    result = Some(true);
+                                    i += 4;
+                                } else {
+                                    result = Some(false);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        if !saw_root_object || depth != 0 {
+            return None;
+        }
+        Some(result.unwrap_or(false))
+    }
+
+    #[cfg(windows)]
+    fn data_dir() -> Option<&'static Path> {
+        DATA_DIR
+            .get_or_init(|| {
+                let raw = std::env::var_os(ENV_DIR)?;
+                let trimmed = raw.to_string_lossy();
+                let trimmed = trimmed.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let raw_dir = PathBuf::from(trimmed);
+                let dir = std::path::absolute(&raw_dir).unwrap_or(raw_dir);
+                Some(dir.join("scripts").join(".data"))
+            })
+            .as_deref()
+    }
+
+    pub(super) fn is_muted() -> bool {
+        ACTIVE.load(Ordering::Relaxed)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn in_release_grace() -> bool {
+        IN_GRACE.load(Ordering::Relaxed)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn update(any_button_or_key_held: bool) -> bool {
+        let Some(dir) = data_dir() else {
+            return false;
+        };
+        let watcher = WATCHER.get_or_init(|| Mutex::new(Watcher::new(SystemTime::now())));
+        let mut w = super::lock(watcher);
+        let muted = w.poll(dir, Instant::now(), any_button_or_key_held);
+        let grace = w.in_grace();
+        drop(w);
+        ACTIVE.store(muted, Ordering::Relaxed);
+        IN_GRACE.store(grace, Ordering::Relaxed);
+        muted
+    }
+}
+
 pub fn on_mouse_wheel(delta: i16) {
     #[cfg(windows)]
     let radial = crate::mousehook::is_radial_wheel_active();
     #[cfg(not(windows))]
     let radial = false;
-    if !mouse_captured() || !radial {
+    if !mouse_captured() || !radial || script_runtime_input_muted() {
         return;
     }
     let mut ws = lock(&WHEEL_STATE);
@@ -2400,7 +2748,7 @@ pub fn take_mouse_delta_for_block(block_addr: usize) -> (i32, i32) {
 }
 
 fn take_mouse_delta_at(block_addr: usize, now_us: u64) -> (i32, i32) {
-    if !mouse_captured() {
+    if !mouse_captured() || script_runtime_input_muted() {
         RAW_DX.store(0, Ordering::Relaxed);
         RAW_DY.store(0, Ordering::Relaxed);
         return (0, 0);
@@ -2568,7 +2916,7 @@ pub fn on_client_lbutton_down(hwnd: windows_sys::Win32::Foundation::HWND) -> boo
         GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
     }
     USER_WANT_CAPTURE.store(true, Ordering::SeqCst);
-    if crate::mousehook::is_menu_or_paused() {
+    if crate::mousehook::is_menu_or_paused() || script_runtime_input_muted() {
         apply_effective_capture(hwnd, false, false);
         return false;
     }
@@ -2618,7 +2966,7 @@ pub fn on_raw_input(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) {
         RIM_TYPEMOUSE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, SetCursorPos};
-    if !mouse_captured() {
+    if !mouse_captured() || script_runtime_input_muted() {
         return;
     }
     let mut buf = [0u64; 8];
@@ -2838,6 +3186,7 @@ mod host {
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
         pad_activity: PadActivity,
+        script_muted: bool,
     }
 
     impl Host {
@@ -2896,14 +3245,19 @@ mod host {
             let buttons = [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().enumerate()
                 // SAFETY: virtual-key state query.
                 .fold(0, |bits, (i, vk)| bits | ((unsafe { GetAsyncKeyState(vk) } < 0) as u32) << i);
-            Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, false))
+            Some(super::apply_mouse_sample(
+                &mut self.mouse,
+                delta,
+                buttons,
+                self.script_muted,
+            ))
         }
         fn overlay(&mut self, pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> PadOverlay {
             let focused = focused_window();
             if let Some(hwnd) = focused {
                 super::GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
             }
-            let in_menu = crate::mousehook::is_menu_or_paused();
+            let in_menu = crate::mousehook::is_menu_or_paused() || self.script_muted;
             let want = super::should_capture_mouse(
                 super::native_mouse_enabled(),
                 super::USER_WANT_CAPTURE.load(Ordering::Relaxed),
@@ -2912,7 +3266,7 @@ mod host {
             );
             super::apply_effective_capture(focused.unwrap_or(std::ptr::null_mut()), want, false);
             let seat = crate::mousehook::vehicle_seat();
-            if !super::mouse_captured() {
+            if self.script_muted || !super::mouse_captured() {
                 return PadOverlay {
                     seat,
                     ..Default::default()
@@ -2979,35 +3333,60 @@ mod host {
         }
 
         fn pad(&mut self, slot: usize) -> Option<PadState> {
-            if controls() == Controls::Keyboard {
-                return None;
-            }
+            let keyboard_only = controls() == Controls::Keyboard;
             // XInput first; HID pads take the slots XInput leaves free: PlayStation pads (PS4
             // and PS5; `VICTORY_DUALSENSE`: 0 off, 1 both) and generic ones (no-name USB pads
             // and the like; `VICTORY_GENERIC_PADS=0` off), which follow `VICTORY_DUALSENSE`'s
             // 1 too. The F1 menu's DualSense source: both, no XInput.
             if slot == 0 {
-                use super::playstation::Mode;
-                let dualsense_only = controls() == Controls::DualSense;
-                let skip = super::skip_xinput(controls(), super::mnk::enabled(), super::native_mouse_enabled());
-                let xinput = if skip { [None; PADS] } else { std::array::from_fn(|slot| self.xinput(slot)) };
-                let sony = if dualsense_only { Mode::Both } else { super::playstation::mode() };
-                let generic = super::generic::enabled();
-                let hid_mode = if sony == Mode::Off && generic { Mode::Auto } else { sony };
-                self.pads = super::playstation::slots(hid_mode, xinput, &mut self.hid_slots, || {
-                    let mut pads =
-                        if sony == Mode::Off { Vec::new() } else { super::playstation::pads() };
-                    if generic {
-                        pads.extend(super::generic::pads());
+                if !keyboard_only {
+                    use super::playstation::Mode;
+                    let dualsense_only = controls() == Controls::DualSense;
+                    let skip = super::skip_xinput(controls(), super::mnk::enabled(), super::native_mouse_enabled());
+                    let xinput = if skip { [None; PADS] } else { std::array::from_fn(|slot| self.xinput(slot)) };
+                    let sony = if dualsense_only { Mode::Both } else { super::playstation::mode() };
+                    let generic = super::generic::enabled();
+                    let hid_mode = if sony == Mode::Off && generic { Mode::Auto } else { sony };
+                    self.pads = super::playstation::slots(hid_mode, xinput, &mut self.hid_slots, || {
+                        let mut pads =
+                            if sony == Mode::Off { Vec::new() } else { super::playstation::pads() };
+                        if generic {
+                            pads.extend(super::generic::pads());
+                        }
+                        pads
+                    });
+                    // A Stadia controller takes the first slot XInput and the
+                    // PlayStation pads leave empty (`VICTORY_HID_PADS=0`: not).
+                    if let Some(stadia) = super::stadia::latest()
+                        && let Some(free) = self.pads.iter_mut().find(|p| p.is_none())
+                    {
+                        *free = Some(stadia);
                     }
-                    pads
-                });
-                // A Stadia controller takes the first slot XInput and the
-                // PlayStation pads leave empty (`VICTORY_HID_PADS=0`: not).
-                if let Some(stadia) = super::stadia::latest()
-                    && let Some(free) = self.pads.iter_mut().find(|p| p.is_none())
-                {
-                    *free = Some(stadia);
+                } else {
+                    self.pads = [None; PADS];
+                }
+                let any_held = super::script_mute::in_release_grace()
+                    && (self
+                        .pads
+                        .iter()
+                        .flatten()
+                        .any(|p| p.buttons != 0 || p.left_trigger > 0.1 || p.right_trigger > 0.1)
+                        || (focused()
+                            && ([0x01_u8, 0x02, 0x04, 0x05, 0x06].into_iter().any(|vk| {
+                                // SAFETY: plain virtual-key state query for mouse buttons.
+                                let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+                                state < 0
+                            }) || (0x08..=0xFE_u8).any(|vk| {
+                                !(0x10..=0x12).contains(&vk)
+                                    // SAFETY: plain virtual-key state query.
+                                    && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0
+                            }))));
+                self.script_muted = super::script_mute::update(any_held);
+                if keyboard_only {
+                    return None;
+                }
+                if self.script_muted {
+                    return self.pads[0].map(|_| PadState::default());
                 }
                 return self.pad_activity.first_pad(
                     &self.pads,
@@ -3017,11 +3396,17 @@ mod host {
                     scripted,
                 );
             }
+            if keyboard_only {
+                return None;
+            }
+            if self.script_muted {
+                return self.pads[slot].map(|_| PadState::default());
+            }
             self.pads[slot]
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            if matches!(controls(), Controls::Gamepad | Controls::DualSense) {
+            if self.script_muted || matches!(controls(), Controls::Gamepad | Controls::DualSense) {
                 return Vec::new();
             }
             let mut down = scripted();
@@ -3054,6 +3439,7 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            let (low, high) = if self.script_muted { (0, 0) } else { (low, high) };
             // A slot a HID pad has is one XInput left empty. Generic pads do not rumble.
             if let Some(id) = self.hid_slots[slot] {
                 if id & super::generic::ID == 0 {
