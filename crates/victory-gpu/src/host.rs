@@ -462,10 +462,44 @@ unsafe fn ensure_aside<'a>(
     Ok(aside.as_mut().expect("aside initialized"))
 }
 
+/// Waits on Win32 event `event` in `10_000 ms` intervals instead of bare
+/// `INFINITE`. Normal waits (< 10 s) complete in one kernel call with zero
+/// overhead; stalls >= 10 s log `tracing::warn!` with `stage`, elapsed seconds,
+/// and `GetDeviceRemovedReason()`, then continue waiting without aborting.
+///
+/// # Safety
+/// `event` must be a valid, live Win32 event handle for the duration of the wait.
+pub(super) unsafe fn wait_event_watchdog(
+    device: Option<&ID3D12Device>,
+    event: HANDLE,
+    stage: &str,
+) -> windows::Win32::Foundation::WAIT_EVENT {
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    const POLL_MS: u32 = 10_000;
+    let started = std::time::Instant::now();
+    loop {
+        // SAFETY: caller guarantees `event` is a valid live handle.
+        let status = unsafe { WaitForSingleObject(event, POLL_MS) };
+        if status != WAIT_TIMEOUT {
+            return status;
+        }
+        let waited_s = started.elapsed().as_secs();
+        let removed = device.map(|d| {
+            // SAFETY: plain device-removed status query.
+            unsafe { d.GetDeviceRemovedReason() }
+        });
+        tracing::warn!(
+            stage,
+            waited_s,
+            device_removed = ?removed,
+            "GPU fence wait exceeded 10s (still waiting)"
+        );
+    }
+}
+
 /// Runs one 16-byte fence-flushing copy on the `ASIDE` NORMAL-priority `COPY`
 /// queue to ensure prior page-table updates are visible on the GPU.
 fn flush_aside(device: &ID3D12Device, aside: &mut Option<Aside>) -> windows::core::Result<()> {
-    use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
     // SAFETY: caller holds `ASIDE` lock; objects live inside `Aside`.
     unsafe {
         let a = ensure_aside(device, aside)?;
@@ -476,7 +510,7 @@ fn flush_aside(device: &ID3D12Device, aside: &mut Option<Aside>) -> windows::cor
         a.queue.Signal(&a.fence, a.value)?;
         if a.fence.GetCompletedValue() < a.value {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+            wait_event_watchdog(Some(device), a.event, "flush_aside");
         }
         #[cfg(feature = "diagnostics")]
         wbi::check_removed_quiet(device, "mapped_after");
@@ -6186,7 +6220,7 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    wait_event_watchdog(Some(&self.device), self.event, "card_back");
                     stood(waiting);
                     working(was_working);
                     #[cfg(feature = "diagnostics")]
@@ -6936,7 +6970,7 @@ impl Host {
                             working(false);
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
+                            wait_event_watchdog(Some(&self.device), self.event, "settle_late");
                             stood(waiting);
                             working(true);
                         }

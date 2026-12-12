@@ -1743,3 +1743,69 @@ fn root_signature_flags_deny_absent_stages_and_respect_mesh_tier() {
         }
     }
 }
+
+#[test]
+fn d16_shadow_depth_bias_calibration_scopes_strictly_to_unclipped_zero_bias_sloped_d16_psos() {
+    let mut shadow = GraphicsState::default();
+    shadow.targets.NumRenderTargets = 0;
+    shadow.depth_format = DXGI_FORMAT_D16_UNORM;
+    shadow.rasterizer.DepthBias = 0;
+    shadow.rasterizer.SlopeScaledDepthBias = 1.0;
+    shadow.rasterizer.DepthBiasClamp = 0.0015;
+    shadow.rasterizer.DepthClipEnable = false.into();
+
+    // Baked defaults (BIAS=2, SLOPE=1.5) apply when enabled.
+    assert_eq!(GraphicsState::DEFAULT_SHADOW_D16_BIAS, 2);
+    assert_eq!(GraphicsState::DEFAULT_SHADOW_D16_SLOPE, 1.5);
+    let calibrated = shadow.host_rasterizer_with(
+        true,
+        GraphicsState::DEFAULT_SHADOW_D16_BIAS,
+        GraphicsState::DEFAULT_SHADOW_D16_SLOPE,
+    );
+    assert_eq!(calibrated.DepthBias, 2);
+    assert!((calibrated.SlopeScaledDepthBias - 1.5).abs() < 1e-6);
+    assert!((calibrated.DepthBiasClamp - 0.00225).abs() < 1e-6);
+
+    // Explicit opt-out (`VICTORY_SHADOW_DEPTH_BIAS=0`) leaves state untouched.
+    let disabled = shadow.host_rasterizer_with(false, 2, 1.5);
+    assert_eq!(disabled.DepthBias, 0);
+    assert_eq!(disabled.SlopeScaledDepthBias, 1.0);
+    assert_eq!(disabled.DepthBiasClamp, 0.0015);
+
+    // DepthClipEnable = true is untouched.
+    let mut clipped = shadow.clone();
+    clipped.rasterizer.DepthClipEnable = true.into();
+    let r_clipped = clipped.host_rasterizer_with(true, 2, 1.5);
+    assert_eq!(r_clipped.DepthBias, 0);
+    assert_eq!(r_clipped.SlopeScaledDepthBias, 1.0);
+
+    // Non-zero DepthBias is untouched.
+    let mut nonzero_bias = shadow.clone();
+    nonzero_bias.rasterizer.DepthBias = -5;
+    let r_nz = nonzero_bias.host_rasterizer_with(true, 2, 1.5);
+    assert_eq!(r_nz.DepthBias, -5);
+    assert_eq!(r_nz.SlopeScaledDepthBias, 1.0);
+
+    // Z-prepass (slope == 0.0) is untouched.
+    let mut zpre = shadow.clone();
+    zpre.rasterizer.SlopeScaledDepthBias = 0.0;
+    let r_zpre = zpre.host_rasterizer_with(true, 2, 1.5);
+    assert_eq!(r_zpre.DepthBias, 0);
+    assert_eq!(r_zpre.SlopeScaledDepthBias, 0.0);
+
+    // Non-D16_UNORM formats (D32_FLOAT_S8X24_UINT, D24_UNORM_S8_UINT) are untouched.
+    for fmt in [DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT] {
+        let mut other = shadow.clone();
+        other.depth_format = fmt;
+        let r_other = other.host_rasterizer_with(true, 2, 1.5);
+        assert_eq!(r_other.DepthBias, 0);
+        assert_eq!(r_other.SlopeScaledDepthBias, 1.0);
+    }
+
+    // Colour-target PSO with D16_UNORM is untouched.
+    let mut color = shadow.clone();
+    color.targets.NumRenderTargets = 1;
+    let r_color = color.host_rasterizer_with(true, 2, 1.5);
+    assert_eq!(r_color.DepthBias, 0);
+    assert_eq!(r_color.SlopeScaledDepthBias, 1.0);
+}

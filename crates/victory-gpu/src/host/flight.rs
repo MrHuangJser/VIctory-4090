@@ -2355,7 +2355,7 @@ pub(super) unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HA
             "{context}: SetEventOnCompletion({target}) failed: {e}"
         ));
     }
-    let status = unsafe { WaitForSingleObject(event, INFINITE) };
+    let status = unsafe { wait_event_watchdog(host().map(|h| &h.device), event, context) };
     if status != WAIT_OBJECT_0 {
         fail(format_args!("{context}: fence wait failed: {status:?}"));
     }

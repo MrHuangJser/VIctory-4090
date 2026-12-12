@@ -1932,6 +1932,52 @@ pub(crate) fn texture_format(this: This) -> Option<u32> {
     (r.desc.dimension != BUFFER).then(|| pc_format(r.desc.format))
 }
 
+/// Restores WDDM residency (`MakeResident` if evicted) and original priority
+/// (`Critical`/`Elevated` if demoted to `Low`) on an already-created `HostTexture`
+/// when `hosted(this, true)` hits its fast `made.is_some()` path.
+/// Fast path when neither evicted nor demoted: 2 `Relaxed`/`Acquire` loads (~1 cycle).
+#[cfg(windows)]
+#[inline]
+fn restore_rt_residency(
+    flags: u32,
+    host: &HostTexture,
+    twin: Option<&std::sync::Arc<Twin>>,
+) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    if host.evicted.load(Acquire) {
+        if let Some(h) = crate::host::host() {
+            let mut res = Vec::with_capacity(3);
+            res.push(&host.texture);
+            if let Some(t) = twin {
+                res.push(&t.colour.texture);
+                if let Some(p) = t.plane.as_ref() {
+                    res.push(&p.texture);
+                }
+            }
+            if crate::residency::make_resident_resources(&h.device, &res) {
+                host.evicted.store(false, Release);
+                host.demoted.store(false, Relaxed);
+                if let Some(prio) = crate::residency::for_texture_flags(flags) {
+                    for r_item in &res {
+                        crate::residency::set_resource(&h.device, r_item, prio);
+                    }
+                }
+            }
+        }
+    } else if host.demoted.swap(false, Relaxed)
+        && let Some(h) = crate::host::host()
+        && let Some(prio) = crate::residency::for_texture_flags(flags)
+    {
+        crate::residency::set_resource(&h.device, &host.texture, prio);
+        if let Some(t) = twin {
+            crate::residency::set_resource(&h.device, &t.colour.texture, prio);
+            if let Some(p) = t.plane.as_ref() {
+                crate::residency::set_resource(&h.device, &p.texture, prio);
+            }
+        }
+    }
+}
+
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
@@ -1942,7 +1988,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     {
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        if made.is_some() {
+        if let Some((host, twin)) = made.as_ref() {
+            if make {
+                restore_rt_residency(r.desc.flags, host, twin.as_ref());
+            }
             let now = crate::host::moment();
             if r.host.used.load(Relaxed) != now {
                 r.host.used.store(now, Relaxed);
@@ -2098,42 +2147,6 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             SLOT_EVICT[4].fetch_add(u64::from(!crate::host::long_ago(evicted, FAST_BACK_MS, 0)), Relaxed);
             SLOT_EVICT[5].fetch_add(now.wrapping_sub(evicted) & 0xffff_ffff, Relaxed);
             r.host.slot_returned.store(now.max(1), Relaxed);
-        }
-    }
-    if make && let Some((host, twin)) = made.as_ref() {
-        // 1-cycle fast path: only runs on rare re-entry into an evicted or
-        // 30s-idle demoted mode-switch RT (e.g. re-opening Pause Menu).
-        if host.evicted.load(std::sync::atomic::Ordering::Acquire) {
-            if let Some(h) = crate::host::host() {
-                let mut res = Vec::with_capacity(3);
-                res.push(&host.texture);
-                if let Some(t) = twin.as_ref() {
-                    res.push(&t.colour.texture);
-                    if let Some(p) = t.plane.as_ref() {
-                        res.push(&p.texture);
-                    }
-                }
-                if crate::residency::make_resident_resources(&h.device, &res) {
-                    host.evicted.store(false, Release);
-                    host.demoted.store(false, Relaxed);
-                    if let Some(prio) = crate::residency::for_texture_flags(r.desc.flags) {
-                        for r_item in &res {
-                            crate::residency::set_resource(&h.device, r_item, prio);
-                        }
-                    }
-                }
-            }
-        } else if host.demoted.swap(false, Relaxed)
-            && let Some(h) = crate::host::host()
-            && let Some(prio) = crate::residency::for_texture_flags(r.desc.flags)
-        {
-            crate::residency::set_resource(&h.device, &host.texture, prio);
-            if let Some(t) = twin.as_ref() {
-                crate::residency::set_resource(&h.device, &t.colour.texture, prio);
-                if let Some(p) = t.plane.as_ref() {
-                    crate::residency::set_resource(&h.device, &p.texture, prio);
-                }
-            }
         }
     }
     let now = crate::host::moment();
@@ -3435,8 +3448,10 @@ pub(crate) fn let_go_idle() {
     }
     // Every 5 s, also reclaim dead render targets / UAVs (whose title address
     // is unmapped OR VA-superseded by a newer target in `TARGETS_AT`) and
-    // losslessly demote/evict long-idle mode-switch RTs (`Low` @ 30s, `Evict`
-    // @ 60s when unreferenced). Cursor-resumed in 512-entry lock chunks.
+    // losslessly demote long-idle mode-switch RTs (`Priority::Low` @ 30s;
+    // manual `ID3D12Device::Evict` @ 60s is opt-in via `VICTORY_IDLE_RT_EVICT=1`).
+    // Never call `committed()`, `SetResidencyPriority`, or `Evict` while holding
+    // `TEXTURES` so `victory-sweep` cannot create lock-order stalls.
     static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static DEAD_RT_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let now_ms = crate::host::now_ms();
@@ -3446,6 +3461,7 @@ pub(crate) fn let_go_idle() {
         let dead_rt_start = std::time::Instant::now();
         let (dead_max_entries, dead_budget) = let_go_idle_phase_budget(flush != 0, over_line, non_green);
         let newest_targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let allow_manual_evict = idle_rt_evict_enabled();
         let mut cursor = dead_rt_cursor;
         let mut looked = 0usize;
         let mut dead_rts = 0u64;
@@ -3454,6 +3470,9 @@ pub(crate) fn let_go_idle() {
         let mut evicted_rts = 0u64;
         let mut evicted_bytes = 0u64;
         let mut dead_to_retire = Vec::new();
+        let mut unmapped_check: Vec<(usize, *const u8)> = Vec::new();
+        let mut demote_batch: Vec<(std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>)> = Vec::new();
+        let mut evict_batch: Vec<(std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>)> = Vec::new();
         while looked < dead_max_entries && (flush != 0 || dead_rt_start.elapsed() < dead_budget) {
             let mut chunk_count = 0usize;
             let mut next = 0usize;
@@ -3468,11 +3487,8 @@ pub(crate) fn let_go_idle() {
                     if used == 0 || fills(&r.desc) {
                         continue;
                     }
-                    let unmapped = matches!(r.backing, Backing::Address(_))
-                        && !crate::texture::committed(r.data().cast_const(), 1);
                     let is_superseded = superseded(&newest_targets, at, r.data() as u64);
-                    let is_dead = (unmapped || is_superseded) && crate::host::long_ago(used, 5_000, 15);
-                    if is_dead {
+                    if is_superseded && crate::host::long_ago(used, 5_000, 15) {
                         let gone = {
                             let Ok(mut made) = r.host.made.try_lock() else { continue };
                             let idle = made.as_ref().is_some_and(|(host, _)| {
@@ -3496,12 +3512,14 @@ pub(crate) fn let_go_idle() {
                         }
                         continue;
                     }
-                    // P3: lossless residency demotion (`Low` @ 30s) & `ID3D12Device::Evict`
-                    // (@ 60s, 180f, strictly unreferenced) for mode-switch RTs/DSs/UAVs.
+                    if matches!(r.backing, Backing::Address(_)) && crate::host::long_ago(used, 5_000, 15) {
+                        unmapped_check.push((at, r.data().cast_const()));
+                    }
+                    // P3: collect demote/evict candidates under `TEXTURES`, then execute
+                    // `SetResidencyPriority` / `Evict` strictly AFTER dropping `TEXTURES`.
                     if crate::residency::for_texture_flags(r.desc.flags).is_some()
                         && !r.host.shared_alias.load(Relaxed)
                         && crate::host::long_ago(used, IDLE_RT_DEMOTE_MS, IDLE_RT_DEMOTE_FRAMES)
-                        && let Some(h) = crate::host::host()
                     {
                         let Ok(made) = r.host.made.try_lock() else { continue };
                         let Some((host, twin)) = made.as_ref() else { continue };
@@ -3509,7 +3527,8 @@ pub(crate) fn let_go_idle() {
                             continue;
                         }
                         let cur_used = r.host.used.load(Relaxed);
-                        let unref = std::sync::Arc::strong_count(host) == 1
+                        let unref = allow_manual_evict
+                            && std::sync::Arc::strong_count(host) == 1
                             && crate::host::references(&host.texture) == 1
                             && twin.as_ref().is_none_or(|t| {
                                 std::sync::Arc::strong_count(t) == 1
@@ -3518,7 +3537,8 @@ pub(crate) fn let_go_idle() {
                                         .as_ref()
                                         .is_none_or(|p| crate::host::references(&p.texture) == 1)
                             });
-                        let evict_due = evicted_rts < 32
+                        let evict_due = allow_manual_evict
+                            && (evicted_rts as usize + evict_batch.len()) < 32
                             && crate::host::long_ago(cur_used, IDLE_RT_EVICT_MS, IDLE_RT_EVICT_FRAMES);
                         let demote_due =
                             crate::host::long_ago(cur_used, IDLE_RT_DEMOTE_MS, IDLE_RT_DEMOTE_FRAMES);
@@ -3530,48 +3550,107 @@ pub(crate) fn let_go_idle() {
                             false,
                         ) {
                             IdleRtAction::Evict => {
-                                let mut res = Vec::with_capacity(3);
-                                res.push(&host.texture);
-                                if let Some(t) = twin.as_ref() {
-                                    res.push(&t.colour.texture);
-                                    if let Some(p) = t.plane.as_ref() {
-                                        res.push(&p.texture);
-                                    }
-                                }
-                                if crate::residency::evict_resources(&h.device, &res) {
-                                    host.evicted.store(true, std::sync::atomic::Ordering::Release);
-                                    host.demoted.store(true, Relaxed);
-                                    evicted_rts += 1;
-                                    evicted_bytes = evicted_bytes.saturating_add(host.bytes);
-                                }
+                                evict_batch.push((host.clone(), twin.clone()));
                             }
                             IdleRtAction::DemoteLow => {
-                                crate::residency::set_resource(
-                                    &h.device,
-                                    &host.texture,
-                                    crate::residency::Priority::Low,
-                                );
-                                if let Some(t) = twin.as_ref() {
-                                    crate::residency::set_resource(
-                                        &h.device,
-                                        &t.colour.texture,
-                                        crate::residency::Priority::Low,
-                                    );
-                                    if let Some(p) = t.plane.as_ref() {
-                                        crate::residency::set_resource(
-                                            &h.device,
-                                            &p.texture,
-                                            crate::residency::Priority::Low,
-                                        );
-                                    }
-                                }
-                                host.demoted.store(true, Relaxed);
-                                demoted_rts += 1;
+                                demote_batch.push((host.clone(), twin.clone()));
                             }
                             IdleRtAction::Keep => {}
                         }
                     }
                 }
+            }
+            // All OS/D3D12 residency calls run strictly OUTSIDE `TEXTURES`.
+            if !unmapped_check.is_empty() {
+                let confirmed_unmapped: Vec<usize> = unmapped_check
+                    .drain(..)
+                    .filter(|&(_, ptr)| !crate::texture::committed(ptr, 1))
+                    .map(|(at, _)| at)
+                    .collect();
+                if !confirmed_unmapped.is_empty() {
+                    let all = textures();
+                    for at in confirmed_unmapped {
+                        if !all.contains(&at) {
+                            continue;
+                        }
+                        // SAFETY: `at` re-verified in `TEXTURES` under lock.
+                        let r = unsafe { &*(at as *const Resource) };
+                        let Ok(mut made) = r.host.made.try_lock() else { continue };
+                        let idle = made.as_ref().is_some_and(|(host, _)| {
+                            crate::host::long_ago(r.host.used.load(Relaxed), 5_000, 15)
+                                && std::sync::Arc::strong_count(host) == 1
+                                && crate::host::references(&host.texture) == 1
+                        });
+                        if idle {
+                            r.host.used.store(0, Relaxed);
+                            r.host.twin_tried.store(false, Relaxed);
+                            r.host.has_twin_allocated.store(false, Relaxed);
+                            if let Some((host, twin)) = made.take() {
+                                dead_rts += 1;
+                                dead_bytes += host.bytes;
+                                dead_to_retire.push((host, twin));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(h) = crate::host::host() {
+                for (host, twin) in demote_batch.drain(..) {
+                    if !host.demoted.swap(true, Relaxed) {
+                        crate::residency::set_resource(
+                            &h.device,
+                            &host.texture,
+                            crate::residency::Priority::Low,
+                        );
+                        if let Some(t) = twin.as_ref() {
+                            crate::residency::set_resource(
+                                &h.device,
+                                &t.colour.texture,
+                                crate::residency::Priority::Low,
+                            );
+                            if let Some(p) = t.plane.as_ref() {
+                                crate::residency::set_resource(
+                                    &h.device,
+                                    &p.texture,
+                                    crate::residency::Priority::Low,
+                                );
+                            }
+                        }
+                        demoted_rts += 1;
+                    }
+                }
+                for (host, twin) in evict_batch.drain(..) {
+                    // `strong_count == 2`: only `r.host.made` + our local clone hold it,
+                    // and `references == 1`: zero descriptor slots or in-flight lists.
+                    let still_unref = std::sync::Arc::strong_count(&host) == 2
+                        && crate::host::references(&host.texture) == 1
+                        && twin.as_ref().is_none_or(|t| {
+                            std::sync::Arc::strong_count(t) == 2
+                                && crate::host::references(&t.colour.texture) == 1
+                                && t.plane
+                                    .as_ref()
+                                    .is_none_or(|p| crate::host::references(&p.texture) == 1)
+                        });
+                    if still_unref && !host.evicted.load(Relaxed) {
+                        let mut res = Vec::with_capacity(3);
+                        res.push(&host.texture);
+                        if let Some(t) = twin.as_ref() {
+                            res.push(&t.colour.texture);
+                            if let Some(p) = t.plane.as_ref() {
+                                res.push(&p.texture);
+                            }
+                        }
+                        if crate::residency::evict_resources(&h.device, &res) {
+                            host.evicted.store(true, std::sync::atomic::Ordering::Release);
+                            host.demoted.store(true, Relaxed);
+                            evicted_rts += 1;
+                            evicted_bytes = evicted_bytes.saturating_add(host.bytes);
+                        }
+                    }
+                }
+            } else {
+                demote_batch.clear();
+                evict_batch.clear();
             }
             for (host, twin) in dead_to_retire.drain(..) {
                 crate::host::retire(host);
@@ -3914,6 +3993,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let mut unslotted = Vec::new();
     let mut raws = std::collections::HashMap::new();
     let mut unmapped_raws = std::collections::HashSet::new();
+    let mut unmapped_check: Vec<(usize, usize, usize)> = Vec::new();
     let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
     let gather_start = std::time::Instant::now();
     let mut cursor = if forced { 0 } else { GATHER_CURSOR.load(Relaxed) };
@@ -3922,7 +4002,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         let mut chunk_count = 0usize;
         let mut next = 0usize;
         {
-            let reading = crate::watch::title_memory_reading_now();
+            // Never acquire `title_memory_reading_now()` (`RANGES.read(ALL)`)
+            // before `textures()` (`TEXTURES`): collect placed candidates under
+            // `TEXTURES` and check `wholly_unmapped` strictly after dropping it.
             let all = textures();
             for &at in all.range(cursor..).take(GATHER_CHUNK) {
                 chunk_count += 1;
@@ -3956,13 +4038,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                         raws.insert(raw, at);
                         if r.host.placed.load(Relaxed)
                             && let Backing::Address(address) = r.backing
-                            && let Some(ref reading) = reading
                             && let Some(size) = texture_layout(&r.desc)
                                 .and_then(|layout| layout_footprint(&r.desc, &layout))
                                 .and_then(|footprint| usize::try_from(footprint.size).ok())
-                            && crate::texture::wholly_unmapped(address as usize, size, reading)
                         {
-                            unmapped_raws.insert(raw);
+                            unmapped_check.push((raw, address as usize, size));
                         }
                     }
                 }
@@ -3975,6 +4055,15 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         }
         if chunk_count < GATHER_CHUNK {
             break;
+        }
+    }
+    if !unmapped_check.is_empty()
+        && let Some(reading) = crate::watch::title_memory_reading_now()
+    {
+        for (raw, address, size) in unmapped_check {
+            if crate::texture::wholly_unmapped(address, size, &reading) {
+                unmapped_raws.insert(raw);
+            }
         }
     }
     let (mut n, mut bytes) = (0u64, 0u64);
@@ -4100,6 +4189,15 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
     }
     (n, bytes)
+}
+
+/// Manual `ID3D12Device::Evict()` on 60s-idle unreferenced RTs is opt-in
+/// (`VICTORY_IDLE_RT_EVICT=1`, default OFF). By default, only lossless
+/// `Priority::Low` demotion (restored on next `hosted(this, true)`) runs so
+/// WDDM VidMm handles paging with zero eviction-hang hazard.
+#[cfg(any(windows, test))]
+fn idle_rt_evict_enabled() -> bool {
+    crate::asked_for!("VICTORY_IDLE_RT_EVICT")
 }
 
 /// Idle thresholds for lossless mode-switch RT residency maintenance (`Wave 23 Track D P3`).

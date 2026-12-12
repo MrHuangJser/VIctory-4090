@@ -2491,3 +2491,54 @@ fn sim_rt_32min_mode_switch_and_lazy_depth_twin_vram_savings() {
     assert_eq!(w23_reentered, 1, "re-entering an evicted mode-switch RT restores residency cleanly");
     assert!(saved_mb >= 1_000, "Track D P1+P2+P3 must save >= 1,000 MB raw RT+twin VRAM (saved {saved_mb} MB)");
 }
+
+#[cfg(windows)]
+#[test]
+fn hosted_fast_path_restores_demoted_and_evicted_residency_on_reuse() {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let Some(host) = crate::host::host() else { return };
+    let null = std::ptr::null();
+    let desc = ResourceDesc {
+        flags: 1, // ALLOW_RENDER_TARGET
+        ..texture(64, 64, 28, 1)
+    };
+    let mut res = null;
+    assert_eq!(
+        create_committed(
+            null,
+            &PROPERTIES,
+            0,
+            &desc,
+            0,
+            null.cast(),
+            &RESOURCE_IIDS[0],
+            &mut res
+        ),
+        S_OK
+    );
+    let (h1, _) = hosted(res, true).expect("host RT created");
+    assert!(!h1.demoted.load(Relaxed));
+    assert!(!h1.evicted.load(Acquire));
+
+    // 1) Simulate 30s-idle demotion to Low: hosted(res, true) must clear `demoted`
+    //    on its `made.is_some()` fast path (while `hosted(res, false)` leaves it untouched).
+    h1.demoted.store(true, Relaxed);
+    let _ = hosted(res, false);
+    assert!(h1.demoted.load(Relaxed), "diagnostic hosted(false) must not clear demoted");
+    let _ = hosted(res, true);
+    assert!(!h1.demoted.load(Relaxed), "hosted(true) fast path must restore demoted RT");
+
+    // 2) Simulate opt-in Evict + MakeResident round-trip on live GPU.
+    if crate::residency::evict_resources(&host.device, &[&h1.texture]) {
+        h1.evicted.store(true, Release);
+        h1.demoted.store(true, Relaxed);
+        let _ = hosted(res, false);
+        assert!(h1.evicted.load(Acquire), "diagnostic hosted(false) must not MakeResident");
+        let _ = hosted(res, true);
+        assert!(!h1.evicted.load(Acquire), "hosted(true) fast path must MakeResident evicted RT");
+        assert!(!h1.demoted.load(Relaxed), "hosted(true) fast path must clear demoted after MakeResident");
+    }
+
+    // 3) Manual Evict is opt-in (default OFF).
+    assert!(!idle_rt_evict_enabled(), "VICTORY_IDLE_RT_EVICT must default to OFF");
+}

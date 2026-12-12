@@ -3660,6 +3660,28 @@ Per user request, stashed uncommitted experimental WIP (`wip-before-b5510ecd-vis
 - **Visual QA (2/2 Consecutive Sign-Off: `PID 21916` `4,921` frames + `PID 24496` `5,318` frames = `10,239` unique frames across all 4 districts)**: **`0` confirmed defects**, `0` black textures, instant full-detail warp-in texture streaming.
 - **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --locked`, and `cargo xtask policy --staged` all pass.
 
+---
+
+## 2026-12-12 (Wave 23.1): 66-Min Freeze Root-Cause Fix (`hosted()` Unreachable Restore + `slot_evict` Lock Inversion + 10s Fence Watchdog) & Nighttime Headlight `D16_UNORM` Calibration
+
+### 1. Problem #1 — Nighttime Car Headlight Striped Shadow Acne (Online Spec Research + Minimal Fix)
+- **Root Cause (Verified Against D3D12 Spec §15.10, Mesa `radv`/`radeonsi`, DXVK/vkd3d-proton, and 4 Controlled Live Runs)**:
+  - Codebase audit confirmed zero translation bugs in `subobject(10)` `D3D12_RASTERIZER_DESC`, `D16_UNORM (55)` / `R16_UNORM (56)` views, comparison samplers, `sampleCmp`/`sampleCmpLevelZero`, or `SV_Position`.
+  - All `1,763` title shadow PSOs ship `D16_UNORM (55)` ($r = 1/65535$), `DepthBias = 0`, `DepthClipEnable = false`, `DepthFunc = LESS`, `SlopeScaledDepthBias = +0.453..+2.266`, `DepthBiasClamp = +0.00056..+0.00375`.
+  - AMD RDNA2 `PA_SU_POLY_OFFSET` (`POLY_OFFSET_NEG_NUM_DB_BITS=-16`, `scale * 16.0f`) evaluates a more conservative slope/offset than NVIDIA Ada's strict $\max(|\partial z/\partial x|, |\partial z/\partial y|)$ (up to $\sqrt{2}\times$–$2\times$ delta on diagonal grazing slopes — the same cross-vendor UNORM depth-bias delta that motivated `VK_EXT_depth_bias_control`). On NVIDIA Ada at grazing headlight-to-road angles, biased depth falls 1–2 `D16_UNORM` ULPs short, producing periodic moiré self-shadowing bands (persisting identically at `HW_RT=0` and `VICTORY_FAST_FLOAT=0`).
+- **Fix (`crates/victory-gpu/src/pipeline/host.rs`, `tests/unit/pipeline/host.rs`)**:
+  - Re-enabled opt-outable `VICTORY_SHADOW_DEPTH_BIAS` (`toggled!`, default ON) strictly scoped to `depth_only() && D16_UNORM && DepthBias == 0 && SlopeScaledDepthBias > 0.0 && !DepthClipEnable`, using conservative defaults `DEFAULT_SHADOW_D16_BIAS = 2` and `DEFAULT_SHADOW_D16_SLOPE = 1.5` (scaling both `SlopeScaledDepthBias` and `DepthBiasClamp`, overridable via `VICTORY_SHADOW_D16_BIAS` / `VICTORY_SHADOW_D16_SLOPE`, zero shader cache bust, zero VRAM/perf cost).
+
+### 2. Problem #2 — 66-Minute Freeze Root-Cause Fix (`victory-nvidia-20261212-062206-28292.log`, `07:27:49.565Z`)
+- **Forensics**: At 66 min (`19,532 / 21,719 MB` VRAM, `bar_heaps = 3,244 MB`, `bar_slack = 358 MB`, `0` errors), all title and GPU threads froze silently for 51 s immediately after `victory-sweep` entered `resource::let_go_idle()`, leaving only the independent `xmem` 10 s timer ticking with `0` maps/faults/GPU reads.
+- **Two Confirmed Root-Cause Bugs Fixed (`crates/victory-gpu/src/resource.rs`, `tests/unit/resource.rs`)**:
+  1. **Unreachable `hosted()` `MakeResident` / Priority Restore (`resource.rs:1945` vs `2103-2138`)**: `hosted()` returned early on `if made.is_some()`, making Wave 23 Track D P3's `host.evicted` (`MakeResident`) and `host.demoted` (`Priority::Critical` restore) block 100% unreachable. Moved 1-cycle `restore_rt_residency` inside the `made.is_some()` fast path, gated manual `ID3D12Device::Evict()` behind opt-in `VICTORY_IDLE_RT_EVICT=1` (default OFF; lossless `Priority::Low` demotion + fixed restore remains ON), and moved `committed()` / `SetResidencyPriority` / opt-in `Evict` strictly outside `TEXTURES`.
+  2. **AB-BA Lock-Order Deadlock (`resource.rs:3925-3926`)**: `slot_evict()` acquired `title_memory_reading_now()` (`RANGES.read(ALL)`) before blocking on `textures()` (`TEXTURES`), inverting `try_evict_entry` (`TEXTURES -> made -> RANGES`) and deadlocking the entire process against concurrent `xmem` `RANGES.write()`. Fixed by gathering placed texture candidates under `TEXTURES`, dropping `TEXTURES`, and calling `title_memory_reading_now()` strictly outside `TEXTURES`.
+- **Watchdog Hardening (`crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/host/flight.rs`)**:
+  - Replaced bare `WaitForSingleObject(..., INFINITE)` in `flush_aside`, `card_back`, `settle`, and `wait_host_fence` with `wait_event_watchdog` (10 s polling loop logging stage + `GetDeviceRemovedReason()` on stall while continuing to wait).
+- **Pre-Commit CI Gate**: `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --locked -p victory-gpu --lib -- --test-threads=1`, `cargo xtask policy --staged`, and release build + sync to `vise-runner\victory.exe`.
+
+
 
 
 
