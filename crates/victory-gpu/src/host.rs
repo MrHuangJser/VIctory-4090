@@ -3163,10 +3163,9 @@ struct Deferred {
     /// on this open command list so consecutive reads without an intervening
     /// write do not emit redundant `CopyBufferRegion` calls.
     in_list_synced: std::collections::HashMap<(usize, usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
-    /// Ranges declared written by shaders since the list last wrote title
-    /// memory (host copy, address, bytes): declaring them again would
-    /// change nothing.
-    gpu_written: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Last revision at which (shadow, address, length, resident) was current.
+    gpu_written: std::collections::HashMap<(usize, usize, usize), (u64, bool), std::hash::BuildHasherDefault<AddressHash>>,
+    write_revision: u64,
     /// Ranges declared written by shaders since the open batched clamp
     /// ([`HostList::batch_opened`]).
     batch_writes: Option<crate::indirect::batch::WriteLog>,
@@ -3694,6 +3693,67 @@ fn collect_deferred_ask_ranges(
 }
 
 impl Deferred {
+    /// A repeated declaration is redundant only if no other copy has written
+    /// any of those bytes since. Rechecking only the changed suffix avoids
+    /// a full list scan for each buffer in a loop over disjoint writes.
+    #[inline]
+    fn declare_write(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, at: usize, len: usize, resident: bool) {
+        if len == 0 {
+            return;
+        }
+        if declare_once() {
+            let end = at.saturating_add(len);
+            // Compact short runs of alternating resident aliases. Keep every
+            // distinct writer for hazard checks, in last-occurrence order.
+            // Never move across a refresh, a readback or another kind of step.
+            if resident && !self.gpu_written.is_empty() {
+                for (i, step) in self.copies.iter().enumerate().rev().take(4) {
+                    let Step::GpuWriteResident(w, lo, n) = step else { break };
+                    if *lo >= end || at >= lo.saturating_add(*n) {
+                        break;
+                    }
+                    if *lo == at && *n == len && std::sync::Arc::ptr_eq(w, shadow) {
+                        if i + 1 < self.copies.len() {
+                            self.copies[i..].rotate_left(1);
+                            self.write_revision += 1;
+                        }
+                        return;
+                    }
+                }
+            }
+
+            let key = (std::sync::Arc::as_ptr(shadow) as usize, at, len);
+            let stamp = self.gpu_written.entry(key).or_insert((0, resident));
+            if stamp.0 != 0 && stamp.1 == resident {
+                // Each revision appends one write or moves one to the back.
+                // Thus all changes since the stamp are among the last N writes.
+                let mut remaining = self.write_revision - stamp.0;
+                if remaining == 0 {
+                    return;
+                }
+                for step in self.copies.iter().rev() {
+                    if let Step::GpuWrite(w, lo, n) | Step::GpuWriteResident(w, lo, n) = step {
+                        if *lo < end && at < lo.saturating_add(*n) && !std::sync::Arc::ptr_eq(w, shadow) {
+                            break;
+                        }
+                        remaining -= 1;
+                        if remaining == 0 {
+                            stamp.0 = self.write_revision;
+                            return;
+                        }
+                    }
+                }
+            }
+            self.write_revision += 1;
+            *stamp = (self.write_revision, resident);
+        }
+        self.copies.push(if resident {
+            Step::GpuWriteResident(shadow.clone(), at, len)
+        } else {
+            Step::GpuWrite(shadow.clone(), at, len)
+        });
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {

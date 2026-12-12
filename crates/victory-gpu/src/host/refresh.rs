@@ -271,6 +271,8 @@ pub(super) struct Batch {
     pub(super) gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     pub(super) declared: Vec<Declared>,
     pub(super) declared_at: ByCopy<usize>,
+    /// Scratch for last-write deduplication, independent of readback ranges.
+    resident_seen: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     /// Write-combined GPU-resident writes (`Step::GpuWriteResident`) collected
     /// during `run_deferred` and committed into `GPU_RESIDENT_MAP` strictly in
     /// `Host::submit` order (after `cross::plan` resolves prior writers).
@@ -687,18 +689,39 @@ impl Batch {
         address: usize,
         len: usize,
     ) {
-        if len == 0 {
+        let end = address.saturating_add(len);
+        if address >= end {
             return;
         }
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if !self.gpu_writes_seen.insert((key, address, len)) {
-            return;
+        // There is no consumer of this list before publication. A complete
+        // overwrite replaces the previous owner; never bridge a gap.
+        if let Some((prev, lo, hi)) = self.resident_writes.last_mut() {
+            if address == *lo && end == *hi {
+                if !std::sync::Arc::ptr_eq(prev, shadow) {
+                    *prev = shadow.clone();
+                }
+                return;
+            }
+            if std::sync::Arc::ptr_eq(prev, shadow) && address <= *hi && *lo <= end {
+                *lo = (*lo).min(address);
+                *hi = (*hi).max(end);
+                return;
+            }
         }
-        self.resident_writes.push((shadow.clone(), address, address.saturating_add(len)));
+        self.resident_writes.push((shadow.clone(), address, end));
     }
 
     pub(super) fn take_resident_writes(&mut self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-        std::mem::take(&mut self.resident_writes)
+        let mut writes = std::mem::take(&mut self.resident_writes);
+        if writes.len() > 1 {
+            // Keep the LAST occurrence of each exact range, irrespective of
+            // shadow. Partly overlapping ranges must replay in original order.
+            writes.reverse();
+            writes.retain(|&(_, lo, hi)| self.resident_seen.insert((lo, hi)));
+            self.resident_seen.clear();
+            writes.reverse();
+        }
+        writes
     }
 
     #[inline(always)]

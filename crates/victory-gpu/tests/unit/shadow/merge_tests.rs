@@ -1004,6 +1004,31 @@ fn perf_screen_wave10_p3_page_merge_runs() {
 }
 
 #[test]
+fn gpu_resident_replacing_a_prefix_keeps_the_same_writers_live_tail() {
+    use super::{Shadow, gpu_resident_for_each_overlapping, gpu_resident_invalidate_range, gpu_resident_record};
+
+    let mut a_mem = vec![0u8; 2 * PIECE];
+    let mut b_mem = vec![0u8; PIECE];
+    let base = a_mem.as_mut_ptr() as usize;
+    let mid = base + PIECE;
+    let end = mid + PIECE;
+    let a = Shadow::unbacked(base as u64, a_mem.as_mut_ptr(), a_mem.len() as u64, true);
+    let b = Shadow::unbacked(base as u64, b_mem.as_mut_ptr(), b_mem.len() as u64, true);
+
+    // A owns both pieces, B overwrites the first, then A reclaims just that piece.
+    gpu_resident_record(&a, base, end);
+    gpu_resident_record(&b, base, mid);
+    gpu_resident_record(&a, base, mid);
+
+    let mut got = Vec::new();
+    gpu_resident_for_each_overlapping(base, end, |writer, lo, hi| {
+        got.push((writer.id(), lo - base, hi - base));
+    });
+    gpu_resident_invalidate_range(base, end);
+    assert_eq!(got, [(a.id(), 0, 2 * PIECE)]);
+}
+
+#[test]
 fn gpu_resident_map_record_override_invalidate_and_drop_cleanup() {
     use super::{
         Shadow, gpu_resident_for_each_overlapping, gpu_resident_invalidate_range, gpu_resident_record,
@@ -1351,4 +1376,36 @@ fn gpu_resident_invalidate_runs_batches_multiple_holes_under_single_lock() {
     assert_eq!(after, remaining);
 
     gpu_resident_invalidate_range(base, base + 8 * 4096);
+}
+
+#[test]
+fn gpu_resident_overwrites_and_holes_match_a_byte_oracle() {
+    use super::{Shadow, gpu_resident_for_each_overlapping, gpu_resident_invalidate_range, gpu_resident_record};
+
+    let mut data = [0u8; 32];
+    let base = data.as_mut_ptr() as usize;
+    let copies = [0; 3].map(|_| Shadow::unbacked(base as u64, data.as_mut_ptr(), 32, true));
+    let mut expected = [None; 32];
+    let mut seed = 943u32;
+    for step in 0..1024 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let lo = (seed >> 16) as usize % 32;
+        let hi = lo + (seed >> 8) as usize % (33 - lo);
+        let writer = copies.get((seed >> 28) as usize % 4);
+        if let Some(w) = writer {
+            gpu_resident_record(w, base + lo, base + hi);
+        } else {
+            gpu_resident_invalidate_range(base + lo, base + hi);
+        }
+        expected[lo..hi].fill(writer.map(|s| s.id()));
+        let mut got = [None; 32];
+        let mut last = None;
+        gpu_resident_for_each_overlapping(base, base + 32, |w, a, b| {
+            assert!(a < b && last.is_none_or(|(end, id)| end < a || (end == a && id != w.id())));
+            got[a - base..b - base].fill(Some(w.id()));
+            last = Some((b, w.id()));
+        });
+        assert_eq!(got, expected, "operation {step}");
+    }
+    gpu_resident_invalidate_range(base, base + 32);
 }

@@ -1983,6 +1983,34 @@ fn collect_deferred_ask_ranges_scans_unsummarized_list_inline_without_dropping_s
 }
 
 #[test]
+fn gpu_resident_batch_keeps_the_last_write_through_a_repeated_alias() {
+    use crate::shadow::{gpu_resident_for_each_overlapping, gpu_resident_invalidate_range, gpu_resident_record};
+
+    let mut a_mem = vec![0u8; 3 * PAGE];
+    let mut b_mem = vec![0u8; 2 * PAGE];
+    let base = a_mem.as_mut_ptr() as usize;
+    let a = Shadow::unbacked(base as u64, a_mem.as_mut_ptr(), a_mem.len() as u64, true);
+    let b = Shadow::unbacked((base + PAGE) as u64, b_mem.as_mut_ptr(), b_mem.len() as u64, true);
+
+    // Three lists in one submission. B keeps only the part outside A's final write.
+    let mut batch = Batch::default();
+    batch.note_gpu_write_resident(&a, base, 2 * PAGE);
+    batch.note_gpu_write_resident(&b, base + PAGE, 2 * PAGE);
+    batch.note_gpu_write_resident(&a, base, 2 * PAGE);
+    assert!(batch.take_declared().is_empty());
+    for (writer, lo, hi) in batch.take_resident_writes() {
+        gpu_resident_record(&writer, lo, hi);
+    }
+
+    let mut got = Vec::new();
+    gpu_resident_for_each_overlapping(base, base + 3 * PAGE, |writer, lo, hi| {
+        got.push((writer.id(), lo - base, hi - base));
+    });
+    gpu_resident_invalidate_range(base, base + 3 * PAGE);
+    assert_eq!(got, [(a.id(), 0, 2 * PAGE), (b.id(), 2 * PAGE, 3 * PAGE)]);
+}
+
+#[test]
 fn gpu_write_resident_records_in_gpu_write_ranges_without_setting_summary_gpu_writes() {
     use super::{Deferred, Step};
     let mut mem = vec![0u8; 2 * PAGE];
@@ -2052,4 +2080,30 @@ fn span_slot_packs_into_one_cache_line_and_clone_arc_preserves_refcount() {
     assert!(reused.spans.is_empty());
     assert!(!reused.ahead_active);
     reused.give_back();
+}
+
+#[test]
+fn gpu_resident_publication_is_independent_of_readback_and_batch_reuse() {
+    let mut data = vec![0u8; 4 * PAGE];
+    let at = data.as_mut_ptr() as usize;
+    let a = Shadow::unbacked(at as u64, data.as_mut_ptr(), data.len() as u64, true);
+    let mut batch = Batch::default();
+    for _ in 0..2 {
+        batch.note_gpu_write_resident(&a, at, PAGE);
+        batch.note_gpu_write_resident(&a, at, 0);
+        assert!(batch.note_gpu_write(&a, at, PAGE));
+        assert!(!batch.note_gpu_write(&a, at, PAGE));
+        batch.note_gpu_write_resident(&a, at + PAGE, PAGE);
+        batch.note_gpu_write_resident(&a, at + 3 * PAGE, PAGE);
+
+        let declared = batch.take_declared();
+        assert_eq!(declared.len(), 1);
+        assert_eq!(declared[0].1, [(at, at + PAGE)]);
+        let writes = batch.take_resident_writes();
+        let spans: Vec<_> = writes.iter().map(|(_, lo, hi)| (lo - at, hi - at)).collect();
+        assert_eq!(spans, [(0, 2 * PAGE), (3 * PAGE, 4 * PAGE)]);
+        assert!(batch.take_resident_writes().is_empty());
+        batch.give_back();
+        batch = Batch::reused();
+    }
 }

@@ -999,61 +999,52 @@ pub(crate) fn gpu_resident_record(writer: &Arc<Shadow>, lo: usize, hi: usize) {
         return;
     }
     let writer_id = writer.id;
-    let weak = Arc::downgrade(writer);
     let mut map = GPU_RESIDENT_MAP.write().unwrap_or_else(|e| e.into_inner());
-    let p = map.partition_point(|e| e.hi < lo);
+    let p = map.partition_point(|e| e.hi <= lo);
     if p < map.len() && map[p].writer_id == writer_id && map[p].lo <= lo && hi <= map[p].hi && map[p].writer.strong_count() > 0 {
         return;
     }
-    let mut next: Vec<ResidentEntry> = Vec::with_capacity(map.len() + 2);
-    let mut inserted = false;
+    // Merge before insertion: an overwritten alias can be followed by
+    // the writer's old right tail. Publishing the new end while visiting
+    // the alias would then silently drop that still-live tail.
     let (mut new_lo, mut new_hi) = (lo, hi);
-    for entry in map.drain(..) {
+    let mut right = None;
+    map.retain_mut(|entry| {
         if entry.writer.strong_count() == 0 {
-            continue;
+            return false;
         }
-        if entry.hi < new_lo {
-            next.push(entry);
-            continue;
-        }
-        if entry.lo > new_hi {
-            if !inserted {
-                next.push(ResidentEntry { lo: new_lo, hi: new_hi, writer: weak.clone(), writer_id });
-                inserted = true;
-            }
-            next.push(entry);
-            continue;
+        if entry.hi < lo || entry.lo > hi {
+            return true;
         }
         if entry.writer_id == writer_id {
             new_lo = new_lo.min(entry.lo);
             new_hi = new_hi.max(entry.hi);
-        } else {
-            if entry.lo < new_lo {
-                next.push(ResidentEntry {
-                    lo: entry.lo,
-                    hi: new_lo,
+            return false;
+        }
+        if entry.lo < lo {
+            if entry.hi > hi {
+                // Only one old interval can straddle both ends.
+                right = Some(ResidentEntry {
+                    lo: hi,
+                    hi: entry.hi,
                     writer: entry.writer.clone(),
                     writer_id: entry.writer_id,
                 });
             }
-            if !inserted {
-                next.push(ResidentEntry { lo: new_lo, hi: new_hi, writer: weak.clone(), writer_id });
-                inserted = true;
-            }
-            if entry.hi > new_hi {
-                next.push(ResidentEntry {
-                    lo: new_hi,
-                    hi: entry.hi,
-                    writer: entry.writer,
-                    writer_id: entry.writer_id,
-                });
-            }
+            entry.hi = lo;
+            return true;
         }
+        if entry.hi > hi {
+            entry.lo = hi;
+            return true;
+        }
+        false
+    });
+    let i = map.partition_point(|e| e.hi <= new_lo);
+    map.insert(i, ResidentEntry { lo: new_lo, hi: new_hi, writer: Arc::downgrade(writer), writer_id });
+    if let Some(tail) = right {
+        map.insert(i + 1, tail);
     }
-    if !inserted {
-        next.push(ResidentEntry { lo: new_lo, hi: new_hi, writer: weak, writer_id });
-    }
-    *map = next;
     update_gpu_resident_meta(&map);
 }
 

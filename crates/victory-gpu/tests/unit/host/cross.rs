@@ -602,6 +602,36 @@ fn perf_screen_wave15_r2_async_cross_copy_overlap() {
 }
 
 #[test]
+fn gpu_resident_list_forwards_the_last_alias_to_a_later_reader() {
+    let Some(host) = crate::host::host() else {
+        eprintln!("no D3D12 device; skipped resident list test");
+        return;
+    };
+    let size = 64 << 10;
+    let mut storage = vec![0u8; size];
+    let base = storage.as_mut_ptr() as usize;
+    let copy = || Shadow::unbacked(base as u64, std::ptr::null_mut(), size as u64, true);
+    let (a, b, reader) = (copy(), copy(), copy());
+    let writes = host.new_list().unwrap();
+    let reads = host.new_list().unwrap();
+    for writer in [&a, &b, &a] {
+        writes.defer_gpu_write_resident(writer, base, size);
+    }
+    reads.defer_refresh(&reader, base, size);
+    writes.close();
+    reads.close();
+
+    // Use the real recorded steps and the same planner as a spliced submission.
+    let plan = plan_mid_cross_defs(&[&writes.deferred(), &reads.deferred()]);
+    assert_eq!(plan.len(), 1);
+    let ops = &plan[0].1;
+    assert_eq!(ops.len(), 1);
+    assert!(Arc::ptr_eq(&ops[0].reader, &reader));
+    assert!(Arc::ptr_eq(&ops[0].writer, &a), "the final A write must reach the reader");
+    assert_eq!((ops[0].lo, ops[0].hi), (base, base + size));
+}
+
+#[test]
 fn mid_cross_splice_plans_multi_boundary_dedups_and_falls_back_on_written_reader() {
     let base = 0x2_0000_0000usize;
     let len = 256 << 10;
@@ -788,5 +818,73 @@ fn enhanced_cross_reader_war_and_overflow_barriers_record_and_close_ok() {
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr() },
         }]);
         list.Close().expect("enhanced cross barriers must record and Close() without E_INVALIDARG");
+    }
+}
+
+#[test]
+fn gpu_resident_refresh_separates_writes_and_mixed_kinds_stay_visible() {
+    let Some(host) = crate::host::host() else { return };
+    let mut data = [0u8; 64];
+    let at = data.as_mut_ptr() as usize;
+    let copy = || Shadow::unbacked(at as u64, std::ptr::null_mut(), 64, true);
+    let (a, b, reader) = (copy(), copy(), copy());
+    let list = host.new_list().unwrap();
+    list.defer_gpu_write_resident(&a, at, 32);
+    list.defer_refresh(&reader, at, 32);
+    list.defer_gpu_write_resident(&b, at + 16, 32);
+    list.defer_gpu_write_resident(&a, at, 32);
+    list.defer_gpu_write(&a, at, 32);
+    list.close();
+    let d = list.deferred();
+    assert!(matches!(&d.copies[..], [
+        Step::GpuWriteResident(first, _, _), Step::Refresh(..),
+        Step::GpuWriteResident(second, _, _), Step::GpuWriteResident(last, _, _), Step::GpuWrite(..)
+    ] if Arc::ptr_eq(first, &a) && Arc::ptr_eq(second, &b) && Arc::ptr_eq(last, &a)));
+}
+
+#[test]
+fn gpu_resident_overlapping_lists_match_last_writer_per_byte() {
+    let Some(host) = crate::host::host() else { return };
+    let mut data = [0u8; 32];
+    let base = data.as_mut_ptr() as usize;
+    let copies = [0; 4].map(|_| Shadow::unbacked(base as u64, std::ptr::null_mut(), 32, true));
+    let lists = [host.new_list().unwrap(), host.new_list().unwrap()];
+    let reads = host.new_list().unwrap();
+    reads.defer_refresh(&copies[3], base, 32);
+    reads.close();
+    let mut seed = 71u32;
+    for round in 0..64 {
+        let mut expected = [None; 32];
+        let mut batch = Batch::default();
+        for list in &lists {
+            list.deferred().clear();
+            for _ in 0..64 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let w = &copies[(seed >> 16) as usize % 3];
+                let lo = (seed >> 24) as usize % 8 * 4;
+                let hi = (lo + (1 + (seed >> 12) as usize % 4) * 4).min(32);
+                list.defer_gpu_write_resident(w, base + lo, hi - lo);
+                expected[lo..hi].fill(Some(w.id()));
+            }
+            list.deferred().build_summary();
+            list.run_deferred(&mut batch, &[], |_| false);
+        }
+        let plan = plan_mid_cross_defs(&[&lists[0].deferred(), &lists[1].deferred(), &reads.deferred()]);
+        let mut routed = [None; 32];
+        for (_, ops) in plan {
+            for op in ops {
+                routed[op.lo - base..op.hi - base].fill(Some(op.writer.id()));
+            }
+        }
+        assert_eq!(routed, expected, "reader in round {round}");
+        let mut published = [None; 32];
+        assert!(batch.take_declared().is_empty());
+        for (w, lo, hi) in batch.take_resident_writes() {
+            published[lo - base..hi - base].fill(Some(w.id()));
+        }
+        assert_eq!(published, expected, "batch in round {round}");
+    }
+    for list in lists {
+        list.close();
     }
 }
