@@ -895,6 +895,10 @@ pub fn run(
         println!("display        the power plan's own screen timeout (VICTORY_KEEP_AWAKE=0)");
         None
     };
+    // Optional external script runtime (e.g. off-repo VISE `vise_core.dll`),
+    // loaded only when `VICTORY_SCRIPT_RUNTIME_DIR` is explicitly configured.
+    #[cfg(windows)]
+    let _script_runtime = script_runtime::start_if_configured();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -902,8 +906,129 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     #[cfg(windows)]
+    drop(_script_runtime);
+    #[cfg(windows)]
     victory_hle::heap_hooks::write_trace();
     Ok(())
+}
+
+/// Generic off-repo external script runtime loader (`VICTORY_SCRIPT_RUNTIME_DIR`).
+///
+/// Loads `<dir>\vise_core.dll` with restricted DLL search flags and invokes its
+/// documented C entry points (`vise_core_bootstrap` / `vise_core_bootstrap_utf8`
+/// and `vise_core_shutdown`), so users can toggle an external script/mod runtime
+/// directly from the native GUI launcher without copying proxy DLLs beside
+/// `victory.exe` or duplicating the executable.
+#[cfg(windows)]
+mod script_runtime {
+    use std::ffi::{CString, OsStr, c_char, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    const ENV_DIR: &str = "VICTORY_SCRIPT_RUNTIME_DIR";
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
+        fn GetLastError() -> u32;
+    }
+
+    pub(super) struct Guard {
+        shutdown: Option<unsafe extern "C" fn()>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(shutdown) = self.shutdown.take() {
+                // SAFETY: called outside the OS loader lock after the title main
+                // thread exits; intentionally leaves the DLL mapped to avoid
+                // loader-lock teardown races on process exit.
+                unsafe { shutdown() };
+            }
+        }
+    }
+
+    fn to_wide_null(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) fn start_if_configured() -> Option<Guard> {
+        let raw = std::env::var(ENV_DIR).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let raw_dir = PathBuf::from(trimmed);
+        let dir = match std::path::absolute(&raw_dir) {
+            Ok(abs) => abs,
+            Err(e) => {
+                eprintln!("script runtime skipped (cannot resolve absolute path {}: {e})", raw_dir.display());
+                return None;
+            }
+        };
+        if let Err(e) = victory_core::ensure_outside_repo(&dir) {
+            eprintln!("script runtime skipped (path must stay outside repo: {e})");
+            return None;
+        }
+        let dll = dir.join("vise_core.dll");
+        if !dll.is_file() {
+            println!("script runtime skipped ({} not found)", dll.display());
+            return None;
+        }
+        let dll_wide = to_wide_null(dll.as_os_str());
+        // SAFETY: valid NUL-terminated UTF-16 path; restricted search flags prevent CWD hijacking.
+        let module = unsafe {
+            LoadLibraryExW(
+                dll_wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        };
+        if module.is_null() {
+            // SAFETY: queries last Win32 error on the current thread immediately after failure.
+            let err = unsafe { GetLastError() };
+            println!("script runtime failed to load {} (win32 error {err})", dll.display());
+            return None;
+        }
+
+        // Prefer wide `vise_core_bootstrap(const wchar_t*)` on Windows (lossless for
+        // non-ASCII paths), falling back to `vise_core_bootstrap_utf8(const char*)`.
+        // SAFETY: `module` is a valid loaded DLL handle; symbol names are NUL-terminated ASCII.
+        let boot_w = unsafe { GetProcAddress(module, c"vise_core_bootstrap".as_ptr().cast()) };
+        let boot_u8 = unsafe { GetProcAddress(module, c"vise_core_bootstrap_utf8".as_ptr().cast()) };
+        let shutdown_ptr = unsafe { GetProcAddress(module, c"vise_core_shutdown".as_ptr().cast()) };
+
+        let ok = if !boot_w.is_null() {
+            // SAFETY: verified C ABI `int vise_core_bootstrap(const wchar_t* root_dir)`.
+            let f: unsafe extern "C" fn(*const u16) -> i32 = unsafe { std::mem::transmute(boot_w) };
+            let root_w = to_wide_null(dir.as_os_str());
+            let rc = unsafe { f(root_w.as_ptr()) };
+            rc == 1
+        } else if !boot_u8.is_null() {
+            // SAFETY: verified C ABI `int vise_core_bootstrap_utf8(const char* root_dir)`.
+            let f: unsafe extern "C" fn(*const c_char) -> i32 = unsafe { std::mem::transmute(boot_u8) };
+            let root_c = CString::new(dir.to_string_lossy().as_bytes()).ok()?;
+            let rc = unsafe { f(root_c.as_ptr()) };
+            rc == 1
+        } else {
+            println!("script runtime skipped ({} missing vise_core_bootstrap export)", dll.display());
+            false
+        };
+
+        if !ok {
+            println!("script runtime bootstrap failed for {}", dir.display());
+            return None;
+        }
+        println!("script runtime active ({})", dir.display());
+        let shutdown = (!shutdown_ptr.is_null()).then(|| {
+            // SAFETY: verified C ABI `void vise_core_shutdown(void)`.
+            unsafe { std::mem::transmute::<*const c_void, unsafe extern "C" fn()>(shutdown_ptr) }
+        });
+        Some(Guard { shutdown })
+    }
 }
 
 /// Whether the settings ask for keyboard prompts: CONTROLS is KEYBOARD

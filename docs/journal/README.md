@@ -49,3 +49,4 @@
 - [J041–J048 · CPU 13、编译缓存与测试布局](engineering/2026-12-06-workspace.md)
 - [J085–J090 · 模块拆分、录制与管线库](engineering/2026-12-09-modules.md)
 - [J091–J095 · 绘制模块与图形设置合并](engineering/2026-12-09-launcher.md)
+- [12-13 · 原生 GUI 通用外部脚本运行时开关](engineering/2026-12-13-script-runtime-gui.md)

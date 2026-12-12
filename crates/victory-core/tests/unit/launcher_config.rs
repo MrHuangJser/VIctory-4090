@@ -358,3 +358,42 @@ fn dlc_entitlement_toggles_round_trip_and_emit_victory_owned() {
         Some("9CUSTOMID0000")
     );
 }
+
+#[test]
+fn script_runtime_settings_default_off_round_trip_and_emit_env() {
+    let mut cfg = LauncherConfig {
+        home_dir: r"D:\victory-home".to_owned(),
+        ..Default::default()
+    };
+    assert!(!cfg.script_runtime.enabled);
+    assert!(cfg.script_runtime.dir.is_empty());
+    assert_eq!(
+        cfg.build_launch_env(None, None, None).get("VICTORY_SCRIPT_RUNTIME_DIR"),
+        None
+    );
+
+    // Enabled with empty dir falls back to `<home>/vise-daily`.
+    cfg.script_runtime.enabled = true;
+    let default_dir = cfg.effective_script_runtime_dir().unwrap();
+    assert_eq!(default_dir, PathBuf::from(r"D:\victory-home\vise-daily"));
+    assert_eq!(
+        cfg.build_launch_env(None, None, None)
+            .get("VICTORY_SCRIPT_RUNTIME_DIR")
+            .map(String::as_str),
+        Some(r"D:\victory-home\vise-daily")
+    );
+
+    // Explicit dir round-trips through TOML.
+    cfg.script_runtime.dir = r"D:\custom-vise".to_owned();
+    let text = toml::to_string_pretty(&cfg).unwrap();
+    let parsed: LauncherConfig = toml::from_str(&text).unwrap();
+    assert!(parsed.script_runtime.enabled);
+    assert_eq!(parsed.script_runtime.dir, r"D:\custom-vise");
+    assert_eq!(
+        parsed
+            .build_launch_env(None, None, None)
+            .get("VICTORY_SCRIPT_RUNTIME_DIR")
+            .map(String::as_str),
+        Some(r"D:\custom-vise")
+    );
+}

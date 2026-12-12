@@ -367,6 +367,10 @@ const ID_MOUSE_CAP: u16 = 216;
 const ID_SKIP_INTRO: u16 = 217;
 const ID_ULTIMATE_EDITION: u16 = 218;
 const ID_VICE_CITY_PACK: u16 = 219;
+const ID_SCRIPT_RUNTIME_ON: u16 = 220;
+const ID_SCRIPT_RUNTIME_DIR: u16 = 221;
+const ID_BROWSE_SCRIPT_RUNTIME: u16 = 222;
+const ID_OPEN_SCRIPT_DIR: u16 = 223;
 
 // Page 1: Graphics / DLSS / FrameGen / Ray Tracing
 const ID_RES_PRESET: u16 = 301;
@@ -1257,6 +1261,8 @@ impl LauncherState {
         set_checked(get_ctrl(h, ID_MNK), self.cfg.mnk);
         set_checked(get_ctrl(h, ID_IME_EN), self.cfg.ime_english);
         set_checked(get_ctrl(h, ID_MOUSE_CAP), self.cfg.mouse_capture);
+        set_checked(get_ctrl(h, ID_SCRIPT_RUNTIME_ON), self.cfg.script_runtime.enabled);
+        set_text(get_ctrl(h, ID_SCRIPT_RUNTIME_DIR), &self.cfg.script_runtime.dir);
 
         // Page 1
         let res_idx = RES_OPTS
@@ -1570,6 +1576,8 @@ impl LauncherState {
         self.cfg.mnk = get_checked(get_ctrl(h, ID_MNK));
         self.cfg.ime_english = get_checked(get_ctrl(h, ID_IME_EN));
         self.cfg.mouse_capture = get_checked(get_ctrl(h, ID_MOUSE_CAP));
+        self.cfg.script_runtime.enabled = get_checked(get_ctrl(h, ID_SCRIPT_RUNTIME_ON));
+        self.cfg.script_runtime.dir = get_text(get_ctrl(h, ID_SCRIPT_RUNTIME_DIR)).trim().to_owned();
 
         self.cfg.res_preset = RES_OPTS[get_combo_idx(get_ctrl(h, ID_RES_PRESET)).min(RES_OPTS.len() - 1)].0.to_owned();
         if let Ok(w) = get_text(get_ctrl(h, ID_CUSTOM_W)).trim().parse::<u32>() {
@@ -2337,6 +2345,59 @@ fn handle_command(id: u16, code: u16) {
                     st.refresh_gfx_browser(false);
                     st.refresh_dynamic_views();
                 });
+            }
+            return;
+        }
+        ID_BROWSE_SCRIPT_RUNTIME if code == BN_CLICKED => {
+            let Some((hwnd, lang)) = with_state(|st| (st.hwnd, st.cfg.language)) else { return };
+            if let Some(p) = browse_folder(
+                hwnd,
+                tr(
+                    lang,
+                    "选择外部脚本运行时根目录（含 vise_core.dll 与 scripts/）",
+                    "Select External Script Runtime Root Directory (with vise_core.dll & scripts/)",
+                ),
+            ) {
+                let _ = with_state(|st| {
+                    st.cfg.script_runtime.dir = p;
+                    {
+                        let _g = SuppressGuard::enter();
+                        set_text(get_ctrl(st.hwnd, ID_SCRIPT_RUNTIME_DIR), &st.cfg.script_runtime.dir);
+                    }
+                    st.refresh_dynamic_views();
+                });
+            }
+            return;
+        }
+        ID_OPEN_SCRIPT_DIR if code == BN_CLICKED => {
+            let Some((hwnd, dir)) = with_state(|st| {
+                st.read_cfg_from_ui();
+                (st.hwnd, st.cfg.effective_script_runtime_dir().ok())
+            }) else {
+                return;
+            };
+            if let Some(dir) = dir {
+                let target = if dir.join("scripts").is_dir() { dir.join("scripts") } else { dir };
+                if victory_core::ensure_outside_repo(&target).is_ok() {
+                    if !target.exists() {
+                        let _ = std::fs::create_dir_all(&target);
+                    }
+                    if target.is_dir() {
+                        let op = wide("open");
+                        let path = wide(&target.to_string_lossy());
+                        // SAFETY: `target` is verified outside repo and is an existing directory.
+                        unsafe {
+                            ShellExecuteW(
+                                hwnd,
+                                op.as_ptr(),
+                                path.as_ptr(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                wm::SW_SHOWNORMAL,
+                            );
+                        }
+                    }
+                }
             }
             return;
         }
@@ -3204,10 +3265,10 @@ fn build_controls(st: &mut LauncherState) {
         f,
     ));
 
-    // Right bottom group: Controls
-    p0.push(mk("BUTTON", "输入与控制", "Input & Controls", BS_GROUPBOX, 0, 476, 312, 438, 276, 0, fb));
-    p0.push(mk("STATIC", "控制器模式：", "Controller:", SS_LEFT, 0, 494, 348, 96, 20, 0, f));
-    p0.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 594, 344, 300, 160, ID_CONTROLS, f, d));
+    // Right bottom group: Controls + External Script Runtime (VISE)
+    p0.push(mk("BUTTON", "输入与控制", "Input & Controls", BS_GROUPBOX, 0, 476, 312, 438, 162, 0, fb));
+    p0.push(mk("STATIC", "控制器模式：", "Controller:", SS_LEFT, 0, 494, 342, 96, 20, 0, f));
+    p0.push(create_child(h, "COMBOBOX", "", wm::WS_TABSTOP | CBS_DROPDOWNLIST | wm::WS_VSCROLL, 0, 594, 338, 300, 160, ID_CONTROLS, f, d));
 
     p0.push(mk(
         "BUTTON",
@@ -3216,7 +3277,7 @@ fn build_controls(st: &mut LauncherState) {
         BS_AUTOCHECKBOX | wm::WS_TABSTOP,
         0,
         494,
-        392,
+        376,
         390,
         24,
         ID_MNK,
@@ -3229,7 +3290,7 @@ fn build_controls(st: &mut LauncherState) {
         BS_AUTOCHECKBOX | wm::WS_TABSTOP,
         0,
         494,
-        428,
+        406,
         406,
         24,
         ID_IME_EN,
@@ -3242,12 +3303,43 @@ fn build_controls(st: &mut LauncherState) {
         BS_AUTOCHECKBOX | wm::WS_TABSTOP,
         0,
         494,
-        464,
+        436,
         410,
         24,
         ID_MOUSE_CAP,
         f,
     ));
+
+    // External Script Runtime / Mod Loader (VISE) — off-repo, disabled by default
+    p0.push(mk(
+        "BUTTON",
+        "外部脚本运行时 / 游戏内修改器（仓库外通用插件）",
+        "External Script Runtime / Trainer (Off-Repo Plugin)",
+        BS_GROUPBOX,
+        0,
+        476,
+        482,
+        438,
+        106,
+        0,
+        fb,
+    ));
+    p0.push(mk(
+        "BUTTON",
+        "启用外部脚本运行时 (VISE · 默认 <VICTORY_HOME>/vise-daily)",
+        "Enable Script Runtime (VISE · Default <VICTORY_HOME>/vise-daily)",
+        BS_AUTOCHECKBOX | wm::WS_TABSTOP,
+        0,
+        494,
+        508,
+        410,
+        24,
+        ID_SCRIPT_RUNTIME_ON,
+        f,
+    ));
+    p0.push(create_child(h, "EDIT", "", wm::WS_TABSTOP | ES_AUTOHSCROLL, wm::WS_EX_CLIENTEDGE, 494, 542, 266, 24, ID_SCRIPT_RUNTIME_DIR, fm, d));
+    p0.push(mk("BUTTON", "浏览...", "Browse", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 766, 541, 66, 26, ID_BROWSE_SCRIPT_RUNTIME, f));
+    p0.push(mk("BUTTON", "脚本目录", "Scripts", BS_PUSHBUTTON | wm::WS_TABSTOP, 0, 838, 541, 66, 26, ID_OPEN_SCRIPT_DIR, f));
 
     // ---- Page 1: Resolution / DLSS / Frame Generation / Ray Tracing ----
     let p1 = &mut st.pages[1];

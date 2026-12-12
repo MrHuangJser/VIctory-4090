@@ -49,3 +49,4 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 - [J041–J048 · CPU 13, compile caches and test layout](engineering/2026-12-06-workspace.md)
 - [J085–J090 · Module splits, recording and pipeline libraries](engineering/2026-12-09-modules.md)
 - [J091–J095 · Draw modules and graphics settings integration](engineering/2026-12-09-launcher.md)
+- [12-13 · Native GUI generic external script runtime toggle](engineering/2026-12-13-script-runtime-gui.md)

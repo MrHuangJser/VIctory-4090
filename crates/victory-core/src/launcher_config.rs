@@ -205,6 +205,16 @@ impl HudSettings {
     }
 }
 
+/// Optional external script/mod runtime loaded from an off-repo directory
+/// (`VICTORY_SCRIPT_RUNTIME_DIR`). Disabled by default so baseline launches
+/// incur zero extra DLL loads; strictly enforces `ensure_outside_repo`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScriptRuntimeSettings {
+    pub enabled: bool,
+    pub dir: String,
+}
+
 /// Complete persistent configuration edited by the native Windows launcher GUI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -260,6 +270,10 @@ pub struct LauncherConfig {
     #[serde(default)]
     pub record_video: bool,
 
+    // Optional external script/mod runtime (default off, strictly off-repo)
+    #[serde(default)]
+    pub script_runtime: ScriptRuntimeSettings,
+
     // Performance HUD, runtime mode & custom ENV overrides
     pub hud: HudSettings,
     pub run_mode: RunMode,
@@ -298,6 +312,7 @@ impl Default for LauncherConfig {
             gfx_preset: String::new(),
             gfx_live_reset: false,
             record_video: false,
+            script_runtime: ScriptRuntimeSettings::default(),
             hud: HudSettings::default(),
             run_mode: RunMode::Optimal,
             custom_env: Vec::new(),
@@ -389,7 +404,25 @@ impl LauncherConfig {
             data.display(),
             cache.display()
         );
+        if self.script_runtime.enabled {
+            let rt_dir = self.effective_script_runtime_dir()?;
+            ensure_outside_repo(&rt_dir)?;
+            anyhow::ensure!(
+                rt_dir.is_dir(),
+                "找不到外部脚本运行时目录：{}",
+                rt_dir.display()
+            );
+        }
         Ok(exe)
+    }
+
+    /// Resolves the active external script runtime directory (`script_runtime.dir`,
+    /// else `<VICTORY_HOME>/vise-daily`).
+    pub fn effective_script_runtime_dir(&self) -> Result<PathBuf> {
+        if !self.script_runtime.dir.trim().is_empty() {
+            return Ok(PathBuf::from(self.script_runtime.dir.trim()));
+        }
+        Ok(self.effective_home_dir()?.join("vise-daily"))
     }
 
     /// Resolves the active home directory (`home_dir`, else `VICTORY_HOME`, else `%LOCALAPPDATA%\victory`).
@@ -789,6 +822,13 @@ impl LauncherConfig {
             set("VICTORY_GPU_RECORD_CODEC", "hevc");
             set("VICTORY_GPU_RECORD_CQ", "20");
             set("VICTORY_GPU_RECORD_FPS", "60");
+        }
+
+        // 5c. Optional external script/mod runtime (default off; loaded explicitly by `run.rs`).
+        if self.script_runtime.enabled
+            && let Ok(rt_dir) = self.effective_script_runtime_dir()
+        {
+            set("VICTORY_SCRIPT_RUNTIME_DIR", &rt_dir.to_string_lossy());
         }
 
         // 6. Runtime mode opt-outs.
