@@ -32,3 +32,14 @@
     - 真实 D3D12 9 级 mip 链（20 轮 = 180 级）：同族直传 `direct_rec = 0.63 µs/mip`（`close = 3.8 µs`）；跨族中转 `bridged_rec = 5.80 µs/mip`（单条 9 级链 `52.2 µs`，`close = 44.6 µs`）。
   - 静态检查：`cargo clippy -p victory-gpu --lib --tests --locked -- -D warnings` 0 警告，`cargo xtask policy --staged` 通过。
   - **限制与下一步**：以上为合成测试与微基准实测，尚未在 3 小时实机长玩中复测，长玩回归待下一轮游玩确认。
+
+## 2026-12-13-bc-uncompressed-direct · 回归撤回修正：恢复未压缩 ↔ BC 同位宽直接复制
+
+- **回归与现象**：提交 `fbd7da02` 后在实机运行 `victory-nvidia-20261212-165205-22912.log`（4K + DLSS Quality + 1x FG + HWRT，Grassrivers 湿地）中，`CopyTextureRegion skipped` 累计触发 **1,522,689 次**；两段 4K 录屏（`v1_5468`、`v2_5668`）均出现草丛/水面/人物正常而**地面呈现大面积轴对齐方形纯黑地形瓦片（带对角网格线）棋盘格**的严重渲染异常。
+- **根因**：
+  1. `fbd7da02` 的 `plan_copy_texture_region` 仅允许同 typeless 格式族或同 `(element_bytes, block_side)` 桥接，漏掉了 D3D12 规范原生支持的 **64-bit / 128-bit 未压缩 ↔ BC 块压缩直接复制**（`src_fmt=17 R32G32_UINT -> dst_fmt=71 BC1_UNORM` 的 `5808×5808` 地形虚拟纹理图集瓦片，以及 `src_fmt=3 R32G32B32A32_UINT -> dst_fmt=78 BC3_UNORM_SRGB` 的 `2048×2048` 12 级烘焙纹理）。
+  2. 此外自 `625a19aa` 起，`copy_texture_region_valid` 错误地按 `dst_bc` 对 `src_box` 施加 4 像素对齐校验；而按 D3D12 规范，`src_box` 处于**源纹理坐标系**，当源是非压缩格式（`R32G32_UINT`）时 `left=66, right=132` 等非 4 倍数矩形完全合法，仅目标坐标 `(x, y)` 需 4 像素对齐且写入范围按 `4×` 换算（`66×66` 源块 = `264×264` BC1 像素）。
+- **修复与验证**：
+  - `crates/victory-gpu/src/list.rs`：新增 `copy_formats_bc_uncompressed_direct`（64-bit `BC1/BC4 <-> R32G32/R16G16B16A16`，128-bit `BC2/BC3/BC5/BC6H/BC7 <-> R32G32B32A32`），在 `plan_copy_texture_region` 中归为 `CopyTexPlan::Direct`（零额外中转开销），并将 `src_box` 4 像素对齐改为仅按 `src_bc` 检查、目标写入范围按 `dst_bc != src_bc` 自动 `×4` / `div_ceil(4)` 换算；`copy_resource_compatible` 同步放行 `4×` 比例的未压缩 ↔ BC 资源复制。
+  - `crates/victory-gpu/tests/unit/list.rs`：在真实 RTX 4090 D3D12 设备单测 `d3d12_cross_family_bc3_to_bc7_mip_chain_bridges_cleanly_on_host_device` 中新增完整复现用例（`528×528 R32G32_UINT box={66,264,132,330} -> 5808×5808 BC1_UNORM` 与 `512×512 + 1×1 R32G32B32A32_UINT -> 2048×2048 BC3_UNORM_SRGB` 全 12 级 mip），`cargo test --locked -p victory-gpu --lib -- list::tests::copy_texture_region list::tests::plan_copy_texture_region list::tests::d3d12_cross_family` **3 passed, 0 failed**。
+  - **下一步**：已离线备份本次 Grassrivers 现场存档快照（坐标、世界时间），待用户用新构建在同场景复测确认地形瓦片完全恢复正常且 `CopyTextureRegion skipped` 归零。

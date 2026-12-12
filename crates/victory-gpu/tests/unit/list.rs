@@ -2466,13 +2466,51 @@ fn plan_copy_texture_region_bridges_cross_family_and_rejects_unaligned_bc_right_
     assert!(!copy_resource_compatible(&bc7_dst, &bc3_dst));
     assert!(copy_resource_compatible(&bc3_dst, &bc3_dst));
 
-    // Unaligned BC box right/bottom (left=0, top=0, right=66, bottom=66): Invalid.
+    // Unaligned BC box right/bottom (left=0, top=0, right=66, bottom=66) for BC->BC: Invalid.
     let bc1_atlas = mk_tex(5808, 5808, 1, 71, 1);
     let box_bad_rb = D3D12_BOX { left: 0, top: 0, front: 0, right: 66, bottom: 66, back: 1 };
     assert_eq!(
         plan_copy_texture_region(&bc1_atlas, 0, 0, 0, 0, 0, Some(&bc1_atlas), 0, 0, None, Some(box_bad_rb)),
         CopyTexPlan::Invalid
     );
+
+    // D3D12-native uncompressed -> BC direct copies (terrain VT atlas & GPU BC3 baker):
+    // 1) R32G32_UINT (fmt 17) -> BC1_UNORM (fmt 71) 5808x5808 with 66x66 non-4-multiple src box
+    let r32g32_src = mk_tex(528, 528, 1, 17, 1);
+    let box_tile = D3D12_BOX { left: 66, top: 264, front: 0, right: 132, bottom: 330, back: 1 };
+    assert_eq!(
+        plan_copy_texture_region(&bc1_atlas, 0, 0, 5280, 2112, 0, Some(&r32g32_src), 0, 0, None, Some(box_tile)),
+        CopyTexPlan::Direct,
+        "R32G32_UINT -> BC1_UNORM 66x66 block copy (264x264 BC1 px) is D3D12-native Direct"
+    );
+    // Out-of-bounds scaled dst check: 5808 - 5600 = 208 < 66 * 4 (264) -> Invalid.
+    assert_eq!(
+        plan_copy_texture_region(&bc1_atlas, 0, 0, 5600, 0, 0, Some(&r32g32_src), 0, 0, None, Some(box_tile)),
+        CopyTexPlan::Invalid
+    );
+    // 2) R32G32B32A32_UINT (fmt 3) -> BC3_UNORM_SRGB (fmt 78) 2048x2048 all 12 mips (0..11)
+    let bc3_2k = mk_tex(2048, 2048, 12, 78, 1);
+    let r32x4_512 = mk_tex(512, 512, 10, 3, 1);
+    let r32x4_1 = mk_tex(1, 1, 1, 3, 1);
+    for mip in 0..10u32 {
+        assert_eq!(
+            plan_copy_texture_region(&bc3_2k, 0, mip, 0, 0, 0, Some(&r32x4_512), 0, mip, None, None),
+            CopyTexPlan::Direct,
+            "R32G32B32A32_UINT -> BC3_UNORM_SRGB mip {mip} must be Direct"
+        );
+    }
+    for mip in 10..12u32 {
+        assert_eq!(
+            plan_copy_texture_region(&bc3_2k, 0, mip, 0, 0, 0, Some(&r32x4_1), 0, 0, None, None),
+            CopyTexPlan::Direct,
+            "R32G32B32A32_UINT 1x1 -> BC3_UNORM_SRGB tail mip {mip} must be Direct"
+        );
+    }
+    // CopyResource also allows scaled 4x uncompressed <-> BC.
+    let bc3_512_1 = mk_tex(512, 512, 1, 78, 1);
+    let r32x4_128_1 = mk_tex(128, 128, 1, 3, 1);
+    assert!(copy_resource_compatible(&bc3_512_1, &r32x4_128_1));
+    assert!(copy_resource_compatible(&r32x4_128_1, &bc3_512_1));
 
     // MSAA texture rejected.
     assert_eq!(
@@ -2587,6 +2625,68 @@ fn d3d12_cross_family_bc3_to_bc7_mip_chain_bridges_cleanly_on_host_device() {
         );
     }
     list.close();
+
+    // 3. Verify D3D12-native uncompressed -> BC direct copies on the live host device:
+    //    - R32G32_UINT (fmt 17) 528x528 -> BC1_UNORM (fmt 71) 5808x5808 with non-4-multiple src box (66..132)
+    //    - R32G32B32A32_UINT (fmt 3) 512x512 (10 mips) + 1x1 -> BC3_UNORM_SRGB (fmt 78) 2048x2048 (12 mips)
+    let (src_u64, src_u64_desc) = make_tex(528, 528, 1, 17, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let (dst_bc1, dst_bc1_desc) = make_tex(5808, 5808, 1, 71, D3D12_RESOURCE_STATE_COPY_DEST);
+    let (src_u128, src_u128_desc) = make_tex(512, 512, 10, 3, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let (src_u128_1, src_u128_1_desc) = make_tex(1, 1, 1, 3, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let (dst_bc3_2k, dst_bc3_2k_desc) = make_tex(2048, 2048, 12, 78, D3D12_RESOURCE_STATE_COPY_DEST);
+
+    let box_tile = D3D12_BOX { left: 66, top: 264, front: 0, right: 132, bottom: 330, back: 1 };
+    assert_eq!(
+        plan_copy_texture_region(&dst_bc1_desc, 0, 0, 5280, 2112, 0, Some(&src_u64_desc), 0, 0, None, Some(box_tile)),
+        CopyTexPlan::Direct
+    );
+    let list_bc = host.new_list().expect("create BC direct list");
+    let sub_loc = |res: &ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: borrowed live texture pointer.
+        pResource: unsafe { std::mem::transmute_copy(res) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+    };
+    // SAFETY: live resources in COPY_SOURCE / COPY_DEST, D3D12-native uncompressed -> BC copies.
+    unsafe {
+        list_bc.list.CopyTextureRegion(
+            &sub_loc(&dst_bc1, 0),
+            5280,
+            2112,
+            0,
+            &sub_loc(&src_u64, 0),
+            Some(&box_tile),
+        );
+        for mip in 0..10u32 {
+            assert_eq!(
+                plan_copy_texture_region(&dst_bc3_2k_desc, 0, mip, 0, 0, 0, Some(&src_u128_desc), 0, mip, None, None),
+                CopyTexPlan::Direct
+            );
+            list_bc.list.CopyTextureRegion(
+                &sub_loc(&dst_bc3_2k, mip),
+                0,
+                0,
+                0,
+                &sub_loc(&src_u128, mip),
+                None,
+            );
+        }
+        for mip in 10..12u32 {
+            assert_eq!(
+                plan_copy_texture_region(&dst_bc3_2k_desc, 0, mip, 0, 0, 0, Some(&src_u128_1_desc), 0, 0, None, None),
+                CopyTexPlan::Direct
+            );
+            list_bc.list.CopyTextureRegion(
+                &sub_loc(&dst_bc3_2k, mip),
+                0,
+                0,
+                0,
+                &sub_loc(&src_u128_1, 0),
+                None,
+            );
+        }
+    }
+    list_bc.close();
 }
 
 #[cfg(windows)]

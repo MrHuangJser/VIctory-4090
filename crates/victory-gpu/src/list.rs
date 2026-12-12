@@ -1953,6 +1953,25 @@ fn copy_formats_same_family(a: i32, b: i32) -> bool {
     a > 0 && b > 0 && crate::resource::family(a as u32) == crate::resource::family(b as u32)
 }
 
+/// Returns whether two host `DXGI_FORMAT` values are a D3D12-native
+/// uncompressed <-> block-compressed equal-bit-width reinterpretation pair
+/// (64-bit: `BC1`/`BC4` <-> `R32G32_*`/`R16G16B16A16_*`; 128-bit:
+/// `BC2`/`BC3`/`BC5`/`BC6H`/`BC7` <-> `R32G32B32A32_*`). D3D12 natively allows
+/// direct `CopyTextureRegion` (and scaled-extent `CopyResource`) between these
+/// pairs with a 4x4 texel-to-block coordinate ratio.
+#[cfg(windows)]
+#[inline]
+fn copy_formats_bc_uncompressed_direct(a: i32, b: i32) -> bool {
+    let is_bc64 = |f: i32| matches!(f, 70..=72 | 79..=81);
+    let is_uncomp64 = |f: i32| matches!(f, 9..=18);
+    let is_bc128 = |f: i32| matches!(f, 73..=78 | 82..=84 | 94..=99);
+    let is_uncomp128 = |f: i32| matches!(f, 1..=4);
+    (is_bc64(a) && is_uncomp64(b))
+        || (is_uncomp64(a) && is_bc64(b))
+        || (is_bc128(a) && is_uncomp128(b))
+        || (is_uncomp128(a) && is_bc128(b))
+}
+
 /// Returns whether two cross-family host `DXGI_FORMAT` values are single-plane
 /// non-depth-stencil formats with identical `(element_bytes, block_side)` (e.g.
 /// `BC3_UNORM` <-> `BC7_UNORM` or `R32_UINT` <-> `R9G9B9E5`), so raw texel/block
@@ -1978,7 +1997,8 @@ fn copy_formats_bridgeable(a: i32, b: i32) -> bool {
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CopyTexPlan {
-    /// Same typeless format family (or compatible buffer footprint): direct `CopyTextureRegion`.
+    /// Same typeless format family, D3D12-native uncompressed <-> BC equal-bit-width
+    /// pair, or compatible buffer footprint: direct `CopyTextureRegion`.
     Direct,
     /// Cross-family texture-to-texture with identical `(element_bytes, block_side)` (e.g.
     /// BC3 <-> BC7): bridge through a pooled `DEFAULT`-heap scratch buffer (`HostList::between`).
@@ -1997,19 +2017,32 @@ fn copy_resource_compatible(
     to: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
     from: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
 ) -> bool {
-    to.Dimension == from.Dimension
-        && to.Width == from.Width
-        && to.Height == from.Height
-        && to.DepthOrArraySize == from.DepthOrArraySize
-        && to.MipLevels == from.MipLevels
-        && to.SampleDesc.Count == from.SampleDesc.Count
-        && to.SampleDesc.Quality == from.SampleDesc.Quality
-        && copy_formats_same_family(to.Format.0, from.Format.0)
+    if to.Dimension != from.Dimension
+        || to.DepthOrArraySize != from.DepthOrArraySize
+        || to.MipLevels != from.MipLevels
+        || to.SampleDesc.Count != from.SampleDesc.Count
+        || to.SampleDesc.Quality != from.SampleDesc.Quality
+    {
+        return false;
+    }
+    if copy_formats_same_family(to.Format.0, from.Format.0) {
+        return to.Width == from.Width && to.Height == from.Height;
+    }
+    if copy_formats_bc_uncompressed_direct(to.Format.0, from.Format.0) {
+        let dst_bc = is_bc_format(to.Format.0);
+        return if dst_bc {
+            to.Width.div_ceil(4) == from.Width && to.Height.div_ceil(4) == from.Height
+        } else {
+            to.Width == from.Width.div_ceil(4) && to.Height == from.Height.div_ceil(4)
+        };
+    }
+    false
 }
 
 /// Plans and validates subresource indices, mip extents, box bounds, 4-texel BC
-/// alignment (both left/top AND right/bottom), MSAA, footprint alignment, and
-/// format-family compatibility for `ID3D12GraphicsCommandList::CopyTextureRegion`
+/// alignment (in the source's coordinate space), MSAA, footprint alignment, and
+/// format compatibility (including D3D12-native uncompressed <-> BC reinterpretation
+/// with 4x coordinate scaling) for `ID3D12GraphicsCommandList::CopyTextureRegion`
 /// so an invalid or cross-family copy can never poison `Close()` with `E_INVALIDARG`.
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
@@ -2063,24 +2096,32 @@ fn plan_copy_texture_region(
     if x >= dst_w_eff || y >= dst_h_eff || z >= dst_d {
         return CopyTexPlan::Invalid;
     }
-    if let Some(b) = src_box {
-        if b.left >= b.right || b.top >= b.bottom || b.front >= b.back {
-            return CopyTexPlan::Invalid;
-        }
-        if dst_bc && ((b.left & 3) != 0 || (b.top & 3) != 0 || (b.right & 3) != 0 || (b.bottom & 3) != 0) {
-            return CopyTexPlan::Invalid;
-        }
-        let bw = b.right - b.left;
-        let bh = b.bottom - b.top;
-        let bd = b.back - b.front;
-        if x.saturating_add(bw) > dst_w_eff
-            || y.saturating_add(bh) > dst_h_eff
-            || z.saturating_add(bd) > dst_d
-        {
-            return CopyTexPlan::Invalid;
-        }
+    if let Some(b) = src_box
+        && (b.left >= b.right || b.top >= b.bottom || b.front >= b.back)
+    {
+        return CopyTexPlan::Invalid;
     }
     if src_kind == COPY_KIND_FOOTPRINT {
+        let src_bc = src_footprint.map_or(dst_bc, |fp| is_bc_format(fp.format as i32));
+        if let Some(b) = src_box {
+            if src_bc
+                && ((b.left & 3) != 0
+                    || (b.top & 3) != 0
+                    || (b.right & 3) != 0
+                    || (b.bottom & 3) != 0)
+            {
+                return CopyTexPlan::Invalid;
+            }
+            let bw = b.right - b.left;
+            let bh = b.bottom - b.top;
+            let bd = b.back - b.front;
+            if x.saturating_add(bw) > dst_w_eff
+                || y.saturating_add(bh) > dst_h_eff
+                || z.saturating_add(bd) > dst_d
+            {
+                return CopyTexPlan::Invalid;
+            }
+        }
         if let Some(fp) = src_footprint {
             if (fp.offset & 511) != 0
                 || (fp.row_pitch & 255) != 0
@@ -2122,6 +2163,15 @@ fn plan_copy_texture_region(
         if sd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || sd.SampleDesc.Count > 1 {
             return CopyTexPlan::Invalid;
         }
+        let plan = if copy_formats_same_family(dst_desc.Format.0, sd.Format.0)
+            || copy_formats_bc_uncompressed_direct(dst_desc.Format.0, sd.Format.0)
+        {
+            CopyTexPlan::Direct
+        } else if copy_formats_bridgeable(dst_desc.Format.0, sd.Format.0) {
+            CopyTexPlan::BridgeThroughBuffer
+        } else {
+            return CopyTexPlan::Invalid;
+        };
         let src_mips = u32::from(sd.MipLevels).max(1);
         let src_is_3d = sd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         let src_slices = if src_is_3d {
@@ -2144,26 +2194,55 @@ fn plan_copy_texture_region(
         let src_bc = is_bc_format(sd.Format.0);
         let src_w_eff = if src_bc { (src_w + 3) & !3 } else { src_w };
         let src_h_eff = if src_bc { (src_h + 3) & !3 } else { src_h };
-        if let Some(b) = src_box {
-            if src_bc && ((b.left & 3) != 0 || (b.top & 3) != 0 || (b.right & 3) != 0 || (b.bottom & 3) != 0) {
+        let (src_bw, src_bh, src_bd) = if let Some(b) = src_box {
+            if src_bc
+                && ((b.left & 3) != 0
+                    || (b.top & 3) != 0
+                    || (b.right & 3) != 0
+                    || (b.bottom & 3) != 0)
+            {
                 return CopyTexPlan::Invalid;
             }
             if b.right > src_w_eff || b.bottom > src_h_eff || b.back > src_d {
                 return CopyTexPlan::Invalid;
             }
-        } else if x.saturating_add(src_w) > dst_w_eff
-            || y.saturating_add(src_h) > dst_h_eff
-            || z.saturating_add(src_d) > dst_d
+            (b.right - b.left, b.bottom - b.top, b.back - b.front)
+        } else {
+            (src_w, src_h, src_d)
+        };
+        let (dst_bw, dst_bh) = if dst_bc && !src_bc {
+            (src_bw.saturating_mul(4), src_bh.saturating_mul(4))
+        } else if !dst_bc && src_bc {
+            (src_bw.div_ceil(4), src_bh.div_ceil(4))
+        } else {
+            (src_bw, src_bh)
+        };
+        if x.saturating_add(dst_bw) > dst_w_eff
+            || y.saturating_add(dst_bh) > dst_h_eff
+            || z.saturating_add(src_bd) > dst_d
         {
             return CopyTexPlan::Invalid;
         }
-        if copy_formats_same_family(dst_desc.Format.0, sd.Format.0) {
-            return CopyTexPlan::Direct;
+        return plan;
+    }
+    if let Some(b) = src_box {
+        if dst_bc
+            && ((b.left & 3) != 0
+                || (b.top & 3) != 0
+                || (b.right & 3) != 0
+                || (b.bottom & 3) != 0)
+        {
+            return CopyTexPlan::Invalid;
         }
-        if copy_formats_bridgeable(dst_desc.Format.0, sd.Format.0) {
-            return CopyTexPlan::BridgeThroughBuffer;
+        let bw = b.right - b.left;
+        let bh = b.bottom - b.top;
+        let bd = b.back - b.front;
+        if x.saturating_add(bw) > dst_w_eff
+            || y.saturating_add(bh) > dst_h_eff
+            || z.saturating_add(bd) > dst_d
+        {
+            return CopyTexPlan::Invalid;
         }
-        return CopyTexPlan::Invalid;
     }
     CopyTexPlan::Direct
 }
