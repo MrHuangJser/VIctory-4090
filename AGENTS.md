@@ -4,13 +4,19 @@
 
 VIctory-NVIDIA runs an Xbox Series X|S title's **own x86-64 executable natively on Windows**: no CPU emulation. The title image is mapped into our process, its console imports are bound to our implementations, its D3D12.X calls become host D3D12, and its RDNA2 shader binaries are translated to PC DXIL. This checkout is the NVIDIA fork of upstream VIctory (DLSS, DLSS frame generation, AMD FSR 3 frame generation, fork ray tracing).
 
-Rule #1, before anything else: **nothing from the game is ever committed** — no assets, no executable bytes, no disassembly, no shader dumps, no screenshots (`docs/asset-policy.md:3-15`). The repository is text-only, enforced statically by `cargo xtask policy` and at run time by `victory_core::ensure_outside_repo`.
+Rule #1, before anything else: **nothing from the game is ever committed** — no assets, no executable bytes, no disassembly, no shader dumps, no screenshots (`docs/asset-policy.md`). The repository is text-only, enforced statically by `cargo xtask policy` and at run time by `victory_core::ensure_outside_repo`.
 
-## AI Operations & Progress Logging
+<a id="journal-rules"></a>
 
-- **Every AI agent operation, investigation, test run, and progress milestone MUST be recorded with a local documentation audit trail.** Keep the relevant tracked Markdown journal in `docs/` (for this worktree, `docs/memory-rt-journal.md`) updated whenever significant root-cause findings, code changes, measurements, regressions, or next steps occur, so work can be resumed and audited without relying on ephemeral chat context.
-- Record concrete dates/log identifiers, hypotheses tested (including eliminated ones), exact modified files/symbols, verification commands/results, and remaining open issues.
-- **Strictly obey Rule #1 (`docs/asset-policy.md`) in all tracked local docs**: never include game assets, executable bytes, shader disassembly, raw dumps, screenshots, or machine-local game paths — run `cargo xtask policy` after updating documentation.
+## 文档语言与工程日志（强制）
+
+- **简体中文是主稿。** 新增或修改项目文档、调查记录、维护计划和操作指南时，先写清中文，再对照中文完成英文版，同一变更交付。不得只更新一种语言。命令、路径、环境变量、API、日志编号和测量单位原样保留，不翻译标识符。
+- 中文文档使用 `docs/<相对路径>.md`，英文镜像使用 `docs/en/<相对路径>.md`，根目录为 `README.md` / `README_EN.md`。两版页首互链，章节顺序、记录编号、参数、结论、限制和撤回状态一一对应。增删或改名时同步维护两版目录和所有入链。兼容入口只指向正式页面，历史证据按原语言只存一份。
+- **每次 AI 操作、调查、测试和进展都须留有本地文档审计记录。** 开始时先读 [工程日志目录](docs/journal/README.md) 和相关分册，接着记录本次增量。新日志写到 `docs/journal/<主题>/YYYY-MM-DD-<简短主题>.md`，并同步 `docs/en/journal/` 下同路径文件。不要再向旧的单文件入口、历史时间线或原始证据追加正文。
+- 主题按主要问题选择：`stability`（崩溃、卡死、驻留故障）、`graphics`（渲染、光追、着色器与画面）、`memory`（内存、显存、流送）、`performance`（CPU、GPU、队列与基准）、`engineering`（工具、自动化、文档与重构）。跨主题只存一份正文，其他位置用相对链接。已有同日同题记录时续写；切换主题或单册接近 32 KiB 时另开文件，保留原记录编号和链接。
+- 新建或轮转分册时同步更新 [中文日志目录](docs/journal/README.md) 与 [英文日志目录](docs/en/journal/README.md) 的专题链接和接续指引。旧编号 `J001–J113` 是拆分前的固定历史索引，不要重排。新记录可使用日期加短名作为稳定标识。
+- 每项记录包含日期、版本或运行编号、现象与复现条件、假设和已排除项、文件与符号、命令和实际结果、回归与撤回、尚未解决的问题和下一步。区分代码审查、合成测试、录屏观察和可重复实测；没有运行或跳过时直说。更正结论时同时回链原记录，不能抹掉失败证据。
+- **遵守[资产政策](docs/asset-policy.md)**：不写入游戏内容、程序字节、反汇编、原始转储、游戏截图、机器本地游戏路径。资料保存在仓库外，文档只记脱敏结论与可追溯编号。提交前核对两版相对链接、锚点、编号和命令，更新文档后运行 `cargo xtask policy`；若有无关失败，单独报告，不得扩大白名单。
 
 ## Online Research & External Verification
 
@@ -22,7 +28,7 @@ Rule #1, before anything else: **nothing from the game is ever committed** — n
   - **Vendor SDKs & Driver Quirks**: `NVIDIA-RTX/Streamline`, `NVIDIA/DLSS`, `GPUOpen-LibrariesAndSDKs/FidelityFX-SDK`, NVIDIA/AMD driver release notes, HAGS/WDDM/TDR (`4101`) and copy-queue preemption (`Xid 109`-class) notes.
   - **Windows Internals, Rust & Upstream Forks (`victory-hle`, `victory-loader`)**: Microsoft Win32 virtual-memory/commit/sparse-file/`GetWriteWatch` docs, `docs.rs/windows`, and public commits/PRs/issues/benchmarks in upstream & sister VIctory forks (`Marvisak/VIctory`, `readmet3xt-lab/foxhound`, `trustno1-coder/VIctory-NVIDIA`, `dakisback2/VIctory-Nvidia-Linux`, `Leslie-d-a/VIctory-NVIDIA-HWRT`, `fxceless/victory-fork`, `DexNom/VIctory`, `Belobug/VIctory-Belobug-AMD`).
 - **Verify against primary specs and controlled benchmarks**: Treat blog posts, forum answers, and sister-fork code as leads, never ground truth — sister forks can harbour spec bugs (such as swapped DXIL `RayQuery` opcodes) or hardware-specific regressions (e.g., Windows vs. Proton queue/scheduler differences). Cross-check against official specs and confirm locally with `dxil.dll`, WARP, D3D12 Debug Layer, unit tests, and matched A/B measurements.
-- **Rule #1 (`docs/asset-policy.md`) applies to search queries**: Never include game assets, executable bytes, proprietary offsets/symbols, shader dumps, disassembly, screenshots, or machine-local game paths in web queries or external fetches. Query strictly using generic API names, error codes, DXIL/ISA instructions, performance symptoms, or optimization patterns, and record useful external URLs/spec clauses in your `docs/` journal and module `//!` comments.
+- **Rule #1 (`docs/asset-policy.md`) applies to search queries**: Never include game assets, executable bytes, proprietary offsets/symbols, shader dumps, disassembly, screenshots, or machine-local game paths in web queries or external fetches. Query strictly using generic API names, error codes, DXIL/ISA instructions, performance symptoms, or optimization patterns, and record useful external URLs/spec clauses in the relevant bilingual `docs/journal/` entry and module `//!` comments.
 
 ## Subagent Video & Visual QA Verification
 
@@ -49,15 +55,15 @@ game executable ─► victory-loader ──► title code runs natively (x86-64
 - `victory run --execute` (`apps/victory/src/run.rs:106`): CPU check → `Config::load` → `streamline::Asked::from_env` → `victory_loader::prepare` (rewrites the PE: clears `FORCE_INTEGRITY`, zeroes the checksum, neuters the TLS callback and import directory) → `load` (map via `LoadLibraryExW`) → `bind_imports` → `write_sites::apply_asked` → crash reporter → `spawn_main`.
 - **Import resolution order** (`docs/architecture.md`, "Import resolution"): our `victory-hle` registry wins → host DLL if `HostPolicy` allows it → a DLL the title ships → generated stub (`--unimplemented trap` breaks and aborts, `zero` logs once and returns 0).
 - **Console objects are not COM objects.** A "pointer" the title holds is a Rust struct whose first field is a `Table<N>` of raw `extern "system"` fn pointers; `QueryInterface` goes through `object::answer` (`crates/victory-gpu/src/object.rs`). Layouts are `repr(C)` with `const _: () = assert!(size_of::<T>() == N)` checks, and fields the title's inlined code reads stay zero on purpose (`List::put`, `List::reserved`: "all zero, so every inline check fails").
-- **Shaders are translated when the title creates a pipeline**, from the bytes it passes, not from files (`docs/architecture.md:24-26`). `pipeline.rs` hashes the container (blake3) → `shader_cache` → `victory_shader::emit::translate`. Offline `victory translate`/`warm` only pre-fill the same cache.
+- **Shaders are translated when the title creates a pipeline**, from the bytes it passes, not from files (`docs/architecture.md`). `pipeline.rs` hashes the container (blake3) → `shader_cache` → `victory_shader::emit::translate`. Offline `victory translate`/`warm` only pre-fill the same cache.
 - Shader stages: `Container::parse` → `native_programs` (XDAT/XBCH/FSSM, zlib) → `gfx10::decode` → `ir::build` (SSA) → `structure` (removes EXEC: lane masks become per-lane booleans) → `resource::track` (descriptor → root parameter) → `io::raise` → `emit::lower` → DXIL container + optional `dxil.dll` validation.
-- Present path (`crates/victory-gpu/src/host.rs:10219`): `present_planes` → swap chain (FSR-3 / Streamline proxy / plain) → Series-S two-plane compose → `streamline::present_*` → F3 panel and F1 menu drawn onto the back buffer.
+- Present path (`crates/victory-gpu/src/host.rs:10219`): `present_planes` → swap chain (FSR-3 / Streamline proxy / plain) → Series-S two-plane compose → `streamline::present_*` → F3 performance overlay on the back buffer.
 
 ## Key Directories
 
 | Path | Purpose |
 |---|---|
-| `apps/victory` | the `victory` CLI: `run`, `play`, `census`, `inspect`, `translate`, `warm`, `preload`, `replay`, `get-*` |
+| `apps/victory` | the `victory` CLI: `run`, `gui`, `launch`, `census`, `inspect`, `translate`, `warm`, `preload`, `replay`, `get-*` |
 | `crates/victory-core` | `Config`, `logging::init`, `ensure_outside_repo` |
 | `crates/victory-pe` | read-only PE32+/COFF import-library parsing (patching lives in the loader) |
 | `crates/victory-loader` | prepare/map/bind/start the title; TLS redirect, threads, crash reporter, Zen 2-only instruction emulation |
@@ -94,7 +100,7 @@ Running a title: the native launcher (`victory.exe` with no arguments, or `victo
 - **Module docs explain *why*, with evidence.** 231 of 238 tracked `.rs` files open with a `//!` essay citing measured runs, dates, hardware, issue numbers and upstream commits (`(VIctory upstream 0b35b7f)`, `(From fxceless/victory-fork c36971b2.)`). Keep that voice; `shortcut:` tags (170 in-tree) mark deliberate simplifications. Spelling leans British in prose (`colour` 186 vs `color` 132 occurrences, the latter mostly in API identifiers like `Target::Color`).
 - **Errors by layer.** Binaries and the pipeline use `anyhow::Result` with `.with_context(|| format!("reading {}", path.display()))`; leaf crates define `thiserror` enums (`PeError`, `PolicyError`, `ShaderError::{NotDxbc, Malformed, Isa, Unsupported}`); HLE and GPU code facing the title return **`HRESULT` `i32`** (`S_OK`, `E_NOTIMPL`) and otherwise `tracing::warn!` and degrade. A fatal GPU loss goes through `host::fail` → `tracing::error!` → `abort()` or the hook given to `on_failure`. Do not `unwrap()` on a title thread; poisoned mutexes are recovered with `.unwrap_or_else(|e| e.into_inner())` (620 uses in `victory-gpu`).
 - **Logging** is `tracing` only (`info!`/`warn!`/`debug!` with structured fields such as `hr = format_args!("{:#010x}", hr)`); title output goes to `target: "title"`. `victory_core::logging::init` reads `VICTORY_LOG`, falling back to `RUST_LOG`; the level is capped at INFO unless the `diagnostics` feature is on (`crates/victory-core/src/logging.rs:16-28`).
-- **Env switches are the configuration system.** 482 distinct `VICTORY_*` names exist (`grep -rhoE 'VICTORY_[A-Z0-9_]+' crates apps --include='*.rs' | sort -u | wc -l`), 389 in `victory-gpu` alone; there is no central registry, only the F1 menu's curated `ITEMS` (`crates/victory-gpu/src/host/menu.rs`) and the table in `docs/dlss.md`. Read them through the established helpers, never ad hoc: `toggled!("VICTORY_X")` = on unless the value is exactly `"0"`; `asked_for!("VICTORY_X")` = on only when `"1"` (`crates/victory-gpu/src/switch.rs:5-69`). Values are cached in a `OnceLock` and read **once**, so a knob cannot change mid-run except via `VICTORY_AB` or the two `live: true` menu items.
+- **环境开关。** 按 [开关索引](docs/env-switches.md) 回到源码核对，不使用固定数量或过时的菜单列表。沿用 `toggled!("VICTORY_X")`（除非为 0，否则开启）和 `asked_for!("VICTORY_X")`（仅 1 开启）。大多数值通过 `OnceLock` 首次读取，只有显式的热更新或 A/B 路径例外。
 - **No async runtime anywhere.** `std::thread::Builder` with named threads (`victory-relay`, `victory-window`, `victory-heap-sync`, `victory-pipelines-{i}`, `victory-list-{i}`), `Mutex`/`Condvar`/`mpsc`/`OnceLock`/atomics. Async-shaped console APIs are implemented on top of threads: `xasync::pending_with` spawns a thread and completes the `XOVERLAPPED` call it began.
 - **No dependency injection**: crates call each other directly (`crates/victory-hle/src/modules/d3d12x.rs` does `use victory_gpu::device;` and calls `device::create`), and process-wide state lives in `static` `OnceLock`/`Mutex`/`RwLock` (`DEVICE`, `RETIRED`, `SHADER_HEAPS`).
 - **Unsafe is pervasive and documented**: 2444 `// SAFETY:` comments for ~2461 `unsafe` blocks. `unsafe_op_in_unsafe_fn` and `unused_must_use` are **denied** workspace-wide; `undocumented_unsafe_blocks` is allowed because, as `Cargo.toml` records, eleven blocks in the fork's newer GPU code still lack a comment — do not add a twelfth.
@@ -105,6 +111,8 @@ Running a title: the native launcher (`victory.exe` with no arguments, or `victo
 
 | File | Why it matters |
 |---|---|
+| [中文目录](docs/README.md) / [English](docs/en/README.md) | 修改文档时同步维护两版及其互链 |
+| [工程日志](docs/journal/README.md) / [Journal](docs/en/journal/README.md) | 按主题记录和交接；旧单文件入口不再追加 |
 | `docs/architecture.md` | concise cross-crate architecture overview; read it before any cross-crate change |
 | `docs/testing-layout.md` | **mandatory 3-tier test separation standard** (`src/` pure production code, unit tests in `<crate>/tests/unit/`) |
 | `docs/ai-research-guide.md` | external spec matrix, sanitized web-search patterns, and subagent video/visual QA workflow |

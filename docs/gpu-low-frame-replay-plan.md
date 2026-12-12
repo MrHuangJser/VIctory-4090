@@ -1,6 +1,33 @@
-# 基于日志定位旋转 Low 帧的 GPU 帧间隔深度优化与秒级离线测试方案
+# GPU 慢帧：定位、回放与验收
 
-## 1. 核心思路：从“3~5 分钟盲跑整局游戏”切换到“日志精确定位 + 15 秒离线 A/B 闭环”
+[English](en/gpu-low-frame-replay-plan.md) · [文档目录](README.md)
+
+先问帧是“卡在显卡上”还是“显卡在等工作”。只在 GPU 持续忙且重现稳定时用单帧回放评估 GPU 优化。
+
+## 选取同一事件
+
+从日志定位转向或流送窗口，对齐 GPU 时间、提交时间和空闲。只用帧号跨进程匹配会受加载速度影响；优先用相对时刻和固定动作，在仓库外通过 `go` 标记触发。录制语义见[单帧回放](replay.md)。
+
+## 五条试验线
+
+- **G1**：在逐位等价前提下比较翻译后的寄存器压力和资源索引循环。
+- **G2**：检查合并屏障前后的同步域、访问类型和布局，不能只看屏障数。
+- **G3**：单独量化同步、比较和间接参数限幅；跳过工作只估算理论上限。
+- **G4**：按每帧重复读取字节数筛选显存晋升对象，记录预算不足时的回退。
+- **G5**：批处理 BLAS/TLAS 构建屏障，必须保持实例引用和提交次序。
+
+## 对照和退出条件
+
+固定同一捕获，交替两个翻译输出，保留 `--compare` 的首个差异。历史目标是把旋转峰值从约 23 ms 降到 18 ms 以内，不是实测承诺。最后按[研究指南](ai-research-guide.md)复查全速画面和帧时间。
+
+<a id="evidence"></a>
+
+<details>
+<summary>历史依据 · 仅供追溯，旧指令与预估不代表当前行为</summary>
+
+**基于日志定位旋转 Low 帧的 GPU 帧间隔深度优化与秒级离线测试方案**
+
+**1. 核心思路：从“3~5 分钟盲跑整局游戏”切换到“日志精确定位 + 15 秒离线 A/B 闭环”**
 
 在 `2560x1440` 原生 DLAA + 硬件光追（HWRT）基准测试中，完整跑一轮“启动 → 菜单 → 站定 → 跳走 → 360° 顺/逆时针旋转 → 录屏分析”需要 `3 ~ 5 分钟`（若修改了 `victory-shader` 并全量运行 `victory preload` 预编译 2.5 万个着色器与 5,200+ 条管线，则单轮验证长达 `10 ~ 15 分钟`）。
 
@@ -18,9 +45,9 @@ flowchart LR
 
 ---
 
-## 2. 第一阶段：通过日志精准锁定 360° 旋转 GPU Low 帧并抓帧
+**2. 第一阶段：通过日志精准锁定 360° 旋转 GPU Low 帧并抓帧**
 
-### 2.1 区分“真 GPU 重负载 Low 帧”与“CPU 流式阻塞假象”
+**2.1 区分“真 GPU 重负载 Low 帧”与“CPU 流式阻塞假象”**
 
 在 360° 旋转阶段，每秒输出的 `perf summary` 与 `cardmeter` 会同时出现两类掉帧，**抓帧前必须在日志里严格区分，绝不能抓错目标**：
 
@@ -29,7 +56,7 @@ flowchart LR
 | **CPU 流式卡顿帧** | `fps=22~24`，`cpu_submit_ms=26~35 ms`，`refreshes_ms=14~22 ms`，但 **`gpu_busy_ms=15~19 ms`**，`gpu_util_pct=40~55%`，`bottleneck="cpu_submit"` | **否**（此时显卡大量时间处于空转等 CPU 状态，抓下来 GPU 负载反而偏轻） |
 | **真 GPU 旋转峰值帧** | 镜头扫过开阔主干道、远景多层建筑/植被与密集车流光追交汇视角时：**`gpu_busy_ms=24.5 ~ 27.8 ms`**（Wave 4C-1 后约 `22.5 ~ 24.5 ms`），`cardmeter` 中 `title lists + card_sync + card_compare` 总和处于全局最高峰 | **是（唯一正确目标）** —— 把这一帧的 `gpu_busy_ms` 压进 `≤ 18~19 ms`，全路线 GPU 就不再有任何低于 45~50 FPS 的死角 |
 
-### 2.2 为什么必须用“相对游戏起点秒数 + `go` 文件触发”，而不能直接抄旧日志的 `f<帧号>`
+**2.2 为什么必须用“相对游戏起点秒数 + `go` 文件触发”，而不能直接抄旧日志的 `f<帧号>`**
 
 这是一个极易踩坑的关键细节（参见 `docs/replay.md` 第 21~39 行）：
 1. **开启 `VICTORY_RECORD` 后单帧会变慢 `3 ~ 10 ms`**：因为录制器从 `D3D12CreateDevice` 起就要拦截并追踪资源创建、描述符槽位状态与纹理状态转换。
@@ -42,7 +69,7 @@ flowchart LR
    - 其中 $T_{\text{gpu\_peak}}$ 是日志中 **`gpu_busy_ms` 最高且 `cardmeter` 最大的那一秒** 的日志时间戳；
    - 减去 `0.35 s` 提前量：因为录制器被触发后，需要先武装（arm）录制接下来几个完整帧的命令列表，随后才正式捕获下一帧（`docs/replay.md:21-24`）。
 
-### 2.3 自动化精准抓帧步骤与日志提取脚本
+**2.3 自动化精准抓帧步骤与日志提取脚本**
 
 1. **从既有日志自动算出最佳触发秒数 $\Delta t_{\text{trigger}}$**（只读解析脚本模板）：
    ```python
@@ -90,7 +117,7 @@ flowchart LR
 
 ---
 
-## 3. 第二阶段：不改一行代码，1 分钟摸清 GPU 各分项提速天花板
+**3. 第二阶段：不改一行代码，1 分钟摸清 GPU 各分项提速天花板**
 
 拿到 `<capture-dir>` 后，先确保桌面无其他重负载 GPU 进程（`nvidia-smi` 空载占用率 `0%`），用 `--awake`（锁定显卡高频，防止帧间降频噪声）跑完以下 **6 组正交探针实验**（每组约 10 秒）：
 
@@ -108,9 +135,9 @@ flowchart LR
 
 ---
 
-## 4. 第三阶段：五大 GPU 帧间隔优化方案（目标将旋转峰值从 `~23 ms` 压至 `≤ 18 ms`）
+**4. 第三阶段：五大 GPU 帧间隔优化方案（目标将旋转峰值从 `~23 ms` 压至 `≤ 18 ms`）**
 
-### 4.1 方向 G1：`victory-shader` 全局无损（Bit-Exact）降寄存器压与消瀑布循环
+**4.1 方向 G1：`victory-shader` 全局无损（Bit-Exact）降寄存器压与消瀑布循环**
 
 `p02-gpu-prof` 已证实全帧 GPU 耗时分散在 `1,715` 条管线长尾中（Top-35 仅占约 `28%`，其余 `72%` 分布在 1,680+ 条着色器中）。因此全局编译器后端优化收益远高于单修某一条 Shader。
 
@@ -136,7 +163,7 @@ flowchart LR
    - 对 **P0** 跑出的旋转帧 Top-10 管线（如 `48426bae580a080c`、`be6ce5d849d51127`、`8bbcbda6008eaa37`、以及 Top Mesh+Pixel 组合），使用 `victory replay <capture-dir> --dump <hash>` 导出优化前后 DXIL：
    - 重点检查是否存在：① 可进一步窄化为 `GroupMemoryBarrier`（`1 | 8`）的保守 `UAVFenceGlobal`（`MEMBAR.GL` 在 Ada 上每次排空耗时 200~400 周期）；② `emit/rayquery.rs` 遍历循环内可外提的循环不变量或冗余 `RayQuery` 状态查询。
 
-### 4.2 方向 G2：D3D12 Enhanced Barrier 延迟合并与同步域精准窄化
+**4.2 方向 G2：D3D12 Enhanced Barrier 延迟合并与同步域精准窄化**
 
 - **目标位置**：`crates/victory-gpu/src/list.rs`、`crates/victory-gpu/src/host.rs`（依据探针 **P1 / P2** 实测收益推进）
 - **改造方案**：
@@ -145,7 +172,7 @@ flowchart LR
   2. **G2.2 缩小超上限退化时的 `Sync` 作用域**：
      - 检查 `replay_narrow_barrier_groups` 与提交间屏障：在纯 Compute 阶段（当前及相邻阶段无光栅化目标活动）退化为全局屏障时，使用精准的 `COMPUTE_SHADING` / `RAYTRACING` / `EXECUTE_INDIRECT` 同步位替代 `D3D12_BARRIER_SYNC_ALL`，避免无故阻塞并发的图形前端或 Copy 单元。
 
-### 4.3 方向 G3：宿主辅助 GPU 列表瘦身（`card_sync` / `card_compare` / `Indirect Clamp`）
+**4.3 方向 G3：宿主辅助 GPU 列表瘦身（`card_sync` / `card_compare` / `Indirect Clamp`）**
 
 - **目标位置**：`crates/victory-gpu/src/host.rs`、`crates/victory-gpu/src/host/send.rs`、`crates/victory-gpu/src/draw.rs`（依据探针 **P3 / P4** 实测收益推进）
 - **改造方案**：
@@ -155,14 +182,14 @@ flowchart LR
   2. **G3.2 间接绘制参数 Clamp 批处理**：
      - 对同一列表内连续无数据依赖的 `ExecuteIndirect` 参数缓冲 Clamp 派发共享单次前置/后置 UAV 屏障，消除“1 次 1 线程组 Clamp + 1 次 UAV Barrier”交替打断 SM 流水线的微气泡。
 
-### 4.4 方向 G4：高读取放大率缓冲的 VRAM 晋升（消除 PCIe 4.0 读取带宽瓶颈）
+**4.4 方向 G4：高读取放大率缓冲的 VRAM 晋升（消除 PCIe 4.0 读取带宽瓶颈）**
 
 - **目标位置**：`crates/victory-gpu/src/shadow.rs`（依据探针 **P5** `--buffers vram --only-buffers seen=Combined` 实测结果推进）
 - **原理与改造**：
   - ReBAR（`D3D12_HEAP_TYPE_GPU_UPLOAD` / Write-Combined）非常适合 CPU 每帧写一次、GPU 只顺序读一两次的小动态常量/流数据；但若某个松散窗口或缓冲在同一帧内被重度光追/剔除/网格着色器**随机高频读取数十次**，每次 GPU L2 未命中都要跨 PCIe 总线（~25 GB/s），比本地 GDDR6X 显存（~1,008 GB/s）慢 40 倍。
   - 利用探针 **P5**（配合 `--only-buffers min=<bytes>` 二分定位）找出把 `--buffers vram` 拉快最多的具体缓冲大小/访问特征，在 `shadow.rs` 中将高频多次 GPU 读取的热窗口自动晋升为 `DEFAULT` 本地显存镜像。
 
-### 4.5 方向 G5：HWRT 光追加速结构（BLAS / TLAS）屏障批处理与静默跳过
+**4.5 方向 G5：HWRT 光追加速结构（BLAS / TLAS）屏障批处理与静默跳过**
 
 - **目标位置**：`crates/victory-gpu/src/hwrt.rs`
 - **改造方案**：
@@ -171,29 +198,29 @@ flowchart LR
 
 ---
 
-## 5. 第四阶段：15 秒离线着色器与 GPU A/B 验证规程（`--retranslate` 双目录交替对比法）
+**5. 第四阶段：15 秒离线着色器与 GPU A/B 验证规程（`--retranslate` 双目录交替对比法）**
 
 这是验证 **G1（`victory-shader` 任意优化）** 最快、最准的标准规程——**无需运行 10 分钟的 `victory preload`，也无需启动游戏**：
 
-### 步骤 1：在修改 `victory-shader` 前，导出旋转重帧的基线 DXIL 集（仅需 1 次，约 5 秒）
+**步骤 1：在修改 `victory-shader` 前，导出旋转重帧的基线 DXIL 集（仅需 1 次，约 5 秒）**
 ```powershell
 target\diag\victory.exe replay <capture-dir> --retranslate <off-repo-dir>\shaders-base
 ```
 
-### 步骤 2：修改 `victory-shader` 后，跑完单元正确性与 `dxil.dll` 校验（约 5~10 秒）
+**步骤 2：修改 `victory-shader` 后，跑完单元正确性与 `dxil.dll` 校验（约 5~10 秒）**
 ```powershell
 cargo test --release --locked -p victory-shader --lib
 ```
 - 确认全部单元测试（含 GPU 真机执行测试 `valu_div_f32_sequence_executes_on_gpu`、`mul_hi`、`bfe` 等）100% 通过。
 
-### 步骤 3：增量编译 `diag` 并重翻译该旋转重帧的候选 DXIL 集（约 10 秒）
+**步骤 3：增量编译 `diag` 并重翻译该旋转重帧的候选 DXIL 集（约 10 秒）**
 ```powershell
 cargo build --locked --profile diag -p victory --features diagnostics
 target\diag\victory.exe replay <capture-dir> --retranslate <off-repo-dir>\shaders-cand
 ```
 - 只重翻译该捕获帧实际用到的千余个着色器，几秒即完；可顺手统计 `shaders-base` 与 `shaders-cand` 的文件字节数与离线 DXIL 指令数差值。
 
-### 步骤 4：锁频 20 轮交替（Turn-by-Turn）真机 GPU A/B 测速 + 图像一致性校验（约 15 秒）
+**步骤 4：锁频 20 轮交替（Turn-by-Turn）真机 GPU A/B 测速 + 图像一致性校验（约 15 秒）**
 ```powershell
 target\diag\victory.exe replay <capture-dir> --awake --loops 20 `
     --shaders <off-repo-dir>\shaders-base `
@@ -207,7 +234,7 @@ target\diag\victory.exe replay <capture-dir> --awake --loops 20 `
 
 ---
 
-## 6. 第五阶段：真机合入终验门禁
+**6. 第五阶段：真机合入终验门禁**
 
 当离线 `replay --compare` 累计将旋转峰值帧的 GPU 时间压低 **`≥ 2.0 ~ 3.0 ms`**（目标稳态与旋转峰值 `gpu_busy_ms <= 18.0 ~ 19.5 ms`）后，执行一次性真机闭环终验：
 
@@ -227,3 +254,5 @@ target\diag\victory.exe replay <capture-dir> --awake --loops 20 `
    cargo test -p victory-gpu --features diagnostics --locked
    cargo xtask policy
    ```
+
+</details>

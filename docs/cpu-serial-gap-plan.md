@@ -1,10 +1,37 @@
-# CPU 串行间隙（`lane_wait` 等帧间非重叠开销）深度优化与离线/真机测试方案
+# CPU 串行间隙：如何做对照
 
-## 1. 背景与实测瓶颈量化
+[English](en/cpu-serial-gap-plan.md) · [文档目录](README.md)
+
+这是一份试验方案，不是默认设置清单。某轮记录里，帧间隔比提交线程和 GPU 的较大值多 6.5–9.5 ms。两者并非从同一时刻起算，先在时间线上找出不能重叠的部分。
+
+## 建立基线
+
+同一路线分别记录 `cpu_submit_ms`、`gpu_busy_ms`、GPU 空档、等待、列表数和回写时间。多线程累计毫秒不能直接相加到一帧上。按常规、快速转向和流送三类窗口分组。
+
+## 五个独立问题
+
+1. **S1 切分**：按工作权重而非条数分配，遇到光追、栅栏或等待边界逐项检查依赖。
+2. **S2 前移**：只把与最终描述符无关的工作提前到列表关闭之后；后续仍可修改的状态留到提交。
+3. **S3 合并**：只合并同批相邻小列表；先测合并本身，再测 CCD 亲和策略。
+4. **S4 等待**：按内存副本分离 `wait_send_taken()`，保留所有别名的写后读约束。
+5. **S5 锁范围**：将耗时计算移出 `host.submitted` 锁，确认释放、信号和呈现的顺序不变。
+
+## 否决条件
+
+如果等待只是转移到其他线程、P95 上升、设备错误或画面异常，不能判为成功。按[分层验收](testing-layout.md)验证，再比对 [J075 与 J076](journal/memory/2026-12-09-watermarks.md#j075)。
+
+<a id="evidence"></a>
+
+<details>
+<summary>历史依据 · 仅供追溯，旧指令与预估不代表当前行为</summary>
+
+**CPU 串行间隙（`lane_wait` 等帧间非重叠开销）深度优化与离线/真机测试方案**
+
+**1. 背景与实测瓶颈量化**
 
 在双 CCD 处理器（如 6+6 核 3D V-Cache 架构）搭配高端独立显卡运行 `2560x1440` 原生 DLAA + 硬件光追（HWRT）重负载场景时，即便着色器编译器优化（Wave 4C-1）已将 `gpu_busy_ms` 中位数压至 `20.9 ~ 21.6 ms`（对应 GPU 理论吞吐 `46 ~ 48 FPS`），端到端实际帧率依然受限于 **CPU 与 GPU 之间的非重叠串行间隙**。
 
-### 1.1 为什么总帧间隔 $\neq \max(\text{cpu\_submit\_ms}, \text{gpu\_busy\_ms})$
+**1.1 为什么总帧间隔 $\neq \max(\text{cpu\_submit\_ms}, \text{gpu\_busy\_ms})$**
 
 根据多轮实测 `perf summary` 与 `VICTORY_PROF_REFRESH=1` / `VICTORY_PROF_TABLES=1` 剖析日志（`baseline`、`opt24`、`p01-cpu-prof`、`opt41`）：
 
@@ -15,7 +42,7 @@
 | `opt24`（最顺单秒） | `38.50` | `25.97 ms` | `19.10 ms` | `18.80 ms` | `19.10 ms` | **`+6.87 ms`** |
 | **目标态（稳态 ≥ 40 FPS）** | **`≥ 45~50`** | **`≤ 20~22 ms`** | **`≤ 18.0 ms`** | **`≤ 18~20 ms`** | **`≤ 19.0 ms`** | **`≤ 1.5~2.5 ms`** |
 
-### 1.2 非重叠串行间隙（`6.5 ~ 9.5 ms`）的五项精确拆解
+**1.2 非重叠串行间隙（`6.5 ~ 9.5 ms`）的五项精确拆解**
 
 ```mermaid
 sequenceDiagram
@@ -65,11 +92,11 @@ sequenceDiagram
 
 ---
 
-## 2. 详细优化架构设计（五大模块改造方案）
+**2. 详细优化架构设计（五大模块改造方案）**
 
 所有改动均通过 `crates/victory-gpu/src/switch.rs`（`toggled!` / `asked_for!`）提供独立环境变量开关，支持单点 A/B 回退与组合验证。
 
-### 2.1 方案 S1：加权代价切分（Weighted-Cost Split）+ 跨 `HWRT`/`WAIT_VALUE` 分段切分
+**2.1 方案 S1：加权代价切分（Weighted-Cost Split）+ 跨 `HWRT`/`WAIT_VALUE` 分段切分**
 
 - **目标文件**：`crates/victory-gpu/src/list/thin.rs`
 - **开关设计**：`VICTORY_THIN_WEIGHTED_SPLIT`（默认开启，`=0` 退回原固定 `240` 计数阈值）
@@ -86,7 +113,7 @@ sequenceDiagram
   3. **跨 `HWRT` / `WAIT_VALUE` 分段切分（Segmented Split）**：
      - 当列表内含有 `op == HWRT` 或 `WAIT_VALUE*` 时，不再整表 `return vec![rec]` 放弃；而是以 `unsplittable_op` 为硬切点将流划分为 `[纯 Direct 前缀段] -> [单条不可切分段（带 ShadowState 恢复前导）] -> [纯 Direct 后缀段]`，对前缀段与后缀段分别执行加权并行切分，严格保持队列内执行顺序不变。
 
-### 2.2 方案 S2：两阶段 `VICTORY_THIN` —— `Front::close()` 零描述符依赖预处理前移
+**2.2 方案 S2：两阶段 `VICTORY_THIN` —— `Front::close()` 零描述符依赖预处理前移**
 
 - **目标文件**：`crates/victory-gpu/src/list/thin.rs`、`crates/victory-gpu/src/list.rs`、`crates/victory-gpu/src/draw.rs`
 - **开关设计**：`VICTORY_THIN_PREPREP`（初期 `asked_for!` 实验验证，确认零闪烁后转 `toggled!`）
@@ -103,9 +130,9 @@ sequenceDiagram
   1. `Front::close()` 时若 `defer_until_submit == true`，将 `Recording` 推入低优先级预热队列 `PREPREP_READY`（仅当 CCD1 `victory-list-*` 无活跃提交任务时消费，绝不抢占当前帧正在等待的 Stage 2 提交任务）。
   2. `thin::submitted(lists)` 到达时：若某列表已完成 Stage 1 预切分与 `HostList` Reset + PSO/EI 预解析，Stage 2 工人直接跳过 `Reset`、词流二遍扫描与 PSO/签名查找，仅跑紧凑的描述符绑定与 D3D12 调用发射。
 
-### 2.3 方案 S3：同批次连续小 `HostList` 合并（Coalescing）+ CCD1 整簇软亲和调度
+**2.3 方案 S3：同批次连续小 `HostList` 合并（Coalescing）+ CCD1 整簇软亲和调度**
 
-#### S3-A：CCD1 整簇硬边界 + 物理核错位 `IdealProcessor`（消除单核抢占长尾）
+**S3-A：CCD1 整簇硬边界 + 物理核错位 `IdealProcessor`（消除单核抢占长尾）**
 - **目标文件**：`crates/victory-gpu/src/cores.rs`、`crates/victory-gpu/src/list/thin.rs`
 - **开关设计**：`VICTORY_CCD1_CLUSTER_PIN`
 - **原理与修正**：
@@ -116,7 +143,7 @@ sequenceDiagram
     2. 当某核被 `ABOVE_NORMAL` 的 `victory-send` 临时占用 2~5 ms 时，Windows 调度器可将排队的 `victory-list-i` **在同颗 CCD1 内部零跨核延迟地迁移至空闲物理核**（共享同一块 32 MB L3），直接砍掉 `rc=3.4 ms` / `maxop=10.8 ms` 的被抢占尖峰。
   - 同时将 `ReadyPool::pop_for` 的窃取策略从“按队列长度 `q.len()`”改为**“按队列头部最大剩余 `weighted_cost` 优先窃取”**。
 
-#### S3-B：同批次连续小列表合并录制（Small-List `HostList` Coalescing）
+**S3-B：同批次连续小列表合并录制（Small-List `HostList` Coalescing）**
 - **目标文件**：`crates/victory-gpu/src/list/thin.rs`、`crates/victory-gpu/src/list.rs`
 - **开关设计**：`VICTORY_THIN_COALESCE_SMALL`（阈值 `VICTORY_THIN_COALESCE_COST=120`）
 - **原理**：
@@ -124,7 +151,7 @@ sequenceDiagram
   - 若相邻多个已关闭小列表均满足 `kind == DIRECT`、不含 `WAIT_VALUE*`（`!cut_list`）、且合并累计 `weighted_cost <= 180`，将它们的词流拼接进**同一个合成 `Recording`**（中间插入轻量级逻辑状态复位伪指令 `SOFT_RESET`：仅复位 `draw::State` 的绑定槽位、PSO、视口/目标状态，**不调用底层 D3D12 `Close/Reset`，也不清空 `HostList` 的 `Deferred::filled_held`、`shared_chunks` 及同堆 `FreshTable` 缓存**）。
   - **预期收益**：将每帧 `~220` 个 `HostList` 压缩至 `~45 ~ 60` 个，立省 `60%+` 的 `Reset/Close`（`~5 ~ 6 thread-ms`）、减少 `Batch::copy_spans` 遍历开销、提升跨小列表 CBV/描述符表缓存命中率，并把池化 `CommandAllocator` 的峰值常驻 Commit 内存削减一半以上。
 
-### 2.4 方案 S4：细粒度按 Shadow 解耦 `wait_send_taken()` 串行等待
+**2.4 方案 S4：细粒度按 Shadow 解耦 `wait_send_taken()` 串行等待**
 
 - **目标文件**：`crates/victory-gpu/src/host.rs`、`crates/victory-gpu/src/shadow.rs`
 - **开关设计**：`VICTORY_FINE_SEND_TAKE`
@@ -142,7 +169,7 @@ sequenceDiagram
      ```
   4. **效果**：90%+ 未撞上后台正在拷贝的 `Shadow`（包括全部 `14,000+` 个 `nothing_new_raw` 静默区间和已预刷新的缓冲）**零等待直接并行通过**；仅当极少数同一块 `Shadow` 恰在上一批 `send::take` 尚未拷完且本批又要改写同一镜像时，才精确等待该 `s_seq`，彻底把 `victory-take` 从主提交串行关键路径上摘除。
 
-### 2.5 方案 S5：剥离 `host.submitted` 锁内重活 + 压缩帧界 `Present` 排空气泡
+**2.5 方案 S5：剥离 `host.submitted` 锁内重活 + 压缩帧界 `Present` 排空气泡**
 
 - **目标文件**：`crates/victory-gpu/src/host.rs`、`crates/victory-gpu/src/queue/behind.rs`
 - **核心设计**：
@@ -154,11 +181,11 @@ sequenceDiagram
 
 ---
 
-## 3. 分级测试与验证方案（免启动游戏初筛 + 真机终验）
+**3. 分级测试与验证方案（免启动游戏初筛 + 真机终验）**
 
 严格遵循仓库三层测试分离规范（`docs/testing-layout.md`）：**严禁在 `crates/**/src/**` 内编写任何内联 `#[test]` 或测试模块**，所有白盒单元测试统一放在 `<crate>/tests/unit/`，集成/压测放在 `<crate>/tests/`，每次变更后运行 `cargo xtask policy` 校验。
 
-### 3.1 Tier 1：白盒正确性与并发不变量单元测试（不启动游戏，`< 5 秒`）
+**3.1 Tier 1：白盒正确性与并发不变量单元测试（不启动游戏，`< 5 秒`）**
 
 在 `crates/victory-gpu/tests/unit/` 下扩展以下必测用例：
 
@@ -176,11 +203,11 @@ cargo test -p victory-gpu --lib --locked -- list::thin
 cargo test -p victory-gpu --lib --locked -- shadow
 ```
 
-### 3.2 Tier 2：免启动游戏离线性能基准与 D3D12 驱动压测（`10 ~ 20 秒` 初筛漏斗）
+**3.2 Tier 2：免启动游戏离线性能基准与 D3D12 驱动压测（`10 ~ 20 秒` 初筛漏斗）**
 
 在不启动任何外部游戏程序的前提下，通过两套离线基准直接量化 `lane_wait`、`rec_max`、`Reset/Close` 和驱动耗时，**离线没测出 ≥ 30% 单项提速的改动直接淘汰，不进真机**：
 
-#### A. 合成双 CCD 提交流水线微基准（扩展 `crates/victory-gpu/tests/replay_big.rs` 或新增 `crates/victory-gpu/tests/serial_gap_bench.rs`）
+**A. 合成双 CCD 提交流水线微基准（扩展 `crates/victory-gpu/tests/replay_big.rs` 或新增 `crates/victory-gpu/tests/serial_gap_bench.rs`）**
 - 使用 `#![cfg(all(windows, feature = "diagnostics"))]` + `#[ignore = "benchmark"]`，复刻真实帧负载画像：
   - **模拟录制端**：5 个生产者线程模拟每帧 20 批 `ExecuteCommandLists`、共 `220` 个列表（含 `190` 个 `< 80` 调用的小列表 + `2` 个 `85-Dispatch` 重计算列表 + `2` 个 `220-ExecuteIndirect` 几何列表 + `1` 个含 `HWRT` 的混合列表），每个列表在 `Close()` 与 `ExecuteCommandLists` 之间间隔 `1.5 ms` 模拟真实录制窗口。
   - **模拟干扰端**：1 个 `ABOVE_NORMAL` 线程每 `1.5 ms` 在 CCD1 上执行 `400 µs` 内存带宽拷贝模拟 `victory-send` / `victory-take` 抢核。
@@ -195,14 +222,14 @@ cargo test -p victory-gpu --lib --locked -- shadow
   Remove-Item Env:VICTORY_D3D12_DEBUG
   ```
 
-#### B. 旋转最重单帧离线 `victory replay` 驱动/GPU 回归校验
+**B. 旋转最重单帧离线 `victory replay` 驱动/GPU 回归校验**
 - 使用 `diag` 构建配合 `VICTORY_RECORD=<off-repo-capture-dir>` + `VICTORY_RECORD_FRAMES=3` 预抓一次 360° 旋转期的最重帧快照，后续每次改完 S3（小列表合并）直接离线执行：
   ```powershell
   target\diag\victory.exe replay <off-repo-capture-dir> --loops 30 --compare
   ```
 - 验证合并 `HostList` 后 GPU 执行时间不增加、渲染输出图像像素一致、且 CPU 侧 `ExecuteCommandLists` 提交耗时下降。
 
-### 3.3 Tier 3：真机确定性路线终验与双签门禁
+**3.3 Tier 3：真机确定性路线终验与双签门禁**
 
 只有通过 Tier 1 + Tier 2 初筛的改动，才进入真机固定存档路线（静止 3s → 转向对准马路 → 跳走至路边 → 360° 顺时针旋转 8.4s → 360° 逆时针旋转 8.4s）终验：
 
@@ -226,7 +253,7 @@ cargo test -p victory-gpu --lib --locked -- shadow
 
 ---
 
-## 4. 推荐分步实施顺序（小步快跑、逐项可证伪）
+**4. 推荐分步实施顺序（小步快跑、逐项可证伪）**
 
 | 阶段 | 组合内容 | 改动复杂度 | 离线初筛重点 | 预期削减串行间隙 |
 | :---: | :--- | :---: | :--- | :---: |
@@ -234,3 +261,5 @@ cargo test -p victory-gpu --lib --locked -- shadow
 | **Step 2** | **S4（按 Shadow 细粒度 `taking_seq` 替代全局 `wait_send_taken`）+ S5（`SUBMIT_WANTED` 礼让锁）** | 低（~80 行，原子序号交接） | 并发单测验有交集/无交集 Shadow 行为 | **`-1.0 ~ -2.0 ms`**（消除旋转 `3.9 ms` 锁刺） |
 | **Step 3** | **S3-B（同批次连续小列表 `SOFT_RESET` 合并录制）** | 中（~180 行，需严谨复位 `draw::State`） | 单测验状态隔离 + `D3D12_DEBUG=1` 零告警 + `replay_big` 测 `Reset/Close` | **`-1.0 ~ -1.5 ms`** + 省百 MB 级 Commit |
 | **Step 4** | **S2（`Front::close()` 零描述符依赖 Stage 1 预处理前移）** | 中高（~250 行，拆分 Stage 1/2） | 单测验 `Close->改堆->Submit` 零竞态 + 真机重点查零闪烁 | **`-1.5 ~ -2.5 ms`** |
+
+</details>

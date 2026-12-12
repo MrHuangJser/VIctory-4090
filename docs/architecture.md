@@ -1,127 +1,38 @@
-# Architecture
+# 架构与数据流
 
-```
- user's files (outside repo)             VIctory
- ───────────────────────────             ─────────────────────────────────────────
- game assets ──────────────────────────► victory-pipeline + victory-game
-                                         (victory-formats, victory-shader)
-                                                    │
-                                                    ▼
-                                         cache_dir: converted data
-                                                    │
- game executable ─► victory-loader ────► title code (native x86-64)
-                    prepare, map, bind      │ imports
-                                            ▼
-                                         victory-hle ── host Windows (shared APIs)
-                                            │ D3D12.X
-                                            ▼
-                                         victory-gpu ─► host D3D12
-                                            │ shaders at pipeline creation
-                                            ▼
-                                         victory-shader ◄─► cache_dir
+[English](en/architecture.md) · [文档目录](README.md)
+
+程序在 Windows 进程中原生执行 x86-64 代码，不模拟 CPU。导入绑定、主机 API 和着色器翻译负责不同层面的兼容。排错时先确定第一处错误发生在哪一层。
+
+## 从入口到显示
+
+```text
+apps/victory -> victory-loader -> victory-hle -> victory-gpu -> D3D12
+                      |              |               |
+                  victory-pe       Win32        victory-shader -> DXIL
+                                                     |
+                                             victory-pipeline
 ```
 
-Shaders are translated when the title creates a pipeline, from the bytes it
-passes, wherever it loaded them from (executable, archive, memory).
-Converting them ahead of time from files is only a warm-up.
+- `victory-core` 负责配置、日志和仓库外路径校验；`victory-game` 集中构建识别和专用格式。
+- `victory-pe` 只读解析。`victory-loader` 准备映像、映射、绑定导入、重定向静态 TLS，安装异常报告后才执行。
+- `victory-hle` 实现控制台接口；`victory-formats` 提供纹理布局、BCPack 和音频等格式支持。
+- `victory-gpu` 处理对象、描述符、列表、同步和呈现；`victory-shader` 翻译程序；`victory-pipeline` 提供内容寻址缓存。
 
-## Crates
+## 导入解析顺序
 
-| Crate | Role |
-|-------|------|
-| `victory-core` | config, asset-policy guard, logging |
-| `victory-pe` | read-only PE32+ and import-library analysis |
-| `victory-loader` | prepare, map, bind, inline call/entry hooks (`callhook`), and start the title image |
-| `victory-hle` | console API implementations, host pass-through policy, and native mouse/input hooks (`mousehook`, `gameinput`) |
-| `victory-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
-| `victory-shader` | Xbox shader containers → host shaders |
-| `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
-| `victory-pipeline` | converter trait, content-addressed cache |
-| `victory-game` | the title-specific formats, build identities, hooks |
-| `apps/victory` | command-line front end |
-| `xtask` | asset-policy check, test-layout gate (`src/` vs `tests/unit/`), git hooks |
-| `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
+依次查 HLE 注册表、HostPolicy 允许的宿主 DLL、随程序提供的 DLL，最后才用桩。`--unimplemented trap` 遇到未实现调用会中止；`zero` 记录一次并返回零。动态查询也要遵守相同覆盖和白名单规则。
 
-Everything except `victory-game` is platform-level and can be tested with
-any Xbox Series title. All crates strictly separate production code (`src/`)
-from white-box unit tests (`tests/unit/`, linked via `#[cfg(test)] #[path = "..."]`)
-and black-box integration tests (`tests/*.rs`); see [docs/testing-layout.md](testing-layout.md).
+控制台专用 DLL 可以返回伪句柄。虚拟驱动器上的持久数据映射到 `VICTORY_DATA_DIR`。`victory census` 只分类，不等同于映射；`run` 不带 `--execute` 也不能当作纯文件扫描。
 
-## Import resolution
+## 创建管线时发生什么
 
-For every `dll!function` the title imports, in order:
+着色器来自创建管线时提交的容器，不保证对应某个独立文件。解析和解压后，GFX10 指令变为 SSA；结构化阶段把 EXEC 转成通道条件，资源跟踪恢复根参数，I/O 提升还原语义，最后生成 DXIL。
 
-1. our implementation in `victory-hle::modules` (always wins);
-2. the host's own function, if `HostPolicy` allows that DLL;
-3. an export of a DLL the title ships beside its executable, mapped like
-   the executable (only DLLs neither of the above serves);
-4. a generated stub that names the import when called (`--unimplemented
-   trap` breaks into the debugger and aborts; `zero` logs once and returns 0).
+按内容与翻译配置命中缓存时可跳过重复工作。`translate`、`warm`、`preload` 只是提前完成相应阶段。遇到不一致先比配置、设备与缓存键，再查[分散管线](loose-pipelines.md)和[跨通道运算](wave64-folded.md)。
 
-`LoadLibrary*` of a console-only DLL we implement (e.g. `xgameruntime.dll`)
-returns a pseudo handle; `GetProcAddress` on it finds our functions.
-`LoadLibrary*` of a title DLL returns its mapped image, mapping it first if
-nothing imports it. By name, as by import, a title gets only host DLLs
-`HostPolicy` passes through, and `GetProcAddress` on one returns our
-override where import binding would.
-`QueryApiImpl` hands out our runtime objects by provider and interface id
-(`victory-hle::modules::xgameruntime` lists the areas); online areas answer
-as an offline console. Game saves are files under `VICTORY_DATA_DIR`.
+## 验证边界
 
-Title storage is a drive on the console, and titles build paths on that.
-`victory-hle::modules::files` binds every path-taking title import
-(kernel32 and the C/C++ runtime) and rewrites paths on a virtual drive to
-the host folder behind it; persistent local storage is one such drive over
-a folder under `VICTORY_DATA_DIR`. Other paths reach the host unchanged.
+控制台对象不是宿主 COM 对象。维护布局、函数表、内嵌读取字段及生命周期约束。跨包改动应同时查[测试分层](testing-layout.md)、[研究指南](ai-research-guide.md)和[资产政策](asset-policy.md)。
 
-An exe's code reaches its static TLS as slot 0; mapped as a DLL it gets
-another slot, so the loader redirects those loads (`victory-loader::tls`).
-`victory-loader::callhook` uses the same `rel32`-reachable trampoline pool for
-verified call-site redirects and entry/return hooks (`victory-hle::mousehook`
-for 1:1 mouse camera injection and vehicle auto-center bypass, coordinated with
-`victory-hle::modules::gameinput` and `lifecycle`).
-`victory run --execute` installs a crash reporter that names faults as
-`module+rva` and unwinds the faulting thread's stack
-(`victory-loader::crash`).
-
-`victory census` shows this classification without running anything (it
-does not map title DLLs; `victory run` without `--execute` does).
-
-## Shaders
-
-`victory_shader::ir::build` turns a native program into SSA, one
-instruction per machine instruction. `victory_shader::structure` then
-removes EXEC: lane masks become per-lane booleans, wave-wide mask tests
-become per-lane branches, and vector instructions keep a guard only where
-a lane can reach them with its EXEC bit clear. `victory_shader::resource`
-traces each descriptor and scalar memory address to the root parameter it
-comes from (table, heap, root descriptor or constant). A descriptor a
-waterfall loop reads from the first lane (`v_readfirstlane_b32`) is traced
-to the per-lane load or choice that gives each lane its own (a mask's
-`v_cndmask_b32`, or an if/else whose arms each set it: traced on the paths
-the lanes take, from structurisation), and accessed with a non-uniform heap
-index in one pass. `victory translate`
-runs every shader it finds (containers, SGD5 files) through these and
-lists what they cannot handle yet.
-
-## Test Organization
-
-- All workspace crates strictly separate production source (`<crate>/src/`)
-  from test code (`<crate>/tests/`). White-box unit tests mirror `src/` under
-  `<crate>/tests/unit/` via `#[cfg(test)] #[path = "..."] mod tests;`, keeping
-  `super::*` visibility without polluting `src/` or release build times;
-  black-box integration tests sit at `<crate>/tests/*.rs`.
-- Enforced statically by `xtask/src/test_layout.rs` inside `cargo xtask policy`
-  and CI. Full rules and conventions live in [docs/testing-layout.md](testing-layout.md).
-
-## External specs & AI research
-
-- See [AGENTS.md](../AGENTS.md) for repository conventions, online research,
-  and subagent visual QA rules, [docs/ai-research-guide.md](ai-research-guide.md)
-  for the subsystem-to-spec lookup matrix (Microsoft Learn, `DirectX-Specs`,
-  `DirectXShaderCompiler`, AMD RDNA2 ISA, NVIDIA DX12/RTX & Streamline,
-  FidelityFX, and public upstream forks), performance-optimization research
-  patterns (CPU recording/memory/DXR/DXIL), and the 3-phase `ffmpeg` +
-  `flash` subagent video verification workflow, plus
-  [docs/asset-policy.md](asset-policy.md) for query-sanitization and capture
-  storage boundaries.
+实现位置：[`apps/victory/src/run.rs`](../apps/victory/src/run.rs) · [`crates/victory-gpu/src/host.rs`](../crates/victory-gpu/src/host.rs) · [`crates/victory-shader/src/emit/mod.rs`](../crates/victory-shader/src/emit/mod.rs)

@@ -1,0 +1,48 @@
+# 工程日志
+
+[English](../en/journal/README.md) · [文档目录](../README.md) · [项目首页](../../README.md)
+
+先按症状找分册。需要复原一次调查的先后顺序时，查 [历史时间线](timeline.md)。旧日志 113 条均有固定编号，正文用中文重写，原始记录收在英文对应条目的折叠区。
+
+## 从这里继续
+
+- **车灯条纹**：[J113 最近证据](graphics/2026-12-12-headlights.md#j113)。C1 已移除；C2 对路牌场景有改善，后续四像素归约尚无同场开关对照。
+- **长时间冻结**：[J112 锁顺序、驻留与看门狗](stability/2026-12-12-freeze.md#j112)。
+- **文档维护**：[本次清理、迁移和验证](engineering/2026-12-12-docs.md)；[新增记录规则](../../AGENTS.md#journal-rules)。
+
+## 稳定性与故障
+
+- [2026-11 · 早期显存驻留调查](stability/2026-11-residency.md)
+- [J001–J005 · 里程碑 1–5：资源复用、视图和提交](stability/early-hwrt.md)
+- [J006–J010 · 换区崩溃：加速结构与描述符](stability/device-removed.md)
+- [J011–J016 · 异步崩溃：提交时序与 DRED](stability/async-dred.md)
+- [J068–J073 · 关闭列表、界面、回读与页保护](stability/2026-12-08-runtime.md)
+- [J110–J112 · 长时间冻结、显存与 D16 误判](stability/2026-12-12-freeze.md)
+
+## 画面与着色器
+
+- [J022–J028 · 室外闪烁、人物画质与启动器](graphics/early-visuals.md)
+- [J049–J055 · 室内闪光、光追状态与地板回归](graphics/2026-12-06-interiors.md)
+- [J113 · 车灯条纹：C1 撤回与 C2 证据](graphics/2026-12-12-headlights.md)
+
+## 内存与显存
+
+- [J063–J067 · 长时间内存增长、分级控制与撤回](memory/2026-12-07-commit.md)
+- [J074–J078 · 32 GiB 水位、CPU 和着色器开销](memory/2026-12-09-watermarks.md)
+- [J096–J098 · 高速流送与显存抖动](memory/2026-12-10-streaming.md)
+- [J105–J109 · 低显存、驻留与长时间回归](memory/2026-12-11-pressure.md)
+
+## 性能与调度
+
+- [J017–J021 · 原生 1440p 基准与研究方法](performance/first-baselines.md)
+- [J029–J034 · CPU 10–12D：上传、提交与回写](performance/cpu-10-12.md)
+- [J035–J040 · CPU 12E–12H：调度与缓存](performance/cpu-12-13.md)
+- [J056–J062 · 道路负载与双 CCD 调度](performance/2026-12-07-road.md)
+- [J079–J084 · 屏障、传送、映射锁和 GPU 空档](performance/2026-12-09-transfer.md)
+- [J099–J104 · 帧节奏、植被与写监视](performance/2026-12-11-pacing.md)
+
+## 工程与工具
+
+- [J041–J048 · CPU 13、编译缓存与测试布局](engineering/2026-12-06-workspace.md)
+- [J085–J090 · 模块拆分、录制与管线库](engineering/2026-12-09-modules.md)
+- [J091–J095 · 绘制模块与图形设置合并](engineering/2026-12-09-launcher.md)

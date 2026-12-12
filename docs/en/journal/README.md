@@ -1,0 +1,48 @@
+# Engineering journal
+
+[简体中文](../../journal/README.md) · [Docs](../README.md) · [Project home](../../../README_EN.md)
+
+Start with a symptom or topic. The [timeline](timeline.md) preserves the order of all 113 entries. Each ID links a new account to its original evidence in the English edition.
+
+## Where to resume
+
+- **Headlight bands**: [J113 evidence](graphics/2026-12-12-headlights.md#j113). C1 is gone. C2 improved the signpost scene; there is no matched toggle comparison for the later quad reduction.
+- **Long-session freeze**: [J112 lock order, residency and watchdog](stability/2026-12-12-freeze.md#j112).
+- **Documentation**: [migration and checks](engineering/2026-12-12-docs.md); [new entry rules](../../../AGENTS.md#journal-rules).
+
+## Stability and failures
+
+- [2026-11 · Early residency cases](stability/2026-11-residency.md)
+- [J001–J005 · Milestones 1–5: reuse, views and submission](stability/early-hwrt.md)
+- [J006–J010 · Streaming crashes: acceleration structures and descriptors](stability/device-removed.md)
+- [J011–J016 · Async faults: submission order and DRED](stability/async-dred.md)
+- [J068–J073 · List close, UI, readback and page protection](stability/2026-12-08-runtime.md)
+- [J110–J112 · Freezes, VRAM and the D16 false positive](stability/2026-12-12-freeze.md)
+
+## Rendering and shaders
+
+- [J022–J028 · Outdoor flicker, character rendering and the launcher](graphics/early-visuals.md)
+- [J049–J055 · Indoor flashes, RT state and floor regressions](graphics/2026-12-06-interiors.md)
+- [J113 · Headlight bands: C1 retirement and C2 evidence](graphics/2026-12-12-headlights.md)
+
+## Memory and VRAM
+
+- [J063–J067 · Long-session commit, controls and reverts](memory/2026-12-07-commit.md)
+- [J074–J078 · 32 GiB watermarks, CPU and shader costs](memory/2026-12-09-watermarks.md)
+- [J096–J098 · High-speed streaming and VRAM churn](memory/2026-12-10-streaming.md)
+- [J105–J109 · VRAM pressure, residency and long runs](memory/2026-12-11-pressure.md)
+
+## Performance and scheduling
+
+- [J017–J021 · Native 1440p baselines and research methods](performance/first-baselines.md)
+- [J029–J034 · CPU 10–12D: uploads, submission and landing](performance/cpu-10-12.md)
+- [J035–J040 · CPU 12E–12H: scheduling and caches](performance/cpu-12-13.md)
+- [J056–J062 · Road workloads and dual-CCD scheduling](performance/2026-12-07-road.md)
+- [J079–J084 · Barriers, transfers, mapping locks and GPU gaps](performance/2026-12-09-transfer.md)
+- [J099–J104 · Frame pacing, foliage and write-watch](performance/2026-12-11-pacing.md)
+
+## Engineering and tools
+
+- [J041–J048 · CPU 13, compile caches and test layout](engineering/2026-12-06-workspace.md)
+- [J085–J090 · Module splits, recording and pipeline libraries](engineering/2026-12-09-modules.md)
+- [J091–J095 · Draw modules and graphics settings integration](engineering/2026-12-09-launcher.md)

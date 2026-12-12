@@ -1,4 +1,31 @@
-# 32 GiB 内存预算、提交悬崖（Commit Cliff）优化与三级快筛测试方案
+# 32 GiB 主机：内存试验设计
+
+[English](en/memory-optimization-test-plan.md) · [文档目录](README.md)
+
+某次运行在接近 29.7 GB 提交量时出现抖动。这是该机器、当时后台负载和分页设置的观察值，不是通用触发线。先按[Windows 内存诊断](windows-memory.md)记录系统余量。
+
+## 先拆分内存归属
+
+按时间点记录进程提交、私有工作集、文件后备页、共享和本地显存。新建资源与延迟释放的旧资源可能同时存活。分别观察首次载入、持续驾驶、切换场景和返回后的平台值。
+
+## M1–M5
+
+1. **M1 文件后备**：只回收已确认无活跃引用的稀疏范围，检查别名与二次读取。
+2. **M2 视图**：对照同步和后台卸载，检查反复映射是否抵消节省。
+3. **M3 快照**：按块记录脏区，验证跨块写入、零填充和重叠区恢复。
+4. **M4 分配器**：只回收栅栏已完成的空闲分配器，记录重建延迟。
+5. **M5 水位**：同时看系统余量和进程压力，为回收设上、下两条线，避免临界点来回切换。
+
+## 判断依据
+
+如果较低的提交量伴随更差的 P95、纹理长时间缺失或换区崩溃，撤回对应策略。先检查[历史回退 J066](journal/memory/2026-12-07-commit.md#j066)，再查[水位实验 J077](journal/memory/2026-12-09-watermarks.md#j077)。验收步骤统一见[测试分层](testing-layout.md)。
+
+<a id="evidence"></a>
+
+<details>
+<summary>历史依据 · 仅供追溯，旧指令与预估不代表当前行为</summary>
+
+**32 GiB 内存预算、提交悬崖（Commit Cliff）优化与三级快筛测试方案**
 
 本文档针对 32 GiB 物理内存（`31.6 GiB` 可用物理 RAM + `24 GB` 独显 VRAM）主机在 **2560x1440 + DLAA + HWRT ON** 实机测试中暴露的**后半程 360° 视角旋转帧率骤降（`37 FPS → 20.6~21.0 FPS`，`ft_max = 123.5 ms`）**问题，结合实测日志证据与代码级根因审计，给出 5 项内存架构优化方案（`M1`~`M5`）以及**无需启动游戏、5~15 秒内完成初筛的三级离线验证体系**。
 
@@ -7,7 +34,7 @@
 
 ---
 
-## 一、实测证据与 32 GiB 内存悬崖解剖
+**一、实测证据与 32 GiB 内存悬崖解剖**
 
 在连续巡逻与第 20 秒开始的 360° 视角旋转（`opt45b` / `opt46` 等同配置实机采样）中，`perf summary` 与 `residency` 呈现出高度一致的“悬崖前 vs 悬崖后”断层：
 
@@ -21,7 +48,7 @@
 | `file_cpu` 活跃量 vs 文件分配量 | `live_mb = 980 MB` | `live_mb = 1,195 ~ 1,463 MB`，但 **`assigned_mb = 2,456 MB`**（`10` 个 Arena，`2,560 MB`） | **`> 1.26 GiB` 已释放 Shadow 的僵尸文件页滞留在系统缓存中** |
 | `file_cpu` 视图驱逐与映射停顿 | `evictions = 0`, `map+unmap < 5 ms` | `evictions = 22 ~ 2,640`，**`map_ms = 159~491 ms`**，**`unmap_ms = 88~390 ms`** | 触碰 `limit_mb = 1,536` 上限，在关键线程同步执行 `Map/UnmapViewOfFile` |
 
-### 32 GiB 物理内存账本（为何 `29.7 GB` Commit 必触发悬崖）
+**32 GiB 物理内存账本（为何 `29.7 GB` Commit 必触发悬崖）**
 
 ```mermaid
 flowchart LR
@@ -37,9 +64,9 @@ flowchart LR
 
 ---
 
-## 二、代码级根因审计与五项内存优化方案（`M1` ~ `M5`）
+**二、代码级根因审计与五项内存优化方案（`M1` ~ `M5`）**
 
-### `M1`：`file_cpu` 稀疏文件打洞回收（`FSCTL_SET_ZERO_DATA`）+ 区间空闲链表复用
+**`M1`：`file_cpu` 稀疏文件打洞回收（`FSCTL_SET_ZERO_DATA`）+ 区间空闲链表复用**
 
 - **代码位置**：`crates/victory-gpu/src/shadow/file_cpu.rs`（`ArenaPool`、`Block`、`View::drop`）。
 - **根因解剖**：
@@ -55,7 +82,7 @@ flowchart LR
 
 ---
 
-### `M2`：取消 `1,536 MiB` 视图驱逐抖动 + 异步后台卸载线程（`victory-unmap`）
+**`M2`：取消 `1,536 MiB` 视图驱逐抖动 + 异步后台卸载线程（`victory-unmap`）**
 
 - **代码位置**：`crates/victory-gpu/src/shadow/file_cpu.rs`（`view_limit_bytes`、`Mapping::drop`、`evict_until_under`）。
 - **根因解剖**：
@@ -69,7 +96,7 @@ flowchart LR
 
 ---
 
-### `M3`：`Shadow::before` 稀疏分块快照（替代整块 Buffer 全量 `Vec<u8>` 提交）
+**`M3`：`Shadow::before` 稀疏分块快照（替代整块 Buffer 全量 `Vec<u8>` 提交）**
 
 - **代码位置**：`crates/victory-gpu/src/shadow.rs`（`Shadow::before`、`Shadow::writing` 第 `5105-5108` 行、`POOLED`）。
 - **根因解剖**：
@@ -86,7 +113,7 @@ flowchart LR
 
 ---
 
-### `M4`：`ID3D12CommandAllocator` 峰值膨胀回收与 `HostList` 池内存感知裁剪
+**`M4`：`ID3D12CommandAllocator` 峰值膨胀回收与 `HostList` 池内存感知裁剪**
 
 - **代码位置**：`crates/victory-gpu/src/host.rs`（`HostList::allocator` 第 `8922` 行、`IDLE` 池、`sweep`）与 `crates/victory-gpu/src/list/thin.rs`（`BACKS_CAP = 512`）。
 - **根因解剖**：
@@ -100,7 +127,7 @@ flowchart LR
 
 ---
 
-### `M5`：多级平滑水位线主动回收（替代 `29.7 GB` 悬崖式被动抖动）
+**`M5`：多级平滑水位线主动回收（替代 `29.7 GB` 悬崖式被动抖动）**
 
 - **代码位置**：`crates/victory-gpu/src/host.rs`（`ram_idle_for` 第 `605-624` 行、`sweep`）与 `crates/victory-gpu/src/shadow.rs`（`let_go_idle` 第 `4437` 行、`trim_exact_pool`）。
 - **根因解剖**：
@@ -114,7 +141,7 @@ flowchart LR
 
 ---
 
-## 三、如何快速测试与初筛？（三级验证体系，最快 5~15 秒）
+**三、如何快速测试与初筛？（三级验证体系，最快 5~15 秒）**
 
 内存优化最忌讳“每次改完都要进游戏跑满 45 秒甚至数分钟等内存涨满才能看结果”。遵守仓库 `docs/testing-layout.md` 规范（所有单元测试置于 `crates/victory-gpu/tests/unit/`，不在 `src/` 内写内联测试），我们建立以下**三级快筛漏斗**：
 
@@ -125,7 +152,7 @@ flowchart TD
     T2 -->|"驻留内存下降 >= 1 GiB 且热线程 p99 < 0.2 ms"| T3["Tier 3: 45 秒实机确定性巡逻+360°旋转终验\n对比 committed 峰值、evictions、map/unmap_ms 与后半程 FPS"]
 ```
 
-### Tier 1：`< 5 秒` 白盒正确性与零泄漏单元测试（无游戏、无 GPU 依赖）
+**Tier 1：`< 5 秒` 白盒正确性与零泄漏单元测试（无游戏、无 GPU 依赖）**
 
 在 `crates/victory-gpu/tests/unit/shadow/file_cpu.rs` 与 `crates/victory-gpu/tests/unit/shadow/` 下新增 3 组快速单测：
 1. **`punches_holes_and_reuses_extents_within_single_arena`（验证 `M1`）**：
@@ -144,22 +171,22 @@ cargo test --locked -p victory-gpu --lib shadow::file_cpu
 
 ---
 
-### Tier 2：`5 ~ 15 秒` 无游戏微基准与“32 GiB 悬崖模拟器”（离线定量初筛）
+**Tier 2：`5 ~ 15 秒` 无游戏微基准与“32 GiB 悬崖模拟器”（离线定量初筛）**
 
 编写 3 个 `#[ignore = "benchmark"]` 独立微基准（使用 `--release -- --ignored --nocapture` 运行，通过 Win32 `K32GetProcessMemoryInfo` 直接读取真实的 `PrivateUsage` 与 `WorkingSetSize`）：
 
-#### 1. `bench_file_cpu_rotation_churn`（复现 `opt46` 的 `2,456 MB vs 1,195 MB` 旋转流式工作集，耗时 ~6 秒）
+**1. `bench_file_cpu_rotation_churn`（复现 `opt46` 的 `2,456 MB vs 1,195 MB` 旋转流式工作集，耗时 ~6 秒）**
 - **模拟负载**：先建立 `800 MiB` 常驻长生命周期小视图（模拟常驻几何/材质头，散布在各个 Arena 中），随后以 12 个工作线程并发跑 20 波“新视角涌入 `+650 MiB` -> 触摸脏页 -> 旧视角退场 `-650 MiB`”的流式循环（精确复现 360° 视角旋转）。
 - **初筛通过标准**：
   - `assigned_mb / live_mb` 碎片率从旧版的 **`> 2.05x`（`2,456 / 1,195`）降至 `<= 1.15x`**；
   - `evictions == 0`；
   - 工作线程上单波 `alloc + lease + drop` 的 `p99` 耗时 **`< 0.2 ms`**（旧版触发同步 `UnmapViewOfFile` 时高达数十至数百毫秒）。
 
-#### 2. `bench_d3d12_allocator_spike_and_settle`（验证 `M4` 驱动 Commit 回收，耗时 ~5 秒）
+**2. `bench_d3d12_allocator_spike_and_settle`（验证 `M4` 驱动 Commit 回收，耗时 ~5 秒）**
 - **模拟负载**：初始化宿主 D3D12 设备（无需游戏资产），并发录制一波 256 个超重命令列表（每个列表录制 8,000 条 dummy root-constant / barrier / copy 命令以撑大 `ID3D12CommandAllocator`），等待 GPU fence 完成后切回 120 帧常规轻量列表并触发一次 `sweep()`。
 - **初筛通过标准**：对比 `sweep()` 前后的 `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage`，确认峰值撑大的数百万字节/列表驱动私有 Commit 成功回落 **`>= 70%`**，且轻量帧录制耗时无退化。
 
-#### 3. `bench_under_synthetic_32gb_ram_balloon`（10 秒离线复现 32 GiB 物理内存悬崖！）
+**3. `bench_under_synthetic_32gb_ram_balloon`（10 秒离线复现 32 GiB 物理内存悬崖！）**
 - **为什么需要它**：单独跑单元测试时进程只占几百 MB，Windows 有 `20+ GiB` 空闲物理内存，掩盖了物理 RAM 耗尽时的内核换页悬崖。
 - **实现原理**：在微基准进程启动时，先根据 `GlobalMemoryStatusEx` 的 `ullAvailPhys` 动态 `VirtualAlloc(..., MEM_COMMIT, PAGE_READWRITE)` 并按 `4 KiB` 步进写满一个“内存气球（RAM Balloon）”，人为将系统剩余可用物理内存精准压到 **`2.2 GiB`**（安全留底、不触发系统死机，但与游戏跑到 `29.5 GB` Commit 时的内核压力完全等价！），随后运行上述 `#1` 流式旋转基准，并在测试结束时立即 `VirtualFree` 释放气球。
 - **初筛通过标准**：在剩余 `2.2 GiB` 物理内存高压下，`M1 + M2 + M5` 组合必须保持工作集平稳不突破气球边界，单波流式切换无百毫秒级 `MapViewOfFile` / 软缺页卡顿。
@@ -171,7 +198,7 @@ cargo test --release --locked -p victory-gpu bench_file_cpu_rotation_churn -- --
 
 ---
 
-### Tier 3：45 秒实机确定性路线终验与回归门禁
+**Tier 3：45 秒实机确定性路线终验与回归门禁**
 
 只有通过 Tier 1 + Tier 2 初筛的改动，才进入 45 秒实机巡逻 + 360° 视角旋转测试（关闭非必要桌面 GPU/内存占用进程后运行）：
 
@@ -189,7 +216,7 @@ cargo test --release --locked -p victory-gpu bench_file_cpu_rotation_churn -- --
 
 ---
 
-## 四、推荐分步落地顺序（按“投入产出比 & 风险隔离”排序）
+**四、推荐分步落地顺序（按“投入产出比 & 风险隔离”排序）**
 
 | 阶段 | 优化项 | 预计改动范围 | 预期内存 / 帧耗时收益 | 快筛验证手段 |
 |---|---|---|---|---|
@@ -197,3 +224,5 @@ cargo test --release --locked -p victory-gpu bench_file_cpu_rotation_churn -- --
 | **Step 2（高收益削峰）** | **`M3`**：`Shadow::before` `64 KiB` 稀疏分块快照替代整块 `Vec<u8>` | `crates/victory-gpu/src/shadow.rs` + `tests/unit/shadow/` | 削减 **`0.4 ~ 1.2 GiB`** 进程私有 `MEM_COMMIT` | Tier 1 稀疏写回字节一致性单测 (`3s`) |
 | **Step 3（防长时膨胀）** | **`M4`**：`ID3D12CommandAllocator` 高水位追踪与 `victory-sweep` 异步重建 + `32 GiB` 下 `BACKS_CAP` 限流 | `crates/victory-gpu/src/host.rs`、`crates/victory-gpu/src/list/thin.rs` | 削减 **`0.5 ~ 1.2 GiB`** 随游玩时间单调累积的驱动私有 Commit | Tier 2 `bench_d3d12_allocator_spike_and_settle` (`5s`) |
 | **Step 4（稳态兜底）** | **`M5`**：双指标（`committed` + `avail_phys`）三级平滑水位线与全异步 Shadow 析构 | `crates/victory-gpu/src/host.rs`、`crates/victory-gpu/src/shadow.rs` | 将进程 `committed` 稳态锁在 **`<= 27.0 GiB`**，防止连续多次大范围转移撞上物理内存墙 | Tier 2 `22 GiB` 内存气球测试 (`10s`) + Tier 3 45s 实机旋转终验 |
+
+</details>

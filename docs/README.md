@@ -1,69 +1,64 @@
-# VIctory-4090 Documentation Index
+# VIctory-4090 文档
 
-> Back to project home: **[README.md (简体中文)](../README.md)** | **[README_EN.md (English)](../README_EN.md)**
+[English](en/README.md) · [项目首页](../README.md)
 
-All tracked documentation in `docs/` obeys **Rule #1** ([asset-policy.md](asset-policy.md)): zero copyrighted game assets, executable bytes, shader disassembly, dumps, screenshots, or machine-local paths.
+首次使用先看[启动器](launcher-guide.md)，运行异常先看[故障排查](troubleshooting.md)，接续工程任务先看[日志目录](journal/README.md)。提交资料前必须阅读[资产政策](asset-policy.md)。
 
----
+## 配置与排障
 
-## 1. User Guides & Configuration
-
-| Document | Description |
+| 文档 | 适用场景 |
 | --- | --- |
-| [launcher-guide.md](launcher-guide.md) | 原生双语 GUI 启动器完整图解操作指南（简体中文，含 4 标签页说明与推荐配置） |
-| [launcher-guide_en.md](launcher-guide_en.md) | Illustrated Native GUI Launcher walkthrough (English, 4-tab guide & hardware presets) |
-| [env-switches.md](env-switches.md) | Complete `VICTORY_*` environment switches & built-in production defaults reference |
-| [troubleshooting.md](troubleshooting.md) | Common startup, controller, DLSS/FG, and visual troubleshooting guide |
-| [windows-memory.md](windows-memory.md) | Memory & VRAM troubleshooting for 32 GB RAM / 8 GB VRAM Windows hosts |
-| [linux-proton.md](linux-proton.md) | Experimental Linux / Proton cross-compilation notes |
+| [启动器：从首次配置到复现实验](launcher-guide.md) | 配置、预热、HUD 和无界面启动 |
+| [按症状排查](troubleshooting.md) | 按症状找起点，按 PID 查日志 |
+| [Windows 内存与显存诊断](windows-memory.md) | 区分提交上限、物理内存和显存压力 |
+| [环境变量：按源码查找](env-switches.md) | 分组查询开关及其源码引用 |
+| [Linux 与 Proton：实验记录](linux-proton.md) | 仅供交叉构建与兼容层实验 |
 
-## 2. Architecture & Core Subsystems
+## 运行时与画面
 
-| Document | Description |
+| 文档 | 适用场景 |
 | --- | --- |
-| [architecture.md](architecture.md) | Cross-crate architecture, execution data flow, and console import resolution |
-| [loose-pipelines.md](loose-pipelines.md) | Loose-part pipelines handed over by the title (`0x1c8` and `0x218`) |
-| [wave64-folded.md](wave64-folded.md) | Running Wave64 shader programs on 32-lane hosts (two console lanes per host lane) |
-| [replay.md](replay.md) | Recording a single frame and replaying it offline (`diagnostics` build) |
-| [module-decomposition-plan.md](module-decomposition-plan.md) | Large-file decomposition and module reuse plan |
+| [架构与数据流](architecture.md) | 原生执行、导入、着色器和显示 |
+| [DLSS、FSR 与帧生成](dlss.md) | 区分超分求值和帧生成呈现 |
+| [光追路径与加速结构生命周期](fork-ray-tracing.md) | 硬件与软件路径、结构的生命周期 |
+| [图形设置：生效时机与验证结论](hidden-gfx-settings-research.md) | 生效时机、预设与已知回归 |
+| [分散管线：识别和回退](loose-pipelines.md) | 计算和图形管线的不同回退 |
+| [从 Wave64 到 32 通道宿主](wave64-folded.md) | 波宽差异、掩码与辅助像素 |
 
-## 3. Graphics, DLSS, Ray Tracing & Validation
+## 贡献与验证
 
-| Document | Description |
+| 文档 | 适用场景 |
 | --- | --- |
-| [dlss.md](dlss.md) | DLSS Super Resolution, Frame Generation, and NVIDIA Streamline integration |
-| [fork-ray-tracing.md](fork-ray-tracing.md) | Ray tracing architecture, DXR 1.1 HWRT, and ambient light estimate |
-| [upscaler-validation.md](upscaler-validation.md) | Deterministic DLSS Super Resolution validation harness |
-| [vn03e-combined.md](vn03e-combined.md) | Combined Super Resolution and Frame Generation validation |
-| [shader-memory-validation.md](shader-memory-validation.md) | Synthetic shader correctness and memory-pressure reclamation tests |
-| [native-graphics-proposal.md](native-graphics-proposal.md) | Upstream Native Graphics controls design proposal |
-| [hidden-gfx-settings-research.md](hidden-gfx-settings-research.md) | Hidden graphics settings research and implementation plan |
+| [资产政策：仓库只保存工程资料](asset-policy.md) | 规则一、白名单与仓库外数据 |
+| [测试分层与验收](testing-layout.md) | 三层测试、CI 命令和通用验收条件 |
+| [外部查证与画面验收](ai-research-guide.md) | 一手资料、检索脱敏和逐帧复核 |
+| [超分与帧生成：统一验证手册](upscaler-validation.md) | 合并 SR、FG、生命周期和负例 |
+| [着色器正确性与压力回收验证](shader-memory-validation.md) | 着色器语义及压力回收合成测试 |
+| [单帧录制与离线回放](replay.md) | 录制一帧并定位绘制差异 |
 
-## 4. Policy, Testing & Contributor Standards
+## 性能分析与计划
 
-| Document | Description |
+| 文档 | 适用场景 |
 | --- | --- |
-| [asset-policy.md](asset-policy.md) | **Rule #1** — zero-asset repository policy and `cargo xtask policy` enforcement |
-| [testing-layout.md](testing-layout.md) | Mandatory 3-tier workspace test separation standard (`src/` production-only + `<crate>/tests/unit/`) |
-| [ai-research-guide.md](ai-research-guide.md) | External spec lookup matrix, sanitized search rules, and video/visual QA workflow |
+| [CPU 串行间隙：如何做对照](cpu-serial-gap-plan.md) | S1–S5：提交、调度与锁 |
+| [GPU 慢帧：定位、回放与验收](gpu-low-frame-replay-plan.md) | G1–G5：GPU 尖峰实验设计 |
+| [32 GiB 主机：内存试验设计](memory-optimization-test-plan.md) | M1–M5：内存压力实验设计 |
+| [统一内存审计：副本为什么还在](unified-memory-audit.md) | 地址别名、可见性和拷贝成本 |
+| [资源释放与 Linux 内存回收](research/resource-retention.md) | 合成缓冲区与 Linux 回收 |
+| [大模块拆分：边界与验收](module-decomposition-plan.md) | 模块边界与重构准则 |
 
-## 5. Engineering Journals, Audits & Optimization Plans
+## 日志与历史来源
 
-| Document | Description |
+| 文档 | 适用场景 |
 | --- | --- |
-| [memory-rt-journal.md](memory-rt-journal.md) | Primary VIctory-4090 engineering journal: 32 GB RAM, DXR 1.1 HWRT, and Wave-by-Wave performance logs |
-| [bug-journal.md](bug-journal.md) | Historical GPU residency bug investigation journal |
-| [findings.md](findings.md) | Cross-GPU hardware measurements (RX 7900 XTX, RTX 5070 Ti Laptop, RTX 5080, RTX 5090 D) |
-| [crash-addresses.md](crash-addresses.md) | Known crash stops indexed by offset |
-| [unified-memory-audit.md](unified-memory-audit.md) | Audit: the road to a console-level experience |
-| [memory-optimization-test-plan.md](memory-optimization-test-plan.md) | 32 GiB memory budget, commit-cliff optimization & 3-tier fast screening test plan |
-| [cpu-serial-gap-plan.md](cpu-serial-gap-plan.md) | CPU serial gap (`lane_wait`) deep optimization & offline/live test plan |
-| [gpu-low-frame-replay-plan.md](gpu-low-frame-replay-plan.md) | Rotation low-frame GPU frame-time optimization & offline replay plan |
-| [research/resource-retention.md](research/resource-retention.md) | D3D12 resource lifetime and Linux reclaim research |
+| [工程日志](journal/README.md) | 按主题续写；最新结论优先 |
+| [历史时间线](journal/timeline.md) | 按固定编号追溯拆分前的 113 条记录 |
+| [历史调查：显存驻留与纹理准入](journal/stability/2026-11-residency.md) | 独立的 11 月记录 |
+| [2026-12-12 · 文档清理与日志迁移](journal/engineering/2026-12-12-docs.md) | 清理决定、保留范围及验证 |
+| [跨设备测量：如何读历史数据](findings.md) | 按设备、负载和修订号解释数据 |
+| [历史崩溃位置索引](crash-addresses.md) | 历史位置只在相同构建内比较 |
+| [提案归档：游戏内图形菜单](native-graphics-proposal.md) | 原型，不是当前功能说明 |
+| [上游档案：foxhound](README-foxhound.md) | 基础分支的来源和差异 |
+| [上游档案：fxceless](README-fxceless.md) | 另一分支的实现背景与署名 |
 
-## 6. Upstream & Historical Archives
-
-| Document | Description |
-| --- | --- |
-| [README-foxhound.md](README-foxhound.md) | Archived upstream `readmet3xt-lab/foxhound` README (historical context) |
-| [README-fxceless.md](README-fxceless.md) | Archived upstream `fxceless/victory-fork` README (historical context) |
+简体中文是主稿；点页首的 English 切换同一主题。旧入口：[内存与光追](memory-rt-journal.md)、[驻留调查](bug-journal.md)、[联合验证](vn03e-combined.md)。

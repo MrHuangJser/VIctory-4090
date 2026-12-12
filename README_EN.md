@@ -2,7 +2,7 @@
 
 > **Language / 语言**: [简体中文](README.md) | **English**
 
-> **Legal & Asset Policy Notice**: This repository is an open-source Xbox Series X|S → Windows native compatibility-layer and graphics-translation research project. It **contains zero copyrighted game files, executables, decryption keys, art/audio/shader assets, dumps, or screenshots**. Users must supply their own legally obtained title files outside this repository. See [Copyright Notice & Legal Compliance](#copyright-notice--legal-compliance) and [docs/asset-policy.md](docs/asset-policy.md).
+> **Legal & Asset Policy Notice**: This repository is an open-source Xbox Series X|S → Windows native compatibility-layer and graphics-translation research project. It **contains zero copyrighted game files, executables, decryption keys, art/audio/shader assets, dumps, or screenshots**. Users must supply their own legally obtained title files outside this repository. See [Copyright Notice & Legal Compliance](#copyright-notice--legal-compliance) and [docs/en/asset-policy.md](docs/en/asset-policy.md).
 
 ---
 
@@ -72,7 +72,7 @@ This repository builds directly upon the work of several open-source projects (s
   - `SharedRootSrvs` persistent cross-list/cross-frame root SRV slot cache, 64B `ListView`, persistent `cbv_made`, `TLS_DYNAMIC_SLAB`, 256/2048-entry direct-mapped shadow caches, and `UPLOAD`-aware 6-slice `split_recording`;
   - Parallel `DeferredSummary`, O(1) `ComingBundle` attachment, async steady-state `Present`, `VICTORY_ASK_FIRST`, AVX2 `soft_read_wc`, 4 KiB guarded diff-copy, 8-lane AES-NI `texture::digest`, and AVX-512 BCPack/XMA decoders.
 - **GPU Shader & Barrier Optimizations (`GPU-6A` / `GPU-6B`)**: batched draw/dispatch texture state barriers (`StateBarrierGuard`), bounded loop counter elision, and trimmed LDS write clamps.
-- **Bilingual Native GUI Launcher, Upscaling, Frame Generation & Live HUD**: native Win32 GUI launcher with instant **简体中文 / English** switching and `victory gui --config <toml>` multi-profile support (illustrated walkthrough in [docs/launcher-guide_en.md](docs/launcher-guide_en.md)), runtime-loaded NVIDIA Streamline (Native 4K DLAA / DLSS SR + DLSS FG 2×–6×) and AMD FSR 3 (2×), **F3** live telemetry HUD (with 1:1 WYSIWYG preview in the launcher and per-core CCD bars), direct-GPU NVENC recording (`VICTORY_GPU_RECORD`), native 1:1 mouse/keyboard, and Xbox / DualSense / HID gamepad support.
+- **Bilingual Native GUI Launcher, Upscaling, Frame Generation & Live HUD**: native Win32 GUI launcher with instant **简体中文 / English** switching and `victory gui --config <toml>` multi-profile support (illustrated walkthrough in [docs/en/launcher-guide.md](docs/en/launcher-guide.md)), runtime-loaded NVIDIA Streamline (Native 4K DLAA / DLSS SR + DLSS FG 2×–6×) and AMD FSR 3 (2×), **F3** live telemetry HUD (with 1:1 WYSIWYG preview in the launcher and per-core CCD bars), direct-GPU NVENC recording (`VICTORY_GPU_RECORD`), native 1:1 mouse/keyboard, and Xbox / DualSense / HID gamepad support.
 
 ---
 
@@ -123,7 +123,7 @@ cargo build --release --locked -p victory
 cargo build --locked --profile diag -p victory --features diagnostics
 ```
 
-> Verification gates for contributors (test separation standard: [docs/testing-layout.md](docs/testing-layout.md)):
+> Verification gates for contributors (test separation standard: [docs/en/testing-layout.md](docs/en/testing-layout.md)):
 > ```powershell
 > cargo xtask policy
 > cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -180,7 +180,7 @@ After **a new build, a driver update, or a change of shader-translation switches
 
 ### Option 1: Native Launcher GUI (Recommended)
 
-> Full 4-tab illustrated walkthrough: **[GUI Launcher Guide (English)](docs/launcher-guide_en.md)** | **[GUI 启动器操作指南（中文）](docs/launcher-guide.md)**
+> Full 4-tab illustrated walkthrough: **[GUI Launcher Guide (English)](docs/en/launcher-guide.md)** | **[GUI 启动器操作指南（中文）](docs/launcher-guide.md)**
 
 Double-click `target\release\victory.exe` (with no arguments it opens the launcher, same as `victory.exe gui`; pass `victory.exe gui --config <profile.toml>` to manage multiple isolated profiles):
 
@@ -285,21 +285,21 @@ For the Steam overlay or Steam Input controller mapping: in Steam choose **Add a
 
 ## Further Documentation
 
-See **[docs/README.md](docs/README.md)** for the complete 32-document master index. Key guides:
+See **[docs/en/README.md](docs/en/README.md)** for the bilingual documentation and journal index. Key guides:
 
 | Category | Document | Description |
 | --- | --- | --- |
-| **Guides & Config** | [docs/launcher-guide_en.md](docs/launcher-guide_en.md) / [docs/launcher-guide.md](docs/launcher-guide.md) | Illustrated bilingual Native GUI Launcher walkthrough (4-tab screenshots & hardware presets) |
-| | [docs/env-switches.md](docs/env-switches.md) | Complete `VICTORY_*` environment switches & built-in production defaults reference |
-| | [docs/troubleshooting.md](docs/troubleshooting.md) / [docs/windows-memory.md](docs/windows-memory.md) | Common issues and 32 GB RAM / 8 GB VRAM troubleshooting |
-| **Architecture & GFX** | [docs/architecture.md](docs/architecture.md) | Cross-crate architecture, execution flow, and import resolution |
-| | [docs/dlss.md](docs/dlss.md) / [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) | DLSS / Frame Generation / Streamline and DXR 1.1 HWRT details |
-| | [docs/replay.md](docs/replay.md) / [docs/wave64-folded.md](docs/wave64-folded.md) | Single-frame capture/replay (`diag` build) and Wave64 folding |
-| **Policy & Testing** | [docs/asset-policy.md](docs/asset-policy.md) | Rule #1 zero-asset repository policy & `cargo xtask policy` enforcement |
-| | [docs/testing-layout.md](docs/testing-layout.md) | Mandatory 3-tier test layout standard (`src/` production-only + `<crate>/tests/unit/`) |
-| | [docs/ai-research-guide.md](docs/ai-research-guide.md) | External spec matrix, sanitized search rules, and video/visual QA workflow |
-| **Journals & Archives** | [docs/memory-rt-journal.md](docs/memory-rt-journal.md) | Primary 32 GB RAM, DXR 1.1 HWRT, and Wave-by-Wave performance engineering journal |
-| | [docs/findings.md](docs/findings.md) / [docs/README-foxhound.md](docs/README-foxhound.md) | Cross-GPU measurements and archived upstream foxhound notes |
+| **Guides & Config** | [docs/en/launcher-guide.md](docs/en/launcher-guide.md) / [docs/launcher-guide.md](docs/launcher-guide.md) | Illustrated bilingual Native GUI Launcher walkthrough (4-tab screenshots & hardware presets) |
+| | [docs/en/env-switches.md](docs/en/env-switches.md) | Complete `VICTORY_*` environment switches & built-in production defaults reference |
+| | [docs/en/troubleshooting.md](docs/en/troubleshooting.md) / [docs/en/windows-memory.md](docs/en/windows-memory.md) | Common issues and 32 GB RAM / 8 GB VRAM troubleshooting |
+| **Architecture & GFX** | [docs/en/architecture.md](docs/en/architecture.md) | Cross-crate architecture, execution flow, and import resolution |
+| | [docs/en/dlss.md](docs/en/dlss.md) / [docs/en/fork-ray-tracing.md](docs/en/fork-ray-tracing.md) | DLSS / Frame Generation / Streamline and DXR 1.1 HWRT details |
+| | [docs/en/replay.md](docs/en/replay.md) / [docs/en/wave64-folded.md](docs/en/wave64-folded.md) | Single-frame capture/replay (`diag` build) and Wave64 folding |
+| **Policy & Testing** | [docs/en/asset-policy.md](docs/en/asset-policy.md) | Rule #1 zero-asset repository policy & `cargo xtask policy` enforcement |
+| | [docs/en/testing-layout.md](docs/en/testing-layout.md) | Mandatory 3-tier test layout standard (`src/` production-only + `<crate>/tests/unit/`) |
+| | [docs/en/ai-research-guide.md](docs/en/ai-research-guide.md) | External spec matrix, sanitized search rules, and video/visual QA workflow |
+| **Journals & Archives** | [docs/en/journal/README.md](docs/en/journal/README.md) | Primary 32 GB RAM, DXR 1.1 HWRT, and Wave-by-Wave performance engineering journal |
+| | [docs/en/findings.md](docs/en/findings.md) / [docs/en/README-foxhound.md](docs/en/README-foxhound.md) | Cross-GPU measurements and archived upstream foxhound notes |
 
 ---
 
@@ -326,7 +326,7 @@ Please read and comply with the following terms before building, using, or redis
 1. **Zero Copyrighted Assets Policy (Rule #1)**:
    - This repository contains only open-source compatibility-layer code, build/launch scripts, and technical documentation.
    - Neither this repository nor any build/release artifact **contains, hosts, or distributes** any copyrighted game executables, decryption keys, firmware, models, textures, audio, video, text, shader dumps, disassembled code, or screenshots.
-   - Compliance is statically enforced via `.githooks` and `cargo xtask policy` (see [docs/asset-policy.md](docs/asset-policy.md)).
+   - Compliance is statically enforced via `.githooks` and `cargo xtask policy` (see [docs/en/asset-policy.md](docs/en/asset-policy.md)).
 2. **Interoperability Research & Legally Obtained Copies**:
    - This project is developed solely for **educational, interoperability, graphics API translation (D3D12 / DXR), shader-compilation, and performance engineering research**.
    - Users must supply their own legally obtained files and must comply with all applicable copyright laws in their jurisdiction. Maintainers do not provide or facilitate access to any copyrighted material.
@@ -336,10 +336,10 @@ Please read and comply with the following terms before building, using, or redis
    - This is an independent open-source project and is **not affiliated with, sponsored by, authorized by, or endorsed by** any game developer or publisher, Microsoft / Xbox, NVIDIA, AMD, or any other hardware/software company. All trademarks and brand names are the property of their respective owners and are used strictly for technical identification and compatibility description.
 5. **Warranty Disclaimer & Exception Notice**:
    - This software is provided **"AS IS"**, without warranty of any kind, express or implied. Users assume full responsibility and risk for its use.
-   - For the historical format-table exception (`crates/victory-formats/src/bcpack-tables.bin`, excluded from the repository license) and the narrow allowlist of self-captured GUI launcher documentation PNGs (`examples/launcher-tab*.png`, zero game content), refer to [docs/asset-policy.md](docs/asset-policy.md).
+   - For the historical format-table exception (`crates/victory-formats/src/bcpack-tables.bin`, excluded from the repository license) and the narrow allowlist of self-captured GUI launcher documentation PNGs (`examples/launcher-tab*.png`, zero game content), refer to [docs/en/asset-policy.md](docs/en/asset-policy.md).
 
 ---
 
 ## License
 
-Licensed under **[GPL-3.0-or-later](LICENSE)**, following upstream VIctory and foxhound (excluding the single file documented in [docs/asset-policy.md](docs/asset-policy.md)).
+Licensed under **[GPL-3.0-or-later](LICENSE)**, following upstream VIctory and foxhound (excluding the single file documented in [docs/en/asset-policy.md](docs/en/asset-policy.md)).

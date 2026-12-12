@@ -181,7 +181,7 @@ cargo build --locked --profile diag -p victory --features diagnostics
 
 ### 方式一：原生启动器 GUI（推荐）
 
-> 完整 4 标签页图解手册请查阅 **[GUI 启动器操作指南（中文）](docs/launcher-guide.md)** | **[GUI Launcher Guide (English)](docs/launcher-guide_en.md)**
+> 完整 4 标签页图解手册请查阅 **[GUI 启动器操作指南（中文）](docs/launcher-guide.md)** | **[GUI Launcher Guide (English)](docs/en/launcher-guide.md)**
 
 直接双击 `target\release\victory.exe`（无参数时默认打开启动器，等价于 `victory.exe gui`；支持 `victory.exe gui --config <路径.toml>` 管理多套独立配置）：
 
@@ -286,11 +286,11 @@ $env:VICTORY_HW_RT = '1'
 
 ## 延伸文档
 
-完整 32 篇技术文档与归档总目录请参阅 **[docs/README.md](docs/README.md)**。核心常用文档如下：
+完整的双语技术文档与分类日志请参阅 **[docs/README.md](docs/README.md)**。核心常用文档如下：
 
 | 类别 | 文档 | 说明 |
 | --- | --- | --- |
-| **使用与配置** | [docs/launcher-guide.md](docs/launcher-guide.md) / [docs/launcher-guide_en.md](docs/launcher-guide_en.md) | 原生双语 GUI 启动器完整图解操作指南（4 标签页标注截图与硬件预设） |
+| **使用与配置** | [docs/launcher-guide.md](docs/launcher-guide.md) / [docs/en/launcher-guide.md](docs/en/launcher-guide.md) | 原生双语 GUI 启动器完整图解操作指南（4 标签页标注截图与硬件预设） |
 | | [docs/env-switches.md](docs/env-switches.md) | 完整 `VICTORY_*` 环境变量与内置生产默认值参考 |
 | | [docs/troubleshooting.md](docs/troubleshooting.md) / [docs/windows-memory.md](docs/windows-memory.md) | 常见报错排查与 32 GB 内存 / 8 GB 显存系统指南 |
 | **架构与图形** | [docs/architecture.md](docs/architecture.md) | 跨 crate 架构、执行数据流与导入解析总览 |
@@ -299,7 +299,7 @@ $env:VICTORY_HW_RT = '1'
 | **规范与测试** | [docs/asset-policy.md](docs/asset-policy.md) | 第一准则——零游戏资产仓库策略与 `cargo xtask policy` 门禁 |
 | | [docs/testing-layout.md](docs/testing-layout.md) | 三层测试目录规范（`src/` 纯实现代码 + `<crate>/tests/unit/` 白盒单测镜像） |
 | | [docs/ai-research-guide.md](docs/ai-research-guide.md) | 外部规范检索矩阵、脱敏检索规则与视频/画质 QA 工作流 |
-| **日志与归档** | [docs/memory-rt-journal.md](docs/memory-rt-journal.md) | 本分支 32 GB 内存优化、DXR 硬件光追与 Wave 级性能迭代日志 |
+| **日志与归档** | [docs/journal/README.md](docs/journal/README.md) | 本分支 32 GB 内存优化、DXR 硬件光追与 Wave 级性能迭代日志 |
 | | [docs/findings.md](docs/findings.md) / [docs/README-foxhound.md](docs/README-foxhound.md) | 跨显卡实测数据与上游 foxhound 历史归档说明 |
 
 ---

@@ -1,110 +1,52 @@
-# Workspace Test Organization Standard
+# 测试分层与验收
 
-This repository is a ~200K-line multi-crate Rust systems project (`victory-gpu`,
-`victory-shader`, `victory-hle`, `victory-loader`, etc.). Mixing unit tests into
-implementation files inflates source files, adds AST/parse overhead during
-performance-tuning builds, pollutes code search and AI context windows, and can
-inadvertently churn build-script hashes (`VICTORY_TRANSLATOR`).
+[English](en/testing-layout.md) · [文档目录](README.md)
 
-**Mandatory rule:** **`src/` is strictly production code.** No `#[test]`
-functions, no inline `#[cfg(test)] mod ... { ... }` bodies, and no test files
-may exist inside `**/src/**`.
+**生产实现只放在 `src/`，测试代码放在所属包的 `tests/`。** 不为测试改变游戏线程的行为，不依赖本机游戏数据或显卡才能通过普通测试。
 
-## Three-Tier Test Layout
+## 第一层：白盒单测
 
-Every workspace crate (`crates/*`, `apps/*`, `xtask`) places **all** tests
-under `<crate>/tests/` in three clearly separated tiers:
+`src/foo.rs` 对应 `tests/unit/foo.rs`，`src/foo/bar.rs` 对应 `tests/unit/foo/bar.rs`。保留私有访问权限的方法是在实现文件末尾声明外部模块，测试文件中使用 `use super::*;`。
 
-```text
-<crate>/
-├── src/                                  # 100% production code
-│   ├── lib.rs                            # #[cfg(test)] #[path = "../tests/unit/lib.rs"] mod tests;
-│   ├── main.rs                           # #[cfg(test)] #[path = "../tests/unit/app.rs"] mod tests;
-│   ├── foo.rs                            # #[cfg(test)] #[path = "../tests/unit/foo.rs"] mod tests;
-│   └── foo/
-│       └── bar.rs                        # #[cfg(test)] #[path = "../../tests/unit/foo/bar.rs"] mod tests;
-├── tests/
-│   ├── unit/                             # Tier 1: White-box unit tests (mirrors src/)
-│   │   ├── lib.rs                        # (NEVER name a file `tests/unit/main.rs`!)
-│   │   ├── app.rs                        # Unit tests for `src/main.rs`
-│   │   ├── foo.rs                        # Full `super::*` private visibility
-│   │   └── foo/
-│   │       ├── bar.rs
-│   │       └── topic_tests.rs            # Topic-split suites for large modules (e.g. emit/, host/)
-│   └── <feature>.rs                      # Tier 2: Black-box integration tests (Cargo auto-discovered)
-└── benches/                              # Tier 3: Benchmarks (`cargo bench`)
+```rust
+#[cfg(test)]
+#[path = "../tests/unit/foo.rs"]
+mod tests;
 ```
 
-### Tier 1 — White-Box Unit Tests (`<crate>/tests/unit/...`)
-- Mirrors `src/` 1:1 so any module `src/a/b.rs` has its default test file at
-  `tests/unit/a/b.rs`, linked from the bottom of `src/a/b.rs` by a single
-  external module declaration:
-  ```rust
-  #[cfg(test)]
-  #[path = "../../tests/unit/a/b.rs"]
-  mod tests;
-  ```
-- Large modules that split tests by topic (for example `victory-shader`'s
-  `emit/` or `victory-gpu`'s `host.rs` and `descriptor/`) place topic files
-  under `tests/unit/<module>/<topic>.rs` (e.g., `tests/unit/host/relay_tests.rs`,
-  `tests/unit/modules/xstore/abi.rs`) and mount them with the same 1-line
-  `#[cfg(test)] #[path = "..."] mod <name>;` declaration.
-- **Why `tests/unit/` works cleanly with Cargo:** Cargo only auto-discovers
-  top-level `tests/*.rs` and `tests/<subdir>/main.rs` as standalone integration
-  test binaries. Placing white-box unit tests in `tests/unit/` (and forbidding
-  `tests/unit/main.rs` — use `tests/unit/app.rs` for `src/main.rs`!) guarantees
-  they compile only into the crate's single unit-test target (`cargo test --lib`
-  / `--bin`), keep full `super::*` private visibility without leaking `pub`,
-  and are completely skipped by `rustc` during `cargo build` / `--release`.
-- **Nested inline modules (`mod inner { ... }` inside `src/a/b.rs`):** Rust
-  resolves `#[path]` inside an inline submodule of a non-`mod.rs` file relative
-  to `src/a/b/inner/`. Point `#[path]` accordingly to
-  `<crate>/tests/unit/a/b/inner.rs`.
-- **Private test-seam helpers:** Minimal `#[cfg(test)]` helper hooks on
-  production structs/statics (e.g. resetting a `Mutex` or exposing a private
-  counter for assertions) remain permitted in `src/` provided they contain
-  **zero** `#[test]` functions and no inline test modules.
+嵌套实现按层级调整相对路径。`src/main.rs` 的单测叫 `tests/unit/app.rs`，不要用 `tests/unit/main.rs`，否则 Cargo 会把它当成独立集成测试。允许很小的测试辅助入口，不允许在生产目录中放 `#[test]`、内联测试模块或测试文件。
 
-### Tier 2 — Black-Box Integration Tests (`<crate>/tests/*.rs`)
-- Top-level `.rs` files in `<crate>/tests/` test public crate APIs, cross-module
-  workflows, and synthetic fixtures (e.g. `load_probe.rs`, `title_dlls.rs`,
-  `no_dll_planting.rs`, `replay.rs`, `census.rs`).
-- Shared fixtures live under `tests/fixtures/` (pure authored code only; Rule #1
-  in `docs/asset-policy.md` still applies unconditionally).
+## 第二层：公开接口
 
-### Tier 3 — Hardware/Rig Measurements & Benchmarks
-- Rig-dependent tests stay in `tests/unit/` or `tests/` marked with an explicit
-  `#[ignore = "<runbook reason>"]` attribute (e.g. `#[ignore = "benchmark"]`).
-- Standalone `[[bench]]` targets live in `<crate>/benches/`.
+`tests/*.rs` 是独立测试程序，只调用公开接口。加载器的合成探针使用独立目标目录，避免递归构建争用外层 Cargo 锁。固定样本应当来自合成输入，断言属性或长度与哈希，不存快照。
 
-## Static Enforcement (`cargo xtask policy`)
+## 第三层：设备与性能
 
-`xtask/src/test_layout.rs` enforces this layout on every `cargo xtask policy`,
-pre-commit hook (`cargo xtask policy --staged`), and CI test run
-(`xtask::policy::tests::repository_passes_policy`):
+需要专用机器的测量用 `#[ignore = "原因及运行方式"]` 或 `benches/`。资源不可用时应明确记录“跳过”；测试框架输出成功不代表验证器、WARP 或显卡实际运行。
 
-1. **No test files in `src/`**: rejects `tests.rs`, `*_tests.rs`, `tests/**`,
-   and `*_tests/**` anywhere under `**/src/**`.
-2. **No `#[test]` in `src/`**: rejects any `#[test]` attribute outside comments
-   and string literals in `**/src/**/*.rs`.
-3. **No inline test modules in `src/`**: rejects any pure-test
-   `#[cfg(test)]` / `#[cfg(all(...test...))]` `mod <name> { ... }` block body in
-   `**/src/**/*.rs`.
-4. **Explicit `tests/unit/` target**: every pure-test external `mod <name>;` in
-   `**/src/**/*.rs` must carry `#[path = "...tests/unit/..."]`.
-5. **No `tests/unit/main.rs`**: prevents Cargo from auto-discovering
-   `tests/unit/` as a standalone integration test binary (use `tests/unit/app.rs`
-   instead).
+```text
+cargo test --locked -p victory-shader --lib
+cargo test --locked -p victory-gpu --features diagnostics
+cargo test --release --locked -p <crate> <name> -- --ignored --nocapture
+cargo bench --locked -p victory-shader --bench guard_runs
+```
 
-## Adding Tests for New or Modified Code
+## 合入前检查
 
-1. Write production code cleanly in `<crate>/src/<path>.rs`.
-2. Create or append to `<crate>/tests/unit/<path>.rs` (or
-   `<crate>/tests/unit/<path>/<topic>.rs` for large modules).
-3. Add the 1-line link at the end of `<crate>/src/<path>.rs`:
-   ```rust
-   #[cfg(test)]
-   #[path = "../tests/unit/<path>.rs"]
-   mod tests;
-   ```
-4. Verify with `cargo xtask policy` before committing.
+`xtask/src/test_layout.rs` 与资产策略一起检查测试布局。回放集成测试另需 Windows 和 `diagnostics`。不要对整个仓库运行格式化；只检查本次改动。
+
+```text
+cargo xtask policy
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --locked
+cargo xtask policy --staged
+```
+
+## 性能提案共用的验收条件
+
+先跑合成输入验证功能和边界，再用同一离线输入交替对照，最后才在获准的设备上复现。固定构建、路线、分辨率、缓存冷热、录制和光追状态；记录 P50、P95、极值、提交与 GPU 时间、内存和视觉回归。计划中的数值不是验收结果。
+
+见[研究与画面验收](ai-research-guide.md)及[资产政策](asset-policy.md)。
+
+实现位置：[`xtask/src/test_layout.rs`](../xtask/src/test_layout.rs) · [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
