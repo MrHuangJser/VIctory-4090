@@ -28,6 +28,7 @@
 - [12-13 · 长玩 `Close()` 0x80070057：跨格式 `CopyTextureRegion` 与 `placed_twins` 中转防护](stability/2026-12-13-close-copy-invalidarg.md)
 - [12-13 · `texback::TICKETS` ↔ `xmem::PHYSICAL` 静默死锁修复、`victory-send` 预录制自锁防护与 `hang_watch` 看门狗](stability/2026-12-13-texback-physical-deadlock-and-hang-watch.md)
 - [12-13 · 异步拷贝撕裂回读直队抢救、`victory_safe_merge` 字节粒度部分字合并与 `beside`/重映射防写穿加固](stability/2026-12-13-relay-torn-fetch-and-merge-hardening.md)
+- [12-14 · 独立审计六项加固（Seqlock 重映射裁剪、`wait_fence_checked`、`mid_cross` 写源特化屏障与 HWRT 精确代际校验）](stability/2026-12-14-codex-six-fixes-hardening.md)
 
 ## 画面与着色器
 

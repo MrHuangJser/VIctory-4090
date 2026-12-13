@@ -28,6 +28,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 - [12-13 · Long-play `Close()` 0x80070057: cross-family `CopyTextureRegion` & `placed_twins` bridge](stability/2026-12-13-close-copy-invalidarg.md)
 - [12-13 · `texback::TICKETS` ↔ `xmem::PHYSICAL` silent deadlock fix, `victory-send` pre-prep guard & `hang_watch`](stability/2026-12-13-texback-physical-deadlock-and-hang-watch.md)
 - [12-13 · Async copy-queue torn-fetch direct rescue, byte-granular partial-dword `victory_safe_merge`, and locked `beside` / remap hardening](stability/2026-12-13-relay-torn-fetch-and-merge-hardening.md)
+- [12-14 · Six-item audit hardening (seqlock remap pruning, `wait_fence_checked`, specialized `mid_cross` barriers & HWRT generation check)](stability/2026-12-14-codex-six-fixes-hardening.md)
 
 ## Rendering and shaders
 
