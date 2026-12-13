@@ -2906,6 +2906,22 @@ fn bench_copy_texture_region_plan_and_bridge() {
 #[cfg(windows)]
 #[test]
 fn coalesce_release_global_barriers_keeps_no_access_and_closes_cleanly_on_d3d12() {
+    // EnableDebugLayer removes devices already created in this process.
+    // Keep validation enabled without invalidating the shared host of other tests.
+    // https://learn.microsoft.com/windows/win32/api/d3d12sdklayers/nf-d3d12sdklayers-id3d12debug-enabledebuglayer
+    const CHILD: &str = "VICTORY_TEST_RELEASE_BARRIERS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "list::tests::coalesce_release_global_barriers_keeps_no_access_and_closes_cleanly_on_d3d12", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && stdout.contains("1 passed"), "barrier child failed:\n{stdout}\n{stderr}");
+        return;
+    }
+
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::Interface;

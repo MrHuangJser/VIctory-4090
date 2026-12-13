@@ -1,4 +1,5 @@
 use super::*;
+use windows::Win32::System::Threading::INFINITE;
 
 /// What goes ahead of and behind a submission says when it ran, by the
 /// PC's own counter.

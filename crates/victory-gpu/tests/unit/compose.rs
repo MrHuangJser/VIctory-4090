@@ -226,14 +226,14 @@ fn composes_bgrx_scene_with_rgba_overlay() {
 }
 
 #[test]
-fn bgrx_plane_selects_a_typed_view() {
+fn display_planes_keep_encoded_bytes_in_a_typed_unorm_view() {
+    // 95f6ef0f makes the sampled path match a one-plane byte copy.
     for (storage, expected) in [
+        (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM),
+        (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM),
         (DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_B8G8R8X8_UNORM),
         (DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM),
-        (
-            DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
-            DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
-        ),
+        (DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, DXGI_FORMAT_B8G8R8X8_UNORM),
     ] {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -247,6 +247,15 @@ fn bgrx_plane_selects_a_typed_view() {
         };
         assert_eq!(view(&desc), Some(expected));
     }
+}
+
+#[test]
+fn a_half_red_srgb_plane_reaches_the_display_encoded() {
+    if !crate::resource::casting_support().0 {
+        eprintln!("skipping sRGB display-plane readback without fully typed casting");
+        return;
+    }
+    check_composite(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
 }
 
 fn check_composite(base_format: DXGI_FORMAT) {
@@ -345,9 +354,12 @@ fn check_composite(base_format: DXGI_FORMAT) {
         let start = mapped.cast::<u8>().add(footprint.Offset as usize);
         let pixels: [u8; 12] = std::slice::from_raw_parts(start, 12).try_into().unwrap();
         buffer.Unmap(0, None);
+        // An sRGB render-target clear encodes linear 0.5 as 188. An
+        // accidental second decode while sampling would turn it back to 128.
+        let red: u8 = if base_format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB { 188 } else { 128 };
         for (actual, expected) in pixels
             .iter()
-            .zip([128, 0, 0, 255, 64, 128, 0, 255, 0, 0, 255, 255])
+            .zip([red, 0, 0, 255, red / 2, 128, 0, 255, 0, 0, 255, 255])
         {
             assert!(
                 actual.abs_diff(expected) <= 1,
