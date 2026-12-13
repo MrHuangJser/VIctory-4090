@@ -3572,7 +3572,7 @@ fn kernel_watch_lock_serializes_concurrent_write_watch_and_walk_prof_tracks_top5
     });
 
     for base in allocs {
-        title_memory_freed(base, base + BYTES);
+        title_memory_freed(base, BYTES);
         // SAFETY: releasing our own VirtualAlloc reservation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
@@ -3932,4 +3932,66 @@ fn perf_screen_wave18_cold_ww_ask_once() {
         op50 as f64 / 1e3, op95 as f64 / 1e3, oiqr as f64 / 1e3,
         delta, bp50 as f64 / op50.max(1) as f64,
     );
+}
+
+#[test]
+fn a_release_forgets_interior_watch_and_diff_flags_even_when_the_base_was_never_watched() {
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, MEM_RELEASE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+    let _one = one_view_test();
+    // SAFETY: private reservation used solely as an address range in this test.
+    let ptr = unsafe { VirtualAlloc(std::ptr::null(), 4 * BLOCK, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!ptr.is_null());
+    let base = ptr as usize;
+    let block = base / BLOCK + 2;
+    WATCHED_BLOCKS.set_range(block, block + 1);
+    note_shadow_diff_guarded(block * BLOCK, (block + 1) * BLOCK, true);
+    title_memory_freed(base, 0);
+    let stale = WATCHED_BLOCKS.any(block, block + 1) || DIFF_ELIGIBLE_BLOCKS.any(block, block + 1);
+    WATCHED_BLOCKS.clear_all(block, block + 1);
+    clear_diff_blocks(block, block + 1);
+    // SAFETY: release the reservation above at its original base.
+    assert_ne!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0);
+    assert!(!stale);
+}
+
+#[test]
+fn releasing_the_middle_reservation_preserves_both_wc_neighbours() {
+    let _one = one_view_test();
+    let p = placeholder(3);
+    for i in 0..3 {
+        crate::shadow::title_memory_write_combined(p + i * BLOCK, BLOCK);
+    }
+    let parts = || crate::shadow::split_wc_subranges(p as u64, (3 * BLOCK) as u64, 1);
+    let before = parts();
+    title_memory_freed(p + BLOCK, 0);
+    let after = parts();
+    for i in 0..3 {
+        let at = p + i * BLOCK;
+        crate::shadow::write_combined_freed(at, BLOCK);
+        // SAFETY: release each placeholder at its own allocation base.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+    let a = p as u64;
+    let b = BLOCK as u64;
+    assert_eq!(before, Some((vec![], vec![(a, a + 3 * b)])));
+    assert_eq!(after, Some((vec![(a + b, a + 2 * b)], vec![(a, a + b), (a + 2 * b, a + 3 * b)])));
+}
+
+#[test]
+fn decommit_clears_diff_flags_only_for_whole_blocks() {
+    let _one = one_view_test();
+    // SAFETY: private reservation. We exercise the notification before VirtualFree.
+    let ptr = unsafe { VirtualAlloc(std::ptr::null(), 3 * BLOCK, MEM_RESERVE, PAGE_READWRITE) };
+    assert!(!ptr.is_null());
+    let p = ptr as usize;
+    let first = p / BLOCK;
+    note_shadow_diff_guarded(p, p + 3 * BLOCK, true);
+    note_shadow_diff_guarded(p, p + 3 * BLOCK, false);
+    title_memory_freed(p + PAGE, 3 * BLOCK - 2 * PAGE);
+    let flags = |block| (DIFF_ELIGIBLE_BLOCKS.has(block), NON_DIFF_BLOCKS.has(block));
+    let observed = [flags(first), flags(first + 1), flags(first + 2)];
+    clear_diff_blocks(first, first + 3);
+    // SAFETY: release the reservation at its original base.
+    assert_ne!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0);
+    assert_eq!(observed, [(true, true), (false, false), (true, true)]);
 }

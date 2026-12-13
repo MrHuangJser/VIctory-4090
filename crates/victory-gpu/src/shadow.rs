@@ -292,8 +292,8 @@ pub(crate) struct Shadow {
     /// ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
     /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
-    /// 0 not known yet, 1 no, 2 yes.
-    wc: AtomicU8,
+    /// the generation in the high bits and the answer in bit zero. Zero is unknown.
+    wc: AtomicU64,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
     /// A single-view copy of off-element bytes created by [`exact`].
@@ -620,6 +620,11 @@ pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
 static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 
+// A retained shadow can outlive a decommit and a different mapping at the
+// same address. Advance under WRITE_COMBINED's write lock only when coverage
+// changes. Leave bit zero to the cached answer and reserve zero for a miss.
+static WC_GENERATION: AtomicU64 = AtomicU64::new(2);
+
 /// The title asked for `[at, at + len)` write-combined: its CPU writes the
 /// memory and does not read it (reads of such memory are uncached on the
 /// console, the GDK's read-back memory is cacheable).
@@ -637,6 +642,9 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
     }
     let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
     let first = all.partition_point(|&(_, b)| b < lo);
+    if all.get(first).is_some_and(|&(a, b)| a <= lo && hi <= b) {
+        return;
+    }
     let mut last = first;
     while last < all.len() && all[last].0 <= hi {
         lo = lo.min(all[last].0);
@@ -644,17 +652,17 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
         last += 1;
     }
     all.splice(first..last, [(lo, hi)]);
+    WC_GENERATION.fetch_add(2, Ordering::Release);
 }
 
-/// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
-/// write-combined regions in it are forgotten.
+/// Forget the released bytes. A coalesced interval may contain several
+/// reservations, so the caller resolves MEM_RELEASE before entering here.
 pub(crate) fn write_combined_freed(at: usize, len: usize) {
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    let at = at as u64;
     if len == 0 {
-        all.retain(|&(from, to)| !(from <= at && at < to));
         return;
     }
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    let at = at as u64;
     let end = at.saturating_add(len as u64);
     let first = all.partition_point(|&(_, b)| b <= at);
     if first >= all.len() || all[first].0 >= end {
@@ -673,6 +681,7 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
         last += 1;
     }
     all.splice(first..last, replacement);
+    WC_GENERATION.fetch_add(2, Ordering::Release);
 }
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
@@ -846,11 +855,6 @@ pub fn title_memory_gpu_writable(at: usize, len: usize) {
     }
     *all = next;
     update_gpu_ro_bounds(&all);
-}
-
-/// Lock-free check whether any GPU-read-only interval extends past `at`.
-pub(crate) fn has_gpu_readonly_from(at: usize) -> bool {
-    GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) > at as u64
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: fallback when the caller
@@ -2869,7 +2873,7 @@ impl Shadow {
             gpu_written_pieces: None,
             window: false,
             changes_only: Default::default(),
-            wc: AtomicU8::new(0),
+            wc: AtomicU64::new(0),
             mapped: false,
             exact: false,
             slab: None,
@@ -3016,26 +3020,26 @@ impl Shadow {
         emit_range(address, address + len);
     }
 
-    /// Whether all of the copy's title memory was asked for write-combined
-    /// ([`title_memory_write_combined`]); found once.
+    /// Cache only for this mapping generation. A streaming decommit or
+    /// re-registration can change the answer while this copy is retained.
     fn write_combined(&self) -> bool {
-        // 0 unknown, 1 no, 2 yes.
-        match self.wc.load(Ordering::Relaxed) {
-            1 => false,
-            2 => true,
-            _ => {
-                let wc = is_write_combined(self.start, self.len);
-                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
-                if wc {
-                    tracing::info!(
-                        start = format_args!("{:#x}", self.start),
-                        len = format_args!("{:#x}", self.len),
-                        "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
-                    );
-                }
-                wc
-            }
+        let generation = WC_GENERATION.load(Ordering::Acquire);
+        let old = self.wc.load(Ordering::Relaxed);
+        if old & !1 == generation {
+            return old & 1 != 0;
         }
+        let wc = is_write_combined(self.start, self.len);
+        // Tag with the generation read *before* the lookup. A concurrent
+        // change can cause a retry but cannot bless a stale answer.
+        self.wc.store(generation | u64::from(wc), Ordering::Relaxed);
+        if wc && old & 1 == 0 {
+            tracing::info!(
+                start = format_args!("{:#x}", self.start),
+                len = format_args!("{:#x}", self.len),
+                "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
+            );
+        }
+        wc
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -7755,7 +7759,6 @@ fn build_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.mapped = true;
-        *shadow.wc.get_mut() = 2;
         return Some(Arc::new(shadow));
     }
     let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
