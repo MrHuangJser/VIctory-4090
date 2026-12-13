@@ -6,6 +6,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Where to resume
 
+- **Terrain VT helper-lane collapse**: [2026-12-13 `quad_active_mask` fix](graphics/2026-12-13-terrain-vt-helper-lane-quad-mask.md) (12/12 Terrain VT blocks `0` `waveActiveBallot`, far-horizon bogus `mip 0` `63 -> 0`, signed off across 2 consecutive warm lossless runs with 0 collapses and net-faster FPS).
 - **Shoreline mixed-waterline bottle flicker**: [2026-12-13 shoreline transparent batch binary toggle & `replay/play.rs` castable texture fix](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md) (confirmed vanilla title CPU worker race on a mixed-waterline batch, not a `victory` defect; fixed offline replay `CreateCommittedResource3`).
 - **Grass terrain VT flicker**: [2026-12-13 bindless UAV enhanced barriers, RDNA2 `d16` integer image & HWRT barrier fix](graphics/2026-12-13-terrain-vt-barrier-flicker.md) (signed off across 2 consecutive lossless runs / 4,200 frames, 0 defects, 0 FPS regression).
 - **Per-shader audit**: [missing join input and three offline comparisons](graphics/2026-12-13-shader-audit.md). Next, record the fallback actually selected.
@@ -26,6 +27,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Rendering and shaders
 
+- [12-13 · Terrain Virtual Texture (VT) helper-lane `quad_active_mask` fix](graphics/2026-12-13-terrain-vt-helper-lane-quad-mask.md)
 - [12-13 · Shoreline mixed-waterline transparent batch binary flicker & `replay/play.rs` castable texture fix](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md)
 - [12-13 · Grass terrain VT tile blurry↔sharp flicker: bindless UAV enhanced barriers & DLSS planes](graphics/2026-12-13-terrain-vt-barrier-flicker.md)
 - [12-13 · Per-shader audit: default translation misses a missing join input](graphics/2026-12-13-shader-audit.md)

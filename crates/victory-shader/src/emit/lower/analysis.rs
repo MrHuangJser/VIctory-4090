@@ -159,6 +159,296 @@ pub(in crate::emit) fn pixel_quad_host_branches(p: &Program, st: &Structured) ->
     out
 }
 
+/// Source of the 4-bit SM 6.0 quad-liveness mask (`bit k` = quad lane `k`
+/// executes this block, including pixel helper lanes) for an IR block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::emit) enum QuadMaskSource {
+    /// Block is quad-uniform (`all_host_lane_blocks[b] == true`): all 4 quad
+    /// lanes (covered + helper) execute in lockstep (`0b1111`).
+    All,
+    /// Block lies strictly inside a single arm (`taken` or `!taken`) of
+    /// dominating per-lane branch `branch`, with no multi-arm cross-merge or
+    /// divergent loop back-edge enclosing it.
+    Branch { branch: usize, taken: bool },
+    /// Unstructured / multi-arm merge / divergent-loop block: fall back to the
+    /// legacy `waveActiveBallot(true)` guard.
+    Fallback,
+}
+
+/// Static plan for SM 6.0 `QuadReadLaneAt`-based 4-bit pixel quad-liveness
+/// masks (`VICTORY_QUAD_HELPER=1`), avoiding `WaveActiveBallot(true)` which
+/// zeroes pixel helper lanes by DXIL spec.
+#[derive(Default)]
+pub(in crate::emit) struct QuadMaskPlan {
+    /// Per-IR-block mask source (`len == p.blocks.len()`, or empty when no
+    /// divergent pixel quad reads exist).
+    pub(in crate::emit) source: Vec<QuadMaskSource>,
+    /// Per-lane branch blocks that must emit `(m_t, m_f)` before `Term::CondBr`.
+    /// Value is `(need_t, need_f)`.
+    pub(in crate::emit) emit_branches: HashMap<usize, (bool, bool)>,
+}
+
+/// Computes [`QuadMaskPlan`] for a pixel shader. Returns an empty plan if the
+/// shader has no divergent `quad_read` sites or has an indirect exit.
+///
+/// Per Microsoft's SM 6.0+ Wave-Intrinsics spec, `QuadReadLaneAt` is only
+/// well-defined when all 4 lanes of the quad execute it together, so masks are
+/// emitted ONLY at quad-uniform top-level branches (`source[d] == All`,
+/// `M(d) == 0b1111`); nested divergent arms cleanly fall back to
+/// `waveActiveBallot`, while reconverged joins inside a top-level branch
+/// automatically restore the top-level branch's exact 4-bit mask.
+pub(in crate::emit) fn pixel_quad_mask_plan(
+    p: &Program,
+    st: &Structured,
+    res: &crate::resource::Resources,
+    order: &[usize],
+    rpo: &[usize],
+) -> QuadMaskPlan {
+    let n = p.blocks.len();
+    let Some(regions) = control_regions(st, true, true) else {
+        return QuadMaskPlan::default();
+    };
+    let mut all_host = vec![true; n];
+    for (_, reg) in &regions {
+        for b in (0..n).filter(|&b| reg[b]) {
+            all_host[b] = false;
+        }
+    }
+    let is_quad_read_inst = |inst: &Inst| -> bool {
+        match &inst.fields {
+            Fields::Ds { offset0, offset1, .. } if inst.name() == "ds_swizzle_b32" => {
+                let offset = u32::from(*offset0) | (u32::from(*offset1) << 8);
+                offset & 0x8000 != 0
+                    || offset & 0x1C == 0x1C
+                        && offset & 0x380 == 0
+                        && (offset >> 10) & 0x1F < 4
+            }
+            Fields::Valu(v) => matches!(v.dpp, Some(crate::gfx10::Dpp::Row { ctrl: 0..=0xFF, .. })),
+            _ => false,
+        }
+    };
+    let mut has_div_quad_read = vec![false; n];
+    let mut any_div_quad = false;
+    for &b in order {
+        if !all_host[b] && p.blocks[b].insts.iter().any(is_quad_read_inst) {
+            has_div_quad_read[b] = true;
+            any_div_quad = true;
+        }
+    }
+    if !any_div_quad {
+        return QuadMaskPlan::default();
+    }
+
+    // Collect `Atom::Lane` values forced statically `true` by bindless waterfall
+    // compares (`lower.rs:10750` -> `lane(inst, Some(true))`) so their dead
+    // self-loop back-edges do not falsely poison enclosing regions.
+    let mut waterfall_true: HashSet<Value> = HashSet::new();
+    for &(wb, wi) in &res.waterfall.compares {
+        let Some(inst) = p.blocks.get(wb).and_then(|blk| blk.insts.get(wi)) else {
+            continue;
+        };
+        let Fields::Valu(v) = &inst.fields else {
+            continue;
+        };
+        let code = if inst.name().starts_with("v_cmpx") {
+            Some(EXEC)
+        } else {
+            match v.dst {
+                Some(Operand::Scalar { code, .. }) => Some(code),
+                _ => None,
+            }
+        };
+        if let Some(lo) = code.and_then(|c| inst.write(Reg::S(c))) {
+            waterfall_true.insert(lo);
+        }
+    }
+    fn eval_const_bool(
+        bools: &crate::structure::Bools,
+        b: Bool,
+        wf_true: &HashSet<Value>,
+        memo: &mut HashMap<Bool, Option<bool>>,
+    ) -> Option<bool> {
+        if b == Bool::TRUE {
+            return Some(true);
+        }
+        if b == Bool::FALSE {
+            return Some(false);
+        }
+        if let Some(&cached) = memo.get(&b) {
+            return cached;
+        }
+        let val = if let Some((atom, lo, hi)) = bools.node(b) {
+            if matches!(atom, Atom::Lane(v) if wf_true.contains(&v)) {
+                eval_const_bool(bools, hi, wf_true, memo)
+            } else {
+                let l = eval_const_bool(bools, lo, wf_true, memo);
+                let h = eval_const_bool(bools, hi, wf_true, memo);
+                if l.is_some() && l == h { l } else { None }
+            }
+        } else {
+            None
+        };
+        memo.insert(b, val);
+        val
+    }
+    let mut const_memo: HashMap<Bool, Option<bool>> = HashMap::new();
+
+    // Build successor table from `st.exits` for arm-reachability and back-edge
+    // checks within each region, omitting statically-dead edges on non-wide
+    // constant / waterfall branches.
+    let mut succ: Vec<[Option<usize>; 2]> = vec![[None, None]; n];
+    for (b, e) in st.exits.iter().enumerate() {
+        match *e {
+            LaneExit::Jump(t) => succ[b][0] = Some(t),
+            LaneExit::Branch { when, taken, not_taken } => {
+                let wide = st.wide.contains(&b);
+                let const_when = if wide {
+                    None
+                } else {
+                    eval_const_bool(&st.bools, when, &waterfall_true, &mut const_memo)
+                };
+                if wide || const_when != Some(false) {
+                    succ[b][0] = Some(taken);
+                }
+                if wide || const_when != Some(true) {
+                    succ[b][1] = Some(not_taken);
+                }
+            }
+            LaneExit::End | LaneExit::Indirect => {}
+        }
+    }
+    let reach_in_region = |start: usize, reg: &[bool]| -> Vec<bool> {
+        let mut seen = vec![false; n];
+        if start >= n || !reg[start] {
+            return seen;
+        }
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(u) = stack.pop() {
+            for s in succ[u].into_iter().flatten() {
+                if s < n && reg[s] && !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        seen
+    };
+
+    // For each divergent branch `d`, precompute `(d, reg, unsafe_cycle, reach_t, reach_f)`.
+    struct BranchInfo<'a> {
+        d: usize,
+        reg: &'a [bool],
+        unsafe_cycle: bool,
+        reach_t: Vec<bool>,
+        reach_f: Vec<bool>,
+    }
+    let mut branches: Vec<BranchInfo<'_>> = Vec::with_capacity(regions.len());
+    for (d, reg) in &regions {
+        let d = *d;
+        let has_region_back_edge = (0..n).any(|u| {
+            reg[u] && succ[u].into_iter().flatten().any(|s| s < n && rpo[s] <= rpo[u])
+        });
+        let unsafe_cycle = reg[d] || has_region_back_edge;
+        let (reach_t, reach_f) = if unsafe_cycle {
+            (Vec::new(), Vec::new())
+        } else if let LaneExit::Branch { taken, not_taken, .. } = st.exits[d] {
+            (reach_in_region(taken, reg), reach_in_region(not_taken, reg))
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        branches.push(BranchInfo { d, reg, unsafe_cycle, reach_t, reach_f });
+    }
+
+    let idom = crate::ir::idoms(&p.blocks, order, rpo);
+    // Precompute O(1) dominator-tree Euler-tour intervals `(tin, tout)` so
+    // `strictly_dominates(a, b)` avoids O(N) walks inside the block x branch loop.
+    let mut dom_children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &b in order {
+        let p_dom = idom[b];
+        if p_dom < n && p_dom != b {
+            dom_children[p_dom].push(b);
+        }
+    }
+    let mut tin = vec![0usize; n];
+    let mut tout = vec![0usize; n];
+    if let Some(&root) = order.first() {
+        let mut timer = 0usize;
+        let mut stack: Vec<(usize, bool)> = vec![(root, false)];
+        while let Some((u, exit)) = stack.pop() {
+            if exit {
+                tout[u] = timer;
+            } else {
+                timer += 1;
+                tin[u] = timer;
+                stack.push((u, true));
+                for &ch in dom_children[u].iter().rev() {
+                    stack.push((ch, false));
+                }
+            }
+        }
+    }
+    let strictly_dominates = |a: usize, b: usize| -> bool {
+        a != b && tin[a] != 0 && tin[a] < tin[b] && tout[b] <= tout[a]
+    };
+
+    // Compute per-block mask source in RPO order so `source[d_inner]` is already resolved.
+    let mut source = vec![QuadMaskSource::Fallback; n];
+    for &b in order {
+        if all_host[b] {
+            source[b] = QuadMaskSource::All;
+            continue;
+        }
+        let mut valid = true;
+        let mut deepest: Option<(usize, bool)> = None;
+        for br in &branches {
+            if !br.reg[b] {
+                continue;
+            }
+            if br.unsafe_cycle || !strictly_dominates(br.d, b) {
+                valid = false;
+                break;
+            }
+            let in_t = br.reach_t.get(b).copied().unwrap_or(false);
+            let in_f = br.reach_f.get(b).copied().unwrap_or(false);
+            if in_t == in_f {
+                // Multi-arm cross-merge (`a || b`) before `pdom(d)` or unreachable arm.
+                valid = false;
+                break;
+            }
+            if deepest.is_none_or(|(prev_d, _)| rpo[br.d] > rpo[prev_d]) {
+                deepest = Some((br.d, in_t));
+            }
+        }
+        if valid
+            && let Some((d_inner, taken)) = deepest
+            && source[d_inner] == QuadMaskSource::All
+        {
+            source[b] = QuadMaskSource::Branch { branch: d_inner, taken };
+        }
+    }
+
+    // Mark only branches transitively needed by blocks with divergent `quad_read`s.
+    let mut emit_branches: HashMap<usize, (bool, bool)> = HashMap::new();
+    let mut work: Vec<usize> = (0..n).filter(|&b| has_div_quad_read[b]).collect();
+    while let Some(b) = work.pop() {
+        if let QuadMaskSource::Branch { branch, taken } = source[b] {
+            let entry = emit_branches.entry(branch).or_insert((false, false));
+            let was_empty = !entry.0 && !entry.1;
+            if taken {
+                entry.0 = true;
+            } else {
+                entry.1 = true;
+            }
+            if was_empty {
+                work.push(branch);
+            }
+        }
+    }
+
+    QuadMaskPlan { source, emit_branches }
+}
+
 /// Per IR block: whatever the branches decide, a thread that runs to an end passes it exactly
 /// once – every way from the entry to an end goes through it (it post-dominates the entry) and
 /// no way leads from it back to it (it is on no cycle). None with an indirect exit.

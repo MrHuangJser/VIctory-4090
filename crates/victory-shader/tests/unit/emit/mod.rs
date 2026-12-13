@@ -3317,3 +3317,252 @@ fn quad_helper_matches_bitmode_quad_swizzle_and_skips_non_quad_dpp() {
         "non-quad DPP (row_shl:1, ctrl=0x101) must NOT be selected"
     );
 }
+
+#[test]
+fn quad_active_mask_replaces_wave_ballot_in_non_pure_divergent_branch_and_validates() {
+    let validate_dxil = |dxil: &[u8], label: &str| {
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(None) {
+            let mut buf = dxil.to_vec();
+            v.validate(&mut buf)
+                .unwrap_or_else(|e| panic!("{label} dxil.dll validation failed: {e}"));
+        }
+    };
+    // Divergent branch containing a non-pure instruction (`exp null`) + `ds_swizzle_b32` (quad lane 0):
+    // `pixel_quad_host_branches` rejects it (not pure ALU), so `quad_active_mask` must handle it
+    // via SM 6.0 `quadReadLaneAt.i32` with ZERO `waveActiveBallot`.
+    let words: [u32; 13] = [
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0x7E02_0300, // v_mov_b32 v1, v0
+        0x7C08_00F0, // v_cmp_gt_f32_e32 vcc_lo, 0.5, v0
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        0xBF84_0004, // s_cbranch_execz +4 (skips exp null + ds_swizzle_b32)
+        0xF800_0090, // exp null, off, off, off, off (non-pure side effect)
+        0x0000_0000,
+        0xD8D4_8000, // ds_swizzle_b32 v1, v0 offset:0x8000 (lane 0)
+        0x0100_0000,
+        0x887E_0C7E, // s_or_b32 exec_lo, exec_lo, s12
+        0xF800_1881, // exp mrtz, v1, off, off, off done vm
+        0x0000_0001,
+        0xBF81_0000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 2,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 1 << 8,
+            db_shader_control: 0x0011,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let pos_sig = SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 4,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 1,
+        half: false,
+    };
+    let depth_sig = SigElement {
+        name: "SV_Depth".into(),
+        index: 0,
+        kind: 17,
+        comp: 9,
+        interp: 0,
+        row: None,
+        col: 0,
+        cols: 1,
+        usage: 1,
+        half: false,
+    };
+    let isg1 = container::signature(&[pos_sig], true);
+    let osg1 = container::signature(&[depth_sig], false);
+    let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+    let c = Container::parse(&bytes).unwrap();
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    assert!(
+        lower::pixel_quad_host_branches(&p, &st).is_empty(),
+        "branch with side-effect export must not be widened by pure-ALU Scheme 2"
+    );
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+
+    QUAD_HELPER_FOR_TESTS.with(|f| f.set(Some(true)));
+    let on = emit(&c, &native, &p, &st, &io, &res).unwrap().dxil;
+    QUAD_HELPER_FOR_TESTS.with(|f| f.set(Some(false)));
+    let off = emit(&c, &native, &p, &st, &io, &res).unwrap().dxil;
+    QUAD_HELPER_FOR_TESTS.with(|f| f.set(None));
+
+    validate_dxil(&on, "quad_active_mask non-pure divergent branch on");
+    validate_dxil(&off, "quad_active_mask non-pure divergent branch off");
+    #[cfg(windows)]
+    if let (Some(ir_on), Some(ir_off)) = (dump_dxil(&on), dump_dxil(&off)) {
+        assert!(
+            ir_on.contains("dx.op.quadReadLaneAt.i32"),
+            "quad_active_mask must emit SM 6.0 quadReadLaneAt.i32:\n{ir_on}"
+        );
+        assert!(
+            !ir_on.contains("dx.op.waveActiveBallot"),
+            "quad_active_mask must eliminate waveActiveBallot (which zeroes helper lanes):\n{ir_on}"
+        );
+        assert!(
+            ir_off.contains("dx.op.waveActiveBallot"),
+            "VICTORY_QUAD_HELPER=0 must fall back to waveActiveBallot:\n{ir_off}"
+        );
+    }
+}
+
+#[test]
+fn quad_active_mask_nested_if_restores_outer_mask_and_falls_back_on_loops() {
+    let build_plan = |words: &[u32]| {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 2,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 1 << 8,
+                db_shader_control: 0x0011,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let order = ir::reverse_postorder(&p.blocks);
+        let mut rpo = vec![usize::MAX; p.blocks.len()];
+        for (i, &b) in order.iter().enumerate() {
+            rpo[b] = i;
+        }
+        let plan = lower::pixel_quad_mask_plan(&p, &st, &res, &order, &rpo);
+        (p, plan)
+    };
+
+    // 1) Nested divergent `if (v0 < 0.5) { exp mrt0; if (v0 < -0.5) { ds_swizzle (inner) } ds_swizzle (join) }`
+    // Per SM 6.0 spec, `QuadReadLaneAt` is only emitted at quad-uniform top-level branches:
+    // `inner` (nested divergent arm) falls back to `Fallback`, while `join` (reconverged inside
+    // the top-level branch) restores the top-level branch's exact 4-bit mask!
+    let nested_words: [u32; 21] = [
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0x7E02_0300, // v_mov_b32 v1, v0
+        0x7C08_00F0, // v_cmp_gt_f32_e32 vcc_lo, 0.5, v0 (outer branch)
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        0xBF84_000C, // s_cbranch_execz +12 (to outer join at word 17)
+        0xF800_000F, // exp mrt0, v0, v0, v0, v0 (word 5..6)
+        0x0000_0000,
+        0x7C08_00F1, // v_cmp_gt_f32_e32 vcc_lo, -0.5, v0 (word 7, inner branch)
+        0xBE8D_3C6A, // s_and_saveexec_b32 s13, vcc_lo (word 8)
+        0xBF84_0002, // s_cbranch_execz +2 (word 9, skips inner ds_swizzle at 10..11 -> 12)
+        0xD8D4_8000, // ds_swizzle_b32 v1, v0 offset:0x8000 (word 10..11, inner arm)
+        0x0100_0000,
+        0x887E_0D7E, // s_or_b32 exec_lo, exec_lo, s13 (word 12, inner join)
+        0xD8D4_8055, // ds_swizzle_b32 v1, v1 offset:0x8055 (word 13..14, reconverged outer arm)
+        0x0101_0000,
+        0xBF80_0000, // s_nop 0 (word 15)
+        0xBF80_0000, // s_nop 0 (word 16)
+        0x887E_0C7E, // s_or_b32 exec_lo, exec_lo, s12 (word 17, outer join)
+        0xF800_1881, // exp mrtz, v1, off, off, off done vm (word 18..19)
+        0x0000_0001,
+        0xBF81_0000, // s_endpgm (word 20)
+    ];
+    let (p_nested, plan_nested) = build_plan(&nested_words);
+    let swizzle_blocks: Vec<usize> = p_nested
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, blk)| blk.insts.iter().any(|i| i.name() == "ds_swizzle_b32"))
+        .map(|(b, _)| b)
+        .collect();
+    assert_eq!(swizzle_blocks.len(), 2, "expected inner + outer-reconverged swizzle blocks");
+    let inner_src = plan_nested.source[swizzle_blocks[0]];
+    let join_src = plan_nested.source[swizzle_blocks[1]];
+    assert_eq!(
+        inner_src,
+        lower::QuadMaskSource::Fallback,
+        "nested divergent arm must fall back to avoid divergent QuadReadLaneAt"
+    );
+    assert!(
+        matches!(join_src, lower::QuadMaskSource::Branch { .. }),
+        "outer reconverged join must restore top-level branch mask (got {join_src:?})"
+    );
+    assert_eq!(plan_nested.emit_branches.len(), 1, "only top-level quad-uniform branch emits mask");
+
+    // 2) Divergent loop containing `ds_swizzle_b32` must fall back to `QuadMaskSource::Fallback`.
+    let loop_words: [u32; 13] = [
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0x7E02_0300, // v_mov_b32 v1, v0
+        0xBE8C_037E, // s_mov_b32 s12, exec_lo
+        0xD8D4_8000, // loop: ds_swizzle_b32 v1, v1 offset:0x8000 (word 3..4)
+        0x0101_0000,
+        0x7C08_02F0, // v_cmp_gt_f32_e32 vcc_lo, 0.5, v1 (word 5)
+        0x877E_6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo (word 6)
+        0xBF85_FFFB, // s_cbranch_execnz -5 (word 7 -> jumps back to word 3)
+        0xBEFE_030C, // s_mov_b32 exec_lo, s12 (word 8)
+        0xF800_1881, // exp mrtz, v1, off, off, off done vm (word 9..10)
+        0x0000_0001,
+        0xBF81_0000, // s_endpgm (word 11)
+        0xBF81_0000, // pad
+    ];
+    let (p_loop, plan_loop) = build_plan(&loop_words);
+    let loop_swizzle = p_loop
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, blk)| blk.insts.iter().any(|i| i.name() == "ds_swizzle_b32"))
+        .map(|(b, _)| b)
+        .expect("loop swizzle block");
+    assert_eq!(
+        plan_loop.source[loop_swizzle],
+        lower::QuadMaskSource::Fallback,
+        "divergent loop block must fall back to waveActiveBallot"
+    );
+    assert!(plan_loop.emit_branches.is_empty());
+
+    // 3) Statically-dead `Bool::TRUE` self-loop (`s_cmp_eq_i32 0, 0; s_cbranch_scc0 -1`) inside a
+    // divergent non-pure branch must NOT trigger `unsafe_cycle` fallback (matches bindless
+    // waterfall self-edges in Terrain VT sampling shaders).
+    let dead_self_loop_words: [u32; 15] = [
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0x7E02_0300, // v_mov_b32 v1, v0
+        0x7C08_00F0, // v_cmp_gt_f32_e32 vcc_lo, 0.5, v0
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        0xBF84_0006, // s_cbranch_execz +6 (skips words 5..10 -> word 11)
+        0xF800_0090, // exp null (word 5..6, non-pure so not widened by Scheme 2)
+        0x0000_0000,
+        0xBF00_8080, // s_cmp_eq_i32 0, 0 (word 7: scc = true)
+        0xBF86_FFFF, // s_cbranch_scc0 -1 (word 8: statically dead self-loop)
+        0xD8D4_8000, // ds_swizzle_b32 v1, v0 offset:0x8000 (word 9..10)
+        0x0100_0000,
+        0x887E_0C7E, // s_or_b32 exec_lo, exec_lo, s12 (word 11)
+        0xF800_1881, // exp mrtz, v1, off, off, off done vm (word 12..13)
+        0x0000_0001,
+        0xBF81_0000, // s_endpgm (word 14)
+    ];
+    let (p_dead, plan_dead) = build_plan(&dead_self_loop_words);
+    let dead_swizzle = p_dead
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, blk)| blk.insts.iter().any(|i| i.name() == "ds_swizzle_b32"))
+        .map(|(b, _)| b)
+        .expect("dead-self-loop swizzle block");
+    assert!(
+        matches!(plan_dead.source[dead_swizzle], lower::QuadMaskSource::Branch { .. }),
+        "statically-dead Bool::TRUE self-loop must NOT force Fallback (got {:?})",
+        plan_dead.source[dead_swizzle]
+    );
+    assert_eq!(plan_dead.emit_branches.len(), 1);
+}

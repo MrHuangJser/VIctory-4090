@@ -424,6 +424,12 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
+    /// SM 6.0 `QuadReadLaneAt`-based 4-bit quad-liveness mask plan for pixel
+    /// shaders with divergent `quad_read` sites (`VICTORY_QUAD_HELPER=1`).
+    quad_mask_plan: analysis::QuadMaskPlan,
+    /// Emitted `(taken_mask, not_taken_mask)` per divergent branch block in
+    /// `quad_mask_plan.emit_branches` (each is a 4-bit `i32` quad mask).
+    quad_branch_masks: HashMap<usize, (Option<V>, Option<V>)>,
     /// `(ir_block, ir_inst)` sites of `s_barrier` that actually need a global
     /// UAV fence (`UAVFenceGlobal`, bit `2`): both a UAV/global write reaches
     /// the barrier along some CFG path AND a buffer/image/global access is
@@ -688,7 +694,7 @@ pub(super) use analysis::{
     wide_fallback_skipped,
 };
 #[cfg(test)]
-pub(super) use analysis::wave64_why_reasons;
+pub(super) use analysis::{QuadMaskSource, pixel_quad_mask_plan, wave64_why_reasons};
 use analysis::{
     all_lane_blocks_of, every_thread_blocks, lane_constant_masks, lane_uniform, lds_analyze,
     lds_bounds, lds_init_hoist_on, log_wave64_why, meeting_mode, need,
@@ -1780,6 +1786,8 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
+            quad_mask_plan: analysis::QuadMaskPlan::default(),
+            quad_branch_masks: HashMap::new(),
             uav_barriers,
             src0: None,
             console_lanes,
@@ -2568,6 +2576,10 @@ impl<'a> Lower<'a> {
         self.find_coherent();
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
+        }
+        if self.s.pixel && super::quad_helper_on() {
+            self.quad_mask_plan =
+                analysis::pixel_quad_mask_plan(p, self.x.st, self.x.res, &order, &self.rpo);
         }
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
@@ -7013,6 +7025,70 @@ impl<'a> Lower<'a> {
         r.unwrap_or(x)
     }
 
+    /// Returns the active 4-bit quad-liveness mask for IR block `b`:
+    /// - `Some(None)` if all 4 quad lanes (covered + helper) execute `b` (`0b1111`),
+    /// - `Some(Some(v))` if an exact SM 6.0 `QuadReadLaneAt` 4-bit mask `v` was
+    ///   emitted at `b`'s dominating per-lane branch,
+    /// - `None` if `b` must fall back to `waveActiveBallot(true)`.
+    fn current_quad_mask(&self, b: usize) -> Option<Option<V>> {
+        match self.quad_mask_plan.source.get(b).copied()? {
+            analysis::QuadMaskSource::All => Some(None),
+            analysis::QuadMaskSource::Branch { branch, taken } => {
+                let &(mt, mf) = self.quad_branch_masks.get(&branch)?;
+                Some(Some(if taken { mt? } else { mf? }))
+            }
+            analysis::QuadMaskSource::Fallback => None,
+        }
+    }
+
+    /// Emits 4-bit SM 6.0 `QuadReadLaneAt` taken / not-taken quad-liveness masks
+    /// right before `Term::CondBr(cond, ..)` for quad-uniform top-level branches
+    /// in `quad_mask_plan.emit_branches` (`M(b) == 0b1111`, so all 4 lanes of the
+    /// quad — covered + helper — are active when `QuadReadLaneAt` executes).
+    fn emit_quad_branch_masks(&mut self, b: usize, cond: V, swapped: bool) {
+        let Some(&(need_t, need_f)) = self.quad_mask_plan.emit_branches.get(&b) else {
+            return;
+        };
+        // Only emit at quad-uniform branches (`QuadMaskSource::All`) so every
+        // `QuadReadLaneAt` executes with all 4 quad lanes active per SM 6.0 spec.
+        if self.current_quad_mask(b) != Some(None) {
+            return;
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let c_i32 = self.s.m.cast(c, Cast::ZExt, cond, i32t);
+        let mut raw_t: Option<V> = None;
+        for lane in 0..4u32 {
+            let k = self.s.m.i32(lane);
+            let bit = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[c_i32, k]);
+            let shifted = if lane == 0 {
+                bit
+            } else {
+                let sh = self.s.m.i32(lane);
+                self.s.m.bin(c, Bin::Shl, bit, sh)
+            };
+            raw_t = Some(match raw_t {
+                None => shifted,
+                Some(acc) => self.s.m.bin(c, Bin::Or, acc, shifted),
+            });
+        }
+        let m_cond_t = raw_t.expect("4 lanes");
+        let need_cond_f = if swapped { need_t } else { need_f };
+        let m_cond_f = if need_cond_f {
+            let all4 = self.s.m.i32(0b1111);
+            Some(self.s.m.bin(c, Bin::Xor, all4, m_cond_t))
+        } else {
+            None
+        };
+        let (orig_t, orig_f) = if swapped {
+            (need_t.then(|| m_cond_f.expect("computed")), need_f.then_some(m_cond_t))
+        } else {
+            (need_t.then_some(m_cond_t), need_f.then(|| m_cond_f.expect("computed")))
+        };
+        self.quad_branch_masks.insert(b, (orig_t, orig_f));
+    }
+
     /// In divergent control flow ([`quad_divergent_on`]), `r` (the quad read of `x`) where the
     /// lane it reads runs this code on the host, else this lane's own `x`. A lane of the quad that
     /// took the other way gives the host's leftover there: as a derivative's other half that was
@@ -7022,6 +7098,10 @@ impl<'a> Lower<'a> {
     /// Note: blocks inside a pixel `host_wide` branch (`all_host_lane_blocks`, e.g. widened by
     /// `VICTORY_QUAD_HELPER=1` via `structure_wide_host` + `QuadReadAcrossX`/`QuadReadAcrossY`)
     /// execute all 4 quad lanes (covered + helper) in quad-uniform lockstep and skip this guard.
+    /// For divergent blocks with a structured single-arm dominating branch chain, uses the SM 6.0
+    /// `QuadReadLaneAt` 4-bit quad mask (`current_quad_mask`) which preserves pixel helper lanes
+    /// (avoiding `waveActiveBallot(true)` which zeroes helper lanes and causes bogus `mip 0` VT
+    /// feedback floods on terrain edges).
     fn quad_read_guarded(&mut self, x: V, r: V, lanes: [u8; 4]) -> V {
         if !self.s.pixel
             || analysis::all_host_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
@@ -7030,6 +7110,27 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
+        if let Some(Some(mask)) = self.current_quad_mask(self.cur_ir) {
+            let zero = self.s.m.i32(0);
+            let ok = if lanes.iter().all(|&l| l == lanes[0]) {
+                let bit_mask = self.s.m.i32(1u32 << lanes[0]);
+                let masked = self.s.m.bin(c, Bin::And, mask, bit_mask);
+                self.s.m.cmp(c, pred::NE, masked, zero)
+            } else {
+                let host_lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                let (three, one) = (self.s.m.i32(3), self.s.m.i32(1));
+                let pattern = lanes.iter().enumerate().fold(0u32, |p, (i, &l)| p | u32::from(l) << (2 * i));
+                let pattern = self.s.m.i32(pattern);
+                let pos = self.s.m.bin(c, Bin::And, host_lane, three);
+                let sh = self.s.m.bin(c, Bin::Shl, pos, one);
+                let pick = self.s.m.bin(c, Bin::LShr, pattern, sh);
+                let pick = self.s.m.bin(c, Bin::And, pick, three);
+                let bit = self.s.m.bin(c, Bin::LShr, mask, pick);
+                let bit = self.s.m.bin(c, Bin::And, bit, one);
+                self.s.m.cmp(c, pred::NE, bit, zero)
+            };
+            return self.s.m.select(c, ok, r, x);
+        }
         let host_lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let (three, one, not3) = (self.s.m.i32(3), self.s.m.i32(1), self.s.m.i32(!3));
         let pattern = lanes.iter().enumerate().fold(0u32, |p, (i, &l)| p | u32::from(l) << (2 * i));
@@ -16129,6 +16230,7 @@ impl<'a> Lower<'a> {
                 taken,
                 not_taken,
             } => {
+                let orig_taken = taken;
                 // A negated condition branches the other way round.
                 let (cond, taken, not_taken) = match self.x.st.bools.node(when) {
                     _ if self.x.st.wide.contains(&b) => {
@@ -16185,6 +16287,7 @@ impl<'a> Lower<'a> {
                         self.enter_loop(b, to, from);
                     }
                 }
+                self.emit_quad_branch_masks(b, cond, taken != orig_taken);
                 Term::CondBr(cond, t, f)
             }
             LaneExit::End => {
