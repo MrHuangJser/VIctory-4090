@@ -1962,6 +1962,7 @@ pub(super) fn empty_noncarded_reads() -> Arc<Vec<(usize, usize, usize, bool)>> {
 
 pub(super) fn collect_noncarded_reads(
     batch: &Batch,
+    runs: &[&HostList],
     declared: &[Declared],
     picked_written: &[(Arc<Shadow>, usize, usize)],
     ops: &[CrossOp],
@@ -1983,7 +1984,8 @@ pub(super) fn collect_noncarded_reads(
         || !picked_written.is_empty()
         || !ops.is_empty()
         || !mid_ops.is_empty()
-        || !uploads.is_empty();
+        || !uploads.is_empty()
+        || !batch.gpu_write_ranges.is_empty();
     let mut span_to_out = if has_extras {
         let mut v = SPAN_TO_OUT_TLS.with_borrow_mut(std::mem::take);
         v.clear();
@@ -2040,6 +2042,20 @@ pub(super) fn collect_noncarded_reads(
         for (shadow, ranges) in declared {
             for &(from, to) in ranges {
                 add_extra(shadow, from, to, true);
+            }
+        }
+        // Include non-carded (`WC_BAR`) `Step::GpuWriteResident` writes so
+        // `stage_noncarded_conflicts` never CPU-refreshes a BAR buffer while a
+        // prior flight's shader is still writing it (carded `WC_NO_BACK` is
+        // filtered out by `add_extra`).
+        for list in runs {
+            for step in &list.deferred().copies {
+                if let Step::GpuWriteResident(shadow, at, len) = step
+                    && *len > 0
+                    && !shadow.carded()
+                {
+                    add_extra(shadow, *at, at.saturating_add(*len), true);
+                }
             }
         }
         for &(ref shadow, at, len) in picked_written {
@@ -3016,9 +3032,11 @@ pub(super) fn record_into(
                         seen_w.push(raw);
                         w_bars.push(place::borrowed_buf_barrier(
                             &op.writer.buffer,
-                            D3D12_BARRIER_SYNC_ALL_SHADING,
+                            D3D12_BARRIER_SYNC_ALL_SHADING
+                                | D3D12_BARRIER_SYNC_COPY
+                                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
                             D3D12_BARRIER_SYNC_COPY,
-                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
                             D3D12_BARRIER_ACCESS_COPY_SOURCE,
                         ));
                     }

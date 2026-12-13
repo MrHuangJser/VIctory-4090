@@ -2437,6 +2437,11 @@ fn auto_compact_selects_only_immutable_static_blases_without_title_compact_pb() 
     assert!(!should_auto_compact_blas(false, true, false, true));
     assert!(!should_auto_compact_blas(false, false, true, true));
     assert!(!should_auto_compact_blas(false, false, false, false));
+
+    // Bug 2B: rebuilding an already-live non-update BLAS at the same `console_va`
+    // must NOT re-tag `ALLOW_COMPACT` (stops stationary rebuild <-> compaction churn).
+    assert!(should_auto_compact_new_blas(false, false, false, true, false));
+    assert!(!should_auto_compact_new_blas(false, false, false, true, true));
 }
 
 #[test]

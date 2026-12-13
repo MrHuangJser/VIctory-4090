@@ -30,6 +30,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 ## Rendering and shaders
 
 - [12-13 · Terrain Virtual Texture (VT) helper-lane `quad_active_mask` fix](graphics/2026-12-13-terrain-vt-helper-lane-quad-mask.md)
+- [12-13 · `GPU_RESIDENT_MAP` ownership & initial-refresh guards, `mid_cross` copy barrier & HWRT auto-compact churn fix](graphics/2026-12-13-resident-map-cross-splice-and-hwrt-churn.md)
 - [12-13 · Shoreline mixed-waterline transparent batch binary flicker & `replay/play.rs` castable texture fix](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md)
 - [12-13 · Grass terrain VT tile blurry↔sharp flicker: bindless UAV enhanced barriers & DLSS planes](graphics/2026-12-13-terrain-vt-barrier-flicker.md)
 - [12-13 · Per-shader audit: default translation misses a missing join input](graphics/2026-12-13-shader-audit.md)

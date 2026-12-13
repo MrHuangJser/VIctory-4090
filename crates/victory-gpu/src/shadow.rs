@@ -1095,6 +1095,41 @@ pub(crate) fn gpu_resident_invalidate_range(lo: usize, hi: usize) {
     update_gpu_resident_meta(&map);
 }
 
+/// Removes only `GPU_RESIDENT_MAP` entries owned by `owner_id` (or whose weak
+/// owner has already dropped) overlapping `[lo, hi)`. Used by `Shadow::drop`
+/// so an older shadow retiring asynchronously on `victory-bury` NEVER wipes a
+/// newer live shadow's resident entries at the same VA.
+pub(crate) fn gpu_resident_invalidate_owner(owner_id: u64, lo: usize, hi: usize) {
+    if !gpu_resident_may_overlap(lo, hi) {
+        return;
+    }
+    {
+        let map = GPU_RESIDENT_MAP.read().unwrap_or_else(|e| e.into_inner());
+        let p = map.partition_point(|e| e.hi <= lo);
+        let hit = map[p..]
+            .iter()
+            .take_while(|e| e.lo < hi)
+            .any(|e| e.writer_id == owner_id || e.writer.strong_count() == 0);
+        if !hit {
+            return;
+        }
+    }
+    let mut map = GPU_RESIDENT_MAP.write().unwrap_or_else(|e| e.into_inner());
+    let before = map.len();
+    map.retain(|entry| {
+        if entry.writer.strong_count() == 0 {
+            return false;
+        }
+        if entry.writer_id == owner_id && entry.hi > lo && entry.lo < hi {
+            return false;
+        }
+        true
+    });
+    if map.len() != before {
+        update_gpu_resident_meta(&map);
+    }
+}
+
 /// Batch-invalidates all `GPU_RESIDENT_MAP` entries overlapping any sorted,
 /// non-overlapping `(lo, hi)` run yielded by `build_runs` inside bounding
 /// envelope `[bound_lo, bound_hi)`. Uses a lock-free bounds check + shared
@@ -1856,7 +1891,7 @@ impl Drop for Shadow {
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if self.written.load(Ordering::Relaxed) && has_gpu_resident() {
-            gpu_resident_invalidate_range(self.start as usize, (self.start + self.len) as usize);
+            gpu_resident_invalidate_owner(self.id, self.start as usize, (self.start + self.len) as usize);
         }
         let window = self.window;
         if self.mapped && window {
@@ -4925,11 +4960,13 @@ impl Shadow {
             if crate::watch::prof_refresh() {
                 REF_PROF[11].fetch_add(b as u64, Ordering::Relaxed);
             }
-            if b > 0 && has_gpu_resident() {
+            if b > 0 && has_gpu_resident() && runs.iter().any(|&(_, _, known)| known) {
                 gpu_resident_invalidate_runs(from, to, |out| {
                     out.reserve(runs.len());
-                    for &(r_lo, r_hi, _) in &runs {
-                        out.push((r_lo, r_hi));
+                    for &(r_lo, r_hi, known) in &runs {
+                        if known {
+                            out.push((r_lo, r_hi));
+                        }
                     }
                 });
             }
@@ -5038,11 +5075,13 @@ impl Shadow {
             if crate::watch::prof_refresh() {
                 REF_PROF[11].fetch_add(b as u64, Ordering::Relaxed);
             }
-            if b > 0 && has_gpu_resident() {
+            if b > 0 && has_gpu_resident() && runs.iter().any(|&(_, _, known)| known) {
                 gpu_resident_invalidate_runs(from, to, |out| {
                     out.reserve(runs.len());
-                    for &(r_lo, r_hi, _) in &runs {
-                        out.push((r_lo, r_hi));
+                    for &(r_lo, r_hi, known) in &runs {
+                        if known {
+                            out.push((r_lo, r_hi));
+                        }
                     }
                 });
             }

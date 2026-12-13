@@ -7606,14 +7606,20 @@ impl Host {
                     settled += settling.elapsed();
                     waited_for_flights = true;
                     behind = late && flying();
-                    if behind {
+                    if behind || crate::shadow::has_gpu_resident() {
                         cross_plan = cross::plan(&batch, runs);
                         if cross_plan.has_waits() {
                             let settling = std::time::Instant::now();
                             self.settle(&mut submitted, WHY_STALE);
                             settled += settling.elapsed();
                             behind = false;
-                            cross_plan.clear();
+                            if crate::shadow::has_gpu_resident() {
+                                cross_plan = cross::plan(&batch, runs);
+                                cross_plan.waits.clear();
+                                cross_plan.other_waits.clear();
+                            } else {
+                                cross_plan.clear();
+                            }
                         }
                     } else {
                         cross_plan.clear();
@@ -7744,7 +7750,13 @@ impl Host {
                         crate::watch::ask_once(&batch.ranges);
                         settled += settling.elapsed();
                         behind = false;
-                        cross_plan.clear();
+                        if crate::shadow::has_gpu_resident() {
+                            cross_plan = cross::plan(&batch, runs);
+                            cross_plan.waits.clear();
+                            cross_plan.other_waits.clear();
+                        } else {
+                            cross_plan.clear();
+                        }
                     }
                 } else {
                     cross_plan.clear();
@@ -8198,6 +8210,7 @@ impl Host {
         let noncarded_reads = if late {
             cross::collect_noncarded_reads(
                 &batch,
+                runs,
                 &declared,
                 &picked.written,
                 &cross_plan.ops,

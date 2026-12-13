@@ -1379,6 +1379,34 @@ fn gpu_resident_invalidate_runs_batches_multiple_holes_under_single_lock() {
 }
 
 #[test]
+fn gpu_resident_invalidate_owner_preserves_newer_shadow_at_same_va() {
+    use super::{
+        Shadow, gpu_resident_for_each_overlapping, gpu_resident_invalidate_owner, gpu_resident_invalidate_range,
+        gpu_resident_record,
+    };
+    let mut mem = vec![0u8; 4 * 4096];
+    let mut host_old = vec![0u8; 4 * 4096];
+    let mut host_new = vec![0u8; 4 * 4096];
+    let base = mem.as_mut_ptr() as usize;
+    let old_sh = Shadow::unbacked(base as u64, host_old.as_mut_ptr(), (4 * 4096) as u64, false);
+    let new_sh = Shadow::unbacked(base as u64, host_new.as_mut_ptr(), (4 * 4096) as u64, false);
+
+    // Older shadow wrote `[0..4p)`, newer shadow overwrote `[0..2p)`.
+    gpu_resident_record(&old_sh, base, base + 4 * 4096);
+    gpu_resident_record(&new_sh, base, base + 2 * 4096);
+
+    // Retiring `old_sh` must remove ONLY `old_sh`'s tail `[2p..4p)` and NEVER wipe `new_sh`'s `[0..2p)`.
+    gpu_resident_invalidate_owner(old_sh.id(), base, base + 4 * 4096);
+    let mut seen = Vec::new();
+    gpu_resident_for_each_overlapping(base, base + 4 * 4096, |w, lo, hi| {
+        seen.push((w.id(), lo - base, hi - base));
+    });
+    assert_eq!(seen, vec![(new_sh.id(), 0, 2 * 4096)]);
+
+    gpu_resident_invalidate_range(base, base + 4 * 4096);
+}
+
+#[test]
 fn gpu_resident_overwrites_and_holes_match_a_byte_oracle() {
     use super::{Shadow, gpu_resident_for_each_overlapping, gpu_resident_invalidate_range, gpu_resident_record};
 

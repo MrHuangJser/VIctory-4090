@@ -30,6 +30,7 @@
 ## 画面与着色器
 
 - [12-13 · 地形虚拟纹理（VT）边缘辅助通道 `quad_active_mask` 修复](graphics/2026-12-13-terrain-vt-helper-lane-quad-mask.md)
+- [12-13 · `GPU_RESIDENT_MAP` 归属隔离与首次刷新保护、`mid_cross` 拷贝屏障与 HWRT 静态压缩抖动消除](graphics/2026-12-13-resident-map-cross-splice-and-hwrt-churn.md)
 - [12-13 · 岸边混合水线透明道具批次二值闪烁排查与 `replay/play.rs` 可转型纹理修复](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md)
 - [12-13 · 草地地形 VT 瓦片模糊↔清晰闪烁：bindless UAV 增强屏障与 DLSS 裁面修复](graphics/2026-12-13-terrain-vt-barrier-flicker.md)
 - [12-13 · 逐着色器核查：默认翻译会漏报合流缺值](graphics/2026-12-13-shader-audit.md)

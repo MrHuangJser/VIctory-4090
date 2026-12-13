@@ -891,8 +891,12 @@ impl Batch {
                         }
                     }
                     Step::GpuWriteResident(shadow, at, len) => {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        this.pre_front_written.insert(key, 1);
+                        if let Some(span_idx) = this.spans_l1.get(key).or_else(|| this.spans_at.get(&key).copied()) {
+                            this.spans[span_idx].flags |= SPAN_GIVEN;
+                        }
                         if *len > 0 {
-                            let key = std::sync::Arc::as_ptr(shadow) as usize;
                             this.gpu_write_ranges.push((key, *at, at.saturating_add(*len)));
                         }
                     }
@@ -1194,8 +1198,12 @@ impl Batch {
                         }
                     }
                     Step::GpuWriteResident(shadow, at, len) => {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        self.pre_front_written.insert(key, 1);
+                        if let Some(span_idx) = self.spans_l1.get(key).or_else(|| self.spans_at.get(&key).copied()) {
+                            self.spans[span_idx].flags |= SPAN_GIVEN;
+                        }
                         if *len > 0 {
-                            let key = std::sync::Arc::as_ptr(shadow) as usize;
                             self.gpu_write_ranges.push((key, *at, at.saturating_add(*len)));
                         }
                     }
@@ -1305,9 +1313,18 @@ impl Batch {
                     }
                 }
                 Step::GpuWriteResident(shadow, at, len) => {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
                     if *len > 0 {
-                        let key = std::sync::Arc::as_ptr(shadow) as usize;
                         self.gpu_write_ranges.push((key, *at, at.saturating_add(*len)));
+                    }
+                    if self.pre_front_ready {
+                        self.pre_front_written.insert(key, 1);
+                        if let Some(span_idx) = self.spans_l1.get(key).or_else(|| self.spans_at.get(&key).copied()) {
+                            let span = &mut self.spans[span_idx];
+                            span.pre_from = usize::MAX;
+                            span.pre_to = 0;
+                            span.flags |= SPAN_GIVEN | SPAN_POST_REFRESH;
+                        }
                     }
                 }
                 Step::Texture(..) | Step::Placed(..) | Step::Copy(..) | Step::Run(..) => {

@@ -92,6 +92,21 @@ fn auto_compact_enabled() -> bool {
     compact_enabled() && crate::toggled!("VICTORY_HW_RT_AUTO_COMPACT")
 }
 
+/// Pure candidate selector for automatic static BLAS compaction when building a
+/// BLAS at `console_va`. Skips `ALLOW_COMPACT` when `already_live` is true (a
+/// non-update BLAS being rebuilt at an existing `console_va`, e.g. dynamic
+/// wind-swaying props) so `drain_auto_compact` never strips `ALLOW_COMPACT` and
+/// triggers endless `Staging` + `TableRing` + compaction churn on every frame.
+fn should_auto_compact_new_blas(
+    allow_update: bool,
+    is_refit: bool,
+    has_title_compact_pb: bool,
+    auto_compact_on: bool,
+    already_live: bool,
+) -> bool {
+    !already_live && should_auto_compact_blas(allow_update, is_refit, has_title_compact_pb, auto_compact_on)
+}
+
 /// Pure candidate selector for automatic static BLAS compaction.
 fn should_auto_compact_blas(
     allow_update: bool,
@@ -1797,6 +1812,23 @@ impl HwRtManager {
                 let vas = unsafe { std::slice::from_raw_parts(slot.ptr, slot.n as usize * 2) };
                 let landed = vas[vas.len() - 1] != u64::MAX;
                 if landed {
+                    let zero_host_vas = vas
+                        .chunks_exact(2)
+                        .filter(|pair| pair[0] != 0 && pair[1] == 0)
+                        .count() as u64;
+                    if zero_host_vas > 0 {
+                        STATS[19].fetch_add(zero_host_vas, Ordering::Relaxed);
+                        static ZERO_HOST_LOGGED: AtomicU64 = AtomicU64::new(0);
+                        let n = ZERO_HOST_LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n <= 4 || n.is_power_of_two() {
+                            tracing::warn!(
+                                tlas = format_args!("{:#x}", slot.tlas_va),
+                                zero_host_vas,
+                                inst_count = slot.n,
+                                "hwrt harvest: remap_pso emitted zero host_va for non-zero console BLAS VA"
+                            );
+                        }
+                    }
                     if slot.stamp {
                         named.extend(vas.chunks_exact(2).map(|pair| (pair[0], slot.recorded_ms)));
                         STATS[18].fetch_add(1, Ordering::Relaxed);
@@ -2750,7 +2782,18 @@ impl HwRtManager {
                 } else {
                     let allow_update = (cur_base_flags & ALLOW_UPDATE) != 0;
                     let has_title_compact_pb = pb.postbuild.iter().any(|&(_, kind)| kind == 0);
-                    if should_auto_compact_blas(allow_update, false, has_title_compact_pb, auto_compact_enabled()) {
+                    let already_live = self
+                        .as_map
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&pb.dest_va);
+                    if should_auto_compact_new_blas(
+                        allow_update,
+                        false,
+                        has_title_compact_pb,
+                        auto_compact_enabled(),
+                        already_live,
+                    ) {
                         cur_base_flags |= ALLOW_COMPACT;
                     }
                     let build_flags =
@@ -3603,7 +3646,10 @@ impl HwRtManager {
                 return;
             };
             let tlas_n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
-            let want_log = tlas_n <= 5 || tlas_n.is_multiple_of(600);
+            // Coprime stride (599) avoids aliasing with multi-TLAS-per-frame
+            // workloads (e.g. 5 TLASes/frame where `600 % 5 == 0` sampled only
+            // a single 1-instance TLAS forever).
+            let want_log = tlas_n <= 5 || tlas_n.is_multiple_of(599);
 
             // Resolve TableRing and 8-byte submit-time metadata scratch BEFORE
             // allocating/replacing `tlas_map` so an early return never leaves
