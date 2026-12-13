@@ -8,14 +8,14 @@
 - **调查背景**：在 `8022d4e6` 实机回测中，人物贴图与回写耗时已恢复正常（`36.7–38.7 FPS`，`BK 5.6–7.1 ms`，0 贴图闪烁），但门廊静止场景中盆栽棕榈叶投影出现 1–3 帧二值消失（`25` 次翻转 / `4.32 s`，`87.6%` 显示），同时日志显示静止镜头下存在持续 HWRT 重建↔压缩抖动（`blas_builds +~30/s`、`compacted +~10/s`、`tbl_ups +~12/s`）以及 `tlas_n % 600` 采样混叠盲区。代码审计同时定位出 `VICTORY_WC_NO_BACK` / `GPU_RESIDENT_MAP` / `VICTORY_CROSS_SPLICE` 与 `hwrt.rs` 中的 6 项零性能回归正确性缺陷。
 - **修复内容（6 项零 FPS 损失缺陷）**：
   1. **Bug 1B（`Shadow::drop` 跨所有权误删 `GPU_RESIDENT_MAP`）**：新增 `gpu_resident_invalidate_owner(owner_id, lo, hi)`，由 `Shadow::drop` 按 `self.id` 仅清理自身或已释放弱引用的区间，防止后台 `victory-bury` 异步回收旧 shadow 时误删同虚拟地址上新活跃 shadow 的驻留条目。
-  2. **Bug 1D（`mid_cross` 缺少 `COPY`/`CLEAR_UAV` 屏障）**：在 `cross::record_into` 的 `op.writer` Enhanced Barrier 中补充 `D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW` 与 `D3D12_BARRIER_ACCESS_COPY_DEST`，保证同提交内的 `CopyBufferRegion` 与 `ClearUAV` 写入在跨 shadow 拷贝前严格可见。
+  2. **Bug 1D（`mid_cross` 缺少 `COPY`/`CLEAR_UAV` 屏障）**：在 `cross::record_into` 的 `op.writer` Enhanced Barrier 中使用合法的 `D3D12_BARRIER_SYNC_ALL` + `D3D12_BARRIER_ACCESS_COMMON`（零售 `D3D12Core.dll` 禁止 `D3D12_BUFFER_BARRIER` 组合双写访问位或将 `SYNC_CLEAR_UNORDERED_ACCESS_VIEW` 与 `ACCESS_COMMON` 搭配），保证同提交内的着色器、`CopyBufferRegion` 与 `ClearUAV` 写入在跨 shadow 拷贝前严格可见。
   3. **Bug 1A（`taken == 0` 首次刷新误删活跃 `WC_NO_BACK` 条目）**：在 `Shadow::copy_stale` 与 `Shadow::copy_stale_lockfree` 中，仅对 `known == true`（确实发生过 CPU 写入的脏页，而非 `taken == 0` 首次建图填充）调用 `gpu_resident_invalidate_runs`，避免新/复用别名视图首次刷新误杀活跃 GPU 驻留输出。
   4. **Bug 1C & 1E（`Step::GpuWriteResident` 可见性与 `settle` 后保留驻留拷贝）**：
      - `host/refresh.rs` 将 `Step::GpuWriteResident` 同步纳入 `pre_front_written` 与 `SPAN_GIVEN`。
      - `host/cross.rs` `collect_noncarded_reads` 纳入非 carded（`WC_BAR`）的 `Step::GpuWriteResident` 范围（继续排除 carded `WC_NO_BACK`，不引入 CPU 回读）。
      - `host.rs` 在 `settle` 后 `behind == false` 且 `has_gpu_resident()` 为真时，保留/重算 `GPU_RESIDENT_MAP` 的 `cross_plan`（仅清 `waits`/`other_waits`），不再用 `cross_plan.clear()` 丢弃驻留转发。
-  5. **Bug 2A（HWRT 5-TLAS 采样混叠与 `zero_host_va` 盲区）**：`hwrt.rs` 将日志步长从 `600`（`600 % 5 == 0`）改为互质 `599` 以覆盖全部 5 个 TLAS（含 4,389 实例世界 TLAS）；并在 `harvest` 中统计 `pair[0] != 0 && pair[1] == 0`（`remap_pso` 输出零主机 VA）计入 `STATS[19]` 并限频告警。
-  6. **Bug 2B（静止镜头非更新 BLAS 重建↔自动压缩无限抖动）**：新增 `should_auto_compact_new_blas(..., already_live)`，当 `pb.dest_va` 已存在于 `as_map`（说明该 `!allow_update` BLAS 为动态重建对象而非一次性静态网格）时不再附加 `ALLOW_COMPACT`，消除压缩清标志后导致的无限 `Staging` 分配、`TableRing` 上传与反复压缩抖动。
+  5. **Bug 2A（HWRT 5-TLAS 采样混叠、`zero_host_va` 与静默 0 三角形回退盲区）**：`hwrt.rs` 将日志步长从 `600`（`600 % 5 == 0`）改为互质 `599` 以覆盖全部 5 个 TLAS（含 4,389 实例世界 TLAS）；在 `harvest` 中统计 `pair[0] != 0 && pair[1] == 0` 计入 `STATS[19]` 并限频告警；为 `inactive_triangle_geom` 增加限频告警 `note_inactive_geom`。
+  6. **Bug 2B（静止镜头非更新 BLAS 重建↔自动压缩无限抖动与 `drain_auto_compact` 租约保护）**：新增 `should_auto_compact_new_blas(..., already_live)`，当 `pb.dest_va` 已存在于 `as_map` 时不再附加 `ALLOW_COMPACT`；同时在 `drain_auto_compact` 中获取 `AsLease::try_acquire_exclusive` 并复查 `compact_seq`，防止 `CopyRTAS(COMPACT)` 与原地重建竞态。
 
 ## 改动清单
 

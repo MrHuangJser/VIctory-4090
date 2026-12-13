@@ -3030,13 +3030,16 @@ pub(super) fn record_into(
                             break;
                         }
                         seen_w.push(raw);
+                        // `D3D12_BUFFER_BARRIER` forbids combining multiple write
+                        // access bits (`UNORDERED_ACCESS | COPY_DEST`) and rejects
+                        // `SYNC_CLEAR_UNORDERED_ACCESS_VIEW` with `ACCESS_COMMON`;
+                        // `SYNC_ALL` + `ACCESS_COMMON` covers shading, copy, and
+                        // ClearUAV writes cleanly on retail `D3D12Core.dll`.
                         w_bars.push(place::borrowed_buf_barrier(
                             &op.writer.buffer,
-                            D3D12_BARRIER_SYNC_ALL_SHADING
-                                | D3D12_BARRIER_SYNC_COPY
-                                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                            D3D12_BARRIER_SYNC_ALL,
                             D3D12_BARRIER_SYNC_COPY,
-                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                            D3D12_BARRIER_ACCESS_COMMON,
                             D3D12_BARRIER_ACCESS_COPY_SOURCE,
                         ));
                     }

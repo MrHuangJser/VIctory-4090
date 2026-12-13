@@ -92,6 +92,22 @@ fn auto_compact_enabled() -> bool {
     compact_enabled() && crate::toggled!("VICTORY_HW_RT_AUTO_COMPACT")
 }
 
+/// Rate-limited warning when a BLAS geometry falls back to a 0-triangle
+/// `inactive_triangle_geom` due to a missing shadow or misaligned VB/IB.
+fn note_inactive_geom(reason: &'static str, dest_va: u64, buf_va: u64) {
+    static INACTIVE_GEOMS: AtomicU64 = AtomicU64::new(0);
+    let n = INACTIVE_GEOMS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            reason,
+            count = n,
+            dest = format_args!("{dest_va:#x}"),
+            buf = format_args!("{buf_va:#x}"),
+            "hwrt: emitting 0-triangle inactive_triangle_geom fallback"
+        );
+    }
+}
+
 /// Pure candidate selector for automatic static BLAS compaction when building a
 /// BLAS at `console_va`. Skips `ALLOW_COMPACT` when `already_live` is true (a
 /// non-update BLAS being rebuilt at an existing `console_va`, e.g. dynamic
@@ -3240,6 +3256,7 @@ impl HwRtManager {
                                     .saturating_add(fmt_sz.max(vstride))
                                     .max(16);
                                 let Some(sh) = crate::shadow::find(vertex_buffer, vbytes) else {
+                                    note_inactive_geom("vb_no_shadow", b.dest_va, vertex_buffer);
                                     host_geoms.push(Self::inactive_triangle_geom(gflags));
                                     continue;
                                 };
@@ -3251,6 +3268,7 @@ impl HwRtManager {
                                     || !host_vb.is_multiple_of(valign)
                                     || !vstride.is_multiple_of(valign)
                                 {
+                                    note_inactive_geom("vb_unaligned", b.dest_va, vertex_buffer);
                                     host_geoms.push(Self::inactive_triangle_geom(gflags));
                                     continue;
                                 }
@@ -3344,6 +3362,7 @@ impl HwRtManager {
                                     let isize = if ifmt == DXGI_FORMAT_R16_UINT { 2u64 } else { 4u64 };
                                     let ibytes = u64::from(icount).saturating_mul(isize).max(4);
                                     let Some(sh) = crate::shadow::find(index_buffer, ibytes) else {
+                                        note_inactive_geom("ib_no_shadow", b.dest_va, index_buffer);
                                         host_geoms.push(Self::inactive_triangle_geom(gflags));
                                         continue;
                                     };
@@ -3352,6 +3371,7 @@ impl HwRtManager {
                                     track_input(&mut input_bufs, &mut inputs_overflowed, &sh.buffer);
                                     let host_ib = sh.gpu(index_buffer);
                                     if host_ib == 0 || !host_ib.is_multiple_of(isize) {
+                                        note_inactive_geom("ib_unaligned", b.dest_va, index_buffer);
                                         host_geoms.push(Self::inactive_triangle_geom(gflags));
                                         continue;
                                     }
@@ -4528,6 +4548,12 @@ impl HwRtManager {
         let mut new_bufs: Vec<ID3D12Resource> = Vec::with_capacity(ready.len());
         let mut saved_bytes = 0u64;
         for (console_va, existing, target_size, do_compact) in ready {
+            let Some(_lease) = AsLease::try_acquire_exclusive(&existing) else {
+                continue;
+            };
+            if do_compact && existing.compact_seq.load(Ordering::Acquire) == 0 {
+                continue;
+            }
             let still_current = self
                 .as_map
                 .read()
