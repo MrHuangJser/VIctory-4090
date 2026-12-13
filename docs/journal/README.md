@@ -6,6 +6,8 @@
 
 ## 从这里继续
 
+- [释放保留区与复用写合并内存](memory/2026-12-13-wc-release.md)。后续核对流送开销和读回。
+
 - **逐着色器核查**：[合流缺值反例与离线三组对照](graphics/2026-12-13-shader-audit.md)。下一步记录实际采用的回退路径。
 - **地形 VT 辅助通道塌陷**：[2026-12-13 `quad_active_mask` 修复](graphics/2026-12-13-terrain-vt-helper-lane-quad-mask.md)（12/12 地形 VT 块 `0` `waveActiveBallot`，远景伪造 `mip 0` `63 -> 0`，全速无损双轮热缓存零塌陷、净提速）。
 - **岸边混合水线道具闪烁**：[2026-12-13 岸边混合水线透明批次二值闪烁排查与 `replay/play.rs` 可转型纹理修复](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md)（实锤为原生 CPU 工作线程混合水线分桶竞态，非 `victory` 缺陷；已修复离线回放 `CreateCommittedResource3`）。
@@ -40,6 +42,8 @@
 - [J113 · 车灯条纹：C1 撤回与 C2 证据](graphics/2026-12-12-headlights.md)
 
 ## 内存与显存
+
+- 2026-12-13 · [释放保留区与复用写合并内存](memory/2026-12-13-wc-release.md)
 
 - [J063–J067 · 长时间内存增长、分级控制与撤回](memory/2026-12-07-commit.md)
 - [J074–J078 · 32 GiB 水位、CPU 和着色器开销](memory/2026-12-09-watermarks.md)
