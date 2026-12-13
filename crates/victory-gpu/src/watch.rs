@@ -8563,16 +8563,19 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let bytes = limit.saturating_sub(at);
     if bytes != 0 {
         crate::host::note_title_memory_remapped(at, bytes);
-    }
-    crate::shadow::write_combined_freed(at, bytes);
-    crate::shadow::gpu_readonly_freed(at, bytes);
-    if bytes != 0 && crate::inplace::holds_any() {
-        crate::inplace::title_memory_freeing(at, bytes);
+        crate::shadow::write_combined_freed(at, bytes);
+        crate::shadow::gpu_readonly_freed(at, bytes);
+        crate::shadow::gpu_resident_invalidate_range(at, limit);
+        if crate::inplace::holds_any() {
+            crate::inplace::title_memory_freeing(at, bytes);
+        }
     }
     placeholders_freed(at, len);
     UNMAP_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     crate::hwrt::invalidate_readable_cache();
-    crate::hwrt::title_memory_freed(at, len);
+    if bytes != 0 {
+        crate::hwrt::title_memory_freed(at, bytes);
+    }
     if bytes == 0 {
         return;
     }
@@ -8613,9 +8616,10 @@ pub fn title_memory_freed(at: usize, len: usize) {
         }
         cur = to;
     }
-    // Never take the protection gate while holding a shard lock. A
-    // release also needs the exclusive gate to catch racing publishers.
-    if must_open || len == 0 {
+    // Never take the protection gate while holding a shard lock. Publishers
+    // already in Pass 1 (`VirtualProtect`) are recorded in `pending_protect`
+    // and caught by `must_open`; unguarded releases skip `GUARD_VP_GATE.write()`.
+    if must_open {
         open_range(at, end * BLOCK, false);
     }
 }

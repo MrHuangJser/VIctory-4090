@@ -88,3 +88,37 @@ fn release_drops_write_combined_suballocations_even_when_the_base_is_cacheable()
     assert_ne!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0);
     assert!(!stale);
 }
+
+#[test]
+fn wc_bar_shadow_never_enters_cpu_readback_after_write_combined_release() {
+    let base = 0x7e00_4000_0000usize;
+    let len = 2 << 20;
+    title_memory_write_combined(base, len);
+    let bar = super::Shadow::unbacked_wc_bar(base as u64, std::ptr::null_mut(), len as u64);
+    assert!(bar.write_combined());
+    assert!(bar.leaves_gpu_writes_on_card());
+
+    // Releasing WC coverage flips `write_combined()` to false, but a BAR-mapped
+    // shadow (`mapped && !window`) must still keep writes on the card and refuse
+    // CPU-side readback (`writing` / `copy_back_with`) over uncached PCIe BAR.
+    write_combined_freed(base, len);
+    assert!(!bar.write_combined());
+    assert!(
+        bar.leaves_gpu_writes_on_card(),
+        "VICTORY_WC_BAR shadow must never fall through to CPU-BAR defer_gpu_write"
+    );
+    bar.writing(base, 4096);
+    assert!(!bar.has_pending.load(std::sync::atomic::Ordering::Acquire));
+    assert!(bar.pending.lock().unwrap().is_empty());
+    assert_eq!(bar.copy_back_with(base, 4096, None), 0);
+
+    // By contrast, a regular two-sided carded shadow resumes readback once WC is freed.
+    let card_base = 0x7e00_5000_0000usize;
+    let card_len = 16 << 20;
+    title_memory_write_combined(card_base, card_len);
+    let carded = super::Shadow::unbacked(card_base as u64, std::ptr::null_mut(), card_len as u64, true);
+    assert!(carded.write_combined());
+    write_combined_freed(card_base, card_len);
+    assert!(!carded.write_combined());
+    assert!(!carded.leaves_gpu_writes_on_card());
+}

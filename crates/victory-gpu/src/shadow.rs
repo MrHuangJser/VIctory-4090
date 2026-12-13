@@ -294,6 +294,9 @@ pub(crate) struct Shadow {
     /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
     /// the generation in the high bits and the answer in bit zero. Zero is unknown.
     wc: AtomicU64,
+    /// Set once if a retained `VICTORY_WC_BAR` shadow outlives its write-combined
+    /// registration, so the warning is logged at most once per shadow.
+    wc_bar_warned: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
     /// A single-view copy of off-element bytes created by [`exact`].
@@ -2874,6 +2877,7 @@ impl Shadow {
             window: false,
             changes_only: Default::default(),
             wc: AtomicU64::new(0),
+            wc_bar_warned: Default::default(),
             mapped: false,
             exact: false,
             slab: None,
@@ -2926,9 +2930,7 @@ impl Shadow {
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
         let len = len.min(self.left(address));
-        if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window)
-            && self.write_combined()
-        {
+        if self.leaves_gpu_writes_on_card() {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len, Ordering::Relaxed);
             list.defer_gpu_write_resident(self, address as usize, len as usize);
@@ -2955,9 +2957,7 @@ impl Shadow {
         if len == 0 {
             return;
         }
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
-            && self.write_combined()
-        {
+        if self.leaves_gpu_writes_on_card() {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len, Ordering::Relaxed);
             list.defer_gpu_write_resident(self, address as usize, len as usize);
@@ -3020,6 +3020,37 @@ impl Shadow {
         emit_range(address, address + len);
     }
 
+    /// Whether this shadow is a `VICTORY_WC_BAR` (`D3D12_HEAP_TYPE_GPU_UPLOAD`)
+    /// buffer mapped directly over PCIe BAR: `self.data` points to uncached WC
+    /// VRAM, so CPU-side readback (`defer_gpu_write`, [`Shadow::writing`],
+    /// [`Shadow::copy_back_with`]) is never permitted even if its title VA
+    /// range is later released or remapped.
+    #[inline]
+    fn is_wc_bar(&self) -> bool {
+        self.mapped && !self.window
+    }
+
+    /// Whether shader/GPU writes to this shadow stay on the card instead of
+    /// entering CPU-side readback (`defer_gpu_write`).
+    fn leaves_gpu_writes_on_card(&self) -> bool {
+        if self.is_wc_bar() {
+            if !self.wc_bar_warned.load(Ordering::Relaxed)
+                && !self.write_combined()
+                && !self.wc_bar_warned.swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    start = format_args!("{:#x}", self.start),
+                    len = format_args!("{:#x}", self.len),
+                    "retained VICTORY_WC_BAR shadow outlived write-combined registration; keeping shader writes on card to avoid CPU reads over PCIe BAR"
+                );
+            }
+            return true;
+        }
+        self.card.is_some()
+            && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
+            && self.write_combined()
+    }
+
     /// Cache only for this mapping generation. A streaming decommit or
     /// re-registration can change the answer while this copy is retained.
     fn write_combined(&self) -> bool {
@@ -3051,7 +3082,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.is_wc_bar() {
             return;
         }
         let range = (address, address + len);
@@ -3158,7 +3189,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() {
+        if self.place.is_some() || self.is_wc_bar() {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -6458,6 +6489,18 @@ impl Shadow {
                 arena: Arena::No,
             });
         }
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// A `VICTORY_WC_BAR`-shaped test shadow (`mapped == true`, `window == false`,
+    /// `card == None`) with no backing D3D12 resource. Never let go.
+    pub(crate) fn unbacked_wc_bar(start: u64, data: *mut u8, len: u64) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none(), data, 0, start, len);
+        shadow.mapped = true;
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow

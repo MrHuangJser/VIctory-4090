@@ -3987,11 +3987,56 @@ fn decommit_clears_diff_flags_only_for_whole_blocks() {
     let first = p / BLOCK;
     note_shadow_diff_guarded(p, p + 3 * BLOCK, true);
     note_shadow_diff_guarded(p, p + 3 * BLOCK, false);
-    title_memory_freed(p + PAGE, 3 * BLOCK - 2 * PAGE);
+    // Start 4 KiB into block 0 and stop 4 KiB before the end of block 2:
+    // only block 1 is fully covered; blocks 0 and 2 are partially covered and
+    // must keep their diff flags intact.
+    title_memory_freed(p + KERNEL_PAGE, 3 * BLOCK - 2 * KERNEL_PAGE);
     let flags = |block| (DIFF_ELIGIBLE_BLOCKS.has(block), NON_DIFF_BLOCKS.has(block));
     let observed = [flags(first), flags(first + 1), flags(first + 2)];
     clear_diff_blocks(first, first + 3);
     // SAFETY: release the reservation at its original base.
     assert_ne!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0);
     assert_eq!(observed, [(true, true), (false, false), (true, true)]);
+}
+
+#[test]
+fn zero_length_release_invalidates_interior_gpu_resident_map_entries() {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+    let _one = one_view_test();
+    // SAFETY: private reservations used solely as distinct VA ranges in this test.
+    let ptr = unsafe { VirtualAlloc(std::ptr::null(), 4 * BLOCK, MEM_RESERVE, PAGE_NOACCESS) };
+    let other_ptr = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!ptr.is_null() && !other_ptr.is_null());
+    let base = ptr as usize;
+    let other = other_ptr as usize;
+    let inner_lo = base + 2 * BLOCK;
+    let inner_hi = base + 3 * BLOCK;
+
+    let writer_a = crate::shadow::Shadow::unbacked(base as u64, std::ptr::null_mut(), (4 * BLOCK) as u64, true);
+    let writer_b = crate::shadow::Shadow::unbacked(other as u64, std::ptr::null_mut(), (2 * BLOCK) as u64, true);
+    crate::shadow::gpu_resident_record(&writer_a, inner_lo, inner_hi);
+    crate::shadow::gpu_resident_record(&writer_b, other, other + BLOCK);
+
+    let count_overlaps = |lo: usize, hi: usize| -> usize {
+        let mut hits = 0usize;
+        crate::shadow::gpu_resident_for_each_overlapping(lo, hi, |_, _, _| hits += 1);
+        hits
+    };
+    assert_eq!(count_overlaps(inner_lo, inner_hi), 1);
+    assert_eq!(count_overlaps(other, other + BLOCK), 1);
+
+    // Whole-reservation release at `base` with `len == 0` must invalidate the
+    // interior `GPU_RESIDENT_MAP` entry without disturbing `other`.
+    title_memory_freed(base, 0);
+    let stale_inner = count_overlaps(inner_lo, inner_hi);
+    let live_other = count_overlaps(other, other + BLOCK);
+
+    title_memory_freed(other, 0);
+    crate::shadow::gpu_resident_invalidate_range(inner_lo, inner_hi);
+    crate::shadow::gpu_resident_invalidate_range(other, other + BLOCK);
+    // SAFETY: release both reservations at their original allocation bases.
+    assert_ne!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0);
+    assert_ne!(unsafe { VirtualFree(other_ptr, 0, MEM_RELEASE) }, 0);
+    assert_eq!(stale_inner, 0, "interior GPU_RESIDENT_MAP entry must be invalidated on MEM_RELEASE");
+    assert_eq!(live_other, 1, "unrelated reservation's GPU_RESIDENT_MAP entry must remain intact");
 }
