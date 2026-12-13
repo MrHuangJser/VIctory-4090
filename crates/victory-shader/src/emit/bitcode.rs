@@ -889,6 +889,30 @@ impl Module {
         })
     }
 
+    /// True if any reachable block contains a floating-point `fcmp` (`pred::FALSE..=pred::TRUE`).
+    #[cfg(test)]
+    pub(super) fn has_float_cmp(&self) -> bool {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut stack = vec![0usize];
+        if !self.blocks.is_empty() {
+            seen[0] = true;
+        }
+        while let Some(b) = stack.pop() {
+            for &s in successors(self.blocks[b].term).iter() {
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        self.blocks.iter().enumerate().any(|(b, blk)| {
+            seen[b]
+                && blk.body.iter().any(|&id| {
+                    matches!(self.insts[id as usize].op, Op::Cmp(p, ..) if p <= pred::TRUE)
+                })
+        })
+    }
+
     /// Evaluate the integer address arithmetic of a synthetic test shader with known user data.
     #[cfg(test)]
     pub(super) fn address_value(&self, v: V, user: &[u32]) -> Option<u32> {

@@ -975,3 +975,741 @@ fn lifted_title_laser_shadow_executes_on_rt_cores() {
         assert_eq!(lane3_bits, 0x7f7f_ffff, "lane 3 inactive must store FLT_MAX");
     }
 }
+
+/// Builds a compute shader exercising [`emit_sanitize_ray_desc`] on one 8-dword
+/// case per thread group (`SV_GroupID.x`) from root CBV `b0, space1` and writing
+/// `[valid, safe_mask, safe_tmin, safe_tmax, safe_ox, safe_oy, safe_oz, safe_dz]`
+/// to root UAV `u0, space1`.
+///
+/// When `via_float_cbuf` is `true`, `tmin` and `tmax` are loaded via
+/// `cbufferLoadLegacy.f32` and bitcast `f32 -> i32` so `opt.rs`'s `f32_abs_of` /
+/// `fprops` folding is exercised directly under `VICTORY_FAST_FLOAT`.
+fn build_sanitize_ray_desc_uav_shader(
+    use_dynamic_tmin: bool,
+    via_float_cbuf: bool,
+) -> (crate::emit::HostShader, bool, bool) {
+    use crate::emit::HostShader;
+    use crate::emit::bitcode::Attr;
+    use crate::emit::shader::Shader;
+
+    let mut s = Shader::new(false);
+    s.threads = Some([1, 1, 1]);
+    let b = s.entry;
+    let (i32t, f32t, void) = (s.t.i32, s.t.f32, s.t.void);
+    let (zero, one) = (s.m.i32(0), s.m.i32(1));
+    let mask_in = s.m.i32(0xA5);
+
+    let h_cbv = s.root_cbv_handle(0);
+    let h_uav = s.root_uav_handle(0);
+    let gid = s.op(b, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+    let row0_idx = s.m.bin(b, Bin::Shl, gid, one);
+    let row1_idx = s.m.bin(b, Bin::Or, row0_idx, one);
+
+    let (tmin_raw_i32, tmax_raw_i32, ox_i32, oy_i32) = if via_float_cbuf {
+        let cbuf_f32 = s
+            .m
+            .named_struct("dx.types.CBufRet.f32", vec![f32t, f32t, f32t, f32t]);
+        let row0_f = s.op(
+            b,
+            "cbufferLoadLegacy.f32",
+            Attr::ReadOnly,
+            cbuf_f32,
+            59,
+            &[h_cbv, row0_idx],
+        );
+        let e0 = s.m.extract(b, row0_f, 0);
+        let e1 = s.m.extract(b, row0_f, 1);
+        let e2 = s.m.extract(b, row0_f, 2);
+        let e3 = s.m.extract(b, row0_f, 3);
+        (
+            s.m.cast(b, Cast::Bitcast, e0, i32t),
+            s.m.cast(b, Cast::Bitcast, e1, i32t),
+            s.m.cast(b, Cast::Bitcast, e2, i32t),
+            s.m.cast(b, Cast::Bitcast, e3, i32t),
+        )
+    } else {
+        let row0 = s.op(
+            b,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            s.t.cbuf_ret,
+            59,
+            &[h_cbv, row0_idx],
+        );
+        (
+            s.m.extract(b, row0, 0),
+            s.m.extract(b, row0, 1),
+            s.m.extract(b, row0, 2),
+            s.m.extract(b, row0, 3),
+        )
+    };
+    let row1 = s.op(
+        b,
+        "cbufferLoadLegacy.i32",
+        Attr::ReadOnly,
+        s.t.cbuf_ret,
+        59,
+        &[h_cbv, row1_idx],
+    );
+    let oz_i32 = s.m.extract(b, row1, 0);
+    let dx_i32 = s.m.extract(b, row1, 1);
+    let dy_i32 = s.m.extract(b, row1, 2);
+    let dz_i32 = s.m.extract(b, row1, 3);
+
+    let origin_i32 = [ox_i32, oy_i32, oz_i32];
+    let dir_i32 = [dx_i32, dy_i32, dz_i32];
+    let origin = origin_i32.map(|v| s.m.cast(b, Cast::Bitcast, v, f32t));
+    let dir = dir_i32.map(|v| s.m.cast(b, Cast::Bitcast, v, f32t));
+    let tmin_opt = use_dynamic_tmin.then_some(tmin_raw_i32);
+
+    let (valid, safe_mask, safe_origin, safe_tmin, safe_dir, safe_tmax) = emit_sanitize_ray_desc(
+        &mut s.m,
+        f32t,
+        b,
+        mask_in,
+        (origin_i32, origin),
+        (dir_i32, dir),
+        tmin_opt,
+        tmax_raw_i32,
+    );
+
+    let valid_i32 = s.m.select(b, valid, one, zero);
+    let safe_tmin_i32 = s.m.cast(b, Cast::Bitcast, safe_tmin, i32t);
+    let safe_tmax_i32 = s.m.cast(b, Cast::Bitcast, safe_tmax, i32t);
+    let safe_ox_i32 = s.m.cast(b, Cast::Bitcast, safe_origin[0], i32t);
+    let safe_oy_i32 = s.m.cast(b, Cast::Bitcast, safe_origin[1], i32t);
+    let safe_oz_i32 = s.m.cast(b, Cast::Bitcast, safe_origin[2], i32t);
+    let safe_dz_i32 = s.m.cast(b, Cast::Bitcast, safe_dir[2], i32t);
+
+    let k5 = s.m.i32(5);
+    let k16 = s.m.i32(16);
+    let byte_off0 = s.m.bin(b, Bin::Shl, gid, k5);
+    let byte_off1 = s.m.bin(b, Bin::Add, byte_off0, k16);
+    let undef = s.m.undef(i32t);
+    let mask4 = s.m.i8(0xF);
+    let align4 = s.m.i32(4);
+
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[
+            h_uav,
+            byte_off0,
+            undef,
+            valid_i32,
+            safe_mask,
+            safe_tmin_i32,
+            safe_tmax_i32,
+            mask4,
+            align4,
+        ],
+    );
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[
+            h_uav,
+            byte_off1,
+            undef,
+            safe_ox_i32,
+            safe_oy_i32,
+            safe_oz_i32,
+            safe_dz_i32,
+            mask4,
+            align4,
+        ],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let has_fcmp = s.m.has_float_cmp();
+    let has_fmax = s.m.call_args("dx.op.binary.f32").next().is_some();
+    let dxil = s.finish();
+    let host = HostShader {
+        stage: HwStage::Cs,
+        dxil,
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: vec![0],
+        root_srvs: Vec::new(),
+        root_uavs: vec![0],
+        root_indexed_views: Vec::new(),
+        tlas_srvs: Vec::new(),
+    };
+    (host, has_fcmp, has_fmax)
+}
+
+#[test]
+fn sanitize_ray_desc_emits_zero_fcmp_zero_fmax_and_validates_for_both_tmin_paths() {
+    use crate::emit::bitcode::Attr;
+    use crate::emit::shader::Shader;
+
+    #[cfg(windows)]
+    let mut validator = {
+        let explicit = crate::emit::validator::Validator::default_path();
+        if explicit.is_some() || std::env::var_os("VICTORY_DXIL").is_some() {
+            Some(
+                crate::emit::validator::Validator::load(explicit.as_deref())
+                    .expect("Windows SDK / VICTORY_DXIL dxil.dll validator must load"),
+            )
+        } else {
+            crate::emit::validator::Validator::load(None).ok()
+        }
+    };
+
+    for use_dynamic_tmin in [false, true] {
+        let (mut uav_shader, has_fcmp, has_fmax) =
+            build_sanitize_ray_desc_uav_shader(use_dynamic_tmin, false);
+        assert!(
+            !has_fcmp,
+            "use_dynamic_tmin={use_dynamic_tmin}: sanitize_ray_desc must emit 0 fcmp instructions"
+        );
+        assert!(
+            !has_fmax,
+            "use_dynamic_tmin={use_dynamic_tmin}: sanitize_ray_desc must emit 0 binary.f32 (FMax)"
+        );
+        #[cfg(windows)]
+        if let Some(val) = validator.as_mut() {
+            val.validate(&mut uav_shader.dxil).unwrap_or_else(|e| {
+                panic!(
+                    "dxil.dll rejected sanitize_ray_desc UAV shader (dyn_tmin={use_dynamic_tmin}): {e}"
+                )
+            });
+        }
+
+        // Also test direct wiring into `allocate_ray_query` + `ray_query_trace_inline`
+        // for both `can_skip_invalid = true` (`CondBr` skip) and `false` (dummy-ray fallback).
+        for skip_invalid in [false, true] {
+            let mut s = Shader::new(false);
+            s.threads = Some([1, 1, 1]);
+            s.user_data = 8;
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (zero, one) = (s.m.i32(0), s.m.i32(1));
+            let f0 = s.m.f32(0.0f32.to_bits());
+            let h_ud = s.user_data_handle();
+            let tlas = s.root_tlas_handle(SLOT_TLAS_BASE);
+            let rq = s.allocate_ray_query(b, ray_flag::SKIP_PROCEDURAL_PRIMITIVES);
+
+            let row0 = s.op(
+                b,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                s.t.cbuf_ret,
+                59,
+                &[h_ud, zero],
+            );
+            let row1 = s.op(
+                b,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                s.t.cbuf_ret,
+                59,
+                &[h_ud, one],
+            );
+            let tmin_i32 = s.m.extract(b, row0, 0);
+            let tmax_i32 = s.m.extract(b, row0, 1);
+            let raw_tmin_f32 = s.m.cast(b, Cast::Bitcast, tmin_i32, f32t);
+            let raw_tmax_f32 = s.m.cast(b, Cast::Bitcast, tmax_i32, f32t);
+            let origin_i32 = [
+                s.m.extract(b, row0, 2),
+                s.m.extract(b, row0, 3),
+                s.m.extract(b, row1, 0),
+            ];
+            let dir_i32 = [
+                s.m.extract(b, row1, 1),
+                s.m.extract(b, row1, 2),
+                s.m.extract(b, row1, 3),
+            ];
+            let origin = origin_i32.map(|v| s.m.cast(b, Cast::Bitcast, v, f32t));
+            let dir = dir_i32.map(|v| s.m.cast(b, Cast::Bitcast, v, f32t));
+
+            let (ray_valid, safe_mask, safe_origin, safe_tmin, safe_dir, safe_tmax) =
+                emit_sanitize_ray_desc(
+                    &mut s.m,
+                    f32t,
+                    b,
+                    one,
+                    (origin_i32, origin),
+                    (dir_i32, dir),
+                    use_dynamic_tmin.then_some(tmin_i32),
+                    tmax_i32,
+                );
+
+            let (trace_blk, exit_blk) = if skip_invalid {
+                let tb = s.m.new_block();
+                let eb = s.m.new_block();
+                s.m.terminate(b, Term::CondBr(ray_valid, tb, eb));
+                (tb, eb)
+            } else {
+                let eb = s.m.new_block();
+                (b, eb)
+            };
+            s.ray_query_trace_inline(
+                trace_blk,
+                rq,
+                tlas,
+                zero,
+                safe_mask,
+                safe_origin,
+                safe_tmin,
+                safe_dir,
+                safe_tmax,
+            );
+            let proceed_blk = s.m.new_block();
+            s.m.terminate(trace_blk, Term::Br(proceed_blk));
+            let more = s.ray_query_proceed(proceed_blk, rq);
+            s.m.terminate(proceed_blk, Term::CondBr(more, proceed_blk, exit_blk));
+            s.m.terminate(exit_blk, Term::Ret);
+
+            assert!(!s.m.has_float_cmp(), "TraceRayInline IR must have 0 fcmp");
+            assert!(
+                s.m.call_args("dx.op.binary.f32").next().is_none(),
+                "TraceRayInline IR must have 0 binary.f32 (FMax)"
+            );
+            {
+                let trace_calls: Vec<&[V]> =
+                    s.m.call_args("dx.op.rayQuery_TraceRayInline").collect();
+                assert_eq!(trace_calls.len(), 1);
+                let args = trace_calls[0];
+                // [0]=op(179), [1]=rq, [2]=tlas, [3]=flags, [4]=mask, [5..8]=origin, [8]=tmin, [9..12]=dir, [12]=tmax
+                assert_eq!(args.len(), 13);
+                assert_eq!(args[4], safe_mask);
+                assert_eq!(args[8], safe_tmin);
+                assert_eq!(args[12], safe_tmax);
+                assert_ne!(
+                    safe_tmax, raw_tmax_f32,
+                    "TMax must pass through -0.0 canonicalization & dummy-ray select"
+                );
+                if use_dynamic_tmin {
+                    assert_ne!(
+                        safe_tmin, raw_tmin_f32,
+                        "TMin::Value must pass clamped safe_tmin, not raw tmin"
+                    );
+                } else {
+                    assert_eq!(
+                        safe_tmin, f0,
+                        "TMin::Zero fast path must pass literal +0.0 without select/bitcast"
+                    );
+                }
+            }
+
+            let mut container = s.finish();
+            assert!(!container.is_empty());
+            #[cfg(windows)]
+            if let Some(val) = validator.as_mut() {
+                val.validate(&mut container).unwrap_or_else(|e| {
+                    panic!(
+                        "dxil.dll rejected TraceRayInline shader (dyn_tmin={use_dynamic_tmin}, skip={skip_invalid}): {e}"
+                    )
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn sanitize_ray_desc_constant_folds_cleanly_in_opt() {
+    use crate::emit::bitcode::Attr;
+    use crate::emit::shader::Shader;
+
+    // Constant negative TMin (-2.0) with valid positive TMax (10.0) folds `valid -> true`,
+    // `safe_tmin -> +0.0`, `safe_tmax -> 10.0`, `safe_mask -> 0xFF`.
+    let mut s = Shader::new(false);
+    let b = s.entry;
+    let f32t = s.t.f32;
+    let mask = s.m.i32(0xFF);
+    let f0 = s.m.f32(0.0f32.to_bits());
+    let f1 = s.m.f32(1.0f32.to_bits());
+    let k10 = s.m.i32(10.0f32.to_bits());
+    let origin_i32 = [s.m.i32(0); 3];
+    let origin = [f0; 3];
+    let dir_i32 = [s.m.i32(0), s.m.i32(0), s.m.i32(1.0f32.to_bits())];
+    let dir = [f0, f0, f1];
+
+    let k_neg2 = s.m.i32((-2.0f32).to_bits());
+    let k_snan = s.m.i32(0x7F80_0001);
+
+    let (valid_ok, mask_ok, _, tmin_ok, _, tmax_ok) = emit_sanitize_ray_desc(
+        &mut s.m,
+        f32t,
+        b,
+        mask,
+        (origin_i32, origin),
+        (dir_i32, dir),
+        Some(k_neg2),
+        k10,
+    );
+    // Constant +sNaN TMin folds `valid -> false` and dummy ray `(mask=0, tmin=+0.0, tmax=+0.0)`.
+    let (valid_nan, mask_nan, _, tmin_nan, _, tmax_nan) = emit_sanitize_ray_desc(
+        &mut s.m,
+        f32t,
+        b,
+        mask,
+        (origin_i32, origin),
+        (dir_i32, dir),
+        Some(k_snan),
+        k10,
+    );
+    let h_uav = s.root_uav_handle(0);
+    let (i32t, void, zero) = (s.t.i32, s.t.void, s.m.i32(0));
+    let v_ok_i = s.m.select(b, valid_ok, mask_ok, zero);
+    let v_nan_i = s.m.select(b, valid_nan, mask_nan, zero);
+    let tmin_ok_i = s.m.cast(b, Cast::Bitcast, tmin_ok, i32t);
+    let tmax_ok_i = s.m.cast(b, Cast::Bitcast, tmax_ok, i32t);
+    let tmin_nan_i = s.m.cast(b, Cast::Bitcast, tmin_nan, i32t);
+    let tmax_nan_i = s.m.cast(b, Cast::Bitcast, tmax_nan, i32t);
+    let (undef, mask4, align4, off16) = (s.m.undef(i32t), s.m.i8(0xF), s.m.i32(4), s.m.i32(16));
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[
+            h_uav,
+            zero,
+            undef,
+            v_ok_i,
+            tmin_ok_i,
+            tmax_ok_i,
+            v_nan_i,
+            mask4,
+            align4,
+        ],
+    );
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[
+            h_uav,
+            off16,
+            undef,
+            tmin_nan_i,
+            tmax_nan_i,
+            zero,
+            zero,
+            mask4,
+            align4,
+        ],
+    );
+    s.m.terminate(b, Term::Ret);
+    s.m.optimise(crate::emit::bitcode::opt::DEFAULT);
+
+    let stores: Vec<&[V]> = s.m.call_args("dx.op.rawBufferStore.i32").collect();
+    assert_eq!(stores.len(), 2);
+    // Args of rawBufferStore: [0]=op(140), [1]=uav, [2]=off, [3]=undef, [4..8]=vals
+    assert_eq!(stores[0][4], mask, "(-2.0, 10.0) must fold valid*mask -> 0xFF");
+    assert_eq!(stores[0][5], zero, "(-2.0, 10.0) must fold clamped tmin -> +0.0 (0)");
+    assert_eq!(stores[0][6], k10, "(-2.0, 10.0) must fold safe_tmax -> 10.0");
+    assert_eq!(stores[0][7], zero, "(+sNaN, 10.0) must fold valid*mask -> 0");
+    assert_eq!(stores[1][4], zero, "(+sNaN, 10.0) must fold safe_tmin -> +0.0");
+    assert_eq!(stores[1][5], zero, "(+sNaN, 10.0) must fold safe_tmax -> +0.0");
+}
+
+#[derive(Clone, Copy)]
+struct SanitizeCase {
+    name: &'static str,
+    input: [u32; 8],
+    want_dyn_valid: u32,
+    want_dyn_tmin: u32,
+    want_dyn_tmax: u32,
+}
+
+fn sanitize_binary32_cases() -> Vec<SanitizeCase> {
+    let std_o = [1.0f32.to_bits(), (-2.0f32).to_bits(), 3.5f32.to_bits()];
+    let std_d = [0.0f32.to_bits(), (-0.5f32).to_bits(), 2.0f32.to_bits()];
+    let mk = |name: &'static str,
+              tmin: u32,
+              tmax: u32,
+              o: [u32; 3],
+              d: [u32; 3],
+              want_dyn_valid: u32,
+              want_dyn_tmin: u32,
+              want_dyn_tmax: u32| SanitizeCase {
+        name,
+        input: [tmin, tmax, o[0], o[1], o[2], d[0], d[1], d[2]],
+        want_dyn_valid,
+        want_dyn_tmin,
+        want_dyn_tmax,
+    };
+    let fb = f32::to_bits;
+    let pos_zero = 0x0000_0000u32;
+    let neg_zero = 0x8000_0000u32;
+    let pos_sub_min = 0x0000_0001u32;
+    let pos_sub_2 = 0x0000_0002u32;
+    let pos_sub_max = 0x007F_FFFFu32;
+    let neg_sub_min = 0x8000_0001u32;
+    let neg_sub_2 = 0x8000_0002u32;
+    let neg_sub_max = 0x807F_FFFFu32;
+    let pos_inf = 0x7F80_0000u32;
+    let neg_inf = 0xFF80_0000u32;
+    let pos_snan = 0x7F80_0001u32;
+    let neg_snan = 0xFF80_0001u32;
+    let pos_qnan = 0x7FC0_0000u32;
+    let neg_qnan = 0xFFC0_0000u32;
+    let max_nan = 0xFFFF_FFFFu32;
+
+    vec![
+        // Positive finite & ordering
+        mk("positive_normal_ordered", fb(0.5), fb(10.0), std_o, std_d, 1, fb(0.5), fb(10.0)),
+        mk("positive_tmin_eq_tmax", fb(1.25), fb(1.25), std_o, std_d, 1, fb(1.25), fb(1.25)),
+        mk("positive_tmin_gt_tmax", fb(2.0), fb(1.0), std_o, std_d, 0, 0, 0),
+        mk("pos_zero_to_pos_zero", pos_zero, pos_zero, std_o, std_d, 1, 0, 0),
+        // Negative finite TMin clamping
+        mk("neg_finite_clamps_to_pos_zero", fb(-1.0), fb(10.0), std_o, std_d, 1, 0, fb(10.0)),
+        mk("neg_max_finite_clamps_to_pos_zero", fb(-f32::MAX), fb(1.0), std_o, std_d, 1, 0, fb(1.0)),
+        mk("neg_finite_with_pos_zero_tmax", fb(-1.0), pos_zero, std_o, std_d, 1, 0, 0),
+        mk("neg_finite_with_neg_zero_tmax", fb(-1.0), neg_zero, std_o, std_d, 1, 0, 0),
+        mk("neg_finite_with_neg_finite_tmax", fb(-1.0), fb(-0.5), std_o, std_d, 0, 0, 0),
+        // Signed zeros (-0.0 canonicalized to +0.0 on both TMin and TMax)
+        mk("neg_zero_tmin_pos_tmax", neg_zero, fb(5.0), std_o, std_d, 1, 0, fb(5.0)),
+        mk("neg_zero_tmin_pos_zero_tmax", neg_zero, pos_zero, std_o, std_d, 1, 0, 0),
+        mk("pos_zero_tmin_neg_zero_tmax", pos_zero, neg_zero, std_o, std_d, 1, 0, 0),
+        mk("neg_zero_tmin_neg_zero_tmax", neg_zero, neg_zero, std_o, std_d, 1, 0, 0),
+        // Negative subnormals (FTZ-immune: clamp TMin -> +0.0, reject TMax < 0)
+        mk("neg_subnormal_min_tmin_clamps", neg_sub_min, fb(1.0), std_o, std_d, 1, 0, fb(1.0)),
+        mk("neg_subnormal_max_tmin_zero_tmax", neg_sub_max, pos_zero, std_o, std_d, 1, 0, 0),
+        mk("pos_zero_tmin_neg_subnormal_tmax_rejected", pos_zero, neg_sub_min, std_o, std_d, 0, 0, 0),
+        mk("neg_subnormal_both_rejected", neg_sub_2, neg_sub_min, std_o, std_d, 0, 0, 0),
+        // Positive subnormals (exact IEEE-754 integer-bit order without FTZ flushing)
+        mk("pos_subnormal_tmin_pos_zero_tmax_rejected", pos_sub_min, pos_zero, std_o, std_d, 0, 0, 0),
+        mk("pos_subnormal_tmin_neg_zero_tmax_rejected", pos_sub_min, neg_zero, std_o, std_d, 0, 0, 0),
+        mk("pos_subnormal_equal_preserved", pos_sub_min, pos_sub_min, std_o, std_d, 1, pos_sub_min, pos_sub_min),
+        mk("pos_subnormal_ordered_preserved", pos_sub_min, pos_sub_max, std_o, std_d, 1, pos_sub_min, pos_sub_max),
+        mk("pos_subnormal_reversed_rejected", pos_sub_2, pos_sub_min, std_o, std_d, 0, 0, 0),
+        mk("pos_subnormal_max_gt_min_rejected", pos_sub_max, pos_sub_min, std_o, std_d, 0, 0, 0),
+        // Infinities
+        mk("neg_inf_tmin_clamps_to_pos_zero", neg_inf, fb(1.0), std_o, std_d, 1, 0, fb(1.0)),
+        mk("neg_inf_tmin_neg_zero_tmax", neg_inf, neg_zero, std_o, std_d, 1, 0, 0),
+        mk("neg_inf_both_rejected", neg_inf, neg_inf, std_o, std_d, 0, 0, 0),
+        mk("pos_finite_tmin_pos_inf_tmax_valid", fb(0.5), pos_inf, std_o, std_d, 1, fb(0.5), pos_inf),
+        mk("pos_inf_both_valid", pos_inf, pos_inf, std_o, std_d, 1, pos_inf, pos_inf),
+        mk("pos_inf_tmin_finite_tmax_rejected", pos_inf, fb(100.0), std_o, std_d, 0, 0, 0),
+        mk("pos_finite_tmin_neg_inf_tmax_rejected", fb(0.5), neg_inf, std_o, std_d, 0, 0, 0),
+        // NaNs (quiet & signaling, positive & negative)
+        mk("pos_qnan_tmin_rejected", pos_qnan, fb(10.0), std_o, std_d, 0, 0, 0),
+        mk("neg_qnan_tmin_rejected", neg_qnan, fb(10.0), std_o, std_d, 0, 0, 0),
+        mk("pos_snan_tmin_rejected", pos_snan, fb(10.0), std_o, std_d, 0, 0, 0),
+        mk("neg_snan_tmin_rejected", neg_snan, fb(10.0), std_o, std_d, 0, 0, 0),
+        mk("max_payload_nan_tmin_rejected", max_nan, fb(10.0), std_o, std_d, 0, 0, 0),
+        mk("pos_qnan_tmax_rejected", fb(0.5), pos_qnan, std_o, std_d, 0, 0, 0),
+        mk("neg_qnan_tmax_rejected", fb(-1.0), neg_qnan, std_o, std_d, 0, 0, 0),
+        mk("pos_snan_tmax_rejected", fb(0.5), pos_snan, std_o, std_d, 0, 0, 0),
+        mk("neg_snan_tmax_rejected", fb(0.5), neg_snan, std_o, std_d, 0, 0, 0),
+        mk("both_qnan_rejected", pos_qnan, pos_qnan, std_o, std_d, 0, 0, 0),
+        // Origin / direction finiteness & non-zero direction
+        mk("origin_x_nan_rejected", fb(0.5), fb(1.0), [pos_qnan, 0, 0], std_d, 0, 0, 0),
+        mk("origin_y_pos_inf_rejected", fb(0.5), fb(1.0), [0, pos_inf, 0], std_d, 0, 0, 0),
+        mk("origin_z_neg_inf_rejected", fb(0.5), fb(1.0), [0, 0, neg_inf], std_d, 0, 0, 0),
+        mk("dir_x_nan_rejected", fb(0.5), fb(1.0), std_o, [pos_qnan, 0, fb(1.0)], 0, 0, 0),
+        mk("dir_y_pos_inf_rejected", fb(0.5), fb(1.0), std_o, [0, pos_inf, fb(1.0)], 0, 0, 0),
+        mk("dir_z_neg_snan_rejected", fb(0.5), fb(1.0), std_o, [0, fb(1.0), neg_snan], 0, 0, 0),
+        mk("dir_all_pos_zero_rejected", fb(0.5), fb(1.0), std_o, [pos_zero; 3], 0, 0, 0),
+        mk("dir_all_neg_zero_rejected", fb(0.5), fb(1.0), std_o, [neg_zero; 3], 0, 0, 0),
+        mk("dir_mixed_signed_zero_rejected", fb(0.5), fb(1.0), std_o, [neg_zero, pos_zero, neg_zero], 0, 0, 0),
+        mk("dir_single_pos_subnormal_valid", fb(0.5), fb(1.0), std_o, [0, pos_sub_min, 0], 1, fb(0.5), fb(1.0)),
+    ]
+}
+
+#[cfg(windows)]
+fn verify_sanitize_shader_on_hosts(
+    hosts: &[(&str, crate::emit::host::Host)],
+    val: &mut crate::emit::validator::Validator,
+    cases: &[SanitizeCase],
+    use_dynamic_tmin: bool,
+    via_float_cbuf: bool,
+    mode_tag: &str,
+) {
+    use crate::emit::host::{Dispatch, Root};
+
+    let (mut shader, has_fcmp, has_fmax) =
+        build_sanitize_ray_desc_uav_shader(use_dynamic_tmin, via_float_cbuf);
+    assert!(!has_fcmp, "{mode_tag}: must have 0 fcmp");
+    assert!(!has_fmax, "{mode_tag}: must have 0 binary.f32");
+    val.validate(&mut shader.dxil)
+        .unwrap_or_else(|e| panic!("{mode_tag}: dxil.dll validation failed: {e}"));
+
+    let flat_inputs: Vec<u32> = cases.iter().flat_map(|c| c.input).collect();
+    for (label, host) in hosts {
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}/{mode_tag}: compute_pipeline failed: {e}"));
+        let dispatch = Dispatch {
+            roots: vec![
+                (0, Root::Constants(vec![0])),
+                (
+                    1,
+                    Root::View {
+                        srv: false,
+                        data: flat_inputs.clone(),
+                    },
+                ),
+                (2, Root::Uav(vec![0u32; cases.len() * 8])),
+            ],
+            views: &[],
+            samplers: &[],
+            groups: [cases.len() as u32, 1, 1],
+        };
+        let uavs = host
+            .dispatch(&root, &pso, &dispatch)
+            .unwrap_or_else(|e| panic!("{label}/{mode_tag}: dispatch failed: {e}"));
+        assert_eq!(uavs.len(), 1);
+        let words = &uavs[0];
+        assert_eq!(words.len(), cases.len() * 8);
+
+        for (idx, c) in cases.iter().enumerate() {
+            // `cbufferLoadLegacy.f32` may quiet signaling NaNs on some x86/WARP paths,
+            // which still remain NaN and must still be rejected (`valid = 0`).
+            let got = &words[idx * 8..(idx + 1) * 8];
+            let (want_valid, want_tmin, want_tmax) = if use_dynamic_tmin {
+                (c.want_dyn_valid, c.want_dyn_tmin, c.want_dyn_tmax)
+            } else {
+                let origin_dir_ok = c.input[2..8]
+                    .iter()
+                    .all(|&b| (b & 0x7FFF_FFFF) < 0x7F80_0000)
+                    && ((c.input[5] | c.input[6] | c.input[7]) & 0x7FFF_FFFF) != 0;
+                let canon_tmax = if c.input[1] == 0x8000_0000 {
+                    0
+                } else {
+                    c.input[1]
+                };
+                if origin_dir_ok && canon_tmax <= 0x7F80_0000 {
+                    (1, 0, canon_tmax)
+                } else {
+                    (0, 0, 0)
+                }
+            };
+            let want = if want_valid == 1 {
+                [
+                    1,
+                    0xA5,
+                    want_tmin,
+                    want_tmax,
+                    c.input[2],
+                    c.input[3],
+                    c.input[4],
+                    c.input[7],
+                ]
+            } else {
+                // Dummy-ray fallback invariant: mask=0, tmin=+0.0, tmax=+0.0, origin=(0,0,0), dir=(0,0,+1.0).
+                [0, 0, 0, 0, 0, 0, 0, 1.0f32.to_bits()]
+            };
+            assert_eq!(
+                got,
+                &want,
+                "{label}/{mode_tag}/dyn_tmin={use_dynamic_tmin}/case[{}] ({}): input={:#x?}",
+                idx,
+                c.name,
+                c.input
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn sanitize_ray_desc_binary32_matrix_on_gpu_and_warp() {
+    let Ok(mut val) = crate::emit::validator::Validator::load(
+        crate::emit::validator::Validator::default_path().as_deref(),
+    ) else {
+        eprintln!("dxil.dll not found; skipping GPU/WARP sanitize_ray_desc execution test");
+        return;
+    };
+    let mut hosts = Vec::new();
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        match crate::emit::host::Host::new(warp) {
+            Ok(h) => hosts.push((label, h)),
+            Err(e) => eprintln!("no SM 6.6 {label} device ({e}); skipped"),
+        }
+    }
+    if hosts.is_empty() {
+        eprintln!("no SM 6.6 hardware or WARP device available; skipped");
+        return;
+    }
+
+    let cases = sanitize_binary32_cases();
+    for use_dynamic_tmin in [false, true] {
+        verify_sanitize_shader_on_hosts(&hosts, &mut val, &cases, use_dynamic_tmin, false, "strict");
+    }
+}
+
+#[test]
+fn sanitize_ray_desc_fast_float_prod_and_all_parity() {
+    use crate::emit::{fast_float, with_fast_float};
+
+    // 1. Bare-runner IR & bitcode parity check across strict (0), DEFAULT_PROD (0xbc), and ALL (0x1ff).
+    for use_dynamic_tmin in [false, true] {
+        for via_float_cbuf in [false, true] {
+            let (strict, fcmp0, fmax0) = with_fast_float(0, || {
+                build_sanitize_ray_desc_uav_shader(use_dynamic_tmin, via_float_cbuf)
+            });
+            let (prod, fcmp_prod, fmax_prod) = with_fast_float(fast_float::DEFAULT_PROD, || {
+                build_sanitize_ray_desc_uav_shader(use_dynamic_tmin, via_float_cbuf)
+            });
+            let (all, fcmp_all, fmax_all) = with_fast_float(fast_float::ALL, || {
+                build_sanitize_ray_desc_uav_shader(use_dynamic_tmin, via_float_cbuf)
+            });
+            assert!(!fcmp0 && !fcmp_prod && !fcmp_all);
+            assert!(!fmax0 && !fmax_prod && !fmax_all);
+            assert_eq!(
+                strict.dxil, prod.dxil,
+                "DEFAULT_PROD (0xbc) must emit bit-identical DXIL for pure-integer sanitize_ray_desc"
+            );
+            assert_eq!(
+                strict.dxil, all.dxil,
+                "ALL (0x1ff) must emit bit-identical DXIL for pure-integer sanitize_ray_desc"
+            );
+        }
+    }
+
+    // 2. Hardware GPU + WARP runtime parity under DEFAULT_PROD (0xbc) and ALL (0x1ff) when available.
+    #[cfg(windows)]
+    {
+        let Ok(mut val) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) else {
+            eprintln!("dxil.dll not found; skipping GPU/WARP fast_float execution parity");
+            return;
+        };
+        let mut hosts = Vec::new();
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            if let Ok(h) = crate::emit::host::Host::new(warp) {
+                hosts.push((label, h));
+            }
+        }
+        if hosts.is_empty() {
+            return;
+        }
+        let cases = sanitize_binary32_cases();
+        for (bits, tag) in [
+            (fast_float::DEFAULT_PROD, "fast_float_prod_0xbc"),
+            (fast_float::ALL, "fast_float_all_0x1ff"),
+        ] {
+            with_fast_float(bits, || {
+                for use_dynamic_tmin in [false, true] {
+                    for via_float_cbuf in [false, true] {
+                        let full_tag = format!("{tag}/via_f32={via_float_cbuf}");
+                        verify_sanitize_shader_on_hosts(
+                            &hosts,
+                            &mut val,
+                            &cases,
+                            use_dynamic_tmin,
+                            via_float_cbuf,
+                            &full_tag,
+                        );
+                    }
+                }
+            });
+        }
+    }
+}

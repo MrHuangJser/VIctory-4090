@@ -30,7 +30,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
-use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
+use super::{
+    Bin, Cast, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred,
+};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
@@ -6864,70 +6866,30 @@ fn only_feeds_loop(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet<usize>)
 
 impl<'a> Lower<'a> {
     /// Validates and sanitizes DXR 1.1 `RayDesc` inputs and `instance_mask` in
-    /// `blk` so `TraceRayInline` never sees NaN/Inf, a zero direction, `tMin < 0`,
-    /// or `tMin > tMax` (all DXR 1.1 UB). Invalid rays become a dummy finite unit
-    /// ray with `instance_mask = 0` and `(tMin, tMax) = (0, 0)`, immediately missing.
+    /// `blk` so `TraceRayInline` never sees NaN/Inf `origin`/`dir`, a zero
+    /// direction, `NaN` endpoints, `tMin < 0`, `-0.0`, or `tMin > tMax` (all
+    /// DXR 1.1 UB or driver sign-bit hazards). Invalid rays become a dummy
+    /// finite unit ray with `instance_mask = 0` and `(tMin, tMax) = (+0.0, +0.0)`,
+    /// immediately missing.
     fn sanitize_ray_desc(
         &mut self,
         blk: usize,
         instance_mask: V,
         (origin_i32, origin): ([V; 3], [V; 3]),
         (dir_i32, dir): ([V; 3], [V; 3]),
-        (tmin_i32, tmin): (Option<V>, V),
-        (tmax_i32, tmax): (V, V),
+        tmin_i32: Option<V>,
+        tmax_i32: V,
     ) -> (V, V, [V; 3], V, [V; 3], V) {
-        let abs_mask = self.s.m.i32(0x7FFF_FFFF);
-        let inf_bits = self.s.m.i32(0x7F80_0000);
-        let zero = self.s.m.i32(0);
-        let f0 = self.s.m.f32(0.0f32.to_bits());
-        let f1 = self.s.m.f32(1.0f32.to_bits());
-        // Check NaN/Inf via integer bit masking so fast-math cannot fold away checks.
-        let finite = |m: &mut crate::emit::bitcode::Module, bits: V| {
-            let abs = m.bin(blk, Bin::And, bits, abs_mask);
-            m.cmp(blk, pred::IULT, abs, inf_bits)
-        };
-        let mut valid = finite(&mut self.s.m, origin_i32[0]);
-        for bits in [
-            origin_i32[1],
-            origin_i32[2],
-            dir_i32[0],
-            dir_i32[1],
-            dir_i32[2],
-        ] {
-            let ok = finite(&mut self.s.m, bits);
-            valid = self.s.m.bin(blk, Bin::And, valid, ok);
-        }
-        let d01 = self.s.m.bin(blk, Bin::Or, dir_i32[0], dir_i32[1]);
-        let d012 = self.s.m.bin(blk, Bin::Or, d01, dir_i32[2]);
-        let d_abs = self.s.m.bin(blk, Bin::And, d012, abs_mask);
-        let dir_nz = self.s.m.cmp(blk, pred::NE, d_abs, zero);
-        valid = self.s.m.bin(blk, Bin::And, valid, dir_nz);
-        if let Some(tv) = tmin_i32 {
-            let tv_fin = finite(&mut self.s.m, tv);
-            let ge0 = self.s.m.cmp(blk, pred::OGE, tmin, f0);
-            valid = self.s.m.bin(blk, Bin::And, valid, tv_fin);
-            valid = self.s.m.bin(blk, Bin::And, valid, ge0);
-        }
-        let tmax_abs = self.s.m.bin(blk, Bin::And, tmax_i32, abs_mask);
-        let tmax_not_nan = self.s.m.cmp(blk, pred::IULE, tmax_abs, inf_bits);
-        let t_order = self.s.m.cmp(blk, pred::OLE, tmin, tmax);
-        valid = self.s.m.bin(blk, Bin::And, valid, tmax_not_nan);
-        valid = self.s.m.bin(blk, Bin::And, valid, t_order);
-
-        let safe_mask = self.s.m.select(blk, valid, instance_mask, zero);
-        let safe_origin = [
-            self.s.m.select(blk, valid, origin[0], f0),
-            self.s.m.select(blk, valid, origin[1], f0),
-            self.s.m.select(blk, valid, origin[2], f0),
-        ];
-        let safe_dir = [
-            self.s.m.select(blk, valid, dir[0], f0),
-            self.s.m.select(blk, valid, dir[1], f0),
-            self.s.m.select(blk, valid, dir[2], f1),
-        ];
-        let safe_tmin = self.s.m.select(blk, valid, tmin, f0);
-        let safe_tmax = self.s.m.select(blk, valid, tmax, f0);
-        (valid, safe_mask, safe_origin, safe_tmin, safe_dir, safe_tmax)
+        emit_sanitize_ray_desc(
+            &mut self.s.m,
+            self.s.t.f32,
+            blk,
+            instance_mask,
+            (origin_i32, origin),
+            (dir_i32, dir),
+            tmin_i32,
+            tmax_i32,
+        )
     }
 
     /// Emits DXIL `RayQuery` code for the lifted query whose header is `header_block`.
@@ -7013,13 +6975,9 @@ impl<'a> Lower<'a> {
             dir[c] = self.as_float(dv);
         }
         let tmax_i32 = self.i32_of(q.tmax_val).map_err(fail)?;
-        let tmax = self.as_float(tmax_i32);
-        let (tmin, tmin_i32) = match q.tmin {
-            TMin::Zero => (self.s.m.f32(0.0f32.to_bits()), None),
-            TMin::Value(v) => {
-                let tv = self.i32_of(v).map_err(fail)?;
-                (self.as_float(tv), Some(tv))
-            }
+        let tmin_i32 = match q.tmin {
+            TMin::Zero => None,
+            TMin::Value(v) => Some(self.i32_of(v).map_err(fail)?),
         };
         let entry_blk = self.cur;
         let instance_mask = match q.instance_mask {
@@ -7119,8 +7077,8 @@ impl<'a> Lower<'a> {
                 instance_mask,
                 (origin_i32, origin),
                 (dir_i32, dir),
-                (tmin_i32, tmin),
-                (tmax_i32, tmax),
+                tmin_i32,
+                tmax_i32,
             );
         let dyn_flags = match q.dyn_ray_flags {
             Some(df) => self.i32_of(df).map_err(fail)?,
@@ -8047,6 +8005,105 @@ impl<'a> Lower<'a> {
         }
         Ok(())
     }
+}
+
+/// Pure-integer DXR 1.1 `RayDesc` validation and endpoint canonicalization in `blk`.
+///
+/// Enforces finite `origin`/`dir`, non-zero `dir`, non-NaN `tmin`/`tmax`, and
+/// DXR 1.1 `0.0 <= TMin <= TMax` without a single `fcmp` or `FMax`:
+/// - On Xbox RDNA2 (`bvh.rs:206,267`, `intersect.rs:566-569,717-724`), hardware
+///   `image_bvh[64]_intersect_ray` has no `tmin` operand and only returns triangle
+///   hits at `t >= 0.0`, while the shader tests `t >= tmin && t < tmax` post-hit.
+///   Any non-NaN `tmin <= 0.0` (including `-finite`, `-0.0`, `-subnormal`, `-Inf`)
+///   therefore has exact effective interval `[0.0, tmax)` and clamps to `+0.0`
+///   (`0x0000_0000`), while any negative non-zero `tmax` (`-subnormal`, `-finite`,
+///   `-Inf`) or `NaN` endpoint rejects the ray.
+/// - Canonicalizes `-0.0` (`0x8000_0000`) to `+0.0` (`0x0000_0000`) on both `TMin`
+///   and `TMax`, permits `+Inf` when ordered (including `(+Inf, +Inf)`), and
+///   compares non-negative IEEE-754 bit patterns (`0x0000_0000..=0x7F80_0000`) via
+///   unsigned `IULE` so GPU subnormal FTZ and `VICTORY_FAST_FLOAT` (`nnan`/`ninf`/
+///   `nsz`) can never pass `TMin > TMax`, `-0.0`, `-subnormal`, or `NaN` to
+///   `TraceRayInline`.
+/// - Invalid rays become a dummy finite unit ray (`mask = 0`, `origin = (0,0,0)`,
+///   `dir = (0,0,1)`, `tMin = tMax = +0.0`) that immediately misses when
+///   `!can_skip_invalid` executes `TraceRayInline`.
+#[allow(clippy::too_many_arguments)]
+fn emit_sanitize_ray_desc(
+    m: &mut crate::emit::bitcode::Module,
+    f32t: crate::emit::bitcode::Ty,
+    blk: usize,
+    instance_mask: V,
+    (origin_i32, origin): ([V; 3], [V; 3]),
+    (dir_i32, dir): ([V; 3], [V; 3]),
+    tmin_i32: Option<V>,
+    tmax_i32: V,
+) -> (V, V, [V; 3], V, [V; 3], V) {
+    let abs_mask = m.i32(0x7FFF_FFFF);
+    let inf_bits = m.i32(0x7F80_0000);
+    let neg_zero = m.i32(0x8000_0000);
+    let zero = m.i32(0);
+    let f0 = m.f32(0.0f32.to_bits());
+    let f1 = m.f32(1.0f32.to_bits());
+    // Check NaN/Inf via integer bit masking so fast-math cannot fold away checks.
+    let finite = |m: &mut crate::emit::bitcode::Module, bits: V| {
+        let abs = m.bin(blk, Bin::And, bits, abs_mask);
+        m.cmp(blk, pred::IULT, abs, inf_bits)
+    };
+    let mut valid = finite(m, origin_i32[0]);
+    for bits in [
+        origin_i32[1],
+        origin_i32[2],
+        dir_i32[0],
+        dir_i32[1],
+        dir_i32[2],
+    ] {
+        let ok = finite(m, bits);
+        valid = m.bin(blk, Bin::And, valid, ok);
+    }
+    let d01 = m.bin(blk, Bin::Or, dir_i32[0], dir_i32[1]);
+    let d012 = m.bin(blk, Bin::Or, d01, dir_i32[2]);
+    let d_abs = m.bin(blk, Bin::And, d012, abs_mask);
+    let dir_nz = m.cmp(blk, pred::NE, d_abs, zero);
+    valid = m.bin(blk, Bin::And, valid, dir_nz);
+
+    // Canonicalize `-0.0` -> `+0.0` on `TMax`; valid non-negative non-NaN `TMax`
+    // encodings are then `0x0000_0000..=0x7F80_0000` (`+0.0`, `+subnormal`,
+    // `+normal`, `+Inf`), rejecting `+NaN`, `-subnormal`, `-normal`, `-Inf`, `-NaN`.
+    let max_is_neg_zero = m.cmp(blk, pred::EQ, tmax_i32, neg_zero);
+    let max_key = m.select(blk, max_is_neg_zero, zero, tmax_i32);
+    let max_ok = m.cmp(blk, pred::IULE, max_key, inf_bits);
+    valid = m.bin(blk, Bin::And, valid, max_ok);
+
+    let safe_tmin = if let Some(tv) = tmin_i32 {
+        let min_abs = m.bin(blk, Bin::And, tv, abs_mask);
+        let min_not_nan = m.cmp(blk, pred::IULE, min_abs, inf_bits);
+        let min_nonneg = m.cmp(blk, pred::IULE, tv, inf_bits);
+        let clamped_tmin_i32 = m.select(blk, min_nonneg, tv, zero);
+        let in_order = m.cmp(blk, pred::IULE, clamped_tmin_i32, max_key);
+        valid = m.bin(blk, Bin::And, valid, min_not_nan);
+        valid = m.bin(blk, Bin::And, valid, in_order);
+        let safe_tmin_i32 = m.select(blk, valid, clamped_tmin_i32, zero);
+        m.cast(blk, Cast::Bitcast, safe_tmin_i32, f32t)
+    } else {
+        // `TMin::Zero` fast path: `+0.0` (`0x0000_0000`) is already non-NaN,
+        // canonical `+0.0` on both valid and dummy rays, and `<= max_key`.
+        f0
+    };
+    let safe_tmax_i32 = m.select(blk, valid, max_key, zero);
+    let safe_tmax = m.cast(blk, Cast::Bitcast, safe_tmax_i32, f32t);
+
+    let safe_mask = m.select(blk, valid, instance_mask, zero);
+    let safe_origin = [
+        m.select(blk, valid, origin[0], f0),
+        m.select(blk, valid, origin[1], f0),
+        m.select(blk, valid, origin[2], f0),
+    ];
+    let safe_dir = [
+        m.select(blk, valid, dir[0], f0),
+        m.select(blk, valid, dir[1], f0),
+        m.select(blk, valid, dir[2], f1),
+    ];
+    (valid, safe_mask, safe_origin, safe_tmin, safe_dir, safe_tmax)
 }
 
 /// True when IR block `dom` strictly dominates IR block `target` (`dom != target`

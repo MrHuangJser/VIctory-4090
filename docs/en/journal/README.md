@@ -7,7 +7,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 ## Where to resume
 
 - [Reservation release and write-combined memory reuse](memory/2026-12-13-wc-release.md). Follow up on streaming cost and readback.
-
+- **HWRT `RayQuery` negative-`TMin` & subnormal extent ordering**: [2026-12-13 pure-integer `emit_sanitize_ray_desc` hardening](graphics/2026-12-13-rayquery-negative-tmin-subnormal-order.md) (0 `fcmp` / 0 `FMax`, `-0.0` canonicalization & unsigned subnormal bit ordering, verified on `dxil.dll`, hardware GPU + WARP 50-case binary32 matrix, and `VICTORY_FAST_FLOAT`).
 - **Terrain VT helper-lane collapse**: [2026-12-13 `quad_active_mask` fix](graphics/2026-12-13-terrain-vt-helper-lane-quad-mask.md) (12/12 Terrain VT blocks `0` `waveActiveBallot`, far-horizon bogus `mip 0` `63 -> 0`, signed off across 2 consecutive warm lossless runs with 0 collapses and net-faster FPS).
 - **Shoreline mixed-waterline bottle flicker**: [2026-12-13 shoreline transparent batch binary toggle & `replay/play.rs` castable texture fix](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md) (confirmed vanilla title CPU worker race on a mixed-waterline batch, not a `victory` defect; fixed offline replay `CreateCommittedResource3`).
 - **Grass terrain VT flicker**: [2026-12-13 bindless UAV enhanced barriers, RDNA2 `d16` integer image & HWRT barrier fix](graphics/2026-12-13-terrain-vt-barrier-flicker.md) (signed off across 2 consecutive lossless runs / 4,200 frames, 0 defects, 0 FPS regression).
@@ -31,6 +31,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Rendering and shaders
 
+- [12-13 · HWRT `RayQuery` negative-`TMin` clamping and pure-integer subnormal extent ordering](graphics/2026-12-13-rayquery-negative-tmin-subnormal-order.md)
 - [12-13 · Terrain Virtual Texture (VT) helper-lane `quad_active_mask` fix](graphics/2026-12-13-terrain-vt-helper-lane-quad-mask.md)
 - [12-13 · `GPU_RESIDENT_MAP` ownership & initial-refresh guards, `mid_cross` copy barrier & HWRT auto-compact churn fix](graphics/2026-12-13-resident-map-cross-splice-and-hwrt-churn.md)
 - [12-13 · Shoreline mixed-waterline transparent batch binary flicker & `replay/play.rs` castable texture fix](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md)

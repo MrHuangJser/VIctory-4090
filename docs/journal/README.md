@@ -7,7 +7,7 @@
 ## 从这里继续
 
 - [释放保留区与复用写合并内存](memory/2026-12-13-wc-release.md)。后续核对流送开销和读回。
-
+- **HWRT `RayQuery` 负 `TMin` 与次正规数区间排序**：[2026-12-13 纯整数 `emit_sanitize_ray_desc` 加固](graphics/2026-12-13-rayquery-negative-tmin-subnormal-order.md)（0 `fcmp` / 0 `FMax`、`-0.0` 规范化与次正规数位序比较，通过 `dxil.dll`、硬件 GPU + WARP 50 组 binary32 矩阵及 `VICTORY_FAST_FLOAT` 对照验证）。
 - **逐着色器核查**：[合流缺值反例与离线三组对照](graphics/2026-12-13-shader-audit.md)。下一步记录实际采用的回退路径。
 - **地形 VT 辅助通道塌陷**：[2026-12-13 `quad_active_mask` 修复](graphics/2026-12-13-terrain-vt-helper-lane-quad-mask.md)（12/12 地形 VT 块 `0` `waveActiveBallot`，远景伪造 `mip 0` `63 -> 0`，全速无损双轮热缓存零塌陷、净提速）。
 - **岸边混合水线道具闪烁**：[2026-12-13 岸边混合水线透明批次二值闪烁排查与 `replay/play.rs` 可转型纹理修复](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md)（实锤为原生 CPU 工作线程混合水线分桶竞态，非 `victory` 缺陷；已修复离线回放 `CreateCommittedResource3`）。
@@ -31,6 +31,7 @@
 
 ## 画面与着色器
 
+- [12-13 · HWRT `RayQuery` 负 `TMin` 钳制与纯整数次正规数区间排序加固](graphics/2026-12-13-rayquery-negative-tmin-subnormal-order.md)
 - [12-13 · 地形虚拟纹理（VT）边缘辅助通道 `quad_active_mask` 修复](graphics/2026-12-13-terrain-vt-helper-lane-quad-mask.md)
 - [12-13 · `GPU_RESIDENT_MAP` 归属隔离与首次刷新保护、`mid_cross` 拷贝屏障与 HWRT 静态压缩抖动消除](graphics/2026-12-13-resident-map-cross-splice-and-hwrt-churn.md)
 - [12-13 · 岸边混合水线透明道具批次二值闪烁排查与 `replay/play.rs` 可转型纹理修复](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md)
