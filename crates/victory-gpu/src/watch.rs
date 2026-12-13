@@ -8553,102 +8553,49 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    let ro_len = if len != 0 {
-        len
-    } else if crate::shadow::has_gpu_readonly_from(at) {
-        allocation_end(at, at).saturating_sub(at)
-    } else {
-        0
-    };
-    crate::shadow::write_combined_freed(at, len);
-    crate::shadow::gpu_readonly_freed(at, ro_len);
-    if crate::inplace::holds_any() {
-        let bytes = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
-        if bytes != 0 {
-            crate::inplace::title_memory_freeing(at, bytes);
-        }
+    // MEM_RELEASE names the base but passes zero bytes. Resolve the live
+    // reservation once, before VirtualFree. Testing only the first block
+    // misses interior commits, and looking for a guard in all 256 shards
+    // misses unguarded write-watch and diff state entirely.
+    // https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualfree
+    let limit = if len == 0 { allocation_end(at, at) } else { at.saturating_add(len) };
+    let bytes = limit.saturating_sub(at);
+    crate::shadow::write_combined_freed(at, bytes);
+    crate::shadow::gpu_readonly_freed(at, bytes);
+    if bytes != 0 && crate::inplace::holds_any() {
+        crate::inplace::title_memory_freeing(at, bytes);
     }
     placeholders_freed(at, len);
     UNMAP_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     crate::hwrt::invalidate_readable_cache();
     crate::hwrt::title_memory_freed(at, len);
-    let first = at / BLOCK;
-    let end = if len != 0 {
-        let end = at.saturating_add(len).div_ceil(BLOCK);
-        VIEW_BLOCKS.clear_all(first, end);
-        WATCHED_BLOCKS.clear_all(first, end);
-        forget_watched_regions(first, end);
-        forget_gpu_resident_range(first, end);
-        forget_cold_ww_range(first, end, true);
-        let mut cur = first;
-        let mut any_protected = false;
-        while cur < end {
-            let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(end);
-            let mut g = guard_lock(guard_shard(cur));
-            if g.protected.range(cur..to).next().is_some()
-                || g.pending_protect.range(cur..to).next().is_some()
-            {
-                any_protected = true;
-            }
-            let absent: Vec<usize> = g.absent.range(cur..to).collect();
-            for block in absent {
-                g.absent.remove(block);
-                if g.held.remove(block) {
-                    PUBLISHED.clear(block);
-                }
-            }
-            let foreign: Vec<usize> = g.foreign.range(cur..to).copied().collect();
-            for block in foreign {
-                g.foreign.remove(&block);
-            }
-            cur = to;
-        }
-        if any_protected {
-            open_range(at, end * BLOCK, false);
-        }
+    if bytes == 0 {
         return;
-    } else {
-        if WATCHED_BLOCKS.any(first, first + 1) || COLD_WW_PROTECTED.any(first, first + 1) {
-            let alloc_end = allocation_end(at, at);
-            if alloc_end > at {
-                let d_end = alloc_end.div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
-                WATCHED_BLOCKS.clear_all(first, d_end);
-                forget_watched_regions(first, d_end);
-                forget_cold_ww_range(first, d_end, true);
-            }
-        }
-        let mut noted: Option<usize> = None;
-        for s in 0..GUARD_SHARDS {
-            let g = guard_lock(s);
-            for cand in [
-                g.protected.range(first..).next(),
-                g.pending_protect.range(first..).next(),
-                g.absent.range(first..).next(),
-                g.foreign.range(first..).next().copied(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                noted = Some(noted.map_or(cand, |n| n.min(cand)));
-            }
-        }
-        let Some(noted) = noted else {
-            return;
-        };
-        let end = allocation_end(at, noted * BLOCK).div_ceil(BLOCK);
-        if noted >= end {
-            return;
-        }
-        end
-    };
+    }
+    let (first, end) = (at / BLOCK, limit.div_ceil(BLOCK).min(Bits::MAX_BLOCKS));
+    if first >= end {
+        return;
+    }
     VIEW_BLOCKS.clear_all(first, end);
     WATCHED_BLOCKS.clear_all(first, end);
-    clear_diff_blocks(first, end);
+    forget_watched_regions(first, end);
     forget_gpu_resident_range(first, end);
+    forget_cold_ww_range(first, end, true);
+    // A partial decommit must not clear another live user's veto in a
+    // shared block. Whole releases cover all blocks of this reservation.
+    if len == 0 {
+        clear_diff_blocks(first, end);
+    } else {
+        clear_diff_blocks(at.div_ceil(BLOCK), limit / BLOCK);
+    }
     let mut cur = first;
+    let mut must_open = false;
     while cur < end {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(end);
         let mut g = guard_lock(guard_shard(cur));
+        must_open |= g.protected.range(cur..to).next().is_some()
+            || g.pending_protect.range(cur..to).next().is_some()
+            || g.aliased.range(cur..to).next().is_some();
         let absent: Vec<usize> = g.absent.range(cur..to).collect();
         for block in absent {
             g.absent.remove(block);
@@ -8662,7 +8609,11 @@ pub fn title_memory_freed(at: usize, len: usize) {
         }
         cur = to;
     }
-    open_range(at, end * BLOCK, false);
+    // Never take the protection gate while holding a shard lock. A
+    // release also needs the exclusive gate to catch racing publishers.
+    if must_open || len == 0 {
+        open_range(at, end * BLOCK, false);
+    }
 }
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
