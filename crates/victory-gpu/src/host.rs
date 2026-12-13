@@ -4670,7 +4670,8 @@ mod relay_tests;
 mod flight;
 #[cfg(feature = "diagnostics")]
 pub(crate) use flight::wide_write;
-pub(crate) use flight::{JOIN_STOP, WHY_SYNC, async_present_enabled_for, flights_in_air, joinable, joins, land_before_remap, late_met, late_met_known, late_signal, off_line, publish_present, settle_for_fence, settle_for_present, settle_now, wait_published_sent, will_meet};
+pub use flight::{land_before_remap, written_hull_may_overlap};
+pub(crate) use flight::{JOIN_STOP, WHY_SYNC, async_present_enabled_for, flights_in_air, joinable, joins, late_met, late_met_known, late_signal, off_line, publish_present, settle_for_fence, settle_for_present, settle_now, wait_published_sent, will_meet};
 #[allow(unused_imports)]
 use flight::*;
 pub(crate) use flight::send_present_pace_on;
@@ -5440,6 +5441,7 @@ impl Host {
             let event = CreateEventW(None, false, false, None).ok()?;
             Some(RelayFetch {
                 list,
+                rescue_list: None,
                 queue,
                 fence,
                 event,
@@ -5802,30 +5804,44 @@ impl Host {
         let _merging = crate::timeline::span("landing: merging fetched pieces");
         crate::hang_watch::set_relay(crate::hang_watch::RelayStage::LandingMerge);
         let mut written = 0;
+        let mut torn_indices: Vec<usize> = Vec::new();
         if land::on() {
             let titles: Vec<(usize, usize)> =
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
             let jobs = land::jobs(&titles);
             let put = std::sync::atomic::AtomicU64::new(0);
             let job_notes: Vec<std::sync::Mutex<land::Notes>> = (0..jobs.len()).map(|_| std::sync::Mutex::new(land::Notes::default())).collect();
+            let job_torn: Vec<std::sync::Mutex<Vec<usize>>> = (0..jobs.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
-                if let Some(check) = &check {
-                    for i in jobs[j].clone() {
-                        // SAFETY: as below.
-                        unsafe { check.look(i, data) };
+                let mut untorn: Vec<usize> = Vec::with_capacity(jobs[j].len());
+                let mut local_torn: Vec<usize> = Vec::new();
+                for i in jobs[j].clone() {
+                    let ok = if let Some(check) = &check {
+                        // SAFETY: `data` holds the completed copy-queue readback for this fetch.
+                        unsafe { check.look(i, data) }
+                    } else {
+                        true
+                    };
+                    if ok {
+                        untorn.push(i);
+                    } else {
+                        local_torn.push(i);
                     }
                 }
                 let mut notes = land::Notes::default();
-                for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+                for run in untorn.chunk_by(|&a, &b| std::sync::Arc::ptr_eq(&pieces[a].0, &pieces[b].0)) {
                     let addressed: Vec<(usize, usize, usize)> =
-                        run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)).collect();
+                        run.iter().map(|&idx| (pieces[idx].1, pieces[idx].2, data + pieces[idx].3 as usize)).collect();
                     // SAFETY: the mapping of the fetched bytes, `total` of
-                    // them; the copy into it has run, and the next waits
-                    // for this call.
-                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    // them; the copy into it has run, and every piece in `run`
+                    // passed `check.look` (untorn).
+                    put.fetch_add(unsafe { pieces[run[0]].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
                 }
                 *job_notes[j].lock().unwrap_or_else(|e| e.into_inner()) = notes;
+                if !local_torn.is_empty() {
+                    *job_torn[j].lock().unwrap_or_else(|e| e.into_inner()) = local_torn;
+                }
                 land::spent(land::stat::CARD_ALL, working);
             });
             let mut merged_notes = land::Notes::default();
@@ -5833,21 +5849,129 @@ impl Host {
                 merged_notes.extend_from(slot.into_inner().unwrap_or_else(|e| e.into_inner()));
             }
             merged_notes.flush();
+            for slot in job_torn {
+                torn_indices.extend(slot.into_inner().unwrap_or_else(|e| e.into_inner()));
+            }
             land::count(land::stat::JOBS, jobs.len() as u64);
             written = put.into_inner();
         } else {
             let mut title = Vec::new();
             for (i, (shadow, lo, hi, at)) in pieces.iter().enumerate() {
                 if let Some(check) = &check {
-                    // SAFETY: as below.
-                    unsafe { check.look(i, data) };
+                    // SAFETY: `data` holds the completed copy-queue readback for this fetch.
+                    if !unsafe { check.look(i, data) } {
+                        torn_indices.push(i);
+                        continue;
+                    }
                 }
                 // SAFETY: the mapping of the fetched bytes, `total` of them;
-                // the copy into it has run.
+                // the copy into it has run and passed `check.look`.
                 let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
                 let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
                 shadow.walls_merged(gpu.len(), merged);
                 written += merged as u64;
+            }
+        }
+        // Rescue any mid-flight torn copy-queue pieces via a single serialized
+        // `DIRECT`-queue copy into `f.buffer`, then merge with `after` (`behind`)
+        // BEFORE `relay_fetched(after)` so torn bytes NEVER enter title RAM.
+        if !torn_indices.is_empty()
+            && let Some(f) = fetch.as_mut()
+            && let Some((rescue_buf, rescue_data, _)) = f.buffer.clone()
+        {
+            if f.rescue_list.is_none() {
+                f.rescue_list = self.make_prelude();
+            }
+            if let Some((allocator, list)) = f.rescue_list.clone() {
+                f.sent += 1;
+                let rescue_sent = f.sent;
+                crate::hang_watch::note_relay_fetch_sent(rescue_sent);
+                let mut rescue_spans: Vec<(usize, u64)> = Vec::with_capacity(torn_indices.len());
+                let mut offset = 0u64;
+                for &idx in &torn_indices {
+                    let (_, lo, hi, _) = &pieces[idx];
+                    rescue_spans.push((idx, offset));
+                    offset += (hi - lo) as u64;
+                }
+                // SAFETY: `rescue_list` is owned exclusively by `victory-relay` and
+                // waited for before reuse; `rescue_buf` already fits all `pieces` so
+                // any subset fits; `self.queue` (`DIRECT`) serializes behind prior work.
+                let rescued_ok = unsafe {
+                    (|| -> windows::core::Result<()> {
+                        allocator.Reset()?;
+                        list.Reset(&allocator, None)?;
+                        for &(idx, dst_off) in &rescue_spans {
+                            let (shadow, lo, hi, _) = &pieces[idx];
+                            list.CopyBufferRegion(&rescue_buf, dst_off, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                        }
+                        list.Close()?;
+                        let lists = [Some(list.cast::<ID3D12CommandList>()?)];
+                        self.queue.ExecuteCommandLists(&lists);
+                        self.card_sent();
+                        self.queue.Signal(&f.fence, rescue_sent)?;
+                        f.fence.SetEventOnCompletion(rescue_sent, f.event)?;
+                        crate::hang_watch::set_relay(crate::hang_watch::RelayStage::FetchWaitDirect);
+                        let status = wait_fence_watchdog(
+                            Some(&self.device),
+                            &f.fence,
+                            rescue_sent,
+                            f.event,
+                            "relay_fetch_rescue",
+                        );
+                        let completed = f.fence.GetCompletedValue();
+                        crate::hang_watch::note_relay_fetch_done(rescue_sent);
+                        if status != WAIT_OBJECT_0 || completed == u64::MAX || completed < rescue_sent {
+                            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                                0x887A_0005u32 as i32,
+                            )));
+                        }
+                        Ok(())
+                    })()
+                };
+                match rescued_ok {
+                    Ok(()) => {
+                        crate::hang_watch::set_relay(crate::hang_watch::RelayStage::LandingMerge);
+                        if land::on() {
+                            let mut rescue_notes = land::Notes::default();
+                            for run in rescue_spans.chunk_by(|a, b| std::sync::Arc::ptr_eq(&pieces[a.0].0, &pieces[b.0].0)) {
+                                let addressed: Vec<(usize, usize, usize)> = run
+                                    .iter()
+                                    .map(|&(idx, dst_off)| (pieces[idx].1, pieces[idx].2, rescue_data + dst_off as usize))
+                                    .collect();
+                                // SAFETY: `rescue_buf` copy completed on `self.queue` (`DIRECT`).
+                                written += unsafe { pieces[run[0].0].0.land_card(&addressed, after, &mut rescue_notes) };
+                            }
+                            rescue_notes.flush();
+                        } else {
+                            let mut title = Vec::new();
+                            for &(idx, dst_off) in &rescue_spans {
+                                let (shadow, lo, hi, _) = &pieces[idx];
+                                // SAFETY: `rescue_buf` copy completed on `self.queue` (`DIRECT`).
+                                let gpu = unsafe {
+                                    std::slice::from_raw_parts((rescue_data + dst_off as usize) as *const u8, hi - lo)
+                                };
+                                let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
+                                shadow.walls_merged(gpu.len(), merged);
+                                written += merged as u64;
+                            }
+                        }
+                        let total_rescued = torn::RESCUED.fetch_add(torn_indices.len() as u64, Ordering::Relaxed)
+                            + torn_indices.len() as u64;
+                        if total_rescued == torn_indices.len() as u64 || total_rescued.is_power_of_two() {
+                            tracing::warn!(
+                                pieces = torn_indices.len(),
+                                total_rescued,
+                                "rescued mid-flight torn copy-queue piece(s) via direct-queue re-fetch"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        fail(format_args!(
+                            "torn copy-queue rescue re-fetch failed for {} piece(s) ({e})",
+                            torn_indices.len()
+                        ));
+                    }
+                }
             }
         }
         land::spent(land::stat::CARD, merging);
@@ -6242,6 +6366,7 @@ impl Host {
                 }
             }
             join_ranges(written, ranges);
+            flight::sync_written_hull(written);
             crate::hang_watch::set_flights_in_air(*lists);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
@@ -7107,6 +7232,7 @@ impl Host {
                 }
                 line.settling = true;
                 line.written.clear();
+                flight::sync_written_hull(&line.written);
                 line.lists = 0;
                 crate::hang_watch::set_flights_in_air(0);
                 std::mem::take(&mut line.line)

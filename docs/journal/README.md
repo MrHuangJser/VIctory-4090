@@ -11,7 +11,7 @@
 - **岸边混合水线道具闪烁**：[2026-12-13 岸边混合水线透明批次二值闪烁排查与 `replay/play.rs` 可转型纹理修复](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md)（实锤为原生 CPU 工作线程混合水线分桶竞态，非 `victory` 缺陷；已修复离线回放 `CreateCommittedResource3`）。
 - **草地地形 VT 闪烁**：[2026-12-13 bindless UAV 增强屏障、RDNA2 `d16` 整数图像与 HWRT 屏障修复](graphics/2026-12-13-terrain-vt-barrier-flicker.md)（双轮无损 4,200 帧零闪烁签收，零 FPS 回归）。
 - **车灯条纹**：[J113 最近证据](graphics/2026-12-12-headlights.md#j113)。C1 已移除；C2 对路牌场景有改善，后续四像素归约尚无同场开关对照。
-- **长时间冻结**：[2026-12-13 `texback::TICKETS` ↔ `xmem::PHYSICAL` 静默死锁修复与 `hang_watch` 看门狗](stability/2026-12-13-texback-physical-deadlock-and-hang-watch.md)（另见 [J112 锁顺序、驻留与看门狗](stability/2026-12-12-freeze.md#j112)）。
+- **长时间冻结**：[2026-12-13 撕裂回读直队抢救与字节粒度合并加固](stability/2026-12-13-relay-torn-fetch-and-merge-hardening.md) · [2026-12-13 `texback::TICKETS` ↔ `xmem::PHYSICAL` 静默死锁修复与 `hang_watch` 看门狗](stability/2026-12-13-texback-physical-deadlock-and-hang-watch.md)（另见 [J112 锁顺序、驻留与看门狗](stability/2026-12-12-freeze.md#j112)）。
 - **长玩 `Close()` 0x80070057**：[2026-12-13 跨格式 `CopyTextureRegion` 与 `placed_twins` 中转防护](stability/2026-12-13-close-copy-invalidarg.md)。
 - **文档维护**：[本次清理、迁移和验证](engineering/2026-12-12-docs.md)；[新增记录规则](../../AGENTS.md#journal-rules)。
 
@@ -25,6 +25,7 @@
 - [J110–J112 · 长时间冻结、显存与 D16 误判](stability/2026-12-12-freeze.md)
 - [12-13 · 长玩 `Close()` 0x80070057：跨格式 `CopyTextureRegion` 与 `placed_twins` 中转防护](stability/2026-12-13-close-copy-invalidarg.md)
 - [12-13 · `texback::TICKETS` ↔ `xmem::PHYSICAL` 静默死锁修复、`victory-send` 预录制自锁防护与 `hang_watch` 看门狗](stability/2026-12-13-texback-physical-deadlock-and-hang-watch.md)
+- [12-13 · 异步拷贝撕裂回读直队抢救、`victory_safe_merge` 字节粒度部分字合并与 `beside`/重映射防写穿加固](stability/2026-12-13-relay-torn-fetch-and-merge-hardening.md)
 
 ## 画面与着色器
 

@@ -11,7 +11,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 - **Grass terrain VT flicker**: [2026-12-13 bindless UAV enhanced barriers, RDNA2 `d16` integer image & HWRT barrier fix](graphics/2026-12-13-terrain-vt-barrier-flicker.md) (signed off across 2 consecutive lossless runs / 4,200 frames, 0 defects, 0 FPS regression).
 - **Per-shader audit**: [missing join input and three offline comparisons](graphics/2026-12-13-shader-audit.md). Next, record the fallback actually selected.
 - **Headlight bands**: [J113 evidence](graphics/2026-12-12-headlights.md#j113). C1 is gone. C2 improved the signpost scene; there is no matched toggle comparison for the later quad reduction.
-- **Long-session freeze**: [2026-12-13 `texback::TICKETS` ↔ `xmem::PHYSICAL` deadlock fix & `hang_watch`](stability/2026-12-13-texback-physical-deadlock-and-hang-watch.md) (see also [J112 lock order, residency and watchdog](stability/2026-12-12-freeze.md#j112)).
+- **Long-session freeze**: [2026-12-13 torn-fetch direct rescue & byte-granular merge hardening](stability/2026-12-13-relay-torn-fetch-and-merge-hardening.md) · [2026-12-13 `texback::TICKETS` ↔ `xmem::PHYSICAL` deadlock fix & `hang_watch`](stability/2026-12-13-texback-physical-deadlock-and-hang-watch.md) (see also [J112 lock order, residency and watchdog](stability/2026-12-12-freeze.md#j112)).
 - **Long-play `Close()` 0x80070057**: [2026-12-13 cross-family `CopyTextureRegion` & `placed_twins` bridge](stability/2026-12-13-close-copy-invalidarg.md).
 - **Documentation**: [migration and checks](engineering/2026-12-12-docs.md); [new entry rules](../../../AGENTS.md#journal-rules).
 
@@ -25,6 +25,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 - [J110–J112 · Freezes, VRAM and the D16 false positive](stability/2026-12-12-freeze.md)
 - [12-13 · Long-play `Close()` 0x80070057: cross-family `CopyTextureRegion` & `placed_twins` bridge](stability/2026-12-13-close-copy-invalidarg.md)
 - [12-13 · `texback::TICKETS` ↔ `xmem::PHYSICAL` silent deadlock fix, `victory-send` pre-prep guard & `hang_watch`](stability/2026-12-13-texback-physical-deadlock-and-hang-watch.md)
+- [12-13 · Async copy-queue torn-fetch direct rescue, byte-granular partial-dword `victory_safe_merge`, and locked `beside` / remap hardening](stability/2026-12-13-relay-torn-fetch-and-merge-hardening.md)
 
 ## Rendering and shaders
 

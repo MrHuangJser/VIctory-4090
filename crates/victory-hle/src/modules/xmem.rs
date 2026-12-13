@@ -2459,6 +2459,11 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, mut lazy: bool
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    // Wait for any in-flight GPU shader writeback overlapping `[base, base + n*PAGE)`
+    // strictly BEFORE acquiring any `xmem` lock (fast ~2 ns hull check when disjoint).
+    if n > 0 {
+        victory_gpu::land_before_remap(base as u64, (n * PAGE) as u64);
+    }
     if port_on()
         && let Some(pages) = &pages
     {
@@ -2891,6 +2896,11 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         let mut ops: Vec<Op> = Vec::new();
         // (The group's pages are among the next `GROUP`.)
         let next: Vec<(usize, usize)> = wanted[at..].iter().take(GROUP).map(|w| (w.0, PAGE)).collect();
+        // Wait for any overlapping in-flight GPU shader writebacks strictly
+        // outside all `xmem` locks (~2 ns fast path when disjoint).
+        for &(va, len) in &next {
+            victory_gpu::land_before_remap(va as u64, len as u64);
+        }
         let (_changing, mut physical) = remapping_and_views(&next);
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
@@ -4592,6 +4602,50 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     materialize_for(address as usize, size, Touch::TitleCall);
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        if size > 0 {
+            if let Some((page_at, page_len)) = page_aligned_range(address as usize, size) {
+                victory_gpu::land_before_remap(page_at as u64, page_len as u64);
+            }
+        } else if victory_gpu::written_hull_may_overlap(address as u64, 0) {
+            // `MEM_RELEASE` (`size == 0`) frees the entire reservation sharing
+            // `AllocationBase`, which may span multiple homogeneous `VirtualQuery`
+            // regions. Walk them all so no pending writeback lands after release.
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: plain query on the title's own `VirtualFree` address.
+            let got = unsafe {
+                windows_sys::Win32::System::Memory::VirtualQuery(
+                    address,
+                    &mut mbi,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if got != 0 && !mbi.AllocationBase.is_null() {
+                let base = mbi.AllocationBase as usize;
+                let mut cur = base;
+                let mut total = 0usize;
+                while {
+                    let mut seg = MEMORY_BASIC_INFORMATION::default();
+                    // SAFETY: walking regions inside the live reservation `AllocationBase`.
+                    let n = unsafe {
+                        windows_sys::Win32::System::Memory::VirtualQuery(
+                            cur as *const c_void,
+                            &mut seg,
+                            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                        )
+                    };
+                    if n == 0 || seg.AllocationBase != mbi.AllocationBase || seg.RegionSize == 0 {
+                        false
+                    } else {
+                        total = total.saturating_add(seg.RegionSize);
+                        cur = cur.saturating_add(seg.RegionSize);
+                        true
+                    }
+                } {}
+                if total > 0 {
+                    victory_gpu::land_before_remap(base as u64, total as u64);
+                }
+            }
+        }
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.

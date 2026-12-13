@@ -118,6 +118,70 @@ fn changed_records_are_found_and_taken() {
     assert_ne!(seen[200 * 32..201 * 32], title[200 * 32..201 * 32]);
 }
 
+#[test]
+fn partial_dword_merge_never_clobbers_concurrent_sibling_u16() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+
+    assert!(on());
+    let page = Pages::new(4096);
+    // SAFETY: zero-initializing our own 4 KiB page.
+    unsafe { std::ptr::write_bytes(page.0, 0, 4096) };
+
+    // Layout: each 4-byte dword holds a GPU-owned low `u16` (bytes 0..2) and a
+    // CPU-owned high `u16` (bytes 2..4). A concurrent CPU thread monotonically
+    // increments every high `u16` while `safecopy::merge` repeatedly merges
+    // changes to the low `u16`s. With whole-dword `vpmaskmovd` RMW, the merge
+    // would roll back the sibling `u16`; with byte-granular partial-dword stores,
+    // the sibling `u16` must NEVER lose an increment.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_cpu = stop.clone();
+    let page_addr = page.0 as usize;
+    let cpu = std::thread::spawn(move || {
+        let mut expected = [0u16; 16];
+        let mut iters = 0u32;
+        while !stop_cpu.load(Ordering::Relaxed) {
+            for (i, exp) in expected.iter_mut().enumerate() {
+                let slot = (page_addr + i * 4 + 2) as *const AtomicU16;
+                // SAFETY: aligned `u16` inside `page` owned by this test until `cpu.join()`.
+                let cur = unsafe { (*slot).load(Ordering::Relaxed) };
+                assert_eq!(
+                    cur, *exp,
+                    "sibling u16 at dword {i} was clobbered by partial-dword merge (iter={iters})"
+                );
+                let next = exp.wrapping_add(1);
+                // SAFETY: same aligned `u16` slot.
+                unsafe { (*slot).store(next, Ordering::Relaxed) };
+                *exp = next;
+            }
+            iters = iters.wrapping_add(1);
+        }
+        expected
+    });
+
+    let mut held = [0u8; 64];
+    let mut now = [0u8; 64];
+    for step in 1u16..=20_000 {
+        for i in 0..16 {
+            let bytes = step.to_le_bytes();
+            now[i * 4] = bytes[0];
+            now[i * 4 + 1] = bytes[1];
+            // High `u16` (bytes 2..4) stays equal in `now` and `held` (unchanged by GPU).
+        }
+        // SAFETY: 64-byte aligned stretch inside `page`, disjoint `now`/`held`.
+        let merged = unsafe { merge(page.0, now.as_ptr(), held.as_mut_ptr(), 64, false) };
+        assert!(merged.there);
+        assert_eq!(merged.new, 2);
+    }
+    stop.store(true, Ordering::Relaxed);
+    let expected = cpu.join().expect("CPU writer thread must not observe any clobbered sibling u16");
+    for (i, exp) in expected.iter().enumerate() {
+        let slot = (page.0 as usize + i * 4 + 2) as *const AtomicU16;
+        // SAFETY: aligned `u16` inside `page`.
+        assert_eq!(unsafe { (*slot).load(Ordering::Relaxed) }, *exp);
+    }
+}
+
 /// The dwords that changed are stored, and no byte of any other, at
 /// every alignment and length; a page that is not there fails.
 #[test]

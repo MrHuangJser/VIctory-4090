@@ -65,7 +65,7 @@ pub mod heap_hooks;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
-pub use host::hud;
+pub use host::{hud, land_before_remap, written_hull_may_overlap};
 #[cfg(windows)]
 pub mod hwrt;
 #[cfg(windows)]

@@ -55,6 +55,29 @@ fn a_piece_caught_in_between_is_fetched_again() {
     assert_eq!(landed(&four, &[(0, 2), (1, 2), (2, 2), (3, 2)], false), (5, 1));
 }
 
+#[test]
+fn torn_piece_is_flagged_and_excluded_until_rescued() {
+    // Untorn piece matches expected hash; torn piece (1 bit flipped mid-flight)
+    // mismatches, is recorded in `Suspects`, and clears once a clean fetch lands.
+    let clean: Vec<u8> = (0..65_536u32).map(|i| (i.wrapping_mul(1_664_525) >> 16) as u8).collect();
+    let expected = hash(&clean);
+    let mut torn_bytes = clean.clone();
+    torn_bytes[12_345] ^= 0x80;
+    assert_ne!(hash(&torn_bytes), expected);
+
+    let piece: Piece = (42, 7);
+    let mut suspects = Suspects::default();
+    assert!(!suspects.wanted(piece, false));
+
+    // Torn fetch: `same == false` inserts into `suspects` so later flights re-check it.
+    suspects.fetched(piece, hash(&torn_bytes) == expected);
+    assert!(suspects.wanted(piece, false));
+
+    // Clean fetch: `same == true` clears `suspects`.
+    suspects.fetched(piece, hash(&clean) == expected);
+    assert!(!suspects.wanted(piece, false));
+}
+
 /// What the hash costs (ignored: a measurement): pieces that just came
 /// down, hashed alone, compared with what the CPU's side holds (as the
 /// merge begins), and both.

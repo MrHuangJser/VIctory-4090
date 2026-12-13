@@ -27,12 +27,12 @@ use std::sync::atomic::AtomicU8;
 
 use super::*;
 
-/// `VICTORY_FETCH_CHECK=1`; off by default until a run has shown how often a
-/// piece is caught (the frame-rate line says so) and what the hashes cost
-/// (3-4 ms for 96 MB beside the merge, spread over the threads that land).
+/// `VICTORY_FETCH_CHECK` (default ON with `VICTORY_RELAY_COPY`; set `=0` to
+/// opt out): hashes each piece fetched on the async copy queue against the
+/// flight's compare hash so mid-flight torn pieces are NEVER merged into live
+/// title memory and are instead re-fetched synchronously on the direct queue.
 pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FETCH_CHECK").is_some_and(|v| v == "1"))
+    crate::toggled!("VICTORY_FETCH_CHECK")
 }
 
 /// A piece: its copy's number, and the piece.
@@ -41,6 +41,8 @@ pub(super) type Piece = (u64, u32);
 /// Since the last frame-rate line: pieces fetched and hashed, those found
 /// suspect, and those fetched because an earlier fetch was.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Total torn copy-queue pieces rescued via direct-queue re-fetch before merge.
+pub(super) static RESCUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The pieces whose last fetch was not what a flight ended with.
 #[derive(Default)]
@@ -128,22 +130,27 @@ impl Check {
 
     /// Looks at the piece that part `i` of what is landed is of, if none of
     /// its parts was looked at: on the thread that lands it, just before, so
-    /// that its bytes are near.
+    /// that its bytes are near. Returns `true` when the piece is untorn (or
+    /// uncompared), and `false` when its hash mismatches the flight's compare
+    /// hash (torn mid-flight readback — caller MUST skip merging and rescue).
     ///
     /// # Safety
     /// What was fetched is at `data`, and stays as it is during the call.
-    pub(super) unsafe fn look(&self, i: usize, data: usize) {
-        let i = self.within[i];
-        if self.found[i].load(Ordering::Relaxed) != 0 {
-            return;
+    pub(super) unsafe fn look(&self, i: usize, data: usize) -> bool {
+        let idx = self.within[i];
+        let prev = self.found[idx].load(Ordering::Acquire);
+        if prev != 0 {
+            return prev != 2;
         }
-        let Some(hash) = self.of[i].1 else {
-            return;
+        let Some(hash) = self.of[idx].1 else {
+            return true;
         };
-        let (_, from, to, at) = &self.copies[i];
+        let (_, from, to, at) = &self.copies[idx];
         // SAFETY: the caller's.
         let bytes = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, to - from) };
-        self.found[i].store(if self::hash(bytes) == hash { 1 } else { 2 }, Ordering::Relaxed);
+        let state = if self::hash(bytes) == hash { 1 } else { 2 };
+        self.found[idx].store(state, Ordering::Release);
+        state != 2
     }
 
     /// All is landed: what was found is kept for later flights.

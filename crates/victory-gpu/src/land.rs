@@ -866,12 +866,13 @@ unsafe fn piece_at(
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
-    // From here until the piece is put the runtime changes no mapping: our
-    // view's address stays where the title sees `title`. Not waited for: if
-    // a change is under way, what the record of the views says now does
-    // ([`anytime`]), or the title's own address.
-    let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
-    let beside = if beside { crate::inplace::beside(title, end) } else { None };
+    // From here until the piece is put the runtime changes no mapping in
+    // `[title, title + end)`: our view's address stays where the title sees
+    // `title`. Never use `inplace::beside` without holding `reading` (if a
+    // remap of this range is in flight, fall back to the title VA where VEH
+    // guards against unmapped pages).
+    let reading = beside.then(|| crate::watch::title_memory_reading_of_now(title, end)).flatten();
+    let beside = if reading.is_some() { crate::inplace::beside(title, end) } else { None };
     notes.stats.pieces += 1;
     if beside.is_some() {
         notes.stats.beside += 1;
