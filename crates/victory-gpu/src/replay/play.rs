@@ -848,6 +848,66 @@ impl Player {
                 unsafe { std::mem::transmute::<[u32; 5], D3D12_CLEAR_VALUE>(c) }
             });
             let clear = clear.as_ref().map(|c| c as *const _);
+            let castable_r32 = !is_buffer
+                && matches!(r.place, Place::Committed { .. } | Place::BackBuffer {})
+                && matches!(r.desc.format, 39 | 42)
+                && (r.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0
+                && (r.desc.flags
+                    & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+                        | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0))
+                    == 0
+                && r.desc.samples[0] <= 1;
+            let try_committed3 = |p: &D3D12_HEAP_PROPERTIES,
+                                  hflags: D3D12_HEAP_FLAGS,
+                                  clr: Option<*const D3D12_CLEAR_VALUE>,
+                                  out: &mut Option<ID3D12Resource>|
+             -> Option<windows::core::Result<()>> {
+                if !castable_r32 {
+                    return None;
+                }
+                let device10 = self.device.cast::<ID3D12Device10>().ok()?;
+                let desc1 = D3D12_RESOURCE_DESC1 {
+                    Dimension: desc.Dimension,
+                    Alignment: desc.Alignment,
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    DepthOrArraySize: desc.DepthOrArraySize,
+                    MipLevels: desc.MipLevels,
+                    Format: desc.Format,
+                    SampleDesc: desc.SampleDesc,
+                    Layout: desc.Layout,
+                    Flags: desc.Flags,
+                    SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+                };
+                use windows::Win32::Graphics::Dxgi::Common::{
+                    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_UINT,
+                    DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                };
+                let formats: &[DXGI_FORMAT] = if r.desc.format == 39 {
+                    &[
+                        DXGI_FORMAT_R32_UINT,
+                        DXGI_FORMAT_R32_FLOAT,
+                        DXGI_FORMAT_R32_SINT,
+                        DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                    ]
+                } else {
+                    &[DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP]
+                };
+                // SAFETY: valid `D3D12_RESOURCE_DESC1`, heap properties, castable formats, and output pointer.
+                let res = unsafe {
+                    device10.CreateCommittedResource3(
+                        p,
+                        hflags,
+                        &desc1,
+                        D3D12_BARRIER_LAYOUT_COMMON,
+                        clr,
+                        None::<&ID3D12ProtectedResourceSession>,
+                        Some(formats),
+                        out,
+                    )
+                };
+                if res.is_ok() { Some(res) } else { None }
+            };
             // SAFETY: plain creation from a description the host took.
             let result = unsafe {
                 match &r.place {
@@ -864,33 +924,42 @@ impl Player {
                     },
                     Place::Committed { props: p, flags } => {
                         let p = props(p, moved);
-                        let state = if p.Type == D3D12_HEAP_TYPE_READBACK {
-                            D3D12_RESOURCE_STATE_COPY_DEST
+                        let hflags = D3D12_HEAP_FLAGS(flags & !DROP);
+                        if let Some(ok) = try_committed3(&p, hflags, clear, &mut made) {
+                            ok
                         } else {
-                            D3D12_RESOURCE_STATE_COMMON
-                        };
-                        self.device.CreateCommittedResource(
-                            &p,
-                            D3D12_HEAP_FLAGS(flags & !DROP),
-                            &desc,
-                            state,
-                            clear,
-                            &mut made,
-                        )
+                            let state = if p.Type == D3D12_HEAP_TYPE_READBACK {
+                                D3D12_RESOURCE_STATE_COPY_DEST
+                            } else {
+                                D3D12_RESOURCE_STATE_COMMON
+                            };
+                            self.device.CreateCommittedResource(
+                                &p,
+                                hflags,
+                                &desc,
+                                state,
+                                clear,
+                                &mut made,
+                            )
+                        }
                     }
                     Place::BackBuffer {} => {
                         let p = D3D12_HEAP_PROPERTIES {
                             Type: D3D12_HEAP_TYPE_DEFAULT,
                             ..Default::default()
                         };
-                        self.device.CreateCommittedResource(
-                            &p,
-                            D3D12_HEAP_FLAG_NONE,
-                            &desc,
-                            D3D12_RESOURCE_STATE_COMMON,
-                            None,
-                            &mut made,
-                        )
+                        if let Some(ok) = try_committed3(&p, D3D12_HEAP_FLAG_NONE, None, &mut made) {
+                            ok
+                        } else {
+                            self.device.CreateCommittedResource(
+                                &p,
+                                D3D12_HEAP_FLAG_NONE,
+                                &desc,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                None,
+                                &mut made,
+                            )
+                        }
                     }
                 }
             };

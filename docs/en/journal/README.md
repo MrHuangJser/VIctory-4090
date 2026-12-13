@@ -6,6 +6,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Where to resume
 
+- **Shoreline mixed-waterline bottle flicker**: [2026-12-13 shoreline transparent batch binary toggle & `replay/play.rs` castable texture fix](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md) (confirmed vanilla title CPU worker race on a mixed-waterline batch, not a `victory` defect; fixed offline replay `CreateCommittedResource3`).
 - **Grass terrain VT flicker**: [2026-12-13 bindless UAV enhanced barriers, RDNA2 `d16` integer image & HWRT barrier fix](graphics/2026-12-13-terrain-vt-barrier-flicker.md) (signed off across 2 consecutive lossless runs / 4,200 frames, 0 defects, 0 FPS regression).
 - **Per-shader audit**: [missing join input and three offline comparisons](graphics/2026-12-13-shader-audit.md). Next, record the fallback actually selected.
 - **Headlight bands**: [J113 evidence](graphics/2026-12-12-headlights.md#j113). C1 is gone. C2 improved the signpost scene; there is no matched toggle comparison for the later quad reduction.
@@ -25,6 +26,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Rendering and shaders
 
+- [12-13 · Shoreline mixed-waterline transparent batch binary flicker & `replay/play.rs` castable texture fix](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md)
 - [12-13 · Grass terrain VT tile blurry↔sharp flicker: bindless UAV enhanced barriers & DLSS planes](graphics/2026-12-13-terrain-vt-barrier-flicker.md)
 - [12-13 · Per-shader audit: default translation misses a missing join input](graphics/2026-12-13-shader-audit.md)
 - [12-12 · Daylight shadows and character blackouts (buffer ownership corrected; visual link open)](graphics/2026-12-12-daylight-flicker.md)
