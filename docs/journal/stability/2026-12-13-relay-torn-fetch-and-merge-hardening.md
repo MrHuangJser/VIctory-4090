@@ -34,5 +34,14 @@
 
 ## 未决事项与下一步
 
-- **长时实机验证（待用户实机跑测）**：若长时运行中捕获到撕裂回读，日志将出现 `rescued mid-flight torn copy-queue piece(s) via direct-queue re-fetch`。
+- **长时实机验证（待用户实机跑测）**：本轮保留 Bug #2（`safecopy.rs` 字节粒度合并）与 Bug #3（`land.rs` 加锁 `beside` + `xmem.rs` `land_before_remap`），待实机复测确认回写时间与画面稳定性。
 - 若需与外部脚本运行时（`VICTORY_SCRIPT_RUNTIME_DIR`）或 `SimRate=120`（`VICTORY_FRAME_INTERVAL_US=8333`）解耦，建议做对照实机验证。
+
+## 撤回与修正（2026-12-13，紧随 `6d35166e` 实机回测）
+
+- **撤回范围**：仅撤回 `6d35166e` 中 **Bug #1** 的两处改动——将 `VICTORY_FETCH_CHECK` 恢复为默认关闭（需显式 `=1` 启用），并移除 `host.rs` `relay_card_back` 中的同步 `DIRECT` 队列 `rescue_list` 重拉路径（以及 `RelayFetch::rescue_list`）。**Bug #2（`safecopy.rs` 部分 dword 字节粒度合并）与 Bug #3（`land.rs` 加锁 `beside` + `xmem.rs`/`host/flight.rs` seqlock `land_before_remap`）经逐行复核确认干净，继续保留生效。**
+- **实测回归证据（`6d35166e` 实机日志与 4K 录屏）**：
+  1. **10× 回写停顿**：在 `VICTORY_RELAY_COPY=1` 下，后续飞行或同一 64 KiB 片内的常规 CPU `card_before` 刷新每帧触发 **`5.6..12.3` 片** `Check::look` 哈希不匹配；每帧同步提交 `DIRECT` 队列 `rescue_list` 并等待排空整条直接队列，使 `merging what was fetched` 从 `2.2..3.8 ms` 暴涨至 `21.4..34.8 ms`，`BK (cpu_back_ms)` 从 `9.3..12.5 ms` 暴涨至 `24.0..39.7 ms`（峰值 `82.6 ms`，触发 `1,053.2 ms` / `8.2 FPS` 卡顿及 DLSS-FG `Couldn't lock mutex` / `Out of order frame`）。
+  2. **陈旧 `after` 静默丢写回与 `Shadow::held` 倒流覆盖**：`rescue_list` 在 `self.queue` 靠后位置执行（实际晚于后续飞行及中间 CPU 刷新），却以旧飞行序号 `after = behind` 合并，导致 `Shadow::land_card` 通过 `sent.near(behind)` 误跳过新 GPU 写回，并将未来飞行字节写入 `Shadow::held`，下一飞行落地时把标题内存向后回滚，伴随人物湿润皮肤/衣物 mip 1–2 帧闪烁与水面泡沫 2 帧消失。
+  3. **`f.suspects` 持久滞留**：抢救后 `found[idx]` 仍为 `2`，导致 `check.done` 持续将片留在 `f.suspects` 中放大后续拉取。
+- **恢复后预期**：`BK` 回落至 `~10 ms`、`merging` 回落至 `~2.5 ms`，并消除陈旧 `after` 丢写回与 `Shadow::held` 倒流覆盖；若无损实机仍观察到贴图闪烁，将针对精确过场窗口做 4 帧离线回放抓帧排查。

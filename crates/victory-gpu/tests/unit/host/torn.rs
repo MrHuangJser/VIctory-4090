@@ -56,7 +56,7 @@ fn a_piece_caught_in_between_is_fetched_again() {
 }
 
 #[test]
-fn torn_piece_is_flagged_and_excluded_until_rescued() {
+fn torn_piece_is_flagged_in_suspects_until_clean_fetch() {
     // Untorn piece matches expected hash; torn piece (1 bit flipped mid-flight)
     // mismatches, is recorded in `Suspects`, and clears once a clean fetch lands.
     let clean: Vec<u8> = (0..65_536u32).map(|i| (i.wrapping_mul(1_664_525) >> 16) as u8).collect();

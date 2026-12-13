@@ -2617,11 +2617,6 @@ pub(super) fn sender_wait(done: impl Fn(&Line) -> bool) {
 /// behind the submission lock), and the memory the pieces come down to.
 pub(super) struct RelayFetch {
     pub(super) list: Prelude,
-    /// Lazily-created `DIRECT` command list used only when `queue.is_some()`
-    /// (`VICTORY_RELAY_COPY=1`) catches a mid-flight torn piece and must
-    /// re-fetch it sequentially on `self.queue` (a `COPY` list cannot execute
-    /// on a `DIRECT` queue).
-    pub(super) rescue_list: Option<Prelude>,
     /// With [`relay_copy`]: the card's copy queue, which `list` is for.
     pub(super) queue: Option<ID3D12CommandQueue>,
     pub(super) fence: ID3D12Fence,

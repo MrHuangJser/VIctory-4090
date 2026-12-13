@@ -34,5 +34,14 @@
 
 ## Open Items & Next Steps
 
-- **Long-session live soak test (pending user live run)**: Any torn copy-queue readback caught in live play will log `rescued mid-flight torn copy-queue piece(s) via direct-queue re-fetch`.
+- **Long-session live soak test (pending user live run)**: Bug #2 (`safecopy.rs` byte-granular merge) and Bug #3 (`land.rs` locked `beside` + `xmem.rs` `land_before_remap`) remain active; re-verify writeback latency and visual stability in live play.
 - For full isolation against external script runtimes (`VICTORY_SCRIPT_RUNTIME_DIR`) or `SimRate=120` (`VICTORY_FRAME_INTERVAL_US=8333`), run a matched A/B live soak.
+
+## Retraction & Correction (2026-12-13, Following Live Re-Test of `6d35166e`)
+
+- **Retracted Scope**: Reverted ONLY **Bug #1** from `6d35166e` — restored `VICTORY_FETCH_CHECK` to opt-in (`=1`), and removed the synchronous `DIRECT`-queue `rescue_list` path in `host.rs` `relay_card_back` (and `RelayFetch::rescue_list`). **Bug #2 (`safecopy.rs` byte-granular partial-dword merge) and Bug #3 (`land.rs` locked `beside` + `xmem.rs`/`host/flight.rs` seqlock `land_before_remap`) were re-audited clean and remain active.**
+- **Live Regression Evidence (`6d35166e` live log & 4K clip)**:
+  1. **10× Writeback Stall**: Under `VICTORY_RELAY_COPY=1`, routine concurrent flights and CPU `card_before` refreshes in the same 64 KiB piece caused **`5.6..12.3` pieces/frame** to mismatch `Check::look`. Synchronously submitting `rescue_list` onto the `DIRECT` queue and waiting to drain it pushed `merging what was fetched` from `2.2..3.8 ms` to `21.4..34.8 ms` and `BK (cpu_back_ms)` from `9.3..12.5 ms` to `24.0..39.7 ms` (peaking `82.6 ms`, triggering a `1,053.2 ms` / `8.2 FPS` hitch plus DLSS-FG `Couldn't lock mutex` / `Out of order frame`).
+  2. **Stale-`after` Dropped GPU Writebacks & Backwards `Shadow::held` Time-Travel**: `rescue_list` executed on `self.queue` after later flights and intermediate CPU refreshes, yet merged using stale `after = behind`, causing `Shadow::land_card` (`sent.near(behind)`) to drop fresh GPU writebacks and plant future-flight bytes into `Shadow::held` (rewinding title RAM when the next flight landed), coinciding with 1–2 base-frame character skin/clothing mip popping and 2-frame water-foam dropouts.
+  3. **Persistent `f.suspects` Amplification**: Leaving `found[idx] == 2` after rescue kept pieces permanently in `f.suspects`.
+- **Expected Recovery**: `BK` returns to `~10 ms`, `merging` to `~2.5 ms`, and stale-`after` drops / `Shadow::held` rewinds cease immediately. If any texture flicker persists in lossless capture, a 4-frame `VICTORY_RECORD` will isolate the exact pass deterministically.
