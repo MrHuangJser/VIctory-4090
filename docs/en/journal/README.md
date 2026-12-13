@@ -6,6 +6,8 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Where to resume
 
+- [Reservation release and write-combined memory reuse](memory/2026-12-13-wc-release.md). Follow up on streaming cost and readback.
+
 - **Terrain VT helper-lane collapse**: [2026-12-13 `quad_active_mask` fix](graphics/2026-12-13-terrain-vt-helper-lane-quad-mask.md) (12/12 Terrain VT blocks `0` `waveActiveBallot`, far-horizon bogus `mip 0` `63 -> 0`, signed off across 2 consecutive warm lossless runs with 0 collapses and net-faster FPS).
 - **Shoreline mixed-waterline bottle flicker**: [2026-12-13 shoreline transparent batch binary toggle & `replay/play.rs` castable texture fix](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md) (confirmed vanilla title CPU worker race on a mixed-waterline batch, not a `victory` defect; fixed offline replay `CreateCommittedResource3`).
 - **Grass terrain VT flicker**: [2026-12-13 bindless UAV enhanced barriers, RDNA2 `d16` integer image & HWRT barrier fix](graphics/2026-12-13-terrain-vt-barrier-flicker.md) (signed off across 2 consecutive lossless runs / 4,200 frames, 0 defects, 0 FPS regression).
@@ -38,6 +40,8 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 - [J113 · Headlight bands: C1 retirement and C2 evidence](graphics/2026-12-12-headlights.md)
 
 ## Memory and VRAM
+
+- 2026-12-13 · [Reservation release and write-combined memory reuse](memory/2026-12-13-wc-release.md)
 
 - [J063–J067 · Long-session commit, controls and reverts](memory/2026-12-07-commit.md)
 - [J074–J078 · 32 GiB watermarks, CPU and shader costs](memory/2026-12-09-watermarks.md)
