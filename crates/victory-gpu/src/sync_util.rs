@@ -65,14 +65,16 @@ impl FenceWaiter {
         // SAFETY: live queue, fence, and owned Win32 event handle.
         unsafe {
             queue.Signal(&self.fence, value)?;
-            if self.fence.GetCompletedValue() < value {
-                self.fence.SetEventOnCompletion(value, self.event)?;
-                crate::host::wait_event_watchdog(
-                    crate::host::host().map(|h| &h.device),
-                    self.event,
-                    "fence_waiter",
-                );
-            }
+            crate::host::wait_fence_checked(
+                crate::host::host().map(|h| &h.device),
+                &self.fence,
+                value,
+                self.event,
+                "fence_waiter",
+            )
+            .map_err(|_| {
+                windows::core::Error::from_hresult(windows::core::HRESULT(0x887A_0005u32 as i32))
+            })?;
         }
         Ok(value)
     }

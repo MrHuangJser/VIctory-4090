@@ -1433,15 +1433,17 @@ impl InitQueue {
             self.queue.ExecuteCommandLists(&[Some(cl)]);
             self.value += 1;
             self.queue.Signal(&self.fence, self.value)?;
-            if self.fence.GetCompletedValue() < self.value {
-                self.fence.SetEventOnCompletion(self.value, self.event)?;
-                crate::host::wait_fence_watchdog(
-                    crate::host::host().map(|h| &h.device),
-                    &self.fence,
-                    self.value,
-                    self.event,
-                    "hwrt_init_empty",
-                );
+            if let Err(err) = crate::host::wait_fence_checked(
+                crate::host::host().map(|h| &h.device),
+                &self.fence,
+                self.value,
+                self.event,
+                "hwrt_init_empty",
+            ) {
+                tracing::warn!(?err, target = self.value, "hwrt init_empty fence wait failed");
+                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                    0x887A_0005u32 as i32,
+                )));
             }
             #[cfg(feature = "diagnostics")]
             crate::host::wbi_check_host_removed("hwrt_init_after");

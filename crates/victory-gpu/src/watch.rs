@@ -8507,6 +8507,7 @@ pub(crate) fn unmap_gen() -> u64 {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     UNMAP_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    crate::host::note_title_memory_remapped(at, len);
     crate::hwrt::invalidate_readable_cache();
     crate::texback::remapped(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -8555,11 +8556,14 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 pub fn title_memory_freed(at: usize, len: usize) {
     let ro_len = if len != 0 {
         len
-    } else if crate::shadow::has_gpu_readonly_from(at) {
+    } else if crate::shadow::has_gpu_readonly_from(at) || crate::host::written_hull_may_overlap(at as u64, 0) {
         allocation_end(at, at).saturating_sub(at)
     } else {
         0
     };
+    if ro_len != 0 {
+        crate::host::note_title_memory_remapped(at, ro_len);
+    }
     crate::shadow::write_combined_freed(at, len);
     crate::shadow::gpu_readonly_freed(at, ro_len);
     if crate::inplace::holds_any() {

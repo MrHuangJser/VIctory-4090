@@ -1359,7 +1359,12 @@ impl Line {
     }
 
     /// A flight's declared writes and texture read-backs join `written`.
+    /// Marks `WRITTEN_SEQ` odd BEFORE mutating `self.written` so concurrent
+    /// lock-free `land_before_remap` readers never observe a stale empty hull.
     pub(super) fn joined(&mut self, back: &[Declared], textures: &[(usize, usize)], copies: &[(usize, usize)]) {
+        let s = WRITTEN_SEQ.load(Ordering::Relaxed);
+        WRITTEN_SEQ.store(s + 1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
         join_ranges(
             &mut self.written,
             back.iter()
@@ -1367,7 +1372,8 @@ impl Line {
                 .chain(textures.iter().copied())
                 .chain(copies.iter().copied()),
         );
-        sync_written_hull(&self.written);
+        write_written_hull_bounds(&self.written);
+        WRITTEN_SEQ.store(s + 2, Ordering::Release);
     }
 }
 
@@ -2285,10 +2291,8 @@ static WRITTEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static WRITTEN_LO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 static WRITTEN_HI: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Synchronizes `[WRITTEN_LO, WRITTEN_HI)` with sorted, merged `written` spans.
-/// Must be called while holding `LINE`.
-pub(super) fn sync_written_hull(written: &[(usize, usize)]) {
-    WRITTEN_SEQ.fetch_add(1, Ordering::Release);
+#[inline]
+fn write_written_hull_bounds(written: &[(usize, usize)]) {
     if let (Some(first), Some(last)) = (written.first(), written.last()) {
         WRITTEN_LO.store(first.0, Ordering::Relaxed);
         WRITTEN_HI.store(last.1, Ordering::Relaxed);
@@ -2296,7 +2300,96 @@ pub(super) fn sync_written_hull(written: &[(usize, usize)]) {
         WRITTEN_LO.store(usize::MAX, Ordering::Relaxed);
         WRITTEN_HI.store(0, Ordering::Relaxed);
     }
-    WRITTEN_SEQ.fetch_add(1, Ordering::Release);
+}
+
+/// Synchronizes `[WRITTEN_LO, WRITTEN_HI)` with sorted, merged `written` spans.
+/// Must be called while holding `LINE` (single writer: plain stores + release
+/// fence instead of 2 `lock xadd`s).
+pub(super) fn sync_written_hull(written: &[(usize, usize)]) {
+    let s = WRITTEN_SEQ.load(Ordering::Relaxed);
+    WRITTEN_SEQ.store(s + 1, Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::Release);
+    write_written_hull_bounds(written);
+    WRITTEN_SEQ.store(s + 2, Ordering::Release);
+}
+
+/// Generation bumped whenever a title unmap/free overlaps `WRITTEN_LO..WRITTEN_HI`.
+static STALE_REMAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Leaf table of `(title_lo, title_hi, remap_flight_seq)` ranges that were
+/// unmapped or freed while an overlapping GPU writeback was in flight.
+/// `relay_land` prunes any writeback sub-range with `flight.number <= remap_flight_seq`
+/// so a flight queued between `land_before_remap` and `title_memory_unmapping`
+/// can never land stale bytes onto newly remapped physical pages.
+static STALE_REMAPS: std::sync::Mutex<Vec<(usize, usize, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Records an overlapping title unmap/free for `relay_land` writeback pruning.
+/// Fast path (~2 ns, zero lock) when `[at, at + len)` is disjoint from `WRITTEN_LO..WRITTEN_HI`.
+pub(crate) fn note_title_memory_remapped(at: usize, len: usize) {
+    if len == 0 || !written_hull_may_overlap(at as u64, len as u64) {
+        return;
+    }
+    let seq = STARTED.load(Ordering::Acquire);
+    let end = at.saturating_add(len);
+    let mut table = STALE_REMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    // Opportunistically drop already-finished entries so the table stays tiny.
+    let finished = FINISHED.load(Ordering::Acquire);
+    table.retain(|&(_, _, s)| s > finished);
+    table.push((at, end, seq));
+    drop(table);
+    STALE_REMAP_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Returns a snapshot of active `(lo, hi, remap_seq)` entries only if
+/// `STALE_REMAP_GEN` is non-zero and there are unpruned entries; ~1 ns fast path.
+pub(super) fn snapshot_stale_remaps() -> Vec<(usize, usize, u64)> {
+    if STALE_REMAP_GEN.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let mut table = STALE_REMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let finished = FINISHED.load(Ordering::Acquire);
+    table.retain(|&(_, _, s)| s > finished);
+    table.clone()
+}
+
+/// Subtracts any stale remap `(r_lo, r_hi, r_seq)` where `flight_num <= r_seq`
+/// from `[lo, hi)`, appending surviving `[sub_lo, sub_hi)` ranges to `out`.
+pub(super) fn subtract_stale_remaps(
+    lo: usize,
+    hi: usize,
+    flight_num: u64,
+    remaps: &[(usize, usize, u64)],
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    if lo >= hi {
+        return;
+    }
+    out.push((lo, hi));
+    for &(r_lo, r_hi, r_seq) in remaps {
+        if flight_num > r_seq || r_lo >= r_hi {
+            continue;
+        }
+        let mut i = 0;
+        while i < out.len() {
+            let (a, b) = out[i];
+            if r_hi <= a || r_lo >= b {
+                i += 1;
+                continue;
+            }
+            out.remove(i);
+            if a < r_lo {
+                out.insert(i, (a, r_lo));
+                i += 1;
+            }
+            if r_hi < b {
+                out.insert(i, (r_hi, b));
+                i += 1;
+            }
+        }
+        if out.is_empty() {
+            return;
+        }
+    }
 }
 
 /// Reads a consistent `(lo, hi)` snapshot of the written hull, or `None` if an

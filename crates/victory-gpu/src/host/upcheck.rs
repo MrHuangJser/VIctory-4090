@@ -508,12 +508,11 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
         let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
         let event = CreateEventW(None, false, false, None).ok()?;
         host.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
-        let done = host.queue.Signal(&fence, 1).and_then(|()| fence.SetEventOnCompletion(1, event));
-        if done.is_ok() {
-            wait_fence_watchdog(Some(&host.device), &fence, 1, event, "upcheck_run");
-        }
+        let done = host.queue.Signal(&fence, 1).ok().and_then(|()| {
+            wait_fence_checked(Some(&host.device), &fence, 1, event, "upcheck_run").ok()
+        });
         let _ = CloseHandle(event);
-        done.ok()
+        done
     }
 }
 

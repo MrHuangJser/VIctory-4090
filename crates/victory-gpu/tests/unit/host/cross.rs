@@ -888,3 +888,81 @@ fn gpu_resident_overlapping_lists_match_last_writer_per_byte() {
         list.close();
     }
 }
+
+#[test]
+fn mid_cross_writer_barriers_specialize_uav_copy_and_mixed_and_close_ok() {
+    use crate::shadow::{WRITE_SRC_COPY, WRITE_SRC_UAV};
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    // Pure UAV -> narrow ALL_SHADING / UNORDERED_ACCESS.
+    assert_eq!(
+        mid_cross_writer_barrier_params(WRITE_SRC_UAV),
+        (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS)
+    );
+    // Pure COPY -> narrow COPY / COPY_DEST.
+    assert_eq!(
+        mid_cross_writer_barrier_params(WRITE_SRC_COPY),
+        (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST)
+    );
+    // Mixed UAV | COPY (or unknown 0) -> ALL_SHADING | COPY / ACCESS_COMMON (no ROP/RTV/DSV).
+    assert_eq!(
+        mid_cross_writer_barrier_params(WRITE_SRC_UAV | WRITE_SRC_COPY),
+        (D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON)
+    );
+    assert_eq!(
+        mid_cross_writer_barrier_params(0),
+        (D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON)
+    );
+
+    // Record all 3 specialized Enhanced Buffer Barriers onto a real host D3D12 command list and verify `Close()`.
+    let Some(host) = crate::host::host() else { return };
+    if !place::enhanced_barriers(host) {
+        return;
+    }
+    let Some((alloc, list)) = host.make_prelude() else { return };
+    let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else { return };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: 4096,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut buf: Option<ID3D12Resource> = None;
+    // SAFETY: valid device, heap properties, and buffer descriptor.
+    if unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut buf,
+        )
+    }
+    .is_err()
+    {
+        return;
+    }
+    let buf = buf.expect("buffer created");
+    // SAFETY: valid open command list and live default buffer.
+    unsafe {
+        alloc.Reset().expect("alloc reset");
+        list.Reset(&alloc, None).expect("list reset");
+        let bars = [WRITE_SRC_UAV, WRITE_SRC_COPY, WRITE_SRC_UAV | WRITE_SRC_COPY].map(|mask| {
+            let (sync_b, acc_b) = mid_cross_writer_barrier_params(mask);
+            place::borrowed_buf_barrier(&buf, sync_b, D3D12_BARRIER_SYNC_COPY, acc_b, D3D12_BARRIER_ACCESS_COPY_SOURCE)
+        });
+        place::emit_buf_barriers(&list7, &bars);
+        list.Close().expect("specialized mid_cross writer barriers must close cleanly on retail D3D12");
+    }
+}

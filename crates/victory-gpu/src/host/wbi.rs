@@ -472,16 +472,14 @@ fn wait_flush_fence(t: &WbiTracker, seq: u64) {
     let ev = lock_recover(&t.flush_event);
     // SAFETY: permanently live fence and mutex-guarded event handle.
     unsafe {
-        if t.flush_fence.GetCompletedValue() < seq
-            && t.flush_fence.SetEventOnCompletion(seq, ev.0).is_ok()
-        {
-            super::wait_fence_watchdog(
-                super::host().map(|h| &h.device),
-                &t.flush_fence,
-                seq,
-                ev.0,
-                "wbi_flush",
-            );
+        if let Err(err) = super::wait_fence_checked(
+            super::host().map(|h| &h.device),
+            &t.flush_fence,
+            seq,
+            ev.0,
+            "wbi_flush",
+        ) {
+            tracing::warn!(?err, seq, "wbi flush fence wait failed");
         }
     }
     drop(ev);

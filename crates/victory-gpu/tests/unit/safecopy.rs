@@ -120,8 +120,15 @@ fn changed_records_are_found_and_taken() {
 
 #[test]
 fn partial_dword_merge_never_clobbers_concurrent_sibling_u16() {
-    use std::sync::Arc;
+    use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+
+    struct StopGuard<'a>(&'a AtomicBool);
+    impl Drop for StopGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 
     assert!(on());
     let page = Pages::new(4096);
@@ -131,55 +138,88 @@ fn partial_dword_merge_never_clobbers_concurrent_sibling_u16() {
     // Layout: each 4-byte dword holds a GPU-owned low `u16` (bytes 0..2) and a
     // CPU-owned high `u16` (bytes 2..4). A concurrent CPU thread monotonically
     // increments every high `u16` while `safecopy::merge` repeatedly merges
-    // changes to the low `u16`s. With whole-dword `vpmaskmovd` RMW, the merge
-    // would roll back the sibling `u16`; with byte-granular partial-dword stores,
-    // the sibling `u16` must NEVER lose an increment.
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_cpu = stop.clone();
+    // changes to the low `u16`s. Scoped thread + `StopGuard` guarantees zero
+    // UAF even if an assertion panics.
+    let stop = AtomicBool::new(false);
+    let start = Barrier::new(2);
     let page_addr = page.0 as usize;
-    let cpu = std::thread::spawn(move || {
-        let mut expected = [0u16; 16];
-        let mut iters = 0u32;
-        while !stop_cpu.load(Ordering::Relaxed) {
-            for (i, exp) in expected.iter_mut().enumerate() {
-                let slot = (page_addr + i * 4 + 2) as *const AtomicU16;
-                // SAFETY: aligned `u16` inside `page` owned by this test until `cpu.join()`.
-                let cur = unsafe { (*slot).load(Ordering::Relaxed) };
-                assert_eq!(
-                    cur, *exp,
-                    "sibling u16 at dword {i} was clobbered by partial-dword merge (iter={iters})"
-                );
-                let next = exp.wrapping_add(1);
-                // SAFETY: same aligned `u16` slot.
-                unsafe { (*slot).store(next, Ordering::Relaxed) };
-                *exp = next;
+    let (expected, iters) = std::thread::scope(|s| {
+        let stop_ref = &stop;
+        let start_ref = &start;
+        let cpu = s.spawn(move || {
+            let mut expected = [0u16; 16];
+            let mut iters = 0u64;
+            start_ref.wait();
+            while !stop_ref.load(Ordering::Acquire) {
+                for (i, exp) in expected.iter_mut().enumerate() {
+                    let slot = (page_addr + i * 4 + 2) as *const AtomicU16;
+                    // SAFETY: aligned `u16` inside `page`, which outlives `scope`.
+                    let cur = unsafe { (*slot).load(Ordering::Relaxed) };
+                    assert_eq!(
+                        cur, *exp,
+                        "sibling u16 at dword {i} was clobbered by partial-dword merge (iter={iters})"
+                    );
+                    let next = exp.wrapping_add(1);
+                    // SAFETY: same aligned `u16` slot.
+                    unsafe { (*slot).store(next, Ordering::Relaxed) };
+                    *exp = next;
+                }
+                iters = iters.wrapping_add(1);
             }
-            iters = iters.wrapping_add(1);
-        }
-        expected
-    });
+            (expected, iters)
+        });
 
-    let mut held = [0u8; 64];
-    let mut now = [0u8; 64];
-    for step in 1u16..=20_000 {
-        for i in 0..16 {
-            let bytes = step.to_le_bytes();
-            now[i * 4] = bytes[0];
-            now[i * 4 + 1] = bytes[1];
-            // High `u16` (bytes 2..4) stays equal in `now` and `held` (unchanged by GPU).
+        let _stop_guard = StopGuard(&stop);
+        let mut held = [0u8; 64];
+        let mut now = [0u8; 64];
+        start.wait();
+        for step in 1u16..=20_000 {
+            for i in 0..16 {
+                let bytes = step.to_le_bytes();
+                now[i * 4] = bytes[0];
+                now[i * 4 + 1] = bytes[1];
+                // High `u16` (bytes 2..4) stays equal in `now` and `held` (unchanged by GPU).
+            }
+            // SAFETY: 64-byte aligned stretch inside `page`, disjoint `now`/`held`.
+            let merged = unsafe { merge(page.0, now.as_ptr(), held.as_mut_ptr(), 64, false) };
+            assert!(merged.there);
+            assert_eq!(merged.new, 2);
+            assert!(merged.bytes <= 32);
         }
-        // SAFETY: 64-byte aligned stretch inside `page`, disjoint `now`/`held`.
-        let merged = unsafe { merge(page.0, now.as_ptr(), held.as_mut_ptr(), 64, false) };
-        assert!(merged.there);
-        assert_eq!(merged.new, 2);
-    }
-    stop.store(true, Ordering::Relaxed);
-    let expected = cpu.join().expect("CPU writer thread must not observe any clobbered sibling u16");
+        drop(_stop_guard);
+        cpu.join().expect("CPU writer thread must not observe any clobbered sibling u16")
+    });
+    assert!(iters > 0, "CPU writer thread should have executed at least one iteration");
     for (i, exp) in expected.iter().enumerate() {
         let slot = (page.0 as usize + i * 4 + 2) as *const AtomicU16;
         // SAFETY: aligned `u16` inside `page`.
         assert_eq!(unsafe { (*slot).load(Ordering::Relaxed) }, *exp);
     }
+}
+
+#[test]
+fn merge_reports_exact_written_bytes_for_partial_and_full_dwords() {
+    assert!(on());
+    let page = Pages::new(4096);
+    // SAFETY: zero-initializing our own 4 KiB page.
+    unsafe { std::ptr::write_bytes(page.0, 0, 4096) };
+
+    let mut held = [0u8; 64];
+    let mut now = [0u8; 64];
+    // Partial dword: 1 byte in dword 0, 2 bytes in dword 1, 3 bytes in dword 2, 4 bytes in dword 3 -> 10 bytes total.
+    now[0] = 0x11;
+    now[4..6].copy_from_slice(&[0x22, 0x23]);
+    now[8..11].copy_from_slice(&[0x31, 0x32, 0x33]);
+    now[12..16].copy_from_slice(&[0x41, 0x42, 0x43, 0x44]);
+    // Pure full-dword block in bytes 32..64: 2 full dwords -> 8 bytes.
+    now[32..36].copy_from_slice(&[0x51, 0x52, 0x53, 0x54]);
+    now[48..52].copy_from_slice(&[0x61, 0x62, 0x63, 0x64]);
+
+    // SAFETY: 64-byte aligned stretch inside `page`, disjoint `now`/`held`.
+    let merged = unsafe { merge(page.0, now.as_ptr(), held.as_mut_ptr(), 64, false) };
+    assert!(merged.there);
+    assert_eq!(merged.new, 2);
+    assert_eq!(merged.bytes, 18, "exact written byte count (10 partial + 8 full)");
 }
 
 /// The dwords that changed are stored, and no byte of any other, at
@@ -289,7 +329,7 @@ fn a_merge_puts_what_the_card_changed_and_nothing_else() {
         // Found merged already.
         // SAFETY: as above.
         let again = unsafe { merge(pages.0.add(from), now.as_ptr(), held.as_mut_ptr(), n, false) };
-        assert_eq!(again, Merged { new: 0, dwords: 0, there: true });
+        assert_eq!(again, Merged { new: 0, bytes: 0, there: true });
     }
 }
 

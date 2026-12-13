@@ -756,6 +756,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
         if header.reservation.is_null() {
             dealloc(user.sub(header.layout.align()), header.layout);
         } else {
+            victory_gpu::land_before_remap(header.reservation as u64, header.layout.size() as u64);
             victory_gpu::title_memory_freed(header.reservation as usize, header.layout.size());
             VirtualFree(header.reservation, 0, MEM_RELEASE);
         }

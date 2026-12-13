@@ -1204,24 +1204,26 @@ fn encoder_thread(
                         rec_queue.ExecuteCommandLists(&[Some(slot.rec_list.clone())]);
                         if rec_queue.Signal(&rec_fence, rec_seq).is_err() {
                             false
+                        } else if !event.is_invalid() {
+                            super::wait_fence_checked(
+                                super::host().map(|h| &h.device),
+                                &rec_fence,
+                                rec_seq,
+                                event,
+                                "gpu_record_nv12",
+                            )
+                            .is_ok()
                         } else {
-                            let done = rec_fence.GetCompletedValue();
-                            if done != u64::MAX && done < rec_seq {
-                                if !event.is_invalid() && rec_fence.SetEventOnCompletion(rec_seq, event).is_ok() {
-                                    super::wait_fence_watchdog(
-                                        super::host().map(|h| &h.device),
-                                        &rec_fence,
-                                        rec_seq,
-                                        event,
-                                        "gpu_record_nv12",
-                                    );
-                                } else {
-                                    while rec_fence.GetCompletedValue() < rec_seq {
-                                        std::thread::sleep(Duration::from_micros(250));
-                                    }
+                            loop {
+                                let done = rec_fence.GetCompletedValue();
+                                if done == u64::MAX {
+                                    break false;
                                 }
+                                if done >= rec_seq {
+                                    break true;
+                                }
+                                std::thread::sleep(Duration::from_micros(250));
                             }
-                            rec_fence.GetCompletedValue() != u64::MAX
                         }
                     }
                 };

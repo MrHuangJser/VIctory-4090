@@ -1174,11 +1174,10 @@ impl Host {
             self.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             self.queue.Signal(&fence, 1).ok()?;
-            if fence.GetCompletedValue() < 1 {
-                let event = CreateEventW(None, false, false, None).ok()?;
-                fence.SetEventOnCompletion(1, event).ok()?;
-                wait_event_watchdog(Some(&self.device), event, "defrag_counter_readback");
-            }
+            let event = CreateEventW(None, false, false, None).ok()?;
+            let waited = wait_fence_checked(Some(&self.device), &fence, 1, event, "defrag_counter_readback");
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            waited.ok()?;
             let mut data = std::ptr::null_mut();
             counter.readback.Map(0, None, Some(&mut data)).ok()?;
             let words = std::slice::from_raw_parts(data as *const u32, 4);

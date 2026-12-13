@@ -223,6 +223,7 @@ std::arch::global_asm!(
     "victory_safe_merge_after:",
     "7:",
     "popcnt eax, eax",
+    "shl eax, 2",
     "add r11, rax",
     "4:",
     "inc r10",
@@ -506,8 +507,8 @@ pub(crate) unsafe fn page_diff_copy(title: *const u8, seen: *mut u8, len: usize)
 pub(crate) struct Merged {
     /// Blocks of 32 bytes in which the card's bytes were new.
     pub(crate) new: u64,
-    /// Dwords stored in title memory.
-    pub(crate) dwords: u64,
+    /// Exact bytes stored in title memory.
+    pub(crate) bytes: u64,
     /// Whether title memory could be read and written wherever it had to be.
     pub(crate) there: bool,
 }
@@ -545,7 +546,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
                     let mut ok = copy(&mut there, title.add(at), 1);
                     if ok && there != byte {
                         ok = copy(title.add(at), &byte, 1);
-                        out.dwords += u64::from(ok);
+                        out.bytes += u64::from(ok);
                     }
                     out.there &= ok;
                     if ok || take {
@@ -589,7 +590,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
             at += blocks * 32;
         }
         out.new += counts[0];
-        out.dwords += counts[1];
+        out.bytes += counts[1];
     }
     out
 }

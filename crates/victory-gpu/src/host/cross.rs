@@ -90,6 +90,28 @@ pub(super) fn should_use_wide_noncarded(jobs: usize, total_bytes: usize, inline_
     jobs >= 2 && (!inline_small || total_bytes >= min_bytes)
 }
 
+/// Returns retail-valid `(SyncBefore, AccessBefore)` for a `mid_cross`
+/// `op.writer` Enhanced Buffer Barrier specialized by `write_src` bitmask
+/// (`WRITE_SRC_UAV = 1`, `WRITE_SRC_COPY = 2`), avoiding unnecessary ROP/RTV/DSV
+/// stalls from `SYNC_ALL`.
+#[inline]
+pub(super) fn mid_cross_writer_barrier_params(
+    src_mask: u8,
+) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+    use crate::shadow::{WRITE_SRC_COPY, WRITE_SRC_UAV};
+    match src_mask & (WRITE_SRC_UAV | WRITE_SRC_COPY) {
+        WRITE_SRC_UAV => (
+            D3D12_BARRIER_SYNC_ALL_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        ),
+        WRITE_SRC_COPY => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST),
+        _ => (
+            D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COMMON,
+        ),
+    }
+}
+
 /// One GPU-to-GPU copy from `writer.buffer` to `reader.buffer` covering title
 /// memory `[lo, hi)`.
 pub(super) struct CrossOp {
@@ -3030,16 +3052,13 @@ pub(super) fn record_into(
                             break;
                         }
                         seen_w.push(raw);
-                        // `D3D12_BUFFER_BARRIER` forbids combining multiple write
-                        // access bits (`UNORDERED_ACCESS | COPY_DEST`) and rejects
-                        // `SYNC_CLEAR_UNORDERED_ACCESS_VIEW` with `ACCESS_COMMON`;
-                        // `SYNC_ALL` + `ACCESS_COMMON` covers shading, copy, and
-                        // ClearUAV writes cleanly on retail `D3D12Core.dll`.
+                        let (sync_before, access_before) =
+                            mid_cross_writer_barrier_params(op.writer.write_src_mask());
                         w_bars.push(place::borrowed_buf_barrier(
                             &op.writer.buffer,
-                            D3D12_BARRIER_SYNC_ALL,
+                            sync_before,
                             D3D12_BARRIER_SYNC_COPY,
-                            D3D12_BARRIER_ACCESS_COMMON,
+                            access_before,
                             D3D12_BARRIER_ACCESS_COPY_SOURCE,
                         ));
                     }

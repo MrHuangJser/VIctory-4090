@@ -2445,6 +2445,23 @@ fn auto_compact_selects_only_immutable_static_blases_without_title_compact_pb() 
 }
 
 #[test]
+fn compact_gen_matches_rejects_stale_seq_or_sub_generation() {
+    let Some(mgr) = manager() else { return };
+    let blas = mgr
+        .alloc_fresh_blas(0x5556_0000_0000, 64 << 10, false, 0, 0, Vec::new(), 1, false)
+        .expect("alloc blas");
+    blas.compact_seq.store(10, Ordering::Release);
+    blas.compact_sub.store(5, Ordering::Release);
+    assert!(compact_gen_matches(&blas, 10, 5));
+    // Rebuilt in-place with a new postbuild seq or cleared sub must be rejected.
+    blas.compact_seq.store(11, Ordering::Release);
+    assert!(!compact_gen_matches(&blas, 10, 5));
+    blas.compact_seq.store(10, Ordering::Release);
+    blas.compact_sub.store(0, Ordering::Release);
+    assert!(!compact_gen_matches(&blas, 10, 5));
+}
+
+#[test]
 fn auto_compact_alloc_keeps_existing_in_as_map_until_publish() {
     let Some(mgr) = manager() else { return };
     let console_va = 0x5555_0000_0000u64;

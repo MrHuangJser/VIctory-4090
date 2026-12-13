@@ -108,6 +108,16 @@ fn note_inactive_geom(reason: &'static str, dest_va: u64, buf_va: u64) {
     }
 }
 
+/// Returns `true` iff `existing` still holds the exact `(req_seq, req_sub)`
+/// compaction generation observed before acquiring `AsLease`. Prevents ABA
+/// size-mismatch UB when another thread rebuilds `existing` in-place between
+/// reading `compact_rb` and recording `CopyRaytracingAccelerationStructure`.
+#[inline]
+fn compact_gen_matches(existing: &HostAs, req_seq: u64, req_sub: u64) -> bool {
+    existing.compact_seq.load(Ordering::Acquire) == req_seq
+        && existing.compact_sub.load(Ordering::Acquire) == req_sub
+}
+
 /// Pure candidate selector for automatic static BLAS compaction when building a
 /// BLAS at `console_va`. Skips `ALLOW_COMPACT` when `already_live` is true (a
 /// non-update BLAS being rebuilt at an existing `console_va`, e.g. dynamic
@@ -4489,7 +4499,7 @@ impl HwRtManager {
         };
         let (_, finished) = crate::host::submissions();
         let next_seq = self.compact_next.load(Ordering::Acquire);
-        let mut ready: Vec<(u64, Arc<HostAs>, u64, bool)> = Vec::new();
+        let mut ready: Vec<(u64, Arc<HostAs>, u64, bool, u64, u64)> = Vec::new();
         {
             let mut q = self.auto_compact_queue.lock().unwrap_or_else(|e| e.into_inner());
             let mut inspected = 0usize;
@@ -4528,7 +4538,7 @@ impl HwRtManager {
                     && existing.size.saturating_sub(compacted.next_multiple_of(256))
                         >= MIN_AUTO_COMPACT_SAVINGS
                 {
-                    ready.push((console_va, existing, compacted, true));
+                    ready.push((console_va, existing, compacted, true, seq, sub));
                 } else if existing.arena_kind == ArenaKind::Staging
                     && existing.arena_slot.is_some()
                     && BlasArena::stats(&BLAS_ARENA).0 >= 2
@@ -4537,7 +4547,7 @@ impl HwRtManager {
                     // is live: promote non-shrinking static BLASes to
                     // `COMPACT_ARENA` via CLONE so extra staging chunks drain.
                     let sz = existing.size;
-                    ready.push((console_va, existing, sz, false));
+                    ready.push((console_va, existing, sz, false, seq, sub));
                 }
             }
         }
@@ -4547,11 +4557,11 @@ impl HwRtManager {
         let mut published: Vec<(u64, Arc<HostAs>, Arc<HostAs>)> = Vec::with_capacity(ready.len());
         let mut new_bufs: Vec<ID3D12Resource> = Vec::with_capacity(ready.len());
         let mut saved_bytes = 0u64;
-        for (console_va, existing, target_size, do_compact) in ready {
+        for (console_va, existing, target_size, do_compact, req_seq, req_sub) in ready {
             let Some(_lease) = AsLease::try_acquire_exclusive(&existing) else {
                 continue;
             };
-            if do_compact && existing.compact_seq.load(Ordering::Acquire) == 0 {
+            if !compact_gen_matches(&existing, req_seq, req_sub) {
                 continue;
             }
             let still_current = self
@@ -4827,6 +4837,8 @@ impl HwRtManager {
                             && compacted <= existing.size
                             && compacted.saturating_mul(10) <= existing.size.saturating_mul(9)
                             && let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>()
+                            && let Some(_lease) = AsLease::try_acquire_exclusive(&existing)
+                            && compact_gen_matches(&existing, seq, sub)
                         {
                             let compact_need = compacted.next_multiple_of(256);
                             let new_flags = existing.base_flags & !(ALLOW_COMPACT | ALLOW_UPDATE);

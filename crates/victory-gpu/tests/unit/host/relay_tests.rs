@@ -279,6 +279,36 @@ fn send_present_pace_glides_downward_without_ratcheting_and_smooths_twins() {
 }
 
 #[test]
+fn stale_remap_pruning_clips_older_flights_and_preserves_newer_ones() {
+    use super::flight::subtract_stale_remaps;
+    let remaps = vec![(0x2000, 0x4000, 10u64), (0x5000, 0x6000, 15u64)];
+    let mut out = Vec::new();
+    // Flight 10 <= remap_seq 10 & 15: both overlapping ranges are pruned.
+    subtract_stale_remaps(0x1000, 0x7000, 10, &remaps, &mut out);
+    assert_eq!(out, vec![(0x1000, 0x2000), (0x4000, 0x5000), (0x6000, 0x7000)]);
+    // Flight 12 > 10 (keeps [0x2000, 0x4000)) but <= 15 (prunes [0x5000, 0x6000)).
+    subtract_stale_remaps(0x1000, 0x7000, 12, &remaps, &mut out);
+    assert_eq!(out, vec![(0x1000, 0x5000), (0x6000, 0x7000)]);
+    // Flight 20 > all remaps: whole range preserved.
+    subtract_stale_remaps(0x1000, 0x7000, 20, &remaps, &mut out);
+    assert_eq!(out, vec![(0x1000, 0x7000)]);
+}
+
+#[test]
+fn evaluate_fence_wait_rejects_removed_wait_failed_and_incomplete() {
+    use super::{FenceWaitError, evaluate_fence_wait};
+    use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
+    assert_eq!(evaluate_fence_wait(WAIT_OBJECT_0.0, 5, 5), Ok(()));
+    assert_eq!(evaluate_fence_wait(WAIT_OBJECT_0.0, 7, 5), Ok(()));
+    assert_eq!(evaluate_fence_wait(WAIT_OBJECT_0.0, u64::MAX, 5), Err(FenceWaitError::DeviceRemoved));
+    assert_eq!(evaluate_fence_wait(WAIT_FAILED.0, 5, 5), Err(FenceWaitError::WaitFailed(WAIT_FAILED.0)));
+    assert_eq!(
+        evaluate_fence_wait(WAIT_OBJECT_0.0, 4, 5),
+        Err(FenceWaitError::Incomplete { completed: 4, target: 5 })
+    );
+}
+
+#[test]
 #[ignore = "perf-screen"]
 fn perf_screen_wave13_r1_send_present_pace_convergence() {
     use std::hint::black_box;

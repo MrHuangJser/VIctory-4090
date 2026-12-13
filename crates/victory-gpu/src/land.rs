@@ -928,7 +928,7 @@ unsafe fn piece_at(
     }
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
-    let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
+    let (mut pages, mut new_pages, mut blocks, mut put_bytes, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
     for_pages(title, parts, |from, n| {
         pages += 1;
@@ -943,22 +943,22 @@ unsafe fn piece_at(
             // Away only while the runtime changes a mapping beside it: the
             // rest of it when that is done. What is still not there then is
             // taken as the caller says.
-            let mut put = done.dwords;
+            let mut put = done.bytes;
             let again = crate::watch::again_after_change(since, || {
                 done = merge(false);
-                put += done.dwords;
+                put += done.bytes;
                 done.there
             });
             if !again && take {
                 done = merge(true);
-                put += done.dwords;
+                put += done.bytes;
             }
-            done.dwords = put;
+            done.bytes = put;
             // (What was new to the first try was new.)
             done.new = done.new.max(1);
         }
         blocks += done.new;
-        dwords += done.dwords;
+        put_bytes += done.bytes;
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
@@ -994,11 +994,11 @@ unsafe fn piece_at(
     notes.stats.pages += pages;
     notes.stats.new_pages += new_pages;
     notes.stats.new_blocks += blocks;
-    notes.stats.dwords += dwords;
+    notes.stats.dwords += put_bytes.div_ceil(4);
     notes.stats.missing += missing;
-    notes.stats.put_pieces += u64::from(dwords > 0);
-    notes.stats.put_bytes += dwords * 4;
-    dwords * 4
+    notes.stats.put_pieces += u64::from(put_bytes > 0);
+    notes.stats.put_bytes += put_bytes;
+    put_bytes
 }
 
 /// `parts` of a piece that begins at `title`, cut where 4 KiB pages of title

@@ -539,6 +539,63 @@ pub(crate) unsafe fn wait_fence_watchdog(
     }
 }
 
+/// Failure reason returned by [`wait_fence_checked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FenceWaitError {
+    DeviceRemoved,
+    SetEventFailed(i32),
+    WaitFailed(u32),
+    Incomplete { completed: u64, target: u64 },
+}
+
+/// Pure verdict helper for [`wait_fence_checked`], separated for unit testing.
+#[inline]
+pub(crate) fn evaluate_fence_wait(status: u32, completed: u64, target: u64) -> Result<(), FenceWaitError> {
+    if completed == u64::MAX {
+        return Err(FenceWaitError::DeviceRemoved);
+    }
+    if status != windows::Win32::Foundation::WAIT_OBJECT_0.0 {
+        return Err(FenceWaitError::WaitFailed(status));
+    }
+    if !flight::fence_reached(completed, target) {
+        return Err(FenceWaitError::Incomplete { completed, target });
+    }
+    Ok(())
+}
+
+/// Waits for `fence >= target` using `event` in `10_000 ms` intervals, verifying
+/// `GetCompletedValue() != u64::MAX`, `SetEventOnCompletion`, `WAIT_OBJECT_0`,
+/// and `fence_reached(completed, target)` so device removal or `WAIT_FAILED`
+/// can never silently proceed with incomplete GPU work.
+///
+/// # Safety
+/// `event` must be a valid, live Win32 event handle for the duration of the wait.
+pub(crate) unsafe fn wait_fence_checked(
+    device: Option<&ID3D12Device>,
+    fence: &ID3D12Fence,
+    target: u64,
+    event: HANDLE,
+    stage: &str,
+) -> Result<(), FenceWaitError> {
+    // SAFETY: plain D3D12 fence query.
+    let done = unsafe { fence.GetCompletedValue() };
+    if done == u64::MAX {
+        return Err(FenceWaitError::DeviceRemoved);
+    }
+    if flight::fence_reached(done, target) {
+        return Ok(());
+    }
+    // SAFETY: live fence and valid event handle.
+    if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
+        return Err(FenceWaitError::SetEventFailed(e.code().0));
+    }
+    // SAFETY: valid event handle.
+    let status = unsafe { wait_fence_watchdog(device, fence, target, event, stage) };
+    // SAFETY: plain D3D12 fence query.
+    let completed = unsafe { fence.GetCompletedValue() };
+    evaluate_fence_wait(status.0, completed, target)
+}
+
 /// Lock-free GPU status snapshot for `victory-hang-watch`:
 /// `(device_removed_hr, direct_fence_completed, compute_fence_completed, compute_fence_sent)`.
 pub(crate) fn hang_watch_gpu_snapshot() -> (i32, u64, u64, u64) {
@@ -566,10 +623,8 @@ fn flush_aside(device: &ID3D12Device, aside: &mut Option<Aside>) -> windows::cor
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            wait_event_watchdog(Some(device), a.event, "flush_aside");
-        }
+        wait_fence_checked(Some(device), &a.fence, a.value, a.event, "flush_aside")
+            .map_err(|_| windows::core::Error::from_hresult(windows::core::HRESULT(0x887A_0005u32 as i32)))?;
         #[cfg(feature = "diagnostics")]
         wbi::check_removed_quiet(device, "mapped_after");
     }
@@ -4386,10 +4441,8 @@ impl LazyFetch {
             self.queue.ExecuteCommandLists(&[Some(cmd)]);
             self.fence_val += 1;
             self.queue.Signal(&self.fence, self.fence_val).ok()?;
-            if self.fence.GetCompletedValue() < self.fence_val {
-                let _ = self.fence.SetEventOnCompletion(self.fence_val, self.event);
-                wait_event_watchdog(host().map(|h| &h.device), self.event, "lazy_fetch_piece");
-            }
+            wait_fence_checked(host().map(|h| &h.device), &self.fence, self.fence_val, self.event, "lazy_fetch_piece")
+                .ok()?;
             Some(std::slice::from_raw_parts(self.mapped, len))
         }
     }
@@ -4671,7 +4724,7 @@ mod flight;
 #[cfg(feature = "diagnostics")]
 pub(crate) use flight::wide_write;
 pub use flight::{land_before_remap, written_hull_may_overlap};
-pub(crate) use flight::{JOIN_STOP, WHY_SYNC, async_present_enabled_for, flights_in_air, joinable, joins, late_met, late_met_known, late_signal, off_line, publish_present, settle_for_fence, settle_for_present, settle_now, wait_published_sent, will_meet};
+pub(crate) use flight::{JOIN_STOP, WHY_SYNC, async_present_enabled_for, flights_in_air, joinable, joins, late_met, late_met_known, late_signal, note_title_memory_remapped, off_line, publish_present, settle_for_fence, settle_for_present, settle_now, wait_published_sent, will_meet};
 #[allow(unused_imports)]
 use flight::*;
 pub(crate) use flight::send_present_pace_on;
@@ -5504,6 +5557,7 @@ impl Host {
     fn relay_card_back(
         &self,
         plans: Vec<(CardPlan, u64)>,
+        max_flight_num: u64,
         fetch: &mut Option<RelayFetch>,
         meanwhile: &mut dyn FnMut(),
         fetch_fence_time: Option<&mut Duration>,
@@ -5687,19 +5741,23 @@ impl Host {
         } else {
             "relay_fetch_direct"
         };
-        let wait_for_fetch = || {
+        let wait_for_fetch = || -> windows::core::Result<()> {
             crate::hang_watch::set_relay(if copy_queue.is_some() {
                 crate::hang_watch::RelayStage::FetchWaitCopy
             } else {
                 crate::hang_watch::RelayStage::FetchWaitDirect
             });
             let waiting = fetch_fence_time.is_some().then(Instant::now);
-            // SAFETY: this thread owns the event and armed it for this fetch.
-            unsafe { wait_fence_watchdog(Some(&self.device), &fence, sent, event, fetch_stage) };
+            // SAFETY: this thread owns the event and fence for this fetch.
+            unsafe { wait_fence_checked(Some(&self.device), &fence, sent, event, fetch_stage) }.map_err(|err| {
+                tracing::warn!(?err, stage = fetch_stage, target = sent, "relay fetch fence wait failed");
+                windows::core::Error::from_hresult(windows::core::HRESULT(0x887A_0005u32 as i32))
+            })?;
             crate::hang_watch::note_relay_fetch_done(sent);
             if let (Some(waiting), Some(elapsed)) = (waiting, fetch_fence_time) {
                 *elapsed = waiting.elapsed();
             }
+            Ok(())
         };
         crate::hang_watch::set_relay(crate::hang_watch::RelayStage::FetchBuild);
         // SAFETY: the list's last run was waited for by this thread; live
@@ -5755,10 +5813,9 @@ impl Host {
                     queue.Signal(&fence, sent)?;
                     return_done_plans(&mut done_plans);
                     meanwhile();
-                    fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    wait_for_fetch();
+                    wait_for_fetch()?;
                     #[cfg(feature = "diagnostics")]
                     wbi::check_removed(&self.device, "after_relay_copy");
                     return Ok(behind);
@@ -5777,10 +5834,9 @@ impl Host {
                 self.queue.Signal(&fence, sent)?;
                 return_done_plans(&mut done_plans);
                 meanwhile();
-                fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                wait_for_fetch();
+                wait_for_fetch()?;
                 #[cfg(feature = "diagnostics")]
                 wbi::check_removed(&self.device, "after_relay_direct");
                 Ok(after)
@@ -5802,6 +5858,24 @@ impl Host {
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
         crate::hang_watch::set_relay(crate::hang_watch::RelayStage::LandingMerge);
+        // Prune any piece sub-ranges whose title VA was unmapped/freed after
+        // `land_before_remap` and before `relay_card_back` merged (~1 ns when empty).
+        let stale_remaps = flight::snapshot_stale_remaps();
+        if !stale_remaps.is_empty() {
+            let mut pruned = Vec::with_capacity(pieces.len());
+            let mut surviving = Vec::new();
+            for (shadow, lo, hi, at) in pieces {
+                let base = shadow.span().0 as usize;
+                flight::subtract_stale_remaps(base + lo, base + hi, max_flight_num, &stale_remaps, &mut surviving);
+                for &(s_lo, s_hi) in &surviving {
+                    let sub_lo = s_lo - base;
+                    let sub_hi = s_hi - base;
+                    let sub_at = at + (sub_lo - lo) as u64;
+                    pruned.push((shadow.clone(), sub_lo, sub_hi, sub_at));
+                }
+            }
+            pieces = pruned;
+        }
         let mut written = 0;
         if land::on() {
             let titles: Vec<(usize, usize)> =
@@ -6108,9 +6182,11 @@ impl Host {
                         RELAY_PROF[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                 };
+                let max_flight_num = flights.iter().map(|f| f.number).max().unwrap_or(0);
                 stage.next("landing: copies in the card's memory");
                 self.relay_card_back(
                     plans,
+                    max_flight_num,
                     fetch,
                     &mut || {
                         overlap_work();
@@ -6355,11 +6431,13 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
-                    self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    wait_event_watchdog(Some(&self.device), self.event, "card_back");
+                    let waited = wait_fence_checked(Some(&self.device), &self.fence, *submitted, self.event, "card_back");
                     stood(waiting);
                     working(was_working);
+                    waited.map_err(|_| {
+                        windows::core::Error::from_hresult(windows::core::HRESULT(0x887A_0005u32 as i32))
+                    })?;
                     #[cfg(feature = "diagnostics")]
                     wbi::check_removed(&self.device, "card_back_after");
                     Ok(())
@@ -7127,16 +7205,14 @@ impl Host {
                 // SAFETY: the fence and event are ours, under the
                 // submission lock; `submitted` is the last value signalled.
                 unsafe {
-                    match self.fence.SetEventOnCompletion(*submitted, self.event) {
-                        Ok(()) => {
-                            working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            wait_event_watchdog(Some(&self.device), self.event, "settle_late");
-                            stood(waiting);
-                            working(true);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
+                    working(false);
+                    #[cfg(feature = "diagnostics")]
+                    let _card = crate::timeline::card_wait(Some(*submitted));
+                    let waited = wait_fence_checked(Some(&self.device), &self.fence, *submitted, self.event, "settle_late");
+                    stood(waiting);
+                    working(true);
+                    if let Err(err) = waited {
+                        tracing::warn!(?err, target = *submitted, "submissions sent ahead wait failed");
                     }
                 }
                 self.wait_compute_idle();
@@ -8723,22 +8799,23 @@ impl Host {
                     group_base += group.len();
                 }
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                let signaled = self.queue.Signal(&self.fence, *submitted);
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, false);
-                match waited {
+                match signaled {
                     Ok(()) => {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        wait_event_watchdog(Some(&self.device), self.event, "host_execute_sync");
+                        let waited =
+                            wait_fence_checked(Some(&self.device), &self.fence, *submitted, self.event, "host_execute_sync");
                         stood(started);
                         working(true);
+                        if let Err(err) = waited {
+                            tracing::warn!(?err, target = *submitted, "host submission wait failed");
+                        }
                     }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                    Err(e) => tracing::warn!(error = %e, "host submission not signalled"),
                 }
             }
             // With timing on each group is one of `runs` (and the compare

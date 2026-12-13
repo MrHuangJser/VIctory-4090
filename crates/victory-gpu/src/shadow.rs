@@ -183,6 +183,13 @@ impl WatchStripeSnaps {
     }
 }
 
+/// 2-bit bitmask of GPU write producers that have written a [`Shadow`]:
+/// used by `cross::record_into` (`mid_cross`) to emit narrow Enhanced Barriers
+/// (`ALL_SHADING / UNORDERED_ACCESS` for pure UAV, `COPY / COPY_DEST` for pure
+/// copy, `ALL_SHADING | COPY / ACCESS_COMMON` for mixed) without stalling ROP/RTV/DSV.
+pub(crate) const WRITE_SRC_UAV: u8 = 1;
+pub(crate) const WRITE_SRC_COPY: u8 = 2;
+
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
@@ -216,6 +223,8 @@ pub(crate) struct Shadow {
     ranged: [(AtomicUsize, AtomicUsize, AtomicU64); 2],
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
+    /// Monotonic 2-bit bitmask of GPU write sources (`WRITE_SRC_UAV | WRITE_SRC_COPY`).
+    write_src: AtomicU8,
     /// Exact per-1 MiB-VA-stripe clean epoch cache (`#267` B3a + `#462` R4):
     /// - `GUARDED` (`bit 63 == 0`): `(shard << 48) | (epoch & 0xFFFF_FFFF_FFFF)`.
     /// - `MEM_WRITE_WATCH` (`bit 63 == 1`): `(1 << 63) | (idx12 << 48) | (epoch & 0xFFFF_FFFF_FFFF)`.
@@ -2833,6 +2842,7 @@ impl Shadow {
                 start as usize,
                 start.saturating_add(len) as usize,
             ))),
+            write_src: AtomicU8::new(0),
             clean_stripe_epochs: {
                 let start_u = start as usize;
                 let end_u = start.saturating_add(len.max(1)) as usize;
@@ -2884,7 +2894,20 @@ impl Shadow {
     /// shortcut: what shaders wrote is found by keeping the range's bytes
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
+    #[inline]
+    pub(crate) fn note_write_src(&self, bit: u8) {
+        if self.write_src.load(Ordering::Relaxed) & bit == 0 {
+            self.write_src.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_src_mask(&self) -> u8 {
+        self.write_src.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.note_write_src(WRITE_SRC_COPY);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -2919,6 +2942,7 @@ impl Shadow {
     /// sub-ranges whose title page protection forbids GPU writes
     /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
+        self.note_write_src(WRITE_SRC_UAV);
         let _ = pipeline;
         if self.place.is_some() {
             return;
