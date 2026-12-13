@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::CreateEventW;
 use windows::core::Interface;
 
 /// Whether lightweight GPU-side `WriteBufferImmediate` breadcrumb tracing is on
@@ -475,7 +475,13 @@ fn wait_flush_fence(t: &WbiTracker, seq: u64) {
         if t.flush_fence.GetCompletedValue() < seq
             && t.flush_fence.SetEventOnCompletion(seq, ev.0).is_ok()
         {
-            WaitForSingleObject(ev.0, INFINITE);
+            super::wait_fence_watchdog(
+                super::host().map(|h| &h.device),
+                &t.flush_fence,
+                seq,
+                ev.0,
+                "wbi_flush",
+            );
         }
     }
     drop(ev);

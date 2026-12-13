@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
@@ -494,6 +494,64 @@ pub(crate) unsafe fn wait_event_watchdog(
             device_removed = ?removed,
             "GPU fence wait exceeded 10s (still waiting)"
         );
+    }
+}
+
+/// Waits on Win32 event `event` associated with `fence >= target` in `10_000 ms`
+/// intervals instead of bare `INFINITE`. Normal waits (< 10 s) complete in one
+/// kernel call with zero overhead; stalls >= 10 s log `tracing::warn!` with
+/// `stage`, `waited_s`, `completed`, `target`, and `device_removed` (hex), then
+/// continue waiting without aborting.
+///
+/// # Safety
+/// `event` must be a valid, live Win32 event handle for the duration of the wait.
+pub(crate) unsafe fn wait_fence_watchdog(
+    device: Option<&ID3D12Device>,
+    fence: &ID3D12Fence,
+    target: u64,
+    event: HANDLE,
+    stage: &str,
+) -> windows::Win32::Foundation::WAIT_EVENT {
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    const POLL_MS: u32 = 10_000;
+    let started = std::time::Instant::now();
+    loop {
+        // SAFETY: caller guarantees `event` is a valid live handle.
+        let status = unsafe { WaitForSingleObject(event, POLL_MS) };
+        if status != WAIT_TIMEOUT {
+            return status;
+        }
+        let waited_s = started.elapsed().as_secs();
+        // SAFETY: plain D3D12 fence completion query.
+        let completed = unsafe { fence.GetCompletedValue() };
+        let removed_hr = device.map_or(0i32, |d| {
+            // SAFETY: plain device-removed status query.
+            unsafe { d.GetDeviceRemovedReason() }.err().map_or(0, |e| e.code().0)
+        });
+        tracing::warn!(
+            stage,
+            waited_s,
+            completed,
+            target,
+            device_removed = format_args!("{:#010x}", removed_hr as u32),
+            "GPU fence wait exceeded 10s (still waiting)"
+        );
+    }
+}
+
+/// Lock-free GPU status snapshot for `victory-hang-watch`:
+/// `(device_removed_hr, direct_fence_completed, compute_fence_completed, compute_fence_sent)`.
+pub(crate) fn hang_watch_gpu_snapshot() -> (i32, u64, u64, u64) {
+    let Some(h) = host() else {
+        return (0, 0, 0, 0);
+    };
+    // SAFETY: plain lock-free D3D12 status and fence completion queries on the live host device.
+    unsafe {
+        let removed_hr = h.device.GetDeviceRemovedReason().err().map_or(0, |e| e.code().0);
+        let direct_done = h.fence.GetCompletedValue();
+        let compute_done = h.compute_fence.as_ref().map_or(0, |cf| cf.GetCompletedValue());
+        let compute_sent = h.compute_sent.load(Ordering::Relaxed);
+        (removed_hr, direct_done, compute_done, compute_sent)
     }
 }
 
@@ -1389,7 +1447,8 @@ fn card_clock_watch(clock: &'static CardClock) {
         seen = target;
         if unsafe {
             clock.fence.SetEventOnCompletion(target, event).is_err()
-                || WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0
+                || wait_fence_watchdog(host().map(|h| &h.device), &clock.fence, target, event, "card_clock")
+                    != WAIT_OBJECT_0
                 || !(target..u64::MAX).contains(&clock.fence.GetCompletedValue())
         } {
             continue;
@@ -5613,6 +5672,7 @@ impl Host {
         };
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
+        crate::hang_watch::note_relay_fetch_sent(sent);
         let copy_queue = f.queue.clone();
         let waiting = std::time::Instant::now();
         // The flights the fetch runs behind: those in the line by now have
@@ -5621,14 +5681,26 @@ impl Host {
             Some(_) => 0,
             None => line().target,
         };
+        let fetch_stage = if copy_queue.is_some() {
+            "relay_fetch_copy"
+        } else {
+            "relay_fetch_direct"
+        };
         let wait_for_fetch = || {
+            crate::hang_watch::set_relay(if copy_queue.is_some() {
+                crate::hang_watch::RelayStage::FetchWaitCopy
+            } else {
+                crate::hang_watch::RelayStage::FetchWaitDirect
+            });
             let waiting = fetch_fence_time.is_some().then(Instant::now);
             // SAFETY: this thread owns the event and armed it for this fetch.
-            unsafe { WaitForSingleObject(event, INFINITE) };
+            unsafe { wait_fence_watchdog(Some(&self.device), &fence, sent, event, fetch_stage) };
+            crate::hang_watch::note_relay_fetch_done(sent);
             if let (Some(waiting), Some(elapsed)) = (waiting, fetch_fence_time) {
                 *elapsed = waiting.elapsed();
             }
         };
+        crate::hang_watch::set_relay(crate::hang_watch::RelayStage::FetchBuild);
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by `pieces`); the fence and the
         // event are this thread's.
@@ -5728,6 +5800,7 @@ impl Host {
         }
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
+        crate::hang_watch::set_relay(crate::hang_watch::RelayStage::LandingMerge);
         let mut written = 0;
         if land::on() {
             let titles: Vec<(usize, usize)> =
@@ -6137,6 +6210,7 @@ impl Host {
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
         let line_started = trace.then(Instant::now);
         {
+            crate::hang_watch::set_relay(crate::hang_watch::RelayStage::LandingLock);
             let mut line = line();
             let Line {
                 line: items,
@@ -6168,6 +6242,7 @@ impl Host {
                 }
             }
             join_ranges(written, ranges);
+            crate::hang_watch::set_flights_in_air(*lists);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -6454,7 +6529,9 @@ impl Host {
             line.joined(&sent.back, &sent.texture_back_ranges, &sent.back_copy_ranges);
             let Line { line: items, lists: flying, target, .. } = &mut *line;
             *flying += order.len();
+            crate::hang_watch::set_flights_in_air(*flying);
             *target = *submitted;
+            crate::hang_watch::note_direct_fence_sent(*target);
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
@@ -6476,21 +6553,26 @@ impl Host {
         };
         // Published: in the air from here on; the sender sends it.
         if let Some(handoff) = sent.handoff {
+            crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::SendSplit);
             publish(handoff);
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         if sizes {
+            crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::LateWait);
             self.settle(&mut submitted, WHY_READ);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
+            crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::LateWait);
             relay_wait(WHY_MOST, |line| line.lists < late_most());
         } else if most {
+            crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::LateWait);
             self.settle(&mut submitted, WHY_MOST);
         } else {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
+        crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::Idle);
         // Published or relayed: `victory-late-wait` (`late_helper`) is already
         // poked by every landing (`relay_land` sets `poke = true` and notifies
         // `LINE_MOVED`) to reset and recycle landed lists off the `victory-submit`
@@ -6553,7 +6635,9 @@ impl Host {
             let mut line = line();
             let Line { line: items, lists: flying, target, .. } = &mut *line;
             *flying += 1;
+            crate::hang_watch::set_flights_in_air(*flying);
             *target = fence;
+            crate::hang_watch::note_direct_fence_sent(fence);
             items.push(Late::Run(Flight {
                 number,
                 fence,
@@ -6595,7 +6679,9 @@ impl Host {
             line.joined(&sent.back, &sent.texture_back_ranges, &sent.back_copy_ranges);
             let Line { line: items, lists: flying, target, .. } = &mut *line;
             *flying += 1;
+            crate::hang_watch::set_flights_in_air(*flying);
             *target = *submitted;
+            crate::hang_watch::note_direct_fence_sent(*target);
             items.push(Late::Run(Flight {
                 number,
                 fence: *target,
@@ -6626,7 +6712,16 @@ impl Host {
     /// `cross_copy`, `card_sync`, and `card_check` without touching
     /// `self.queue` or `HostHeap` slots, so `victory-send` can overlap
     /// Frame N+1 Wave 1 recording with Frame N's `Present` pacing window.
-    fn prepare_published(&self, mut h: Handoff) -> PreparedHandoff {
+    fn prepare_published(&self, mut h: Handoff, allow_wait: bool) -> Result<PreparedHandoff, Box<Handoff>> {
+        // Pre-recording while pacing a preceding `SendItem::Present` must NEVER
+        // enter `sender_wait`: `victory-send` is the sole thread that signals the
+        // preceding present fence and executes `prepared_q`, so blocking here
+        // would self-deadlock. Return `Err(Box::new(h))` so the caller puts `h`
+        // back at the front of `SENDS` and executes it after `Present`.
+        if !allow_wait && h.flown && self.card_results_low() {
+            return Err(Box::new(h));
+        }
+        crate::hang_watch::set_send(crate::hang_watch::SendStage::RecordUploads);
         let began = std::time::Instant::now();
         let split = Split::begin_sending();
         let _stage = crate::timeline::span("sending: copies in the card's memory");
@@ -6669,7 +6764,7 @@ impl Host {
         // switched on) was on the queue before the lock was let go, which is
         // before this one was published. Those hold plans too: left out,
         // their plans stayed out and the results never started again.
-        if h.flown && self.card_results_low() {
+        if allow_wait && h.flown && self.card_results_low() {
             let waiting = std::time::Instant::now();
             sender_wait(|line| !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence < h.fence)));
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -6806,7 +6901,7 @@ impl Host {
             }
         }
         split.part(4);
-        PreparedHandoff { h, check_cut, began, split }
+        Ok(PreparedHandoff { h, check_cut, began, split })
     }
 
     /// GPU submission half of [`Host::send_published`]: waits on `HostHeap`
@@ -6815,6 +6910,7 @@ impl Host {
     fn execute_prepared(&self, prepared: PreparedHandoff) {
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let PreparedHandoff { mut h, mut check_cut, began, split } = prepared;
+        crate::hang_watch::set_send(crate::hang_watch::SendStage::WaitHeapRecords);
         let mut stage = crate::timeline::span("sending: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
         drop(h.heaps);
@@ -6830,6 +6926,7 @@ impl Host {
             slots.write();
         }
         split.part(15);
+        crate::hang_watch::set_send(crate::hang_watch::SendStage::ExecuteLists);
         stage.next("sending: the lists");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
@@ -6967,8 +7064,9 @@ impl Host {
     /// [`sender`]: the rest of [`Host::submit`] for a published submission
     /// ([`split_send`]), without the submission lock.
     fn send_published(&self, h: Handoff) {
-        let prepared = self.prepare_published(h);
-        self.execute_prepared(prepared);
+        if let Ok(prepared) = self.prepare_published(h, true) {
+            self.execute_prepared(prepared);
+        }
     }
 
     /// Waits for the card to run every flight in the air ([`late`]) and
@@ -7010,6 +7108,7 @@ impl Host {
                 line.settling = true;
                 line.written.clear();
                 line.lists = 0;
+                crate::hang_watch::set_flights_in_air(0);
                 std::mem::take(&mut line.line)
             };
             let flights = items.iter().filter(|i| matches!(i, Late::Run(_))).count();
@@ -7218,11 +7317,13 @@ impl Host {
                 timing.next(name);
             }
         };
+        crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::WaitSubmissionLock);
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // What goes to the queue from here goes behind what was published
         // (with `VICTORY_SUBMIT_SPLIT` unset nothing ever is, and this
         // returns at once).
         if !publish {
+            crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::SendSplit);
             wait_sent();
         }
         next("submit: upscaling bookkeeping");
@@ -7260,6 +7361,7 @@ impl Host {
         // call instead of forcing ~5.8/f synchronous `watch::ask_more` syscalls.
         let card_steps_before_ask = crate::toggled!("VICTORY_CARD_STEPS_BEFORE_ASK");
         let (mut own, card_steps_clear) = if late && card_steps_before_ask {
+            crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::CardSteps);
             next("submit: steps given to the card");
             let res = match self.card_steps(runs, publish && off_line()) {
                 card_steps::CardSteps::Clear => (None, true),
@@ -7306,6 +7408,7 @@ impl Host {
         // Whether flights were settled for the sweep meanwhile.
         let mut settled_for_sweep = false;
         let card_steps_clear = if late && !card_steps_before_ask {
+            crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::CardSteps);
             next("submit: steps given to the card");
             let (o, clear) = match self.card_steps(runs, publish && off_line()) {
                 card_steps::CardSteps::Clear => (None, true),
@@ -7320,6 +7423,7 @@ impl Host {
         } else {
             card_steps_clear
         };
+        crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::WaitFlights);
         next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
         if !late {
@@ -7354,6 +7458,7 @@ impl Host {
                 first
             }
             first => {
+                crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::HeapSync);
                 if let Some(first) = first {
                     HEAP_SYNC_FIRST[1].fetch_add(1, Ordering::Relaxed);
                     std::mem::forget(first);
@@ -7524,6 +7629,7 @@ impl Host {
                 SUBMIT_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
+            crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::WriteWatch);
             next("submit: asking the write watch");
             match asked_first {
                 // Begun beside the first steps: waited for here. Made again,
@@ -7886,6 +7992,7 @@ impl Host {
         let mut handoff_preludes: Vec<(usize, u32, PreludePlan)> = Vec::new();
         let mut prelude_work: Option<PreludeWork> = None;
         let mut prelude_slot: Option<PreludeSlot> = None;
+        crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::ListSteps);
         if !prelude_jobs.is_empty() {
             if publish {
                 let (work, slot) = prepare_preludes();

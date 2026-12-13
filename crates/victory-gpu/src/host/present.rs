@@ -987,6 +987,8 @@ impl Host {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
         };
+        crate::hang_watch::ensure_started();
+        crate::hang_watch::set_present(crate::hang_watch::PresentStage::WaitPresentLock);
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
@@ -1302,6 +1304,7 @@ impl Host {
             };
             #[cfg(test)]
             present_seen::read(&self.device, list, &back);
+            crate::hang_watch::set_present(crate::hang_watch::PresentStage::OverlayDraw);
             p.hud.draw(self, copy, &back, (width, height), format);
             let gpu_rec = p.recorder.record_frame(&self.device, list, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
@@ -1383,6 +1386,7 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             // Frame generation: the frame's markers, constants and tags.
             let _marker_present = markers::scoped_queue(&self.queue, "Present");
+            crate::hang_watch::set_present(crate::hang_watch::PresentStage::StreamlinePre);
             let presenting = crate::streamline::present_begins(
                 frame,
                 crate::streamline::Planes {
@@ -1392,10 +1396,12 @@ impl Host {
                 },
                 video,
             );
+            crate::hang_watch::set_present(crate::hang_watch::PresentStage::StreamlinePresent);
             let called = crate::streamline::present_called(&presenting);
             #[cfg(feature = "diagnostics")]
             wbi::check_sync_point(&self.device, &self.queue, "before_present", None);
             let t_dxgi = crate::watch::prof_refresh().then(Instant::now);
+            crate::hang_watch::set_present(crate::hang_watch::PresentStage::SwapchainPresent);
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             if let Some(t) = t_dxgi {
                 LAST_DXGI_PRESENT_US.store(t.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1416,6 +1422,8 @@ impl Host {
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             crate::streamline::fsr::presented(&p.swap_chain, frame);
+            crate::hang_watch::set_present(crate::hang_watch::PresentStage::Done);
+            crate::hang_watch::note_present();
             showing.next("the frame meter");
             p.hud.frame(p.meter.line_due());
             p.meter.frame(p.hwnd, shown.0, retry);
@@ -1424,6 +1432,7 @@ impl Host {
             let black = probe.is_some_and(|b| crate::capture::black(&b));
             crate::sampled::wake_pending();
             crate::draw::predrain_async_heap_textures();
+            crate::hang_watch::set_present(crate::hang_watch::PresentStage::Idle);
             #[cfg(feature = "diagnostics")]
             return Some(black);
             #[cfg(not(feature = "diagnostics"))]

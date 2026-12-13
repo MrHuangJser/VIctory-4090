@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::CreateEventW;
 use windows::core::Interface;
 
 use super::{compile, name, transition};
@@ -1208,7 +1208,13 @@ fn encoder_thread(
                             let done = rec_fence.GetCompletedValue();
                             if done != u64::MAX && done < rec_seq {
                                 if !event.is_invalid() && rec_fence.SetEventOnCompletion(rec_seq, event).is_ok() {
-                                    WaitForSingleObject(event, INFINITE);
+                                    super::wait_fence_watchdog(
+                                        super::host().map(|h| &h.device),
+                                        &rec_fence,
+                                        rec_seq,
+                                        event,
+                                        "gpu_record_nv12",
+                                    );
                                 } else {
                                     while rec_fence.GetCompletedValue() < rec_seq {
                                         std::thread::sleep(Duration::from_micros(250));

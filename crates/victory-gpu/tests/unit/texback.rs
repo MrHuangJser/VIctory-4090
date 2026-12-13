@@ -57,6 +57,85 @@ fn only_readbacks_for_changed_allocations_are_invalidated() {
 }
 
 #[test]
+fn remapped_and_track_never_block_on_inflight_ticket_landing() {
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::time::Duration;
+
+    // Simulates the Rank #1 3-thread lock cycle:
+    // - Thread B (`texback::land`) holds `ticket.landing` and needs `physical`.
+    // - Thread C (`Target::new` -> `track`) calls `TICKETS.write()`.
+    // - Thread A (`xmem` remap) holds `physical` and calls `remapped(...)`.
+    // Because `TICKETS` is now a pure leaf lock (never held during `land`),
+    // Thread A and Thread C complete immediately and release `physical` for B.
+    let ticket = track(901, 0x9000_0000, 0x9001_0000);
+    let physical = Arc::new(Mutex::new(()));
+    let both_locked = Arc::new(Barrier::new(2));
+
+    let t_b = {
+        let ticket = ticket.clone();
+        let physical = physical.clone();
+        let both_locked = both_locked.clone();
+        std::thread::spawn(move || {
+            let _landing = ticket.landing.lock().unwrap_or_else(|e| e.into_inner());
+            both_locked.wait();
+            let _phys = physical.lock().unwrap_or_else(|e| e.into_inner());
+        })
+    };
+
+    let phys_guard = physical.lock().unwrap_or_else(|e| e.into_inner());
+    both_locked.wait();
+
+    let t_c = std::thread::spawn(|| {
+        let _extra = track(902, 0x9002_0000, 0x9003_0000);
+    });
+    // Both disjoint and overlapping `remapped` must complete without waiting on `ticket.landing`.
+    remapped(0x9005_0000, 0x1000);
+    remapped(0x9000_0000, 0x1000);
+    assert!(!ticket.valid.load(Ordering::Acquire));
+    t_c.join().expect("track() must not block on ticket.landing");
+
+    drop(phys_guard);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        t_b.join().expect("land thread should complete once physical is released");
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("no AB-BA or 3-thread RwLock deadlock between physical and TICKETS");
+}
+
+#[test]
+fn released_waits_for_inflight_ticket_landing_before_returning() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let ticket = track(903, 0x9100_0000, 0x9101_0000);
+    let landing_guard = ticket.landing.lock().unwrap_or_else(|e| e.into_inner());
+    let returned = Arc::new(AtomicBool::new(false));
+    let returned_flag = returned.clone();
+    let releaser = std::thread::spawn(move || {
+        released(903);
+        returned_flag.store(true, Ordering::Release);
+    });
+
+    // Wait until `released` has invalidated the ticket, then verify it still blocks on `landing`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while ticket.valid.load(Ordering::Acquire) {
+        assert!(std::time::Instant::now() < deadline, "released() should invalidate ticket immediately");
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(
+        !returned.load(Ordering::Acquire),
+        "released() must wait for an in-flight land() on the same ticket to finish writing"
+    );
+    drop(landing_guard);
+    releaser.join().expect("released() should finish once landing guard drops");
+    assert!(returned.load(Ordering::Acquire));
+}
+
+#[test]
 fn bucket_sizing_caps_and_tiled_scratch_bound_hold() {
     assert_eq!(bucket_capacity(0), Some(4096));
     assert_eq!(bucket_capacity(80), Some(4096));
@@ -609,7 +688,13 @@ fn bench_texback_tickets_contention_vs_read_fast_path() {
         let mut live = Vec::new();
         for i in 0..16usize {
             let at = 0x1000_0000 + i * 0x10_0000;
-            let t = Arc::new(Ticket { owner: i + 1, at, end: at + 0x8_0000, valid: AtomicBool::new(true) });
+            let t = Arc::new(Ticket {
+                owner: i + 1,
+                at,
+                end: at + 0x8_0000,
+                valid: AtomicBool::new(true),
+                landing: Mutex::new(()),
+            });
             lock.write().unwrap().push(TicketEntry { owner: t.owner, at, end: t.end, weak: Arc::downgrade(&t) });
             live.push(t);
         }

@@ -982,11 +982,13 @@ pub(crate) fn publish_present(run: impl FnOnce() + Send + 'static) {
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     *submitted += 1;
     let fence = *submitted;
+    crate::hang_watch::note_direct_fence_sent(fence);
     let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
     {
         let mut line = line();
         let Line { line: items, lists: flying, target, .. } = &mut *line;
         *flying += 1;
+        crate::hang_watch::set_flights_in_air(*flying);
         *target = fence;
         items.push(Late::Run(Flight {
             number,
@@ -1139,6 +1141,7 @@ pub(super) fn sender() {
             std::collections::VecDeque::with_capacity(2);
         let preprep_on = crate::toggled!("VICTORY_SEND_PRESENT_PACE_PREPREP");
         loop {
+            crate::hang_watch::set_send(crate::hang_watch::SendStage::WaitWork);
             let item = {
                 let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
@@ -1148,6 +1151,7 @@ pub(super) fn sender() {
                     sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
                 }
             };
+            crate::hang_watch::set_send(crate::hang_watch::SendStage::Idle);
             match item {
                 SendItem::Submit(handoff) => host.send_published(*handoff),
                 SendItem::Present { number, fence, run } => {
@@ -1162,13 +1166,14 @@ pub(super) fn sender() {
                             // `host.queue`, and pre-records up to 2 queued Frame N+1 `Handoff`s
                             // on CPU during the wait instead of sleeping cold.
                             let wait_fence = fence.saturating_sub(1 + lead_flights);
+                            let mut preprep_blocked = false;
                             // SAFETY: plain D3D12 fence completion query.
                             while unsafe { host.fence.GetCompletedValue() } < wait_fence {
                                 let now = std::time::Instant::now();
                                 if now >= deadline {
                                     break;
                                 }
-                                if preprep_on && prepared_q.len() < 2 {
+                                if preprep_on && !preprep_blocked && prepared_q.len() < 2 {
                                     let next_submit = {
                                         let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
                                         let can_pop = matches!(
@@ -1185,8 +1190,20 @@ pub(super) fn sender() {
                                         }
                                     };
                                     if let Some(h) = next_submit {
-                                        prepared_q.push_back(host.prepare_published(*h));
-                                        continue;
+                                        match host.prepare_published(*h, false) {
+                                            Ok(prepared) => {
+                                                prepared_q.push_back(prepared);
+                                                continue;
+                                            }
+                                            Err(h) => {
+                                                SENDS
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .0
+                                                    .push_front(SendItem::Submit(h));
+                                                preprep_blocked = true;
+                                            }
+                                        }
                                     }
                                 }
                                 let rem = deadline.saturating_duration_since(now);
@@ -2518,6 +2535,14 @@ pub(super) fn sender_wait(done: impl Fn(&Line) -> bool) {
     }
     let _waiting = crate::timeline::span("waiting for landings: lists in the air");
     while !done(&line) {
+        if line.line.is_empty() && !line.settling {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            RELAY_IDLE_WAITS.fetch_add(1, Ordering::Relaxed);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!("sender wait for landings found the line empty and its wait not met; given up");
+            }
+            break;
+        }
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -2566,80 +2591,89 @@ pub(super) fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead (VICTORY_RELAY=1)"));
     };
     let mut fetch: Option<RelayFetch> = None;
-    loop {
-        let next = {
-            let mut line = line();
-            loop {
-                if line.line.is_empty() {
-                    line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-                // SAFETY: a plain query.
-                let completed = unsafe { host.fence.GetCompletedValue() };
-                let completed_compute = host
-                    .compute_fence
-                    .as_ref()
-                    // SAFETY: a plain query on the host's compute fence.
-                    .map(|cf| unsafe { cf.GetCompletedValue() })
-                    .unwrap_or(u64::MAX);
-                let mut n = line.line.len();
-                let mut wait_on: Option<(bool, u64)> = None;
-                for (i, item) in line.line.iter().enumerate() {
-                    if let Late::Run(flight) = item {
-                        if flight.fence > completed {
-                            n = i;
-                            wait_on = Some((false, flight.fence));
-                            break;
-                        }
-                        if flight.compute_fence > 0 && flight.compute_fence > completed_compute {
-                            n = i;
-                            wait_on = Some((true, flight.compute_fence));
-                            break;
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        loop {
+            crate::hang_watch::set_relay(crate::hang_watch::RelayStage::LandingLock);
+            let next = {
+                let mut line = line();
+                loop {
+                    if line.line.is_empty() {
+                        crate::hang_watch::set_relay(crate::hang_watch::RelayStage::Idle);
+                        line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
+                        crate::hang_watch::set_relay(crate::hang_watch::RelayStage::LandingLock);
+                        continue;
+                    }
+                    // SAFETY: a plain query.
+                    let completed = unsafe { host.fence.GetCompletedValue() };
+                    let completed_compute = host
+                        .compute_fence
+                        .as_ref()
+                        // SAFETY: a plain query on the host's compute fence.
+                        .map(|cf| unsafe { cf.GetCompletedValue() })
+                        .unwrap_or(u64::MAX);
+                    let mut n = line.line.len();
+                    let mut wait_on: Option<(bool, u64)> = None;
+                    for (i, item) in line.line.iter().enumerate() {
+                        if let Late::Run(flight) = item {
+                            if flight.fence > completed {
+                                n = i;
+                                wait_on = Some((false, flight.fence));
+                                break;
+                            }
+                            if flight.compute_fence > 0 && flight.compute_fence > completed_compute {
+                                n = i;
+                                wait_on = Some((true, flight.compute_fence));
+                                break;
+                            }
                         }
                     }
+                    if n == 0 {
+                        // The first thing is a flight the card has not run.
+                        break Err(wait_on.unwrap_or((false, 0)));
+                    }
+                    line.settling = true;
+                    let items: Vec<Late> = line.line.drain(..n).collect();
+                    line.taking = n as u64;
+                    line.in_hand = items
+                        .iter()
+                        .filter_map(|l| match l {
+                            Late::Write(at, what, bytes) => Some((*at, *what, *bytes)),
+                            _ => None,
+                        })
+                        .collect();
+                    if card_steps::stage() > 0 || cross::on() {
+                        line.landing = card_steps::writers(&items);
+                    }
+                    break Ok(items);
                 }
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(wait_on.unwrap_or((false, 0)));
-                }
-                line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.taking = n as u64;
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                if card_steps::stage() > 0 || cross::on() {
-                    line.landing = card_steps::writers(&items);
-                }
-                break Ok(items);
-            }
-        };
-        match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
-            Err((is_compute, target)) => {
-                let waiting = std::time::Instant::now();
-                #[cfg(feature = "diagnostics")]
-                let _card = crate::timeline::card_wait(Some(target));
-                if is_compute
-                    && let Some(cf) = host.compute_fence.as_ref()
-                {
-                    // SAFETY: the host's compute fence and this thread's event.
-                    unsafe { wait_host_fence(cf, target, event, "relay-compute") };
-                } else {
-                    // SAFETY: the host's fence and this thread's event.
-                    unsafe { wait_host_fence(&host.fence, target, event, "relay") };
-                }
-                let fence_us = waiting.elapsed().as_micros() as u64;
-                RELAY_STATS[2].fetch_add(fence_us, Ordering::Relaxed);
-                if fence_us >= 5_000 && relay_timing() {
-                    tracing::info!(target, fence_us, "slow relay fence wait");
+            };
+            match next {
+                Ok(items) => host.relay_land(items, &mut fetch),
+                Err((is_compute, target)) => {
+                    crate::hang_watch::set_relay(crate::hang_watch::RelayStage::WaitFlightFence);
+                    let waiting = std::time::Instant::now();
+                    #[cfg(feature = "diagnostics")]
+                    let _card = crate::timeline::card_wait(Some(target));
+                    if is_compute
+                        && let Some(cf) = host.compute_fence.as_ref()
+                    {
+                        // SAFETY: the host's compute fence and this thread's event.
+                        unsafe { wait_host_fence(cf, target, event, "relay-compute") };
+                    } else {
+                        // SAFETY: the host's fence and this thread's event.
+                        unsafe { wait_host_fence(&host.fence, target, event, "relay") };
+                    }
+                    let fence_us = waiting.elapsed().as_micros() as u64;
+                    RELAY_STATS[2].fetch_add(fence_us, Ordering::Relaxed);
+                    if fence_us >= 5_000 && relay_timing() {
+                        tracing::info!(target, fence_us, "slow relay fence wait");
+                    }
                 }
             }
         }
+    }));
+    if ended.is_err() {
+        fail(format_args!("the thread that lands submissions sent ahead panicked (VICTORY_RELAY=1)"));
     }
 }
 

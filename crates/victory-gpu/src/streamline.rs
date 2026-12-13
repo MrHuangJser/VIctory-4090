@@ -3135,6 +3135,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         let asked = std::time::Instant::now();
+        crate::hang_watch::set_present(crate::hang_watch::PresentStage::StreamlineGetState);
         // SAFETY: a structure to fill, no options (no estimate asked).
         let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
         spent(T_STATE, asked);

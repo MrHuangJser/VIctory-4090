@@ -1248,24 +1248,29 @@ pub(super) fn begin_record_check(job: CheckJob) -> CheckFlight {
         let made = std::thread::Builder::new()
             .name("victory-check".into())
             .spawn(|| {
-                crate::cores::keep_helper_on_fast_cores("victory-check");
-                let mut priority = crate::cores::Priority::new();
-                let mut seen = 0u64;
-                loop {
-                    let job = {
+                let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::cores::keep_helper_on_fast_cores("victory-check");
+                    let mut priority = crate::cores::Priority::new();
+                    let mut seen = 0u64;
+                    loop {
+                        let job = {
+                            let mut st = CHECK_WORKER.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.asked == seen {
+                                st = CHECK_WORKER.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen = st.asked;
+                            st.job.take()
+                        };
+                        priority.keep();
+                        let result = job.map(record_check_job);
                         let mut st = CHECK_WORKER.0.lock().unwrap_or_else(|e| e.into_inner());
-                        while st.asked == seen {
-                            st = CHECK_WORKER.1.wait(st).unwrap_or_else(|e| e.into_inner());
-                        }
-                        seen = st.asked;
-                        st.job.take()
-                    };
-                    priority.keep();
-                    let result = job.map(record_check_job);
-                    let mut st = CHECK_WORKER.0.lock().unwrap_or_else(|e| e.into_inner());
-                    st.result = result;
-                    st.done = seen;
-                    CHECK_WORKER.1.notify_all();
+                        st.result = result;
+                        st.done = seen;
+                        CHECK_WORKER.1.notify_all();
+                    }
+                }));
+                if ended.is_err() {
+                    fail(format_args!("the thread that records card checks panicked (victory-check)"));
                 }
             })
             .is_ok();

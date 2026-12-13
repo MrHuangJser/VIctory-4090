@@ -1435,7 +1435,13 @@ impl InitQueue {
             self.queue.Signal(&self.fence, self.value)?;
             if self.fence.GetCompletedValue() < self.value {
                 self.fence.SetEventOnCompletion(self.value, self.event)?;
-                WaitForSingleObject(self.event, INFINITE);
+                crate::host::wait_fence_watchdog(
+                    crate::host::host().map(|h| &h.device),
+                    &self.fence,
+                    self.value,
+                    self.event,
+                    "hwrt_init_empty",
+                );
             }
             #[cfg(feature = "diagnostics")]
             crate::host::wbi_check_host_removed("hwrt_init_after");

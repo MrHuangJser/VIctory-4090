@@ -327,11 +327,16 @@ pub(crate) fn prof_take() -> [u64; 12] {
 
 /// An outstanding write to a specific allocation. Mapping and resource
 /// changes invalidate only the writes that could touch the replaced memory.
+///
+/// `landing` serializes an in-flight [`land`] copy against [`released`] and
+/// [`replaced`] on this exact texture without ever holding the global
+/// [`TICKETS`] registry lock across I/O or `xmem::PHYSICAL`.
 struct Ticket {
     owner: usize,
     at: usize,
     end: usize,
     valid: AtomicBool,
+    landing: std::sync::Mutex<()>,
 }
 
 /// Inline metadata alongside `Weak<Ticket>` so [`invalidate`] scans under a
@@ -349,7 +354,13 @@ static TICKETS: std::sync::RwLock<Vec<TicketEntry>> = std::sync::RwLock::new(Vec
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
-    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+    let ticket = Arc::new(Ticket {
+        owner,
+        at,
+        end,
+        valid: AtomicBool::new(true),
+        landing: std::sync::Mutex::new(()),
+    });
     let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|e| e.weak.strong_count() != 0);
     tickets.push(TicketEntry { owner, at, end, weak: Arc::downgrade(&ticket) });
@@ -357,43 +368,51 @@ fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     ticket
 }
 
-fn invalidate(matches: impl Fn(usize, usize, usize) -> bool) {
+/// Invalidates matching live read-back tickets while keeping [`TICKETS`] a
+/// strict leaf lock (out-degree 0: never upgraded to write, never held across
+/// `ticket.landing` or `xmem::PHYSICAL`, breaking both the 2-thread AB-BA and
+/// 3-thread `RwLock` writer-waiting cycles with `xmem::PHYSICAL`).
+///
+/// When `wait_landing` is true ([`released`] / [`replaced`], neither of which
+/// holds `xmem::PHYSICAL` or `RANGES.write`), waits for any in-flight [`land`]
+/// on the matched tickets AFTER dropping `TICKETS.read()`. When `wait_landing`
+/// is false ([`remapped`], called under `RANGES.write` + `xmem::PHYSICAL`),
+/// `RANGES.write` already excludes overlapping [`land`] calls so no per-ticket
+/// wait is needed.
+fn invalidate(matches: impl Fn(usize, usize, usize) -> bool, wait_landing: bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
-    // Fast read-only pre-check: 99.999% of streaming `xmem` remaps touch memory
-    // disjoint from the handful of active ocean/RT readback tickets. Avoiding
-    // an exclusive `RwLock::write()` eliminates cross-CCD SRWLock write-starve
-    // convoys between CCD0 streaming threads and CCD1 `victory-relay` / `victory-land`.
-    let hit = {
+    let mut to_wait: Vec<Arc<Ticket>> = Vec::new();
+    {
         let tickets = TICKETS.read().unwrap_or_else(|e| e.into_inner());
-        tickets
-            .iter()
-            .any(|e| matches(e.owner, e.at, e.end) && e.weak.strong_count() != 0)
-    };
-    if !hit {
-        return;
-    }
-    TICKETS.write().unwrap_or_else(|e| e.into_inner()).retain(|e| {
-        let Some(ticket) = e.weak.upgrade() else { return false };
-        if matches(ticket.owner, ticket.at, ticket.end) {
-            ticket.valid.store(false, Ordering::Release);
+        for e in tickets.iter() {
+            if matches(e.owner, e.at, e.end)
+                && let Some(ticket) = e.weak.upgrade()
+            {
+                ticket.valid.store(false, Ordering::Release);
+                if wait_landing {
+                    to_wait.push(ticket);
+                }
+            }
         }
-        true
-    });
+    }
+    for ticket in to_wait {
+        drop(ticket.landing.lock().unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 pub(crate) fn released(owner: usize) {
-    invalidate(|t_owner, _, _| t_owner == owner);
+    invalidate(|t_owner, _, _| t_owner == owner, true);
 }
 
 pub(crate) fn replaced(at: usize) {
-    invalidate(|_, t_at, _| t_at == at);
+    invalidate(|_, t_at, _| t_at == at, true);
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
     let end = at.saturating_add(len);
-    invalidate(|_, t_at, t_end| at < t_end && t_at < end);
+    invalidate(|_, t_at, t_end| at < t_end && t_at < end, false);
 }
 
 pub(crate) struct Target {
@@ -717,7 +736,7 @@ fn read_via_beside_or_mapped(at: usize, dst: &mut [u8]) -> bool {
 /// fragmented 256/512 KiB ocean textures never fall back to `VirtualProtect` +
 /// `copy_mapped` + `descriptor::host::remapped`), recording written spans for
 /// post-lock watch notification.
-/// Caller must hold `watch::title_memory_reading_of(at, src.len())` and `TICKETS.read()`.
+/// Caller must hold `watch::title_memory_reading_of(at, src.len())` and `back.ticket.landing`.
 fn write_via_beside_or_mapped(at: usize, src: &[u8], prof: bool) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
     const K64: usize = 64 << 10;
     let size = src.len();
@@ -800,7 +819,7 @@ pub(crate) fn land(back: &Back) {
         if !back.fully_covered {
             let t1 = prof.then(std::time::Instant::now);
             let _mapping = crate::watch::title_memory_reading_of(at, size);
-            let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
+            let _landing = back.ticket.landing.lock().unwrap_or_else(|e| e.into_inner());
             if !back.ticket.valid.load(Ordering::Acquire) {
                 note_stale();
                 return None;
@@ -842,7 +861,7 @@ pub(crate) fn land(back: &Back) {
         // `descriptor::host::remapped`).
         let t3_lock = prof.then(std::time::Instant::now);
         let _mapping = crate::watch::title_memory_reading_of(at, size);
-        let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
+        let _landing = back.ticket.landing.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = t3_lock {
             TEXBACK_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }

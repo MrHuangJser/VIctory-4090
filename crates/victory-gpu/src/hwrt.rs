@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{Interface, s};
 
 use crate::host::{HostList, host, retire, retire_resource, retire_resources};

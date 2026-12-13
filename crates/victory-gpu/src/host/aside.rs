@@ -125,19 +125,24 @@ pub(crate) fn begin(work: impl FnOnce() -> std::sync::Arc<ComingBundle> + Send +
         std::thread::Builder::new()
             .name("victory-aside".into())
             .spawn(move || {
-                use windows_sys::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-                };
-                crate::cores::keep_on_fast_cores("victory-aside");
-                // SAFETY: this thread's own priority; `victory-submit` blocks on
-                // `take_coming()`, so `victory-aside` must preempt list workers.
-                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-                // (The submitting thread waits for its pass at the lists' close.)
-                let mut priority = crate::cores::Priority::new();
-                jobs.into_iter().for_each(|job| {
-                    priority.keep();
-                    job()
-                })
+                let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    crate::cores::keep_on_fast_cores("victory-aside");
+                    // SAFETY: this thread's own priority; `victory-submit` blocks on
+                    // `take_coming()`, so `victory-aside` must preempt list workers.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                    // (The submitting thread waits for its pass at the lists' close.)
+                    let mut priority = crate::cores::Priority::new();
+                    jobs.into_iter().for_each(|job| {
+                        priority.keep();
+                        job()
+                    });
+                }));
+                if ended.is_err() {
+                    fail(format_args!("the aside helper thread panicked (victory-aside)"));
+                }
             })
             .ok()
             .map(|_| Mutex::new(send))

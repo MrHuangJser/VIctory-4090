@@ -374,9 +374,11 @@ impl<W: Work> Lane<W> {
         state.asked += 1;
         let ticket = state.asked;
         self.work.notify_one();
+        crate::hang_watch::set_present(crate::hang_watch::PresentStage::WaitBehindDrain);
         while state.served < ticket {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        crate::hang_watch::set_present(crate::hang_watch::PresentStage::Idle);
     }
 
     /// Waits until at most `most` presents are in the line.
@@ -404,6 +406,7 @@ impl<W: Work> Lane<W> {
             let mut waited_empty = 0u64;
             let mut waited_reason = 0u64;
             let (asked, limit) = {
+                crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::WaitQueue);
                 let mut state = self.lock();
                 while state.asked == state.served {
                     let t0 = prof.then(Instant::now);
@@ -428,6 +431,7 @@ impl<W: Work> Lane<W> {
                 }
                 (state.asked, state.next)
             };
+            crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::Idle);
             if waited_empty > 0 {
                 IDLE_WAIT[0].fetch_add(waited_empty, Relaxed);
                 TRACE_ACC[3].fetch_add(waited_empty, Relaxed);
