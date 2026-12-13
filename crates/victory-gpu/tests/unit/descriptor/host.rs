@@ -3122,3 +3122,45 @@ fn speculative_rechecks_defer_behind_fresh_at_16_threshold() {
         assert!(known_calm[..10].iter().all(Option::is_some));
     }
 }
+
+#[test]
+fn integer_texture_views_publish_view_integer_flags_without_stride() {
+    use victory_shader::emit::{VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+
+    let make_tex_srv = |fmt: u32| {
+        let mut desc = [0u32; 10];
+        desc[0] = fmt;
+        desc[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+        View::Shader(0, Some(desc))
+    };
+    let make_tex_uav = |fmt: u32| {
+        let mut desc = [0u32; 10];
+        desc[0] = fmt;
+        desc[1] = 4; // D3D12_UAV_DIMENSION_TEXTURE2D
+        View::Unordered(0, 0, Some(desc))
+    };
+
+    // R16_UINT (57): unsigned integer texture view (e.g., VT page table).
+    let r16_uint_srv = view_stride_word(&make_tex_srv(57));
+    assert_eq!(r16_uint_srv & VIEW_STRIDE_BITS, 0);
+    assert_eq!(r16_uint_srv & VIEW_CONSTANT, 0);
+    assert_eq!(r16_uint_srv & (VIEW_INTEGER | VIEW_SIGNED), VIEW_INTEGER);
+
+    let r16_uint_uav = view_stride_word(&make_tex_uav(57));
+    assert_eq!(r16_uint_uav & VIEW_STRIDE_BITS, 0);
+    assert_eq!(r16_uint_uav & VIEW_CONSTANT, 0);
+    assert_eq!(r16_uint_uav & (VIEW_INTEGER | VIEW_SIGNED), VIEW_INTEGER);
+
+    // R16_SINT (59): signed integer texture view.
+    let r16_sint_srv = view_stride_word(&make_tex_srv(59));
+    assert_eq!(r16_sint_srv & VIEW_STRIDE_BITS, 0);
+    assert_eq!(r16_sint_srv & (VIEW_INTEGER | VIEW_SIGNED), VIEW_INTEGER | VIEW_SIGNED);
+
+    // Stencil SRV integer formats (X32_TYPELESS_G8X24_UINT = 22, X24_TYPELESS_G8_UINT = 47).
+    assert_eq!(view_stride_word(&make_tex_srv(22)) & (VIEW_INTEGER | VIEW_SIGNED), VIEW_INTEGER);
+    assert_eq!(view_stride_word(&make_tex_srv(47)) & (VIEW_INTEGER | VIEW_SIGNED), VIEW_INTEGER);
+
+    // Float / BC textures must leave VIEW_INTEGER clear so d16 keeps f16<->f32 conversion.
+    assert_eq!(view_stride_word(&make_tex_srv(71)), 0); // BC1_UNORM
+    assert_eq!(view_stride_word(&make_tex_srv(10)), 0); // R16G16B16A16_FLOAT
+}

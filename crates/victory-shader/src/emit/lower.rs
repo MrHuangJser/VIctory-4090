@@ -14125,9 +14125,14 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            let int_view = if *d16 {
+                self.integer_view(src)?
+            } else {
+                None
+            };
             let mut vals = Vec::new();
             for k in 0..4u8 {
-                // d16: two f16 channels per VGPR, low half first.
+                // d16: two 16-bit channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + u16::from(r))).ok_or("image store data")?;
                 vals.push(if *d16 {
@@ -14137,8 +14142,20 @@ impl<'a> Lower<'a> {
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
                     let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    let f16_val = self.s
+                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    if let Some((is_int, is_signed)) = int_view {
+                        let mask = self.s.m.i32(0xFFFF);
+                        let k16 = self.s.m.i32(16);
+                        let u16_val = self.s.m.bin(self.cur, Bin::And, x, mask);
+                        let shl = self.s.m.bin(self.cur, Bin::Shl, x, k16);
+                        let s16_val = self.s.m.bin(self.cur, Bin::AShr, shl, k16);
+                        let i16_val = self.s.m.select(self.cur, is_signed, s16_val, u16_val);
+                        let int_as_f = self.as_float(i16_val);
+                        self.s.m.select(self.cur, is_int, int_as_f, f16_val)
+                    } else {
+                        f16_val
+                    }
                 } else {
                     self.float_of(v)?
                 });
@@ -14165,13 +14182,17 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
             return Ok(());
         }
-        let has_cl = name.ends_with("_cl");
+        let is_g16 = name.ends_with("_g16");
+        let has_cl = name.contains("_cl");
         let (op, sample) = match name {
             "image_sample" | "image_sample_o" | "image_sample_cl" => (60, true),
             "image_sample_lz" | "image_sample_l" | "image_sample_lz_o" => (62, true),
             "image_sample_b" | "image_sample_b_cl" => (61, true),
             "image_sample_c_lz" => (65, true),
-            "image_sample_d" | "image_sample_d_cl" => (63, true),
+            "image_sample_d"
+            | "image_sample_d_cl"
+            | "image_sample_d_g16"
+            | "image_sample_d_cl_g16" => (63, true),
             "image_get_lod" if self.s.pixel => (81, true),
             // Implicit derivatives: pixel shaders only.
             "image_sample_c" if self.s.pixel => (64, true),
@@ -14266,14 +14287,33 @@ impl<'a> Lower<'a> {
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
             let grads = if kind == 5 { 2 } else { spatial };
+            // GFX10.3 (`hasG16=true`) packs gradients in 16-bit only for `_g16`
+            // opcodes; plain `image_sample_d` / `image_sample_d_cl` with `a16=1`
+            // uses 32-bit `f32` gradients and 16-bit `f16` coords/clamp.
             let deriv_regs = if op == 63 {
-                if *a16 {
+                if is_g16 {
                     grads.div_ceil(2)
                 } else {
                     grads
                 }
             } else {
                 0
+            };
+            let grad_val = |l: &mut Self, base: usize, k: usize| -> Result<V, Why> {
+                if is_g16 {
+                    let r = addr_u32(l, base + k / 2)?;
+                    let h = if k % 2 == 1 {
+                        let k16 = l.s.m.i32(16);
+                        l.s.m.bin(l.cur, Bin::LShr, r, k16)
+                    } else {
+                        r
+                    };
+                    let f = l.s.t.f32;
+                    Ok(l.s.op(l.cur, "legacyF16ToF32", Attr::ReadNone, f, 131, &[h]))
+                } else {
+                    let r = addr_u32(l, base + k)?;
+                    Ok(l.as_float(r))
+                }
             };
             let coord_base = first + 2 * deriv_regs;
             let mut cs = vec![fu; 4];
@@ -14496,8 +14536,7 @@ impl<'a> Lower<'a> {
                     for (axis, slot) in len.iter_mut().enumerate() {
                         let mut sum = self.s.m.f32(0);
                         for k in 0..2 {
-                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
-                            let x = to_float(self, x);
+                            let x = grad_val(self, first + axis * deriv_regs, k)?;
                             let sq = self.s.m.bin(c, Bin::Mul, x, x);
                             sum = self.s.m.bin(c, Bin::Add, sum, sq);
                         }
@@ -14528,10 +14567,8 @@ impl<'a> Lower<'a> {
                 63 => {
                     let mut g = vec![fu; 6];
                     for k in 0..spatial {
-                        let x = addr_packed(self, first, k)?;
-                        g[k] = to_float(self, x);
-                        let y = addr_packed(self, first + deriv_regs, k)?;
-                        g[3 + k] = to_float(self, y);
+                        g[k] = grad_val(self, first, k)?;
+                        g[3 + k] = grad_val(self, first + deriv_regs, k)?;
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -14752,6 +14789,11 @@ impl<'a> Lower<'a> {
         } else {
             (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
         };
+        let int_view = if *d16 {
+            self.integer_view(src)?
+        } else {
+            None
+        };
         let mut xs = Vec::new();
         for ch in channels {
             let x = match gathered {
@@ -14759,11 +14801,21 @@ impl<'a> Lower<'a> {
                 None => self.s.m.extract(c, r, ch),
             };
             xs.push(if *d16 {
-                // shortcut: d16 results are taken as floats (rounded to
-                // nearest even); integer formats would keep 16 bits.
+                // Float views pack f32 -> f16; integer views (e.g. R16_UINT VT
+                // page tables) keep their raw low 16 bits without flushing
+                // subnormal integer bit patterns to zero via `legacyF32ToF16`.
                 let i32t = self.s.t.i32;
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                let f16_bits = self
+                    .s
+                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x]);
+                if let Some((is_int, _)) = int_view {
+                    let mask = self.s.m.i32(0xFFFF);
+                    let x_int = self.as_int(x);
+                    let raw_u16 = self.s.m.bin(c, Bin::And, x_int, mask);
+                    self.s.m.select(c, is_int, raw_u16, f16_bits)
+                } else {
+                    f16_bits
+                }
             } else {
                 self.as_int(x)
             });

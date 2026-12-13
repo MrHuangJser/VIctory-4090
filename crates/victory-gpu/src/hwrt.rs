@@ -2483,10 +2483,12 @@ impl HwRtManager {
         stage: &mut Vec<u8>,
         prepared: &mut Vec<PreparedBlas<'_>>,
         input_bufs: &mut Vec<ID3D12Resource>,
+        inputs_overflowed: &mut bool,
     ) {
         if prepared.is_empty() {
             stage.clear();
             input_bufs.clear();
+            *inputs_overflowed = false;
             return;
         }
         let stage_base = if !stage.is_empty() {
@@ -2541,7 +2543,8 @@ impl HwRtManager {
                         }
                     }
                 }
-                if is_single_wave
+                if !*inputs_overflowed
+                    && is_single_wave
                     && should_use_scoped_blas_barriers(
                         prepared_total,
                         input_bufs.len() + as_bufs.len(),
@@ -3057,14 +3060,22 @@ impl HwRtManager {
         let mut stage: Vec<u8> = Vec::new();
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
         let mut input_bufs: Vec<ID3D12Resource> = Vec::new();
-        let track_inputs = builds.len() <= 16;
-        let track_input = |bufs: &mut Vec<ID3D12Resource>, buf: &ID3D12Resource| {
-            if track_inputs && bufs.len() <= 48 {
-                let raw = buf.as_raw();
-                if !bufs.iter().any(|b| b.as_raw() == raw) {
-                    bufs.push(buf.clone());
-                }
+        let track_inputs = builds.len() <= SCOPED_BLAS_MAX_BATCH;
+        let mut inputs_overflowed = !track_inputs;
+        let track_input = |bufs: &mut Vec<ID3D12Resource>, overflowed: &mut bool, buf: &ID3D12Resource| {
+            if !track_inputs || *overflowed {
+                return;
             }
+            let raw = buf.as_raw();
+            if bufs.iter().any(|b| b.as_raw() == raw) {
+                return;
+            }
+            if bufs.len() >= SCOPED_BLAS_MAX_BUFS {
+                *overflowed = true;
+                bufs.clear();
+                return;
+            }
+            bufs.push(buf.clone());
         };
 
         for (build_i, b) in builds.iter().enumerate() {
@@ -3191,7 +3202,7 @@ impl HwRtManager {
                                 };
                                 sh.refresh(list, vertex_buffer, vbytes);
                                 list.keep(&sh.buffer);
-                                track_input(&mut input_bufs, &sh.buffer);
+                                track_input(&mut input_bufs, &mut inputs_overflowed, &sh.buffer);
                                 let host_vb = sh.gpu(vertex_buffer);
                                 if host_vb == 0
                                     || !host_vb.is_multiple_of(valign)
@@ -3295,7 +3306,7 @@ impl HwRtManager {
                                     };
                                     sh.refresh(list, index_buffer, ibytes);
                                     list.keep(&sh.buffer);
-                                    track_input(&mut input_bufs, &sh.buffer);
+                                    track_input(&mut input_bufs, &mut inputs_overflowed, &sh.buffer);
                                     let host_ib = sh.gpu(index_buffer);
                                     if host_ib == 0 || !host_ib.is_multiple_of(isize) {
                                         host_geoms.push(Self::inactive_triangle_geom(gflags));
@@ -3355,7 +3366,7 @@ impl HwRtManager {
                                         {
                                             sh_exp.refresh(list, vertex_buffer, exp_bytes);
                                             list.keep(&sh_exp.buffer);
-                                            track_input(&mut input_bufs, &sh_exp.buffer);
+                                            track_input(&mut input_bufs, &mut inputs_overflowed, &sh_exp.buffer);
                                             eff_vc = exp_vc;
                                         } else {
                                             static OOB_IB: AtomicU64 = AtomicU64::new(0);
@@ -3389,7 +3400,7 @@ impl HwRtManager {
                             if let Some(sh) = crate::shadow::find(transform3x4, 48) {
                                 sh.refresh(list, transform3x4, 48);
                                 list.keep(&sh.buffer);
-                                track_input(&mut input_bufs, &sh.buffer);
+                                track_input(&mut input_bufs, &mut inputs_overflowed, &sh.buffer);
                                 let tx = sh.gpu(transform3x4);
                                 if tx.is_multiple_of(16) {
                                     (tx, false)
@@ -3470,7 +3481,7 @@ impl HwRtManager {
                         };
                         sh.refresh(list, start_address, bytes);
                         list.keep(&sh.buffer);
-                        track_input(&mut input_bufs, &sh.buffer);
+                        track_input(&mut input_bufs, &mut inputs_overflowed, &sh.buffer);
                         let host_aabb = sh.gpu(start_address);
                         if host_aabb == 0 || !host_aabb.is_multiple_of(8) {
                             host_geoms.push(Self::inactive_aabb_geom(gflags));
@@ -3510,11 +3521,12 @@ impl HwRtManager {
                 // Cap per-chunk staging buffer at 16 MiB so large initial rehydrate
                 // batches stay friendly to upload-chunk pooling.
                 if stage.len() >= (16 << 20) {
-                    self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut input_bufs);
+                    self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut input_bufs, &mut inputs_overflowed);
+                    inputs_overflowed = !track_inputs;
                 }
             }
         }
-        self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut input_bufs);
+        self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut input_bufs, &mut inputs_overflowed);
         let us = started.elapsed().as_micros() as u64;
         STATS[12].fetch_add(us, Ordering::Relaxed);
         PERF_US[0].fetch_add(us, Ordering::Relaxed);

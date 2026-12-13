@@ -174,3 +174,24 @@ fn rejects_bad_code() {
     // s_cbranch_scc0 into the literal of the s_mov_b32 at 4.
     assert!(decode(&bytes(&[sopp(0x04, 1), 0xBE80_03FF, S_ENDPGM, S_ENDPGM])).is_err());
 }
+
+#[test]
+fn image_sample_d_a16_keeps_32bit_gradients_on_gfx103_unless_g16() {
+    // 2D (dim=1): 2 coords, 4 gradients (2+2).
+    // Plain image_sample_d(_cl) always uses 32-bit gradients (4 dwords) on GFX10.3;
+    // a16 only packs coords + clamp (ceil(2/2)=1 or ceil(3/2)=2).
+    assert_eq!(fields::image_addr_dwords("image_sample_d", 1, false), 6);
+    assert_eq!(fields::image_addr_dwords("image_sample_d", 1, true), 5);
+    assert_eq!(fields::image_addr_dwords("image_sample_d_cl", 1, false), 7);
+    assert_eq!(fields::image_addr_dwords("image_sample_d_cl", 1, true), 6);
+    // Explicit _g16 variants pack gradients into 16-bit pairs (ceil(4/2)=2 dwords).
+    assert_eq!(fields::image_addr_dwords("image_sample_d_g16", 1, false), 4);
+    assert_eq!(fields::image_addr_dwords("image_sample_d_g16", 1, true), 3);
+    assert_eq!(fields::image_addr_dwords("image_sample_d_cl_g16", 1, false), 5);
+    assert_eq!(fields::image_addr_dwords("image_sample_d_cl_g16", 1, true), 4);
+    // 3D (dim=2): 3 coords, 3 gradients per direction (ddx and ddy pack separately: 2*ceil(3/2)=4).
+    assert_eq!(fields::image_addr_dwords("image_sample_d", 2, false), 9);
+    assert_eq!(fields::image_addr_dwords("image_sample_d", 2, true), 8);
+    assert_eq!(fields::image_addr_dwords("image_sample_d_g16", 2, false), 7);
+    assert_eq!(fields::image_addr_dwords("image_sample_d_g16", 2, true), 6);
+}

@@ -570,11 +570,19 @@ fn record_texture(
     let buffer = host.read_back(footprints.total)?;
     let raw_dst = buffer.resource();
     for (i, (footprint, _)) in footprints.subresources.iter().enumerate() {
+        let mut fp = *footprint;
+        // D3D12 forbids TYPELESS formats in a placed-footprint destination.
+        fp.Footprint.Format = match fp.Footprint.Format.0 {
+            53 => windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(57), // R16_TYPELESS -> R16_UINT
+            39 => windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(42), // R32_TYPELESS -> R32_UINT
+            60 => windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(62), // R8_TYPELESS -> R8_UINT
+            _ => fp.Footprint.Format,
+        };
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(raw_dst) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.

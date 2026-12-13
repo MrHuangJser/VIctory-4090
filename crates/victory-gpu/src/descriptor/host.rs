@@ -1113,11 +1113,21 @@ pub(super) fn heap_cbv_stride_word(bytes: u32, as_raw: bool) -> u32 {
     }
 }
 
+fn integer_format_kind(format: u32) -> u32 {
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match format {
+        3 | 7 | 12 | 17 | 22 | 25 | 30 | 36 | 42 | 47 | 50 | 57 | 62 => VIEW_INTEGER,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    }
+}
+
 /// Bytes per element and typed integer / constant-buffer kind bits of a buffer
-/// view, decoded in a single pass over the view descriptor; `(None, 0)` if not
-/// a live buffer or constant buffer view.
+/// view, decoded in a single pass over the view descriptor; for texture views,
+/// returns `(None, integer_kind)` so `stride == 0` and `VIEW_CONSTANT == 0`
+/// while `VIEW_INTEGER`/`VIEW_SIGNED` remain available to `d16` image ops.
 fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
-    use victory_shader::emit::{VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED};
+    use victory_shader::emit::VIEW_CONSTANT;
     if let &View::Constant(address, size) = view {
         return if address != 0 && size != 0 {
             if heap_cbv_as_raw() {
@@ -1130,7 +1140,31 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         };
     }
     let Some((stride, raw, format)) = view_elements(view) else {
-        return (None, 0);
+        let tex_fmt = match view {
+            View::Shader(r, desc) | View::Unordered(r, _, desc) => desc
+                .map(|d| d[0])
+                .filter(|&f| f != 0)
+                .or_else(|| {
+                    (*r != 0)
+                        .then(|| crate::resource::texture_format(*r as crate::object::This))
+                        .flatten()
+                })
+                .unwrap_or(0),
+            View::Placed(_, r, desc) => {
+                if desc[0] != 0 {
+                    desc[0]
+                } else {
+                    r[8]
+                }
+            }
+            _ => 0,
+        };
+        let pc_fmt = if tex_fmt != 0 {
+            crate::resource::pc_format(tex_fmt)
+        } else {
+            0
+        };
+        return (None, integer_format_kind(pc_fmt));
     };
     let bytes = if stride > 0 {
         stride
@@ -1140,11 +1174,7 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
     };
     let kind = if stride == 0 && !raw {
-        match format {
-            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
-            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
-            _ => 0,
-        }
+        integer_format_kind(format)
     } else {
         0
     };

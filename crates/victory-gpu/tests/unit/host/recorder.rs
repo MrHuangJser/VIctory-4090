@@ -61,10 +61,12 @@ fn ffmpeg_args_default_to_hevc_nv12_and_support_h264() {
     let hevc = ffmpeg_args_nvenc(RecordCodec::Hevc, "2560x1440", "60", "22", "out.mp4");
     assert!(hevc.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
     assert!(hevc.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
+    assert!(hevc.windows(2).any(|w| w == ["-bf", "0"]));
     assert!(hevc.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
 
     let h264 = ffmpeg_args_nvenc(RecordCodec::H264, "2560x1440", "60", "20", "out.mp4");
     assert!(h264.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+    assert!(h264.windows(2).any(|w| w == ["-bf", "0"]));
 
     let hevc_lossless = ffmpeg_args_nvenc(RecordCodec::Hevc, "2560x1440", "60", "0", "out.mp4");
     assert!(hevc_lossless.windows(2).any(|w| w == ["-tune", "lossless"]));

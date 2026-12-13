@@ -2485,6 +2485,20 @@ fn scoped_blas_barriers_apply_only_to_small_bounded_batches() {
 }
 
 #[test]
+fn scoped_blas_barriers_track_inputs_up_to_max_batch_and_reject_overflow() {
+    assert_eq!(SCOPED_BLAS_MAX_BATCH, 32);
+    assert_eq!(SCOPED_BLAS_MAX_BUFS, 96);
+    // 17..=32 BLAS batches must be tracked (previously hardcoded <= 16 dropped all VB/IB barriers).
+    for batch in [17usize, 24, 32] {
+        let track_inputs = batch <= SCOPED_BLAS_MAX_BATCH;
+        assert!(track_inputs, "batch={batch} must track VB/IB inputs");
+        assert!(should_use_scoped_blas_barriers(batch, SCOPED_BLAS_MAX_BUFS, true));
+    }
+    assert!(!should_use_scoped_blas_barriers(SCOPED_BLAS_MAX_BATCH + 1, 32, true));
+    assert!(!should_use_scoped_blas_barriers(SCOPED_BLAS_MAX_BATCH, SCOPED_BLAS_MAX_BUFS + 1, true));
+}
+
+#[test]
 fn arena_packer_pick_draining_chunk_excludes_victim_and_reclaims_after_evacuation() {
     let chunk_bytes = BLAS_ARENA_BYTES; // 8 MiB
     let mut packer: ArenaPacker<u64> = ArenaPacker::new(chunk_bytes);
