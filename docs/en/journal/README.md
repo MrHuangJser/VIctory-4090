@@ -6,6 +6,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Where to resume
 
+- **Native 1440p (HWRT on, no upscaling/FG) multi-wave optimization & strip audit (Waves 1–16)**: [2026-12-14 Native 1440p optimization & strip record](performance/2026-12-14-native-2k-40fps-optimization.md) (retains verified Waves 1–15 + `W16-1` & `W7` shader wins; strips 4 dead opt-in features plus `W16-2`/`W16-3` after 1-frame defect audit).
 - [Reservation release and write-combined memory reuse](memory/2026-12-13-wc-release.md). Follow up on streaming cost and readback.
 - **HWRT `RayQuery` negative-`TMin` & subnormal extent ordering**: [2026-12-13 pure-integer `emit_sanitize_ray_desc` hardening](graphics/2026-12-13-rayquery-negative-tmin-subnormal-order.md) (0 `fcmp` / 0 `FMax`, `-0.0` canonicalization & unsigned subnormal bit ordering, verified on `dxil.dll`, hardware GPU + WARP 50-case binary32 matrix, and `VICTORY_FAST_FLOAT`).
 - **Terrain VT helper-lane collapse**: [2026-12-13 `quad_active_mask` fix](graphics/2026-12-13-terrain-vt-helper-lane-quad-mask.md) (12/12 Terrain VT blocks `0` `waveActiveBallot`, far-horizon bogus `mip 0` `63 -> 0`, signed off across 2 consecutive warm lossless runs with 0 collapses and net-faster FPS).
@@ -60,6 +61,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 - [J056–J062 · Road workloads and dual-CCD scheduling](performance/2026-12-07-road.md)
 - [J079–J084 · Barriers, transfers, mapping locks and GPU gaps](performance/2026-12-09-transfer.md)
 - [J099–J104 · Frame pacing, foliage and write-watch](performance/2026-12-11-pacing.md)
+- [12-14 · Native 1440p (HWRT on, no upscaling/FG) multi-wave optimization & strip audit (Waves 1–16)](performance/2026-12-14-native-2k-40fps-optimization.md)
 
 ## Engineering and tools
 
