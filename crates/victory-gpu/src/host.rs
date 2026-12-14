@@ -1941,6 +1941,13 @@ fn create() -> anyhow::Result<Host> {
 }
 
 impl Host {
+    /// The adapter of the *created* device, matched by LUID at host creation.
+    pub(crate) fn adapter_desc(&self) -> Option<DXGI_ADAPTER_DESC1> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: plain descriptor query on the live adapter.
+        unsafe { adapter.GetDesc1() }.ok()
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
