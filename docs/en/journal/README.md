@@ -6,6 +6,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Where to resume
 
+- [Integer divide exception in GPU unit tests](stability/2026-12-14-gpu-ci-divide.md): WARP crashed executing the empty TLAS build. Check the actual adapter before hardware RT and verify software and hardware separately.
 - **Native 1440p (HWRT on, no upscaling/FG) multi-wave optimization & strip audit (Waves 1–16)**: [2026-12-14 Native 1440p optimization & strip record](performance/2026-12-14-native-2k-40fps-optimization.md) (retains verified Waves 1–15 + `W16-1` & `W7` shader wins; strips 4 dead opt-in features plus `W16-2`/`W16-3` after 1-frame defect audit).
 - [PR #2 merge review](memory/2026-12-14-pr2-wc-merge.md) · [Reservation release and write-combined memory reuse](memory/2026-12-13-wc-release.md). Follow up on streaming cost and readback.
 - **HWRT `RayQuery` negative-`TMin` & subnormal extent ordering**: [2026-12-13 pure-integer `emit_sanitize_ray_desc` hardening](graphics/2026-12-13-rayquery-negative-tmin-subnormal-order.md) (0 `fcmp` / 0 `FMax`, `-0.0` canonicalization & unsigned subnormal bit ordering, verified on `dxil.dll`, hardware GPU + WARP 50-case binary32 matrix, and `VICTORY_FAST_FLOAT`).
@@ -20,6 +21,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Stability and failures
 
+- [12-14 · Integer divide exception in GPU unit tests and WARP comparison](stability/2026-12-14-gpu-ci-divide.md)
 - [2026-11 · Early residency cases](stability/2026-11-residency.md)
 - [J001–J005 · Milestones 1–5: reuse, views and submission](stability/early-hwrt.md)
 - [J006–J010 · Streaming crashes: acceleration structures and descriptors](stability/device-removed.md)

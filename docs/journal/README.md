@@ -6,6 +6,7 @@
 
 ## 从这里继续
 
+- [GPU 单测进程整数除零](stability/2026-12-14-gpu-ci-divide.md)：WARP 执行空 TLAS 时崩溃。硬件光追入口按实际适配器判定，软件与硬件分开验收。
 - **原生 1440p（HWRT 开、无超分/插帧）多轮性能优化与清退审计（Waves 1–16）**：[2026-12-14 原生 1440p 性能优化与清退记录](performance/2026-12-14-native-2k-40fps-optimization.md)（保留 Waves 1–15 + `W16-1` 实测有效优化与 `W7` 着色器优化，清退 4 项死 opt-in 及存在 1 帧脏读风险的 `W16-2`/`W16-3`）。
 - [PR #2 合并核对](memory/2026-12-14-pr2-wc-merge.md) · [释放保留区与复用写合并内存](memory/2026-12-13-wc-release.md)。后续核对流送开销和读回。
 - **HWRT `RayQuery` 负 `TMin` 与次正规数区间排序**：[2026-12-13 纯整数 `emit_sanitize_ray_desc` 加固](graphics/2026-12-13-rayquery-negative-tmin-subnormal-order.md)（0 `fcmp` / 0 `FMax`、`-0.0` 规范化与次正规数位序比较，通过 `dxil.dll`、硬件 GPU + WARP 50 组 binary32 矩阵及 `VICTORY_FAST_FLOAT` 对照验证）。
@@ -20,6 +21,7 @@
 
 ## 稳定性与故障
 
+- [12-14 · GPU 单测进程整数除零与 WARP 对照](stability/2026-12-14-gpu-ci-divide.md)
 - [2026-11 · 早期显存驻留调查](stability/2026-11-residency.md)
 - [J001–J005 · 里程碑 1–5：资源复用、视图和提交](stability/early-hwrt.md)
 - [J006–J010 · 换区崩溃：加速结构与描述符](stability/device-removed.md)
