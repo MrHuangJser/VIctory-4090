@@ -6,6 +6,40 @@ use windows::core::{GUID, HRESULT as WinHr, PCWSTR};
 /// Serializes tests that share global `STATS` and `HwRtManager`.
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+fn hardware_test_host() -> Option<&'static crate::host::Host> {
+    hardware_rt_host().inspect_err(|reason| eprintln!("skipping hardware DXR test: {reason}")).ok()
+}
+
+#[test]
+fn software_classification_keeps_physical_and_virtual_hardware() {
+    use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE};
+    let desc = |vendor, device, flags| DXGI_ADAPTER_DESC1 {
+        VendorId: vendor, DeviceId: device, Flags: flags, ..Default::default()
+    };
+    assert!(software_adapter(&desc(0x1414, 0x8c, 0)));
+    assert!(software_adapter(&desc(0, 0, DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)));
+    assert!(!software_adapter(&desc(0x1414, 0x8e, 0)));
+    assert!(!software_adapter(&desc(0x10de, 0x2684, 0)));
+    assert!(!software_adapter(&desc(0x1002, 0, 0)));
+}
+
+#[test]
+fn software_device_never_initialises_the_hwrt_manager() {
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
+    let Some(desc) = host().and_then(|h| h.adapter_desc()) else {
+        eprintln!("skipping HWRT device classification: no DXGI adapter");
+        return;
+    };
+    if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        || (desc.VendorId, desc.DeviceId) == (0x1414, 0x8c)
+    {
+        eprintln!("checking software DXGI adapter: no HWRT manager or empty TLAS");
+        assert!(manager().is_none(), "software device entered the hardware RT path");
+    } else {
+        eprintln!("skipping software-device assertion on a hardware adapter");
+    }
+}
+
 fn dxc_compile_and_disasm(source: &str, entry: &str, profile: &str) -> (Vec<u8>, String) {
     type Create = unsafe extern "system" fn(
         *const GUID,
@@ -120,10 +154,7 @@ fn make_buffer(
 #[test]
 fn dxr11_hardware_probe_and_dump() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    assert!(supported(&host.device), "host GPU does not support DXR 1.1");
+    let Some(host) = hardware_test_host() else { return };
 
     const HLSL: &str = r#"
 #define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), SRV(t0, space=1), UAV(u0, space=1), RootConstants(num32BitConstants=4, b0, space=0)"
@@ -307,10 +338,7 @@ g_out.Store4(16, uint4(q.CommittedTriangleFrontFace() ? 1u : 0u, q.CommittedInst
 #[test]
 fn dxr11_blas_refit_and_concurrent_batch() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    assert!(supported(&host.device), "host GPU does not support DXR 1.1");
+    let Some(host) = hardware_test_host() else { return };
 
     const HLSL: &str = r#"
 #define RS "SRV(t0, space=1), UAV(u0, space=1)"
@@ -603,12 +631,7 @@ g_out.Store4(0, uint4(q.CommittedStatus(), asuint(q.CommittedRayT()), q.Committe
 #[test]
 fn submission_ordered_publish_and_precise_tlas_graveyard_pruning() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    if !supported(&host.device) {
-        return;
-    }
+    let Some(host) = hardware_test_host() else { return };
     let mgr = manager().expect("HwRtManager init");
     let (va_a, va_b, va_tlas) = (0x5100_0000u64, 0x5200_0000u64, 0x5300_0000u64);
 
@@ -817,12 +840,7 @@ fn pc_build_flags_tunes_tlas_static_and_dynamic_blas_consistently() {
 #[test]
 fn stale_tlas_sweep_evicts_tlas_from_map_instead_of_leaving_dangling_entry() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    if !supported(&host.device) {
-        return;
-    }
+    let Some(host) = hardware_test_host() else { return };
     let mgr = manager().expect("HwRtManager init");
     let (va_b, va_tlas) = (0x6100_0000u64, 0x6200_0000u64);
 
@@ -966,12 +984,7 @@ fn stale_tlas_sweep_evicts_tlas_from_map_instead_of_leaving_dangling_entry() {
 #[test]
 fn recording_time_replaced_tlas_retains_referenced_blas_in_graveyard() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    if !supported(&host.device) {
-        return;
-    }
+    let Some(host) = hardware_test_host() else { return };
     let mgr = manager().expect("HwRtManager init");
     let (va_a, va_b, va_tlas) = (0x7100_0000u64, 0x7200_0000u64, 0x7300_0000u64);
 
@@ -1130,10 +1143,7 @@ fn recording_time_replaced_tlas_retains_referenced_blas_in_graveyard() {
 #[test]
 fn dxr11_out_of_order_tlas_and_blas_recording_publishes_in_submission_order() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(host) = crate::host::host() else { return };
-    if !supported(&host.device) {
-        return;
-    }
+    let Some(host) = hardware_test_host() else { return };
     let mgr = manager().expect("HwRtManager init");
     let (va_blas, va_tlas) = (0x7400_0000u64, 0x7500_0000u64);
 
@@ -1312,10 +1322,7 @@ fn dxr11_out_of_order_tlas_and_blas_recording_publishes_in_submission_order() {
 #[test]
 fn dxr11_multi_geometry_blas_preserves_geometry_index_when_earlier_geometry_is_skipped() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(host) = crate::host::host() else { return };
-    if !supported(&host.device) {
-        return;
-    }
+    let Some(host) = hardware_test_host() else { return };
     const HLSL: &str = r#"
 #define RS "SRV(t0), UAV(u0)"
 RaytracingAccelerationStructure g_tlas : register(t0);
@@ -1637,10 +1644,7 @@ fn blas_pool_enforces_reuse_lag_fifo_and_byte_cap() {
 #[test]
 fn dxr11_table_ring_hits_incremental_updates_and_batched_postbuild() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(host) = crate::host::host() else { return };
-    if !supported(&host.device) {
-        return;
-    }
+    let Some(host) = hardware_test_host() else { return };
     const HLSL: &str = r#"
 #define RS "SRV(t0), UAV(u0)"
 RaytracingAccelerationStructure g_tlas : register(t0);
@@ -2083,10 +2087,7 @@ fn blas_arena_coalesces_holes_and_reclaims_empty_chunks() {
 #[test]
 fn blas_compaction_copy_shrinks_and_traces_correctly() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(host) = host() else { return };
-    if !supported(&host.device) {
-        return;
-    }
+    let Some(host) = hardware_test_host() else { return };
     if !compact_enabled() {
         return;
     }
@@ -2446,7 +2447,8 @@ fn auto_compact_selects_only_immutable_static_blases_without_title_compact_pb() 
 
 #[test]
 fn compact_gen_matches_rejects_stale_seq_or_sub_generation() {
-    let Some(mgr) = manager() else { return };
+    let Some(_) = hardware_test_host() else { return };
+    let mgr = manager().expect("HwRtManager init");
     let blas = mgr
         .alloc_fresh_blas(0x5556_0000_0000, 64 << 10, false, 0, 0, Vec::new(), 1, false)
         .expect("alloc blas");
@@ -2463,7 +2465,8 @@ fn compact_gen_matches_rejects_stale_seq_or_sub_generation() {
 
 #[test]
 fn auto_compact_alloc_keeps_existing_in_as_map_until_publish() {
-    let Some(mgr) = manager() else { return };
+    let Some(_) = hardware_test_host() else { return };
+    let mgr = manager().expect("HwRtManager init");
     let console_va = 0x5555_0000_0000u64;
     let existing = mgr
         .alloc_fresh_blas(console_va, 64 << 10, false, 0, 0, Vec::new(), 1, false)
@@ -2808,12 +2811,8 @@ fn sim_hwrt_32min_open_world_3class_8mb_defrag_vs_2class_16mb() {
 #[test]
 fn hwrt_clone_and_defrag_enhanced_barrier_closes_cleanly_under_debug_layer() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    let Some(mgr) = manager() else {
-        return;
-    };
+    let Some(host) = hardware_test_host() else { return };
+    let mgr = manager().expect("HwRtManager init");
     let verts: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
     let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,

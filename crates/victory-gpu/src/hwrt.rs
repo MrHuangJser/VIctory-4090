@@ -9,6 +9,12 @@
 //! the GPU with a tiny compute shader, and hands host TLAS GPU VAs to lifted
 //! `RayQuery` trace shaders.
 //!
+//! A DXR tier alone does not identify hardware. In CI run 49220953268
+//! (2026-12-14), WARP advertised DXR 1.1 but divided by zero executing the
+//! empty TLAS build. Exclude software before creating the manager; leave
+//! the host device available to the other, non-HWRT paths.
+//! https://learn.microsoft.com/windows/win32/api/dxgi/ne-dxgi-dxgi_adapter_flag
+//!
 //! Where it came from, and what changed on the way to native Windows:
 //! dakisback2/VIctory-Nvidia-Linux ecc49d5b and 72f8316a wrote it for
 //! vkd3d-proton; Leslie-d-a/VIctory-NVIDIA-HWRT (61e389e0, 5f55bca8,
@@ -317,6 +323,27 @@ pub(crate) fn raytracing_tier(device: &ID3D12Device) -> D3D12_RAYTRACING_TIER {
 pub(crate) fn supported(device: &ID3D12Device) -> bool {
     raytracing_tier(device).0 >= D3D12_RAYTRACING_TIER_1_1.0
         && device.cast::<ID3D12Device5>().is_ok()
+}
+
+fn software_adapter(desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1) -> bool {
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
+    // Match victory-shader's hardware selection, including the Basic Render
+    // Driver when the default display adapter does not carry the flag.
+    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        || (desc.VendorId, desc.DeviceId) == (0x1414, 0x8c)
+}
+
+fn hardware_rt_host() -> Result<&'static crate::host::Host, &'static str> {
+    let host = host().ok_or("no D3D12 device")?;
+    // Check the actual device, not the requested adapter or a CI environment
+    // variable. Preserve the existing capability test if DXGI cannot name it.
+    if host.adapter_desc().as_ref().is_some_and(software_adapter) {
+        return Err("software DXGI adapter");
+    }
+    if !supported(&host.device) {
+        return Err("host GPU lacks DXR 1.1");
+    }
+    Ok(host)
 }
 
 /// Whether hardware RT is both requested and active on the host GPU.
@@ -5053,14 +5080,9 @@ impl HwRtManager {
 fn manager() -> Option<&'static HwRtManager> {
     static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
     MGR.get_or_init(|| {
-        let host = host()?;
-        if !supported(&host.device) {
-            tracing::warn!(
-                tier = raytracing_tier(&host.device).0,
-                "VICTORY_HW_RT=1 requested, but host GPU lacks DXR 1.1"
-            );
-            return None;
-        }
+        let host = hardware_rt_host()
+            .inspect_err(|reason| tracing::warn!(reason = *reason, "hwrt: hardware RT unavailable"))
+            .ok()?;
         HwRtManager::new(&host.device)
             .inspect_err(|e| tracing::warn!(error = %e, "hwrt: failed to initialize DXR 1.1 manager"))
             .ok()
