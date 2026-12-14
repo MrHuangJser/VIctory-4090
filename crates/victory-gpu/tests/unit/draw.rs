@@ -360,3 +360,61 @@ fn tex_prep_pool_parallel_rechecks_match_bit_exact_fingerprints() {
     assert_eq!(changed, want_changed);
     assert_eq!(unchanged, want_unchanged);
 }
+
+#[test]
+fn indirect_refresh_cache_coalesces_contiguous_and_invalidates_on_epoch_or_gap() {
+    use super::{INDIRECT_ARGS_CACHE_LEN, IndirectArgsCache, record_refresh_entry, refresh_already_covered};
+    let mut entries = [(0u64, 0u64, 0u64, 0u64, 0u64); INDIRECT_ARGS_CACHE_LEN];
+    // Empty cache never reports coverage.
+    assert!(!refresh_already_covered(&entries, 10, 1, 5, 0x1000, 0x1020));
+
+    // Record [0x1000, 0x1020) on (shadow=10, reset_gen=1, write_epoch=5).
+    record_refresh_entry(&mut entries, 10, 1, 5, 0x1000, 0x1020);
+    assert!(refresh_already_covered(&entries, 10, 1, 5, 0x1000, 0x1020));
+    assert!(refresh_already_covered(&entries, 10, 1, 5, 0x1004, 0x1010));
+    // Different write_epoch, reset_gen, or shadow_id must miss.
+    assert!(!refresh_already_covered(&entries, 10, 1, 6, 0x1000, 0x1020));
+    assert!(!refresh_already_covered(&entries, 10, 2, 5, 0x1000, 0x1020));
+    assert!(!refresh_already_covered(&entries, 11, 1, 5, 0x1000, 0x1020));
+
+    // Contiguous stride [0x1020, 0x1040) merges into [0x1000, 0x1040).
+    record_refresh_entry(&mut entries, 10, 1, 5, 0x1020, 0x1040);
+    assert!(refresh_already_covered(&entries, 10, 1, 5, 0x1000, 0x1040));
+    assert!(refresh_already_covered(&entries, 10, 1, 5, 0x1018, 0x1028));
+
+    // Non-contiguous range [0x2000, 0x2020) must NOT falsely cover the gap [0x1040, 0x2000).
+    record_refresh_entry(&mut entries, 10, 1, 5, 0x2000, 0x2020);
+    assert!(refresh_already_covered(&entries, 10, 1, 5, 0x2000, 0x2020));
+    assert!(!refresh_already_covered(&entries, 10, 1, 5, 0x1040, 0x1060));
+    assert!(!refresh_already_covered(&entries, 10, 1, 5, 0x1000, 0x2020));
+
+    // Generation sync clears cached shadow slots when `shadow_generations` advances.
+    let mut cache = IndirectArgsCache::default();
+    cache.sync_gens((3, 7));
+    assert_eq!(cache.gens, (3, 7));
+    cache.sync_gens((4, 7));
+    assert_eq!(cache.gens, (4, 7));
+    assert!(cache.slots.iter().all(Option::is_none));
+}
+
+#[test]
+fn w14_stack_few_avoids_heap_up_to_8_and_spills_past_8() {
+    use super::StackFew;
+    let mut inline: StackFew<u32, 8> = StackFew::new();
+    for i in 0..8 {
+        inline.push(i * 10);
+    }
+    assert!(matches!(inline, StackFew::Inline { len: 8, .. }));
+    assert!(inline.eq_slice(&[0, 10, 20, 30, 40, 50, 60, 70]));
+    assert!(!inline.eq_slice(&[0, 10, 20, 30, 40, 50, 60, 71]));
+    assert!(!inline.eq_slice(&[0, 10, 20]));
+    let mut sum = 0;
+    inline.for_each_ref(|&x| sum += x);
+    assert_eq!(sum, 280);
+
+    // 9th push spills seamlessly to `Heap` preserving all 8 prior items in order.
+    inline.push(80);
+    assert!(matches!(inline, StackFew::Heap(_)));
+    assert!(inline.eq_slice(&[0, 10, 20, 30, 40, 50, 60, 70, 80]));
+    assert_eq!(inline.into_vec(), vec![0, 10, 20, 30, 40, 50, 60, 70, 80]);
+}

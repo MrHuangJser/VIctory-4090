@@ -1801,17 +1801,17 @@ impl HostList {
             *used += aligned;
             let gpu = *base_gpu + at;
             let to = *base_ptr + at as usize;
-            let fill = card_steps::FillTo::Buffer(deferred.shared_chunks[cidx as usize].clone(), at);
+            let fill = card_steps::FillTo::SharedChunk(cidx, at);
             deferred.copies.push(Step::Fill(to, src as usize, len as usize, Some(fill)));
             deferred.filled_held.insert(key, (cidx, gpu));
             return Some(gpu);
         }
         let (buffer, gpu, at, to) = self.scratch_alloc_from(&self.shared_scratch, len, true)?;
         let buffer = buffer.expect("need_buffer");
-        let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
         let mut deferred = self.deferred();
         let cidx = deferred.shared_chunks.len() as u32;
         deferred.shared_chunks.push(buffer);
+        let fill = card_steps::FillTo::SharedChunk(cidx, at);
         deferred.copies.push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
         deferred.filled_held.insert(key, (cidx, gpu));
         Some(gpu)
@@ -1861,17 +1861,20 @@ impl HostList {
             *used += aligned;
             let gpu = *base_gpu + at;
             let to = *base_ptr + at as usize;
-            let fill = {
+            let res_raw = {
                 let buffer = &deferred.shared_chunks[cidx as usize];
                 let res_raw = windows::core::Interface::as_raw(buffer) as usize;
                 use_it(buffer, gpu);
-                (card_steps::FillTo::Buffer(buffer.clone(), at), res_raw)
+                res_raw
             };
-            deferred
-                .copies
-                .push(Step::Fill(to, src as usize, len as usize, Some(fill.0)));
+            deferred.copies.push(Step::Fill(
+                to,
+                src as usize,
+                len as usize,
+                Some(card_steps::FillTo::SharedChunk(cidx, at)),
+            ));
             deferred.filled_held.insert(key, (cidx, gpu));
-            return Some(Some((gpu, fill.1)));
+            return Some(Some((gpu, res_raw)));
         }
         {
             let deferred = self.deferred();
@@ -1887,10 +1890,10 @@ impl HostList {
             let buffer = buffer.expect("need_buffer");
             let res_raw = windows::core::Interface::as_raw(&buffer) as usize;
             use_it(&buffer, gpu);
-            let fill = card_steps::FillTo::Buffer(buffer.clone(), at);
             let mut deferred = self.deferred();
             let cidx = deferred.shared_chunks.len() as u32;
             deferred.shared_chunks.push(buffer);
+            let fill = card_steps::FillTo::SharedChunk(cidx, at);
             deferred
                 .copies
                 .push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));

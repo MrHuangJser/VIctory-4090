@@ -220,6 +220,16 @@ pub(super) enum FillTo {
     Slot(usize, u32),
     /// A buffer the card can write, and the byte offset in it.
     Buffer(ID3D12Resource, u64),
+    /// Index into the owning `HostList`'s `deferred.shared_chunks` plus byte
+    /// offset: avoids per-fill COM `AddRef`/`Release` across `victory-list`
+    /// and `victory-relay` while borrowing `&deferred.shared_chunks[cidx]` in
+    /// `take_fills_only` and resolving with bounds-checking in `fill_to`.
+    SharedChunk(u32, u64),
+}
+
+#[inline]
+fn resolve_fill_chunk<T>(chunks: &[T], cidx: u32) -> Option<&T> {
+    chunks.get(cidx as usize)
 }
 
 /// Title memory something in the air writes: the host copy it goes through
@@ -995,7 +1005,12 @@ type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefau
 #[inline]
 fn fill_to(runs: &[&HostList], step: (u32, u32)) -> Option<FillTo> {
     let list = runs.get(step.0 as usize)?;
-    match list.deferred().copies.get(step.1 as usize)? {
+    let deferred = list.deferred();
+    match deferred.copies.get(step.1 as usize)? {
+        Step::Fill(_, _, _, Some(FillTo::SharedChunk(cidx, offset))) => {
+            let buffer = resolve_fill_chunk(&deferred.shared_chunks, *cidx)?;
+            Some(FillTo::Buffer(buffer.clone(), *offset))
+        }
         Step::Fill(_, _, _, to) => to.clone(),
         _ => None,
     }
@@ -1533,11 +1548,12 @@ pub(super) struct Taken {
 
 /// The descriptor slots a submission's steps on the card fill: each is
 /// made a view of the bytes the list copies into the buffer between
-/// ([`Own`]) for them (heap, index, address, bytes).
+/// ([`Own`]) for them (heap, index, address, bytes), pre-partitioned into
+/// per-worker buckets (`index / 64 % parts`) at build time so [`Slots::write`]
+/// on `victory-send` performs zero repeated scans or worker `Vec` allocations.
 pub(super) struct Slots {
-    ops: Vec<(usize, u32, u64, u32)>,
+    buckets: Vec<Vec<(usize, u32, u64, u32)>>,
     between: ID3D12Resource,
-    parts: usize,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the slots are written by one
@@ -1545,6 +1561,26 @@ pub(super) struct Slots {
 unsafe impl Send for Slots {}
 
 impl Slots {
+    /// Pre-partitions `ops` into `parts` buckets (`index / 64 % parts`) once
+    /// when building `Slots` so [`Slots::write`] dispatches directly without
+    /// scanning `ops` `parts` times on `victory-send`.
+    pub(super) fn from_iter(
+        ops: impl Iterator<Item = (usize, u32, u64, u32)>,
+        between: ID3D12Resource,
+        parts: usize,
+    ) -> Self {
+        let parts = parts.max(1);
+        let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> = (0..parts).map(|_| Vec::new()).collect();
+        if parts == 1 {
+            buckets[0].extend(ops);
+        } else {
+            for op in ops {
+                buckets[(op.1 as usize / 64) % parts].push(op);
+            }
+        }
+        Self { buckets, between }
+    }
+
     /// By the sender ([`crate::host::off_line`], from Biskwit/VIctory-reloaded
     /// 821867c), on the threads of the heaps' records, which it has just
     /// waited for, not on those the line's thread puts title bytes under
@@ -1553,18 +1589,21 @@ impl Slots {
     /// street, two descriptors each: on several threads, a slot always on
     /// the same one, in the steps' order.)
     pub(super) fn write(self) {
-        let Slots { ops, between, parts } = self;
+        let Slots { buckets, between } = self;
+        let parts = buckets.len();
         if parts <= 1 {
-            crate::descriptor::constant_slots_batch(&between, &ops);
+            if let Some(local) = buckets.first()
+                && !local.is_empty()
+            {
+                crate::descriptor::constant_slots_batch(&between, local);
+            }
             return;
         }
         crate::land::each_view(true, parts, &|part| {
-            let local: Vec<(usize, u32, u64, u32)> = ops
-                .iter()
-                .copied()
-                .filter(|&(_, index, _, _)| index as usize / 64 % parts == part)
-                .collect();
-            crate::descriptor::constant_slots_batch(&between, &local);
+            let local = &buckets[part];
+            if !local.is_empty() {
+                crate::descriptor::constant_slots_batch(&between, local);
+            }
         });
     }
 }
@@ -1997,8 +2036,18 @@ impl Host {
                 let Step::Fill(_, _, _, Some(fto)) = &deferred.copies[step_idx as usize] else {
                     return Err("a fill of memory the card cannot be given the bytes of");
                 };
-                match fto {
-                    FillTo::Buffer(buffer, offset) if (buffer.as_raw() as usize) != src_raw => {
+                let resolved_buf = match fto {
+                    FillTo::Buffer(buffer, offset) => Some((buffer, *offset)),
+                    FillTo::SharedChunk(cidx, offset) => {
+                        let Some(buffer) = resolve_fill_chunk(&deferred.shared_chunks, *cidx) else {
+                            return Err("fill shared chunk index out of range");
+                        };
+                        Some((buffer, *offset))
+                    }
+                    FillTo::Slot(..) => None,
+                };
+                match (fto, resolved_buf) {
+                    (_, Some((buffer, offset))) if (buffer.as_raw() as usize) != src_raw => {
                         let src_off = from.offset(src as u64);
                         push_coalesced_direct_lazy(
                             &mut direct_ops,
@@ -2006,7 +2055,7 @@ impl Host {
                             src_off,
                             from.width(),
                             buffer,
-                            *offset,
+                            offset,
                             len as u64,
                             |a, b| a.buffer.as_raw() == b.buffer.as_raw(),
                             |a, b| a.as_raw() == b.as_raw(),
@@ -2014,7 +2063,7 @@ impl Host {
                             Clone::clone,
                         );
                     }
-                    FillTo::Slot(heap, index) => {
+                    (FillTo::Slot(heap, index), None) => {
                         let place = (shadow_ptr, src, len);
                         let number = match scratch.places.get(&place) {
                             Some(&number) => number,
@@ -2035,7 +2084,7 @@ impl Host {
                             to: To::Slot(*heap, *index),
                         });
                     }
-                    FillTo::Buffer(buffer, offset) => {
+                    (_, Some((buffer, offset))) => {
                         // Rare fallback if a fill destination ever aliases its source buffer:
                         // bounce safely through `between`.
                         let place = (shadow_ptr, src, len);
@@ -2054,9 +2103,10 @@ impl Host {
                             len,
                             at: number as u64,
                             level: 0,
-                            to: To::Buffer(buffer.clone(), *offset),
+                            to: To::Buffer(buffer.clone(), offset),
                         });
                     }
+                    (_, None) => unreachable!(),
                 }
                 let idx = step_idx as usize;
                 let word = idx / 64;
@@ -2201,17 +2251,14 @@ impl Host {
             spent.next("steps on the card: the slots");
             let parts = if ops.len() < 64 { 1 } else { 8 };
             if later {
-                Some(Slots {
-                    ops: ops
-                        .iter()
-                        .filter_map(|op| match op.to {
-                            To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
-                            _ => None,
-                        })
-                        .collect(),
-                    between: own.between.clone(),
+                Some(Slots::from_iter(
+                    ops.iter().filter_map(|op| match op.to {
+                        To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                        _ => None,
+                    }),
+                    own.between.clone(),
                     parts,
-                })
+                ))
             } else {
                 if parts <= 1 {
                     let local: Vec<(usize, u32, u64, u32)> = ops
@@ -2366,7 +2413,7 @@ impl Host {
                 _ => match fill_to(runs, steps[i]) {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer, offset)) => To::Buffer(buffer, offset),
-                    None => continue,
+                    Some(FillTo::SharedChunk(..)) | None => continue,
                 },
             };
             let place = (Arc::as_ptr(&from) as usize, src, len, level);
@@ -2520,17 +2567,14 @@ impl Host {
         // With `later` (`VICTORY_OFF_LINE`): kept for the thread that sends
         // the submission ([`Slots::write`]); else written here, as always.
         let slots = if later {
-            Some(Slots {
-                ops: ops
-                    .iter()
-                    .filter_map(|op| match op.to {
-                        To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
-                        _ => None,
-                    })
-                    .collect(),
-                between: own.between.clone(),
+            Some(Slots::from_iter(
+                ops.iter().filter_map(|op| match op.to {
+                    To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                    _ => None,
+                }),
+                own.between.clone(),
                 parts,
-            })
+            ))
         } else {
             // (11,000 slots a frame in a street, two descriptors each: on
             // several threads, 64-slot blocks stay together for coalesced

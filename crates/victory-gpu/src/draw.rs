@@ -57,6 +57,87 @@ use crate::object::This;
 use crate::pipeline::host::{HostPipeline, RootViewBinding};
 
 
+/// Small stack-backed sequence (inline up to `N` items, spilling to `Vec` only
+/// when `> N`), eliminating heap allocations on `State::set_targets` cache hits
+/// (D3D12 allows at most 8 simultaneous render targets).
+enum StackFew<T, const N: usize> {
+    Inline { buf: [Option<T>; N], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T, const N: usize> StackFew<T, N> {
+    fn new() -> Self {
+        Self::Inline { buf: [const { None }; N], len: 0 }
+    }
+
+    fn push(&mut self, value: T) {
+        match self {
+            Self::Inline { buf, len } if *len < N => {
+                buf[*len] = Some(value);
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut v = Vec::with_capacity(*len + 1);
+                for slot in &mut buf[..*len] {
+                    if let Some(item) = slot.take() {
+                        v.push(item);
+                    }
+                }
+                v.push(value);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(value),
+        }
+    }
+
+    fn for_each_ref(&self, mut f: impl FnMut(&T)) {
+        match self {
+            Self::Inline { buf, len } => {
+                for slot in &buf[..*len] {
+                    if let Some(item) = slot.as_ref() {
+                        f(item);
+                    }
+                }
+            }
+            Self::Heap(v) => {
+                for item in v {
+                    f(item);
+                }
+            }
+        }
+    }
+
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::Inline { mut buf, len } => {
+                let mut v = Vec::with_capacity(len);
+                for slot in &mut buf[..len] {
+                    if let Some(item) = slot.take() {
+                        v.push(item);
+                    }
+                }
+                v
+            }
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+impl<T: PartialEq, const N: usize> StackFew<T, N> {
+    fn eq_slice(&self, other: &[T]) -> bool {
+        match self {
+            Self::Inline { buf, len } => {
+                *len == other.len()
+                    && buf[..*len]
+                        .iter()
+                        .zip(other.iter())
+                        .all(|(a, b)| a.as_ref() == Some(b))
+            }
+            Self::Heap(v) => v.as_slice() == other,
+        }
+    }
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -1094,6 +1175,222 @@ impl Default for RootConstSlot {
 #[derive(Default)]
 struct RootConstCache([[RootConstSlot; 2]; 2]);
 
+const INDIRECT_ARGS_CACHE_LEN: usize = 4;
+
+enum CachedShadowSlot {
+    Slot(usize),
+    Owned(std::sync::Arc<crate::shadow::Shadow>),
+}
+
+enum BorrowedShadow<'a> {
+    Borrowed(&'a std::sync::Arc<crate::shadow::Shadow>),
+    Owned(std::sync::Arc<crate::shadow::Shadow>),
+}
+
+impl std::ops::Deref for BorrowedShadow<'_> {
+    type Target = std::sync::Arc<crate::shadow::Shadow>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(s) => s,
+        }
+    }
+}
+
+/// 4-entry per-list MRU cache for `shadow::find_any` lookups (`execute_indirect`
+/// arguments/count + VB/IB bindings). Borrows `&Arc<Shadow>` on hit with zero
+/// `Weak::upgrade`, `SeqCst` fence, or cross-core `Arc` atomic refcount traffic
+/// while `shadow_generations()` stays unchanged.
+#[derive(Default)]
+struct IndirectArgsCache {
+    gens: (u64, u64),
+    slots: [Option<(u64, u64, u64, std::sync::Arc<crate::shadow::Shadow>)>; INDIRECT_ARGS_CACHE_LEN],
+}
+
+impl IndirectArgsCache {
+    #[inline]
+    fn clear(&mut self) {
+        self.slots = Default::default();
+        self.gens = (0, 0);
+    }
+
+    #[inline]
+    fn sync_gens(&mut self, gens: (u64, u64)) {
+        if self.gens != gens {
+            self.slots = Default::default();
+            self.gens = gens;
+        }
+    }
+
+    #[inline]
+    fn resolve_slot(&mut self, address: u64, len: u64) -> Option<CachedShadowSlot> {
+        let end = address.checked_add(len.max(1))?;
+        let gens = crate::shadow::shadow_generations();
+        self.sync_gens(gens);
+        if len > 1 {
+            for i in 0..INDIRECT_ARGS_CACHE_LEN {
+                if let Some((lo, hi, buf_end, _)) = &self.slots[i]
+                    && address >= *lo
+                    && address < *hi
+                    && end <= *buf_end
+                {
+                    if i != 0 {
+                        self.slots[..=i].rotate_right(1);
+                    }
+                    if let Some((_, _, _, shadow)) = &self.slots[0] {
+                        crate::shadow::note_loose_hit(shadow, address, end);
+                    }
+                    return Some(CachedShadowSlot::Slot(0));
+                }
+            }
+        }
+        let (shadow, span) = crate::shadow::find_any_with_span(address, len)?;
+        if len > 1
+            && let Some((lo, hi, buf_end, span_gens)) = span
+            && span_gens == self.gens
+        {
+            let sid = shadow.id();
+            if let Some(pos) = self.slots.iter().position(|e| {
+                e.as_ref()
+                    .is_some_and(|(elo, ehi, eend, es)| es.id() == sid && *elo == lo && *ehi == hi && *eend == buf_end)
+            }) {
+                if pos != 0 {
+                    self.slots[..=pos].rotate_right(1);
+                }
+            } else {
+                self.slots.rotate_right(1);
+                self.slots[0] = Some((lo, hi, buf_end, shadow));
+            }
+            return Some(CachedShadowSlot::Slot(0));
+        }
+        Some(CachedShadowSlot::Owned(shadow))
+    }
+
+    #[inline]
+    fn borrow_slot(&self, slot: CachedShadowSlot) -> BorrowedShadow<'_> {
+        match slot {
+            CachedShadowSlot::Slot(i) => BorrowedShadow::Borrowed(&self.slots[i].as_ref().unwrap().3),
+            CachedShadowSlot::Owned(s) => BorrowedShadow::Owned(s),
+        }
+    }
+
+    #[inline]
+    fn find_any_ref(&mut self, address: u64, len: u64) -> Option<BorrowedShadow<'_>> {
+        let slot = self.resolve_slot(address, len)?;
+        Some(self.borrow_slot(slot))
+    }
+
+    /// Resolves `(a_addr, a_len)` and an optional `(b_addr, b_len)` while
+    /// returning both as zero-atomic borrows against `&self`.
+    #[inline]
+    fn find_any_pair(
+        &mut self,
+        a: (u64, u64),
+        b: Option<(u64, u64)>,
+    ) -> Option<(BorrowedShadow<'_>, Option<Result<BorrowedShadow<'_>, ()>>)> {
+        let mut a_slot = self.resolve_slot(a.0, a.1)?;
+        let gens_a = self.gens;
+        let a_id = match &a_slot {
+            CachedShadowSlot::Slot(i) => Some(self.slots[*i].as_ref().unwrap().3.id()),
+            CachedShadowSlot::Owned(_) => None,
+        };
+        let b_res = match b {
+            None => None,
+            Some((b_addr, b_len)) => match self.resolve_slot(b_addr, b_len) {
+                Some(b_slot) => Some(Ok(b_slot)),
+                None => Some(Err(())),
+            },
+        };
+        if let Some(sid) = a_id {
+            if self.gens == gens_a
+                && let Some(pos) = self
+                    .slots
+                    .iter()
+                    .position(|e| e.as_ref().is_some_and(|(_, _, _, s)| s.id() == sid))
+            {
+                a_slot = CachedShadowSlot::Slot(pos);
+            } else {
+                // Concurrent `shadow_generations()` bump invalidated `gens_a`
+                // between `a` and `b`; unconditionally re-resolve `a` without
+                // disturbing `b`.
+                a_slot = CachedShadowSlot::Owned(crate::shadow::find_any(a.0, a.1)?);
+            }
+        }
+        let a_ref = self.borrow_slot(a_slot);
+        let b_ref = b_res.map(|r| r.map(|slot| self.borrow_slot(slot)));
+        Some((a_ref, b_ref))
+    }
+}
+
+#[inline]
+fn refresh_already_covered(
+    entries: &[(u64, u64, u64, u64, u64); INDIRECT_ARGS_CACHE_LEN],
+    shadow_id: u64,
+    reset_gen: u64,
+    write_epoch: u64,
+    from: u64,
+    to: u64,
+) -> bool {
+    entries.iter().any(|&(sid, rg, we, lo, hi)| {
+        sid == shadow_id && rg == reset_gen && we == write_epoch && from >= lo && to <= hi
+    })
+}
+
+#[inline]
+fn record_refresh_entry(
+    entries: &mut [(u64, u64, u64, u64, u64); INDIRECT_ARGS_CACHE_LEN],
+    shadow_id: u64,
+    reset_gen: u64,
+    write_epoch: u64,
+    from: u64,
+    to: u64,
+) {
+    if let Some(pos) = entries
+        .iter()
+        .position(|&(esid, erg, ewe, _, _)| esid == shadow_id && erg == reset_gen && ewe == write_epoch)
+    {
+        let (_, _, _, lo, hi) = entries[pos];
+        let (new_lo, new_hi) = if from <= hi && to >= lo {
+            (lo.min(from), hi.max(to))
+        } else {
+            (from, to)
+        };
+        entries[pos] = (shadow_id, reset_gen, write_epoch, new_lo, new_hi);
+        if pos != 0 {
+            entries[..=pos].rotate_right(1);
+        }
+    } else {
+        entries.rotate_right(1);
+        entries[0] = (shadow_id, reset_gen, write_epoch, from, to);
+    }
+}
+
+#[inline]
+fn refresh_cached_in(
+    entries: &mut [(u64, u64, u64, u64, u64); INDIRECT_ARGS_CACHE_LEN],
+    list: &HostList,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    len: u64,
+) {
+    let eff_len = len.min(shadow.left(address));
+    if eff_len == 0 {
+        return;
+    }
+    let from = address;
+    let to = address + eff_len;
+    let sid = shadow.id();
+    let rg = list.reset_gen();
+    let we = list.write_epoch();
+    if refresh_already_covered(entries, sid, rg, we, from, to) {
+        return;
+    }
+    shadow.refresh(list, address, eff_len);
+    record_refresh_entry(entries, sid, rg, we, from, to);
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -1272,6 +1569,10 @@ pub(crate) struct State {
         (u64, u64),
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
+    /// 4-entry per-list MRU cache for `shadow::find_any` (`execute_indirect`
+    /// arguments/count + VB/IB bindings) and same-epoch `Shadow::refresh` dedup.
+    indirect_args_cache: IndirectArgsCache,
+    indirect_refresh_cache: [(u64, u64, u64, u64, u64); INDIRECT_ARGS_CACHE_LEN],
     /// Cached `(self.heaps[0], Heap, HostHeap)` for the currently bound view
     /// heap, avoiding repeated `descriptor::heap()` + `OnceLock::get()` lookups
     /// on every root SRV/UAV binding across ~25K calls/frame.
@@ -1519,6 +1820,8 @@ impl State {
         self.last_tlas = [(0, 0, 0); 8];
         self.root_uav_slots.clear();
         self.root_view_cache.clear();
+        self.indirect_args_cache.clear();
+        self.indirect_refresh_cache = [(0, 0, 0, 0, 0); INDIRECT_ARGS_CACHE_LEN];
         self.tables_gone = true;
     }
 }
@@ -1751,42 +2054,88 @@ fn first_upload_window_bytes() -> u64 {
     })
 }
 
-static FIRST_UPLOAD_WINDOW: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+static FIRST_UPLOAD_WINDOW: std::sync::Mutex<(u64, u64, u32)> = std::sync::Mutex::new((0, 0, 0));
 
 fn first_upload_reserve(bytes: u64, memory: Option<[u64; 4]>, reserve: u64) -> bool {
     let now = crate::host::now_ms() / first_upload_window_ms();
-    let cap = first_upload_window_cap(memory, reserve);
+    let (cap_bytes, cap_count) = first_upload_window_limits(memory, reserve);
     let mut window = FIRST_UPLOAD_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-    first_upload_spend(&mut window, now, bytes, cap)
+    first_upload_spend(&mut window, now, bytes, cap_bytes, cap_count)
 }
 
 /// Without an explicit `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB`, the window
 /// spends the real headroom under the hard guards, not a flat 128 MiB. Each
 /// upload is still checked against `room_for_first_upload`, so the 72% line
 /// and 80% ceiling remain the binding limits as the window drains.
-fn first_upload_window_cap(memory: Option<[u64; 4]>, reserve: u64) -> u64 {
-    static EXPLICIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *EXPLICIT.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB").is_some()) {
-        first_upload_window_bytes()
+///
+/// Pure limits calculation `(cap_bytes, cap_count)` for [`first_upload_window_limits`]:
+/// - Explicit `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB`: `(cap, u32::MAX)`.
+/// - Acute host physical RAM pressure (`< 1.5 GiB` free): `(head.min(32 MiB), 512)`.
+/// - VRAM / shared-spill pressure (`local_used >= 86%` of `local_budget` OR
+///   `shared_used >= 1800 MiB`): `(head.min(24 MiB), 512)` — prevents multi-thousand
+///   tiny-texture WDDM shared-SysRAM floods during highway driving while still
+///   admitting ~102 hero/face/UI textures/s.
+/// - Healthy memory: `(head, u32::MAX)`.
+fn first_upload_window_limits_with(
+    explicit: Option<u64>,
+    memory: Option<[u64; 4]>,
+    reserve: u64,
+    acute_pressure: bool,
+) -> (u64, u32) {
+    const PRESSURE_COUNT_CAP: u32 = 512;
+    const SHARED_SPILL_BYTES: u64 = 1800u64 << 20;
+    if let Some(cap) = explicit {
+        (cap, u32::MAX)
     } else {
-        crate::resource::first_upload_headroom(memory, reserve)
+        let head = crate::resource::first_upload_headroom(memory, reserve);
+        if acute_pressure {
+            (head.min(32 << 20), PRESSURE_COUNT_CAP)
+        } else if let Some([budget, used, _, shared_used]) = memory
+            && ((budget > 0 && used >= budget / 100 * 86) || shared_used >= SHARED_SPILL_BYTES)
+        {
+            (head.min(24 << 20), PRESSURE_COUNT_CAP)
+        } else {
+            (head, u32::MAX)
+        }
     }
+}
+
+fn first_upload_window_limits(memory: Option<[u64; 4]>, reserve: u64) -> (u64, u32) {
+    static EXPLICIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let explicit = EXPLICIT
+        .get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB").is_some())
+        .then(first_upload_window_bytes);
+    first_upload_window_limits_with(
+        explicit,
+        memory,
+        reserve,
+        crate::residency::acute_physical_pressure(),
+    )
 }
 
 /// The accounting in [`first_upload_reserve`], kept separate so a test can
 /// prove that small faces do not use a 64 MiB room-check floor as their cost.
-fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -> bool {
+fn first_upload_spend(
+    window: &mut (u64, u64, u32),
+    now: u64,
+    bytes: u64,
+    cap_bytes: u64,
+    cap_count: u32,
+) -> bool {
     if window.0 != now || now.wrapping_sub(window.0) > 1 {
         // A request past the cap is refused and spends nothing: the window
         // starts empty, so the smaller faces of the same window still go.
         // It was set to the cap whole here, and the rest of the window was
         // starved (a defect named on issue #1496).
-        *window = (now, if bytes <= cap { bytes } else { 0 });
-        return bytes <= cap;
+        let fits = bytes <= cap_bytes && cap_count > 0;
+        *window = (now, if fits { bytes } else { 0 }, u32::from(fits));
+        return fits;
     }
-    let spent = window.1.saturating_add(bytes);
-    if spent <= cap {
-        window.1 = spent;
+    let spent_bytes = window.1.saturating_add(bytes);
+    let spent_count = window.2.saturating_add(1);
+    if spent_bytes <= cap_bytes && spent_count <= cap_count {
+        window.1 = spent_bytes;
+        window.2 = spent_count;
         true
     } else {
         false
@@ -2498,6 +2847,8 @@ impl State {
         self.list_cbv_gen = 0;
         self.root_uav_slots.clear();
         self.root_view_cache.clear();
+        self.indirect_args_cache.clear();
+        self.indirect_refresh_cache = [(0, 0, 0, 0, 0); INDIRECT_ARGS_CACHE_LEN];
         self.bound_view_heap = None;
         self.tables_gone = false;
         self.recording = 0;
@@ -2826,8 +3177,11 @@ impl State {
         self.stale_host_targets = false;
         self.last_depth_state = 0;
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
+        // D3D12 allows at most 8 simultaneous render targets: keep `views` and
+        // `keys` inline on the stack so `set_targets` cache hits perform zero
+        // heap allocations.
+        let mut views: StackFew<_, 8> = StackFew::new();
+        let mut keys: StackFew<_, 8> = StackFew::new();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -2872,7 +3226,7 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record.key(), desc))
         });
-        let now = (keys, dsv.as_ref().map(|&(texture, key, _)| (texture.as_raw() as usize, key)));
+        let dsv_key = dsv.as_ref().map(|&(texture, key, _)| (texture.as_raw() as usize, key));
         self.targets_square_mrt4 = self.depth == 0
             && self.targets.len() >= 4
             && self
@@ -2882,7 +3236,10 @@ impl State {
                 .is_some_and(|(w, h, _)| w >= 512 && w == u64::from(h));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
-            && self.host_targets.as_ref().is_some_and(|bound| bound.keys == now)
+            && self
+                .host_targets
+                .as_ref()
+                .is_some_and(|bound| bound.keys.1 == dsv_key && keys.eq_slice(&bound.keys.0))
         {
             return;
         }
@@ -2893,21 +3250,21 @@ impl State {
                 None => (w, h),
             });
         };
-        for &(texture, ref desc) in &views {
+        views.for_each_ref(|&(texture, ref desc)| {
             if let Some(t) = texture
                 && let Some(b) = rtv_bounds(t, desc.as_ref())
             {
                 fold_bounds(b);
             }
-        }
+        });
         if let Some((texture, _, desc)) = &dsv {
             fold_bounds(dsv_bounds(texture, desc.as_ref()));
         }
         let bounds_changed = self.target_bounds != bounds;
         self.target_bounds = bounds;
         let bound = BoundTargets {
-            keys: now,
-            colour: views.into_iter().map(|(texture, desc)| (texture.cloned(), desc)).collect(),
+            keys: (keys.into_vec(), dsv_key),
+            colour: views.into_vec().into_iter().map(|(texture, desc)| (texture.cloned(), desc)).collect(),
             depth: dsv.map(|(texture, _, desc)| (texture.clone(), desc)),
         };
         bound.restore(list, host);
@@ -3349,9 +3706,9 @@ impl State {
                 let v = self.vertex[slot];
                 let view = &mut views[slot];
                 if v.address != 0 && v.size != 0
-                    && let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size))
+                    && let Some(shadow) = self.indirect_args_cache.find_any_ref(v.address, u64::from(v.size))
                 {
-                    shadow.refresh(list, v.address, u64::from(v.size));
+                    refresh_cached_in(&mut self.indirect_refresh_cache, list, &shadow, v.address, u64::from(v.size));
                     *view = D3D12_VERTEX_BUFFER_VIEW {
                         BufferLocation: shadow.gpu(v.address),
                         SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -3380,10 +3737,10 @@ impl State {
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+            let Some(shadow) = self.indirect_args_cache.find_any_ref(v.address, u64::from(v.size)) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size));
+            refresh_cached_in(&mut self.indirect_refresh_cache, list, &shadow, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -4322,10 +4679,19 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         only_slots: Option<&[u32]>,
         drain_ahead: bool,
+        pending_resources: Option<&[This]>,
         mut sync: Option<&mut BakeSync>,
     ) {
         static RESCUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-        let drained = if drain_ahead { crate::texture::ahead::drain() } else { 0 };
+        let drained = if drain_ahead {
+            if let Some(res) = pending_resources {
+                crate::texture::ahead::wait_pending(res)
+            } else {
+                crate::texture::ahead::drain()
+            }
+        } else {
+            0
+        };
         let mut settled = false;
         let mut flipped = 0usize;
         for _ in 0..4 {
@@ -4556,7 +4922,7 @@ impl State {
             }
             let placed = crate::descriptor::host::placed_texture(&view);
             if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view))
-                && crate::texture::ahead::there(resource as This)
+                && crate::texture::ahead::pending(resource as This)
             {
                 return false;
             }
@@ -4765,6 +5131,85 @@ impl State {
                         return;
                     }
                 }
+                // W4-A1 + W4-A2: Wait selectively only for `PENDING` bake sources
+                // (never draining unrelated world uploads), flip landed slots, and
+                // upload eligible unshown sources on the independent CopyQueue
+                // (`VICTORY_BAKE_COPY_QUEUE`) without raising `BAKE_IN_FLIGHT`,
+                // locking `self.submitted`, or draining the 3D queue (`WHY_SYNC`).
+                let mut source_res: Vec<This> = Vec::with_capacity(sources.len());
+                for &index in &sources {
+                    if let Some(handle) = heap.handle(index)
+                        && let Some((view, _)) = host.prepare_bake_slot(index, handle)
+                        && let Some(&View::Shader(r, _)) =
+                            crate::descriptor::host::placed_texture(&view).as_ref().or(Some(&view))
+                    {
+                        source_res.push(r as This);
+                    }
+                }
+                if crate::texture::ahead::wait_pending(&source_res) > 0 {
+                    host.texture_views_remade();
+                    host.texture_slots_flip();
+                }
+                if !host.needs_gpu_settle_for_bake_slots(Some(&sources))
+                    && !self.bake_sources_inline_ready(&sources, heap, host)
+                {
+                    let mut copy_meta: Vec<(u32, u64, u64)> = Vec::new();
+                    let mut copy_req: Vec<(This, u32)> = Vec::new();
+                    for &index in &sources {
+                        let Some(handle) = heap.handle(index) else { continue };
+                        let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
+                        if host.texture_slot_made_from(index, handle) {
+                            continue;
+                        }
+                        let placed = crate::descriptor::host::placed_texture(&view);
+                        let resource = match placed.as_ref().or(Some(&view)) {
+                            Some(&View::Shader(r, _)) => r as This,
+                            _ => continue,
+                        };
+                        let mut first_mip = 0u32;
+                        if let View::Placed(false, desc_words, desc) = &view {
+                            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                            first_mip = crate::resource::first_mip(desc);
+                            let len = crate::resource::placed_bytes_from(desc_words, first_mip).unwrap_or(1);
+                            if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
+                                continue;
+                            }
+                        }
+                        if crate::resource::is_aliased(resource) {
+                            continue;
+                        }
+                        let Some(texture) = crate::resource::host_resource(resource) else { continue };
+                        if !crate::texture::title_written(texture) || crate::texture::host_wrote(resource as usize) {
+                            continue;
+                        }
+                        copy_meta.push((index, handle, key));
+                        copy_req.push((resource, first_mip));
+                    }
+                    if !copy_req.is_empty()
+                        && let Some(done) = crate::texture::ahead::copy_bake_batch(&copy_req)
+                    {
+                        let mut published_any = false;
+                        for (ok, (index, handle, key)) in done.into_iter().zip(copy_meta) {
+                            if ok {
+                                let _ = host.publish_uploaded_slot(index, handle, key);
+                                published_any = true;
+                            }
+                        }
+                        if published_any {
+                            host.texture_views_remade();
+                            host.texture_slots_flip();
+                        }
+                    }
+                }
+                if self.bake_sources_inline_ready(&sources, heap, host) {
+                    crate::texture::BAKING.set(true);
+                    let inline_res = self.bring_bake_sources_for(list, &sources, heap, host, None);
+                    crate::texture::BAKING.set(false);
+                    if let Ok(n) = inline_res {
+                        note_bake_sources(frame, n);
+                        return;
+                    }
+                }
             }
             let _bake_guard = BakeActiveGuard::enter();
             let began = std::time::Instant::now();
@@ -4779,23 +5224,29 @@ impl State {
                 }
             }
             let only_slots = (scoped && !run_pass).then_some(sources.as_slice());
+            let mut scoped_pending_res: Vec<This> = Vec::new();
             let drain_ahead = !scoped
                 || run_pass
-                || sources.iter().any(|&index| {
-                    heap.handle(index)
-                        .and_then(|h| host.prepare_bake_slot(index, h).map(|(v, _)| (h, v)))
-                        .is_some_and(|(h, v)| {
-                            !host.texture_slot_made_from(index, h)
-                                || match crate::descriptor::host::placed_texture(&v).as_ref().or(Some(&v)) {
-                                    Some(&View::Shader(r, _)) => crate::texture::ahead::there(r as This),
-                                    _ => false,
-                                }
-                        })
-                });
+                || {
+                    let mut any = false;
+                    for &index in &sources {
+                        if let Some(h) = heap.handle(index)
+                            && let Some((v, _)) = host.prepare_bake_slot(index, h)
+                            && let Some(&View::Shader(r, _)) =
+                                crate::descriptor::host::placed_texture(&v).as_ref().or(Some(&v))
+                            && (crate::texture::ahead::pending(r as This) || !host.texture_slot_made_from(index, h))
+                        {
+                            scoped_pending_res.push(r as This);
+                            any = true;
+                        }
+                    }
+                    any
+                };
+            let pending_res_arg = (scoped && !run_pass).then_some(scoped_pending_res.as_slice());
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
                 crate::texture::BAKING.set(true);
-                self.flush_for_bake(bake_list, host, only_slots, drain_ahead, Some(&mut sync));
+                self.flush_for_bake(bake_list, host, only_slots, drain_ahead, pending_res_arg, Some(&mut sync));
                 // After draining `ahead` and flipping deferred slots, most
                 // driving decoration bakes (`~89%` in `10892`) now have every
                 // source slot published (`showed_another_view=0`). Record any
@@ -4863,7 +5314,7 @@ impl State {
             }
             // Fallback when no host GPU list can be created (e.g. headless tests).
             crate::texture::BAKING.set(true);
-            self.flush_for_bake(list, host, only_slots, drain_ahead, None);
+            self.flush_for_bake(list, host, only_slots, drain_ahead, pending_res_arg, None);
             crate::texture::BAKING.set(false);
             let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
             if left == 0 {
@@ -5310,6 +5761,20 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        let mut args_cache = std::mem::take(&mut self.indirect_args_cache);
+        let ok = self.execute_indirect_inner(list, &mut args_cache, (kind, stride, max), arguments, count);
+        self.indirect_args_cache = args_cache;
+        ok
+    }
+
+    fn execute_indirect_inner(
+        &mut self,
+        list: &HostList,
+        args_cache: &mut IndirectArgsCache,
+        (kind, stride, max): (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         let prof = crate::asked_for!("VICTORY_PROF_TABLES");
@@ -5380,19 +5845,17 @@ impl State {
             list.leave_mesh();
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = crate::shadow::find_any(arguments, len) else {
+        let Some((args, counter_res)) = args_cache.find_any_pair((arguments, len), count.map(|at| (at, 4))) else {
             why("arguments outside title buffers");
             return false;
         };
-        let counter = match count {
-            Some(at) => match crate::shadow::find_any(at, 4) {
-                Some(s) => Some((s, at)),
-                None => {
-                    why("count outside title buffers");
-                    return false;
-                }
-            },
-            None => None,
+        let counter = match (count, counter_res) {
+            (Some(at), Some(Ok(s))) => Some((s, at)),
+            (Some(_), _) => {
+                why("count outside title buffers");
+                return false;
+            }
+            (None, _) => None,
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("ei.lookup", &mut mark);
@@ -5410,7 +5873,7 @@ impl State {
         };
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
-            args.refresh(list, arguments, len);
+            refresh_cached_in(&mut self.indirect_refresh_cache, list, &args, arguments, len);
             self.batched(list, &args, (arguments, len), kind)
         } else {
             None
@@ -5474,9 +5937,15 @@ impl State {
                     }
                     _ => (stride, max),
                 };
-                args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
+                refresh_cached_in(
+                    &mut self.indirect_refresh_cache,
+                    list,
+                    &args,
+                    arguments,
+                    len.max(u64::from(step) * u64::from(records)),
+                );
                 if let Some((s, at)) = &counter {
-                    s.refresh(list, *at, 4);
+                    refresh_cached_in(&mut self.indirect_refresh_cache, list, s, *at, 4);
                 }
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch

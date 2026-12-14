@@ -756,3 +756,33 @@ fn perf_screen_scatter_multi_gpu() {
         b_med / c_med.max(1e-9),
     );
 }
+
+#[test]
+fn spare_bar_pick_index_and_trim_floors_protect_warm_pools() {
+    let sizes = [1u64 << 20, 32 << 20, 16 << 20];
+    // 2 MiB request (max_reuse = 8 MiB): when `can_alloc_bar = true`, must NOT pick 16/32 MiB.
+    assert_eq!(spare_bar_pick_index_by(&sizes, |&s| s, 2 << 20, 8 << 20, true), None);
+    // When `!can_alloc_bar` (VRAM >= 90% or pool cap), falls back to smallest `>= size` (16 MiB @ idx 2).
+    assert_eq!(spare_bar_pick_index_by(&sizes, |&s| s, 2 << 20, 8 << 20, false), Some(2));
+    // Exact/bounded fit still wins regardless of `can_alloc_bar`.
+    assert_eq!(spare_bar_pick_index_by(&sizes, |&s| s, 12 << 20, 64 << 20, true), Some(2));
+    assert_eq!(spare_bar_pick_index_by(&sizes, |&s| s, 20 << 20, 64 << 20, true), Some(1));
+    assert_eq!(spare_bar_pick_index_by(&sizes, |&s| s, 64 << 20, 256 << 20, false), None);
+
+    // Host-RAM `critical_commit()` keeps warm SysRAM floor (32 MiB on >=24 GiB, 16 MiB on small)
+    // and NEVER wipes discrete-VRAM `SPARE_BAR` while VRAM has room (`room_lately = true`).
+    assert_eq!(trim_floors(true, false, 192 << 20, false, true), (32 << 20, None));
+    assert_eq!(trim_floors(true, false, 192 << 20, true, true), (16 << 20, None));
+    // Under VRAM pressure (`room_lately = false`), `SPARE_BAR` trims down to a 64 MiB warm floor.
+    assert_eq!(trim_floors(true, false, 192 << 20, false, false), (32 << 20, Some(64 << 20)));
+    assert_eq!(trim_floors(false, false, 192 << 20, false, true), (64 << 20, None));
+    assert_eq!(trim_floors(false, true, 192 << 20, false, true), (192 << 20, None));
+
+    // When `floor > 0`, never evict the last resident warm buffer down to 0
+    // (e.g. `[32, 16]` vs `16 MiB` keeps `[32]`; `[128]` vs `64 MiB` keeps `[128]`).
+    assert!(should_evict_spare(48 << 20, 16 << 20, 2));
+    assert!(!should_evict_spare(32 << 20, 16 << 20, 1));
+    assert!(!should_evict_spare(128 << 20, 64 << 20, 1));
+    assert!(should_evict_spare(32 << 20, 0, 1));
+    assert!(!should_evict_spare(0, 0, 0));
+}

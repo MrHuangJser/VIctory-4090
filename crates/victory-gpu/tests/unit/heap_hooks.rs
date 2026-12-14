@@ -152,3 +152,84 @@ fn our_writes_are_made_and_noted() {
     }
     drop(memory);
 }
+
+#[test]
+fn w15_atomic_u64_take_and_note_handles_non8_counts_mixed_words_fast_path_and_raw_asm_bytes() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let start = 0x7_3000_0000usize;
+
+    // 1. Non-8-multiple counts (`7`, `9`, `5003`): initial adopt reads exact count.
+    for count in [7usize, 9, 5003] {
+        assert!(adopt_now(start, count));
+        let got = take(start as u64).unwrap();
+        let total: usize = got.iter().map(|&(_, n)| n as usize).sum();
+        assert_eq!(total, count, "count={count}");
+        assert!(got.iter().all(|&(at, n)| (at as usize) / SLOTS_A_BLOCK == ((at + n - 1) as usize) / SLOTS_A_BLOCK));
+        assert_eq!(take(start as u64).unwrap(), []);
+        let_go(start as u64);
+    }
+
+    // 2. Full `ALL_RECORD` fast-path + block boundary split + mixed word + raw `CELLS.slots` ASM byte write.
+    let _heap = Adopted::new(start, 2 * SLOTS_A_BLOCK + 5);
+    let at = |slot: usize| start + slot * SLOT;
+    // Full 16-slot aligned run (two `0x0101_0101_0101_0101` words) crossing block boundary at 2048.
+    note(at(SLOTS_A_BLOCK - 8), 16 * SLOT, RECORD);
+    // Mixed word in slots 0..8: RECORD(0,1), OTHER(2), FREED(3), RECORD(4..6), zero(6), RECORD(7).
+    note(at(0), 2 * SLOT, RECORD);
+    note(at(2), SLOT, OTHER);
+    note(at(3), SLOT, FREED);
+    note(at(4), 2 * SLOT, RECORD);
+    note(at(7), SLOT, RECORD);
+    // Raw byte store via `CELLS.slots` (exact ASM stub ABI) into tail slot `2 * SLOTS_A_BLOCK + 4`.
+    let tail_slot = 2 * SLOTS_A_BLOCK + 4;
+    let raw_slots = CELLS.slots.load(Acquire);
+    let raw_marks = CELLS.blocks.load(Acquire);
+    // SAFETY: `raw_slots` and `raw_marks` are leaked tables sized for `2 * SLOTS_A_BLOCK + 5`.
+    unsafe {
+        (*raw_slots.add(tail_slot)).store(RECORD, Release);
+        (*raw_marks.add(2 * LINE)).store(1, Release);
+    }
+    assert_eq!(
+        take(start as u64).unwrap(),
+        [
+            (0, 2),
+            (4, 2),
+            (7, 1),
+            (SLOTS_A_BLOCK as u32 - 8, 8),
+            (SLOTS_A_BLOCK as u32, 8),
+            (tail_slot as u32, 1),
+        ]
+    );
+    assert_eq!(take(start as u64).unwrap(), []);
+}
+
+#[test]
+fn w16_take_up_to_scans_strictly_below_limit_and_leaves_tail_untouched() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let start = 0x7_4000_0000usize;
+    let _heap = Adopted::new(start, 3 * SLOTS_A_BLOCK);
+    let at = |slot: usize| start + slot * SLOT;
+
+    // Non-8-multiple limit inside block 1: `limit = SLOTS_A_BLOCK + 5`.
+    let limit = SLOTS_A_BLOCK + 5;
+    note(at(10), 10 * SLOT, RECORD); // block 0 (< limit)
+    note(at(SLOTS_A_BLOCK + 2), 6 * SLOT, RECORD); // straddles `limit`: slots +2,+3,+4 (< limit) and +5,+6,+7 (>= limit)
+    note(at(2 * SLOTS_A_BLOCK + 16), 8 * SLOT, RECORD); // block 2 (strictly >= limit)
+
+    // `take_up_to(start, limit)` returns ONLY slots `< limit` and leaves `>= limit` intact.
+    assert_eq!(
+        take_up_to(start as u64, limit).unwrap(),
+        [(10, 10), (SLOTS_A_BLOCK as u32 + 2, 3)]
+    );
+    // Repeated `take_up_to(start, limit)` returns empty.
+    assert_eq!(take_up_to(start as u64, limit).unwrap(), []);
+    // Full `take(start)` now drains the untouched tail slots `>= limit` cleanly!
+    assert_eq!(
+        take(start as u64).unwrap(),
+        [
+            (SLOTS_A_BLOCK as u32 + 5, 3),
+            (2 * SLOTS_A_BLOCK as u32 + 16, 8)
+        ]
+    );
+    assert_eq!(take(start as u64).unwrap(), []);
+}

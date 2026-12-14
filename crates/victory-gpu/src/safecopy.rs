@@ -257,24 +257,90 @@ std::arch::global_asm!(
     "victory_safe_changed:",
     "xor r10d, r10d",
     "test r8, r8",
-    "jz 3f",
-    "2:",
+    "jz 4f",
+    "1:",
+    "mov rax, r8",
+    "sub rax, r10",
+    "cmp rax, 4",
+    "jb 2f",
+    "test cl, 127",
+    "jnz 2f",
+    // W5-B1: 4x32B (128B-aligned) AVX2 fast-skip: since 128 | 4096, all 4
+    // loads lie in the same 4 KiB page. Strictly ONLY `[rcx]` title-memory
+    // loads live inside `at..after` (every `[rdx]` load/store sits outside so
+    // a destination fault is never misclassified as a source fault).
     "victory_safe_changed_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "vmovdqu ymm1, ymmword ptr [rcx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rcx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rcx + 96]",
+    "jmp 5f",
+    "2:",
     "vmovdqu ymm0, ymmword ptr [rcx]",
     "victory_safe_changed_after:",
     "vpcmpeqb ymm1, ymm0, ymmword ptr [rdx]",
     "vpmovmskb eax, ymm1",
     "cmp eax, -1",
-    "je 4f",
+    "je 3f",
     "vmovdqu ymmword ptr [rdx], ymm0",
     "bts qword ptr [r9], r10",
-    "4:",
+    "3:",
     "add rcx, 32",
     "add rdx, 32",
     "inc r10",
     "cmp r10, r8",
-    "jb 2b",
-    "3:",
+    "jb 1b",
+    "jmp 4f",
+    // 4x32B `[rdx]` compare strictly outside `at..after` (volatile `ymm0..ymm5`).
+    "5:",
+    "vpxor ymm4, ymm0, ymmword ptr [rdx]",
+    "vpxor ymm5, ymm1, ymmword ptr [rdx + 32]",
+    "vpor ymm4, ymm4, ymm5",
+    "vpxor ymm5, ymm2, ymmword ptr [rdx + 64]",
+    "vpor ymm4, ymm4, ymm5",
+    "vpxor ymm5, ymm3, ymmword ptr [rdx + 96]",
+    "vpor ymm4, ymm4, ymm5",
+    "vptest ymm4, ymm4",
+    "jz 9f",
+    // Slow path for 4x32B group when >= 1 record differed: commits from
+    // already-loaded `ymm0..ymm3` without ever re-reading `[rcx]`.
+    "vpcmpeqb ymm4, ymm0, ymmword ptr [rdx]",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 6f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "bts qword ptr [r9], r10",
+    "6:",
+    "vpcmpeqb ymm4, ymm1, ymmword ptr [rdx + 32]",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 7f",
+    "vmovdqu ymmword ptr [rdx + 32], ymm1",
+    "lea r11, [r10 + 1]",
+    "bts qword ptr [r9], r11",
+    "7:",
+    "vpcmpeqb ymm4, ymm2, ymmword ptr [rdx + 64]",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 8f",
+    "vmovdqu ymmword ptr [rdx + 64], ymm2",
+    "lea r11, [r10 + 2]",
+    "bts qword ptr [r9], r11",
+    "8:",
+    "vpcmpeqb ymm4, ymm3, ymmword ptr [rdx + 96]",
+    "vpmovmskb eax, ymm4",
+    "cmp eax, -1",
+    "je 9f",
+    "vmovdqu ymmword ptr [rdx + 96], ymm3",
+    "lea r11, [r10 + 3]",
+    "bts qword ptr [r9], r11",
+    "9:",
+    "add rcx, 128",
+    "add rdx, 128",
+    "add r10, 4",
+    "cmp r10, r8",
+    "jb 1b",
+    "4:",
     "vzeroupper",
     "mov eax, 1",
     "ret",
@@ -437,6 +503,86 @@ std::arch::global_asm!(
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    ".globl victory_safe_copy_wc_nofence",
+    ".globl victory_safe_copy_wc_nofence_at",
+    ".globl victory_safe_copy_wc_nofence_after",
+    ".globl victory_safe_copy_wc_nofence_failed",
+    // Like `victory_safe_copy_wc`, omitting the trailing `sfence` so a worker
+    // copying dozens of 4 KiB slices into write-combined BAR memory can flush
+    // once with a single `_mm_sfence()` at the end of its batch.
+    "victory_safe_copy_wc_nofence:",
+    "victory_safe_copy_wc_nofence_at:",
+    "cmp r8, 256",
+    "jb 35f",
+    "mov r9, rcx",
+    "neg r9",
+    "and r9, 31",
+    "jz 31f",
+    "sub r8, r9",
+    "30:",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r9",
+    "jnz 30b",
+    "31:",
+    "cmp r8, 128",
+    "jb 33f",
+    "32:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 32b",
+    "33:",
+    "cmp r8, 32",
+    "jb 35f",
+    "34:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "cmp r8, 32",
+    "jae 34b",
+    "35:",
+    "cmp r8, 8",
+    "jb 37f",
+    "36:",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "cmp r8, 8",
+    "jae 36b",
+    "37:",
+    "test r8, r8",
+    "jz victory_safe_copy_wc_nofence_after",
+    "38:",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jnz 38b",
+    "victory_safe_copy_wc_nofence_after:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_copy_wc_nofence_failed:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
 );
 
 unsafe extern "system" {
@@ -464,6 +610,10 @@ unsafe extern "system" {
     fn victory_safe_copy_wc_at();
     fn victory_safe_copy_wc_after();
     fn victory_safe_copy_wc_failed();
+    fn victory_safe_copy_wc_nofence(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy_wc_nofence_at();
+    fn victory_safe_copy_wc_nofence_after();
+    fn victory_safe_copy_wc_nofence_failed();
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -701,6 +851,19 @@ pub(crate) unsafe fn copy_wc(dst: *mut u8, src: *const u8, len: usize) -> bool {
     unsafe { victory_safe_copy_wc(dst, src, len) != 0 }
 }
 
+/// Like [`copy_wc`], omitting the per-call `sfence` so a caller streaming many
+/// slices into write-combined BAR memory can execute a single `_mm_sfence()`
+/// after its batch completes and strictly before publishing or submitting.
+///
+/// # Safety
+/// Same requirements as [`copy_wc`]; the caller must issue `_mm_sfence()` on
+/// the same thread before any other thread or GPU reads the written bytes.
+pub(crate) unsafe fn copy_wc_nofence(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // SAFETY: a fault on either side leaves through `victory_safe_copy_wc_nofence_failed`
+    // (or `victory_safe_copy_failed` for `< 256` bytes); the rest is the caller's.
+    unsafe { victory_safe_copy_wc_nofence(dst, src, len) != 0 }
+}
+
 /// Copies under this many bytes go by SSE2 moves, the rest by `rep movsb`
 /// (`VICTORY_SMALL_COPY=<bytes>`, 1024; `0`: all by `rep movsb`, as before).
 /// On a Ryzen 7 3700X `rep movsb` copied 256-byte pieces at 3.9-6.0 GB/s
@@ -713,8 +876,10 @@ fn small_copy() -> usize {
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
-/// it is [`copy`]'s.
-pub(crate) fn failing_exit(at: usize) -> Option<usize> {
+/// it is [`copy`]'s. `is_write` is `true` on `EXCEPTION_ACCESS_VIOLATION` write
+/// faults so destination-only WC stores (`victory_safe_copy_wc_nofence`) are
+/// never misclassified as recoverable source read faults.
+pub(crate) fn failing_exit(at: usize, is_write: bool) -> Option<usize> {
     let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);
@@ -734,6 +899,13 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_copy_wc_at as *const () as usize, victory_safe_copy_wc_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_wc_failed as *const () as usize);
+    }
+    let (from, to) = (
+        victory_safe_copy_wc_nofence_at as *const () as usize,
+        victory_safe_copy_wc_nofence_after as *const () as usize,
+    );
+    if !is_write && (from..to).contains(&at) {
+        return Some(victory_safe_copy_wc_nofence_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)

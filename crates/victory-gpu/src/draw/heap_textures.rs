@@ -696,10 +696,11 @@ pub(super) fn run_heap_textures(
             bytes_at_most
         } else {
             let staging = crate::texture::live_staging_bytes();
+            let acute_tight = !room && crate::residency::acute_physical_pressure();
             let capped = crate::residency::prefetch_limit(
                 bytes_at_most,
                 pressured,
-                critical,
+                critical || acute_tight,
                 crate::residency::limited_host_ram(),
                 staging,
             );

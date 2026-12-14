@@ -1897,8 +1897,30 @@ mod merge_tests;
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// 2 KiB L1d-resident counting Bloom filter over `Arc::as_ptr(shadow)` keys
+/// currently having `has_pending == true` (`W5-A1`), eliminating ~23k–54k/frame
+/// random DRAM `Shadow::writes_pending()` pointer chases in `Batch::copy_spans`.
+static PENDING_SHADOW_BLOOM: [std::sync::atomic::AtomicU32; 512] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 512];
+static PENDING_SHADOW_TOTAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[inline(always)]
+fn pending_bloom_slot(key: usize) -> usize {
+    (((key >> 5) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize & 511
+}
+
+/// Fast L1d pre-filter for [`Shadow::writes_pending`]: returns `false` with
+/// zero false negatives whenever no shadow in `key`'s Bloom bucket (or globally)
+/// currently has `has_pending == true`.
+#[inline(always)]
+pub(crate) fn maybe_writes_pending(key: usize) -> bool {
+    PENDING_SHADOW_TOTAL.load(Ordering::Acquire) != 0
+        && PENDING_SHADOW_BLOOM[pending_bloom_slot(key)].load(Ordering::Acquire) != 0
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
+        self.set_has_pending_false();
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -3026,7 +3048,7 @@ impl Shadow {
     /// [`Shadow::copy_back_with`]) is never permitted even if its title VA
     /// range is later released or remapped.
     #[inline]
-    fn is_wc_bar(&self) -> bool {
+    pub(crate) fn is_wc_bar(&self) -> bool {
         self.mapped && !self.window
     }
 
@@ -3104,7 +3126,7 @@ impl Shadow {
             if let Some(learned) = &self.gpu_written_pieces {
                 learned.note_pending_range(range.0, range.1);
             }
-            self.has_pending.store(true, Ordering::Release);
+            self.set_has_pending_true();
             self.clear_clean_stripes();
             return;
         }
@@ -3130,7 +3152,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
-        self.has_pending.store(true, Ordering::Release);
+        self.set_has_pending_true();
         self.clear_clean_stripes();
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
@@ -3405,7 +3427,9 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
-        self.has_pending.store(!pending.is_empty(), Ordering::Release);
+        if pending.is_empty() {
+            self.set_has_pending_false();
+        }
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -3418,6 +3442,33 @@ impl Shadow {
     /// the copy; `from < to`.
     fn pieces(&self, from: usize, to: usize) -> std::ops::Range<usize> {
         pieces_of(self.start as usize, from, to)
+    }
+
+    /// Transitions `has_pending` `false -> true` under `self.pending` lock,
+    /// incrementing the L1d Bloom filter BEFORE publishing `has_pending = true`
+    /// so `maybe_writes_pending(key)` can never produce a false negative.
+    #[inline]
+    fn set_has_pending_true(&self) {
+        if !self.has_pending.load(Ordering::Relaxed) {
+            let key = std::ptr::from_ref(self) as usize;
+            PENDING_SHADOW_BLOOM[pending_bloom_slot(key)].fetch_add(1, Ordering::AcqRel);
+            PENDING_SHADOW_TOTAL.fetch_add(1, Ordering::AcqRel);
+            self.has_pending.store(true, Ordering::Release);
+        }
+    }
+
+    /// Transitions `has_pending` `true -> false` under `self.pending` lock (or
+    /// `Drop`), clearing `has_pending = false` BEFORE decrementing the L1d
+    /// Bloom filter so `maybe_writes_pending(key)` can never produce a false
+    /// negative.
+    #[inline]
+    fn set_has_pending_false(&self) {
+        if self.has_pending.load(Ordering::Relaxed) {
+            self.has_pending.store(false, Ordering::Release);
+            let key = std::ptr::from_ref(self) as usize;
+            PENDING_SHADOW_BLOOM[pending_bloom_slot(key)].fetch_sub(1, Ordering::AcqRel);
+            PENDING_SHADOW_TOTAL.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Whether shaders of a submission not yet copied back may be writing
@@ -4161,6 +4212,106 @@ impl Shadow {
     /// stage only changed pages of a conflicting non-carded buffer into a
     /// GPU-ordered transient upload buffer and then stamp epochs via
     /// [`Shadow::commit_dirty_runs`].
+    fn dirty_free_gap(
+        &self,
+        ahead: &[(usize, usize)],
+        g_from: usize,
+        g_to: usize,
+        prev: u8,
+        out: &mut DirtyRuns,
+    ) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let base = start / PAGE;
+        thread_local! {
+            static DIRTY_GAP_RUNS: std::cell::RefCell<Vec<(usize, usize, bool)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+            static DIRTY_AGAIN_AT: std::cell::RefCell<Vec<(usize, u64)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let epoch = if prev == NOT_WATCHED {
+            None
+        } else if let Some(pair) = crate::watch::lockfree_known_epoch(ahead, g_from, g_to) {
+            Some(pair)
+        } else {
+            crate::watch::ensure_asked(g_from, g_to, true)
+        };
+        let Some((now, was_guarded)) = epoch else {
+            if prev != NOT_WATCHED {
+                self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            }
+            out.push_run(g_from, g_to);
+            return;
+        };
+        let next = if prev == GUARDED || was_guarded { GUARDED } else { 1 };
+        if next != prev {
+            self.watched.store(next, Ordering::Relaxed);
+            if next == GUARDED {
+                crate::watch::note_shadow_diff_guarded(g_from, g_to, self.can_diff_guarded());
+            }
+        }
+        // Lock-free read-only scan of `self.copied` + `self.ranged` (matching
+        // `copy_stale_lockfree`, safe because `self.copied` uses Acquire
+        // atomics and `self.ranged` uses the `ranged_seq` seqlock).
+        let ranged = self.ranged_lockfree(g_from, g_to);
+        let first_page = g_from / PAGE;
+        let last_page = (g_to - 1) / PAGE;
+        let mut gap_runs = DIRTY_GAP_RUNS.with_borrow_mut(std::mem::take);
+        let mut again_at = DIRTY_AGAIN_AT.with_borrow_mut(std::mem::take);
+        gap_runs.clear();
+        again_at.clear();
+        let mut cur_run = None::<(usize, bool)>;
+        crate::watch::for_each_written_epoch(first_page, last_page + 1, |page, write| {
+            let cur = self.copied[page - base].load(Ordering::Acquire);
+            let taken = cur.max(ranged);
+            if taken == 0 || write > taken {
+                if (page * PAGE).max(start) >= g_from && ((page + 1) * PAGE).min(end) <= g_to {
+                    out.stamp.push((page - base, now));
+                }
+                let again = taken != 0;
+                if again && next == 1 {
+                    again_at.push((page, taken));
+                }
+                if let Some((first, known)) = cur_run
+                    && known != again
+                {
+                    gap_runs.push(((first * PAGE).max(g_from), (page * PAGE).min(g_to), known));
+                    cur_run = None;
+                }
+                cur_run.get_or_insert((page, again));
+            } else if let Some((first, known)) = cur_run.take() {
+                gap_runs.push(((first * PAGE).max(g_from), (page * PAGE).min(g_to), known));
+            }
+        });
+        if let Some((first, known)) = cur_run {
+            gap_runs.push(((first * PAGE).max(g_from), ((last_page + 1) * PAGE).min(g_to), known));
+        }
+        if !gap_runs.is_empty() {
+            // For write-watched buffers (`next == 1`), narrow previously-copied
+            // pages to their dirty 4 KiB sub-pages via `watch::parts_written`,
+            // avoiding up to 16× over-copying in `stage_noncarded_conflicts`.
+            if next == 1 && !again_at.is_empty() {
+                let parts = crate::watch::parts_written(&again_at);
+                let narrowed = by_parts(std::mem::take(&mut gap_runs), &again_at, &parts);
+                for (a, b, _) in &narrowed {
+                    out.push_run(*a, *b);
+                }
+                gap_runs = narrowed;
+            } else {
+                for &(a, b, _) in &gap_runs {
+                    out.push_run(a, b);
+                }
+            }
+        }
+        DIRTY_GAP_RUNS.with_borrow_mut(|slot| *slot = gap_runs);
+        DIRTY_AGAIN_AT.with_borrow_mut(|slot| *slot = again_at);
+        // Only record `ranged_gaps` for partial-page sub-ranges (matching
+        // `copy_stale_lockfree`); whole-page spans are fully covered by `out.stamp`
+        // so `commit_dirty_runs` stays 100% lock-free.
+        if !((g_from == start || g_from.is_multiple_of(PAGE)) && (g_to == end || g_to.is_multiple_of(PAGE))) {
+            out.ranged_gaps.push((g_from, g_to, now));
+        }
+    }
+
     pub(crate) fn dirty_free_runs(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> DirtyRuns {
         let mut out = DirtyRuns::default();
         if self.place.is_some() {
@@ -4171,106 +4322,30 @@ impl Shadow {
         if from >= to {
             return out;
         }
-        let mut gaps: Vec<(usize, usize)> = Vec::new();
-        if self.has_pending.load(Ordering::Acquire) {
-            let mut busy: Vec<(usize, usize)> = Vec::new();
-            self.push_effective_pending(from, to, &mut busy);
-            if !busy.is_empty() {
-                busy.sort_unstable();
-                let mut at = from;
-                for (a, e) in busy {
-                    if a > at {
-                        gaps.push((at, a));
-                    }
-                    at = at.max(e);
-                }
-                if at < to {
-                    gaps.push((at, to));
-                }
-            } else {
-                gaps.push((from, to));
-            }
-        } else {
-            gaps.push((from, to));
-        }
-        if gaps.is_empty() {
-            return out;
-        }
-        let base = start / PAGE;
         let prev = self.watched.load(Ordering::Relaxed);
         if prev == GUARDED {
             crate::watch::note_shadow_diff_guarded(from, to, self.can_diff_guarded());
         }
-        for (g_from, g_to) in gaps {
-            let epoch = if prev == NOT_WATCHED {
-                None
-            } else if let Some(pair) = crate::watch::lockfree_known_epoch(ahead, g_from, g_to) {
-                Some(pair)
-            } else {
-                crate::watch::ensure_asked(g_from, g_to, true)
-            };
-            let Some((now, was_guarded)) = epoch else {
-                if prev != NOT_WATCHED {
-                    self.watched.store(NOT_WATCHED, Ordering::Relaxed);
-                }
-                out.push_run(g_from, g_to);
-                continue;
-            };
-            let next = if prev == GUARDED || was_guarded { GUARDED } else { 1 };
-            if next != prev {
-                self.watched.store(next, Ordering::Relaxed);
-                if next == GUARDED {
-                    crate::watch::note_shadow_diff_guarded(g_from, g_to, self.can_diff_guarded());
-                }
+        if !self.has_pending.load(Ordering::Acquire) {
+            self.dirty_free_gap(ahead, from, to, prev, &mut out);
+            return out;
+        }
+        let mut busy: Vec<(usize, usize)> = Vec::new();
+        self.push_effective_pending(from, to, &mut busy);
+        if busy.is_empty() {
+            self.dirty_free_gap(ahead, from, to, prev, &mut out);
+            return out;
+        }
+        busy.sort_unstable();
+        let mut at = from;
+        for (a, e) in busy {
+            if a > at {
+                self.dirty_free_gap(ahead, at, a, prev, &mut out);
             }
-            // Lock-free read-only scan of `self.copied` + `self.ranged` (matching
-            // `copy_stale_lockfree`, safe because `self.copied` uses Acquire
-            // atomics and `self.ranged` uses the `ranged_seq` seqlock).
-            let ranged = self.ranged_lockfree(g_from, g_to);
-            let first_page = g_from / PAGE;
-            let last_page = (g_to - 1) / PAGE;
-            let (mut gap_runs, mut cur_run) = (Vec::new(), None::<(usize, bool)>);
-            let mut again_at: Vec<(usize, u64)> = Vec::new();
-            crate::watch::for_each_written_epoch(first_page, last_page + 1, |page, write| {
-                let cur = self.copied[page - base].load(Ordering::Acquire);
-                let taken = cur.max(ranged);
-                if taken == 0 || write > taken {
-                    if (page * PAGE).max(start) >= g_from && ((page + 1) * PAGE).min(end) <= g_to {
-                        out.stamp.push((page - base, now));
-                    }
-                    let again = taken != 0;
-                    if again && next == 1 {
-                        again_at.push((page, taken));
-                    }
-                    if let Some((first, known)) = cur_run
-                        && known != again
-                    {
-                        gap_runs.push(((first * PAGE).max(g_from), (page * PAGE).min(g_to), known));
-                        cur_run = None;
-                    }
-                    cur_run.get_or_insert((page, again));
-                } else if let Some((first, known)) = cur_run.take() {
-                    gap_runs.push(((first * PAGE).max(g_from), (page * PAGE).min(g_to), known));
-                }
-            });
-            if let Some((first, known)) = cur_run {
-                gap_runs.push(((first * PAGE).max(g_from), ((last_page + 1) * PAGE).min(g_to), known));
-            }
-            if !gap_runs.is_empty() {
-                // For write-watched buffers (`next == 1`), narrow previously-copied
-                // pages to their dirty 4 KiB sub-pages via `watch::parts_written`,
-                // avoiding up to 16× over-copying in `stage_noncarded_conflicts`.
-                let gap_runs = if next == 1 && !again_at.is_empty() {
-                    let parts = crate::watch::parts_written(&again_at);
-                    by_parts(gap_runs, &again_at, &parts)
-                } else {
-                    gap_runs
-                };
-                for (a, b, _) in gap_runs {
-                    out.push_run(a, b);
-                }
-            }
-            out.ranged_gaps.push((g_from, g_to, now));
+            at = at.max(e);
+        }
+        if at < to {
+            self.dirty_free_gap(ahead, at, to, prev, &mut out);
         }
         out
     }
@@ -4292,10 +4367,13 @@ impl Shadow {
                 out.extend_from_slice(&plan.runs);
             });
         }
-        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
         for &(idx, now) in &plan.stamp {
             self.copied[idx].fetch_max(now, Ordering::Release);
         }
+        if plan.ranged_gaps.is_empty() {
+            return;
+        }
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
         for &(from, to, now) in &plan.ranged_gaps {
             let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
             let update_longest = to - from >= prev1_len;
@@ -5182,24 +5260,58 @@ impl Shadow {
     }
 }
 
+#[cfg(test)]
+static WC_WIDE_FLUSHES: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
-    /// Set on `victory-wide` workers while inside `Batch::refresh_front` so
-    /// nested `Shadow::take_all` takes its zero-`DirtySlots` serial fast-path
-    /// instead of allocating per-part `DirtySlots` Vecs for a serialized pool.
-    static IN_REFRESH_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `(active, wc_dirty)` on `victory-wide` workers while inside a batched
+    /// refresh (`Batch::refresh_front`, `Batch::flush_all`, `Shadow::copy`):
+    /// - `active`: lets nested `Shadow::take_all` use its zero-`DirtySlots`
+    ///   serial fast-path and lets `Shadow::copy_bytes_only` stream BAR WC
+    ///   copies via `copy_mapped_wc_nofence` without per-chunk `sfence`.
+    /// - `wc_dirty`: set when any `copy_mapped_wc_nofence` ran in this scope so
+    ///   the outermost [`RefreshWideGuard`] issues one `_mm_sfence()` on drop.
+    static IN_REFRESH_WIDE: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
 }
 
 pub(crate) struct RefreshWideGuard(bool);
 
 impl Drop for RefreshWideGuard {
     fn drop(&mut self) {
-        IN_REFRESH_WIDE.set(self.0);
+        let (_, wc_dirty) = IN_REFRESH_WIDE.get();
+        if !self.0 {
+            IN_REFRESH_WIDE.set((false, false));
+            if wc_dirty {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: flush all batched non-temporal `vmovntdq` WC stores
+                // performed on this thread inside the outermost refresh scope.
+                unsafe {
+                    std::arch::x86_64::_mm_sfence();
+                }
+                #[cfg(test)]
+                WC_WIDE_FLUSHES.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            IN_REFRESH_WIDE.set((true, wc_dirty));
+        }
     }
 }
 
 pub(crate) fn enter_refresh_wide() -> RefreshWideGuard {
-    let prev = IN_REFRESH_WIDE.replace(true);
-    RefreshWideGuard(prev)
+    let (was_active, wc_dirty) = IN_REFRESH_WIDE.get();
+    IN_REFRESH_WIDE.set((true, wc_dirty));
+    RefreshWideGuard(was_active)
+}
+
+#[inline]
+fn in_refresh_wide() -> bool {
+    IN_REFRESH_WIDE.get().0
+}
+
+#[inline]
+fn mark_refresh_wide_wc_dirty() {
+    let (active, _) = IN_REFRESH_WIDE.get();
+    IN_REFRESH_WIDE.set((active, true));
 }
 
 /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
@@ -5214,7 +5326,7 @@ impl Shadow {
         const PART: usize = 128 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         let diff_guarded = self.can_diff_guarded();
-        if bytes < LONG || IN_REFRESH_WIDE.get() {
+        if bytes < LONG || in_refresh_wide() {
             let landed_bulk = !self.changes_only.load(Ordering::Relaxed)
                 && self.card.is_some()
                 && self.landing.load(Ordering::Acquire)
@@ -5260,6 +5372,38 @@ impl Shadow {
                     }
                     self.card_changed_runs(dirty.drain(..));
                 });
+            } else if !self.changes_only.load(Ordering::Relaxed)
+                && self.card.is_some()
+                && !crate::host::upcheck::on()
+            {
+                DIRTY_TLS.with_borrow_mut(|dirty| {
+                    dirty.clear();
+                    let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+                    const LONG_COPY: usize = 256 << 10;
+                    const PART_COPY: usize = 128 << 10;
+                    for &(from, to, _) in runs {
+                        let (lo, hi) = (from.max(start), to.min(end));
+                        if lo >= hi {
+                            continue;
+                        }
+                        let len = hi - lo;
+                        if len >= LONG_COPY {
+                            let chunks = len.div_ceil(PART_COPY);
+                            wide_each_scoped(chunks, 1, &|c_lo, c_hi| {
+                                let _in_wide = enter_refresh_wide();
+                                for idx in c_lo..c_hi {
+                                    let cf = lo + idx * PART_COPY;
+                                    let ct = (cf + PART_COPY).min(hi);
+                                    self.copy_bytes_only(cf, ct);
+                                }
+                            });
+                        } else {
+                            self.copy_bytes_only(lo, hi);
+                        }
+                        dirty.push((lo - start, hi - start));
+                    }
+                    self.card_changed_runs(dirty.drain(..));
+                });
             } else {
                 for &(from, to, known) in runs {
                     self.take(from, to, known);
@@ -5301,6 +5445,7 @@ impl Shadow {
                 let slots_ref = &slots;
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 wide_each_scoped(parts.len(), 1, &|lo, hi| {
+                    let _in_wide = enter_refresh_wide();
                     for (i, &(from, to, known)) in parts[lo..hi].iter().enumerate() {
                         // SAFETY: `lo + i` is exclusively owned by this worker.
                         let out = unsafe { slots_ref.slot_mut(lo + i) };
@@ -5324,6 +5469,7 @@ impl Shadow {
                 return bytes;
             }
             wide_each_scoped(parts.len(), 1, &|lo, hi| {
+                let _in_wide = enter_refresh_wide();
                 for &(from, to, _) in &parts[lo..hi] {
                     let t = prof.then(std::time::Instant::now);
                     self.copy_bytes_only(from, to);
@@ -5357,6 +5503,7 @@ impl Shadow {
             let cleared_any = std::sync::atomic::AtomicBool::new(false);
             let (start, end) = (self.start as usize, (self.start + self.len) as usize);
             wide_each_scoped(parts.len(), 1, &|lo, hi| {
+                let _in_wide = enter_refresh_wide();
                 for (i, &(from, to, known)) in parts[lo..hi].iter().enumerate() {
                     // SAFETY: `lo + i` is exclusively owned by this worker.
                     let out = unsafe { slots_ref.slot_mut(lo + i) };
@@ -5402,6 +5549,7 @@ impl Shadow {
         let slots = DirtySlots((0..parts.len()).map(|_| std::cell::UnsafeCell::new(Vec::new())).collect());
         let slots_ref = &slots;
         wide_each_scoped(parts.len(), 1, &|lo, hi| {
+            let _in_wide = enter_refresh_wide();
             for (i, &(from, to, known)) in parts[lo..hi].iter().enumerate() {
                 // SAFETY: `lo + i` is exclusively owned by this worker.
                 let out = unsafe { slots_ref.slot_mut(lo + i) };
@@ -5985,7 +6133,12 @@ impl Shadow {
                     crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
                 });
             } else if self.mapped && step_len >= 4096 {
-                crate::host::copy_mapped_wc(mapping.ptr_at(off), pos as *const u8, step_len);
+                if in_refresh_wide() {
+                    crate::host::copy_mapped_wc_nofence(mapping.ptr_at(off), pos as *const u8, step_len);
+                    mark_refresh_wide_wc_dirty();
+                } else {
+                    crate::host::copy_mapped_wc(mapping.ptr_at(off), pos as *const u8, step_len);
+                }
             } else {
                 crate::host::copy_mapped(mapping.ptr_at(off), pos as *const u8, step_len, false);
             }
@@ -6009,6 +6162,7 @@ impl Shadow {
         let copied = if len >= LONG && !(self.card.is_some() && crate::host::upcheck::on()) {
             let chunks = len.div_ceil(PART);
             wide_each_scoped(chunks, 1, &|lo, hi| {
+                let _in_wide = enter_refresh_wide();
                 for idx in lo..hi {
                     let c_from = from + idx * PART;
                     let c_to = (c_from + PART).min(to);
@@ -7138,8 +7292,9 @@ fn note_loose_use(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
 /// shared ring-buffer heaps). `FOUND` caches `LOOSE` hits before falling back
 /// to binary searching `TLS_BSNAP` and `TLS_LSNAP`.
 /// Valid lookup interval `(lo, hi, backing_end, (bgen, lgen))` under which any
-/// sized (`len > 1`, `any == false`) lookup with `lo <= addr < hi && addr + len <= backing_end`
-/// resolves to the exact same [`Shadow`] as long as [`shadow_generations`] matches.
+/// sized (`len > 1`) lookup with the same `any` mode and
+/// `lo <= addr < hi && addr + len <= backing_end` resolves to the exact same
+/// [`Shadow`] as long as [`shadow_generations`] matches.
 pub(crate) type ShadowValidSpan = (u64, u64, u64, (u64, u64));
 
 fn found_lockfree(address: u64, len: u64, end: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -7193,7 +7348,7 @@ fn found_lockfree_with_span(
             // counted before: then it is not handed out.
             fence_after_upgrade();
             if load_changed(&BUFFERS_CHANGED) == sg {
-                let span = (len > 1 && !any).then_some((lo, hi, buf_end, (sg, lgen_for_span)));
+                let span = (len > 1).then_some((lo, hi, buf_end, (sg, lgen_for_span)));
                 return Some((shadow, span));
             }
             return None;
@@ -7233,7 +7388,7 @@ fn found_lockfree_with_span(
             && load_changed(&LOOSE_CHANGED) == lgen
         {
             note_loose_use(&shadow, address, end, unsized_ask);
-            let span = (len > 1 && !any).then_some((lo, hi, win_end, (snap_bgen, lgen)));
+            let span = (len > 1).then_some((lo, hi, win_end, (snap_bgen, lgen)));
             return Some((shadow, span));
         }
         return None;
@@ -7296,7 +7451,7 @@ fn found_lockfree_with_span(
         BufSearch::Hit(sg, shadow, valid) => {
             fence_after_upgrade();
             if load_changed(&BUFFERS_CHANGED) == sg {
-                let span = if len > 1 && !any {
+                let span = if len > 1 {
                     valid.map(|(lo, hi, buf_end)| (lo, hi, buf_end, (sg, lgen)))
                 } else {
                     None
@@ -7352,7 +7507,7 @@ fn found_lockfree_with_span(
                 let lg_store = if want_any_loose { snap_lgen | ANY_BIT } else { snap_lgen };
                 remember(address, len, snap_bgen, lg_store, &shadow);
             }
-            let span = if len > 1 && !any {
+            let span = if len > 1 {
                 valid.map(|(lo, hi, win_end)| (lo, hi, win_end, (snap_bgen, snap_lgen)))
             } else {
                 None
@@ -7524,6 +7679,25 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return find(address, len);
     }
     lookup(address, len, true)
+}
+
+/// As [`find_any`], additionally returning the exact validity span
+/// `(lo, hi, end, (bgen, lgen))` when resolved through the lock-free RCU
+/// snapshots so per-list caches (such as `draw::State::indirect_args_cache`)
+/// can borrow a strong `&Arc<Shadow>` with zero `Weak::upgrade`, `SeqCst`
+/// fence, or cross-core refcount traffic while `(bgen, lgen)` stay unchanged.
+pub(crate) fn find_any_with_span(
+    address: u64,
+    len: u64,
+) -> Option<(Arc<Shadow>, Option<ShadowValidSpan>)> {
+    let any = fine();
+    if len > 1
+        && let Some(end) = address.checked_add(len)
+        && let Some(hit) = found_lockfree_with_span(address, len, end, any)
+    {
+        return Some(hit);
+    }
+    lookup(address, len, any).map(|s| (s, None))
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
@@ -8400,6 +8574,17 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+impl DirtyRuns {
+    pub(crate) fn ranged_gaps_len(&self) -> usize {
+        self.ranged_gaps.len()
+    }
+
+    pub(crate) fn stamp_len(&self) -> usize {
+        self.stamp.len()
+    }
 }
 
 #[cfg(test)]

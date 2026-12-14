@@ -3641,7 +3641,7 @@ fn cold_ww_promotion_drains_pre_ro_writes_and_veh_reopens_on_post_ro_write() {
     // The post-VP GetWriteWatch(RESET) drain MUST capture the dirty page!
     open_cold_ww_range(first, first + 1, false);
     assert!(!COLD_WW_PROTECTED.has_acquire(first));
-    COLD_WW_STREAK[first & COLD_WW_TABLE_MASK].store(COLD_STREAK - 1, std::sync::atomic::Ordering::Relaxed);
+    cold_ww_set_streak_for_test(first, COLD_STREAK - 1);
     // SAFETY: block 0 was just reopened to PAGE_READWRITE.
     unsafe { *((base + 64) as *mut u64) = 0xDEAD_BEEF };
     let mut drained = Vec::new();
@@ -3870,7 +3870,7 @@ fn perf_screen_wave18_cold_ww_ask_once() {
     for iter in 0..(WARMUP + SAMPLES) {
         // Keep streak < COLD_STREAK so baseline walks the full 128 MiB via GetWriteWatch.
         for b in first..last {
-            COLD_WW_STREAK[b & COLD_WW_TABLE_MASK].store(0, std::sync::atomic::Ordering::Relaxed);
+            cold_ww_clear_streak(b);
         }
         // Dirty 4 pages in the hot 4 MiB region.
         for h in 0..4usize {
@@ -3888,7 +3888,7 @@ fn perf_screen_wave18_cold_ww_ask_once() {
 
     // Candidate: promote the 124 MiB cold tail via normal `ask_once` streak accumulation.
     for b in (first + HOT_BLOCKS)..last {
-        COLD_WW_STREAK[b & COLD_WW_TABLE_MASK].store(COLD_STREAK - 1, std::sync::atomic::Ordering::Relaxed);
+        cold_ww_set_streak_for_test(b, COLD_STREAK - 1);
     }
     for round in 0..16usize {
         for h in 0..HOT_BLOCKS {
@@ -4039,4 +4039,365 @@ fn zero_length_release_invalidates_interior_gpu_resident_map_entries() {
     assert_ne!(unsafe { VirtualFree(other_ptr, 0, MEM_RELEASE) }, 0);
     assert_eq!(stale_inner, 0, "interior GPU_RESIDENT_MAP entry must be invalidated on MEM_RELEASE");
     assert_eq!(live_other, 1, "unrelated reservation's GPU_RESIDENT_MAP entry must remain intact");
+}
+
+#[test]
+fn partial_4k_mixed_wcdemand_block_promotes_faults_and_drains_cleanly() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree, VirtualQuery,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+    let _one = one_view_test();
+    assert_eq!(COLD_WC_RESERVE_MIN_BLOCKS, 4);
+
+    // SAFETY: private 64 KiB `MEM_WRITE_WATCH` reservation owned exclusively by this test.
+    let ptr = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) };
+    assert!(!ptr.is_null());
+    let base = ptr as usize;
+    let block = base / BLOCK;
+
+    // Commit only 2 non-contiguous 4 KiB sub-pages (sub-pages 0 and 5), leaving
+    // the remaining 14 sub-pages `MEM_RESERVE` (mirroring `wcdemand` 4 KiB holes).
+    // SAFETY: committing two 4 KiB sub-pages inside our reservation.
+    unsafe {
+        let p0 = VirtualAlloc(base as *const _, KERNEL_PAGE, MEM_COMMIT, PAGE_READWRITE);
+        let p5 = VirtualAlloc((base + 5 * KERNEL_PAGE) as *const _, KERNEL_PAGE, MEM_COMMIT, PAGE_READWRITE);
+        assert!(!p0.is_null() && !p5.is_null());
+        (base as *mut u8).write_volatile(0xA5);
+    }
+
+    // Drain initial write-watch bit before promotion.
+    let mut initial = Vec::new();
+    assert!(kernel_written_into(block, block + 1, &mut initial));
+    assert_eq!(initial, vec![(block, 1u16 << 0)]);
+
+    install();
+    cold_ww_reset_streak_and_cooldown(block);
+    let mut drained = Vec::new();
+    let promoted = promote_cold_ww_partial_block(block, cold_ww_cur_frame(), &mut drained);
+    assert!(promoted, "mixed 4 KiB committed/reserved block must promote cleanly");
+    assert!(COLD_WW_PROTECTED.has_acquire(block));
+
+    // Verify sub-pages 0 and 5 are `MEM_COMMIT && PAGE_READONLY`, while sub-page 1
+    // remained `MEM_RESERVE` (never committed or touched by `VirtualProtect`).
+    let query_state = |addr: usize| -> (u32, u32) {
+        // SAFETY: plain out struct filled by `VirtualQuery`.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: querying inside our live reservation.
+        let n = unsafe { VirtualQuery(addr as *const _, &mut mbi, size_of_val(&mbi)) };
+        assert_ne!(n, 0);
+        (mbi.State, mbi.Protect)
+    };
+    assert_eq!(query_state(base), (MEM_COMMIT, PAGE_READONLY));
+    assert_eq!(query_state(base + KERNEL_PAGE).0, MEM_RESERVE);
+    assert_eq!(query_state(base + 5 * KERNEL_PAGE), (MEM_COMMIT, PAGE_READONLY));
+
+    // Writing to committed sub-page 5 must fault through `handle_cold_ww_fault`,
+    // reopen sub-pages 0 and 5 to `PAGE_READWRITE`, keep sub-page 1 `MEM_RESERVE`,
+    // and record dirty bit 5 in `GetWriteWatch`.
+    // SAFETY: sub-page 5 is committed and VEH reopens it to `PAGE_READWRITE`.
+    let readback = unsafe {
+        ((base + 5 * KERNEL_PAGE) as *mut u8).write_volatile(0x5A);
+        ((base + 5 * KERNEL_PAGE) as *const u8).read_volatile()
+    };
+    assert_eq!(readback, 0x5A);
+    assert!(!COLD_WW_PROTECTED.has_acquire(block));
+    assert_eq!(query_state(base), (MEM_COMMIT, PAGE_READWRITE));
+    assert_eq!(query_state(base + KERNEL_PAGE).0, MEM_RESERVE);
+    assert_eq!(query_state(base + 5 * KERNEL_PAGE), (MEM_COMMIT, PAGE_READWRITE));
+
+    let mut after = Vec::new();
+    assert!(kernel_written_into(block, block + 1, &mut after));
+    assert!(
+        after.iter().any(|&(p, m)| p == block && (m & (1u16 << 5)) != 0),
+        "dirty bit 5 must not be lost after VEH reopen; got {after:?}"
+    );
+
+    forget_cold_ww_range(block, block + 1, false);
+    // SAFETY: release our private reservation.
+    assert_ne!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0);
+}
+
+#[test]
+fn promote_cold_ww_self_heals_evicted_watched_region() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+    let _one = one_view_test();
+    // SAFETY: private 2-block `MEM_WRITE_WATCH` reservation owned exclusively by this test.
+    let ptr = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+    assert!(!ptr.is_null());
+    let base = ptr as usize;
+    let b0 = base / BLOCK;
+
+    let mut written = Vec::new();
+    assert!(kernel_written_into(b0, b0 + 2, &mut written));
+    assert!(WATCHED_BLOCKS.has_acquire(b0));
+    assert!(WATCHED_BLOCKS.has_acquire(b0 + 1));
+
+    // Simulate a partial `MEM_COMMIT`/`MEM_DECOMMIT` evicting the entire reservation
+    // from `WATCHED_REGIONS` while block `b0 + 1` keeps `WATCHED_BLOCKS == 1`.
+    WATCHED_BLOCKS.clear_all(b0, b0 + 1);
+    forget_watched_regions(b0, b0 + 1);
+    {
+        let regs = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner());
+        assert!(watched_region_of(&regs, b0 + 1).is_none());
+    }
+
+    // Prime block `b0 + 1` to promote on the next `promote_cold_ww` call.
+    cold_ww_reset_streak_and_cooldown(b0 + 1);
+    cold_ww_set_streak_for_test(b0 + 1, COLD_STREAK - 1);
+    let mut drain = Vec::new();
+    promote_cold_ww(&[(0, 0, b0 + 1, b0 + 2)], &mut drain);
+
+    let healed = {
+        let regs = WATCHED_REGIONS.read().unwrap_or_else(|e| e.into_inner());
+        watched_region_of(&regs, b0 + 1).is_some()
+    };
+    let promoted = COLD_WW_PROTECTED.has_acquire(b0 + 1);
+
+    forget_cold_ww_range(b0, b0 + 2, true);
+    WATCHED_BLOCKS.clear_all(b0, b0 + 2);
+    forget_watched_regions(b0, b0 + 2);
+    // SAFETY: release our private reservation.
+    assert_ne!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0);
+
+    assert!(healed, "promote_cold_ww must self-heal evicted WATCHED_REGIONS");
+    assert!(promoted, "self-healed cold block must promote cleanly to COLD_WW_PROTECTED");
+}
+
+#[test]
+fn cold_ww_meta_has_zero_alias_across_16gib_stride_and_skips_unwatched_open() {
+    // Use high synthetic block indices in distinct 4 GiB / 16 GiB VA chunks
+    // (never colliding with real process allocations).
+    let b_a = (0x200usize << 16) + 7; // chunk 512
+    let b_b = b_a + (1 << 18); // +16 GiB stride (chunk 516)
+    let b_unwatched = (0x208usize << 16) + 11; // chunk 520 (never watched)
+
+    cold_ww_reset_streak_and_cooldown(b_a);
+    cold_ww_reset_streak_and_cooldown(b_b);
+    cold_ww_set_streak_for_test(b_a, 77);
+    assert_eq!(
+        COLD_WW_META
+            .slot_existing(b_a)
+            .map(|s| (s.load(std::sync::atomic::Ordering::Acquire) >> COLD_COOLDOWN_STREAK_SHIFT) as u8),
+        Some(77)
+    );
+    // Stamping cooldown at +16 GiB stride must NEVER clobber `b_a`'s streak or cooldown.
+    cold_ww_stamp_explicit_cooldown(b_b, 100);
+    assert!(cold_ww_in_cooldown(b_b, 100));
+    assert!(!cold_ww_in_cooldown(b_a, 100));
+    assert_eq!(
+        COLD_WW_META
+            .slot_existing(b_a)
+            .map(|s| (s.load(std::sync::atomic::Ordering::Acquire) >> COLD_COOLDOWN_STREAK_SHIFT) as u8),
+        Some(77)
+    );
+
+    // Calling `open_cold_ww_range` on an unwatched, unprotected range (like a
+    // `MEM_MAPPED` view heap) must fast-skip with ZERO piece allocation.
+    assert!(!WATCHED_BLOCKS.has_acquire(b_unwatched));
+    assert!(!COLD_WW_PROTECTED.has_acquire(b_unwatched));
+    open_cold_ww_range(b_unwatched, b_unwatched + 16, true);
+    assert!(
+        COLD_WW_META.slot_existing(b_unwatched).is_none(),
+        "unwatched open_cold_ww_range must not allocate a ColdWwPiece"
+    );
+
+    cold_ww_reset_streak_and_cooldown(b_a);
+    cold_ww_reset_streak_and_cooldown(b_b);
+}
+
+#[test]
+fn cold_ww_meta_cooldown_wrap_and_veh_no_alloc_slot_existing() {
+    // 1. Wrap-safe 23-bit `until_frame` arithmetic across `COLD_COOLDOWN_FRAME_MASK`.
+    let near_wrap = COLD_COOLDOWN_FRAME_MASK - 10;
+    let until = cold_ww_until_for(near_wrap, COLD_COOLDOWN_EXPLICIT);
+    assert_ne!(until, 0);
+    assert!(cold_ww_until_active(until, near_wrap));
+    assert!(cold_ww_until_active(until, COLD_COOLDOWN_FRAME_MASK));
+    assert!(cold_ww_until_active(until, 0));
+    assert!(cold_ww_until_active(until, until - 1));
+    assert!(!cold_ww_until_active(until, until));
+    assert!(!cold_ww_until_active(until, until + 1));
+    // Exact wrap to 0 maps to 1 (0 is reserved for "no cooldown").
+    assert_eq!(cold_ww_until_for(COLD_COOLDOWN_FRAME_MASK - 9, 10), 1);
+    assert!(!cold_ww_until_active(0, 0));
+
+    // 2. VEH path (`cold_ww_stamp_cooldown_veh`) uses `slot_existing` and NEVER allocates.
+    let b_fresh = (0x210usize << 16) + 3; // chunk 528 (never allocated)
+    assert!(COLD_WW_META.slot_existing(b_fresh).is_none());
+    cold_ww_stamp_cooldown_veh(b_fresh, 500);
+    assert!(
+        COLD_WW_META.slot_existing(b_fresh).is_none(),
+        "VEH cooldown stamp must stay strictly allocation-free"
+    );
+
+    // 3. When the piece already exists (as guaranteed for promoted blocks), VEH
+    //    escalates tier 0 -> 1 (180 frames) -> 2 (600 frames) and clears streak.
+    let b_alloc = (0x211usize << 16) + 5; // chunk 529
+    cold_ww_set_streak_for_test(b_alloc, COLD_STREAK);
+    cold_ww_stamp_cooldown_veh(b_alloc, near_wrap);
+    let p1 = COLD_WW_META
+        .slot_existing(b_alloc)
+        .unwrap()
+        .load(std::sync::atomic::Ordering::Acquire);
+    assert_eq!((p1 >> COLD_COOLDOWN_STREAK_SHIFT) as u8, 0);
+    assert_eq!((p1 >> COLD_COOLDOWN_TIER_SHIFT) & COLD_COOLDOWN_TIER_MASK, 1);
+    assert!(cold_ww_in_cooldown(b_alloc, near_wrap));
+    assert!(cold_ww_in_cooldown(b_alloc, 0));
+    cold_ww_stamp_cooldown_veh(b_alloc, near_wrap);
+    let p2 = COLD_WW_META
+        .slot_existing(b_alloc)
+        .unwrap()
+        .load(std::sync::atomic::Ordering::Acquire);
+    assert_eq!((p2 >> COLD_COOLDOWN_TIER_SHIFT) & COLD_COOLDOWN_TIER_MASK, 2);
+    cold_ww_reset_streak_and_cooldown(b_alloc);
+}
+
+#[test]
+fn vp_permit_respects_limit_and_serializes_concurrent_callers() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // limit=0: unlimited no-op.
+    assert!(matches!(acquire_vp_permit_with(0), VpPermit::None));
+
+    // limit=1 and limit=2: verify max simultaneous active callers never exceeds `limit`.
+    for limit in [1usize, 2] {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let active = active.clone();
+            let max_seen = max_seen.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..40 {
+                    let _permit = acquire_vp_permit_with(limit);
+                    let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_seen.fetch_max(now, Ordering::AcqRel);
+                    std::thread::yield_now();
+                    active.fetch_sub(1, Ordering::AcqRel);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(
+            max_seen.load(Ordering::Acquire) <= limit,
+            "limit={limit}: observed {} simultaneous holders",
+            max_seen.load(Ordering::Acquire)
+        );
+    }
+}
+
+#[test]
+fn small_cold_bridge_merges_le_4_blocks_and_preserves_large_deserts() {
+    let regions = [(100usize, 1000usize)];
+    // Pieces separated by a 4-block cold gap (101..105) and then a 5-block cold desert (106..111).
+    let pieces = [(100, 101), (105, 106), (111, 112)];
+    let is_cold = |lo: usize, hi: usize| (lo == 101 && hi == 105) || (lo == 106 && hi == 111);
+
+    // With `small_cold_bridge = 4` inside confirmed region: 4-block cold gap merges, 5-block desert breaks!
+    let mut out = Vec::new();
+    build_ask_runs(&pieces, &regions, 16, Some(4), |_, _| false, is_cold, &mut out);
+    assert_eq!(out, vec![(0, 2, 100, 106), (2, 3, 111, 112)]);
+
+    // With `small_cold_bridge = 0`: both cold gaps break.
+    out.clear();
+    build_ask_runs(&pieces, &regions, 16, Some(0), |_, _| false, is_cold, &mut out);
+    assert_eq!(out, vec![(0, 1, 100, 101), (1, 2, 105, 106), (2, 3, 111, 112)]);
+
+    // Outside any confirmed region (`regions = []`): small cold gap MUST NOT bridge.
+    out.clear();
+    build_ask_runs(&pieces, &[], 16, Some(4), |_, _| false, is_cold, &mut out);
+    assert_eq!(out, vec![(0, 1, 100, 101), (1, 2, 105, 106), (2, 3, 111, 112)]);
+
+    // Protected/view block in the 4-block gap MUST NEVER be bridged.
+    out.clear();
+    build_ask_runs(&pieces, &regions, 16, Some(4), |lo, hi| lo < 103 && hi > 102, is_cold, &mut out);
+    assert_eq!(out, vec![(0, 1, 100, 101), (1, 2, 105, 106), (2, 3, 111, 112)]);
+}
+
+#[test]
+fn w12_vp_permit_dekker_zero_lost_wakeups_under_contention() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // High-contention Dekker stress: 8 threads x 80 acquires on limit=2 must
+    // complete cleanly with zero lost wakeups and zero waiter leak.
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let active = active.clone();
+        let max_seen = max_seen.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..80 {
+                let _p = acquire_vp_permit_with(2);
+                let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                max_seen.fetch_max(cur, Ordering::AcqRel);
+                // Hold briefly to force both spin and Condvar waiter paths.
+                std::thread::yield_now();
+                active.fetch_sub(1, Ordering::AcqRel);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(max_seen.load(Ordering::Acquire) <= 2);
+    assert_eq!(VP_SEM_ACTIVE.load(Ordering::SeqCst), 0);
+    assert_eq!(VP_SEM_WAITERS.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn w15_written_beside_word_and_guards_all_match_per_block_semantics() {
+    // Use high synthetic blocks in a dedicated word far from real process VAs.
+    let word = 0x220usize << 10; // chunk 544, word 0
+    let b0 = word * 64 + 3;
+    let b1 = word * 64 + 17;
+    let b2 = word * 64 + 62;
+    let mask = (1u64 << 3) | (1u64 << 17) | (1u64 << 62);
+
+    // 1. `guards_all` fast-path (`PROTECTED.all`) + fallback (`PENDING_PROTECT`).
+    PROTECTED.clear_all(b0, b0 + 4);
+    PENDING_PROTECT.clear_all(b0, b0 + 4);
+    assert!(!guards_all(b0, b0 + 4));
+    PROTECTED.set_range(b0, b0 + 4);
+    assert!(guards_all(b0, b0 + 4));
+    PROTECTED.clear(b0 + 2);
+    assert!(!guards_all(b0, b0 + 4));
+    PENDING_PROTECT.set(b0 + 2);
+    assert!(guards_all(b0, b0 + 4));
+    PROTECTED.clear_all(b0, b0 + 4);
+    PENDING_PROTECT.clear_all(b0, b0 + 4);
+
+    // 2. `written_beside_word` sets `BESIDE`, clears `PUBLISHED`, and bumps `SHARD_EPOCH`.
+    BESIDE.clear_word_mask(word, mask);
+    PUBLISHED.set_range(b0, b0 + 1);
+    PUBLISHED.set_range(b1, b1 + 1);
+    PUBLISHED.set_range(b2, b2 + 1);
+    let shard = word & (GUARD_SHARDS - 1);
+    let epoch_before = SHARD_EPOCH[shard].0.load(std::sync::atomic::Ordering::Acquire);
+
+    written_beside_word(word, mask);
+
+    assert!(BESIDE.has(b0) && BESIDE.has(b1) && BESIDE.has(b2));
+    assert!(!PUBLISHED.0.any(b0, b0 + 1));
+    assert!(!PUBLISHED.0.any(b1, b1 + 1));
+    assert!(!PUBLISHED.0.any(b2, b2 + 1));
+    assert!(
+        SHARD_EPOCH[shard].0.load(std::sync::atomic::Ordering::Acquire) > epoch_before,
+        "written_beside_word must bump SHARD_EPOCH"
+    );
+    BESIDE.clear_word_mask(word, mask);
 }

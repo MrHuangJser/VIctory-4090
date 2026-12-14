@@ -557,3 +557,12 @@ fn contiguous_descriptor_copies_replay_pending_and_update_live_slots() {
     }
     release(h);
 }
+
+#[test]
+fn w14_hooked_sync_uses_in_place_avx2() {
+    assert!(use_in_place_sync(true, 32, true, false));
+    assert!(use_in_place_sync(true, 32, true, true));
+    assert!(!use_in_place_sync(false, 32, true, true));
+    assert!(!use_in_place_sync(true, 16, true, true));
+    assert!(!use_in_place_sync(true, 32, false, true));
+}

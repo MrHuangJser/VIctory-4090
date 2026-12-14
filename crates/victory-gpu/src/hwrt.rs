@@ -413,6 +413,9 @@ static STATS: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
 /// Per-window (5 s) microsecond accumulators for `hwrt perf` summaries:
 /// 0: blas_prep_us, 1: q24_us, 2: mib_us, 3: vq_us, 4: table_us, 5: tlas_us.
 static PERF_US: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// 6-bucket BLAS refit-fallback reason counters logged in `hwrt: built native DXR TLAS`:
+/// 0: no_src, 1: not_submitted, 2: no_allow_update, 3: flags, 4: geom, 5: lease_or_alloc.
+static REFIT_FB_REASONS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static PERF_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_REMAP_MISSED: AtomicU64 = AtomicU64::new(0);
 
@@ -2728,69 +2731,99 @@ impl HwRtManager {
                 }
                 let plan = {
                     let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-                    if let Some(src_entry) = map.get(&pb.source_va)
-                        && src_entry.kind == AsKind::Blas
-                        && (src_entry.submitted.load(Ordering::Acquire)
-                            || built_in_batch.contains(&pb.source_va))
-                        && src_entry.allow_update
-                        && src_entry.update_scratch > 0
-                        && (cur_base_flags & !ALLOW_COMPACT)
-                            == (src_entry.base_flags & !ALLOW_COMPACT)
-                        && geom_keys_match(&src_entry.geom_keys, &host_geoms)
-                    {
-                        let uf = src_entry.base_flags | PERFORM_UPDATE;
-                        let us = src_entry.update_scratch;
-                        // If this dynamic BLAS lives in a sparse draining `UPDATE_ARENA`
-                        // chunk, force an out-of-place DXR 1.1 refit into a fuller
-                        // non-draining chunk at zero extra GPU cost.
-                        let src_draining = src_entry.arena_kind == ArenaKind::Update
-                            && src_entry
-                                .arena_slot
-                                .is_some_and(|(c, _)| c == UPDATE_DRAIN_CHUNK.load(Ordering::Relaxed));
-                        if pb.dest_va == pb.source_va
-                            && !src_draining
-                            && let Some(lease) = AsLease::try_acquire_exclusive(src_entry)
-                        {
-                            RefitPlan::Ready(src_entry.clone(), lease, uf, us)
-                        } else if let Some(dst_entry) = map.get(&pb.dest_va)
-                            && dst_entry.kind == AsKind::Blas
-                            && dst_entry.gpu_va != src_entry.gpu_va
-                            && dst_entry.size >= src_entry.size
-                            && dst_entry.allow_update == src_entry.allow_update
-                            && dst_entry.base_flags == src_entry.base_flags
-                            && dst_entry.update_scratch == src_entry.update_scratch
-                            && dst_entry.geom_keys == src_entry.geom_keys
-                            && let Some(lease) = AsLease::try_acquire_exclusive(dst_entry)
-                        {
-                            RefitPlan::Ready(src_entry.clone(), lease, uf, us)
-                        } else {
-                            RefitPlan::AllocDest(src_entry.clone())
+                    match map.get(&pb.source_va) {
+                        None => {
+                            REFIT_FB_REASONS[0].fetch_add(1, Ordering::Relaxed);
+                            RefitPlan::None
                         }
-                    } else {
-                        RefitPlan::None
+                        Some(src_entry) if src_entry.kind != AsKind::Blas => {
+                            REFIT_FB_REASONS[0].fetch_add(1, Ordering::Relaxed);
+                            RefitPlan::None
+                        }
+                        Some(src_entry)
+                            if !(src_entry.submitted.load(Ordering::Acquire)
+                                || built_in_batch.contains(&pb.source_va)) =>
+                        {
+                            REFIT_FB_REASONS[1].fetch_add(1, Ordering::Relaxed);
+                            RefitPlan::None
+                        }
+                        Some(src_entry) if !src_entry.allow_update || src_entry.update_scratch == 0 => {
+                            REFIT_FB_REASONS[2].fetch_add(1, Ordering::Relaxed);
+                            RefitPlan::None
+                        }
+                        Some(src_entry)
+                            if (cur_base_flags & !ALLOW_COMPACT)
+                                != (src_entry.base_flags & !ALLOW_COMPACT) =>
+                        {
+                            REFIT_FB_REASONS[3].fetch_add(1, Ordering::Relaxed);
+                            RefitPlan::None
+                        }
+                        Some(src_entry) if !geom_keys_match(&src_entry.geom_keys, &host_geoms) => {
+                            REFIT_FB_REASONS[4].fetch_add(1, Ordering::Relaxed);
+                            RefitPlan::None
+                        }
+                        Some(src_entry) => {
+                            let uf = src_entry.base_flags | PERFORM_UPDATE;
+                            let us = src_entry.update_scratch;
+                            // If this dynamic BLAS lives in a sparse draining `UPDATE_ARENA`
+                            // chunk, force an out-of-place DXR 1.1 refit into a fuller
+                            // non-draining chunk at zero extra GPU cost.
+                            let src_draining = src_entry.arena_kind == ArenaKind::Update
+                                && src_entry
+                                    .arena_slot
+                                    .is_some_and(|(c, _)| c == UPDATE_DRAIN_CHUNK.load(Ordering::Relaxed));
+                            if pb.dest_va == pb.source_va
+                                && !src_draining
+                                && let Some(lease) = AsLease::try_acquire_exclusive(src_entry)
+                            {
+                                RefitPlan::Ready(src_entry.clone(), lease, uf, us)
+                            } else if let Some(dst_entry) = map.get(&pb.dest_va)
+                                && dst_entry.kind == AsKind::Blas
+                                && dst_entry.gpu_va != src_entry.gpu_va
+                                && dst_entry.size >= src_entry.size
+                                && dst_entry.allow_update == src_entry.allow_update
+                                && dst_entry.base_flags == src_entry.base_flags
+                                && dst_entry.update_scratch == src_entry.update_scratch
+                                && dst_entry.geom_keys == src_entry.geom_keys
+                                && let Some(lease) = AsLease::try_acquire_exclusive(dst_entry)
+                            {
+                                RefitPlan::Ready(src_entry.clone(), lease, uf, us)
+                            } else {
+                                RefitPlan::AllocDest(src_entry.clone())
+                            }
+                        }
                     }
                 };
                 match plan {
                     RefitPlan::Ready(src_as, dest_as, uf, us) => Some((src_as, dest_as, uf, us)),
-                    RefitPlan::AllocDest(src_as) => self
-                        .alloc_or_reuse_blas(
-                            pb.dest_va,
-                            src_as.size,
-                            src_as.allow_update,
-                            src_as.base_flags,
-                            src_as.update_scratch,
-                            src_as.geom_keys.clone(),
-                            src_as.num_descs,
-                            true,
-                        )
-                        .map(|dest_as| {
-                            let uf = src_as.base_flags | PERFORM_UPDATE;
-                            let us = src_as.update_scratch;
-                            (src_as, dest_as, uf, us)
-                        }),
+                    RefitPlan::AllocDest(src_as) => {
+                        let allocated = self
+                            .alloc_or_reuse_blas(
+                                pb.dest_va,
+                                src_as.size,
+                                src_as.allow_update,
+                                src_as.base_flags,
+                                src_as.update_scratch,
+                                src_as.geom_keys.clone(),
+                                src_as.num_descs,
+                                true,
+                            )
+                            .map(|dest_as| {
+                                let uf = src_as.base_flags | PERFORM_UPDATE;
+                                let us = src_as.update_scratch;
+                                (src_as, dest_as, uf, us)
+                            });
+                        if allocated.is_none() {
+                            REFIT_FB_REASONS[5].fetch_add(1, Ordering::Relaxed);
+                        }
+                        allocated
+                    }
                     RefitPlan::None => None,
                 }
             } else {
+                if pb.was_update_req && refit_on && pb.source_va == 0 {
+                    REFIT_FB_REASONS[0].fetch_add(1, Ordering::Relaxed);
+                }
                 None
             };
 
@@ -4217,11 +4250,16 @@ impl HwRtManager {
                 let (u_ch, u_free, _) = BlasArena::stats(&UPDATE_ARENA);
                 let (c_ch, c_free, _) = BlasArena::stats(&COMPACT_ARENA);
                 let arena_free_mb = (s_free + u_free + c_free) >> 20;
+                let fb_why: [u64; 6] = std::array::from_fn(|i| REFIT_FB_REASONS[i].load(Ordering::Relaxed));
                 tracing::info!(
                     tlas_builds = tlas_n,
                     blas_builds = STATS[0].load(Ordering::Relaxed),
                     blas_refits = STATS[1].load(Ordering::Relaxed),
                     blas_update_fb = STATS[10].load(Ordering::Relaxed),
+                    blas_fb_why = format_args!(
+                        "no_src={}/not_sub={}/no_upd={}/flags={}/geom={}/alloc={}",
+                        fb_why[0], fb_why[1], fb_why[2], fb_why[3], fb_why[4], fb_why[5]
+                    ),
                     blas_waves = STATS[11].load(Ordering::Relaxed),
                     blas_prep_ms = STATS[12].load(Ordering::Relaxed) / 1000,
                     tlas_prep_ms = STATS[13].load(Ordering::Relaxed) / 1000,

@@ -205,7 +205,7 @@ impl Plan {
 }
 
 struct Recorded {
-    prelude: Prelude,
+    prelude: Option<Prelude>,
     _kept: Vec<Arc<Shadow>>,
     uploads: Vec<PooledUpload>,
 }
@@ -248,6 +248,13 @@ fn max_submission_upload_bytes() -> usize {
             .clamp(16, 128);
         mb << 20
     })
+}
+
+/// Returns the 32-byte-aligned total staging bytes needed for `runs` so every
+/// `PreUpload` slice starts on a 32-byte boundary for AVX2 `vmovntdq` WC stores.
+#[inline]
+fn aligned_upload_runs_bytes(runs: &[(usize, usize)]) -> usize {
+    runs.iter().fold(0usize, |acc, &(a, b)| acc.saturating_add(((b - a) + 31) & !31))
 }
 
 /// Partitions `sizes` into contiguous `(start, end, batch_bytes)` ranges where
@@ -710,201 +717,227 @@ fn cut_for_intra_raw_defs(defs: &[&Deferred], splice: bool) -> Option<usize> {
     cut_for_intra_raw_items(defs, splice)
 }
 
+fn collect_all_written_ranges<T: DeferredItem>(items: &[T]) -> Vec<(usize, usize, usize)> {
+    let mut all_written_ranges: Vec<(usize, usize, usize)> = Vec::new();
+    for item in items {
+        item.with_deferred(|def| {
+            if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
+                for &(w_ptr, lo, hi) in &summary.gpu_write_ranges {
+                    if w_ptr != 0 && lo < hi {
+                        all_written_ranges.push((w_ptr, lo, hi));
+                    }
+                }
+            } else {
+                for step in &def.copies {
+                    if let Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) = step
+                        && *len > 0
+                    {
+                        let (s_start, s_len) = shadow.span();
+                        let lo = (*at).max(s_start as usize);
+                        let hi = at.saturating_add(*len).min((s_start + s_len) as usize);
+                        if lo < hi {
+                            all_written_ranges.push((Arc::as_ptr(shadow) as usize, lo, hi));
+                        }
+                    }
+                }
+            }
+        });
+    }
+    all_written_ranges
+}
+
 fn cut_for_intra_raw_items<T: DeferredItem>(items: &[T], splice: bool) -> Option<usize> {
     if items.len() < 2 {
         return None;
     }
-    // When splicing is on, collect every GPU-written `(ptr, lo, hi)` range
-    // across `items` (locking one list at a time) so we preserve the exact
-    // fallback cut whenever a reader's 64 KiB piece is also written in the
-    // same submission, without falsely cutting disjoint offsets of a shared
-    // 64–174 MiB buffer heap.
-    let mut all_written_ranges: Vec<(usize, usize, usize)> = Vec::new();
-    if splice {
-        for item in items {
-            item.with_deferred(|def| {
-                if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
-                    for &(w_ptr, lo, hi) in &summary.gpu_write_ranges {
-                        if w_ptr != 0 && lo < hi {
-                            all_written_ranges.push((w_ptr, lo, hi));
-                        }
-                    }
-                } else {
-                    for step in &def.copies {
-                        if let Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) = step
-                            && *len > 0
-                        {
-                            let (s_start, s_len) = shadow.span();
-                            let lo = (*at).max(s_start as usize);
-                            let hi = at.saturating_add(*len).min((s_start + s_len) as usize);
-                            if lo < hi {
-                                all_written_ranges.push((Arc::as_ptr(shadow) as usize, lo, hi));
-                            }
-                        }
-                    }
-                }
-            });
-        }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CutCheck {
+        Keep,
+        Cut,
+        NeedAllWritten,
     }
+    // W10-2: Build `all_written_ranges` lazily on the first `shadow_hit`
+    // (dropping `item`'s lock first via `CutCheck::NeedAllWritten` -> zero
+    // nested locks), eliminating Pass 1 (~150 list locks/f) on ~90% of submissions.
+    let mut all_written_ranges: Option<Vec<(usize, usize, usize)>> = None;
     let mut written: Vec<(usize, usize, usize)> = Vec::new();
     let mut min_w = usize::MAX;
     let mut max_w = 0usize;
     let mut spliced_any = false;
     for (idx, item) in items.iter().enumerate() {
-        let cut_here = item.with_deferred(|def| {
-            if idx > 0 && !written.is_empty() {
-                let must_cut_span = |shadow: &Arc<Shadow>, from: usize, to: usize, spliced_any: &mut bool| -> bool {
-                    if to <= min_w || from >= max_w {
-                        return false;
-                    }
-                    let (r_start, r_len) = shadow.span();
-                    let lo = from.max(r_start as usize);
-                    let hi = to.min((r_start + r_len) as usize);
-                    if lo >= hi {
-                        return false;
-                    }
-                    let r_ptr = Arc::as_ptr(shadow) as usize;
-                    let mut shadow_hit = false;
-                    for &(w_ptr, a, b) in &written {
-                        if a < hi && b > lo {
-                            if w_ptr == 0 {
-                                return true;
-                            }
-                            if w_ptr != r_ptr {
-                                shadow_hit = true;
+        loop {
+            let status = item.with_deferred(|def| -> CutCheck {
+                if idx > 0 && !written.is_empty() {
+                    let all_w_ref = all_written_ranges.as_deref();
+                    let must_cut_span = |shadow: &Arc<Shadow>, from: usize, to: usize, spliced_any: &mut bool| -> CutCheck {
+                        if to <= min_w || from >= max_w {
+                            return CutCheck::Keep;
+                        }
+                        let (r_start, r_len) = shadow.span();
+                        let lo = from.max(r_start as usize);
+                        let hi = to.min((r_start + r_len) as usize);
+                        if lo >= hi {
+                            return CutCheck::Keep;
+                        }
+                        let r_ptr = Arc::as_ptr(shadow) as usize;
+                        let mut shadow_hit = false;
+                        for &(w_ptr, a, b) in &written {
+                            if a < hi && b > lo {
+                                if w_ptr == 0 {
+                                    return CutCheck::Cut;
+                                }
+                                if w_ptr != r_ptr {
+                                    shadow_hit = true;
+                                }
                             }
                         }
-                    }
-                    if !shadow_hit {
-                        return false;
-                    }
-                    let (check_lo, check_hi) = if shadow.carded() {
-                        let start = r_start as usize;
-                        let rel_lo = lo.saturating_sub(start) / PIECE * PIECE;
-                        let rel_hi = hi.saturating_sub(start).next_multiple_of(PIECE);
-                        (start.saturating_add(rel_lo), start.saturating_add(rel_hi))
-                    } else {
-                        (lo, hi)
-                    };
-                    if !splice
-                        || shadow.in_place()
-                        || shadow.writes_pending_in(lo, hi)
-                        || all_written_ranges
+                        if !shadow_hit {
+                            return CutCheck::Keep;
+                        }
+                        if !splice || shadow.in_place() || shadow.writes_pending_in(lo, hi) {
+                            return CutCheck::Cut;
+                        }
+                        let Some(all_w) = all_w_ref else {
+                            return CutCheck::NeedAllWritten;
+                        };
+                        let (check_lo, check_hi) = if shadow.carded() {
+                            let start = r_start as usize;
+                            let rel_lo = lo.saturating_sub(start) / PIECE * PIECE;
+                            let rel_hi = hi.saturating_sub(start).next_multiple_of(PIECE);
+                            (start.saturating_add(rel_lo), start.saturating_add(rel_hi))
+                        } else {
+                            (lo, hi)
+                        };
+                        if all_w
                             .iter()
                             .any(|&(ptr, a, b)| ptr == r_ptr && a < check_hi && b > check_lo)
-                    {
-                        return true;
-                    }
-                    *spliced_any = true;
-                    false
-                };
-                let coming_hit = def.coming_bundle.as_ref().is_some_and(|(_, cb)| {
-                    cb.spans
-                        .iter()
-                        .any(|(shadow, from, to, _)| must_cut_span(shadow, *from, *to, &mut spliced_any))
-                });
-                let hit = coming_hit
-                    || if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
-                        let (sb_min, sb_max) = summary.span_bounds;
-                        sb_max > min_w
-                            && sb_min < max_w
-                            && summary
-                                .spans
-                                .iter()
-                                .any(|(shadow, from, to, ..)| must_cut_span(shadow, *from, *to, &mut spliced_any))
-                    } else {
-                        def.copies.iter().any(|step| match step {
-                            Step::Refresh(shadow, at, len) if *len > 0 => {
-                                must_cut_span(shadow, *at, at.saturating_add(*len), &mut spliced_any)
-                            }
-                            _ => false,
-                        })
+                        {
+                            return CutCheck::Cut;
+                        }
+                        *spliced_any = true;
+                        CutCheck::Keep
                     };
-                if hit {
-                    return true;
+                    if let Some((_, cb)) = &def.coming_bundle {
+                        for (shadow, from, to, _) in &cb.spans {
+                            let c = must_cut_span(shadow, *from, *to, &mut spliced_any);
+                            if c != CutCheck::Keep {
+                                return c;
+                            }
+                        }
+                    }
+                    if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
+                        let (sb_min, sb_max) = summary.span_bounds;
+                        if sb_max > min_w && sb_min < max_w {
+                            for (shadow, from, to, ..) in &summary.spans {
+                                let c = must_cut_span(shadow, *from, *to, &mut spliced_any);
+                                if c != CutCheck::Keep {
+                                    return c;
+                                }
+                            }
+                        }
+                    } else {
+                        for step in &def.copies {
+                            if let Step::Refresh(shadow, at, len) = step
+                                && *len > 0
+                            {
+                                let c = must_cut_span(shadow, *at, at.saturating_add(*len), &mut spliced_any);
+                                if c != CutCheck::Keep {
+                                    return c;
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            // Record this list's writes for subsequent lists, coalescing
-            // overlapping ranges of the same writer to keep `written` compact.
-            let mut push_w = |w_ptr: usize, lo: usize, hi: usize| {
-                if lo >= hi {
-                    return;
-                }
-                min_w = min_w.min(lo);
-                max_w = max_w.max(hi);
-                for entry in &mut written {
-                    if entry.0 == w_ptr && entry.1 <= hi && lo <= entry.2 {
-                        entry.1 = entry.1.min(lo);
-                        entry.2 = entry.2.max(hi);
+                // Record this list's writes for subsequent lists, coalescing
+                // overlapping ranges of the same writer to keep `written` compact.
+                let mut push_w = |w_ptr: usize, lo: usize, hi: usize| {
+                    if lo >= hi {
                         return;
                     }
-                }
-                written.push((w_ptr, lo, hi));
-            };
-            for &(at, _, bytes) in &def.writes {
-                if bytes > 0 {
-                    push_w(0, at, at.saturating_add(bytes));
-                }
-            }
-            for &(_, at, [row, rows, pitch]) in &def.backs {
-                let len = rows.saturating_sub(1) * pitch + row;
-                if len > 0 {
-                    push_w(0, at, at.saturating_add(len));
-                }
-            }
-            for tb in &def.texture_backs {
-                let (lo, hi) = tb.range();
-                push_w(0, lo, hi);
-            }
-            if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
-                if splice && !summary.gpu_write_ranges.is_empty() {
-                    // Check `shadow.in_place()` so an `in_place` writer forces
-                    // `w_ptr == 0` -> fallback cut (matching `plan_mid_cross`).
-                    for step in &def.copies {
-                        if let Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) = step
-                            && *len > 0
-                        {
-                            let (s_start, s_len) = shadow.span();
-                            let lo = (*at).max(s_start as usize);
-                            let hi = at.saturating_add(*len).min((s_start + s_len) as usize);
-                            let w_ptr = if shadow.in_place() { 0 } else { Arc::as_ptr(shadow) as usize };
-                            push_w(w_ptr, lo, hi);
+                    min_w = min_w.min(lo);
+                    max_w = max_w.max(hi);
+                    for entry in &mut written {
+                        if entry.0 == w_ptr && entry.1 <= hi && lo <= entry.2 {
+                            entry.1 = entry.1.min(lo);
+                            entry.2 = entry.2.max(hi);
+                            return;
                         }
                     }
-                } else {
-                    for &(w_ptr, lo, hi) in &summary.gpu_write_ranges {
-                        push_w(w_ptr, lo, hi);
+                    written.push((w_ptr, lo, hi));
+                };
+                for &(at, _, bytes) in &def.writes {
+                    if bytes > 0 {
+                        push_w(0, at, at.saturating_add(bytes));
                     }
                 }
-                for &(lo, hi) in &summary.placed_write_ranges {
+                for &(_, at, [row, rows, pitch]) in &def.backs {
+                    let len = rows.saturating_sub(1) * pitch + row;
+                    if len > 0 {
+                        push_w(0, at, at.saturating_add(len));
+                    }
+                }
+                for tb in &def.texture_backs {
+                    let (lo, hi) = tb.range();
                     push_w(0, lo, hi);
                 }
-            } else {
-                for step in &def.copies {
-                    match step {
-                        Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) if *len > 0 => {
-                            let (s_start, s_len) = shadow.span();
-                            let lo = (*at).max(s_start as usize);
-                            let hi = at.saturating_add(*len).min((s_start + s_len) as usize);
-                            let w_ptr = if splice && shadow.in_place() {
-                                0
-                            } else {
-                                Arc::as_ptr(shadow) as usize
-                            };
+                if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
+                    if splice && !summary.gpu_write_ranges.is_empty() {
+                        // Check `shadow.in_place()` so an `in_place` writer forces
+                        // `w_ptr == 0` -> fallback cut (matching `plan_mid_cross`),
+                        // iterating only `summary.non_refresh` (~99% fewer steps).
+                        for &si in &summary.non_refresh {
+                            if let Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) =
+                                &def.copies[si as usize]
+                                && *len > 0
+                            {
+                                let (s_start, s_len) = shadow.span();
+                                let lo = (*at).max(s_start as usize);
+                                let hi = at.saturating_add(*len).min((s_start + s_len) as usize);
+                                let w_ptr = if shadow.in_place() { 0 } else { Arc::as_ptr(shadow) as usize };
+                                push_w(w_ptr, lo, hi);
+                            }
+                        }
+                    } else {
+                        for &(w_ptr, lo, hi) in &summary.gpu_write_ranges {
                             push_w(w_ptr, lo, hi);
                         }
-                        Step::Placed(p) if p.len > 0 => {
-                            push_w(0, p.dst, p.dst.saturating_add(p.len));
+                    }
+                    for &(lo, hi) in &summary.placed_write_ranges {
+                        push_w(0, lo, hi);
+                    }
+                } else {
+                    for step in &def.copies {
+                        match step {
+                            Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) if *len > 0 => {
+                                let (s_start, s_len) = shadow.span();
+                                let lo = (*at).max(s_start as usize);
+                                let hi = at.saturating_add(*len).min((s_start + s_len) as usize);
+                                let w_ptr = if splice && shadow.in_place() {
+                                    0
+                                } else {
+                                    Arc::as_ptr(shadow) as usize
+                                };
+                                push_w(w_ptr, lo, hi);
+                            }
+                            Step::Placed(p) if p.len > 0 => {
+                                push_w(0, p.dst, p.dst.saturating_add(p.len));
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
+                CutCheck::Keep
+            });
+            match status {
+                CutCheck::Keep => break,
+                CutCheck::Cut => {
+                    STATS[11].fetch_add(1, Ordering::Relaxed);
+                    return Some(idx);
+                }
+                CutCheck::NeedAllWritten => {
+                    all_written_ranges = Some(collect_all_written_ranges(items));
+                }
             }
-            false
-        });
-        if cut_here {
-            STATS[11].fetch_add(1, Ordering::Relaxed);
-            return Some(idx);
         }
     }
     if spliced_any {
@@ -1073,8 +1106,10 @@ fn plan_mid_cross_items<T: DeferredItem>(items: &[T]) -> Vec<(usize, Vec<CrossOp
             };
             if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
                 if !summary.gpu_write_ranges.is_empty() {
-                    for step in &def.copies {
-                        if let Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) = step {
+                    for &si in &summary.non_refresh {
+                        if let Step::GpuWrite(shadow, at, len) | Step::GpuWriteResident(shadow, at, len) =
+                            &def.copies[si as usize]
+                        {
                             record_write(shadow, *at, *len);
                         }
                     }
@@ -1599,6 +1634,240 @@ fn resolve_reader_overlaps<T: Clone>(
         .collect()
 }
 
+/// `W6-4`: 5-bucket `other_waits` source breakdown logged in `cross::log`:
+/// `[0: landing_other, 1: back_copy, 2: texback, 3: own_copy, 4: late_write]`.
+static OTHER_WAIT_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Exact incremental per-key summary over active in-flight `noncarded_reads`
+/// (`W9-2a`, TLS on `victory-submit`). Eliminates the `15×` redundant
+/// `flights × reads` scan and all `batch.spans_at` HashMap probes while
+/// preserving bit-exact `(max_fence, union_lo, union_hi, any_gpu_written)`.
+#[derive(Clone, Copy, Debug)]
+struct ActiveNcEntry {
+    max_fence: u64,
+    gpu_written_fence: Option<u64>,
+    lo: usize,
+    hi: usize,
+    /// Earliest contributing flight fence whose `lo`/`hi` extends beyond the
+    /// newest flight's span; when `min_live > stale_at`, the entry recomputes
+    /// its exact span for this single key across active `flights`.
+    stale_at: Option<u64>,
+}
+
+#[derive(Default)]
+struct ActiveNcIndex {
+    host_id: usize,
+    fences: Vec<u64>,
+    entries: std::collections::HashMap<
+        usize,
+        ActiveNcEntry,
+        std::hash::BuildHasherDefault<super::AddressHash>,
+    >,
+    calls: u32,
+}
+
+impl ActiveNcIndex {
+    #[inline]
+    fn fold_entry(
+        cur: Option<ActiveNcEntry>,
+        fence: u64,
+        lo: usize,
+        hi: usize,
+        gpu_written: bool,
+        min_live: u64,
+    ) -> ActiveNcEntry {
+        match cur {
+            None => ActiveNcEntry {
+                max_fence: fence,
+                gpu_written_fence: gpu_written.then_some(fence),
+                lo,
+                hi,
+                stale_at: None,
+            },
+            Some(e) if e.max_fence < min_live => ActiveNcEntry {
+                max_fence: fence,
+                gpu_written_fence: gpu_written.then_some(fence),
+                lo,
+                hi,
+                stale_at: None,
+            },
+            Some(mut e) if fence == e.max_fence => {
+                e.lo = e.lo.min(lo);
+                e.hi = e.hi.max(hi);
+                if gpu_written {
+                    e.gpu_written_fence = Some(e.gpu_written_fence.map_or(fence, |f| f.max(fence)));
+                }
+                e
+            }
+            Some(mut e) if fence > e.max_fence => {
+                if lo <= e.lo && hi >= e.hi {
+                    e.lo = lo;
+                    e.hi = hi;
+                    e.stale_at = None;
+                } else {
+                    e.stale_at = Some(e.stale_at.map_or(e.max_fence, |s| s.min(e.max_fence)));
+                    e.lo = e.lo.min(lo);
+                    e.hi = e.hi.max(hi);
+                }
+                e.max_fence = fence;
+                if gpu_written {
+                    e.gpu_written_fence = Some(fence);
+                }
+                e
+            }
+            Some(mut e) => {
+                // Non-monotonic fence (only possible during full rebuild on test inputs).
+                e.stale_at = Some(e.stale_at.map_or(fence, |s| s.min(fence)));
+                e.lo = e.lo.min(lo);
+                e.hi = e.hi.max(hi);
+                if gpu_written {
+                    e.gpu_written_fence = Some(e.gpu_written_fence.map_or(fence, |f| f.max(fence)));
+                }
+                e
+            }
+        }
+    }
+
+    #[inline]
+    fn ingest_one(
+        &mut self,
+        fence: u64,
+        key: usize,
+        lo: usize,
+        hi: usize,
+        gpu_written: bool,
+        min_live: u64,
+    ) {
+        match self.entries.entry(key) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(Self::fold_entry(None, fence, lo, hi, gpu_written, min_live));
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let next = Self::fold_entry(Some(*o.get()), fence, lo, hi, gpu_written, min_live);
+                o.insert(next);
+            }
+        }
+    }
+
+    fn sync_flights(
+        &mut self,
+        host_id: usize,
+        flights: &[(u64, Arc<Vec<(usize, usize, usize, bool)>>)],
+    ) -> Option<u64> {
+        if flights.is_empty() {
+            self.host_id = host_id;
+            self.fences.clear();
+            self.entries.clear();
+            return None;
+        }
+        let strictly_inc = flights.windows(2).all(|w| w[0].0 < w[1].0);
+        if !strictly_inc {
+            // Non-monotonic fences (never happens in production, possible in synthetic
+            // tests): invalidate cache and let `query_key` scan `flights` directly so
+            // trailing lower fences (e.g. `[(9, J), (8, K)]`) are never filtered out.
+            self.host_id = host_id;
+            self.fences.clear();
+            self.entries.clear();
+            return None;
+        }
+        let min_live = flights[0].0;
+        if host_id != 0 && self.host_id == host_id {
+            let drop_n = self.fences.partition_point(|&f| f < min_live);
+            let kept = self.fences.len() - drop_n;
+            if kept <= flights.len()
+                && self.fences[drop_n..]
+                    .iter()
+                    .zip(flights[..kept].iter())
+                    .all(|(&a, &(b, _))| a == b)
+            {
+                self.fences.drain(..drop_n);
+                for (fence, reads) in &flights[kept..] {
+                    self.fences.push(*fence);
+                    for &(key, lo, hi, gpu_written) in reads.iter() {
+                        self.ingest_one(*fence, key, lo, hi, gpu_written, min_live);
+                    }
+                }
+                self.calls = self.calls.wrapping_add(1);
+                if (self.calls & 63) == 0 || self.entries.len() > 2048 {
+                    self.entries.retain(|_, e| e.max_fence >= min_live);
+                }
+                return Some(min_live);
+            }
+        }
+        self.host_id = host_id;
+        self.fences.clear();
+        self.entries.clear();
+        for (fence, reads) in flights {
+            self.fences.push(*fence);
+            for &(key, lo, hi, gpu_written) in reads.iter() {
+                self.ingest_one(*fence, key, lo, hi, gpu_written, min_live);
+            }
+        }
+        Some(min_live)
+    }
+
+    #[inline]
+    fn query_key(
+        &mut self,
+        key: usize,
+        min_live: Option<u64>,
+        flights: &[(u64, Arc<Vec<(usize, usize, usize, bool)>>)],
+    ) -> Option<(u64, usize, usize, bool)> {
+        let Some(min_live) = min_live else {
+            let mut out: Option<(u64, usize, usize, bool)> = None;
+            for (fence, reads) in flights {
+                for &(rk, lo, hi, gw) in reads.iter() {
+                    if rk == key {
+                        out = Some(match out {
+                            None => (*fence, lo, hi, gw),
+                            Some((mf, mlo, mhi, mgw)) => (mf.max(*fence), mlo.min(lo), mhi.max(hi), mgw || gw),
+                        });
+                    }
+                }
+            }
+            return out;
+        };
+        let entry = self.entries.get_mut(&key)?;
+        if entry.max_fence < min_live {
+            return None;
+        }
+        if entry.stale_at.is_some_and(|s| s < min_live) {
+            let mut exact: Option<ActiveNcEntry> = None;
+            for (fence, reads) in flights {
+                for &(rk, lo, hi, gpu_written) in reads.iter() {
+                    if rk == key {
+                        exact = Some(Self::fold_entry(exact, *fence, lo, hi, gpu_written, min_live));
+                    }
+                }
+            }
+            if let Some(e) = exact {
+                *entry = e;
+            } else {
+                self.entries.remove(&key);
+                return None;
+            }
+        }
+        Some((
+            entry.max_fence,
+            entry.lo,
+            entry.hi,
+            entry.gpu_written_fence.is_some_and(|f| f >= min_live),
+        ))
+    }
+}
+
+thread_local! {
+    static ACTIVE_NC_TLS: std::cell::RefCell<ActiveNcIndex> =
+        std::cell::RefCell::new(ActiveNcIndex::default());
+}
+
+/// Pure overlap classifier for `W6-4`: returns the newest matching source tag
+/// (`0..5`) in chronological `sources` whose `[a, b)` overlaps `[lo, hi)`.
+#[inline]
+fn classify_other_wait_source(sources: &[(u8, usize, usize)], lo: usize, hi: usize) -> Option<usize> {
+    sources.iter().rev().find(|&&(_, a, b)| a < hi && b > lo).map(|&(tag, _, _)| tag as usize)
+}
+
 /// Computes the cross-shadow sync plan against all in-flight and currently
 /// landing flights in [`LINE`] for a submission's refreshed `batch` and `runs`.
 /// Drops the [`LINE`] lock immediately after snapshotting active writers so no
@@ -1661,6 +1930,7 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
         events.push((WriteEvent::Back(ptr, idx), lo, hi));
         has_back = true;
     });
+    let mut other_sources: Vec<(u8, usize, usize)> = Vec::new();
     {
         let line = super::line();
         // 1. Flights currently being landed by the relay worker (chronologically oldest).
@@ -1678,6 +1948,7 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
                 has_back = true;
             } else {
                 events.push((WriteEvent::Other, lo, hi));
+                other_sources.push((0, lo, hi));
             }
         }
         // 2. Flights still queued in `line.line`, front-to-back (zero nested locks).
@@ -1701,6 +1972,7 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
                         let hi = to.min(batch_max);
                         if lo < hi {
                             events.push((WriteEvent::Other, lo, hi));
+                            other_sources.push((1, lo, hi));
                         }
                     }
                     for &(from, to) in &flight.texture_back_ranges {
@@ -1708,6 +1980,7 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
                         let hi = to.min(batch_max);
                         if lo < hi {
                             events.push((WriteEvent::Other, lo, hi));
+                            other_sources.push((2, lo, hi));
                         }
                     }
                     if let Some(own) = &flight.own {
@@ -1716,6 +1989,7 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
                             let hi = to.min(batch_max);
                             if lo < hi {
                                 events.push((WriteEvent::Other, lo, hi));
+                                other_sources.push((3, lo, hi));
                             }
                         }
                     }
@@ -1725,6 +1999,7 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
                     let hi = at.saturating_add(*bytes).min(batch_max);
                     if lo < hi {
                         events.push((WriteEvent::Other, lo, hi));
+                        other_sources.push((4, lo, hi));
                     }
                 }
                 Late::Write(..) | Late::Signal(..) => {}
@@ -1773,6 +2048,9 @@ pub(super) fn plan(batch: &Batch, _runs: &[&HostList]) -> Plan {
         }
         for (writer_opt, lo, hi) in query_latest_writers(&latest[p..], reader_id, from, to) {
             let Some(&writer_idx) = writer_opt else {
+                if let Some(tag) = classify_other_wait_source(&other_sources, lo, hi) {
+                    OTHER_WAIT_WHY[tag].fetch_add(1, Ordering::Relaxed);
+                }
                 out.other_waits.push((lo, hi));
                 continue;
             };
@@ -2070,13 +2348,29 @@ pub(super) fn collect_noncarded_reads(
         // `stage_noncarded_conflicts` never CPU-refreshes a BAR buffer while a
         // prior flight's shader is still writing it (carded `WC_NO_BACK` is
         // filtered out by `add_extra`).
-        for list in runs {
-            for step in &list.deferred().copies {
-                if let Step::GpuWriteResident(shadow, at, len) = step
-                    && *len > 0
-                    && !shadow.carded()
-                {
-                    add_extra(shadow, *at, at.saturating_add(*len), true);
+        if !batch.gpu_write_ranges.is_empty() {
+            for list in runs {
+                let def = list.deferred();
+                if let Some(summary) = def.summary.as_ref().filter(|s| s.copies_len == def.copies.len()) {
+                    if !summary.gpu_write_ranges.is_empty() {
+                        for &si in &summary.non_refresh {
+                            if let Step::GpuWriteResident(shadow, at, len) = &def.copies[si as usize]
+                                && *len > 0
+                                && !shadow.carded()
+                            {
+                                add_extra(shadow, *at, at.saturating_add(*len), true);
+                            }
+                        }
+                    }
+                } else {
+                    for step in &def.copies {
+                        if let Step::GpuWriteResident(shadow, at, len) = step
+                            && *len > 0
+                            && !shadow.carded()
+                        {
+                            add_extra(shadow, *at, at.saturating_add(*len), true);
+                        }
+                    }
                 }
             }
         }
@@ -2118,174 +2412,38 @@ pub(super) fn collect_noncarded_reads(
 /// `cross_copy` uploads them in strict GPU queue order after `F1` finishes
 /// (zero CPU/GPU stall). Falls back to returning `Some(max_host_fence)` only if
 /// a conflict cannot be staged as a pre-upload.
-pub(super) fn stage_noncarded_conflicts(
-    host: &Host,
+struct StagedNoncarded {
+    idx: usize,
+    key: usize,
+    r_from: usize,
+    r_to: usize,
+    fence: u64,
+    dst: Arc<Shadow>,
+    dirty: crate::shadow::DirtyRuns,
+}
+
+/// Classifies `merged` non-carded conflicts serially with `nothing_new_raw`
+/// pre-filtering so clean submissions never wake `wide_each_scoped`, then runs
+/// confirmed-dirty `dirty_free_runs` probes in guarded-first LPT order
+/// (`0..n_guarded` at grain 1, `ww=1` in chunks of 8) and returns staged
+/// uploads sorted by `idx`.
+fn scan_noncarded_merged(
     batch: &mut Batch,
-    writers: &[(Arc<Shadow>, usize, usize)],
-    uploads: &mut Vec<PreUpload>,
-) -> Option<u64> {
-    if batch.spans.is_empty() && writers.is_empty() {
-        return None;
-    }
-    let prof = crate::watch::prof_refresh();
-    let t_scan = prof.then(std::time::Instant::now);
-    // SAFETY: plain D3D12 fence completion query.
-    let host_done = unsafe { host.fence.GetCompletedValue() };
-    let (landing_ranges, flights): (Vec<(usize, usize)>, Vec<(u64, Arc<Vec<(usize, usize, usize, bool)>>)>) = {
-        let line = super::line();
-        let landing_ranges: Vec<(usize, usize)> = line.landing.iter().map(|w| (w.from, w.to)).collect();
-        let flights = line
-            .line
-            .iter()
-            .filter_map(|item| match item {
-                Late::Run(flight) => {
-                    if flight.noncarded_reads.is_empty() || fence_reached(host_done, flight.fence) {
-                        return None;
-                    }
-                    Some((flight.fence, Arc::clone(&flight.noncarded_reads)))
-                }
-                _ => None,
-            })
-            .collect();
-        (landing_ranges, flights)
-    };
-    if flights.is_empty() {
-        if let Some(t) = t_scan {
-            super::SPLIT1_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        return None;
-    }
-    if batch.ahead_snap.is_empty() && crate::watch::is_kept() {
-        crate::watch::ahead_snapshot_into(&mut batch.ahead_snap);
-    }
-    // Align conflict checks to `watch::PAGE` (64 KiB) because guarded/whole-page
-    // refreshes copy full 64 KiB pages into `dst.data`.
+    landing_ranges: &[(usize, usize)],
+    merged: &[(usize, u64, usize, usize, bool)],
+    mut max_host: Option<u64>,
+    max_upload_bytes: usize,
+    prof: bool,
+    t_scan: Option<std::time::Instant>,
+) -> (Vec<StagedNoncarded>, Option<u64>) {
     const PAGE_MASK: usize = PIECE - 1;
-    let max_submission_upload_bytes = max_submission_upload_bytes();
-    let mut max_host: Option<u64> = None;
-
-    // 1. Merge all active flights' `noncarded_reads` once per `batch.spans`
-    // index (and check post-land `writers`), turning O(flights * reads) inner
-    // work into at most one check per unique non-carded shadow in `batch.spans`.
-    thread_local! {
-        static SPAN_SLOT_TLS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
-        static MERGED_TLS: std::cell::RefCell<Vec<(usize, u64, usize, usize, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let mut span_slot = SPAN_SLOT_TLS.with_borrow_mut(std::mem::take);
-    span_slot.clear();
-    span_slot.resize(batch.spans.len(), u32::MAX);
-    // `(span_idx, max_fence, union_lo, union_hi, any_gpu_written)`
-    let mut merged = MERGED_TLS.with_borrow_mut(std::mem::take);
-    merged.clear();
-    // Use the pre-built 4096-bit Bloom filter from `batch.copy_spans` (zero
-    // extra scan of `batch.spans`) to reject non-matching reads across 15+
-    // in-flight submissions in 2 instructions instead of probing `batch.spans_at`.
-    let any_noncarded_span = !batch.noncarded_spans.is_empty();
-    let has_writers = !writers.is_empty();
-    if !any_noncarded_span && !has_writers {
-        SPAN_SLOT_TLS.with_borrow_mut(|s| *s = span_slot);
-        MERGED_TLS.with_borrow_mut(|m| *m = merged);
-        if let Some(t) = t_scan {
-            super::SPLIT1_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        return None;
-    }
-    if has_writers {
-        // 64-bit fast signature over `writers` keys so the ~300K-iteration
-        // `flights × reads` scan skips the inner `writers` loop 99%+ of the time.
-        let mut writers_sig = 0u64;
-        let mut writers_bloom = super::NoncardedBloom::default();
-        for (w, _, _) in writers {
-            let k = Arc::as_ptr(w) as usize;
-            writers_sig |= 1u64 << ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & 63);
-            writers_bloom.insert(k);
-        }
-        for (fence, reads) in flights {
-            for &(key, lo, hi, gpu_written) in reads.iter() {
-                if (writers_sig & (1u64 << ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & 63))) != 0
-                    && writers_bloom.might_contain(key)
-                {
-                    for (w, w_lo, w_hi) in writers {
-                        if Arc::as_ptr(w) as usize == key && !w.writes_pending_in(*w_lo, *w_hi) {
-                            let (s_start, s_size) = w.span();
-                            let (s_lo, s_hi) = (s_start as usize, (s_start + s_size) as usize);
-                            let f_lo = (lo & !PAGE_MASK).max(s_lo);
-                            let f_hi = (hi.saturating_add(PAGE_MASK) & !PAGE_MASK).min(s_hi);
-                            let ov_lo = (w_lo & !PAGE_MASK).max(f_lo);
-                            let ov_hi = (w_hi.saturating_add(PAGE_MASK) & !PAGE_MASK).min(f_hi);
-                            if ov_lo < ov_hi {
-                                let landing_touches =
-                                    !landing_ranges.is_empty() && landing_ranges.iter().any(|&(a, b)| a < ov_hi && b > ov_lo);
-                                if landing_touches || !w.nothing_new_raw(&batch.ahead_snap, ov_lo, ov_hi - ov_lo) {
-                                    if prof {
-                                        NC_WAIT_WHY[0].fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
-                                }
-                            }
-                        }
-                    }
-                }
-                if !any_noncarded_span || !batch.noncarded_bloom.might_contain(key) {
-                    continue;
-                }
-                let Some(&idx) = batch.spans_at.get(&key) else {
-                    continue;
-                };
-                let slot = span_slot[idx];
-                if slot == u32::MAX {
-                    span_slot[idx] = merged.len() as u32;
-                    merged.push((idx, fence, lo, hi, gpu_written));
-                } else {
-                    let entry = &mut merged[slot as usize];
-                    entry.1 = entry.1.max(fence);
-                    entry.2 = entry.2.min(lo);
-                    entry.3 = entry.3.max(hi);
-                    entry.4 |= gpu_written;
-                }
-            }
-        }
-    } else if any_noncarded_span {
-        for (fence, reads) in flights {
-            for &(key, lo, hi, gpu_written) in reads.iter() {
-                if !batch.noncarded_bloom.might_contain(key) {
-                    continue;
-                }
-                let Some(&idx) = batch.spans_at.get(&key) else {
-                    continue;
-                };
-                let slot = span_slot[idx];
-                if slot == u32::MAX {
-                    span_slot[idx] = merged.len() as u32;
-                    merged.push((idx, fence, lo, hi, gpu_written));
-                } else {
-                    let entry = &mut merged[slot as usize];
-                    entry.1 = entry.1.max(fence);
-                    entry.2 = entry.2.min(lo);
-                    entry.3 = entry.3.max(hi);
-                    entry.4 |= gpu_written;
-                }
-            }
-        }
-    }
-    SPAN_SLOT_TLS.with_borrow_mut(|s| *s = span_slot);
-    if merged.is_empty() {
-        MERGED_TLS.with_borrow_mut(|m| *m = merged);
-        if let Some(t) = t_scan {
-            super::SPLIT1_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        return max_host;
-    }
-
-    // Lazily compute 64 KiB physical aliases of `front_title_writes` at most
-    // once per submission, only if a conflicting shadow actually needs it.
-    let mut alias_writes: Option<Vec<(usize, usize)>> = None;
     let has_title_writes = !batch.front_title_writes.is_empty();
+    let wc_bar_no_wait = crate::toggled!("VICTORY_WC_BAR_NO_WAIT");
+    let mut to_stage: Vec<StagedNoncarded> = Vec::new();
+    let mut total_upload_bytes = 0usize;
 
-    // 2. Classify each conflicting shadow quickly on this thread; run the
-    // read-only `dirty_free_runs` probes in parallel across `shadow::wide_each_scoped`
-    // when multiple shadows need inspection (`>= 4`), then pack into a single
-    // pooled `UPLOAD` buffer for the entire submission.
+    let mut alias_writes: Option<Vec<(usize, usize)>> = None;
+    #[derive(Clone, Copy)]
     struct DirtyJob {
         idx: usize,
         key: usize,
@@ -2296,6 +2454,10 @@ pub(super) fn stage_noncarded_conflicts(
         fence: u64,
         only_front: bool,
         is_case_a: bool,
+        is_guarded: bool,
+    }
+    thread_local! {
+        static DIRTY_JOBS_TLS: std::cell::RefCell<Vec<DirtyJob>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     struct DirtySlots(Vec<std::cell::UnsafeCell<Option<crate::shadow::DirtyRuns>>>);
     // SAFETY: each worker writes exclusively to its own index `i`.
@@ -2306,8 +2468,9 @@ pub(super) fn stage_noncarded_conflicts(
             unsafe { *self.0[index].get() = Some(value) };
         }
     }
-    let mut dirty_jobs: Vec<DirtyJob> = Vec::new();
-    for &(idx, fence, f_lo_raw, f_hi_raw, gpu_written) in &merged {
+    let mut dirty_jobs = DIRTY_JOBS_TLS.with_borrow_mut(std::mem::take);
+    dirty_jobs.clear();
+    for &(idx, fence, f_lo_raw, f_hi_raw, gpu_written) in merged.iter() {
         let slot = batch.spans[idx];
         let (dst, r_from, r_to) = (slot.shadow(), slot.from, slot.to);
         let key = slot.key();
@@ -2321,15 +2484,13 @@ pub(super) fn stage_noncarded_conflicts(
             continue;
         }
         let has_gpu_write = batch.pre_front_written.contains_key(&key);
+        let needs_snapshot_guard = has_gpu_write && !(dst.is_wc_bar() && wc_bar_no_wait);
         let has_post = (slot.flags & super::refresh::SPAN_POST_REFRESH) != 0;
         let span_matches = slot.pre_from == r_from && slot.pre_to == r_to;
         let landing_touches =
             !landing_ranges.is_empty() && landing_ranges.iter().any(|&(a, b)| a < ov_hi && b > ov_lo);
-        // Ultra-fast skip before touching `alias_writes`: when no `Step::Copy`
-        // exists in this submission (`!has_title_writes`), a clean front-only
-        // read-only shadow with no landing overlap needs zero further checks.
         if !has_title_writes
-            && !has_gpu_write
+            && !needs_snapshot_guard
             && !landing_touches
             && batch.pre_front_ready
             && !batch.front_has_run
@@ -2339,8 +2500,7 @@ pub(super) fn stage_noncarded_conflicts(
         {
             continue;
         }
-        let title_hit = has_title_writes
-            && batch.front_title_writes.iter().any(|&(a, b)| a < r_to && b > r_from);
+        let title_hit = has_title_writes && batch.front_title_writes.iter().any(|&(a, b)| a < r_to && b > r_from);
         let alias_hit = if has_title_writes {
             let aliases = alias_writes.get_or_insert_with(|| {
                 const BLOCK: usize = 64 << 10;
@@ -2358,15 +2518,16 @@ pub(super) fn stage_noncarded_conflicts(
         };
         let only_front = batch.pre_front_ready && !batch.front_has_run && !has_post && span_matches && !alias_hit;
         let (u_from, u_to) = (r_from.max(s_lo), r_to.min(s_hi));
+        let is_guarded = !dst.asked_ahead() && !dst.unwatched();
 
-        // Case A: clean front-only read-only shadow (no `Step::GpuWrite` in this
-        // submission). Safe even when `landing_touches` is true: any `Other`
-        // landing write was already awaited via `other_waits`, any `Back` write
-        // on another shadow is copied on GPU by `cross_plan.ops`, and clearing
-        // `front_spans` + inserting `ahead` stops `refresh_front` from racing
-        // `F1` if `relay_land` finishes before `refresh_front`.
-        if only_front && !has_gpu_write && !dst.in_place() && u_from < u_to {
+        if only_front && !needs_snapshot_guard && !dst.in_place() && u_from < u_to {
             if !landing_touches && dst.nothing_new_raw(&batch.ahead_snap, ov_lo, ov_hi - ov_lo) {
+                continue;
+            }
+            if landing_touches && dst.nothing_new_raw(&batch.ahead_snap, u_from, u_to - u_from) {
+                batch.spans[idx].pre_from = usize::MAX;
+                batch.spans[idx].pre_to = 0;
+                batch.ahead.insert(key, (r_from, r_to));
                 continue;
             }
             dirty_jobs.push(DirtyJob {
@@ -2379,15 +2540,11 @@ pub(super) fn stage_noncarded_conflicts(
                 fence,
                 only_front: true,
                 is_case_a: true,
+                is_guarded,
             });
             continue;
         }
 
-        // Case B: read-only shadow with a post-`Step::Copy`/`Placed` refresh in
-        // `run_deferred` (`!has_gpu_write && !front_has_run`). Defer its refresh
-        // out of `refresh_front` and `run_deferred` so `Step::Copy` updates
-        // title memory first and `stage_deferred_preuploads` uploads the final
-        // dirty slices on the GPU after `F1` finishes.
         if !has_gpu_write && !batch.front_has_run && !dst.in_place() && u_from < u_to {
             if batch.pre_front_ready && idx < batch.spans.len() {
                 batch.spans[idx].pre_from = usize::MAX;
@@ -2397,13 +2554,7 @@ pub(super) fn stage_noncarded_conflicts(
             continue;
         }
 
-        // Case C: shadow is also written by shaders in this submission (`has_gpu_write`,
-        // so `take_snapshots` may read `dst.data`) or submission has `Step::Run`.
-        // If an earlier in-flight submission will write `dst` on the GPU (via
-        // `PreUpload`, `CrossOp`, or shader UAV), `take_snapshots` must not read
-        // `dst.data` before `fence` completes even if CPU watch epochs look clean.
-        // Otherwise skip only when zero CPU bytes would be copied; else wait.
-        if !(has_gpu_write && gpu_written)
+        if !(needs_snapshot_guard && gpu_written)
             && !landing_touches
             && batch.pre_front_ready
             && !batch.front_has_run
@@ -2425,11 +2576,12 @@ pub(super) fn stage_noncarded_conflicts(
                 fence,
                 only_front,
                 is_case_a: false,
+                is_guarded,
             });
             continue;
         }
         if prof {
-            let reason = if has_gpu_write && gpu_written {
+            let reason = if needs_snapshot_guard && gpu_written {
                 2
             } else if landing_touches {
                 3
@@ -2447,52 +2599,75 @@ pub(super) fn stage_noncarded_conflicts(
         }
         max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
     }
-    MERGED_TLS.with_borrow_mut(|m| *m = merged);
     if let Some(t) = t_scan {
         super::SPLIT1_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
-    struct Staged {
-        idx: usize,
-        key: usize,
-        r_from: usize,
-        r_to: usize,
-        fence: u64,
-        dst: Arc<Shadow>,
-        dirty: crate::shadow::DirtyRuns,
-    }
-    let mut to_stage: Vec<Staged> = Vec::new();
-    let mut total_upload_bytes = 0usize;
     if !dirty_jobs.is_empty() {
         let t_dirty = prof.then(std::time::Instant::now);
         if prof {
             super::SPLIT1_PROF[7].fetch_add(dirty_jobs.len() as u64, Ordering::Relaxed);
         }
+        let mut n_guarded = 0usize;
+        for i in 0..dirty_jobs.len() {
+            if dirty_jobs[i].is_guarded {
+                dirty_jobs.swap(i, n_guarded);
+                n_guarded += 1;
+            }
+        }
+        if n_guarded > 1 {
+            dirty_jobs[..n_guarded].sort_unstable_by_key(|j| std::cmp::Reverse(j.u_to - j.u_from));
+        }
         let slots = DirtySlots((0..dirty_jobs.len()).map(|_| std::cell::UnsafeCell::new(None)).collect());
         let all_spans = &batch.spans;
         let ahead_snap = &batch.ahead_snap;
         let jobs_ref = &dirty_jobs;
-        let probe = |lo: usize, hi: usize| {
-            for i in lo..hi {
-                let job = &jobs_ref[i];
-                let dirty = all_spans[job.idx].shadow().dirty_free_runs(ahead_snap, job.u_from, job.u_to - job.u_from);
-                // SAFETY: each index `i` is written exclusively by this worker.
-                unsafe { slots.write(i, dirty) };
-            }
+        let run_one = |i: usize| {
+            let job = &jobs_ref[i];
+            let dirty = all_spans[job.idx]
+                .shadow()
+                .dirty_free_runs(ahead_snap, job.u_from, job.u_to - job.u_from);
+            // SAFETY: each index `i` is written exclusively by this worker.
+            unsafe { slots.write(i, dirty) };
         };
         const WIDE_NONCARDED_MIN_BYTES: usize = 256 << 10;
+        const WW1_CHUNK: usize = 8;
         let inline_small = wide_noncarded_inline_on();
         let total_scan_bytes: usize = dirty_jobs.iter().map(|j| j.u_to.saturating_sub(j.u_from)).sum();
-        if should_use_wide_noncarded(dirty_jobs.len(), total_scan_bytes, inline_small, WIDE_NONCARDED_MIN_BYTES) {
-            let grain = (dirty_jobs.len() / 12).clamp(1, 4);
-            crate::shadow::wide_each_scoped(dirty_jobs.len(), grain, &probe);
+        let n_ww1 = dirty_jobs.len() - n_guarded;
+        let ww1_chunks = n_ww1.div_ceil(WW1_CHUNK);
+        let use_wide = n_guarded >= 2
+            || should_use_wide_noncarded(dirty_jobs.len(), total_scan_bytes, inline_small, WIDE_NONCARDED_MIN_BYTES);
+        if use_wide {
+            crate::shadow::wide_each_scoped(n_guarded + ww1_chunks, 1, &|lo, hi| {
+                let _in_wide = crate::shadow::enter_refresh_wide();
+                for task in lo..hi {
+                    if task < n_guarded {
+                        run_one(task);
+                    } else {
+                        let c = task - n_guarded;
+                        let j0 = n_guarded + c * WW1_CHUNK;
+                        let j1 = (j0 + WW1_CHUNK).min(jobs_ref.len());
+                        for j in j0..j1 {
+                            run_one(j);
+                        }
+                    }
+                }
+            });
         } else {
-            probe(0, dirty_jobs.len());
+            for j in 0..jobs_ref.len() {
+                run_one(j);
+            }
         }
-        for (job, cell) in dirty_jobs.into_iter().zip(slots.0) {
-            let Some(dirty) = cell.into_inner() else {
-                continue;
-            };
+        let mut results: Vec<(DirtyJob, crate::shadow::DirtyRuns)> = dirty_jobs
+            .drain(..)
+            .zip(slots.0)
+            .filter_map(|(job, cell)| cell.into_inner().map(|dirty| (job, dirty)))
+            .collect();
+        if results.len() > 1 {
+            results.sort_unstable_by_key(|(job, _)| job.idx);
+        }
+        for (job, dirty) in results {
             if job.is_case_a {
                 if dirty.runs.is_empty() {
                     batch.spans[job.idx].pre_from = usize::MAX;
@@ -2500,9 +2675,9 @@ pub(super) fn stage_noncarded_conflicts(
                     batch.ahead.insert(job.key, (job.r_from, job.r_to));
                     continue;
                 }
-                if total_upload_bytes.saturating_add(dirty.bytes) <= max_submission_upload_bytes {
+                if total_upload_bytes.saturating_add(dirty.bytes) <= max_upload_bytes {
                     total_upload_bytes += dirty.bytes;
-                    to_stage.push(Staged {
+                    to_stage.push(StagedNoncarded {
                         idx: job.idx,
                         key: job.key,
                         r_from: job.r_from,
@@ -2537,23 +2712,194 @@ pub(super) fn stage_noncarded_conflicts(
             super::SPLIT1_PROF[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
     }
+    dirty_jobs.clear();
+    DIRTY_JOBS_TLS.with_borrow_mut(|slot| *slot = dirty_jobs);
+    (to_stage, max_host)
+}
 
+pub(super) fn stage_noncarded_conflicts(
+    host: &Host,
+    batch: &mut Batch,
+    writers: &[(Arc<Shadow>, usize, usize)],
+    uploads: &mut Vec<PreUpload>,
+) -> Option<u64> {
+    if batch.spans.is_empty() && writers.is_empty() {
+        return None;
+    }
+    let prof = crate::watch::prof_refresh();
+    let t_scan = prof.then(std::time::Instant::now);
+    // SAFETY: plain D3D12 fence completion query.
+    let host_done = unsafe { host.fence.GetCompletedValue() };
+    let (landing_ranges, flights): (Vec<(usize, usize)>, Vec<(u64, Arc<Vec<(usize, usize, usize, bool)>>)>) = {
+        let line = super::line();
+        let landing_ranges: Vec<(usize, usize)> = line.landing.iter().map(|w| (w.from, w.to)).collect();
+        let flights = line
+            .line
+            .iter()
+            .filter_map(|item| match item {
+                Late::Run(flight) => {
+                    if flight.noncarded_reads.is_empty() || fence_reached(host_done, flight.fence) {
+                        return None;
+                    }
+                    Some((flight.fence, Arc::clone(&flight.noncarded_reads)))
+                }
+                _ => None,
+            })
+            .collect();
+        (landing_ranges, flights)
+    };
+    stage_noncarded_conflicts_with(Some(host), batch, writers, &landing_ranges, &flights, uploads, t_scan)
+}
+
+pub(super) fn stage_noncarded_conflicts_with(
+    host: Option<&Host>,
+    batch: &mut Batch,
+    writers: &[(Arc<Shadow>, usize, usize)],
+    landing_ranges: &[(usize, usize)],
+    flights: &[(u64, Arc<Vec<(usize, usize, usize, bool)>>)],
+    uploads: &mut Vec<PreUpload>,
+    t_scan: Option<std::time::Instant>,
+) -> Option<u64> {
+    if crate::watch::is_kept() {
+        batch.refresh_ahead_snap_if_stale();
+    }
+    let prof = crate::watch::prof_refresh();
+    if flights.is_empty() {
+        if let Some(t) = t_scan {
+            super::SPLIT1_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        return None;
+    }
+    if batch.ahead_snap.is_empty() && crate::watch::is_kept() {
+        crate::watch::ahead_snapshot_into(&mut batch.ahead_snap);
+    }
+    // Align conflict checks to `watch::PAGE` (64 KiB) because guarded/whole-page
+    // refreshes copy full 64 KiB pages into `dst.data`.
+    const PAGE_MASK: usize = PIECE - 1;
+    let max_submission_upload_bytes = max_submission_upload_bytes();
+    let mut max_host: Option<u64> = None;
+
+    // 1. Query the incremental active-flight index (`W9-2a`) directly for
+    // `batch.noncarded_spans` and `writers`, eliminating the `15×` redundant
+    // `flights × reads` scan and all `batch.spans_at` HashMap probes.
+    thread_local! {
+        static MERGED_TLS: std::cell::RefCell<Vec<(usize, u64, usize, usize, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let any_noncarded_span = !batch.noncarded_spans.is_empty();
+    let has_writers = !writers.is_empty();
+    if (!any_noncarded_span && !has_writers) || flights.is_empty() {
+        if let Some(t) = t_scan {
+            super::SPLIT1_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        return None;
+    }
+    // `(span_idx, max_fence, union_lo, union_hi, any_gpu_written)`
+    let mut merged = MERGED_TLS.with_borrow_mut(std::mem::take);
+    merged.clear();
+    let host_id = host.map_or(0usize, |h| std::ptr::from_ref(h) as usize);
+    ACTIVE_NC_TLS.with_borrow_mut(|active_nc| {
+        let min_live = active_nc.sync_flights(host_id, flights);
+        if has_writers {
+            for (w, w_lo, w_hi) in writers {
+                let key = Arc::as_ptr(w) as usize;
+                let Some((_, u_lo, u_hi, _)) = active_nc.query_key(key, min_live, flights) else {
+                    continue;
+                };
+                if w.writes_pending_in(*w_lo, *w_hi) {
+                    continue;
+                }
+                let (s_start, s_size) = w.span();
+                let (s_lo, s_hi) = (s_start as usize, (s_start + s_size) as usize);
+                let u_f_lo = (u_lo & !PAGE_MASK).max(s_lo);
+                let u_f_hi = (u_hi.saturating_add(PAGE_MASK) & !PAGE_MASK).min(s_hi);
+                let w_ov_lo = (w_lo & !PAGE_MASK).max(u_f_lo);
+                let w_ov_hi = (w_hi.saturating_add(PAGE_MASK) & !PAGE_MASK).min(u_f_hi);
+                if w_ov_lo >= w_ov_hi {
+                    continue;
+                }
+                // Rare overlap with a post-land writer: scan active flights for
+                // exact per-flight fence match.
+                for (fence, reads) in flights {
+                    let fence = *fence;
+                    for &(rk, lo, hi, _) in reads.iter() {
+                        if rk != key {
+                            continue;
+                        }
+                        let f_lo = (lo & !PAGE_MASK).max(s_lo);
+                        let f_hi = (hi.saturating_add(PAGE_MASK) & !PAGE_MASK).min(s_hi);
+                        let ov_lo = (w_lo & !PAGE_MASK).max(f_lo);
+                        let ov_hi = (w_hi.saturating_add(PAGE_MASK) & !PAGE_MASK).min(f_hi);
+                        if ov_lo < ov_hi {
+                            let landing_touches = !landing_ranges.is_empty()
+                                && landing_ranges.iter().any(|&(a, b)| a < ov_hi && b > ov_lo);
+                            if landing_touches || !w.nothing_new_raw(&batch.ahead_snap, ov_lo, ov_hi - ov_lo) {
+                                if prof {
+                                    NC_WAIT_WHY[0].fetch_add(1, Ordering::Relaxed);
+                                }
+                                max_host = Some(max_host.map_or(fence, |m| m.max(fence)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if any_noncarded_span {
+            for &(key, idx_u32) in &batch.noncarded_spans {
+                if let Some((fence, lo, hi, gpu_written)) = active_nc.query_key(key, min_live, flights) {
+                    merged.push((idx_u32 as usize, fence, lo, hi, gpu_written));
+                }
+            }
+        }
+    });
+    if merged.is_empty() {
+        MERGED_TLS.with_borrow_mut(|m| *m = merged);
+        if let Some(t) = t_scan {
+            super::SPLIT1_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        return max_host;
+    }
+
+    let (to_stage, mut max_host) = scan_noncarded_merged(
+        batch,
+        landing_ranges,
+        &merged,
+        max_host,
+        max_submission_upload_bytes,
+        prof,
+        t_scan,
+    );
+    MERGED_TLS.with_borrow_mut(|m| *m = merged);
+
+    thread_local! {
+        static COPIES_TLS: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static CHUNKS_TLS: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static TASKS_TLS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static SIZES_TLS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     if !to_stage.is_empty() {
         let t_copy = prof.then(std::time::Instant::now);
-        let sizes: Vec<usize> = to_stage.iter().map(|s| s.dirty.bytes).collect();
+        let mut sizes = SIZES_TLS.with_borrow_mut(std::mem::take);
+        sizes.clear();
+        sizes.extend(to_stage.iter().map(|s| aligned_upload_runs_bytes(&s.dirty.runs)));
         let batches = pack_upload_batches(&sizes, RING_SLAB_BYTES);
+        sizes.clear();
+        SIZES_TLS.with_borrow_mut(|slot| *slot = sizes);
+        let mut copies = COPIES_TLS.with_borrow_mut(std::mem::take);
+        let mut chunks = CHUNKS_TLS.with_borrow_mut(std::mem::take);
+        let mut tasks = TASKS_TLS.with_borrow_mut(std::mem::take);
         let mut stage_iter = to_stage.into_iter();
         for (b_start, b_end, batch_bytes) in batches {
             let b_len = b_end - b_start;
-            let batch_staged: Vec<Staged> = stage_iter.by_ref().take(b_len).collect();
+            let batch_staged: Vec<StagedNoncarded> = stage_iter.by_ref().take(b_len).collect();
             let t_alloc = prof.then(std::time::Instant::now);
-            let upload_opt = take_pooled_upload(host, batch_bytes);
+            let upload_opt = host.and_then(|h| take_pooled_upload(h, batch_bytes));
             if let Some(t) = t_alloc {
                 NC_COPY_PROF[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
             if let Some(upload) = upload_opt {
+                let host = host.expect("upload requires host");
                 let mut items: Vec<(Arc<Shadow>, Vec<(usize, usize, usize)>)> = Vec::with_capacity(batch_staged.len());
-                let mut copies: Vec<(usize, usize, usize)> = Vec::new();
+                copies.clear();
                 let mut to_commit: Vec<(Arc<Shadow>, crate::shadow::DirtyRuns)> = Vec::with_capacity(batch_staged.len());
                 let mut off = 0usize;
                 for s in batch_staged {
@@ -2562,7 +2908,7 @@ pub(super) fn stage_noncarded_conflicts(
                         let len = b - a;
                         copies.push((a, off, len));
                         runs.push((a, b, off));
-                        off += len;
+                        off = (off + len + 31) & !31;
                     }
                     batch.spans[s.idx].pre_from = usize::MAX;
                     batch.spans[s.idx].pre_to = 0;
@@ -2570,9 +2916,11 @@ pub(super) fn stage_noncarded_conflicts(
                     items.push((s.dst.clone(), runs));
                     to_commit.push((s.dst, s.dirty));
                 }
+                debug_assert_eq!(off, batch_bytes);
+                debug_assert!(off <= upload.cap);
                 const COPY_CHUNK: usize = 128 << 10;
                 const TASK_TARGET: usize = 32 << 10;
-                let mut chunks: Vec<(usize, usize, usize)> = Vec::with_capacity(copies.len());
+                chunks.clear();
                 for &(mut a, mut dst_off, mut len) in &copies {
                     while len > COPY_CHUNK {
                         chunks.push((a, dst_off, COPY_CHUNK));
@@ -2595,13 +2943,13 @@ pub(super) fn stage_noncarded_conflicts(
                         NC_COPY_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                     if !chunks.is_empty() {
-                        host.queue_cross_copy_async(base_ptr, upload_on_card, chunks);
+                        host.queue_cross_copy_async(base_ptr, upload_on_card, std::mem::take(&mut chunks));
                     }
                 } else {
                     const WIDE_NONCARDED_MIN_BYTES: usize = 256 << 10;
                     let inline_small = wide_noncarded_inline_on();
                     let copy_min_bytes = if inline_small { WIDE_NONCARDED_MIN_BYTES } else { 64 << 10 };
-                    let mut tasks: Vec<(usize, usize)> = Vec::new();
+                    tasks.clear();
                     if batch_bytes >= copy_min_bytes && chunks.len() >= 2 {
                         // Pack small 4 KiB runs into >= 32 KiB worker tasks to cut
                         // atomic claim traffic on the wide pool.
@@ -2618,12 +2966,12 @@ pub(super) fn stage_noncarded_conflicts(
                     }
                     let n_copy_tasks = tasks.len();
                     let n_commit_tasks =
-                        if (!inline_small || batch_bytes >= WIDE_NONCARDED_MIN_BYTES) && to_commit.len() >= 8 {
+                        if n_copy_tasks >= 2 && (!inline_small || batch_bytes >= WIDE_NONCARDED_MIN_BYTES) && to_commit.len() >= 8 {
                             to_commit.len().div_ceil(8)
                         } else {
                             0
                         };
-                    if n_copy_tasks >= 2 || n_commit_tasks >= 2 {
+                    if n_copy_tasks >= 2 {
                         let chunks_ref = &chunks;
                         let tasks_ref = &tasks;
                         let commit_ref = &to_commit;
@@ -2642,10 +2990,14 @@ pub(super) fn stage_noncarded_conflicts(
                                         // SAFETY: disjoint non-overlapping slices inside `upload.ptr`.
                                         let dst_ptr = unsafe { (base_ptr as *mut u8).add(dst_off) };
                                         if upload_on_card {
-                                            crate::host::copy_mapped_wc(dst_ptr, a as *const u8, len);
+                                            crate::host::copy_mapped_wc_nofence(dst_ptr, a as *const u8, len);
                                         } else {
                                             crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
                                         }
+                                    }
+                                    if upload_on_card {
+                                        // SAFETY: flush all non-temporal `vmovntdq` WC stores performed by this worker task.
+                                        unsafe { std::arch::x86_64::_mm_sfence() };
                                     }
                                     if let Some(t) = tc {
                                         NC_COPY_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2674,10 +3026,14 @@ pub(super) fn stage_noncarded_conflicts(
                             // and `dst_off + len <= batch_bytes`.
                             let dst_ptr = unsafe { (base_ptr as *mut u8).add(dst_off) };
                             if upload_on_card {
-                                crate::host::copy_mapped_wc(dst_ptr, a as *const u8, len);
+                                crate::host::copy_mapped_wc_nofence(dst_ptr, a as *const u8, len);
                             } else {
                                 crate::host::copy_mapped(dst_ptr, a as *const u8, len, false);
                             }
+                        }
+                        if upload_on_card {
+                            // SAFETY: flush all non-temporal `vmovntdq` WC stores performed by this serial batch.
+                            unsafe { std::arch::x86_64::_mm_sfence() };
                         }
                         if let Some(t) = tc {
                             NC_COPY_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2708,8 +3064,17 @@ pub(super) fn stage_noncarded_conflicts(
         if let Some(t) = t_copy {
             super::SPLIT1_PROF[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+        copies.clear();
+        chunks.clear();
+        tasks.clear();
+        COPIES_TLS.with_borrow_mut(|slot| *slot = copies);
+        CHUNKS_TLS.with_borrow_mut(|slot| *slot = chunks);
+        TASKS_TLS.with_borrow_mut(|slot| *slot = tasks);
     }
-    if max_host.is_some() && !uploads.is_empty() {
+    if max_host.is_some()
+        && !uploads.is_empty()
+        && let Some(host) = host
+    {
         host.wait_cross_copied();
     }
     max_host
@@ -2978,28 +3343,20 @@ fn prebatch_upload_writers(
     flip
 }
 
-/// Records the standalone `cross_copy` command list for `uploads` and `ops`
-/// (to execute strictly after `card_sync` and strictly before `own.list()` and
-/// `runs`) and parks its prelude/shadows inside `slot` for recycling when the
-/// flight lands. Safe to invoke on `victory-send` (`VICTORY_SUBMIT_SPLIT=1`).
-pub(super) fn record_into(
+/// Records the `cross_copy` commands (pre-barriers, `uploads`, `ops`, reader
+/// rehashes, and post-barriers) onto an already-open `ID3D12GraphicsCommandList`.
+///
+/// # Safety
+/// `list` must be open for recording on the Direct queue; every `Shadow` buffer
+/// and transient `PreUpload` buffer must remain live until the submission's GPU
+/// fence completes, start in `COMMON` (`GENERIC_READ` for uploads), and have all
+/// copy offsets+lengths in bounds.
+unsafe fn record_body_on_open_list(
     host: &Host,
+    list: &ID3D12GraphicsCommandList,
     ops: &[CrossOp],
-    uploads: Vec<PreUpload>,
-    slot: CrossSlot,
-) -> Option<ID3D12CommandList> {
-    if ops.is_empty() && uploads.is_empty() {
-        return None;
-    }
-    let prelude = CROSS_WORK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pop()
-        .or_else(|| host.make_prelude());
-    let Some(prelude) = prelude else {
-        fail(format_args!("no host list for cross-shadow GPU synchronisation"));
-    };
-    let (allocator, list) = &prelude;
+    uploads: &[PreUpload],
+) -> windows::core::Result<(u64, u64, u64)> {
     let mut bytes_copied = 0u64;
     let mut pre_upload_bytes = 0u64;
     let mut rehashed = 0u64;
@@ -3021,46 +3378,67 @@ pub(super) fn record_into(
     let enhanced_on = place::enhanced_barriers(host) && place::narrow_access();
     let list7 = if enhanced_on { list.cast::<ID3D12GraphicsCommandList7>().ok() } else { None };
     let pure_enhanced = list7.is_some() && place::pure_enhanced();
-    // SAFETY: `prelude` came from `CROSS_WORK` (only returned after its GPU
-    // fence completed) or was freshly created; every `Shadow` buffer and
-    // transient `PreUpload` buffer is live and kept in `Recorded` until this
-    // flight's GPU fence completes, starts in `COMMON` (`GENERIC_READ` for
-    // uploads), and every offset+length lies inside its buffer.
-    let recorded = unsafe {
-        (|| -> windows::core::Result<ID3D12CommandList> {
-            allocator.Reset()?;
-            list.Reset(allocator, None)?;
-            let _marker = crate::host::markers::scoped_list(list, "Xfer:CrossSync");
-            let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync);
-            // Flush prior shader UAV writes on the queue before copying from them.
-            // Prefer per-writer Enhanced buffer barriers (capped at 64 unique writers)
-            // so unrelated graphics/compute shaders are not drained on the GPU.
-            if !ops.is_empty() {
+    // SAFETY: caller guarantees `list` is open and every `Shadow` / `PreUpload`
+    // buffer is live, in `COMMON` (`GENERIC_READ` for uploads), and in bounds.
+    unsafe {
+        let _marker = crate::host::markers::scoped_list(list, "Xfer:CrossSync");
+            // Flush prior shader/copy accesses on the queue before copying from
+            // `ops` writers or overwriting `ops` readers / `PreUpload` destinations.
+            // Prefer per-buffer Enhanced barriers (capped at 256 unique buffers) so
+            // unrelated graphics/compute shaders are not drained on the GPU.
+            if !ops.is_empty() || !uploads.is_empty() {
                 if let Some(list7) = &list7 {
-                    const MAX_WRITER_BARRIERS: usize = 64;
-                    let mut seen_w: Vec<usize> = Vec::with_capacity(ops.len().min(MAX_WRITER_BARRIERS + 1));
+                    const MAX_WRITER_BARRIERS: usize = 256;
+                    let est = ops.len() + uploads.iter().map(|u| u.items.len()).sum::<usize>();
+                    let mut seen_w: Vec<usize> = Vec::with_capacity(est.min(MAX_WRITER_BARRIERS + 1));
                     let mut w_bars: Vec<D3D12_BUFFER_BARRIER> =
-                        Vec::with_capacity(ops.len().min(MAX_WRITER_BARRIERS));
+                        Vec::with_capacity(est.min(MAX_WRITER_BARRIERS));
                     let mut overflow = false;
-                    for op in ops {
-                        let raw = op.writer.buffer.as_raw() as usize;
-                        if seen_w.contains(&raw) {
-                            continue;
+                    // Emit WAR/WAW barriers for `PreUpload` destinations first
+                    // (since `uploads` execute before `ops`), ensuring prior-flight
+                    // shader reads/writes on `WC_BAR` or non-carded buffers finish
+                    // before `CopyBufferRegion` overwrites them.
+                    'upload_pre: for u in uploads {
+                        for (dst, _) in &u.items {
+                            let raw = dst.buffer.as_raw() as usize;
+                            if seen_w.contains(&raw) {
+                                continue;
+                            }
+                            if seen_w.len() >= MAX_WRITER_BARRIERS {
+                                overflow = true;
+                                break 'upload_pre;
+                            }
+                            seen_w.push(raw);
+                            w_bars.push(place::borrowed_buf_barrier(
+                                &dst.buffer,
+                                place::BUF_SYNC_ALL,
+                                D3D12_BARRIER_SYNC_COPY,
+                                D3D12_BARRIER_ACCESS_COMMON,
+                                D3D12_BARRIER_ACCESS_COPY_DEST,
+                            ));
                         }
-                        if seen_w.len() >= MAX_WRITER_BARRIERS {
-                            overflow = true;
-                            break;
+                    }
+                    if !overflow {
+                        for op in ops {
+                            let raw = op.writer.buffer.as_raw() as usize;
+                            if seen_w.contains(&raw) {
+                                continue;
+                            }
+                            if seen_w.len() >= MAX_WRITER_BARRIERS {
+                                overflow = true;
+                                break;
+                            }
+                            seen_w.push(raw);
+                            let (sync_before, access_before) =
+                                mid_cross_writer_barrier_params(op.writer.write_src_mask());
+                            w_bars.push(place::borrowed_buf_barrier(
+                                &op.writer.buffer,
+                                sync_before,
+                                D3D12_BARRIER_SYNC_COPY,
+                                access_before,
+                                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            ));
                         }
-                        seen_w.push(raw);
-                        let (sync_before, access_before) =
-                            mid_cross_writer_barrier_params(op.writer.write_src_mask());
-                        w_bars.push(place::borrowed_buf_barrier(
-                            &op.writer.buffer,
-                            sync_before,
-                            D3D12_BARRIER_SYNC_COPY,
-                            access_before,
-                            D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                        ));
                     }
                     // Also emit WAR barriers on unique readers so mid-submission
                     // `mid_cross` copies never overwrite a buffer while an earlier
@@ -3483,15 +3861,19 @@ pub(super) fn record_into(
                     crate::barstat::rb(list, &done);
                 }
             }
-            crate::cardmeter::end(list, timed);
-            list.Close()?;
-            list.cast()
-        })()
-    };
-    let cl = match recorded {
-        Ok(cl) => cl,
-        Err(e) => fail(format_args!("cross-shadow GPU copy list could not be recorded ({e})")),
-    };
+        Ok((bytes_copied, pre_upload_bytes, rehashed))
+    }
+}
+
+fn store_recorded(
+    ops: &[CrossOp],
+    uploads: Vec<PreUpload>,
+    slot: CrossSlot,
+    prelude: Option<Prelude>,
+    bytes_copied: u64,
+    pre_upload_bytes: u64,
+    rehashed: u64,
+) {
     let mut kept_ptrs: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> =
         std::collections::HashSet::with_capacity_and_hasher(ops.len() + uploads.len() + 2, Default::default());
     let mut kept: Vec<Arc<Shadow>> = Vec::with_capacity(ops.len() + uploads.len() + 2);
@@ -3522,6 +3904,78 @@ pub(super) fn record_into(
     STATS[2].fetch_add(1, Ordering::Relaxed);
     STATS[5].fetch_add(rehashed, Ordering::Relaxed);
     STATS[14].fetch_add(pre_upload_bytes, Ordering::Relaxed);
+}
+
+/// Fuses `cross_copy` directly onto the tail of an open `card_sync` command list
+/// (`W3-C1`), eliminating a separate `CROSS_WORK` allocator/list reset, close,
+/// and `ExecuteCommandLists` list-slot boundary while keeping `card_sync` ->
+/// `cross_copy` GPU order and identical Enhanced Barriers.
+///
+/// # Safety
+/// Same as [`record_body_on_open_list`]; `list` must be open and submitted on
+/// the same flight whose `Flight.cross` holds the `CrossWork` paired with `slot`.
+pub(super) unsafe fn record_on_open_list(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    ops: &[CrossOp],
+    uploads: Vec<PreUpload>,
+    slot: CrossSlot,
+) -> windows::core::Result<()> {
+    if ops.is_empty() && uploads.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: caller upholds `record_body_on_open_list`'s invariants.
+    let (bytes_copied, pre_upload_bytes, rehashed) =
+        unsafe { record_body_on_open_list(host, list, ops, &uploads)? };
+    store_recorded(ops, uploads, slot, None, bytes_copied, pre_upload_bytes, rehashed);
+    Ok(())
+}
+
+/// Records the standalone `cross_copy` command list for `uploads` and `ops`
+/// (to execute strictly after `card_sync` and strictly before `own.list()` and
+/// `runs`) and parks its prelude/shadows inside `slot` for recycling when the
+/// flight lands. Safe to invoke on `victory-send` (`VICTORY_SUBMIT_SPLIT=1`).
+pub(super) fn record_into(
+    host: &Host,
+    ops: &[CrossOp],
+    uploads: Vec<PreUpload>,
+    slot: CrossSlot,
+) -> Option<ID3D12CommandList> {
+    if ops.is_empty() && uploads.is_empty() {
+        return None;
+    }
+    let prelude = CROSS_WORK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .or_else(|| host.make_prelude());
+    let Some(prelude) = prelude else {
+        fail(format_args!("no host list for cross-shadow GPU synchronisation"));
+    };
+    let (allocator, list) = &prelude;
+    // SAFETY: `prelude` came from `CROSS_WORK` (only returned after its GPU
+    // fence completed) or was freshly created; every `Shadow` buffer and
+    // transient `PreUpload` buffer is live and kept in `Recorded` until this
+    // flight's GPU fence completes, starts in `COMMON` (`GENERIC_READ` for
+    // uploads), and every offset+length lies inside its buffer.
+    let recorded = unsafe {
+        (|| -> windows::core::Result<(ID3D12CommandList, u64, u64, u64)> {
+            allocator.Reset()?;
+            list.Reset(allocator, None)?;
+            let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync);
+            let (bytes_copied, pre_upload_bytes, rehashed) =
+                record_body_on_open_list(host, list, ops, &uploads)?;
+            crate::cardmeter::end(list, timed);
+            list.Close()?;
+            let cl: ID3D12CommandList = list.cast()?;
+            Ok((cl, bytes_copied, pre_upload_bytes, rehashed))
+        })()
+    };
+    let (cl, bytes_copied, pre_upload_bytes, rehashed) = match recorded {
+        Ok(res) => res,
+        Err(e) => fail(format_args!("cross-shadow GPU copy list could not be recorded ({e})")),
+    };
+    store_recorded(ops, uploads, slot, Some(prelude), bytes_copied, pre_upload_bytes, rehashed);
     Some(cl)
 }
 
@@ -3541,7 +3995,9 @@ pub(super) fn record(
 pub(super) fn give_back(work: CrossWork) {
     if let Some(rec) = work.recorded.lock().unwrap_or_else(|e| e.into_inner()).take() {
         return_pooled_uploads(rec.uploads);
-        CROSS_WORK.lock().unwrap_or_else(|e| e.into_inner()).push(rec.prelude);
+        if let Some(prelude) = rec.prelude {
+            CROSS_WORK.lock().unwrap_or_else(|e| e.into_inner()).push(prelude);
+        }
     }
 }
 
@@ -3550,9 +4006,10 @@ pub(super) fn log(frames: f64) {
     if s.iter().all(|&n| n == 0) {
         return;
     }
+    let ow: [u64; 5] = std::array::from_fn(|i| OTHER_WAIT_WHY[i].swap(0, Ordering::Relaxed));
     tracing::info!(
         "cross-shadow GPU syncs per frame (VICTORY_CROSS_SHADOW_SYNC=1): {:.2} ops ({:.1} KB total, {:.1} KB pre-up, BAR {} MB) in {:.2} submissions; \
-         {:.2} fallback waits ({:.2} other), {:.2} non-carded fence waits, {:.2} pre-uploads, {:.2} reader rehashes, \
+         {:.2} fallback waits ({:.2} other: land={:.2} bk={:.2} tb={:.2} own={:.2} lw={:.2}), {:.2} non-carded fence waits, {:.2} pre-uploads, {:.2} reader rehashes, \
          {:.2} join_cross_raw, {:.2} intra_cuts ({:.2} spliced, {:.2} mid_batches), {:.2} intra_part_raw, {:.2} same_list_raw ({:.2} synced, {:.1} KB)",
         s[0] as f64 / frames,
         s[1] as f64 / 1024.0 / frames,
@@ -3561,6 +4018,11 @@ pub(super) fn log(frames: f64) {
         s[2] as f64 / frames,
         s[3] as f64 / frames,
         s[7] as f64 / frames,
+        ow[0] as f64 / frames,
+        ow[1] as f64 / frames,
+        ow[2] as f64 / frames,
+        ow[3] as f64 / frames,
+        ow[4] as f64 / frames,
         s[4] as f64 / frames,
         s[6] as f64 / frames,
         s[5] as f64 / frames,

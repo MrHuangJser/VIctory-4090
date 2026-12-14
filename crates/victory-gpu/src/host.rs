@@ -2393,6 +2393,9 @@ impl Host {
     /// Reads `compute_sent` (NOT `compute_submitted`) so `victory-send` never
     /// waits on a future compute `Handoff` still sitting behind this Present in `SENDS`.
     fn wait_compute_on_direct_for_present(&self) {
+        if !async_compute_enabled() {
+            return;
+        }
         let (Some(cf), Some(_)) = (self.compute_fence.as_ref(), self.compute_queue.as_ref()) else {
             return;
         };
@@ -6690,6 +6693,7 @@ impl Host {
             if let Err(e) = signalled {
                 fail(format_args!("a present copy sent ahead could not be followed by a signal ({e})"));
             }
+            note_sent_fence(fence);
             self.card_sent();
             LINE_MOVED.notify_one();
             RELAY_MOVED.notify_one();
@@ -6710,6 +6714,7 @@ impl Host {
         if let Err(e) = signalled {
             fail(format_args!("a present copy sent ahead could not be followed by a signal ({e})"));
         }
+        note_sent_fence(fence);
         self.card_sent();
         {
             let mut line = line();
@@ -6812,11 +6817,23 @@ impl Host {
         let prelude_jobs = std::mem::take(&mut h.prelude_jobs);
         let prelude_slot = h.prelude_slot.take();
         let own_record = h.own_record.take();
-        let cross_job = h.cross_slot.take().map(|slot| PooledCrossJob {
+        let mut cross_job = h.cross_slot.take().map(|slot| PooledCrossJob {
             ops: std::mem::take(&mut h.cross_ops),
             uploads: std::mem::take(&mut h.cross_uploads),
             slot,
         });
+        // W3-C1: When `card_sync` will be deferred into `h.lists[0]` (Enhanced
+        // Barriers + narrow access + non-empty `dirty`), fuse `cross_copy` onto
+        // the tail of `card_sync`'s open command list instead of resetting,
+        // closing, and submitting a separate `CROSS_WORK` command list.
+        let fused_cross = if cross_job.is_some()
+            && h.take.as_ref().is_some_and(|t| !t.dirty.is_empty())
+            && self.can_defer_card_sync()
+        {
+            cross_job.take()
+        } else {
+            None
+        };
         let mut inline_preludes: Vec<(usize, u32, PreludePlan)> = Vec::new();
         let mut inline_own: Option<card_steps::OwnRecord> = None;
         let mut inline_cross: Option<PooledCrossJob> = None;
@@ -6861,7 +6878,8 @@ impl Host {
                 take.own = pending.wait();
             }
         }
-        let mut card = h.take.take().and_then(|take| self.card_record(take, None, h.flown, h.is_compute));
+        let mut card =
+            h.take.take().and_then(|take| self.card_record(take, None, h.flown, h.is_compute, fused_cross));
         let mut cross_cl: Option<ID3D12CommandList> = None;
         if let Some(flight) = prelude_flight {
             cross_cl = flight.finish(
@@ -7132,10 +7150,11 @@ impl Host {
         };
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp, false);
-        self.card_sent();
         if let Err(e) = signalled {
             fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
         }
+        note_sent_fence(h.fence);
+        self.card_sent();
         split.part(5);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
         SEND_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -7596,10 +7615,10 @@ impl Host {
         wbi::probe(&self.device, "submit_after_sweep");
         let mut behind = late && flying();
         next("submit: gathering what to ask about");
-        // The helpers awake from here to the end (`VICTORY_PASSES_HOT`,
-        // `crate::shadow::passes_hot_us`): this submission's passes find
-        // them so, the waking overlapping the asking below.
-        let _hot = crate::shadow::hot();
+        // Kept alive until submission end, activated right after `find + askK`
+        // so `victory-wide` helpers stay awake across `stage_noncarded_conflicts`
+        // -> `refresh_front` -> `flush_all` without waking prematurely.
+        let mut _hot = None;
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -7627,6 +7646,7 @@ impl Host {
         // One write-watch asking for everything the submission refreshes:
         // per copy, the span of its refreshed ranges.
         let mut cross_plan = cross::Plan::default();
+        let mut mid_cross_plan = Vec::new();
         let prof_sub = crate::watch::prof_refresh();
         let mut send_waited = false;
         {
@@ -7710,6 +7730,12 @@ impl Host {
                     }
                 }
             }
+            // W10-1: Plan mid-submission cross-shadow copies BEFORE `first.wait()`
+            // so it overlaps with `victory-ask` (`askK` wait window, ~0.00ms
+            // critical-path cost), gated on `!batch.gpu_write_ranges.is_empty()`.
+            if cross::on() && cross::splice_on() && !batch.gpu_write_ranges.is_empty() {
+                mid_cross_plan = cross::plan_mid_cross(runs);
+            }
             if let Some(t) = t_xplan {
                 SUBMIT_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -7757,13 +7783,19 @@ impl Host {
             }
             let t_s1_0 = prof_sub.then(std::time::Instant::now);
             if crate::watch::is_kept() {
-                crate::watch::ahead_snapshot_into(&mut batch.ahead_snap);
+                batch.refresh_ahead_snap_if_stale();
             } else {
                 batch.ahead_snap.clear();
+                batch.ahead_snap_epoch = 0;
             }
             if let Some(t) = t_s1_0 {
                 SPLIT1_PROF[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
+            // Keep `victory-wide` helpers awake across this submission's passes
+            // (`stage_noncarded_conflicts` -> `refresh_front` -> `flush_all`)
+            // starting right here, AFTER `find + askK` so workers don't wake
+            // prematurely and fall back asleep before the first pass.
+            _hot = Some(crate::shadow::hot());
             let t_s1_1 = prof_sub.then(std::time::Instant::now);
             // Wave 15 Rank #3: run `stage_noncarded_conflicts` (which touches ONLY
             // non-carded shadows) BEFORE `wait_send_taken()` (which drains carded
@@ -7786,7 +7818,7 @@ impl Host {
                     cross::note_noncarded_wait();
                     let waiting = std::time::Instant::now();
                     if publish {
-                        wait_sent();
+                        wait_sent_fence(wait_val);
                     }
                     // SAFETY: `self.fence` and `self.event` are serialised under `submitted`.
                     unsafe { wait_host_fence(&self.fence, wait_val, self.event, "cross_noncarded") };
@@ -8125,7 +8157,7 @@ impl Host {
             cross::note_noncarded_wait();
             let waiting = std::time::Instant::now();
             if publish {
-                wait_sent();
+                wait_sent_fence(wait_val);
             }
             // SAFETY: `self.fence` and `self.event` are serialised under `submitted`.
             unsafe { wait_host_fence(&self.fence, wait_val, self.event, "cross_noncarded_deferred") };
@@ -8157,6 +8189,7 @@ impl Host {
             }
         }
         batch.flush();
+        drop(_hot.take());
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         wbi::probe(&self.device, "submit_after_flush");
@@ -8278,11 +8311,6 @@ impl Host {
             }
         }
         let t_xprep = prof_sub.then(std::time::Instant::now);
-        let mid_cross_plan = if cross::on() && cross::splice_on() {
-            cross::plan_mid_cross(runs)
-        } else {
-            Vec::new()
-        };
         let noncarded_reads = if late {
             cross::collect_noncarded_reads(
                 &batch,
@@ -8626,11 +8654,12 @@ impl Host {
             wbi::probe_detail(&self.device, "submit_after_signal", || format!("S{this_submission}"));
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, false);
-            self.card_sent();
-            next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
+            note_sent_fence(*submitted);
+            self.card_sent();
+            next("submit: noting what is in the air");
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
             let mut back_copy_ranges = Vec::new();
@@ -9600,6 +9629,21 @@ fn submit_split_line(frames: f64) -> (f64, f64, f64) {
              {again:.1} begun again after a wait for flights"
         );
     }
+    let (ad, cold_live_blocks) = crate::watch::ask_diag_take();
+    if ad[0] > 0 {
+        let ask_f = ad[0] as f64 / frames;
+        let kok_f = ad[1] as f64 / frames;
+        let zero_pct = if ad[1] > 0 { (ad[2] as f64 / ad[1] as f64) * 100.0 } else { 0.0 };
+        let walk_mb_per_ask = (ad[3] as f64 * 4096.0) / (1048576.0 * ad[0] as f64);
+        let dirty_f = ad[4] as f64 / frames;
+        let run_ms_f = (ad[5] as f64 / 1e6) / frames;
+        let us_per_call = if ad[1] > 0 { (ad[5] as f64 / 1e3) / ad[1] as f64 } else { 0.0 };
+        let cold_live_mb = (cold_live_blocks as f64 * 65536.0) / 1048576.0;
+        tracing::info!(
+            "ask_diag: ask={ask_f:.1}/f kok={kok_f:.0}/f (zero={zero_pct:.0}%) walk={walk_mb_per_ask:.2}MB/ask dirty={dirty_f:.0}/f run={run_ms_f:.2}ms/f ({us_per_call:.2}us/c) cold_live={cold_live_mb:.1}MB cpu={:#x}",
+            ad[6],
+        );
+    }
     if crate::watch::prof_refresh() {
         let fr: [f64; 4] = std::array::from_fn(|i| FRONT[i].swap(0, Ordering::Relaxed) as f64 / frames);
         let am: [f64; 4] = std::array::from_fn(|i| AMONG[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -9769,7 +9813,9 @@ use refresh::{
 };
 
 mod mapped_io;
-pub(crate) use mapped_io::{copy_mapped, copy_mapped_wc, read, read_into, read_plain, read_there, write_mapped};
+pub(crate) use mapped_io::{
+    copy_mapped, copy_mapped_wc, copy_mapped_wc_nofence, read, read_into, read_plain, read_there, write_mapped,
+};
 #[allow(unused_imports)]
 use mapped_io::{for_pieces, zero};
 

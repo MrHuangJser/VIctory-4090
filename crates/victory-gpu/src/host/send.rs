@@ -296,30 +296,109 @@ fn kept() -> u64 {
     }
 }
 
-/// Under host memory pressure the spares go down to a warm floor (preserving
-/// steady-state send buffers on `>= 24 GiB` hosts when non-critical so
-/// `victory-send` does not thrash `CreateCommittedResource` at 1 Hz), and all
-/// go only when commit is critical. The sweep calls this with the others.
-pub(super) fn trim() {
-    let floor = if crate::residency::critical_commit() {
-        0
-    } else if super::keeps_under_pressure() {
-        kept()
-    } else if crate::residency::small_host_ram() {
+/// Pure trim floor calculation for [`trim`]: returns `(sysram_floor, bar_trim_floor)`.
+/// - Keeps a small warm SysRAM floor (`16 MiB` on `small_host_ram`, `32 MiB` on
+///   `>= 24 GiB` hosts) even under host-RAM `critical_commit()` so `victory-send`
+///   never stalls for ~2s inside cold `CreateCommittedResource` during streaming.
+/// - NEVER wipes discrete-VRAM `SPARE_BAR` on host-RAM `critical_commit()`
+///   (discrete VRAM relieves host RAM pressure); trims `SPARE_BAR` only above a
+///   `64 MiB` warm floor when `!room_lately` (VRAM pressure).
+pub(super) fn trim_floors(
+    critical_commit: bool,
+    keeps_under_pressure: bool,
+    kept_bytes: u64,
+    small_host_ram: bool,
+    room_lately: bool,
+) -> (u64, Option<u64>) {
+    let sysram_floor = if critical_commit {
+        if small_host_ram { 16 << 20 } else { 32 << 20 }
+    } else if keeps_under_pressure {
+        kept_bytes
+    } else if small_host_ram {
         16 << 20
     } else {
         64 << 20
     };
+    let bar_trim_floor = (!room_lately).then_some(64 << 20);
+    (sysram_floor, bar_trim_floor)
+}
+
+/// Pure `SPARE_BAR` selection policy for [`memory`]: picks the smallest entry
+/// with `size <= entry <= max_reuse`; when none fits and `!can_alloc_bar`
+/// (VRAM >= 90% or `BAR_SEND_BYTES` at cap), falls back to the smallest
+/// resident `entry >= size` before falling through to SysRAM `SPARE` /
+/// cold `CreateCommittedResource`.
+pub(super) fn spare_bar_pick_index_by<T>(
+    items: &[T],
+    size_of: impl Fn(&T) -> u64,
+    size: u64,
+    max_reuse: u64,
+    can_alloc_bar: bool,
+) -> Option<usize> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            let s = size_of(m);
+            s >= size && s <= max_reuse
+        })
+        .min_by_key(|(_, m)| size_of(m))
+        .map(|(i, _)| i)
+        .or_else(|| {
+            (!can_alloc_bar)
+                .then(|| {
+                    items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, m)| size_of(m) >= size)
+                        .min_by_key(|(_, m)| size_of(m))
+                        .map(|(i, _)| i)
+                })
+                .flatten()
+        })
+}
+
+/// Pure eviction predicate for [`trim`]: evicts while `total > floor`, keeping
+/// at least one warm buffer alive (`len > 1`) whenever `floor > 0` so a single
+/// large buffer never gets wiped down to `0` and triggers a cold allocation.
+#[inline]
+pub(super) fn should_evict_spare(total: u64, floor: u64, len: usize) -> bool {
+    total > floor && (if floor > 0 { len > 1 } else { len > 0 })
+}
+
+/// Under host memory pressure the spares go down to a warm floor (preserving
+/// steady-state send buffers so `victory-send` does not thrash cold
+/// `CreateCommittedResource` during streaming). Discrete-VRAM `SPARE_BAR` is
+/// only trimmed above its `64 MiB` warm floor under VRAM pressure.
+pub(super) fn trim() {
+    let (sysram_floor, bar_trim_floor) = trim_floors(
+        crate::residency::critical_commit(),
+        super::keeps_under_pressure(),
+        kept(),
+        crate::residency::small_host_ram(),
+        crate::resource::room_lately(),
+    );
     let mut evicted = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
-            evicted.push(spare.remove(0));
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        let mut total: u64 = spare.iter().map(|m| m.size).sum();
+        while should_evict_spare(total, sysram_floor, spare.len()) {
+            // Evict smallest-first so the largest reusable buffer stays warm.
+            if let Some(m) = spare.pop() {
+                total = total.saturating_sub(m.size);
+                evicted.push(m);
+            }
         }
     }
-    if crate::residency::critical_commit() {
+    if let Some(bar_floor) = bar_trim_floor {
         let mut bar = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
-        evicted.append(&mut *bar);
+        let mut total: u64 = bar.iter().map(|m| m.size).sum();
+        while should_evict_spare(total, bar_floor, bar.len()) {
+            let old = bar.remove(0);
+            total = total.saturating_sub(old.size);
+            evicted.push(old);
+        }
     }
     drop(evicted);
     super::cross::trim();
@@ -391,31 +470,14 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         // submissions reuse pooled VRAM with zero churn.
         let alloc = size.max(1 << 20).next_power_of_two();
         let max_reuse = alloc.saturating_mul(4);
+        let can_alloc_bar = bar_room_available(host, alloc);
         {
             let mut spare = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
-            let fit = spare
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| m.size >= size && m.size <= max_reuse)
-                .min_by_key(|(_, m)| m.size)
-                .map(|(i, _)| i)
-                .or_else(|| {
-                    (BAR_SEND_BYTES.load(Ordering::Relaxed).saturating_add(alloc) > BAR_POOL_MOST)
-                        .then(|| {
-                            spare
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, m)| m.size >= size)
-                                .min_by_key(|(_, m)| m.size)
-                                .map(|(i, _)| i)
-                        })
-                        .flatten()
-                });
-            if let Some(i) = fit {
+            if let Some(i) = spare_bar_pick_index_by(&spare, |m| m.size, size, max_reuse, can_alloc_bar) {
                 return Some(spare.swap_remove(i));
             }
         }
-        if bar_room_available(host, alloc)
+        if can_alloc_bar
             && let Some((buffer, data)) = host.mapped_card_buffer_local(alloc, false)
         {
             BAR_SEND_BYTES.fetch_add(alloc, Ordering::Relaxed);

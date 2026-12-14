@@ -977,11 +977,91 @@ pub(crate) fn keep_on_fast_cores(what: &str) {
     ask(what, 1);
 }
 
+/// Placement policy for the write-watch asking thread (`victory-ask`) via
+/// `VICTORY_ASK_CORE`:
+/// - `sibling` (default): pin `victory-ask` onto `victory-submit`'s otherwise
+///   idle SMT sibling (`SUBMIT_SIBLING`, e.g. `0x800` LP 11 on CCD0 Core 5) at
+///   `THREAD_PRIORITY_HIGHEST`, eliminating CCD1 worker contention and cross-CCD
+///   Infinity Fabric bounce on `AskSlot`/`JOURNAL`/`WRITTEN_EPOCHS`.
+/// - `core`: pin onto `WORKER_CORES[0]` (highest CCD1 physical core) at
+///   `THREAD_PRIORITY_HIGHEST`.
+/// - `ccd1` / `off`: existing floating CCD1 (`0xfff000`) path for 0-rebuild A/B.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AskCore {
+    Sibling,
+    Core,
+    Ccd1,
+}
+
+fn ask_core_mode_for(val: Option<&str>) -> AskCore {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("core") | Some("ccd1_core") => AskCore::Core,
+        Some("ccd1") | Some("off") | Some("0") => AskCore::Ccd1,
+        Some("sibling") | Some("sib") | Some("1") | None => AskCore::Sibling,
+        _ => AskCore::Sibling,
+    }
+}
+
+fn ask_core_mode() -> AskCore {
+    static MODE: std::sync::OnceLock<AskCore> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| ask_core_mode_for(std::env::var("VICTORY_ASK_CORE").ok().as_deref()))
+}
+
 /// Places the write-watch asking thread (`victory-ask`): runs at
 /// `THREAD_PRIORITY_HIGHEST` so it wakes immediately without queueing behind
 /// background command-list translators while `victory-submit` spins waiting.
 pub(crate) fn keep_ask_core(what: &str) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadAffinityMask, SetThreadPriority, SetThreadSelectedCpuSets,
+        THREAD_PRIORITY_HIGHEST,
+    };
+    if !submit_sibling_on() {
+        match ask_core_mode() {
+            AskCore::Sibling => {
+                if let Some(&(sib_id, sib_mask)) = SUBMIT_SIBLING.get() {
+                    let ids = [sib_id];
+                    // SAFETY: our own thread and valid SMT-sibling CPU set ID / bitmask.
+                    let _ = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) };
+                    if sib_mask != 0 {
+                        // SAFETY: our own thread and valid SMT-sibling bitmask.
+                        let _ = unsafe { SetThreadAffinityMask(GetCurrentThread(), sib_mask) };
+                    }
+                    // SAFETY: our own thread.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                    tracing::info!(
+                        what,
+                        set = sib_id,
+                        mask = %format!("{sib_mask:#x}"),
+                        mode = "sibling",
+                        "victory-ask placed on submit core SMT sibling (VICTORY_ASK_CORE=sibling)"
+                    );
+                    return;
+                }
+            }
+            AskCore::Core => {
+                if let Some(cores) = WORKER_CORES.get()
+                    && let Some((set_ids, mask)) = cores.first()
+                {
+                    // SAFETY: our own thread and valid single-core CPU set IDs / bitmask.
+                    let _ = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), set_ids.as_ptr(), set_ids.len() as u32) };
+                    if *mask != 0 {
+                        // SAFETY: our own thread and valid single-core bitmask.
+                        let _ = unsafe { SetThreadAffinityMask(GetCurrentThread(), *mask) };
+                    }
+                    // SAFETY: our own thread.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                    tracing::info!(
+                        what,
+                        mask = %format!("{mask:#x}"),
+                        mode = "core",
+                        "victory-ask placed on dedicated worker core (VICTORY_ASK_CORE=core)"
+                    );
+                    return;
+                }
+            }
+            AskCore::Ccd1 => {}
+        }
+    }
     keep_on_fast_cores(what);
     // SAFETY: our own thread.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };

@@ -686,11 +686,11 @@ pub(crate) fn sync_heaps() {
             // noted: every write into the heap is a hooked one, or faults.
             let began = std::time::Instant::now();
             crate::heap_hooks::reguard(start, |from, to| written.take(from, to));
-            spent[0] += since(began);
-            for (first, n) in crate::heap_hooks::take(start).unwrap_or_default() {
+            for (first, n) in crate::heap_hooks::take_up_to(start, mirrored_count as usize).unwrap_or_default() {
                 let from = start as usize + first as usize * step as usize;
                 parts.push((from, from + n as usize * step as usize));
             }
+            spent[0] += since(began);
         } else {
             let began = std::time::Instant::now();
             let mirrored_end = start
@@ -706,18 +706,24 @@ pub(crate) fn sync_heaps() {
                 }
             }
         }
-        // The hooks' runs are short: more of them a job.
-        let pages_a_job = if hooked { pages_a_job.max(parts.len() / 48) } else { pages_a_job };
+        // The hooks' runs are short: more of them a job. For unhooked bursts
+        // (e.g. S5 driving with 500+ dirty pages), scale `pages_a_job` so we
+        // spawn ~24 balanced chunks instead of 270+ tiny `Mutex<SyncPart>` jobs.
+        let pages_a_job = if hooked {
+            pages_a_job.max(parts.len() / 48)
+        } else {
+            pages_a_job.max(parts.len().div_ceil(24))
+        };
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
-        // (A hooked round is read through the kernel, as the donor's: a run of
-        // marked slots is no page, and the heap's memory is read-only at the
-        // title's addresses by design.)
-        let in_place = sync_in_place() && step == 32 && crate::safecopy::on() && !hooked;
+        // Single-pass AVX2 `victory_safe_changed` works for both unhooked and
+        // hooked (`VICTORY_HEAP_HOOKS=1`) rounds: `PAGE_READONLY` is CPU-readable
+        // without faulting, and `safecopy::changed` already handles unmapped pages.
+        let in_place = use_in_place_sync(sync_in_place(), step, crate::safecopy::on(), hooked);
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
@@ -739,10 +745,12 @@ pub(crate) fn sync_heaps() {
                     // fails where a page is not there.
                     let whole =
                         unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
-                    out.pages += 1;
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        out.views += u64::from(crate::watch::guarded(from, to));
+                    if !hooked {
+                        out.pages += 1;
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            out.views += u64::from(crate::watch::guarded(from, to));
+                        }
                     }
                     out.bytes += (to - from) as u64;
                     out.looked += count;
@@ -1029,10 +1037,10 @@ pub(crate) fn sync_line(frames: f64) {
             sync_jobs().0
         );
     }
-    if pages == 0 {
+    if pages == 0 && looked == 0 {
         return;
     }
-    if sync_in_place() {
+    if sync_in_place() && pages > 0 {
         tracing::info!(
             "the heaps' records read where they are (VICTORY_SYNC_IN_PLACE=1): {:.1} pages per frame, {short} of them not all \
              there since the last line",
@@ -2914,6 +2922,11 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::DESCRIPTOR_HEAP);
+
+#[inline]
+fn use_in_place_sync(sync_in_place_on: bool, step: u64, safecopy_on: bool, _hooked: bool) -> bool {
+    sync_in_place_on && step == 32 && safecopy_on
+}
 
 #[cfg(all(test, windows))]
 #[path = "../tests/unit/descriptor/safety_tests.rs"]

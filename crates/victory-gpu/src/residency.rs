@@ -394,6 +394,13 @@ pub(crate) fn critical_commit() -> bool {
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
 }
 
+/// True when physical RAM headroom is acutely tight (`< 1.5 GiB`, reading the
+/// cached 1 Hz `HEADROOM` atomic with zero syscalls), even when Windows disk
+/// pagefile growth keeps [`critical_commit`] false.
+pub(crate) fn acute_physical_pressure() -> bool {
+    headroom().is_some_and(|h| h < 1536 * MIB)
+}
+
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {

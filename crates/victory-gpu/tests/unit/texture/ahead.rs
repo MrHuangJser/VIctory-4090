@@ -145,3 +145,68 @@ fn grown_mip_upgrade_takes_ahead_copy_queue_and_clears_grown_flag() {
     assert!(!copy.grown.load(Relaxed), "finish() must clear grown after CopyQueue completion");
     assert!(there(texture));
 }
+
+#[test]
+fn pending_distinguishes_pending_from_done_none_and_listed() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let Some(_host) = crate::host::host() else { return };
+    let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+    let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+    // SAFETY: private allocation owned by this test.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+    // SAFETY: valid writable allocation.
+    unsafe { std::ptr::write_bytes(at, 0x2d, whole) };
+    let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+    crate::resource::want_level(texture, 0);
+    let copy = crate::resource::host_copy(texture).unwrap();
+    if !crate::pool::fresh(&copy.texture) {
+        return;
+    }
+    assert!(!pending(texture) && !there(texture));
+    let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+    assert!(pending(texture) && !there(texture), "PENDING must be true before send/finish");
+    send(&job);
+    assert_eq!(wait_pending(&[texture]), 1);
+    assert!(!pending(texture) && there(texture), "DONE texture must NOT report pending()");
+    assert_eq!(wait_pending(&[texture]), 0, "second wait_pending on DONE texture must be a 0-work no-op");
+}
+
+#[test]
+fn copy_queue_bake_eligible_rejects_every_unsafe_state() {
+    assert!(copy_queue_bake_eligible(0, 0, false, false, false, false, false, false));
+    // Reject RT/DS/UAV flags (bits 0..=2).
+    assert!(!copy_queue_bake_eligible(0x1, 0, false, false, false, false, false, false));
+    assert!(!copy_queue_bake_eligible(0x2, 0, false, false, false, false, false, false));
+    assert!(!copy_queue_bake_eligible(0x4, 0, false, false, false, false, false, false));
+    // Reject non-COMMON state.
+    assert!(!copy_queue_bake_eligible(0, 0x40, false, false, false, false, false, false));
+    // Reject tiled, on_demand, movie_plane, aliased, host_wrote, begun_before.
+    assert!(!copy_queue_bake_eligible(0, 0, true, false, false, false, false, false));
+    assert!(!copy_queue_bake_eligible(0, 0, false, true, false, false, false, false));
+    assert!(!copy_queue_bake_eligible(0, 0, false, false, true, false, false, false));
+    assert!(!copy_queue_bake_eligible(0, 0, false, false, false, true, false, false));
+    assert!(!copy_queue_bake_eligible(0, 0, false, false, false, false, true, false));
+    assert!(!copy_queue_bake_eligible(0, 0, false, false, false, false, false, true));
+}
+
+#[test]
+fn copy_bake_batch_uploads_placed_texture_on_copy_queue_without_direct_drain() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let Some(_host) = crate::host::host() else { return };
+    let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+    let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+    // SAFETY: private allocation owned by this test.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+    // SAFETY: valid writable allocation.
+    unsafe { std::ptr::write_bytes(at, 0x7e, whole) };
+    let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+    crate::resource::want_level(texture, 0);
+    let copy = crate::resource::host_copy(texture).unwrap();
+    if crate::pool::begun_before(&copy.texture).is_some() {
+        return;
+    }
+    let done = copy_bake_batch(&[(texture, 0)]).expect("copy_bake_batch must execute on host CopyQueue");
+    assert_eq!(done, vec![true]);
+    assert_eq!(copy.state.load(Ordering::Acquire), 0, "CopyQueue copy must leave destination in COMMON");
+    assert_eq!(copy.ahead.load(Ordering::Acquire), LISTED, "listed() must transition NONE -> LISTED");
+}

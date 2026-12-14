@@ -400,6 +400,7 @@ static WHOLE_VIEWS: std::sync::RwLock<Vec<WholeEntry>> = std::sync::RwLock::new(
 static VIEW_TABLE: ViewTable = ViewTable::new();
 static MAPPED_VIEWS: crate::watch::Bits = crate::watch::Bits::new();
 static ALIASED_BLOCKS: crate::watch::Bits = crate::watch::Bits::new();
+static MANY_ALIASED_BLOCKS: crate::watch::Bits = crate::watch::Bits::new();
 
 #[derive(Default)]
 struct PhysHash(u64);
@@ -477,10 +478,23 @@ fn sync_alias_shard(phys: u64, shown: &[usize]) {
 
 #[inline]
 pub(crate) fn aliased_word(word: usize) -> u64 {
-    if PAGES_TWICE.load(Ordering::Relaxed) == 0 {
+    if PAGES_TWICE.load(Ordering::Acquire) == 0 {
         return 0;
     }
     ALIASED_BLOCKS.word(word)
+}
+
+#[inline]
+pub(crate) fn many_aliased_word(word: usize) -> u64 {
+    if PAGES_TWICE.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    MANY_ALIASED_BLOCKS.word(word)
+}
+
+#[inline]
+pub(crate) fn has_sub_block_views() -> bool {
+    SUB_BLOCK_VIEWS.load(Ordering::Acquire)
 }
 
 static PAGES_TWICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -493,11 +507,20 @@ pub(crate) fn alias_fb_take() -> u64 {
 
 fn sync_aliased_bits(shown: &[usize]) {
     let aliased = (2..=crate::watch::MANY_VIEWS).contains(&shown.len());
+    let many = shown.len() > crate::watch::MANY_VIEWS;
     for &addr in shown {
-        if aliased {
-            ALIASED_BLOCKS.set(addr / K64);
+        let block = addr / K64;
+        // Always set the new bit BEFORE clearing the old bit so lock-free
+        // readers never observe both bits `0` across `MANY_VIEWS <-> MANY_VIEWS + 1`.
+        if many {
+            MANY_ALIASED_BLOCKS.set(block);
+            ALIASED_BLOCKS.clear(block);
+        } else if aliased {
+            ALIASED_BLOCKS.set(block);
+            MANY_ALIASED_BLOCKS.clear(block);
         } else {
-            ALIASED_BLOCKS.clear(addr / K64);
+            ALIASED_BLOCKS.clear(block);
+            MANY_ALIASED_BLOCKS.clear(block);
         }
     }
 }
@@ -667,6 +690,20 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
         if !aligned {
             SUB_BLOCK_VIEWS.store(true, Ordering::Release);
         }
+        let offset_pages = offset / K64 as u64;
+        for k in 0..len.div_ceil(K64) {
+            let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
+            shown.push(at + k * K64);
+            let twice = shown.len() == 2;
+            // Publish alias bits + shard entries BEFORE `VIEW_TABLE.store_run`
+            // so lock-free readers seeing `phys != 0` observe consistent bits.
+            sync_aliased_bits(shown);
+            if aligned && slot_id != 0 && shown.len() >= 2 {
+                sync_alias_shard(ViewTable::encode(slot_id, offset_pages + k as u64), shown);
+            }
+            v.pages_twice += usize::from(twice);
+        }
+        PAGES_TWICE.store(v.pages_twice, Ordering::Release);
         if len > 0 {
             let first_blk = at / K64;
             let count = len.div_ceil(K64);
@@ -675,18 +712,6 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             }
             MAPPED_VIEWS.set_range(first_blk, first_blk.saturating_add(count));
         }
-        let offset_pages = offset / K64 as u64;
-        for k in 0..len.div_ceil(K64) {
-            let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
-            shown.push(at + k * K64);
-            let twice = shown.len() == 2;
-            sync_aliased_bits(shown);
-            if aligned && slot_id != 0 && shown.len() >= 2 {
-                sync_alias_shard(ViewTable::encode(slot_id, offset_pages + k as u64), shown);
-            }
-            v.pages_twice += usize::from(twice);
-        }
-        PAGES_TWICE.store(v.pages_twice, Ordering::Release);
     }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
@@ -723,6 +748,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             let key = (section, offset + (k * K64) as u64);
             let page = base + k * K64;
             ALIASED_BLOCKS.clear(page / K64);
+            MANY_ALIASED_BLOCKS.clear(page / K64);
             if let Some(pages) = v.pages.get_mut(&key) {
                 let before = pages.len();
                 pages.retain(|&shown| shown != page);
@@ -843,30 +869,47 @@ pub(crate) fn for_each_alias_in(first_block: usize, last_block: usize, mut f: im
     }
 }
 
-/// The address of the 64 KiB page shown at `page` in every title view that
-/// shows it, `page`'s own address included; empty if `page` is not a view.
-pub(crate) fn pages_of(page: usize) -> Vec<usize> {
+/// Zero-allocation lookup of every title view showing the 64 KiB page at `page`
+/// (`page`'s own address included; empty slice if `page` is not a view).
+/// Fast-paths lock-free for unaliased 64 KiB-aligned views and sharded-lock-only
+/// for `2..=MANY_VIEWS` aliased views, avoiding global `VIEWS.read()` and `Vec`
+/// heap allocations on `heap_hooks::tell_watch`.
+pub(crate) fn with_pages_of<R>(page: usize, f: impl FnOnce(&[usize]) -> R) -> R {
     if !SUB_BLOCK_VIEWS.load(Ordering::Acquire) && page.is_multiple_of(K64) {
         let block = page / K64;
         let phys = VIEW_TABLE.load(block);
-        if phys != 0 && ALIASED_BLOCKS.any(block, block + 1) {
-            let shard = ALIAS_SHARDS[alias_shard_idx(phys)]
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(aliases) = shard.as_ref().and_then(|m| m.get(&phys)) {
-                return aliases.as_slice().to_vec();
+        if phys != 0 {
+            if !ALIASED_BLOCKS.any(block, block + 1) && !MANY_ALIASED_BLOCKS.any(block, block + 1) {
+                return f(&[page]);
+            }
+            if ALIASED_BLOCKS.any(block, block + 1) {
+                let shard = ALIAS_SHARDS[alias_shard_idx(phys)]
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(aliases) = shard.as_ref().and_then(|m| m.get(&phys)) {
+                    return f(aliases.as_slice());
+                }
             }
         }
     }
     let v = views();
     let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
-        return Vec::new();
+        return f(&[]);
     };
     let within = page.wrapping_sub(base);
     if within >= bytes || !within.is_multiple_of(K64) {
-        return Vec::new();
+        return f(&[]);
     }
-    v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
+    match v.pages.get(&(section, offset + within as u64)) {
+        Some(list) => f(list.as_slice()),
+        None => f(&[]),
+    }
+}
+
+/// The address of the 64 KiB page shown at `page` in every title view that
+/// shows it, `page`'s own address included; empty if `page` is not a view.
+pub(crate) fn pages_of(page: usize) -> Vec<usize> {
+    with_pages_of(page, <[usize]>::to_vec)
 }
 
 /// The title views that show any of the physical bytes `[offset, offset +

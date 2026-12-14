@@ -966,3 +966,499 @@ fn mid_cross_writer_barriers_specialize_uav_copy_and_mixed_and_close_ok() {
         list.Close().expect("specialized mid_cross writer barriers must close cleanly on retail D3D12");
     }
 }
+
+#[test]
+fn wc_bar_gpu_write_skips_noncarded_fence_while_non_wc_bar_waits() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+    const PAGE: usize = 64 << 10;
+    // SAFETY: private write-watched allocation owned exclusively by this test.
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    let start = raw as usize;
+    let mut backing = vec![0u8; PAGE];
+
+    // Register with `watch` and prime epochs so `nothing_new_raw` returns true (clean).
+    let wc_bar = crate::shadow::Shadow::unbacked_wc_bar(start as u64, backing.as_mut_ptr(), PAGE as u64);
+    let non_wc = crate::shadow::Shadow::unbacked(start as u64, backing.as_mut_ptr(), PAGE as u64, false);
+    assert!(wc_bar.is_wc_bar());
+    assert!(!non_wc.is_wc_bar());
+
+    // Prime `ask_once` and both shadows' `watched` / `copied` state against the clean write-watched page.
+    crate::watch::ask_once(&[(start, start + PAGE)]);
+    let mut ahead_snap = Vec::new();
+    crate::watch::ahead_snapshot_into(&mut ahead_snap);
+    let _ = wc_bar.update_with_ahead(&ahead_snap, start, PAGE);
+    let _ = non_wc.update_with_ahead(&ahead_snap, start, PAGE);
+    assert!(
+        wc_bar.nothing_new_raw(&ahead_snap, start, PAGE),
+        "wc_bar clean check failed: asked_ahead={} unwatched={} ahead_snap={:?}",
+        wc_bar.asked_ahead(),
+        wc_bar.unwatched(),
+        ahead_snap
+    );
+    assert!(non_wc.nothing_new_raw(&ahead_snap, start, PAGE));
+
+    // Case 1: `WC_BAR` shadow with `pre_front_written` (`has_gpu_write = true`)
+    // and prior-flight `gpu_written = true` + clean watch pages -> MUST return `None` (no stall).
+    let wc_key = std::sync::Arc::as_ptr(&wc_bar) as usize;
+    let mut batch_wc = super::Batch::default();
+    batch_wc.pre_front_ready = true;
+    batch_wc.ahead_snap = ahead_snap.clone();
+    batch_wc.spans.push(super::refresh::SpanSlot::with_pre(&wc_bar, start, start + PAGE, start, start + PAGE, 0));
+    batch_wc.spans_at.insert(wc_key, 0);
+    batch_wc.noncarded_spans.push((wc_key, 0));
+    batch_wc.noncarded_bloom.insert(wc_key);
+    batch_wc.pre_front_written.insert(wc_key, 0);
+    let flights_wc = vec![(42u64, std::sync::Arc::new(vec![(wc_key, start, start + PAGE, true)]))];
+    let mut uploads = Vec::new();
+    let wait_wc = stage_noncarded_conflicts_with(None, &mut batch_wc, &[], &[], &flights_wc, &mut uploads, None);
+
+    // Case 2: non-`WC_BAR` non-carded shadow with `pre_front_written` + prior-flight
+    // `gpu_written = true` -> MUST still return `Some(42)` to protect `take_snapshots`.
+    let nw_key = std::sync::Arc::as_ptr(&non_wc) as usize;
+    let mut batch_nw = super::Batch::default();
+    batch_nw.pre_front_ready = true;
+    batch_nw.ahead_snap = ahead_snap;
+    batch_nw.spans.push(super::refresh::SpanSlot::with_pre(&non_wc, start, start + PAGE, start, start + PAGE, 0));
+    batch_nw.spans_at.insert(nw_key, 0);
+    batch_nw.noncarded_spans.push((nw_key, 0));
+    batch_nw.noncarded_bloom.insert(nw_key);
+    batch_nw.pre_front_written.insert(nw_key, 0);
+    let flights_nw = vec![(42u64, std::sync::Arc::new(vec![(nw_key, start, start + PAGE, true)]))];
+    let wait_nw = stage_noncarded_conflicts_with(None, &mut batch_nw, &[], &[], &flights_nw, &mut uploads, None);
+
+    crate::watch::ask_once_end();
+    // SAFETY: release our private test allocation.
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+    assert_eq!(wait_wc, None, "clean WC_BAR shadow with gpu_written must not trigger cross_noncarded fence wait");
+    assert_eq!(wait_nw, Some(42), "non-WC_BAR shadow with has_gpu_write && gpu_written must keep fence wait");
+}
+
+#[test]
+fn preupload_war_waw_pre_barrier_and_wait_sent_fence_predicates() {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    // 1. W2B-2 `should_abort_send_pace` & `wait_sent_fence` fast path.
+    assert!(!super::flight::should_abort_send_pace(0, 10));
+    assert!(!super::flight::should_abort_send_pace(10, 10));
+    assert!(!super::flight::should_abort_send_pace(10, 15));
+    assert!(super::flight::should_abort_send_pace(10, 9));
+    let prev_sent = super::flight::LAST_SENT_FENCE.load(Ordering::Acquire);
+    super::flight::note_sent_fence(prev_sent.saturating_add(1));
+    super::flight::wait_sent_fence(prev_sent.saturating_add(1));
+    assert_eq!(super::flight::SUBMIT_WAITING_FENCE.load(Ordering::Acquire), 0);
+
+    // 2. `#1551` `PreUpload` WAR/WAW pre-barrier (`BUF_SYNC_ALL -> COPY, COMMON -> COPY_DEST`) closes cleanly on D3D12.
+    let Some(host) = crate::host::host() else { return };
+    if !place::enhanced_barriers(host) {
+        return;
+    }
+    let Some((alloc, list)) = host.make_prelude() else { return };
+    let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else { return };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: 4096,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut buf: Option<ID3D12Resource> = None;
+    // SAFETY: valid device, heap properties, and buffer descriptor.
+    if unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut buf,
+        )
+    }
+    .is_err()
+    {
+        return;
+    }
+    let buf = buf.expect("buffer created");
+    // SAFETY: valid open command list and live default buffer.
+    unsafe {
+        alloc.Reset().expect("alloc reset");
+        list.Reset(&alloc, None).expect("list reset");
+        let bar = [place::borrowed_buf_barrier(
+            &buf,
+            place::BUF_SYNC_ALL,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COMMON,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+        )];
+        place::emit_buf_barriers(&list7, &bar);
+        list.Close().expect("PreUpload WAR/WAW pre-barrier must close cleanly on host D3D12");
+    }
+}
+
+#[test]
+fn fused_card_sync_and_cross_copy_barriers_close_cleanly_and_give_back_skips_none_prelude() {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    // 1. `give_back` with `prelude: None` (fused into `card_sync`) must not push into `CROSS_WORK`.
+    let before_pool = CROSS_WORK.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let rec = Arc::new(Mutex::new(Some(Recorded {
+        prelude: None,
+        _kept: Vec::new(),
+        uploads: Vec::new(),
+    })));
+    give_back(CrossWork { recorded: rec.clone() });
+    assert!(rec.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    let after_pool = CROSS_WORK.lock().unwrap_or_else(|e| e.into_inner()).len();
+    assert_eq!(before_pool, after_pool);
+
+    // 2. Verify fused `card_sync` (`last_eb` + `post_hash_eb`) followed immediately by
+    //    `cross_copy` Enhanced Barriers + `CopyBufferRegion` + `to_done` closes cleanly.
+    let Some(host) = crate::host::host() else { return };
+    if !place::enhanced_barriers(host) {
+        return;
+    }
+    let Some((alloc, list)) = host.make_prelude() else { return };
+    let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else { return };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: 4096,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let make_buf = || -> Option<ID3D12Resource> {
+        let mut buf: Option<ID3D12Resource> = None;
+        // SAFETY: valid device, heap properties, and buffer descriptor.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                .ok()?;
+        }
+        buf
+    };
+    let (Some(writer), Some(reader)) = (make_buf(), make_buf()) else { return };
+    // SAFETY: valid open command list and live default buffers with in-bounds copy.
+    unsafe {
+        alloc.Reset().expect("alloc reset");
+        list.Reset(&alloc, None).expect("list reset");
+        // Tail of `card_sync`: `post_hash_eb` WAR barrier (`COMPUTE_SHADING -> BUF_SYNC_WRITERS`).
+        let post_hash = [place::borrowed_buf_barrier(
+            &writer,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            place::BUF_SYNC_WRITERS,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_ACCESS_COMMON,
+        )];
+        place::emit_buf_barriers(&list7, &post_hash);
+        // Head of fused `cross_copy`: writer/reader pre-barriers, copy, and `to_done` post-barriers.
+        let pre = [
+            place::borrowed_buf_barrier(
+                &writer,
+                place::BUF_SYNC_ALL,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_COMMON,
+                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            ),
+            place::borrowed_buf_barrier(
+                &reader,
+                place::BUF_SYNC_ALL,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_COMMON,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+            ),
+        ];
+        place::emit_buf_barriers(&list7, &pre);
+        list.CopyBufferRegion(&reader, 0, &writer, 0, 256);
+        let (wsb, wsa, wab, waa) = CrossBufState::CopySource.to_done();
+        let (rsb, rsa, rab, raa) = CrossBufState::CopyDest.to_done();
+        let done = [
+            place::borrowed_buf_barrier(&writer, wsb, wsa, wab, waa),
+            place::borrowed_buf_barrier(&reader, rsb, rsa, rab, raa),
+        ];
+        place::emit_buf_barriers(&list7, &done);
+        list.Close().expect("fused card_sync + cross_copy barriers must close cleanly on host D3D12");
+    }
+}
+
+#[test]
+fn pending_shadow_bloom_and_coming_bundle_precomputed_metadata() {
+    let mut mem = vec![0u8; 4096];
+    let s1 = crate::shadow::Shadow::unbacked(0x1000_0000, mem.as_mut_ptr(), 4096, false);
+    let s2 = crate::shadow::Shadow::unbacked(0x2000_0000, mem.as_mut_ptr(), 4096, false);
+    let k1 = std::sync::Arc::as_ptr(&s1) as usize;
+    let k2 = std::sync::Arc::as_ptr(&s2) as usize;
+
+    // 1. W5-A1 `PENDING_SHADOW_BLOOM` tracks `has_pending` transitions with zero false negatives.
+    assert!(!s1.writes_pending());
+    s1.writing(0x1000_0000, 256);
+    assert!(s1.writes_pending());
+    assert!(crate::shadow::maybe_writes_pending(k1));
+    s1.copy_back_done(&[(0x1000_0000, 0x1000_0100)]);
+    assert!(!s1.writes_pending());
+
+    // 2. W5-A2 `ComingBundle` precomputes `unique_keys`, `spans_bounds`, `noncarded_bloom`, `noncarded_indices`.
+    let b_unique = super::aside::ComingBundle::from_refreshes(vec![
+        (s1.clone(), 0x1000_0000, 0x1000_0400),
+        (s2.clone(), 0x2000_0100, 0x2000_0800),
+    ]);
+    assert!(b_unique.unique_keys);
+    assert_eq!(b_unique.spans_bounds, (0x1000_0000, 0x2000_0800));
+    assert_eq!(b_unique.noncarded_indices, vec![(k1, 0), (k2, 1)]);
+    let mut bloom = super::refresh::NoncardedBloom::default();
+    bloom.merge_from(&b_unique.noncarded_bloom);
+    assert!(bloom.might_contain(k1));
+    assert!(bloom.might_contain(k2));
+
+    let b_dup = super::aside::ComingBundle::from_refreshes(vec![
+        (s1.clone(), 0x1000_0000, 0x1000_0200),
+        (s1.clone(), 0x1000_0200, 0x1000_0400),
+    ]);
+    assert!(!b_dup.unique_keys);
+}
+
+#[test]
+fn w6_clean_landing_short_circuit_and_other_wait_classifier() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+    const PAGE: usize = 64 << 10;
+
+    // 1. W6-4 `classify_other_wait_source` returns the newest overlapping tag.
+    let sources = vec![(1u8, 0x100, 0x300), (4u8, 0x200, 0x208), (2u8, 0x500, 0x600)];
+    assert_eq!(classify_other_wait_source(&sources, 0x100, 0x180), Some(1));
+    assert_eq!(classify_other_wait_source(&sources, 0x200, 0x210), Some(4));
+    assert_eq!(classify_other_wait_source(&sources, 0x550, 0x560), Some(2));
+    assert_eq!(classify_other_wait_source(&sources, 0x300, 0x400), None);
+
+    // 3. W6-2b: clean `only_front` non-carded shadow with `landing_touches == true`
+    //    must short-circuit inline (clear `pre_from/pre_to`, insert `batch.ahead`, return `None`).
+    // SAFETY: private write-watched allocation freed below.
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    let start = raw as usize;
+    let mut backing = vec![0u8; PAGE];
+    let sh = crate::shadow::Shadow::unbacked(start as u64, backing.as_mut_ptr(), PAGE as u64, false);
+    crate::watch::ask_once(&[(start, start + PAGE)]);
+    let mut ahead_snap = Vec::new();
+    crate::watch::ahead_snapshot_into(&mut ahead_snap);
+    let _ = sh.update_with_ahead(&ahead_snap, start, PAGE);
+    assert!(sh.nothing_new_raw(&ahead_snap, start, PAGE));
+
+    let key = std::sync::Arc::as_ptr(&sh) as usize;
+    let mut batch = super::Batch::default();
+    batch.pre_front_ready = true;
+    batch.ahead_snap = ahead_snap;
+    batch.spans.push(super::refresh::SpanSlot::with_pre(&sh, start, start + PAGE, start, start + PAGE, 0));
+    batch.spans_at.insert(key, 0);
+    batch.noncarded_spans.push((key, 0));
+    batch.noncarded_bloom.insert(key);
+    let flights = vec![(99u64, std::sync::Arc::new(vec![(key, start, start + PAGE, false)]))];
+    let landing_ranges = vec![(start, start + PAGE)];
+    let mut uploads = Vec::new();
+    let wait = stage_noncarded_conflicts_with(None, &mut batch, &[], &landing_ranges, &flights, &mut uploads, None);
+
+    crate::watch::ask_once_end();
+    // SAFETY: release our private test allocation.
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+    assert_eq!(wait, None);
+    assert!(uploads.is_empty());
+    assert_eq!(batch.spans[0].pre_from, usize::MAX);
+    assert_eq!(batch.spans[0].pre_to, 0);
+    assert_eq!(batch.ahead.get(&key), Some(&(start, start + PAGE)));
+}
+
+#[test]
+fn w9_active_nc_index_matches_naive_oracle_across_retire_narrow_and_fence_zero() {
+    let naive = |flights: &[(u64, std::sync::Arc<Vec<(usize, usize, usize, bool)>>)], key: usize|
+        -> Option<(u64, usize, usize, bool)> {
+        let mut out: Option<(u64, usize, usize, bool)> = None;
+        for (fence, reads) in flights {
+            for &(rk, lo, hi, gw) in reads.iter() {
+                if rk == key {
+                    out = Some(match out {
+                        None => (*fence, lo, hi, gw),
+                        Some((mf, mlo, mhi, mgw)) => (mf.max(*fence), mlo.min(lo), mhi.max(hi), mgw || gw),
+                    });
+                }
+            }
+        }
+        out
+    };
+
+    let mut idx = ActiveNcIndex::default();
+    let host_id = 0x1234usize;
+    let keys = [0x1000usize, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000];
+    let mut flights: Vec<(u64, std::sync::Arc<Vec<(usize, usize, usize, bool)>>)> = Vec::new();
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    // Start at `fence == 0` to verify `Option<u64>` handles fence 0 cleanly.
+    let mut next_fence = 0u64;
+    for step in 0..80 {
+        // Retire 0..=2 oldest flights.
+        let retire = ((next_u64() % 3) as usize).min(flights.len());
+        flights.drain(..retire);
+        // Append 1..=2 new flights with widening, narrowing, duplicate keys, and gpu_written toggles.
+        let add = 1 + (next_u64() % 2) as usize;
+        for _ in 0..add {
+            let mut reads = Vec::new();
+            let n_reads = 2 + (next_u64() % 6) as usize;
+            for _ in 0..n_reads {
+                let k = keys[(next_u64() as usize) % keys.len()];
+                let a = ((next_u64() % 8) as usize) * 0x1000;
+                let b = a + (1 + (next_u64() % 4) as usize) * 0x1000;
+                let gw = (next_u64() & 3) == 0;
+                reads.push((k, a, b, gw));
+            }
+            flights.push((next_fence, std::sync::Arc::new(reads)));
+            next_fence += 1 + (next_u64() % 3);
+        }
+        let min_live = idx.sync_flights(host_id, &flights);
+        assert_eq!(min_live, Some(flights[0].0));
+        for &k in &keys {
+            assert_eq!(
+                idx.query_key(k, min_live, &flights),
+                naive(&flights, k),
+                "mismatch at step {step} for key {k:#x}"
+            );
+        }
+    }
+
+    // Non-monotonic fence input `[(9, J), (8, K)]` must invalidate cache (`None`)
+    // and fall back to exact uncached scan so trailing lower fence `8` is preserved!
+    let non_mono = vec![
+        (9u64, std::sync::Arc::new(vec![(0x1000, 0x2000, 0x4000, true)])),
+        (8u64, std::sync::Arc::new(vec![(0x2000, 0x1000, 0x3000, false), (0x1000, 0x1000, 0x3000, false)])),
+    ];
+    let min_live = idx.sync_flights(host_id, &non_mono);
+    assert_eq!(min_live, None);
+    assert_eq!(idx.query_key(0x1000, min_live, &non_mono), naive(&non_mono, 0x1000));
+    assert_eq!(idx.query_key(0x2000, min_live, &non_mono), naive(&non_mono, 0x2000));
+}
+
+#[test]
+fn w9_dirty_free_runs_whole_page_skips_ranged_gaps_and_partial_page_records_it() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+    const PAGE: usize = 64 << 10;
+
+    // SAFETY: private write-watched allocation freed below.
+    let raw = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+    assert!(!raw.is_null());
+    let start = raw as usize;
+    let mut backing = vec![0u8; PAGE];
+    let sh = crate::shadow::Shadow::unbacked(start as u64, backing.as_mut_ptr(), PAGE as u64, false);
+    crate::watch::ask_once(&[(start, start + PAGE)]);
+    let mut ahead_snap = Vec::new();
+    crate::watch::ahead_snapshot_into(&mut ahead_snap);
+
+    // Partial-page range `[start + 256, start + 4096)` must populate `ranged_gaps`.
+    let partial = sh.dirty_free_runs(&ahead_snap, start + 256, 3840);
+    assert!(!partial.runs.is_empty());
+    assert_eq!(partial.ranged_gaps_len(), 1, "partial-page span must record ranged_gaps");
+    sh.commit_dirty_runs(&partial);
+
+    // Whole-page range `[start, start + PAGE)` must leave `ranged_gaps` empty (lock-free commit).
+    // SAFETY: dirty byte 0 to force a fresh write epoch.
+    unsafe { *(start as *mut u8) = 0x5A };
+    crate::watch::ask_once(&[(start, start + PAGE)]);
+    crate::watch::ahead_snapshot_into(&mut ahead_snap);
+    let whole = sh.dirty_free_runs(&ahead_snap, start, PAGE);
+    assert!(!whole.runs.is_empty());
+    assert_eq!(whole.ranged_gaps_len(), 0, "whole-page span must skip ranged_gaps for lock-free commit");
+    assert!(whole.stamp_len() > 0);
+    sh.commit_dirty_runs(&whole);
+    assert!(sh.nothing_new_raw(&ahead_snap, start, PAGE));
+
+    crate::watch::ask_once_end();
+    // SAFETY: release private test allocation.
+    assert_ne!(unsafe { VirtualFree(raw, 0, MEM_RELEASE) }, 0);
+}
+
+#[test]
+fn w10_lazy_cut_and_non_refresh_mid_cross_parity() {
+    let base = 0x5000_0000usize;
+    let writer = Shadow::unbacked(base as u64, std::ptr::null_mut(), 4096, false);
+    let reader = Shadow::unbacked(base as u64, std::ptr::null_mut(), 4096, false);
+    let noise = Shadow::unbacked((base + 0x1_0000) as u64, std::ptr::null_mut(), 4096, false);
+
+    // List 0: `Step::Refresh` noise + `Step::GpuWrite` on `writer`, with built summary (`non_refresh`).
+    let mut d0 = Deferred::default();
+    d0.copies.push(Step::Refresh(noise.clone(), base + 0x1_0000, 64));
+    d0.copies.push(Step::GpuWrite(writer.clone(), base, 64));
+    d0.build_summary();
+    // List 1: `Step::Refresh` on `reader` overlapping `writer` -> triggers `shadow_hit` & lazy `NeedAllWritten`.
+    let mut d1 = Deferred::default();
+    d1.copies.push(Step::Refresh(reader.clone(), base, 64));
+    d1.build_summary();
+
+    // 1. Reader is never written in this submission -> spliced (`None`), and `plan_mid_cross_items`
+    //    via `summary.non_refresh` emits the exact cross-copy op before list 1.
+    let two = [&d0, &d1];
+    assert_eq!(cut_for_intra_raw_items(&two, true), None);
+    let mid = plan_mid_cross_items(&two);
+    assert_eq!(mid.len(), 1);
+    assert_eq!(mid[0].0, 1);
+    assert_eq!(mid[0].1.len(), 1);
+    assert!(Arc::ptr_eq(&mid[0].1[0].reader, &reader));
+    assert!(Arc::ptr_eq(&mid[0].1[0].writer, &writer));
+    assert_eq!((mid[0].1[0].lo, mid[0].1[0].hi), (base, base + 64));
+
+    // 2. List 2 writes `reader` in the same submission -> lazy `all_written_ranges` detects it
+    //    and returns exact fallback cut `Some(1)` (matching eager Pass 1).
+    let mut d2 = Deferred::default();
+    d2.copies.push(Step::GpuWrite(reader.clone(), base, 64));
+    d2.build_summary();
+    let three = [&d0, &d1, &d2];
+    assert_eq!(cut_for_intra_raw_items(&three, true), Some(1));
+}
+
+#[test]
+fn copy_wc_nofence_matches_copy_wc_and_cross_upload_aligns_32b() {
+    // Odd-sized runs must each advance `off` to a 32-byte boundary and match
+    // `aligned_upload_runs_bytes` identically so `CROSS_RING` never overruns.
+    let runs = [(0x1000usize, 0x1000 + 37), (0x2000, 0x2000 + 4096), (0x3000, 0x3000 + 33)];
+    let expected = aligned_upload_runs_bytes(&runs);
+    assert_eq!(expected, 64 + 4096 + 64);
+
+    let mut off = 0usize;
+    for &(a, b) in &runs {
+        assert_eq!(off % 32, 0, "every PreUpload slice offset must be 32B aligned");
+        off = (off + (b - a) + 31) & !31;
+    }
+    assert_eq!(off, expected);
+
+    // Batched packing uses the padded per-item byte counts.
+    let batches = pack_upload_batches(&[expected, expected], RING_SLAB_BYTES);
+    assert_eq!(batches, vec![(0, 2, expected * 2)]);
+}

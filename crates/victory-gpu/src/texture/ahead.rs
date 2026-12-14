@@ -490,6 +490,255 @@ fn finish(jobs: Vec<Arc<Job>>) {
     crate::descriptor::host::flip_now();
 }
 
+/// Whether `resource`'s host copy currently has an in-flight background
+/// CopyQueue upload (`PENDING`), as opposed to [`there`] (`DONE`).
+pub(crate) fn pending(resource: This) -> bool {
+    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Ordering::Acquire) == PENDING)
+}
+
+/// Waits only until any `PENDING` background CopyQueue uploads among `resources`
+/// finish and run their completion callbacks (queuing slot flips into `FLIPS`),
+/// without draining unrelated world uploads. Lock-free when none are `PENDING`.
+pub(crate) fn wait_pending(resources: &[This]) -> usize {
+    if resources.is_empty() || IN_FLIGHT.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let mut serials: Vec<u64> = Vec::new();
+    for &resource in resources {
+        if let Some(copy) = crate::resource::made_copy(resource)
+            && copy.ahead.load(Ordering::Acquire) == PENDING
+            && !serials.contains(&copy.serial)
+        {
+            serials.push(copy.serial);
+        }
+    }
+    if serials.is_empty() {
+        return 0;
+    }
+    struct DrainGuard;
+    impl Drop for DrainGuard {
+        fn drop(&mut self) {
+            DRAINING.fetch_sub(1, Ordering::Release);
+        }
+    }
+    DRAINING.fetch_add(1, Ordering::AcqRel);
+    let _guard = DrainGuard;
+    QUEUE.1.notify_all();
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    let started = std::time::Instant::now();
+    while serials.iter().any(|s| way.contains_key(s)) && started.elapsed().as_millis() < 2000 {
+        way = LANDED
+            .wait_timeout(way, std::time::Duration::from_millis(50))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    serials.len()
+}
+
+/// Pure 7-point D3D12 CopyQueue + descriptor-publish eligibility predicate for
+/// `W4-A2` (`VICTORY_BAKE_COPY_QUEUE`): guarantees the destination texture is a
+/// plain SRV (`flags & 0x7 == 0`) in `D3D12_RESOURCE_STATE_COMMON` (`state == 0`),
+/// non-tiled, non-on-demand, non-movie-plane, non-aliased, non-host-written, and
+/// has no prior in-flight Direct pool-alias dependency (`!begun_before`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_queue_bake_eligible(
+    flags: u32,
+    state: u32,
+    tiled: bool,
+    on_demand: bool,
+    movie_plane: bool,
+    aliased: bool,
+    host_wrote: bool,
+    begun_before: bool,
+) -> bool {
+    (flags & 0x7) == 0
+        && state == 0
+        && !tiled
+        && !on_demand
+        && !movie_plane
+        && !aliased
+        && !host_wrote
+        && !begun_before
+}
+
+struct BakeCopyList {
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+// SAFETY: `BakeCopyList` is exclusively accessed under `BAKE_COPY_LIST` mutex;
+// D3D12 command queues, allocators, lists, and fences are free-threaded.
+unsafe impl Send for BakeCopyList {}
+
+static BAKE_COPY_LIST: Mutex<Option<BakeCopyList>> = Mutex::new(None);
+
+/// Records and executes a synchronous CopyQueue upload batch for eligible
+/// unshown decoration-bake sources (`W4-A2`, `VICTORY_BAKE_COPY_QUEUE`),
+/// bypassing `self.submitted.lock()` and `WHY_SYNC` 3D-queue drains.
+/// Returns a per-item mask indicating which `items` were uploaded and are safe
+/// for immediate `host.publish_uploaded_slot(...)`.
+pub(crate) fn copy_bake_batch(items: &[(This, u32)]) -> Option<Vec<bool>> {
+    if items.is_empty() || !crate::toggled!("VICTORY_BAKE_COPY_QUEUE") {
+        return None;
+    }
+    let queue = workers()?;
+    let mut done = vec![false; items.len()];
+    let mut ready: Vec<(usize, This, Arc<HostTexture>, Arc<Staging>, bool)> = Vec::new();
+    for (idx, &(resource, first)) in items.iter().enumerate() {
+        let Some(copy) = crate::resource::host_copy(resource) else {
+            continue;
+        };
+        if copy.flags() & 0x7 != 0
+            || copy.state.load(Ordering::Acquire) != 0
+            || copy.tiled.is_some()
+            || crate::resource::is_aliased(resource)
+            || super::host_wrote(resource as usize)
+            || crate::pool::begun_before(&copy.texture).is_some()
+        {
+            continue;
+        }
+        // Wait if an `ahead` worker is already uploading `copy` and mark `LISTED`
+        // so no background worker can race our CopyQueue upload.
+        listed(&copy);
+        if copy.state.load(Ordering::Acquire) != 0 || crate::pool::begun_before(&copy.texture).is_some() {
+            continue;
+        }
+        let was_staged = super::is_staged(resource);
+        let Some(staging) = super::staging(resource, &copy, first) else {
+            continue;
+        };
+        if !copy_queue_bake_eligible(
+            copy.flags(),
+            copy.state.load(Ordering::Acquire),
+            copy.tiled.is_some(),
+            staging.on_demand,
+            staging.movie_plane(),
+            crate::resource::is_aliased(resource),
+            super::host_wrote(resource as usize),
+            crate::pool::begun_before(&copy.texture).is_some(),
+        ) {
+            if !was_staged {
+                super::unstage(resource);
+            }
+            continue;
+        }
+        staging.exact.store(true, Relaxed);
+        staging.refresh();
+        ready.push((idx, resource, copy, staging, was_staged));
+    }
+    if ready.is_empty() {
+        return Some(done);
+    }
+    let mut slot = BAKE_COPY_LIST.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        let host = crate::host::host()?;
+        // SAFETY: plain D3D12 copy-list/allocator/fence creation on live device.
+        let created = unsafe {
+            (|| -> windows::core::Result<BakeCopyList> {
+                let allocator: ID3D12CommandAllocator =
+                    host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                let list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                list.Close()?;
+                let fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                Ok(BakeCopyList { queue: queue.clone(), allocator, list, fence, value: 0 })
+            })()
+        };
+        match created {
+            Ok(b) => *slot = Some(b),
+            Err(e) => {
+                tracing::warn!(error = %e, "W4-A2: failed to create BakeCopyList; falling back to Direct bake_list");
+                for (_, resource, _, _, was_staged) in ready {
+                    if !was_staged {
+                        super::unstage(resource);
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    let bake = slot.as_mut()?;
+    let next_val = bake.value + 1;
+    // SAFETY: `bake` allocator/list completed its prior fence wait; every
+    // `copy.texture` (`COMMON` state) and `staging.buffer` lives until after
+    // `SetEventOnCompletion` returns.
+    let cl: Option<ID3D12CommandList> = unsafe {
+        (|| -> windows::core::Result<ID3D12CommandList> {
+            bake.allocator.Reset()?;
+            bake.list.Reset(&bake.allocator, None)?;
+            for (_, _, copy, staging, _) in &ready {
+                for (i, footprint) in staging.footprints.iter().enumerate() {
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&copy.texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: staging.first - staging.level0 + i as u32,
+                        },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&staging.buffer),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: staging.base + footprint.Offset,
+                                ..*footprint
+                            },
+                        },
+                    };
+                    bake.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                }
+            }
+            bake.list.Close()?;
+            bake.list.cast()
+        })()
+        .map_err(|e| {
+            tracing::warn!(error = %e, "W4-A2: BakeCopyList recording failed; falling back to Direct bake_list");
+        })
+        .ok()
+    };
+    let Some(cl) = cl else {
+        *slot = None;
+        for (_, resource, _, _, was_staged) in ready {
+            if !was_staged {
+                super::unstage(resource);
+            }
+        }
+        return None;
+    };
+    // Post-submission (`ExecuteCommandLists` onwards): never drop the live
+    // allocator/staging or fall back to Direct while CopyQueue may still be
+    // reading them; route any `Signal`/`SetEventOnCompletion` failure to `fail`.
+    // SAFETY: `cl` is closed; `bake.allocator`, `copy.texture`, and `staging.buffer`
+    // stay live until `SetEventOnCompletion` completes.
+    let submitted = unsafe {
+        bake.queue.ExecuteCommandLists(&[Some(cl)]);
+        bake.queue
+            .Signal(&bake.fence, next_val)
+            .and_then(|()| bake.fence.SetEventOnCompletion(next_val, windows::Win32::Foundation::HANDLE::default()))
+    };
+    if let Err(e) = submitted {
+        crate::host::fail(format_args!("W4-A2: BakeCopyList post-submit wait failed ({e})"));
+    }
+    bake.value = next_val;
+    drop(slot);
+    for (idx, resource, copy, staging, was_staged) in ready {
+        staging.uploaded.store(true, Relaxed);
+        staging.dirty.store(false, Relaxed);
+        staging.note_held();
+        if staging.first == staging.level0 && copy.grown.swap(false, Relaxed) {
+            crate::descriptor::host::levels_changed(staging.memory as u64);
+        }
+        if !was_staged {
+            super::unstage(resource);
+        }
+        done[idx] = true;
+    }
+    Some(done)
+}
+
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {

@@ -33,3 +33,46 @@ fn every_number_is_worked_once_whatever_the_chunk() {
         assert!(worked.iter().all(|w| w.load(Ordering::Relaxed) == 1), "n {n}, single {single}, chunk {chunk}");
     }
 }
+
+#[test]
+fn w12_refresh_wide_guard_flushes_wc_dirty_once_on_outer_drop() {
+    use super::{WC_WIDE_FLUSHES, enter_refresh_wide, in_refresh_wide, mark_refresh_wide_wc_dirty};
+    let before = WC_WIDE_FLUSHES.load(Ordering::Relaxed);
+    {
+        // Clean scope (no WC dirty): outer drop must NOT flush.
+        let _clean = enter_refresh_wide();
+        assert!(in_refresh_wide());
+    }
+    assert!(!in_refresh_wide());
+    assert_eq!(WC_WIDE_FLUSHES.load(Ordering::Relaxed), before);
+
+    {
+        let _outer = enter_refresh_wide();
+        {
+            let _inner = enter_refresh_wide();
+            mark_refresh_wide_wc_dirty();
+        }
+        // Inner drop must preserve `wc_dirty` and NOT flush early.
+        assert!(in_refresh_wide());
+        assert_eq!(WC_WIDE_FLUSHES.load(Ordering::Relaxed), before);
+    }
+    // Outermost drop flushes exactly once and resets TLS state.
+    assert!(!in_refresh_wide());
+    assert_eq!(WC_WIDE_FLUSHES.load(Ordering::Relaxed), before + 1);
+}
+
+#[test]
+fn w13_passes_hot_defaults_zero_and_subpool_never_spins() {
+    use super::{hot, passes_hot_us, set_passes_hot, wide};
+    set_passes_hot(None);
+    if std::env::var_os("VICTORY_PASSES_HOT").is_none() {
+        // Under `cfg!(test)` the default stays `0` (in prod `1` us keeps CCD1
+        // warm for fast `GetWriteWatch` IPIs).
+        assert_eq!(passes_hot_us(), 0);
+    }
+    // Even if `passes_hot_us > 0` and `_hot` is held, `SubPool::stay_awake()` must stay `false`.
+    set_passes_hot(Some(150));
+    let _hot = hot();
+    assert!(!wide::sub_pool().stay_awake());
+    set_passes_hot(None);
+}

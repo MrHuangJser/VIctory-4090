@@ -205,3 +205,17 @@ fn the_tests_after_this_have_busy_threads_beside_them() {
     let on = RAN_ON.load(Ordering::Relaxed);
     println!("{threads} busy threads, on logical processors {on:#x}: {rate:.0} passes a second; one more thread: 256 passes in {one:.1} ms");
 }
+
+#[test]
+fn ask_core_mode_parses_sibling_core_ccd1_and_defaults_sibling() {
+    assert_eq!(ask_core_mode_for(None), AskCore::Sibling);
+    assert_eq!(ask_core_mode_for(Some("")), AskCore::Sibling);
+    assert_eq!(ask_core_mode_for(Some("sibling")), AskCore::Sibling);
+    assert_eq!(ask_core_mode_for(Some(" SIB ")), AskCore::Sibling);
+    assert_eq!(ask_core_mode_for(Some("1")), AskCore::Sibling);
+    assert_eq!(ask_core_mode_for(Some("core")), AskCore::Core);
+    assert_eq!(ask_core_mode_for(Some("CCD1_CORE")), AskCore::Core);
+    assert_eq!(ask_core_mode_for(Some("ccd1")), AskCore::Ccd1);
+    assert_eq!(ask_core_mode_for(Some("off")), AskCore::Ccd1);
+    assert_eq!(ask_core_mode_for(Some("0")), AskCore::Ccd1);
+}

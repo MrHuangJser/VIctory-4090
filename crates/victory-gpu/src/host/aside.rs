@@ -20,7 +20,6 @@ pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 /// shared via `Arc` so `HostList::take_coming()` attaches all ~10,700 bindless
 /// refreshes in O(1) without splicing `Deferred::copies`, cloning `Arc<Shadow>`s,
 /// or rebuilding `DeferredSummary` on `victory-submit`.
-#[derive(Default)]
 pub(crate) struct ComingBundle {
     /// Unique `(shadow, from, to, flags)` entries (`flags`: bit 2 = noncarded,
     /// bit 3 = `asked_ahead`, bit 4 = `is_guarded`).
@@ -31,6 +30,29 @@ pub(crate) struct ComingBundle {
     /// when the bundle was built, so `ask_first` can include any that became
     /// `asked_ahead()` before `Host::submit` without falling back to `ask_more`.
     pub(crate) unknown_ask_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Precomputed `(min_from, max_to)` bounds across `spans` (`W5-A2`).
+    pub(crate) spans_bounds: (usize, usize),
+    /// Precomputed 4096-bit non-carded Bloom words matching `NoncardedBloom` (`W5-A2`).
+    pub(crate) noncarded_bloom: [u64; 64],
+    /// Precomputed `(key, span_idx)` entries for non-carded spans (`W5-A2`).
+    pub(crate) noncarded_indices: Vec<(usize, u32)>,
+    /// True when every entry in `spans` has a distinct `Arc::as_ptr(shadow)` key,
+    /// enabling the zero-`SpansL1`-thrash bulk-load fast path in `Batch::copy_spans`.
+    pub(crate) unique_keys: bool,
+}
+
+impl Default for ComingBundle {
+    fn default() -> Self {
+        Self {
+            spans: Vec::new(),
+            ask_ranges: Vec::new(),
+            unknown_ask_spans: Vec::new(),
+            spans_bounds: (usize::MAX, 0),
+            noncarded_bloom: [0u64; 64],
+            noncarded_indices: Vec::new(),
+            unique_keys: true,
+        }
+    }
 }
 
 impl ComingBundle {
@@ -38,14 +60,29 @@ impl ComingBundle {
         let mut spans = Vec::with_capacity(refreshes.len());
         let mut ask_ranges = Vec::with_capacity(refreshes.len());
         let mut unknown_ask_spans = Vec::new();
+        let mut spans_min = usize::MAX;
+        let mut spans_max = 0usize;
+        let mut noncarded_bloom = [0u64; 64];
+        let mut noncarded_indices = Vec::new();
+        let mut seen_keys: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> =
+            std::collections::HashSet::with_capacity_and_hasher(refreshes.len(), Default::default());
+        let mut unique_keys = true;
         for (shadow, from_u64, to_u64) in refreshes {
             let (from, to) = (from_u64 as usize, to_u64 as usize);
             if from >= to {
                 continue;
             }
+            let key = std::sync::Arc::as_ptr(&shadow) as usize;
+            if unique_keys && !seen_keys.insert(key) {
+                unique_keys = false;
+            }
+            let idx = spans.len() as u32;
             let mut f = 0u8;
             if !shadow.carded() && !shadow.in_place() {
                 f |= 4;
+                noncarded_indices.push((key, idx));
+                let (w, bit) = super::refresh::noncarded_bloom_word_bit(key);
+                noncarded_bloom[w] |= bit;
             }
             if shadow.asked_ahead() {
                 f |= 8;
@@ -55,6 +92,8 @@ impl ComingBundle {
             } else {
                 unknown_ask_spans.push((shadow.clone(), from, to));
             }
+            spans_min = spans_min.min(from);
+            spans_max = spans_max.max(to);
             spans.push((shadow, from, to, f));
         }
         if ask_ranges.len() > 1 {
@@ -71,7 +110,15 @@ impl ComingBundle {
             }
             ask_ranges.truncate(out + 1);
         }
-        std::sync::Arc::new(Self { spans, ask_ranges, unknown_ask_spans })
+        std::sync::Arc::new(Self {
+            spans,
+            ask_ranges,
+            unknown_ask_spans,
+            spans_bounds: (spans_min, spans_max),
+            noncarded_bloom,
+            noncarded_indices,
+            unique_keys,
+        })
     }
 }
 

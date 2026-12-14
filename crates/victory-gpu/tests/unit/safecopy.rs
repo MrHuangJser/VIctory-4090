@@ -572,3 +572,106 @@ fn page_diff_copy_matches_and_handles_faults() {
         VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
     }
 }
+
+#[test]
+fn changed_avx2_4x32_fast_skip_covers_all_alignments_every_byte_and_page_faults() {
+    assert!(on());
+    let (a, b) = (Pages::new(2 << 12), Pages::new(2 << 12));
+    a.fill();
+    // SAFETY: both allocations are 8 KiB readable/writable.
+    unsafe {
+        // 1. Every byte position 0..128 changed individually at 128B-aligned and
+        //    32/64/96B-unaligned starts across 0..=17 records.
+        for start_rec in 0..4usize {
+            let start_off = start_rec * 32;
+            for count in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 12, 17] {
+                let bytes = count * 32;
+                std::ptr::copy_nonoverlapping(a.0.add(start_off), b.0.add(start_off), bytes);
+                let mut bits = vec![0u64; count.div_ceil(64).max(1)];
+                assert!(changed(a.0.add(start_off), b.0.add(start_off), count, &mut bits));
+                assert!(bits.iter().all(|&w| w == 0), "identical range must report zero changed bits");
+            }
+            // Test every single byte offset in a 4-record (128B) window inside an 8-record span.
+            let count = 8usize;
+            for byte_pos in 0..128usize {
+                std::ptr::copy_nonoverlapping(a.0.add(start_off), b.0.add(start_off), count * 32);
+                let abs = start_off + byte_pos;
+                let orig = a.0.add(abs).read();
+                a.0.add(abs).write(orig ^ 0x5A);
+                let mut bits = [0u64; 1];
+                assert!(changed(a.0.add(start_off), b.0.add(start_off), count, &mut bits));
+                let expect_rec = byte_pos / 32;
+                assert_eq!(
+                    bits[0],
+                    1u64 << expect_rec,
+                    "start_rec={start_rec} byte_pos={byte_pos}: wrong bitmask"
+                );
+                assert_eq!(
+                    std::slice::from_raw_parts(a.0.add(start_off), count * 32),
+                    std::slice::from_raw_parts(b.0.add(start_off), count * 32),
+                );
+                a.0.add(abs).write(orig);
+            }
+        }
+        // 2. Multiple simultaneous diffs within a single 4x32B aligned group.
+        std::ptr::copy_nonoverlapping(a.0, b.0, 256);
+        for rec in [0usize, 2, 3, 5] {
+            a.0.add(rec * 32 + 17).write(a.0.add(rec * 32 + 17).read() ^ 0xFF);
+        }
+        let mut bits = [0u64; 1];
+        assert!(changed(a.0, b.0, 8, &mut bits));
+        assert_eq!(bits[0], (1 << 0) | (1 << 2) | (1 << 3) | (1 << 5));
+        assert_eq!(std::slice::from_raw_parts(a.0, 256), std::slice::from_raw_parts(b.0, 256));
+
+        // 3. Page-boundary fault: page 0 is readable (128 records = 4096 B), page 1 is PAGE_NOACCESS.
+        let mut old = 0;
+        std::ptr::copy_nonoverlapping(a.0, b.0, 4096);
+        a.0.add(127 * 32 + 5).write(a.0.add(127 * 32 + 5).read() ^ 0x3C);
+        VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+        let mut bits = [0u64; 4];
+        assert!(!changed(a.0, b.0, 140, &mut bits), "must fault cleanly on page 1");
+        assert_eq!(bits[0], 0);
+        assert_eq!(bits[1], 1u64 << 63, "last record on page 0 must be committed before page 1 fault");
+        assert_eq!(bits[2], 0, "no bits on faulting page 1 may be set");
+        VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+    }
+}
+
+#[test]
+fn copy_wc_nofence_matches_copy_wc_and_recovers_on_fault() {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READWRITE, VirtualProtect};
+    assert!(on());
+    let src = Pages::new(16 << 10);
+    let dst_wc = Pages::new(16 << 10);
+    let dst_nf = Pages::new(16 << 10);
+    // SAFETY: initialized owned pages.
+    unsafe {
+        for i in 0..(16 << 10) {
+            src.0.add(i).write(((i.wrapping_mul(37)) ^ (i >> 3)) as u8);
+        }
+        for &(off, len) in &[(0usize, 128usize), (0, 256), (3, 517), (17, 4096), (0, 8192), (1, 12345)] {
+            std::ptr::write_bytes(dst_wc.0, 0xAA, 16 << 10);
+            std::ptr::write_bytes(dst_nf.0, 0xAA, 16 << 10);
+            assert!(copy_wc(dst_wc.0.add(off), src.0.add(off), len));
+            assert!(copy_wc_nofence(dst_nf.0.add(off), src.0.add(off), len));
+            std::arch::x86_64::_mm_sfence();
+            assert_eq!(
+                std::slice::from_raw_parts(dst_wc.0, 16 << 10),
+                std::slice::from_raw_parts(dst_nf.0, 16 << 10),
+                "off={off} len={len}"
+            );
+        }
+        // Fault recovery via `victory_safe_copy_wc_nofence_failed`: page 1 is PAGE_NOACCESS.
+        let mut old = 0;
+        VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+        assert!(!copy_wc_nofence(dst_nf.0, src.0, 8192));
+        std::arch::x86_64::_mm_sfence();
+        VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+
+        // Destination write faults in `victory_safe_copy_wc_nofence` must NOT be
+        // misclassified as recoverable source read faults.
+        let wc_nf_rip = victory_safe_copy_wc_nofence_at as *const () as usize;
+        assert!(failing_exit(wc_nf_rip, false).is_some());
+        assert!(failing_exit(wc_nf_rip, true).is_none());
+    }
+}

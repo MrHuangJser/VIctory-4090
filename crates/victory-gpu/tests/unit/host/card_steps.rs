@@ -697,7 +697,7 @@ fn shared_scratch_root_constants_plan_and_record_on_gpu() {
     let chunk_ptr = list.shared_scratch.lock().unwrap().chunks[0].0.data as *mut u8;
     assert!(matches!(
         list.deferred().copies[1],
-        Step::Fill(dst, src, 0x20, Some(FillTo::Buffer(_, 256)))
+        Step::Fill(dst, src, 0x20, Some(FillTo::SharedChunk(0, 256)))
             if dst == chunk_ptr as usize + 256 && src == cpu_base + 0x30
     ));
     list.deferred().copies.clear();
@@ -1321,4 +1321,13 @@ fn perf_screen_cbv_gap_coalesce() {
     println!(
         "perf_screen_cbv_gap_coalesce ({FILLS} 192B CBVs: {n_strict} -> {n_gap} CopyBufferRegions): strict med={b_med:.1}us (p95={b_p95:.1}) -> 256B-gap med={o_med:.1}us (p95={o_p95:.1}, iqr={o_iqr:.1}) ({pct:+.1}%)"
     );
+}
+
+#[test]
+fn w14_fill_to_shared_chunk_resolves_in_bounds_and_rejects_oob() {
+    let chunks = [10u64, 20, 30];
+    assert_eq!(resolve_fill_chunk(&chunks, 0), Some(&10));
+    assert_eq!(resolve_fill_chunk(&chunks, 2), Some(&30));
+    assert_eq!(resolve_fill_chunk(&chunks, 3), None);
+    assert_eq!(resolve_fill_chunk(&chunks, u32::MAX), None);
 }

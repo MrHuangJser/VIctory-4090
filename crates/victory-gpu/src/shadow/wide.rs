@@ -468,10 +468,10 @@ impl SubPool {
 
     #[inline]
     pub(super) fn stay_awake(&self) -> bool {
-        let most = passes_hot_us();
-        most != 0
-            && workers().hot.load(Ordering::Acquire) > 0
-            && now_us().saturating_sub(self.busy_at.load(Ordering::Relaxed)) < most
+        // Never spin `victory-wide-sub-0..3` at `ABOVE_NORMAL` on CCD1:
+        // measured in Wave 12 (`22516.log`) to peg CCD1 cores to 88-100% RED
+        // and inflate `GetWriteWatch` `KeFlushTb` IPIs by 4.5x.
+        false
     }
 
     pub(super) fn help_once(&self, start_slot: usize) -> bool {

@@ -195,14 +195,78 @@ fn working() -> bool {
     on() && HOOKED.load(Acquire)
 }
 
+const _: () = assert!(cfg!(target_endian = "little"));
+const _: () = assert!(SLOTS_A_BLOCK.is_multiple_of(8));
+
 /// The adopted heap: its first byte, slots and blocks, and the journal's
 /// tables the sync reads (the cells point at these and the others).
 struct Tables {
     start: usize,
     count: usize,
     blocks: usize,
+    /// 8-byte aligned leaked byte slice of `(count + 1).next_multiple_of(8)` bytes.
     slots: &'static [AtomicU8],
     marks: &'static [AtomicU8],
+}
+
+/// Loads 8 contiguous slot bytes atomically on x86-64 via an 8-byte aligned
+/// `mov` (hardware-atomic wrt concurrent ASM stub byte stores without Rust
+/// mixed-size atomic aliasing).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn load_slot_word_u64(ptr: *const AtomicU8) -> u64 {
+    let out: u64;
+    // SAFETY: `ptr` is 8-byte aligned inside the leaked `slots` buffer.
+    unsafe {
+        std::arch::asm!(
+            "mov {out}, qword ptr [{ptr}]",
+            ptr = in(reg) ptr,
+            out = out(reg) out,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    out
+}
+
+/// Atomically exchanges 8 contiguous slot bytes with `0` on x86-64 via
+/// `xchg qword ptr [ptr], reg` (implicit `LOCK` prefix: full barrier +
+/// hardware-atomic wrt concurrent ASM stub byte stores).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn swap_slot_word_u64(ptr: *const AtomicU8) -> u64 {
+    let mut val: u64 = 0;
+    // SAFETY: `ptr` is 8-byte aligned inside the leaked `slots` buffer.
+    unsafe {
+        std::arch::asm!(
+            "xchg qword ptr [{ptr}], {val}",
+            ptr = in(reg) ptr,
+            val = inout(reg) val,
+            options(nostack, preserves_flags),
+        );
+    }
+    val
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+unsafe fn load_slot_word_u64(ptr: *const AtomicU8) -> u64 {
+    let mut bytes = [0u8; 8];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        // SAFETY: `ptr..ptr+8` lies inside the leaked `slots` buffer.
+        *b = unsafe { (*ptr.add(i)).load(Relaxed) };
+    }
+    u64::from_le_bytes(bytes)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+unsafe fn swap_slot_word_u64(ptr: *const AtomicU8) -> u64 {
+    let mut bytes = [0u8; 8];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        // SAFETY: `ptr..ptr+8` lies inside the leaked `slots` buffer.
+        *b = unsafe { (*ptr.add(i)).swap(0, AcqRel) };
+    }
+    u64::from_le_bytes(bytes)
 }
 
 static ADOPTED: std::sync::RwLock<Option<Tables>> = std::sync::RwLock::new(None);
@@ -238,11 +302,16 @@ fn adopt_now(start: usize, count: usize) -> bool {
     let bytes =
         |n: usize| -> &'static [AtomicU8] { Box::leak((0..n).map(|_| AtomicU8::new(0)).collect()) };
     let deltas: &'static [AtomicU64] = Box::leak((0..=blocks).map(|_| AtomicU64::new(0)).collect());
-    let (slots, marks, told) = (
-        bytes(count + 1),
-        bytes((blocks + 1) * LINE),
-        bytes((blocks + 1) * LINE),
-    );
+    // 8-byte aligned leaked byte table (`+1` guard byte, rounded up to 8 bytes)
+    // so `take()` can read/swap 8-slot qwords via x86-64 `asm!` while ASM stubs
+    // and `note()` write byte offsets `0..=count`.
+    let word_count = (count + 1).div_ceil(8);
+    let aligned_raw: &'static mut [u64] = Box::leak(vec![0u64; word_count].into_boxed_slice());
+    // SAFETY: `aligned_raw` is a leaked, 8-byte aligned, zeroed buffer of `word_count * 8` bytes;
+    // `AtomicU8` has size 1, align 1, and identical layout to `u8`.
+    let slots: &'static [AtomicU8] =
+        unsafe { std::slice::from_raw_parts(aligned_raw.as_ptr().cast::<AtomicU8>(), word_count * 8) };
+    let (marks, told) = (bytes((blocks + 1) * LINE), bytes((blocks + 1) * LINE));
     // Everything written before: the first round reads the heap whole.
     slots[..count].iter().for_each(|s| s.store(RECORD, Relaxed));
     (0..blocks).for_each(|block| marks[block * LINE].store(1, Relaxed));
@@ -396,6 +465,9 @@ fn note(at: usize, n: usize, note: u8) {
         CELLS.blocks.load(Acquire),
         CELLS.told.load(Acquire),
     );
+    if slots.is_null() {
+        return;
+    }
     // SAFETY: the tables are leaked, as long as the length says; every index
     // is of a byte inside the heap.
     unsafe {
@@ -589,13 +661,34 @@ pub(crate) fn tell_watch() {
     if len == 0 || told.is_null() {
         return;
     }
+    let base_block = base / BLOCK;
+    let mut cur_word = usize::MAX;
+    let mut cur_mask = 0u64;
+    let mut told_n = 0u64;
     for block in 0..len.div_ceil(BLOCK) {
         // SAFETY: the table is leaked, as long as the length says.
         let mark = unsafe { &*told.add(block * LINE) };
         if mark.load(Relaxed) != 0 && mark.swap(0, AcqRel) != 0 {
-            crate::watch::written_beside(base + block * BLOCK);
-            COUNTS[TOLD].fetch_add(1, Relaxed);
+            let abs_block = base_block + block;
+            let word = abs_block >> 6;
+            let bit = 1u64 << (abs_block & 63);
+            if word == cur_word {
+                cur_mask |= bit;
+            } else {
+                if cur_mask != 0 {
+                    crate::watch::written_beside_word(cur_word, cur_mask);
+                }
+                cur_word = word;
+                cur_mask = bit;
+            }
+            told_n += 1;
         }
+    }
+    if cur_mask != 0 {
+        crate::watch::written_beside_word(cur_word, cur_mask);
+    }
+    if told_n > 0 {
+        COUNTS[TOLD].fetch_add(told_n, Relaxed);
     }
 }
 
@@ -610,7 +703,7 @@ pub(crate) fn reguard(start: u64, take: impl Fn(usize, usize) -> Vec<(usize, usi
         return;
     }
     let (first, last) = (base / BLOCK, (base + len).div_ceil(BLOCK));
-    if (first..last).all(|block| crate::watch::guards_any(block * BLOCK, 1)) {
+    if crate::watch::guards_all(first, last) {
         return;
     }
     let open = crate::watch::unguarded(first, last);
@@ -633,13 +726,25 @@ pub(crate) fn reguard(start: u64, take: impl Fn(usize, usize) -> Vec<(usize, usi
 /// call, as runs `(first, count)` within a block each, their notes cleared;
 /// `None` if it is not the hooked heap. Slots noted as no record, or given
 /// back, are cleared and left out: they are not read.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
+    take_up_to(start, usize::MAX)
+}
+
+/// Like [`take`], scanning strictly slots `< limit` (e.g. `mirrored_count`)
+/// so frame-allocator tail slots past the mirrored range incur zero `xchg`
+/// traffic and zero empty `descriptor::sync_heaps` jobs. Slots `>= limit` are
+/// left untouched.
+pub(crate) fn take_up_to(start: u64, limit: usize) -> Option<Vec<(u32, u32)>> {
     let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
     let t = adopted.as_ref().filter(|t| t.start == start as usize)?;
+    let cap = limit.min(t.count);
+    let block_limit = cap.div_ceil(SLOTS_A_BLOCK).min(t.blocks);
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut seen = [0u64; 4];
     let mut blocks = 0;
-    for block in 0..t.blocks {
+    const ALL_RECORD: u64 = u64::from_ne_bytes([RECORD; 8]);
+    for block in 0..block_limit {
         let mark = &t.marks[block * LINE];
         // Cleared before its slots are read: a note made meanwhile marks it again.
         if mark.load(Relaxed) == 0 || mark.swap(0, AcqRel) == 0 {
@@ -647,27 +752,88 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
         }
         blocks += 1;
         let first = block * SLOTS_A_BLOCK;
-        for (i, slot) in t.slots[first..(first + SLOTS_A_BLOCK).min(t.count)]
-            .iter()
-            .enumerate()
-        {
-            if slot.load(Relaxed) == 0 {
-                continue;
-            }
-            let state = slot.swap(0, AcqRel);
-            seen[usize::from(state.min(3))] += 1;
-            if state != RECORD {
-                continue;
-            }
-            let index = (first + i) as u32;
-            match runs.last_mut() {
-                Some((at, n))
-                    if *at + *n == index && !(index as usize).is_multiple_of(SLOTS_A_BLOCK) =>
-                {
-                    *n += 1
+        let block_end = (first + SLOTS_A_BLOCK).min(t.count);
+        let end_slot = block_end.min(cap);
+        let first_word = first / 8;
+        let end_word = end_slot.div_ceil(8);
+        for w in first_word..end_word {
+            let base_idx = w * 8;
+            if base_idx + 8 > end_slot {
+                // Partial tail word straddling `cap`: swap only bytes `< end_slot`
+                // so slots `>= cap` stay strictly untouched.
+                for off in 0..(end_slot - base_idx) {
+                    let slot = &t.slots[base_idx + off];
+                    if slot.load(Relaxed) == 0 {
+                        continue;
+                    }
+                    let state = slot.swap(0, AcqRel);
+                    if state == 0 {
+                        continue;
+                    }
+                    seen[usize::from(state.min(3))] += 1;
+                    if state != RECORD {
+                        continue;
+                    }
+                    let index = (base_idx + off) as u32;
+                    match runs.last_mut() {
+                        Some((at, n))
+                            if *at + *n == index && !(index as usize).is_multiple_of(SLOTS_A_BLOCK) =>
+                        {
+                            *n += 1
+                        }
+                        _ => runs.push((index, 1)),
+                    }
                 }
-                _ => runs.push((index, 1)),
+                continue;
             }
+            // SAFETY: `t.slots` is 8-byte aligned with `word_count * 8` bytes and
+            // `base_idx + 8 <= t.slots.len()`.
+            let word_ptr = unsafe { t.slots.as_ptr().add(base_idx) };
+            // SAFETY: `word_ptr` is 8-byte aligned inside `t.slots`.
+            if unsafe { load_slot_word_u64(word_ptr) } == 0 {
+                continue;
+            }
+            // SAFETY: `word_ptr` is 8-byte aligned inside `t.slots`.
+            let raw = unsafe { swap_slot_word_u64(word_ptr) };
+            if raw == 0 {
+                continue;
+            }
+            if raw == ALL_RECORD {
+                seen[usize::from(RECORD)] += 8;
+                let index = base_idx as u32;
+                match runs.last_mut() {
+                    Some((at, n))
+                        if *at + *n == index && !(index as usize).is_multiple_of(SLOTS_A_BLOCK) =>
+                    {
+                        *n += 8
+                    }
+                    _ => runs.push((index, 8)),
+                }
+                continue;
+            }
+            let bytes = raw.to_le_bytes();
+            for (off, &state) in bytes.iter().enumerate() {
+                if state == 0 {
+                    continue;
+                }
+                seen[usize::from(state.min(3))] += 1;
+                if state != RECORD {
+                    continue;
+                }
+                let index = (base_idx + off) as u32;
+                match runs.last_mut() {
+                    Some((at, n))
+                        if *at + *n == index && !(index as usize).is_multiple_of(SLOTS_A_BLOCK) =>
+                    {
+                        *n += 1
+                    }
+                    _ => runs.push((index, 1)),
+                }
+            }
+        }
+        // Preserve block mark if unread tail slots `>= cap` remain dirty in this block.
+        if end_slot < block_end && t.slots[end_slot..block_end].iter().any(|s| s.load(Relaxed) != 0) {
+            mark.store(1, Release);
         }
     }
     for (count, n) in [

@@ -1032,6 +1032,39 @@ pub(crate) fn wait_published_sent() {
 /// without `VICTORY_SUBMIT_SPLIT` never touches it.
 pub(super) static EVER_PUBLISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Highest monotonic `host.fence` value already signalled on `host.queue`.
+/// Updated with `Release` immediately after every `queue.Signal(&self.fence, v)`.
+pub(super) static LAST_SENT_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// When `victory-submit` is blocked in [`wait_sent_fence`] waiting for a
+/// published submission's fence to be signalled on `host.queue`, holds that
+/// target fence so [`sender`]'s `VICTORY_SEND_PRESENT_PACE` loop aborts its
+/// sleep immediately instead of stalling `cross_noncarded` behind a paced Present.
+pub(super) static SUBMIT_WAITING_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct SubmitWaitGuard;
+
+impl Drop for SubmitWaitGuard {
+    #[inline]
+    fn drop(&mut self) {
+        SUBMIT_WAITING_FENCE.store(0, Ordering::Release);
+    }
+}
+
+/// Records that `fence` has been signalled on `host.queue`.
+#[inline]
+pub(super) fn note_sent_fence(fence: u64) {
+    LAST_SENT_FENCE.fetch_max(fence, Ordering::Release);
+}
+
+/// Whether `send_present_pace` should abort its sleep immediately because
+/// `victory-submit` is blocked in [`wait_sent_fence`] waiting for a fence that
+/// has not yet been signalled on `host.queue`.
+#[inline]
+pub(super) fn should_abort_send_pace(waiting_fence: u64, last_sent_fence: u64) -> bool {
+    waiting_fence != 0 && last_sent_fence < waiting_fence
+}
+
 /// Waits until [`sender`] has sent every submission published so far.
 pub(super) fn wait_sent() {
     // (Set by the thread that publishes, under the submission lock, which
@@ -1046,6 +1079,32 @@ pub(super) fn wait_sent() {
     let waiting = std::time::Instant::now();
     let _waiting = crate::timeline::span("waiting for published submissions to be sent");
     while sends.1 != sends.2 {
+        sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
+    }
+    SEND_STATS[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Waits until `host.fence` has been signalled up to at least `wait_val` on
+/// `host.queue`. Lock-free when `LAST_SENT_FENCE >= wait_val`, and signals
+/// [`SUBMIT_WAITING_FENCE`] when blocking so `VICTORY_SEND_PRESENT_PACE` aborts
+/// its sleep immediately instead of stalling `cross_noncarded` behind a Present.
+pub(super) fn wait_sent_fence(wait_val: u64) {
+    if wait_val == 0
+        || !EVER_PUBLISHED.load(Ordering::Relaxed)
+        || IN_SENDER.get()
+        || LAST_SENT_FENCE.load(Ordering::Acquire) >= wait_val
+    {
+        return;
+    }
+    SUBMIT_WAITING_FENCE.store(wait_val, Ordering::Release);
+    let _guard = SubmitWaitGuard;
+    let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    if LAST_SENT_FENCE.load(Ordering::Acquire) >= wait_val || sends.1 == sends.2 {
+        return;
+    }
+    let waiting = std::time::Instant::now();
+    let _waiting = crate::timeline::span("waiting for published fence to be sent");
+    while LAST_SENT_FENCE.load(Ordering::Acquire) < wait_val && sends.1 != sends.2 {
         sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
     }
     SEND_STATS[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1169,6 +1228,12 @@ pub(super) fn sender() {
                             let mut preprep_blocked = false;
                             // SAFETY: plain D3D12 fence completion query.
                             while unsafe { host.fence.GetCompletedValue() } < wait_fence {
+                                if should_abort_send_pace(
+                                    SUBMIT_WAITING_FENCE.load(Ordering::Acquire),
+                                    LAST_SENT_FENCE.load(Ordering::Acquire),
+                                ) {
+                                    break;
+                                }
                                 let now = std::time::Instant::now();
                                 if now >= deadline {
                                     break;
@@ -1228,7 +1293,9 @@ pub(super) fn sender() {
                         // and `relay` never stall behind it.
                         // SAFETY: `host.queue` and `host.fence` are live; `victory-send`
                         // executes all `SENDS` items in strict monotonic fence order.
-                        let _ = unsafe { host.queue.Signal(&host.fence, unspent_fence) };
+                        if unsafe { host.queue.Signal(&host.fence, unspent_fence) }.is_ok() {
+                            note_sent_fence(unspent_fence);
+                        }
                         host.card_sent();
                         LINE_MOVED.notify_one();
                         RELAY_MOVED.notify_one();

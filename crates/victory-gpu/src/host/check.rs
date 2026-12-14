@@ -1518,7 +1518,7 @@ impl Host {
         wbi::probe_detail(&self.device, "card_take_after", || {
             format!("dirty={} decl={} own={}", take.dirty.len(), take.declared.len(), take.own.is_some())
         });
-        self.card_record(take, order, flown, is_compute)
+        self.card_record(take, order, flown, is_compute, None)
     }
 
     /// [`Host::card_before`]'s first half: what changed on the copies' CPU
@@ -1613,15 +1613,29 @@ impl Host {
         })
     }
 
+    /// Whether `card_sync` will be deferred into `h.lists[0]` instead of
+    /// executing eagerly on `self.queue` (requires Enhanced Barriers + narrow
+    /// access + `coalesce_card_exec` and no diagnostics `wbi_sync_list` force).
+    pub(super) fn can_defer_card_sync(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let force_sync_exec = wbi_sync_list();
+        #[cfg(not(feature = "diagnostics"))]
+        let force_sync_exec = false;
+        !force_sync_exec && coalesce_card_exec() && self.enhanced_barriers() && place::narrow_access()
+    }
+
     /// [`Host::card_before`]'s second half: the list that sends what was
     /// taken goes to the queue (`order`, if held, is let go once it is
     /// there), and the compare of the declared ranges is recorded.
+    /// When `fused_cross` is `Some`, its `cross_copy` commands are recorded
+    /// directly onto the tail of `card_sync`'s open command list (`W3-C1`).
     pub(super) fn card_record(
         &self,
         take: CardTake,
         order: Option<std::sync::MutexGuard<'_, u64>>,
         flown: bool,
         is_compute: bool,
+        mut fused_cross: Option<super::flight::PooledCrossJob>,
     ) -> Option<CardPlan> {
         use std::sync::Arc;
         let CardTake {
@@ -1647,15 +1661,7 @@ impl Host {
         let mut deferred_sync: Option<ID3D12CommandList> = None;
         #[cfg(feature = "diagnostics")]
         let mut deferred_sync_wbi: u32 = 0;
-        #[cfg(feature = "diagnostics")]
-        let force_sync_exec = wbi_sync_list();
-        #[cfg(not(feature = "diagnostics"))]
-        let force_sync_exec = false;
-        let defer_sync = order.is_none()
-            && !force_sync_exec
-            && coalesce_card_exec()
-            && self.enhanced_barriers()
-            && place::narrow_access();
+        let defer_sync = order.is_none() && self.can_defer_card_sync();
         if !dirty.is_empty() {
             let sync = CARD_WORK
                 .lock()
@@ -1945,6 +1951,16 @@ impl Host {
                         list7.Barrier(&[group]);
                         crate::barstat::enhanced(0, post_hash_eb.len(), 0);
                         post_hash_eb.clear();
+                    }
+                    if let Some(cross_job) = fused_cross.take() {
+                        step = "cross::record_on_open_list";
+                        super::cross::record_on_open_list(
+                            self,
+                            list,
+                            &cross_job.ops,
+                            cross_job.uploads,
+                            cross_job.slot,
+                        )?;
                     }
                     crate::cardmeter::end(list, timed);
                     #[cfg(feature = "diagnostics")]
