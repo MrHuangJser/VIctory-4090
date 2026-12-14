@@ -7068,6 +7068,12 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let has_merged_committed_attr = is_merged_q
+            && self.rq.attr_loads.values().any(|al| {
+                !al.candidate
+                    && matches!(al.source, AttrSource::Merged(midx) if self.rq.merged_queries[midx].queries.contains(&qidx))
+            });
+        let cache_committed_hit = has_dom_single_committed_attr || has_merged_committed_attr;
         let can_skip_invalid = !is_merged_q && all_single_committed_dom;
 
         // 4. Sanitize `RayDesc` and emit `dx.op.rayQuery_TraceRayInline`!
@@ -7504,7 +7510,7 @@ impl<'a> Lower<'a> {
         });
         let needs_hit_getters = needs_u || needs_v || needs_ff;
         let (done_hit, cached_sent, cached_u, cached_v, cached_ff) =
-            if needs_sent || needs_hit_getters || has_dom_single_committed_attr {
+            if needs_sent || needs_hit_getters || cache_committed_hit {
                 let st_i = self
                     .s
                     .ray_query_state_i32(done_blk, rq, rq_op::COMMITTED_STATUS);
@@ -7661,7 +7667,7 @@ impl<'a> Lower<'a> {
             post_blk
         };
         let _ = post_blk;
-        if has_dom_single_committed_attr && let Some(hit_v) = post_hit {
+        if cache_committed_hit && let Some(hit_v) = post_hit {
             self.rq_committed_hit.insert(qidx, (header_block, hit_v));
         }
 
@@ -7741,43 +7747,53 @@ impl<'a> Lower<'a> {
                 vec![z, z, z]
             }
             AttrKind::SynthTriVertex(idx) => {
-                // Build a branchless Duff orthonormal basis `(t1, t2)` whose cross product
-                // equals `n = -normalize(ObjectRayDir) * (FrontFace ? 1 : -1)` so downstream
+                // Build (or reuse within `c`) a branchless Duff orthonormal basis
+                // `(t1, t2)` whose cross product equals
+                // `n = -normalize(ObjectRayDir) * (FrontFace ? 1 : -1)` so downstream
                 // `ObjectToWorld3x3 * n * (FrontFace ? 1 : -1)` yields `-normalize(WorldRayDir)`.
-                let (dir_op, ff_op) = if candidate {
-                    (rq_op::CANDIDATE_OBJECT_RAY_DIR, rq_op::CANDIDATE_TRIANGLE_FRONT_FACE)
-                } else {
-                    (rq_op::COMMITTED_OBJECT_RAY_DIR, rq_op::COMMITTED_TRIANGLE_FRONT_FACE)
-                };
-                let dx = self.s.ray_query_state_vec_f32(c, rq, dir_op, 0);
-                let dy = self.s.ray_query_state_vec_f32(c, rq, dir_op, 1);
-                let dz = self.s.ray_query_state_vec_f32(c, rq, dir_op, 2);
-                let ff = self.s.ray_query_state_i1(c, rq, ff_op);
-
-                let xx = self.s.m.bin(c, Bin::Mul, dx, dx);
-                let yy = self.s.m.bin(c, Bin::Mul, dy, dy);
-                let zz = self.s.m.bin(c, Bin::Mul, dz, dz);
-                let xy = self.s.m.bin(c, Bin::Add, xx, yy);
-                let len_sq = self.s.m.bin(c, Bin::Add, xy, zz);
-                let eps = self.s.m.f32(1e-12f32.to_bits());
                 let k_one = self.s.m.f32(1.0f32.to_bits());
-                let k_neg1 = self.s.m.f32((-1.0f32).to_bits());
                 let k_zero = self.s.m.f32(0.0f32.to_bits());
-                let ok_len = self.s.m.cmp(c, pred::OGE, len_sq, eps);
-                let safe_len_sq = self.s.m.select(c, ok_len, len_sq, k_one);
-                let inv_len = self.unary(25, safe_len_sq);
-                let flip = self.s.m.select(c, ff, k_neg1, k_one);
-                let scale = self.s.m.bin(c, Bin::Mul, inv_len, flip);
-                let nx = self.s.m.bin(c, Bin::Mul, dx, scale);
-                let ny = self.s.m.bin(c, Bin::Mul, dy, scale);
-                let nz = self.s.m.bin(c, Bin::Mul, dz, scale);
+                let [nx, ny, _nz, s, a, b] = if let Some(&basis) =
+                    self.rq_duff_basis.get(&(rq, candidate, c))
+                {
+                    basis
+                } else {
+                    let (dir_op, ff_op) = if candidate {
+                        (rq_op::CANDIDATE_OBJECT_RAY_DIR, rq_op::CANDIDATE_TRIANGLE_FRONT_FACE)
+                    } else {
+                        (rq_op::COMMITTED_OBJECT_RAY_DIR, rq_op::COMMITTED_TRIANGLE_FRONT_FACE)
+                    };
+                    let dx = self.s.ray_query_state_vec_f32(c, rq, dir_op, 0);
+                    let dy = self.s.ray_query_state_vec_f32(c, rq, dir_op, 1);
+                    let dz = self.s.ray_query_state_vec_f32(c, rq, dir_op, 2);
+                    let ff = self.s.ray_query_state_i1(c, rq, ff_op);
 
-                let nz_ge0 = self.s.m.cmp(c, pred::OGE, nz, k_zero);
-                let s = self.s.m.select(c, nz_ge0, k_one, k_neg1);
-                let s_plus_nz = self.s.m.bin(c, Bin::Add, s, nz);
-                let a = self.s.m.bin(c, Bin::SDiv, k_neg1, s_plus_nz);
-                let nxy = self.s.m.bin(c, Bin::Mul, nx, ny);
-                let b = self.s.m.bin(c, Bin::Mul, nxy, a);
+                    let xx = self.s.m.bin(c, Bin::Mul, dx, dx);
+                    let yy = self.s.m.bin(c, Bin::Mul, dy, dy);
+                    let zz = self.s.m.bin(c, Bin::Mul, dz, dz);
+                    let xy = self.s.m.bin(c, Bin::Add, xx, yy);
+                    let len_sq = self.s.m.bin(c, Bin::Add, xy, zz);
+                    let eps = self.s.m.f32(1e-12f32.to_bits());
+                    let k_neg1 = self.s.m.f32((-1.0f32).to_bits());
+                    let ok_len = self.s.m.cmp(c, pred::OGE, len_sq, eps);
+                    let safe_len_sq = self.s.m.select(c, ok_len, len_sq, k_one);
+                    let inv_len = self.unary(25, safe_len_sq);
+                    let flip = self.s.m.select(c, ff, k_neg1, k_one);
+                    let scale = self.s.m.bin(c, Bin::Mul, inv_len, flip);
+                    let nx = self.s.m.bin(c, Bin::Mul, dx, scale);
+                    let ny = self.s.m.bin(c, Bin::Mul, dy, scale);
+                    let nz = self.s.m.bin(c, Bin::Mul, dz, scale);
+
+                    let nz_ge0 = self.s.m.cmp(c, pred::OGE, nz, k_zero);
+                    let s = self.s.m.select(c, nz_ge0, k_one, k_neg1);
+                    let s_plus_nz = self.s.m.bin(c, Bin::Add, s, nz);
+                    let a = self.s.m.bin(c, Bin::SDiv, k_neg1, s_plus_nz);
+                    let nxy = self.s.m.bin(c, Bin::Mul, nx, ny);
+                    let b = self.s.m.bin(c, Bin::Mul, nxy, a);
+                    let basis = [nx, ny, nz, s, a, b];
+                    self.rq_duff_basis.insert((rq, candidate, c), basis);
+                    basis
+                };
 
                 let (vx, vy, vz) = if idx == 1 {
                     let nx2 = self.s.m.bin(c, Bin::Mul, nx, nx);
@@ -7892,13 +7908,28 @@ impl<'a> Lower<'a> {
         let join_blk = self.s.m.new_block();
         let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::new(); word_count];
 
-        // Guard query access so inactive lanes never read `Candidate*()` or `Committed*()`.
-        if let Some(g) = guard {
+        // If this is a merged committed load with a cached `merge_hit` PHI,
+        // fold `guard` and `merge_hit` into ONE single up-front `CondBr` so
+        // every dispatched arm reads committed attributes directly with zero
+        // per-arm `COMMITTED_STATUS` calls or branches.
+        let merged_hit_phi = match al.source {
+            AttrSource::Merged(midx) if !al.candidate => self.rq_merge_hit_phis.get(&midx).copied(),
+            _ => None,
+        };
+        let up_front_cond = match (guard, merged_hit_phi) {
+            (Some(g), Some(mh)) => Some(self.s.m.bin(self.cur, Bin::And, g, mh)),
+            (Some(g), None) => Some(g),
+            (None, Some(mh)) => Some(mh),
+            (None, None) => None,
+        };
+
+        // Guard query access so inactive/missed lanes never read `Candidate*()` or `Committed*()`.
+        if let Some(cond) = up_front_cond {
             let pre_blk = self.cur;
             let dispatch_blk = self.s.m.new_block();
             self.s
                 .m
-                .terminate(pre_blk, Term::CondBr(g, dispatch_blk, join_blk));
+                .terminate(pre_blk, Term::CondBr(cond, dispatch_blk, join_blk));
             for inc in &mut incoming {
                 inc.push((zero, pre_blk));
             }
@@ -7953,14 +7984,23 @@ impl<'a> Lower<'a> {
                         .ok_or("RayQuery handle not yet allocated for merged attribute load")?;
                     let is_last = pos + 1 == queries.len() && !has_none;
                     if is_last {
-                        self.emit_committed_attr_checked(
-                            rq,
-                            None,
-                            al.kind,
-                            zero,
-                            join_blk,
-                            &mut incoming,
-                        );
+                        if merged_hit_phi.is_some() {
+                            let words = self.emit_rq_attr_words(rq, false, al.kind);
+                            let end_blk = self.cur;
+                            self.s.m.terminate(end_blk, Term::Br(join_blk));
+                            for (c, w) in words.into_iter().enumerate() {
+                                incoming[c].push((w, end_blk));
+                            }
+                        } else {
+                            self.emit_committed_attr_checked(
+                                rq,
+                                None,
+                                al.kind,
+                                zero,
+                                join_blk,
+                                &mut incoming,
+                            );
+                        }
                     } else {
                         let cur_blk = self.cur;
                         let hit_blk = self.s.m.new_block();
@@ -7971,14 +8011,23 @@ impl<'a> Lower<'a> {
                             .m
                             .terminate(cur_blk, Term::CondBr(eq, hit_blk, next_blk));
                         self.cur = hit_blk;
-                        self.emit_committed_attr_checked(
-                            rq,
-                            None,
-                            al.kind,
-                            zero,
-                            join_blk,
-                            &mut incoming,
-                        );
+                        if merged_hit_phi.is_some() {
+                            let words = self.emit_rq_attr_words(rq, false, al.kind);
+                            let end_blk = self.cur;
+                            self.s.m.terminate(end_blk, Term::Br(join_blk));
+                            for (c, w) in words.into_iter().enumerate() {
+                                incoming[c].push((w, end_blk));
+                            }
+                        } else {
+                            self.emit_committed_attr_checked(
+                                rq,
+                                None,
+                                al.kind,
+                                zero,
+                                join_blk,
+                                &mut incoming,
+                            );
+                        }
                         self.cur = next_blk;
                     }
                 }
@@ -8108,7 +8157,7 @@ fn emit_sanitize_ray_desc(
 
 /// True when IR block `dom` strictly dominates IR block `target` (`dom != target`
 /// and `target` is unreachable from entry block `0` without visiting `dom`).
-fn ir_strictly_dominates(p: &Program, dom: usize, target: usize) -> bool {
+pub(super) fn ir_strictly_dominates(p: &Program, dom: usize, target: usize) -> bool {
     if dom == target || p.blocks.is_empty() || target >= p.blocks.len() {
         return false;
     }

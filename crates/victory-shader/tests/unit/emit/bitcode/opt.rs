@@ -3921,3 +3921,113 @@ fn bool_select_facts_cmp_canon_and_single_use_not_fold() {
     assert_eq!(sink_call[1], eq2, "disjoint constant-on-left eq1/eq2 select must fold to eq2");
     let _ = m.write();
 }
+
+#[test]
+fn hoist_heap_cbv_requires_must_exec_and_cascades_bit_exact_f32() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i1t = m.int(1);
+    let f32t = m.float();
+    let void = m.void();
+    let handle_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let cbv_ret_ty = m.named_struct("dx.types.CBufRet.f32", vec![f32t, f32t, f32t, f32t]);
+
+    let create_heap_ty = m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+    let create_heap = m.function("dx.op.createHandleFromHeap", create_heap_ty, Some(Attr::ReadNone), false);
+    let annotate_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+    let annotate = m.function("dx.op.annotateHandle", annotate_ty, Some(Attr::ReadNone), false);
+    let cbv_load_ty = m.func_ty(cbv_ret_ty, vec![i32t, handle_ty, i32t]);
+    let cbv_load = m.function("dx.op.cbufferLoadLegacy.f32", cbv_load_ty, Some(Attr::ReadOnly), false);
+    let fmad_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+    let fmad = m.function("dx.op.tertiary.f32", fmad_ty, Some(Attr::ReadNone), false);
+    let rdi_ty = m.func_ty(i32t, vec![]);
+    let rdi = m.function("rdi", rdi_ty, None, false);
+    let sink_ty = m.func_ty(void, vec![f32t]);
+    let sink = m.function("sink", sink_ty, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+
+    let k0 = m.i32(0);
+    let k1 = m.i32(1);
+    let k2 = m.i32(2);
+    let k3 = m.i32(3);
+    let k10 = m.i32(10);
+    let k46 = m.i32(46);
+    let k_false = m.bool(false);
+    let k13 = m.i32(13); // ResourceKind::CBuffer
+    let k12 = m.i32(12); // ResourceKind::RawBuffer (not CBuffer)
+    let cbv_props = m.aggregate(props_ty, &[k13, k0]);
+    let raw_props = m.aggregate(props_ty, &[k12, k0]);
+
+    let entry = m.new_block();
+    let head = m.new_block();
+    let cond_blk = m.new_block();
+    let latch = m.new_block();
+    let exit = m.new_block();
+
+    let idx_a = m.call(entry, rdi, vec![]);
+    let idx_b = m.call(entry, rdi, vec![]);
+    let idx_c = m.call(entry, rdi, vec![]);
+    let idx_d = m.call(entry, rdi, vec![]);
+    // Dominating live deref of `h_dom` in `entry` (proves `h_dom` is valid on all lanes).
+    let raw_dom = m.call(entry, create_heap, vec![k0, idx_c, k_false, k_false]);
+    let h_dom = m.call(entry, annotate, vec![k0, raw_dom, cbv_props]);
+    let dom_pre = m.call(entry, cbv_load, vec![k0, h_dom, k0]);
+    let dom_pre_x = m.extract(entry, dom_pre, 0);
+    m.terminate(entry, Term::Br(head));
+
+    // Loop header (unconditionally reached from `entry` via `Br(head)`):
+    let iv = m.phi(head, i32t);
+    // 1. Unconditional heap CBV + pure IEEE-754 f32 cascade (`Add`, `FMad`) -> MUST hoist to `entry`!
+    let raw_uncond = m.call(head, create_heap, vec![k0, idx_a, k_false, k_false]);
+    let h_uncond = m.call(head, annotate, vec![k0, raw_uncond, cbv_props]);
+    let ld_uncond = m.call(head, cbv_load, vec![k0, h_uncond, k1]);
+    let ex_x = m.extract(head, ld_uncond, 0);
+    let ex_y = m.extract(head, ld_uncond, 1);
+    let fsum = m.bin(head, Bin::Add, ex_x, ex_y);
+    let fmad_v = m.call(head, fmad, vec![k46, fsum, ex_x, dom_pre_x]);
+    // 2. Non-CBV (`RawBuffer = 12`) -> MUST NOT hoist!
+    let raw_noncbv = m.call(head, create_heap, vec![k0, idx_d, k_false, k_false]);
+    let h_noncbv = m.call(head, annotate, vec![k0, raw_noncbv, raw_props]);
+    let ld_noncbv = m.call(head, cbv_load, vec![k0, h_noncbv, k0]);
+    let noncbv_x = m.extract(head, ld_noncbv, 0);
+    let take_cond = m.cmp(head, pred::NE, iv, k0);
+    m.terminate(head, Term::CondBr(take_cond, cond_blk, latch));
+
+    // Conditional block inside loop:
+    // 3. `h_cond` has NO dominating deref -> MUST NOT hoist (zero speculation)!
+    let raw_cond = m.call(cond_blk, create_heap, vec![k0, idx_b, k_false, k_false]);
+    let h_cond = m.call(cond_blk, annotate, vec![k0, raw_cond, cbv_props]);
+    let ld_cond = m.call(cond_blk, cbv_load, vec![k0, h_cond, k2]);
+    let cond_x = m.extract(cond_blk, ld_cond, 0);
+    // 4. `h_dom` had an earlier deref at offset 0, but offset 3 is behind a
+    //    conditional branch -> MUST NOT speculatively hoist!
+    let ld_dom2 = m.call(cond_blk, cbv_load, vec![k0, h_dom, k3]);
+    let dom2_x = m.extract(cond_blk, ld_dom2, 0);
+    let cond_sum = m.bin(cond_blk, Bin::Add, cond_x, dom2_x);
+    m.call(cond_blk, sink, vec![cond_sum]);
+    m.terminate(cond_blk, Term::Br(latch));
+
+    let next_iv = m.bin(latch, Bin::Add, iv, k1);
+    let more = m.cmp(latch, pred::IULT, next_iv, k10);
+    let head_sum = m.bin(latch, Bin::Add, fmad_v, noncbv_x);
+    m.call(latch, sink, vec![head_sum]);
+    m.terminate(latch, Term::CondBr(more, head, exit));
+    m.set_phi(iv, vec![(k0, entry), (next_iv, latch)]);
+    m.terminate(exit, Term::Ret);
+
+    assert!(m.hoist_handles());
+
+    let in_block = |m: &Module, b: usize, v: V| -> bool {
+        let V::Inst(id) = v else { return false };
+        m.blocks[b].body.contains(&id)
+    };
+    assert!(in_block(&m, entry, ld_uncond), "unconditional heap CBV must hoist to entry");
+    assert!(in_block(&m, entry, fsum), "f32 Add consumer must cascade to entry");
+    assert!(in_block(&m, entry, fmad_v), "f32 FMad consumer must cascade to entry");
+    assert!(in_block(&m, cond_blk, ld_dom2), "conditional cross-offset heap CBV must NOT speculatively hoist");
+    assert!(in_block(&m, cond_blk, ld_cond), "unproven conditional heap CBV must NOT hoist");
+    assert!(in_block(&m, head, ld_noncbv), "non-CBuffer annotated handle must NOT hoist");
+    let _ = m.write();
+}

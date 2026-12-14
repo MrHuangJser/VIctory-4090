@@ -381,6 +381,12 @@ struct Lower<'a> {
     rq_committed_hit: HashMap<usize, (usize, V)>,
     /// Selector DXIL `i32` PHI per cross-query merge index (`Plan::merged_queries`).
     rq_merge_phis: HashMap<usize, V>,
+    /// Cached committed-hit `i1` PHI per cross-query merge index when every
+    /// `Some(qi)` predecessor is dominated by `qi`'s cached `rq_committed_hit`.
+    rq_merge_hit_phis: HashMap<usize, V>,
+    /// Per-block memo of Duff orthonormal basis `(nx, ny, nz, s, a, b)` for
+    /// `AttrKind::SynthTriVertex(1)/(2)` keyed by `(rq_handle, candidate, dxil_block)`.
+    rq_duff_basis: HashMap<(V, bool, usize), [V; 6]>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -1742,6 +1748,8 @@ impl<'a> Lower<'a> {
             rq_handles: HashMap::new(),
             rq_committed_hit: HashMap::new(),
             rq_merge_phis: HashMap::new(),
+            rq_merge_hit_phis: HashMap::new(),
+            rq_duff_basis: HashMap::new(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -2647,6 +2655,25 @@ impl<'a> Lower<'a> {
                 for midx in mids {
                     let v = self.s.m.phi(self.cur, self.s.t.i32);
                     self.rq_merge_phis.insert(midx, v);
+                    let mq = &self.rq.merged_queries[midx];
+                    let can_cache_hit = !mq.queries.is_empty()
+                        && p.blocks[b].preds.iter().enumerate().all(|(n, &q)| {
+                            if self.block[q].is_none()
+                                || (self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q))
+                            {
+                                return true;
+                            }
+                            match mq.pred_query[n] {
+                                None => true,
+                                Some(qi) => self.rq_committed_hit.get(&qi).is_some_and(|&(hdr, _)| {
+                                    hdr == q || rayquery::ir_strictly_dominates(p, hdr, q)
+                                }),
+                            }
+                        });
+                    if can_cache_hit {
+                        let hv = self.s.m.phi(self.cur, self.s.t.i1);
+                        self.rq_merge_hit_phis.insert(midx, hv);
+                    }
                 }
             }
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
@@ -16656,10 +16683,14 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
+        let mut merge_hit_phis = std::mem::take(&mut self.rq_merge_hit_phis);
         for (midx, phi_v) in std::mem::take(&mut self.rq_merge_phis) {
             let mq = &self.rq.merged_queries[midx];
             let b = mq.merge_block;
+            let hit_phi = merge_hit_phis.remove(&midx);
             let mut incoming = Vec::new();
+            let mut hit_incoming = Vec::new();
+            let k_false = self.s.m.bool(false);
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
                     continue;
@@ -16668,8 +16699,18 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let tag = mq.pred_query[n].map_or(u32::MAX, |qi| qi as u32);
                 incoming.push((self.s.m.i32(tag), qb));
+                if hit_phi.is_some() {
+                    let hv = match mq.pred_query[n] {
+                        Some(qi) => self.rq_committed_hit[&qi].1,
+                        None => k_false,
+                    };
+                    hit_incoming.push((hv, qb));
+                }
             }
             self.s.m.set_phi(phi_v, incoming);
+            if let Some(hv_phi) = hit_phi {
+                self.s.m.set_phi(hv_phi, hit_incoming);
+            }
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);

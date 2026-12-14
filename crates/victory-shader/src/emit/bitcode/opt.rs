@@ -4865,11 +4865,44 @@ impl Module {
                     )
             )
         };
+        let is_heap_cbv_handle = |m: &Self, h: V| -> bool {
+            let V::Inst(ai) = h else { return false };
+            let Op::Call(af, aargs) = &m.insts[ai as usize].op else {
+                return false;
+            };
+            if m.funcs[*af as usize].name != "dx.op.annotateHandle" || aargs.len() < 3 {
+                return false;
+            }
+            let V::Const(props) = aargs[2] else {
+                return false;
+            };
+            let Const::Aggregate(fields) = &m.consts[props as usize].1 else {
+                return false;
+            };
+            let Some(&f0) = fields.first() else {
+                return false;
+            };
+            let Const::Int(kind) = m.consts[f0 as usize].1 else {
+                return false;
+            };
+            // `ResourceKind::CBuffer == 13` (matches `usage()` decoder).
+            if (kind & 0xFF) != 13 {
+                return false;
+            }
+            let V::Inst(ci) = aargs[1] else { return false };
+            let Op::Call(cf, cargs) = &m.insts[ci as usize].op else {
+                return false;
+            };
+            // Must come from `ResourceDescriptorHeap` (`isSampler == 0`).
+            m.funcs[*cf as usize].name == "dx.op.createHandleFromHeap"
+                && matches!(cargs.get(2).and_then(|&s| m.int_k(s)), Some((_, 0)))
+        };
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum RootKind {
             Handle,
             SrvLoad,
             CbvOrDim,
+            HeapCbv,
         }
         let mut loop_roots: Vec<(u32, usize, RootKind)> = Vec::new();
         for &b in &tree.order {
@@ -4889,6 +4922,13 @@ impl Module {
                     && args.get(1).is_some_and(|&h| is_root_binding_handle(self, h))
                 {
                     loop_roots.push((i, b, RootKind::CbvOrDim));
+                } else if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize]
+                        .name
+                        .starts_with("dx.op.cbufferLoadLegacy")
+                    && args.get(1).is_some_and(|&h| is_heap_cbv_handle(self, h))
+                {
+                    loop_roots.push((i, b, RootKind::HeapCbv));
                 }
             }
         }
@@ -4920,19 +4960,24 @@ impl Module {
 
         // Order `CbvOrDim` and `SrvLoad` roots before `Handle` roots so hoisted
         // `b0` user-data `cbufferLoadLegacy(binding)` + cascaded `Extract`/`Add`
-        // indices are already outside the cycle when `createHandleFromHeap` runs.
+        // indices are already outside the cycle when `createHandleFromHeap` runs,
+        // and `HeapCbv` last so its `annotateHandle(createHandleFromHeap(..))`
+        // handle is already hoisted before the CBV load is checked.
         loop_roots.sort_by_key(|&(_, _, kind)| match kind {
             RootKind::CbvOrDim => 0u8,
             RootKind::SrvLoad => 1u8,
             RootKind::Handle => 2u8,
+            RootKind::HeapCbv => 3u8,
         });
 
         const MAX_HOISTED_HANDLES_PER_PREHEADER: usize = 16;
         const MAX_HOISTED_SRV_LOADS_PER_PREHEADER: usize = 6;
         const MAX_HOISTED_CBV_LOADS_PER_PREHEADER: usize = 16;
+        const MAX_CASCADED_F32_PER_PREHEADER: usize = 8;
         let mut hoisted_handles_per_target = vec![0usize; self.blocks.len()];
         let mut hoisted_loads_per_target = vec![0usize; self.blocks.len()];
         let mut hoisted_cbvs_per_target = vec![0usize; self.blocks.len()];
+        let mut cascaded_f32_per_target = vec![0usize; self.blocks.len()];
         let mut moved = vec![false; n_insts];
         let mut any_changed = false;
 
@@ -4996,6 +5041,31 @@ impl Module {
                         continue;
                     }
                 }
+                RootKind::HeapCbv => {
+                    if hoisted_cbvs_per_target[target] >= MAX_HOISTED_CBV_LOADS_PER_PREHEADER {
+                        continue;
+                    }
+                    // SM 6.6 strict zero-speculation `must_exec_uncond` proof:
+                    // hoist a bindless `ResourceDescriptorHeap` CBV load ONLY if
+                    // `target` unconditionally reaches `root_b` strictly through
+                    // `Term::Br` edges (guaranteed iter-0 execution on every lane
+                    // at `target`, never speculating across any conditional branch).
+                    let mut cur = target;
+                    let mut must_exec_uncond = false;
+                    for _ in 0..self.blocks.len() {
+                        if cur == root_b {
+                            must_exec_uncond = true;
+                            break;
+                        }
+                        match self.blocks[cur].term {
+                            Some(Term::Br(next)) => cur = next,
+                            _ => break,
+                        }
+                    }
+                    if !must_exec_uncond {
+                        continue;
+                    }
+                }
                 RootKind::Handle => {
                     if hoisted_handles_per_target[target] >= MAX_HOISTED_HANDLES_PER_PREHEADER {
                         continue;
@@ -5019,14 +5089,17 @@ impl Module {
                     any_changed = true;
                 }
             }
-            if matches!(kind, RootKind::SrvLoad | RootKind::CbvOrDim) {
+            if matches!(kind, RootKind::SrvLoad | RootKind::CbvOrDim | RootKind::HeapCbv) {
                 if kind == RootKind::SrvLoad {
                     hoisted_loads_per_target[target] += 1;
                 } else {
                     hoisted_cbvs_per_target[target] += 1;
                 }
                 // Cascade pure in-cycle bit/offset decode consumers (`Extract`, `Cast`,
-                // `Cmp`, pure integer binops) whose operands all dominate `target`.
+                // `Cmp`, pure integer binops) plus bit-exact IEEE-754 `f32`
+                // `Add/Sub/Mul`/`FMad`/`Select` (preserving original flags; capped
+                // per preheader to protect SM VGPR occupancy) whose operands all
+                // dominate `target`.
                 let mut fwd: Vec<u32> = vec![root];
                 let mut cascaded = 0usize;
                 while let Some(def) = fwd.pop() {
@@ -5045,11 +5118,16 @@ impl Module {
                             continue;
                         }
                         let inst = &self.insts[u as usize];
+                        let mut is_f32_cascade = false;
                         let cascade_ok = match &inst.op {
                             Op::Extract(..) | Op::Cast(..) | Op::Cmp(..) => true,
+                            Op::Select(..) => {
+                                is_f32_cascade = self.types[inst.ty.0 as usize] == TypeDef::Float;
+                                true
+                            }
                             Op::Bin(op, ..) => {
-                                self.int_bits(inst.ty).is_some()
-                                    && matches!(
+                                if self.int_bits(inst.ty).is_some() {
+                                    matches!(
                                         op,
                                         Bin::Add
                                             | Bin::Sub
@@ -5060,10 +5138,35 @@ impl Module {
                                             | Bin::Xor
                                             | Bin::LShr
                                     )
+                                } else if self.types[inst.ty.0 as usize] == TypeDef::Float
+                                    && matches!(op, Bin::Add | Bin::Sub | Bin::Mul)
+                                {
+                                    is_f32_cascade = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Op::Call(f, args) => {
+                                // `dx.op.tertiary.f32(46 /* FMad */, a, b, c)` — bit-exact IEEE-754.
+                                if self.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                                    && args.len() == 4
+                                    && self.int_k(args[0]) == Some((32, 46))
+                                {
+                                    is_f32_cascade = true;
+                                    true
+                                } else {
+                                    false
+                                }
                             }
                             _ => false,
                         };
                         if !cascade_ok {
+                            continue;
+                        }
+                        if is_f32_cascade
+                            && cascaded_f32_per_target[target] >= MAX_CASCADED_F32_PER_PREHEADER
+                        {
                             continue;
                         }
                         let mut ops_ready = true;
@@ -5083,6 +5186,9 @@ impl Module {
                             self.blocks[target].body.push(u);
                             def_block[u as usize] = target;
                             cascaded += 1;
+                            if is_f32_cascade {
+                                cascaded_f32_per_target[target] += 1;
+                            }
                             fwd.push(u);
                         }
                     }
