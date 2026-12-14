@@ -14,6 +14,10 @@ type Pick = Option<usize>;
 
 struct OptState {
     def: &'static GfxSetting,
+    /// A reload during a temporary photo adjustment updates the underlying
+    /// preference. Clearing it must restore that preference, not boot data.
+    configured: Pick,
+    session: Pick,
     /// Value currently active in the title (`None` = leave title's stock value).
     running: Pick,
     /// Pending live change waiting for `frame_settings_mgr_needs_update`.
@@ -202,6 +206,8 @@ pub fn load(path: PathBuf, preset: GfxPreset) -> LoadReport {
         .zip(picks)
         .map(|(def, pick)| OptState {
             def,
+            configured: pick,
+            session: None,
             running: pick,
             queued: None,
             stock: None,
@@ -359,7 +365,7 @@ pub fn reload_from_disk() -> (usize, usize) {
         return (0, 0);
     };
     if !s.live_hooked {
-        println!("gfx settings   F6 reload: live update hook not active; changes apply on next launch");
+        println!("gfx settings   live update hook not active; changes apply on next launch");
         return (0, 0);
     }
     let text = match std::fs::read_to_string(&s.path) {
@@ -378,7 +384,10 @@ pub fn reload_from_disk() -> (usize, usize) {
     let mut queued = 0usize;
     let mut deferred_reset = Vec::new();
     for (opt, pick) in s.opts.iter_mut().zip(new_picks) {
+        opt.configured = pick;
+        let pick = opt.session.or(pick);
         if opt.running == pick {
+            opt.queued = None;
             continue;
         }
         if opt.def.when == ApplyWhen::Reset && !allow_reset {
@@ -393,20 +402,57 @@ pub fn reload_from_disk() -> (usize, usize) {
     }
     let deferred_count = deferred_reset.len();
     if queued == 0 && deferred_count == 0 {
-        println!("gfx settings   F6 reload ({}): no changed settings", s.path.display());
+        println!("gfx settings   live reload ({}): no changed settings", s.path.display());
     } else if deferred_count == 0 {
         println!(
-            "gfx settings   F6 reload ({}): queued {queued} live change(s)",
+            "gfx settings   live reload ({}): queued {queued} live change(s)",
             s.path.display()
         );
     } else {
         println!(
-            "gfx settings   F6 reload ({}): queued {queued} live change(s); {deferred_count} reset-required key(s) wait for restart (set VICTORY_GFX_LIVE_RESET=1 to apply live): {}",
+            "gfx settings   live reload ({}): queued {queued} live change(s); {deferred_count} reset-required key(s) wait for restart (set VICTORY_GFX_LIVE_RESET=1 to apply live): {}",
             s.path.display(),
             deferred_reset.join(", ")
         );
     }
     (queued, deferred_count)
+}
+
+/// Session-only photography controls. These go through the same validated
+/// manager queue as F6. No file write and no dereference on the UI thread.
+/// An unsupported build must never report an adjustment as accepted.
+pub fn session_picture(gamma: Option<u8>, blur_percent: Option<u8>) -> bool {
+    let mut guard = lock_state();
+    let Some(s) = guard.as_mut().filter(|s| s.live_hooked) else { return false };
+    let fields = [
+        ("gamma", gamma.map(f64::from)),
+        ("motion_blur_scale", blur_percent.map(|n| f64::from(n) / 100.0)),
+    ];
+    let mut requests = [(0, None); 2];
+    for ((name, value), request) in fields.into_iter().zip(&mut requests) {
+        let Some((index, def)) = find_setting(name) else { return false };
+        if def.when != ApplyWhen::Now { return false; }
+        let pick = if let Some(n) = value {
+            let Some(i) = def.choices.iter().position(|c| (c.value - n).abs() < 1e-4) else {
+                return false;
+            };
+            Some(i)
+        } else { None };
+        *request = (index, pick);
+    }
+    for (index, pick) in requests {
+        let opt = &mut s.opts[index];
+        opt.session = pick;
+        let desired = pick.or(opt.configured);
+        if !s.applied_once {
+            opt.running = desired;
+            opt.queued = None;
+        } else {
+            opt.queued = (opt.running != desired).then_some(desired);
+            if opt.queued.is_some() { QUEUED.store(true, Ordering::Release); }
+        }
+    }
+    true
 }
 
 /// Diagnostics counter called from `frame_settings_mgr_update`.

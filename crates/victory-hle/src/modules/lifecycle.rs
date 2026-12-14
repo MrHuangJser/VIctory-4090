@@ -796,13 +796,13 @@ extern "system" fn window_proc(
                 tracing::info!(visible, "HUD visibility toggled via F3");
                 return 0;
             }
-            0x75 => {
-                // VK_F6 hot-reloads hidden graphics settings from settings.ini
+            vk if vk == victory_gpu::hotkeys::host().0 => {
+                // Graphics reload moves off F6 while free camera owns it.
                 victory_gpu::trigger_gfx_reload();
                 return 0;
             }
-            0x77 if super::gameinput::native_mouse_enabled() => {
-                // VK_F8 toggles vehicle camera auto-center bypass
+            vk if vk == victory_gpu::hotkeys::host().1 && super::gameinput::native_mouse_enabled() => {
+                // Camera auto-centre moves off F8 while snapshot owns it.
                 crate::mousehook::toggle_vehicle_auto_center();
                 return 0;
             }

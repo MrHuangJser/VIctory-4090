@@ -16,7 +16,10 @@
 //! refused before a frame is drawn. `d3d12.dll` is imported the usual way
 //! there: loaded before `main`, it reads the 614 the static starts with, which
 //! is the version the `D3D12` folder holds.
+mod trainer_pack;
+
 fn main() {
+    trainer_pack::generate();
     match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
         Ok("msvc") => {
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");

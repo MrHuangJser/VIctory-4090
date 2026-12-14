@@ -443,6 +443,20 @@ pub fn run(
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     let build = victory_game::identify(&hash);
+    #[cfg(windows)]
+    let trainer_pack = if execute && crate::embedded_trainer::requested() {
+        let result = crate::embedded_trainer::prepare(build.is_some());
+        if result.is_err() {
+            crate::embedded_trainer::report(if build.is_none() {
+                crate::session::REJECTED
+            } else {
+                crate::session::FAILED
+            });
+        }
+        Some(result.context("preparing built-in trainer v13")?)
+    } else {
+        None
+    };
     match build {
         Some(build) => {
             println!("build          {} ({hash})", build.label);
@@ -895,10 +909,23 @@ pub fn run(
         println!("display        the power plan's own screen timeout (VICTORY_KEEP_AWAKE=0)");
         None
     };
-    // Optional external script runtime (e.g. off-repo VISE `vise_core.dll`),
-    // loaded only when `VICTORY_SCRIPT_RUNTIME_DIR` is explicitly configured.
+    // Imports are bound; start the original trainer at exactly the same
+    // point as a legacy launch. No proxy, path setting or second F5 panel.
+    // Keep the pinned package alive until after the VISE shutdown callback.
     #[cfg(windows)]
-    let _script_runtime = script_runtime::start_if_configured();
+    let _script_runtime = if let Some(pack) = &trainer_pack {
+        let guard = script_runtime::start_at(&pack.root, true).context("starting built-in trainer v13");
+        crate::embedded_trainer::report(if guard.is_ok() {
+            crate::session::STARTED
+        } else {
+            crate::session::FAILED
+        });
+        Some(guard?)
+    } else if std::env::var_os("VICTORY_TRAINER").is_none() {
+        script_runtime::start_if_configured()
+    } else { None };
+    #[cfg(windows)]
+    let _night_session = crate::launcher::trainer::start(trainer_pack.as_ref().map(|p| p.root.clone()));
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -906,19 +933,21 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     #[cfg(windows)]
+    drop(_night_session);
+    #[cfg(windows)]
     drop(_script_runtime);
     #[cfg(windows)]
     victory_hle::heap_hooks::write_trace();
     Ok(())
 }
 
-/// Generic off-repo external script runtime loader (`VICTORY_SCRIPT_RUNTIME_DIR`).
+/// Shared off-repo VISE loader. Only the explicit raw CLI honours the old
+/// `VICTORY_SCRIPT_RUNTIME_DIR`; a packaged launch supplies a verified path.
 ///
 /// Loads `<dir>\vise_core.dll` with restricted DLL search flags and invokes its
 /// documented C entry points (`vise_core_bootstrap` / `vise_core_bootstrap_utf8`
-/// and `vise_core_shutdown`), so users can toggle an external script/mod runtime
-/// directly from the native GUI launcher without copying proxy DLLs beside
-/// `victory.exe` or duplicating the executable.
+/// and `vise_core_shutdown`) without installing proxy DLLs beside the executable.
+/// https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw
 #[cfg(windows)]
 mod script_runtime {
     use std::ffi::{CString, OsStr, c_char, c_void};
@@ -928,6 +957,7 @@ mod script_runtime {
     const ENV_DIR: &str = "VICTORY_SCRIPT_RUNTIME_DIR";
     const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
     const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -969,7 +999,11 @@ mod script_runtime {
                 return None;
             }
         };
-        if let Err(e) = victory_core::ensure_outside_repo(&dir) {
+        start_at(&dir, false)
+    }
+
+    pub(super) fn start_at(dir: &std::path::Path, bundled: bool) -> Option<Guard> {
+        if let Err(e) = victory_core::ensure_outside_repo(dir) {
             eprintln!("script runtime skipped (path must stay outside repo: {e})");
             return None;
         }
@@ -984,7 +1018,11 @@ mod script_runtime {
             LoadLibraryExW(
                 dll_wide.as_ptr(),
                 std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | if bundled {
+                    LOAD_LIBRARY_SEARCH_SYSTEM32
+                } else {
+                    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+                },
             )
         };
         if module.is_null() {
@@ -1343,7 +1381,7 @@ fn install_gfx_settings_hooks(
         Ok(()) => true,
         Err(e) => {
             eprintln!(
-                "VIctory: gfx settings: frame_settings_mgr_needs_update at title+{:#x} not detoured: {e}; F6 live reload disabled",
+                "VIctory: gfx settings: frame_settings_mgr_needs_update at title+{:#x} not detoured: {e}; live reload disabled",
                 hooks.needs_update.rva
             );
             false
@@ -1366,7 +1404,8 @@ fn install_gfx_settings_hooks(
     if live {
         victory_hle::on_gfx_reload(reload_gfx_settings_hotkey);
         println!(
-            "gfx settings   hooks armed (boot apply + F6 live reload{})",
+            "gfx settings   hooks armed (boot apply + {} live reload{})",
+            if crate::embedded_trainer::requested() { "F2" } else { "F6" },
             if victory_game::settings::runtime::live_reset_allowed() {
                 ", VICTORY_GFX_LIVE_RESET=1"
             } else {
@@ -1374,7 +1413,7 @@ fn install_gfx_settings_hooks(
             }
         );
     } else {
-        println!("gfx settings   boot apply hook armed (F6 live reload unavailable)");
+        println!("gfx settings   boot apply hook armed (live reload unavailable)");
     }
 }
 

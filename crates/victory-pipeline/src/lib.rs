@@ -12,6 +12,9 @@
 mod cache;
 
 pub use cache::{Cache, CacheKey};
+/// All derived output, including GPU recordings, uses the same path guard
+/// as the pipeline cache. Do not duplicate a build-machine path in consumers.
+pub use victory_core::ensure_outside_repo;
 
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {

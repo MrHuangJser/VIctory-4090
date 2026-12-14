@@ -203,30 +203,9 @@ struct RecordConfig {
 }
 
 pub(super) fn is_inside_repo(path: &Path) -> bool {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    };
-    let norm = |p: &Path| -> String {
-        p.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase()
-    };
-    let target = norm(&abs);
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent());
-    if let Some(root) = repo_root {
-        let r = norm(root);
-        if target == r || target.starts_with(&format!("{r}\\")) {
-            return true;
-        }
-    }
-    false
+    // Also refuse other marked checkouts and unresolved paths. No absolute
+    // source path from the release builder belongs in the player binary.
+    victory_pipeline::ensure_outside_repo(path).is_err()
 }
 
 fn config() -> Option<&'static RecordConfig> {

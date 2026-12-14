@@ -1135,6 +1135,7 @@ impl State {
                 .flatten()
                 .fold(merged(merged(base_fallback, look), overlay.pad), merged);
             let pad = apply_trigger_overrides(pad, overlay.lt_override, overlay.rt_override);
+            let pad = trainer::adjust(pad, overlay.seat);
             padtape::record([Some(pad), None, None, None]);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, (!pads_only).then_some(Value::Keys(keys)), now, &mut events);
@@ -1174,6 +1175,7 @@ impl State {
                     p
                 }
             });
+            let pad = pad.map(|p| trainer::adjust(p, overlay.seat));
             recorded_pads[slot] = pad;
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
@@ -1184,6 +1186,7 @@ impl State {
                 overlay.rt_override,
             )
         });
+        let fallback_pad = fallback_pad.map(|p| trainer::adjust(p, overlay.seat));
         if let Some(fp) = fallback_pad {
             recorded_pads[0] = Some(fp);
         }
@@ -2384,12 +2387,30 @@ fn queue_wheel_scroll(ws: &mut WheelState, delta: i16, invert: bool) {
     }
 }
 
-/// True while an external script runtime overlay has requested gameplay input muting.
-pub(crate) fn script_runtime_input_muted() -> bool {
+/// Called once, before the title or its input polling starts. The private
+/// bundle owns the watcher even if a raw CLI also inherited a legacy path.
+#[cfg(windows)]
+pub fn bind_trainer_storage(root: &std::path::Path) -> Result<(), &'static str> {
+    script_mute::bind(root)?;
+    victory_gpu::hotkeys::reserve_trainer_keys();
+    Ok(())
+}
+
+/// Independent of the host panel's own capture state.
+#[cfg(windows)]
+pub fn trainer_menu_muted() -> bool {
     script_mute::is_muted()
 }
 
-/// External script runtime input mute watcher (`VICTORY_SCRIPT_RUNTIME_DIR`).
+/// True while either overlay has requested gameplay input muting.
+pub(crate) fn script_runtime_input_muted() -> bool {
+    trainer::muted() || script_mute::is_muted()
+}
+
+#[path = "trainer.rs"]
+pub mod trainer;
+
+/// Built-in or explicit legacy CLI input mute watcher.
 ///
 /// When an external script runtime is active, a script can set the top-level
 /// boolean `"input_muted": true` in its persisted JSON storage under
@@ -2398,7 +2419,7 @@ pub(crate) fn script_runtime_input_muted() -> bool {
 /// title (keeping connected pads alive so the title never shows a "controller
 /// disconnected" prompt) while the overlay continues reading raw host input.
 ///
-/// When `VICTORY_SCRIPT_RUNTIME_DIR` is unset, every call takes a single
+/// When neither runtime is active, every call takes a single
 /// `OnceLock` check with zero filesystem I/O. Files whose modification time
 /// predates watcher initialization are ignored so a stale `"input_muted": true`
 /// left behind by a crashed run can never lock out input on the next launch.
@@ -2681,6 +2702,14 @@ mod script_mute {
             return None;
         }
         Some(result.unwrap_or(false))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn bind(root: &Path) -> Result<(), &'static str> {
+        DATA_DIR.set(Some(root.join("scripts").join(".data")))
+            .map_err(|_| "input watcher already initialised")?;
+        WATCHER.get_or_init(|| Mutex::new(Watcher::new(SystemTime::now())));
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -3381,7 +3410,10 @@ mod host {
                                     // SAFETY: plain virtual-key state query.
                                     && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0
                             }))));
-                self.script_muted = super::script_mute::update(any_held);
+                let chord = super::trainer::observe(&self.pads);
+                // Poll even while the host panel owns capture, so F5 can
+                // hand control back to the original in-game menu.
+                self.script_muted = super::script_mute::update(any_held) || super::trainer::muted() || chord;
                 if keyboard_only {
                     return None;
                 }
@@ -3414,8 +3446,11 @@ mod host {
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
+                let reserved = super::trainer::shortcut();
+                let bundled = victory_gpu::hotkeys::trainer();
                 let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                    .filter(|vk| !bundled || !matches!(*vk, 0x71 | 0x74 | 0x75 | 0x77 | 0x7a))
+                    .filter(|vk| *vk != reserved && !(0x10..=0x12).contains(vk) && !down.contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
@@ -3439,7 +3474,7 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            let (low, high) = if self.script_muted { (0, 0) } else { (low, high) };
+            let (low, high) = if self.script_muted || super::trainer::quiet() { (0, 0) } else { (low, high) };
             // A slot a HID pad has is one XInput left empty. Generic pads do not rumble.
             if let Some(id) = self.hid_slots[slot] {
                 if id & super::generic::ID == 0 {

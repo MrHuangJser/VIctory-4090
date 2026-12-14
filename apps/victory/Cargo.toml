@@ -21,12 +21,26 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 
+[build-dependencies]
+# Same dependency as the application. Pin the reviewed distribution before
+# generating any resources, not just when a user launches it.
+blake3.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# The main monitor's size, for the output size's default (`native_1440p::size`).
-windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+# The launcher draws into a Win32 memory DC. No UI runtime is loaded into the
+# title, and these are features of the existing dependency, not a lockfile change.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp",
+    "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem",
+    "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Memory",
+    "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Registry",
+    "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

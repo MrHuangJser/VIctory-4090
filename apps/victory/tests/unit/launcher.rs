@@ -154,7 +154,7 @@ fn batch_preset_modifies_only_filtered_category_and_respects_inverted_fields() {
 }
 
 #[test]
-fn inspector_formatting_includes_aliases_offsets_and_inverted_warning() {
+fn inspector_formatting_includes_aliases_types_and_inverted_warning() {
     let (idx_lod, lod) = find_setting("object_detail_distance").unwrap();
     let meta = gfx_ui::format_meta_line(lod);
     assert!(meta.contains("object_detail_distance"));
@@ -214,4 +214,186 @@ fn preload_menu_and_args_support_smart_and_all_pipelines() {
             "full preload menu entry should mention --all in {lang:?}"
         );
     }
+}
+
+fn local_profile() -> (tempfile::TempDir, App) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("local.toml");
+    LauncherConfig {
+        home_dir: dir.path().to_string_lossy().into_owned(),
+        dlss_mode: "off".into(),
+        ..Default::default()
+    }
+    .save(&file)
+    .unwrap();
+    let app = App::open(file).unwrap();
+    (dir, app)
+}
+
+fn invoke(app: &mut App, action: Action) {
+    // No OS dialogs or launches in this test. Each command exercises the same
+    // mutation, validation and persistence path as the native control.
+    app.perform(std::ptr::null_mut(), action, (0, 0)).unwrap();
+}
+
+#[test]
+fn all_review_panels_fit_and_every_control_has_one_hit_target() {
+    use super::layout::{Rect, Role};
+    let (_dir, mut app) = local_profile();
+    let pages = [Page::Home, Page::Graphics, Page::Trainer, Page::Input, Page::Components, Page::Settings];
+    let tabs = [Tab::Display, Tab::Scaling, Tab::Frames, Tab::Quality, Tab::Config];
+    for lang in [UiLanguage::Zh, UiLanguage::En] {
+        app.cfg.language = lang;
+        for &(width, height) in &[(784, 468), (934, 651), (1024, 770), (1280, 820)] {
+            for page in pages {
+                app.page = page;
+                for tab in tabs {
+                    app.tab = tab;
+                    let v = app.screen(width, height);
+                    for (i, widget) in v.widgets.iter().enumerate() {
+                        let Rect(x, y, w, h) = widget.rect;
+                        assert!(
+                            x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= width && y + h <= height,
+                            "{width} {height} {page:?} {tab:?} {:?}",
+                            widget.rect
+                        );
+                        for other in &v.widgets[i + 1..] {
+                            let Rect(l, t, c, d) = other.rect;
+                            assert!(
+                                x + w <= l || l + c <= x || y + h <= t || t + d <= y,
+                                "overlap: {page:?} {tab:?} {:?} {:?}",
+                                widget.role,
+                                other.role
+                            );
+                        }
+                    }
+                    if height == 770 && page == Page::Home {
+                        assert!(
+                            v.widgets.iter().all(|w| !w.text.contains("脚本目录") && !w.text.contains("VISE"))
+                        );
+                        let buttons = v
+                            .widgets
+                            .iter()
+                            .filter(|w| matches!(w.role, Role::Click(Action::Set(Field::Multiplier, _), _)))
+                            .count();
+                        assert_eq!(buttons, 6);
+                    }
+                    if page != Page::Graphics {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multiplier_selection_links_home_with_graphics_and_keeps_fsr_single_frame() {
+    let (_dir, mut app) = local_profile();
+    for (i, multiplier) in FG.iter().copied().enumerate() {
+        invoke(&mut app, Action::Set(Field::Multiplier, i));
+        invoke(&mut app, Action::Tab(Tab::Frames));
+        assert_eq!(app.selected(Field::Multiplier), i);
+        let cfg = LauncherConfig::load(&app.file).unwrap();
+        assert_eq!(cfg.framegen_mult, multiplier);
+        if multiplier != 0 {
+            assert_eq!(cfg.effective_dlss_mode().0, "dlaa");
+            invoke(&mut app, Action::Set(Field::Generator, 2));
+            assert_eq!(app.cfg.framegen_mult, 2);
+            assert_eq!(app.env()["VICTORY_FRAMEGEN_X"], "2");
+            invoke(&mut app, Action::Set(Field::Generator, 3));
+            assert_eq!(app.cfg.framegen_mult, 2);
+            invoke(&mut app, Action::Set(Field::Generator, 0));
+            assert_eq!(app.cfg.framegen_mult, multiplier);
+        }
+        invoke(&mut app, Action::Page(Page::Home));
+    }
+    app.cfg.adapter = "NVIDIA GeForce RTX 4090 D".into();
+    assert_eq!(app.hardware_cap(), Some(2));
+    app.cfg.adapter = "NVIDIA GeForce RTX 5090".into();
+    assert_eq!(app.hardware_cap(), Some(6));
+}
+
+#[test]
+fn catalog_editors_cover_all_values_and_preserve_user_ini_text() {
+    let (_dir, mut app) = local_profile();
+    let p = app.gfx.path.clone().unwrap();
+    let mut ini = IniFile::parse("; keep this line\n[picture]\ngamma = 15\n[untested]\n");
+    let mut n = 0;
+    for (i, setting) in SETTINGS.iter().enumerate() {
+        let choices = app.options(Field::Option(i));
+        assert_eq!(choices.len(), setting.choices.len() + 1);
+        for (choice, item) in setting.choices.iter().enumerate() {
+            ini.set(setting.key, item.text, setting.section);
+            assert_eq!(gfx_ui::current_choice_index(setting, &ini), choice + 1);
+            n += 1;
+        }
+    }
+    assert_eq!(n, 421);
+    app.gfx.commit(ini).unwrap();
+    assert!(std::fs::read_to_string(p).unwrap().starts_with("; keep this line"));
+    invoke(&mut app, Action::Reload);
+    assert_eq!(app.gfx.ini.non_default_count(), 88);
+    let (i, _) = find_setting("gamma").unwrap();
+    invoke(&mut app, Action::ResetOne(i));
+    assert_eq!(app.gfx.ini.non_default_count(), 87);
+    invoke(&mut app, Action::Undo);
+    assert_eq!(app.gfx.ini.non_default_count(), 88);
+}
+
+#[test]
+fn legacy_overrides_cannot_enable_an_unverified_addon_or_run_a_script() {
+    let (_dir, mut app) = local_profile();
+    for key in
+        ["VICTORY_SCRIPT_RUNTIME_DIR", "victory_mfg_unlocker_dll", "VICTORY_TRAINER", "VICTORY_LAUNCH_SESSION"]
+    {
+        app.env_key = key.into();
+        assert!(app.perform(std::ptr::null_mut(), Action::AddEnv, (0, 0)).is_err());
+    }
+    assert!(app.cfg.custom_env.is_empty());
+    assert!(app.perform(std::ptr::null_mut(), Action::Flip(Flag::Addon), (0, 0)).is_err());
+    assert!(!app.cfg.mfg_unlocker);
+    app.env_key = "VICTORY_DLSS_LIVE".into();
+    app.env_val = "0".into();
+    invoke(&mut app, Action::AddEnv);
+    assert_eq!(app.env()["VICTORY_DLSS_LIVE"], "0");
+    invoke(&mut app, Action::ToggleEnv(0));
+    assert!(!app.env().contains_key("VICTORY_DLSS_LIVE"));
+}
+
+#[test]
+fn packaged_menu_lists_every_original_label_and_keeps_host_keys_separate() {
+    use super::layout::Art;
+    let (_dir, mut app) = local_profile();
+    invoke(&mut app, Action::Page(Page::Trainer));
+    assert_eq!(app.reload_key(), "F6");
+    invoke(&mut app, Action::Flip(Flag::Trainer));
+    assert_eq!(app.env()["VICTORY_TRAINER"], "1");
+    assert!(!app.env().contains_key("VICTORY_SCRIPT_RUNTIME_DIR"));
+    if !pack::BUNDLED {
+        assert_eq!(app.training().menu_key, MenuKey::F5);
+        assert_eq!(app.reload_key(), "F6");
+        return;
+    }
+    assert_eq!(app.reload_key(), "F2");
+    assert_eq!(app.training().menu_key, MenuKey::Insert);
+    assert_eq!(app.options(Field::Hotkey), ["Insert", "Home"]);
+    for lang in [UiLanguage::Zh, UiLanguage::En] {
+        app.cfg.language = lang;
+        for (i, rows) in pack::TABS.iter().enumerate() {
+            invoke(&mut app, Action::TrainerTab(i));
+            let view = app.screen(1024, 770);
+            for &(zh, en) in *rows {
+                let wanted = tr(lang, zh, en);
+                assert!(view.art.iter().any(|a| matches!(a, Art::Text(_, s, ..) if s == wanted)), "{wanted}");
+            }
+            assert!(!view.widgets.iter().any(|w| w.text.contains("脚本目录")));
+        }
+    }
+    invoke(&mut app, Action::TrainerTab(6));
+    invoke(&mut app, Action::Set(Field::Hotkey, 1));
+    assert_eq!(app.training().menu_key, MenuKey::Home);
+    invoke(&mut app, Action::Flip(Flag::Trainer));
+    assert_eq!(app.reload_key(), "F6");
+    assert!(!app.env().contains_key("VICTORY_TRAINER"));
 }

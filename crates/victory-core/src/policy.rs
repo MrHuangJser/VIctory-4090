@@ -11,10 +11,40 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".victory-root";
 
-/// The source tree this binary was compiled from.
+/// Only the tests need to construct a path inside the real checkout.
+#[cfg(test)]
 fn compiled_workspace_root() -> PathBuf {
     // crates/victory-core -> workspace root
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+}
+
+// env!("CARGO_MANIFEST_DIR") in runtime code embeds the builder's absolute
+// path, even under --remap-path-prefix. Retain a compile-time root tag, not
+// that string. This is an extra DENY condition only: no tag can allow a path
+// past the canonical marker check. A collision can only refuse another path.
+// https://doc.rust-lang.org/rustc/remap-source-paths.html
+const fn root_tag(bytes: &[u8], end: usize) -> u64 {
+    let mut tag = 0xcbf2_9ce4_8422_2325_u64;
+    let mut i = 0;
+    while i < end {
+        let mut byte = bytes[i];
+        if cfg!(windows) {
+            byte = if byte == b'/' { b'\\' } else { byte.to_ascii_lowercase() };
+        }
+        tag = (tag ^ byte as u64).wrapping_mul(0x100_0000_01b3);
+        i += 1;
+    }
+    tag
+}
+
+fn is_build_root(path: &Path) -> bool {
+    const MANIFEST: &[u8] = env!("CARGO_MANIFEST_DIR").as_bytes();
+    const LEN: usize = MANIFEST.len() - "/crates/victory-core".len();
+    const TAG: u64 = root_tag(MANIFEST, LEN);
+    let Some(s) = path.to_str() else { return false };
+    #[cfg(windows)]
+    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+    s.len() == LEN && root_tag(s.as_bytes(), LEN) == TAG
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -41,18 +71,8 @@ pub enum PolicyError {
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
-    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
-        && root.join(ROOT_MARKER).is_file()
-        && resolved.starts_with(&root)
-    {
-        return Err(PolicyError::InsideRepo {
-            path: path.to_path_buf(),
-            root,
-        });
-    }
-
     for ancestor in resolved.ancestors() {
-        if ancestor.join(ROOT_MARKER).is_file() {
+        if is_build_root(ancestor) || ancestor.join(ROOT_MARKER).is_file() {
             return Err(PolicyError::InsideRepo {
                 path: path.to_path_buf(),
                 root: ancestor.to_path_buf(),

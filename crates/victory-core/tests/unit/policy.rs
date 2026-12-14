@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn build_root_tag_recognises_the_canonical_checkout_without_a_prefix_match() {
+    let root = compiled_workspace_root().canonicalize().unwrap();
+    assert!(is_build_root(&root));
+    assert!(!is_build_root(&root.join("nested")));
+    let sibling = root.with_file_name("not-the-same-checkout");
+    assert!(!is_build_root(&sibling));
+    #[cfg(windows)]
+    assert!(is_build_root(Path::new(&root.to_string_lossy().to_ascii_uppercase())));
+}
+
+#[test]
 fn rejects_paths_inside_this_repo() {
     let inside = compiled_workspace_root().join("cache").join("textures");
     assert!(matches!(

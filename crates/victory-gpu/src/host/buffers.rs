@@ -1304,14 +1304,13 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     const WM_KEYDOWN: u32 = 0x0100;
     const VK_F3: usize = 0x72;
-    const VK_F6: usize = 0x75;
     if message == WM_KEYDOWN && (lparam.0 & (1 << 30)) == 0 {
         if wparam.0 == VK_F3 {
             let visible = hud::toggle_visible();
             tracing::info!(visible, "HUD visibility toggled via F3");
             return LRESULT(0);
         }
-        if wparam.0 == VK_F6 {
+        if wparam.0 == crate::hotkeys::host().0 as usize {
             trigger_gfx_reload();
             return LRESULT(0);
         }

@@ -360,40 +360,53 @@ fn dlc_entitlement_toggles_round_trip_and_emit_victory_owned() {
 }
 
 #[test]
-fn script_runtime_settings_default_off_round_trip_and_emit_env() {
-    let mut cfg = LauncherConfig {
-        home_dir: r"D:\victory-home".to_owned(),
-        ..Default::default()
-    };
-    assert!(!cfg.script_runtime.enabled);
-    assert!(cfg.script_runtime.dir.is_empty());
-    assert_eq!(
-        cfg.build_launch_env(None, None, None).get("VICTORY_SCRIPT_RUNTIME_DIR"),
-        None
-    );
+fn built_in_trainer_does_not_inherit_legacy_scripts_or_override_keys() {
+    let old = "[script_runtime]\nenabled=true\ndir='obsolete'\n";
+    let mut cfg: LauncherConfig = toml::from_str(old).unwrap();
+    assert!(cfg.legacy_runtime.as_ref().unwrap().enabled);
+    assert!(!cfg.trainer.enabled);
+    for key in
+        ["victory_script_runtime_dir", "VICTORY_TRAINER", "VICTORY_LAUNCH_SESSION", "VICTORY_MFG_UNLOCKER_DLL"]
+    {
+        cfg.custom_env.push(EnvOverride { key: key.into(), value: "obsolete".into(), enabled: true });
+    }
+    let env = cfg.build_launch_env(None, None, None);
+    assert!(!env.keys().any(|k| reserved_override(k)));
+    cfg.trainer.enabled = true;
+    cfg.trainer.menu_key = MenuKey::Home;
+    cfg.theme = Theme::Dark;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.toml");
+    std::fs::write(&path, old).unwrap();
+    assert!(LauncherConfig::open_for_gui(&path).unwrap().legacy_runtime.is_some());
+    assert_eq!(std::fs::read_to_string(path.with_extension("toml.pre-night-0.bak")).unwrap(), old);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    std::fs::write(&path, "broken = [").unwrap();
+    assert!(LauncherConfig::open_for_gui(&path).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken = [");
+    cfg.save(&path).unwrap();
+    cfg.save(&path).unwrap();
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("obsolete"));
+    let loaded = LauncherConfig::load(&path).unwrap();
+    assert_eq!(loaded.trainer, cfg.trainer);
+    assert_eq!(loaded.theme, cfg.theme);
+    assert!(loaded.legacy_runtime.is_none());
+    assert_eq!(loaded.build_launch_env(None, None, None)["VICTORY_TRAINER"], "1");
+}
 
-    // Enabled with empty dir falls back to `<home>/vise-daily`.
-    cfg.script_runtime.enabled = true;
-    let default_dir = cfg.effective_script_runtime_dir().unwrap();
-    assert_eq!(default_dir, PathBuf::from(r"D:\victory-home\vise-daily"));
-    assert_eq!(
-        cfg.build_launch_env(None, None, None)
-            .get("VICTORY_SCRIPT_RUNTIME_DIR")
-            .map(String::as_str),
-        Some(r"D:\victory-home\vise-daily")
-    );
-
-    // Explicit dir round-trips through TOML.
-    cfg.script_runtime.dir = r"D:\custom-vise".to_owned();
-    let text = toml::to_string_pretty(&cfg).unwrap();
-    let parsed: LauncherConfig = toml::from_str(&text).unwrap();
-    assert!(parsed.script_runtime.enabled);
-    assert_eq!(parsed.script_runtime.dir, r"D:\custom-vise");
-    assert_eq!(
-        parsed
-            .build_launch_env(None, None, None)
-            .get("VICTORY_SCRIPT_RUNTIME_DIR")
-            .map(String::as_str),
-        Some(r"D:\custom-vise")
-    );
+#[test]
+fn addon_opt_in_is_independent_of_the_multiplier_and_absent_on_fsr() {
+    let mut cfg = LauncherConfig { mfg_unlocker: true, ..Default::default() };
+    for backend in ["auto", "dlss", "fsr", "fsr4"] {
+        for factor in [0, 2, 3, 4, 5, 6] {
+            cfg.framegen_type = backend.into();
+            cfg.framegen_mult = factor;
+            let env = cfg.build_launch_env(None, None, None);
+            let nvidia = matches!(backend, "auto" | "dlss");
+            assert_eq!(env.contains_key("VICTORY_MFG_UNLOCKER"), nvidia && factor != 0);
+            if factor > 0 {
+                assert_eq!(env["VICTORY_FRAMEGEN_X"], if nvidia { factor } else { 2 }.to_string());
+            }
+        }
+    }
 }

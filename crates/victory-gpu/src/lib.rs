@@ -155,6 +155,29 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::{on_failure, on_gfx_reload, trigger_gfx_reload};
+
+/// Both the host's fallback swap-chain window and HLE's title window
+/// receive key events. Keep the same mapping in both without changing the
+/// process environment after worker threads have been created.
+#[cfg(windows)]
+pub mod hotkeys {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static TRAINER: AtomicBool = AtomicBool::new(false);
+
+    pub fn reserve_trainer_keys() {
+        TRAINER.store(true, Ordering::Release);
+    }
+
+    pub fn trainer() -> bool {
+        TRAINER.load(Ordering::Acquire)
+    }
+
+    /// Graphics reload / vehicle camera: F2 and F11 while the original
+    /// trainer owns F6 and F8; preserve the original bindings otherwise.
+    pub fn host() -> (u32, u32) {
+        if trainer() { (0x71, 0x7a) } else { (0x75, 0x77) }
+    }
+}
 pub use host::log_defrag_counters;
 
 /// Drops spare D3D12 upload scratch buffers to reclaim Windows committed memory.

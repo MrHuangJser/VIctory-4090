@@ -2,6 +2,8 @@
 
 > **语言 / Language**：**简体中文** | [English](README_EN.md)
 
+**[下载 Windows x64 · victory.exe](https://github.com/MrHuangJser/VIctory-4090/releases/download/0.0.7/victory.exe)** · [0.0.7 更新说明](https://github.com/MrHuangJser/VIctory-4090/releases/tag/0.0.7) · [夜航启动器指南](docs/launcher-guide.md)
+
 > **合规与版权声明摘要**：本仓库为开源的 Xbox Series X|S → Windows 原生兼容层与图形转译研究项目，**不包含任何受版权保护的游戏文件、可执行程序、密钥、美术/音频/着色器资源或反汇编转储**。运行所需的目标文件须由用户从合法渠道自行准备并置于仓库目录之外。详见文末 [版权声明与法律风险规避](#版权声明与法律风险规避) 与 [docs/asset-policy.md](docs/asset-policy.md)。
 
 ---
@@ -12,7 +14,7 @@
 - [核心特性与本分支优化](#核心特性与本分支优化)
 - [运行环境要求](#运行环境要求)
 - [预编译方式](#预编译方式)
-  - [0. 直接下载 GitHub Actions 自动构建发布包](#0-直接下载-github-actions-自动构建发布包)
+  - [0. 下载 Windows 单文件版](#0-下载-windows-单文件版)
   - [1. 从源码编译 `victory.exe`](#1-从源码编译-victoryexe)
   - [2. 获取第三方运行时 SDK（按需）](#2-获取第三方运行时-sdk按需)
   - [3. 离线预编译着色器与管线缓存](#3-离线预编译着色器与管线缓存)
@@ -73,7 +75,7 @@
   - `HostList::close()` 并行 `DeferredSummary`、O(1) `ComingBundle` 零拷贝挂载、稳态异步 Present、`VICTORY_ASK_FIRST` 并行写监视、AVX2 `soft_read_wc` 与 4 KiB 写保护差分拷贝；
   - `texture::digest` 8 路 AES-NI 硬件哈希与 `victory-formats` Zen 4/5 AVX-512 BCPack/XMA 解码加速。
 - **GPU 着色器与 Barrier 优化（`GPU-6A` / `GPU-6B`）**：合并 Draw/Dispatch 纹理状态 Barrier（`StateBarrierGuard`），消除有界循环冗余检查并裁剪 LDS 写越界 clamp。
-- **中英双语原生 GUI 启动器、DLSS / 帧生成与实时 HUD**：内置 Win32 原生双语启动器（支持右上角 **简体中文 / English** 免重启热切换与 `victory gui --config <toml>` 多配置隔离，完整图解见 [docs/launcher-guide.md](docs/launcher-guide.md)）；开箱默认启用 DXR 1.1 硬件光追与全部稳态引擎优化；支持 NVIDIA Streamline（原生 4K DLAA / DLSS SR + RTX 40/50 DLSS FG 2×–6×）与 AMD FSR 3（2×）；内置 **F3** 实时性能/内存/CCD 核心占用 HUD（支持启动器内 1:1 所见即所得预览）、直接 GPU 硬件 NVENC 录制（`VICTORY_GPU_RECORD`）、原生 1:1 键鼠与全手柄支持。
+- **中英双语原生 GUI 启动器、DLSS / 帧生成与实时 HUD**：内置 Win32 原生双语启动器（支持左下角 **简体中文 / English** 免重启热切换与 `victory gui --config <toml>` 多配置隔离，使用说明见 [docs/launcher-guide.md](docs/launcher-guide.md)）；开箱默认启用 DXR 1.1 硬件光追与全部稳态引擎优化；支持 NVIDIA Streamline（原生 4K DLAA / DLSS SR + RTX 40 原生 FG 2× / RTX 50 MFG 最高 6×）与 AMD FSR 3（2×）；内置 **F3** 实时性能/内存/CCD 核心占用 HUD（支持启动器内 1:1 所见即所得预览）、直接 GPU 硬件 NVENC 录制（`VICTORY_GPU_RECORD`）、原生 1:1 键鼠与全手柄支持。
 
 ---
 
@@ -103,21 +105,35 @@
 >
 > 也可复制 `victory.example.toml` 为 `victory.toml`（已被 `.gitignore` 忽略），配置 `game_dir`、`cache_dir`、`data_dir`。所有路径必须位于仓库目录之外。
 
-### 0. 直接下载 GitHub Actions 自动构建发布包
+### 0. 下载 Windows 单文件版
 
-每次向主分支 `main-4090` 推送代码时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 都会在 `windows-latest` 上自动执行 `cargo xtask policy` 合规校验与 `cargo build --release --locked -p victory`，并在 **[GitHub Releases](https://github.com/MrHuangJser/VIctory-4090/releases)** 自动发布唯一标签（`build-<YYYYMMDD>-<short-sha>`）的构建产物：
+1. 下载 [0.0.7 的 victory.exe](https://github.com/MrHuangJser/VIctory-4090/releases/download/0.0.7/victory.exe)，放入仓库外的可写目录。**只要这一个程序**，无需解压源码、安装 Rust 或选择修改器脚本目录。也可下载 [Release 页面](https://github.com/MrHuangJser/VIctory-4090/releases/tag/0.0.7)中的 Windows ZIP，里面是同一份程序、配置示例、双语说明与许可。
+2. 双击启动「夜航」，选择自己合法持有的游戏程序。游戏本体不随包分发。需要 DLSS、帧生成、FSR 或 Agility SDK 时，进入「组件与缓存」按需安装。
+3. **修改器默认关闭，仅限离线单机。** 在「修改器」开启「随游戏启用」，进游戏按 `F5` 或 `LB + ↑`。原版 v13 的 6 页、50 项、12 个书签位与运行库都已内置。首次使用若缺少版本数据，将从固定版本的 [VISE](https://github.com/letilav0/VISE/releases/tag/v0.4.0) 获取两份配置并校验；缓存有效时无需再次联网。可提前用下列命令准备，之后断网游玩。
 
-- **`victory-windows-x86_64-<short-sha>.zip`**：仅包含 `victory.exe`、`victory.example.toml`、`README.md`、`README_EN.md` 与 `LICENSE`（**严禁包含任何第三方闭源 SDK DLL 或游戏文件**）；
-- **`SHA256SUMS.txt`**：同时提供压缩包与 `victory.exe` 的 SHA-256 校验值，便于核验完整性；
-- 解压后按下方步骤 2 通过 `victory.exe get-dlss` / `get-fsr` / `get-d3d12` 按需拉取运行时 SDK 即可使用。
+在程序所在目录打开 PowerShell，对照 [SHA256SUMS.txt](https://github.com/MrHuangJser/VIctory-4090/releases/download/0.0.7/SHA256SUMS.txt) 中 `victory.exe` 一行检查文件。只有最后一条命令可能联网。
+
+```powershell
+Get-FileHash .\victory.exe -Algorithm SHA256
+.\victory.exe trainer-check
+.\victory.exe trainer-check --prepare
+```
+
+升级前退出旧版，替换 `victory.exe` 即可。旧配置会先备份，修改器需要重新确认；本机已有的书签和偏好不会写入发布包。`F6` 切换自由镜头，`F8` 记录快照；修改器开启时，画质重载和载具镜头回正改为 `F2`、`F11`。更多操作见[启动器指南](docs/launcher-guide.md#trainer-release)。
+
+下文的 `target\release\victory.exe` 是源码编译路径。使用下载版时，在程序目录将命令开头的 `.\target\release\victory.exe` 换成 `.\victory.exe`。
 
 ### 1. 从源码编译 `victory.exe`
+
+**普通源码构建不等于上面的单文件发行版。** 它提供完整启动器和宿主辅助，不含独立发布的修改器资源。需要原版菜单的玩家请直接使用发行版。发布构建见[维护者说明](docs/launcher-guide.md#trainer-release)。
+
+开发者可从 [0.0.7 标签](https://github.com/MrHuangJser/VIctory-4090/tree/0.0.7) 获取启动器源码，从[菜单源码包](https://github.com/MrHuangJser/VIctory-4090/releases/download/0.0.7/victory-trainer-v13-source.zip)获取同版 Luau 源码及声明。玩家不需要下载这两个包。
 
 ```powershell
 git clone git@github.com:MrHuangJser/VIctory-4090.git
 cd VIctory-4090
 
-# 编译正式发布版（日常游玩与性能测试，输出到 target\release\victory.exe）
+# 常规源码构建，输出到 target\release\victory.exe
 cargo build --release --locked -p victory
 
 # 可选：编译诊断版（开启 DRED、抓帧回放、细粒度性能统计，输出到 target\diag\victory.exe）
@@ -181,17 +197,15 @@ cargo build --locked --profile diag -p victory --features diagnostics
 
 ### 方式一：原生启动器 GUI（推荐）
 
-> 完整 4 标签页图解手册请查阅 **[GUI 启动器操作指南（中文）](docs/launcher-guide.md)** | **[GUI Launcher Guide (English)](docs/en/launcher-guide.md)**
+> [夜航启动器操作指南](docs/launcher-guide.md) · [English guide](docs/en/launcher-guide.md)
 
-直接双击 `target\release\victory.exe`（无参数时默认打开启动器，等价于 `victory.exe gui`；支持 `victory.exe gui --config <路径.toml>` 管理多套独立配置）：
+双击下载的 `victory.exe`（等价于 `victory.exe gui`），首次选择游戏程序。也可用 `victory.exe gui --config <profile.toml>` 管理独立配置。
 
-![VIctory 原生 GUI 启动器图解预览（标签页 2：画质、DLSS、帧生成与光追）](examples/launcher-tab2-zh.png)
-
-- **中英双语实时切换**：右上角 **`中文 / EN`** 按钮支持免重启热切换简体中文与英文界面，并自动持久化保存；
-- **一站式图形与光追配置**：选择目标可执行文件、主机配置（Series X / Series S）、输出分辨率、DLSS 档位（含原生 4K DLAA 自动扩容 RT 堆）、帧生成后端与倍率（2×–6×）、光追模式（`DXR 1.1 HWRT` / `SW BVH` / 关闭）；
-- **内置生产默认项 + 高级 ENV 覆写**：核心引擎加速、32 GB 内存稀疏物理页与按需 WC 堆、水体深度光照与 NaN 防黑块清理均已内置默认生效；高级页提供「默认最优 / 安全兼容模式」切换、可逐条启停的自定义 `VICTORY_*` 环境变量覆写与最终生效预览；
-- **1:1 实时性能 HUD 预览**：在“性能统计 HUD”页实时 1:1 预览并自定义 HUD 停靠角、逻辑/物理 CPU 核心视图与六大监测模块（游戏内按 **`F3`** 一键显隐）；
-- 所有设置保存在 `victory-launcher.toml`（位于 `VICTORY_HOME`，未设置时为 `%LOCALAPPDATA%\victory`）。
+- **启动台**：顶部切换画质方案，底部预热或启动。偏好自动保存，左下角切换语言。
+- **图形设置**：显示输出、DLSS、光追和帧生成共用同一套参数。可请求 2×–6×，实际倍率以运行时为准。高级画质有 9 类 88 项，支持搜索、批量调整、INI 导入与撤销。
+- **组件与缓存**：分别检查 NVIDIA 原生包和可选的 MFG Unlocker。第三方组件需确认安装并手动启用，不保证提高原生倍率。
+- **修改器**：[单文件发行版](docs/launcher-guide.md#trainer-release)把原版 v13 的 6 页、50 项及运行库打进 `victory.exe`。默认关闭，开启后按 `F5` 或 `LB + ↑`，不必选择脚本目录。只用于离线单机。普通源码构建不包含私有发行输入。
+- **输入与 HUD / 设置**：配置控制器、查看 HUD 预览，或修改位置与外观。启动器配置保存在 `VICTORY_HOME` 下的 `victory-launcher.toml`（未设置时为 `%LOCALAPPDATA%\victory`）。
 
 ### 方式二：无界面按配置启动（`victory launch`）
 
@@ -218,7 +232,7 @@ $env:VICTORY_HW_RT = '1'
 
 ### 方式四：通过 Steam 启动（手柄 / Steam Input）
 
-若需要 Steam 覆盖层或 Steam Input 虚拟手柄映射：在 Steam 中选择 **添加非 Steam 游戏 → 浏览**，选中 `target\release\victory.exe`，并在属性 → 启动选项中填入 `launch`（可追加 `--config <路径>`），即可跳过 GUI 直接按已保存配置启动。
+若需要 Steam 覆盖层或 Steam Input 虚拟手柄映射：在 Steam 中选择 **添加非 Steam 游戏 → 浏览**，选中 `victory.exe`，并在属性 → 启动选项中填入 `launch`（可追加 `--config <路径>`），即可跳过 GUI 直接按已保存配置启动。
 
 ---
 
@@ -230,6 +244,7 @@ $env:VICTORY_HW_RT = '1'
 | --- | --- |
 | `victory gui [--config <toml>]` | 打开双语原生 GUI 启动器（无参数运行 `victory.exe` 的默认动作；可选指定独立配置文件） |
 | `victory launch [--config <toml>]` | 按启动器 TOML 配置无界面启动目标程序 |
+| `victory trainer-check` | 离线自检；另可单独指定 `--prepare` 补齐并验证版本数据，或 `--licenses` 查看许可 |
 | `victory run <exe> --execute [--console series-x\|series-s]` | 准备、映射、绑定并执行目标程序（底层调试入口） |
 | `victory preload [paths...] [--config <toml>] [--used \| --all] [--jobs N]` | 离线转译着色器并预编译 D3D12 驱动管线缓存 |
 | `victory shaders [paths...] [--jobs N]` | 仅离线转译着色器至内容寻址缓存 |
@@ -277,7 +292,10 @@ $env:VICTORY_HW_RT = '1'
 | 按键 | 功能 |
 | --- | --- |
 | **F3** | 显示/隐藏实时性能与内存统计面板（FPS、帧生成倍率、GPU/CPU 核心占用、内存/显存） |
-| **F8** | 实时切换载具视角自动回正绕过 |
+| **F5** / **LB + ↑** | 开关原版修改器菜单；`Q / E` 或 `LB / RB` 切页 |
+| **F6** | 默认重载画质；启用修改器后切换自由镜头，画质重载改为 **F2** |
+| **Insert** / **Home** | 打开输入与画面辅助面板，快捷键可在启动器里选择 |
+| **F8** | 实时切换载具视角自动回正绕过；启用原版修改器时改为 **F11**，**F8** 用于快照 |
 | **F9** | 手动切换鼠标光标捕获 |
 | **`[` / `]`** | 实时降低 / 提高 15% 鼠标灵敏度 |
 | **`Alt + Enter`** | 切换无边框全屏（不使用独占全屏） |
@@ -290,7 +308,7 @@ $env:VICTORY_HW_RT = '1'
 
 | 类别 | 文档 | 说明 |
 | --- | --- | --- |
-| **使用与配置** | [docs/launcher-guide.md](docs/launcher-guide.md) / [docs/en/launcher-guide.md](docs/en/launcher-guide.md) | 原生双语 GUI 启动器完整图解操作指南（4 标签页标注截图与硬件预设） |
+| **使用与配置** | [docs/launcher-guide.md](docs/launcher-guide.md) / [docs/en/launcher-guide.md](docs/en/launcher-guide.md) | 夜航启动器：侧栏、画质、组件和配置迁移 |
 | | [docs/env-switches.md](docs/env-switches.md) | 完整 `VICTORY_*` 环境变量与内置生产默认值参考 |
 | | [docs/troubleshooting.md](docs/troubleshooting.md) / [docs/windows-memory.md](docs/windows-memory.md) | 常见报错排查与 32 GB 内存 / 8 GB 显存系统指南 |
 | **架构与图形** | [docs/architecture.md](docs/architecture.md) | 跨 crate 架构、执行数据流与导入解析总览 |

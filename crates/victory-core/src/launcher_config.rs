@@ -205,14 +205,71 @@ impl HudSettings {
     }
 }
 
-/// Optional external script/mod runtime loaded from an off-repo directory
-/// (`VICTORY_SCRIPT_RUNTIME_DIR`). Disabled by default so baseline launches
-/// incur zero extra DLL loads; strictly enforces `ensure_outside_repo`.
+/// UI preference only. Never switch the desktop's global Windows theme.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+/// Opt in to the offline trainer, plus neutral host controls. The original
+/// menu owns its preferences and bookmarks, never a configured script path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ScriptRuntimeSettings {
+pub struct TrainerSettings {
     pub enabled: bool,
-    pub dir: String,
+    /// In a packaged release this is the auxiliary panel only; F5 stays
+    /// with the built-in menu and a legacy F5 value maps to Insert.
+    pub menu_key: MenuKey,
+    pub movement: u8,
+    pub throttle: u8,
+    pub look: u8,
+    pub quiet_pad: bool,
+    pub free_look: bool,
+    /// None inherits the resolved preset and explicit settings.ini entries.
+    pub scene_gamma: Option<u8>,
+    pub blur_percent: Option<u8>,
+}
+
+impl Default for TrainerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            menu_key: MenuKey::F5,
+            movement: 100,
+            throttle: 100,
+            look: 100,
+            quiet_pad: false,
+            free_look: false,
+            scene_gamma: None,
+            blur_percent: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MenuKey {
+    #[default]
+    F5,
+    Insert,
+    Home,
+}
+
+/// Accept the legacy switch once. Do not retain its path, validate it or
+/// silently transfer consent from an external plugin to the built-in menu.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct LegacyRuntime {
+    pub enabled: bool,
+}
+
+pub fn reserved_override(key: &str) -> bool {
+    ["VICTORY_SCRIPT_RUNTIME_DIR", "VICTORY_TRAINER", "VICTORY_LAUNCH_SESSION",
+        "VICTORY_LIVE_CONFIG", "VICTORY_MFG_UNLOCKER_DLL", "VICTORY_MFG_UNLOCKER"]
+        .iter().any(|name| name.eq_ignore_ascii_case(key.trim()))
 }
 
 /// Complete persistent configuration edited by the native Windows launcher GUI.
@@ -222,6 +279,7 @@ pub struct LauncherConfig {
     // Launcher UI language (`zh` / `en`)
     #[serde(default)]
     pub language: UiLanguage,
+    pub theme: Theme,
 
     // Paths
     pub game_exe: String,
@@ -270,9 +328,9 @@ pub struct LauncherConfig {
     #[serde(default)]
     pub record_video: bool,
 
-    // Optional external script/mod runtime (default off, strictly off-repo)
-    #[serde(default)]
-    pub script_runtime: ScriptRuntimeSettings,
+    pub trainer: TrainerSettings,
+    #[serde(default, rename = "script_runtime", skip_serializing)]
+    pub legacy_runtime: Option<LegacyRuntime>,
 
     // Performance HUD, runtime mode & custom ENV overrides
     pub hud: HudSettings,
@@ -284,6 +342,7 @@ impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
             language: UiLanguage::default(),
+            theme: Theme::default(),
             game_exe: String::new(),
             cache_dir: String::new(),
             data_dir: String::new(),
@@ -312,7 +371,8 @@ impl Default for LauncherConfig {
             gfx_preset: String::new(),
             gfx_live_reset: false,
             record_video: false,
-            script_runtime: ScriptRuntimeSettings::default(),
+            trainer: TrainerSettings::default(),
+            legacy_runtime: None,
             hud: HudSettings::default(),
             run_mode: RunMode::Optimal,
             custom_env: Vec::new(),
@@ -321,6 +381,37 @@ impl Default for LauncherConfig {
 }
 
 impl LauncherConfig {
+    /// The GUI must not overwrite a malformed profile with defaults. Back up an
+    /// old opt-in verbatim, outside the source tree, before asking again.
+    pub fn open_for_gui(path: &Path) -> Result<Self> {
+        ensure_outside_repo(path)?;
+        if !path.try_exists()? {
+            return Ok(Self::load_or_default(path));
+        }
+        let mut cfg = Self::load(path)?;
+        if cfg.legacy_runtime.is_some() || cfg.custom_env.iter().any(|e| reserved_override(&e.key)) {
+            let bytes = std::fs::read(path)?;
+            for n in 0.. {
+                let backup = path.with_extension(format!("toml.pre-night-{n}.bak"));
+                ensure_outside_repo(&backup)?;
+                match std::fs::File::create_new(&backup) {
+                    Ok(mut out) => {
+                        use std::io::Write;
+                        out.write_all(&bytes)?;
+                        out.sync_all()?;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if std::fs::read(&backup)? == bytes { break; }
+                    }
+                    Err(e) => return Err(e).context("backing up legacy launcher settings"),
+                }
+            }
+            cfg.custom_env.retain(|e| !reserved_override(&e.key));
+        }
+        Ok(cfg)
+    }
+
     /// Default location of `victory-launcher.toml` (`VICTORY_HOME`, else `%LOCALAPPDATA%\victory`).
     pub fn default_path() -> Result<PathBuf> {
         let base = if let Some(home) = crate::config::home_override() {
@@ -382,8 +473,22 @@ impl LauncherConfig {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let text = toml::to_string_pretty(self).context("serializing launcher config")?;
-        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+        let mut clean = self.clone();
+        clean.custom_env.retain(|item| !reserved_override(&item.key));
+        let text = toml::to_string_pretty(&clean).context("serializing launcher config")?;
+        // Create a unique sibling before replacing the destination. In particular
+        // the live watcher must never see a truncated, half-written configuration.
+        use std::io::Write;
+        let tmp = path.with_extension(format!("toml.{}.new", std::process::id()));
+        ensure_outside_repo(&tmp)?;
+        let mut f = std::fs::File::create_new(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        let result = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
+        drop(f);
+        if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("saving {}", path.display()));
+        }
         Ok(())
     }
 
@@ -404,25 +509,8 @@ impl LauncherConfig {
             data.display(),
             cache.display()
         );
-        if self.script_runtime.enabled {
-            let rt_dir = self.effective_script_runtime_dir()?;
-            ensure_outside_repo(&rt_dir)?;
-            anyhow::ensure!(
-                rt_dir.is_dir(),
-                "找不到外部脚本运行时目录：{}",
-                rt_dir.display()
-            );
-        }
+        ensure_outside_repo(&self.effective_home_dir()?)?;
         Ok(exe)
-    }
-
-    /// Resolves the active external script runtime directory (`script_runtime.dir`,
-    /// else `<VICTORY_HOME>/vise-daily`).
-    pub fn effective_script_runtime_dir(&self) -> Result<PathBuf> {
-        if !self.script_runtime.dir.trim().is_empty() {
-            return Ok(PathBuf::from(self.script_runtime.dir.trim()));
-        }
-        Ok(self.effective_home_dir()?.join("vise-daily"))
     }
 
     /// Resolves the active home directory (`home_dir`, else `VICTORY_HOME`, else `%LOCALAPPDATA%\victory`).
@@ -574,6 +662,10 @@ impl LauncherConfig {
         // 1. Paths
         if !self.home_dir.trim().is_empty() {
             set("VICTORY_HOME", self.home_dir.trim());
+        } else if let Some(home) = crate::config::home_override() {
+            // launch and GUI children intentionally discard inherited VICTORY_*
+            // values. Retain the resolved home used for package checks.
+            set("VICTORY_HOME", &home.to_string_lossy());
         }
         if !self.cache_dir.trim().is_empty() {
             set("VICTORY_CACHE_DIR", self.cache_dir.trim());
@@ -748,7 +840,7 @@ impl LauncherConfig {
         if self.movie_gate {
             set("VICTORY_MOVIE_GATE", "1");
         }
-        if self.mfg_unlocker {
+        if self.mfg_unlocker && fg_on && !matches!(fg_type.as_str(), "fsr" | "fsr4") {
             set("VICTORY_MFG_UNLOCKER", "1");
         }
         if self.fps_cap > 0 {
@@ -824,11 +916,8 @@ impl LauncherConfig {
             set("VICTORY_GPU_RECORD_FPS", "60");
         }
 
-        // 5c. Optional external script/mod runtime (default off; loaded explicitly by `run.rs`).
-        if self.script_runtime.enabled
-            && let Ok(rt_dir) = self.effective_script_runtime_dir()
-        {
-            set("VICTORY_SCRIPT_RUNTIME_DIR", &rt_dir.to_string_lossy());
+        if self.trainer.enabled {
+            set("VICTORY_TRAINER", "1");
         }
 
         // 6. Runtime mode opt-outs.
@@ -851,7 +940,7 @@ impl LauncherConfig {
         // 7. User custom overrides always win last.
         for item in &self.custom_env {
             let k = item.key.trim();
-            if item.enabled && !k.is_empty() {
+            if item.enabled && !k.is_empty() && !reserved_override(k) {
                 if item.value.is_empty() {
                     env.remove(k);
                 } else {

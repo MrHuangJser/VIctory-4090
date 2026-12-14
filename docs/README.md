@@ -8,7 +8,7 @@
 
 | 文档 | 适用场景 |
 | --- | --- |
-| [启动器：从首次配置到复现实验](launcher-guide.md) | 配置、预热、HUD 和无界面启动 |
+| [启动器：从首次配置到复现实验](launcher-guide.md) | 夜航启动台、画质、修改器、组件、HUD 和无界面启动 |
 | [按症状排查](troubleshooting.md) | 按症状找起点，按 PID 查日志 |
 | [Windows 内存与显存诊断](windows-memory.md) | 区分提交上限、物理内存和显存压力 |
 | [环境变量：按源码查找](env-switches.md) | 分组查询开关及其源码引用 |

@@ -8,7 +8,7 @@ Start with the [launcher](launcher-guide.md), [troubleshooting](troubleshooting.
 
 | Document | Use it for |
 | --- | --- |
-| [Launcher: from first setup to a reproducible run](launcher-guide.md) | Profiles, preload, HUD and headless launch |
+| [Launcher: from first setup to a reproducible run](launcher-guide.md) | Night Drive, graphics, trainer, components, HUD and headless launch |
 | [Troubleshooting by symptom](troubleshooting.md) | Start with symptoms and match logs by PID |
 | [Windows commit and VRAM diagnosis](windows-memory.md) | Distinguish commit, physical RAM and VRAM pressure |
 | [Environment variables by source](env-switches.md) | Browse grouped literals and source references |

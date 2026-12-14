@@ -1,15 +1,16 @@
 //! Pure presentation, filtering, search, bilingual metadata (zh/en), and
-//! batch-preset helpers for the Launcher's Tab 5 all-88 hidden graphics
-//! settings browser and inspector.
+//! batch-preset helpers for the native quality browser. Compact visual labels
+//! and the richer accessible names refer to the same underlying descriptors.
 
 use victory_core::launcher_config::UiLanguage;
 use victory_game::settings::ini::IniFile;
+use victory_game::settings::{ApplyWhen, FieldKind};
 use victory_game::settings::{
-    ApplyWhen, Category, FieldKind, GfxPreset, GfxSetting, SETTINGS, legacy_alias_for,
+    Category, GfxPreset, GfxSetting, SETTINGS, legacy_alias_for,
     preset_value_for,
 };
 
-/// Filter mode for the 88-setting list in Tab 5.
+/// Filter mode for the advanced quality page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum GfxFilter {
     #[default]
@@ -654,8 +655,7 @@ pub(super) fn format_list_row(idx: usize, ini: &IniFile, lang: UiLanguage) -> St
     format!("{bullet} {label}  =  {val}{inv}   [{}]", def.key)
 }
 
-/// Formats technical metadata (canonical key, optional Larp legacy alias, block
-/// offset, and field type) for the right-hand Inspector card.
+/// Technical fields for accessibility; never include internal memory locations.
 pub(super) fn format_meta_line(def: &GfxSetting) -> String {
     let kind_s = match def.kind {
         FieldKind::Bool => "Bool",
@@ -664,11 +664,8 @@ pub(super) fn format_meta_line(def: &GfxSetting) -> String {
         FieldKind::F32 => "F32",
     };
     match legacy_alias_for(def.key) {
-        Some(old) => format!(
-            "{}  (+{:#x} {kind_s})\r\nLarp alias: {old}",
-            def.key, def.offset
-        ),
-        None => format!("{}  (+{:#x} {kind_s})", def.key, def.offset),
+        Some(old) => format!("{} · {kind_s} · Larp alias: {old}", def.key),
+        None => format!("{} · {kind_s}", def.key),
     }
 }
 

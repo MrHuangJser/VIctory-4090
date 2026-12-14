@@ -366,6 +366,21 @@ fn runtime_live_reload_queues_now_fields_and_defers_reset_fields_by_default() {
     );
     assert_eq!(counters().2, before_live + 1);
 
+    // Night Drive shares this exact queue; temporary choices never rewrite
+    // the user's file. F6 updates what will be restored under the override.
+    assert!(!super::runtime::session_picture(Some(35), None));
+    assert!(super::runtime::session_picture(Some(13), Some(50)));
+    // SAFETY: same synthetic manager and validated layout as above.
+    unsafe { asking((&raw mut *mgr) as usize) };
+    assert_eq!(FAKE_SET_RECEIVED_GAMMA.load(std::sync::atomic::Ordering::Acquire), 13);
+    std::fs::write(&ini_path, "[picture]\ngamma = 18\n").unwrap();
+    let _ = reload_from_disk();
+    assert!(super::runtime::session_picture(None, None));
+    // SAFETY: same synthetic manager, before any teardown.
+    unsafe { asking((&raw mut *mgr) as usize) };
+    assert_eq!(FAKE_SET_RECEIVED_GAMMA.load(std::sync::atomic::Ordering::Acquire), 18);
+    assert_eq!(std::fs::read_to_string(&ini_path).unwrap(), "[picture]\ngamma = 18\n");
+
     let _ = std::fs::remove_dir_all(&dir);
     reset_for_test();
 }

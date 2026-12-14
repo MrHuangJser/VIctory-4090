@@ -139,12 +139,23 @@ jobs:
           "sums_path=$sumsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "notes_path=$notesPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release or hand off the portable build
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # A plain Cargo build does not contain the trainer. A matching
+          # commit trailer reserves just this tag for the verified portable
+          # publisher. Keep the Windows build and packaging checks above.
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_TYPE -eq 'tag') {
+            $reserved = git log -1 --format='%(trailers:key=Portable-Release,valueonly)' HEAD
+            if ($LASTEXITCODE -ne 0) { throw 'Could not read release metadata' }
+            if ($reserved -and $reserved -ceq $env:GITHUB_REF_NAME) {
+              Write-Output 'Portable release: the maintainer publishes the verified single-file build.'
+              exit 0
+            }
+          }
           gh release create "${{ steps.package.outputs.tag }}" `
             "${{ steps.package.outputs.zip_path }}" `
             "${{ steps.package.outputs.sums_path }}" `

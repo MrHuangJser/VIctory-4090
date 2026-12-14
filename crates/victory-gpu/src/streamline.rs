@@ -1110,6 +1110,18 @@ pub fn d3d12_core_path() -> Option<PathBuf> {
 /// NVIDIA's frame generation, so it is loaded before a device is made or Streamline loaded).
 /// `Err`: Windows' error code.
 pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
+    load_library(what, path)
+}
+
+/// A generic DLL loading successfully is not evidence that the MFG add-on is
+/// present. Only the explicitly selected loader can grant this capability.
+pub fn load_mfg(path: &Path) -> Result<(), u32> {
+    load_library("MFG Unlocker", path)?;
+    MFG_LOADED.store(true, Release);
+    Ok(())
+}
+
+fn load_library(what: &str, path: &Path) -> Result<(), u32> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     let name = wide(path);
@@ -1122,7 +1134,6 @@ pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
         tracing::warn!(dll = %path.display(), code, "{what}: did not load");
         Err(code)
     } else {
-        MFG_LOADED.store(true, Release);
         tracing::info!(dll = %path.display(), "{what}: loaded");
         Ok(())
     }
@@ -3102,6 +3113,15 @@ pub(crate) enum FramegenReading {
     Dlss(Option<u32>),
     /// The FSR backend enables 2x but exposes no presented-frame counter.
     Fsr,
+}
+
+/// A requested multiplier and an installed DLL are NOT measurements. FSR
+/// does not expose this counter. Used by the launcher's out-of-band status.
+pub fn measured_dlss_frames() -> Option<u32> {
+    match framegen_reading() {
+        FramegenReading::Dlss(n) => n,
+        _ => None,
+    }
 }
 
 pub(crate) fn framegen_reading() -> FramegenReading {

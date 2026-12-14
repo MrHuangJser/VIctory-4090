@@ -105,7 +105,7 @@ fn env_auto_center_disabled() -> bool {
 
 /// Returns `true` when vehicle camera auto-centering is bypassed (the default).
 pub fn vehicle_auto_center_disabled() -> bool {
-    AUTO_CENTER_DISABLED.load(Ordering::Relaxed)
+    AUTO_CENTER_DISABLED.load(Ordering::Relaxed) || crate::modules::gameinput::trainer::free_look()
 }
 
 /// Re-reads `VICTORY_VEHICLE_AUTO_CENTER` into the fast atomic flag (called when

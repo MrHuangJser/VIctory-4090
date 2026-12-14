@@ -1122,6 +1122,44 @@ fn script_mute_json_parser_checks_top_level_boolean() {
     assert_eq!(parse_input_muted(""), None);
 }
 
+#[cfg(windows)]
+#[test]
+fn private_menu_owns_input_only_in_its_title_process() {
+    // This process normally owns one title. Isolate the one-time binding
+    // from other tests and deliberately supply a conflicting legacy path.
+    const CHILD: &str = "VICTORY_TEST_BUILTIN_WATCHER";
+    let Some(root) = std::env::var_os(CHILD) else {
+        let home = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "modules::gameinput::tests::private_menu_owns_input_only_in_its_title_process"])
+            .env(CHILD, home.path())
+            .env("VICTORY_SCRIPT_RUNTIME_DIR", home.path().join("legacy"))
+            .output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let folder = root.join("scripts/.data");
+    let state = folder.join("menu.json");
+    std::fs::create_dir_all(&folder).unwrap();
+    assert_eq!(victory_gpu::hotkeys::host(), (0x75, 0x77));
+    super::bind_trainer_storage(&root).unwrap();
+    assert!(super::bind_trainer_storage(&root).is_err());
+    assert_eq!(victory_gpu::hotkeys::host(), (0x71, 0x7a));
+    let settle = || std::thread::sleep(std::time::Duration::from_millis(32));
+    settle();
+    std::fs::write(&state, r#"{"input_muted":true}"#).unwrap();
+    assert!(super::script_mute::update(false));
+    assert!(super::trainer_menu_muted());
+    std::fs::write(&state, r#"{"input_muted":false}"#).unwrap();
+    settle();
+    assert!(super::script_mute::update(true));
+    assert!(super::script_mute::in_release_grace());
+    assert!(!super::script_mute::update(false));
+    assert!(!super::trainer_menu_muted());
+}
+
 #[test]
 fn script_mute_watcher_tracks_mtime_and_release_grace() {
     use super::script_mute::Watcher;

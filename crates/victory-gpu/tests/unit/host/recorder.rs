@@ -5,6 +5,18 @@ use super::{
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 #[test]
+fn recorder_and_frame_log_refuse_other_checkouts_too() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("another");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join(".victory-root"), "test").unwrap();
+    assert!(super::is_inside_repo(&repo.join("frames/out.csv")));
+    assert!(super::is_inside_repo(&repo.join("capture.mp4")));
+    assert!(!super::is_inside_repo(&home.path().join("capture.mp4")));
+    assert!(super::is_inside_repo(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))));
+}
+
+#[test]
 fn nv12_dimensions_aligns_and_sizes_1440p() {
     assert_eq!(nv12_dimensions(2560, 1440), Some((2560, 1440, 2560 * 1440 * 3 / 2)));
     assert_eq!(nv12_dimensions(1923, 1081), Some((1920, 1080, 1920 * 1080 * 3 / 2)));

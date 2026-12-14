@@ -6,6 +6,8 @@
 
 ## 从这里继续
 
+- [夜航启动器 · 0.0.7 公开版](engineering/2026-12-14-night-drive-native.md#night-drive-007)：单程序发布、首次准备、版本校验和回退；同册保留 N1、N2 的实现记录。
+- [侧栏启动台 R3](engineering/2026-12-14-launcher-design.md#launcher-mfg-r3)：评审 MFG 下载、校验和加载状态；同册保留 R2 的 88 项高级画质与倍率。
 - [GPU 单测进程整数除零](stability/2026-12-14-gpu-ci-divide.md)：WARP 执行空 TLAS 时崩溃。硬件光追入口按实际适配器判定，软件与硬件分开验收。
 - **原生 1440p（HWRT 开、无超分/插帧）多轮性能优化与清退审计（Waves 1–16）**：[2026-12-14 原生 1440p 性能优化与清退记录](performance/2026-12-14-native-2k-40fps-optimization.md)（保留 Waves 1–15 + `W16-1` 实测有效优化与 `W7` 着色器优化，清退 4 项死 opt-in 及存在 1 帧脏读风险的 `W16-2`/`W16-3`）。
 - [PR #2 合并核对](memory/2026-12-14-pr2-wc-merge.md) · [释放保留区与复用写合并内存](memory/2026-12-13-wc-release.md)。后续核对流送开销和读回。
@@ -72,3 +74,5 @@
 - [J085–J090 · 模块拆分、录制与管线库](engineering/2026-12-09-modules.md)
 - [J091–J095 · 绘制模块与图形设置合并](engineering/2026-12-09-launcher.md)
 - [12-13 · 原生 GUI 通用外部脚本运行时开关](engineering/2026-12-13-script-runtime-gui.md)
+- [12-14 · 启动器评审稿：夜航、内置修改器、完整图形设置与 MFG 组件](engineering/2026-12-14-launcher-design.md)
+- [12-14 · 夜航启动器原生实现](engineering/2026-12-14-night-drive-native.md)

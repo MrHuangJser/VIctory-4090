@@ -2,6 +2,8 @@
 
 > **Language / 语言**: [简体中文](README.md) | **English**
 
+**[Download for Windows x64 · victory.exe](https://github.com/MrHuangJser/VIctory-4090/releases/download/0.0.7/victory.exe)** · [0.0.7 release notes](https://github.com/MrHuangJser/VIctory-4090/releases/tag/0.0.7) · [Night Drive guide](docs/en/launcher-guide.md)
+
 > **Legal & Asset Policy Notice**: This repository is an open-source Xbox Series X|S → Windows native compatibility-layer and graphics-translation research project. It **contains zero copyrighted game files, executables, decryption keys, art/audio/shader assets, dumps, or screenshots**. Users must supply their own legally obtained title files outside this repository. See [Copyright Notice & Legal Compliance](#copyright-notice--legal-compliance) and [docs/en/asset-policy.md](docs/en/asset-policy.md).
 
 ---
@@ -12,7 +14,7 @@
 - [Highlights of This Fork](#highlights-of-this-fork)
 - [System Requirements](#system-requirements)
 - [Building & Pre-Compiling](#building--pre-compiling)
-  - [0. Pre-Built Releases (GitHub Actions)](#0-pre-built-releases-github-actions)
+  - [0. Download the Windows executable](#0-download-the-windows-executable)
   - [1. Building `victory.exe` from Source](#1-building-victoryexe-from-source)
   - [2. Fetching Third-Party Runtime SDKs (Optional)](#2-fetching-third-party-runtime-sdks-optional)
   - [3. Offline Shader & Pipeline Pre-Compilation](#3-offline-shader--pipeline-pre-compilation)
@@ -72,7 +74,7 @@ This repository builds directly upon the work of several open-source projects (s
   - `SharedRootSrvs` persistent cross-list/cross-frame root SRV slot cache, 64B `ListView`, persistent `cbv_made`, `TLS_DYNAMIC_SLAB`, 256/2048-entry direct-mapped shadow caches, and `UPLOAD`-aware 6-slice `split_recording`;
   - Parallel `DeferredSummary`, O(1) `ComingBundle` attachment, async steady-state `Present`, `VICTORY_ASK_FIRST`, AVX2 `soft_read_wc`, 4 KiB guarded diff-copy, 8-lane AES-NI `texture::digest`, and AVX-512 BCPack/XMA decoders.
 - **GPU Shader & Barrier Optimizations (`GPU-6A` / `GPU-6B`)**: batched draw/dispatch texture state barriers (`StateBarrierGuard`), bounded loop counter elision, and trimmed LDS write clamps.
-- **Bilingual Native GUI Launcher, Upscaling, Frame Generation & Live HUD**: native Win32 GUI launcher with instant **简体中文 / English** switching and `victory gui --config <toml>` multi-profile support (illustrated walkthrough in [docs/en/launcher-guide.md](docs/en/launcher-guide.md)), runtime-loaded NVIDIA Streamline (Native 4K DLAA / DLSS SR + DLSS FG 2×–6×) and AMD FSR 3 (2×), **F3** live telemetry HUD (with 1:1 WYSIWYG preview in the launcher and per-core CCD bars), direct-GPU NVENC recording (`VICTORY_GPU_RECORD`), native 1:1 mouse/keyboard, and Xbox / DualSense / HID gamepad support.
+- **Bilingual Native GUI Launcher, Upscaling, Frame Generation & Live HUD**: native Win32 GUI launcher with instant **简体中文 / English** switching and `victory gui --config <toml>` multi-profile support (guide in [docs/en/launcher-guide.md](docs/en/launcher-guide.md)), runtime-loaded NVIDIA Streamline (Native 4K DLAA / DLSS SR + RTX 40 native FG 2× / RTX 50 MFG up to 6×) and AMD FSR 3 (2×), **F3** live telemetry HUD (with 1:1 WYSIWYG preview in the launcher and per-core CCD bars), direct-GPU NVENC recording (`VICTORY_GPU_RECORD`), native 1:1 mouse/keyboard, and Xbox / DualSense / HID gamepad support.
 
 ---
 
@@ -102,21 +104,35 @@ This repository builds directly upon the work of several open-source projects (s
 >
 > Alternatively, copy `victory.example.toml` to `victory.toml` (git-ignored) and set `game_dir`, `cache_dir`, and `data_dir` to paths strictly outside the repository.
 
-### 0. Pre-Built Releases (GitHub Actions)
+### 0. Download the Windows executable
 
-Every push to `main-4090` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) on `windows-latest`, running `cargo xtask policy` and `cargo build --release --locked -p victory`, then publishing a uniquely tagged release (`build-<YYYYMMDD>-<short-sha>`) on **[GitHub Releases](https://github.com/MrHuangJser/VIctory-4090/releases)**:
+1. Download [victory.exe for 0.0.7](https://github.com/MrHuangJser/VIctory-4090/releases/download/0.0.7/victory.exe) to a writable folder outside the repository. **You only need this executable**. No source checkout, Rust installation or trainer script folder is required. The optional Windows ZIP on the [release page](https://github.com/MrHuangJser/VIctory-4090/releases/tag/0.0.7) contains the same program, a sample configuration, both READMEs and the licence.
+2. Double-click to open Night Drive and select your legally obtained title executable. No game is included. Install DLSS, frame generation, FSR or the Agility SDK from Components & cache only when needed.
+3. **The trainer is off by default and for offline single-player only.** Select Trainer → Enable at launch. Press `F5` or `LB + ↑` in game. The original v13 menu, all 6 tabs and 50 items, 12 bookmark slots and the runtime are built in. On first use, two missing version profiles are retrieved from a pinned [VISE](https://github.com/letilav0/VISE/releases/tag/v0.4.0) revision and verified. A valid cache requires no further network access. Prepare it in advance with the commands below before playing offline.
 
-- **`victory-windows-x86_64-<short-sha>.zip`**: contains `victory.exe`, `victory.example.toml`, `README.md`, `README_EN.md`, and `LICENSE` (**strictly zero vendor SDK DLLs and zero game assets**);
-- **`SHA256SUMS.txt`**: SHA-256 checksums for both the zip archive and `victory.exe`;
-- After unpacking, fetch optional runtime SDKs on demand with `victory.exe get-dlss` / `get-fsr` / `get-d3d12` (see Step 2 below).
+Open PowerShell in the program folder. Compare the hash with the `victory.exe` entry in [SHA256SUMS.txt](https://github.com/MrHuangJser/VIctory-4090/releases/download/0.0.7/SHA256SUMS.txt). Only the last command may use the network.
+
+```powershell
+Get-FileHash .\victory.exe -Algorithm SHA256
+.\victory.exe trainer-check
+.\victory.exe trainer-check --prepare
+```
+
+Quit the old version and replace `victory.exe` to upgrade. Legacy profiles are backed up before you confirm the trainer again. Local bookmarks and preferences are never packaged. `F6` toggles freecam and `F8` records a snapshot. With the trainer enabled, graphics reload and vehicle recentring move to `F2` and `F11`. See the [launcher guide](docs/en/launcher-guide.md#trainer-release).
+
+The commands below use the source build path `target\release\victory.exe`. For a downloaded build, run them from the program folder and replace `.\target\release\victory.exe` with `.\victory.exe`.
 
 ### 1. Building `victory.exe` from Source
+
+**A plain source build is not the single-file release above.** It provides the launcher and host controls but omits the separately packaged trainer resources. Use the release for the original menu. See the [maintainer notes](docs/en/launcher-guide.md#trainer-release) for packaging.
+
+Developers can get launcher source from the [0.0.7 tag](https://github.com/MrHuangJser/VIctory-4090/tree/0.0.7) and the matching Luau sources and notices from the [trainer source archive](https://github.com/MrHuangJser/VIctory-4090/releases/download/0.0.7/victory-trainer-v13-source.zip). Players do not need either download.
 
 ```powershell
 git clone git@github.com:MrHuangJser/VIctory-4090.git
 cd VIctory-4090
 
-# Release build (daily use & benchmarking -> target\release\victory.exe)
+# Plain source build -> target\release\victory.exe
 cargo build --release --locked -p victory
 
 # Optional diagnostics build (DRED, frame capture/replay, fine-grained profiling -> target\diag\victory.exe)
@@ -180,17 +196,15 @@ After **a new build, a driver update, or a change of shader-translation switches
 
 ### Option 1: Native Launcher GUI (Recommended)
 
-> Full 4-tab illustrated walkthrough: **[GUI Launcher Guide (English)](docs/en/launcher-guide.md)** | **[GUI 启动器操作指南（中文）](docs/launcher-guide.md)**
+> [Night Drive launcher guide](docs/en/launcher-guide.md) · [中文指南](docs/launcher-guide.md)
 
-Double-click `target\release\victory.exe` (with no arguments it opens the launcher, same as `victory.exe gui`; pass `victory.exe gui --config <profile.toml>` to manage multiple isolated profiles):
+Double-click the downloaded `victory.exe` (equivalent to `victory.exe gui`). Select your title on first launch. Use `victory.exe gui --config <profile.toml>` for separate profiles.
 
-![VIctory Native GUI Launcher Preview (Tab 2: Graphics, DLSS, Frame Generation & Ray Tracing)](examples/launcher-tab2-en.png)
-
-- **Instant Bilingual UI**: Click **`EN / 中文`** in the top-right corner to switch live between English and Simplified Chinese with zero restart (saved automatically in TOML);
-- **Graphics, Upscaling, FG & RT**: Pick the title executable, console profile (Series X / Series S), resolution, DLSS mode (including true Native 4K DLAA with auto RT-heap expansion), frame generation backend & multiplier (2×–6×), and ray tracing mode (`DXR 1.1 HWRT` / `SW BVH` / Off);
-- **Built-in Production Defaults + Custom ENV**: Proven engine speedups, 32 GB RAM sparse pages & on-demand WC heap, water depth lighting, and NaN/Inf scrubbing are enabled automatically; Tab 4 provides a clean `Optimal` / `Safe Mode` toggle, per-entry toggleable `VICTORY_*` overrides, and a live effective-env preview;
-- **1:1 Live Performance HUD Preview**: Configure anchor corner, logical/physical CPU core bars, and 6 telemetry modules with 1:1 pixel preview (toggled live in-game with **`F3`**);
-- Everything is saved to `victory-launcher.toml` (in `VICTORY_HOME`, else `%LOCALAPPDATA%\victory`).
+- **Home**: select a profile at the top, preload or launch at the bottom. Preferences save automatically. Switch languages at the bottom left.
+- **Graphics**: shared display, DLSS, RT and FG preferences. Request 2×–6×; actual presentation depends on runtime support. Advanced has 9 categories and 88 options with search, batch edits, INI import and undo.
+- **Components & cache**: separate native NVIDIA and optional MFG Unlocker checks. The third-party add-on requires confirmation and explicit activation, with no guarantee of a higher multiplier.
+- **Trainer**: the [single-file release](docs/en/launcher-guide.md#trainer-release) bundles the original v13 menu, all 6 tabs and 50 entries, and its runtime in `victory.exe`. Off by default. Enable it and press `F5` or `LB + ↑`. No script folder. Offline single-player only. Plain source builds omit private release inputs.
+- **Input & HUD / Settings**: configure controllers, preview HUD layout or change paths and appearance. The launcher uses `victory-launcher.toml` in `VICTORY_HOME` (default `%LOCALAPPDATA%\victory`).
 
 ### Option 2: Headless Launch from Config (`victory launch`)
 
@@ -217,7 +231,7 @@ $env:VICTORY_HW_RT = '1'
 
 ### Option 4: Launching via Steam (Steam Input / Controllers)
 
-For the Steam overlay or Steam Input controller mapping: in Steam choose **Add a Non-Steam Game → Browse**, select `target\release\victory.exe`, and set the launch options to `launch` (optionally `--config <path>`) to start straight from the saved config without the GUI.
+For the Steam overlay or Steam Input controller mapping: in Steam choose **Add a Non-Steam Game → Browse**, select `victory.exe`, and set the launch options to `launch` (optionally `--config <path>`) to start straight from the saved config without the GUI.
 
 ---
 
@@ -229,6 +243,7 @@ For the Steam overlay or Steam Input controller mapping: in Steam choose **Add a
 | --- | --- |
 | `victory gui [--config <toml>]` | Open the bilingual native GUI launcher (default when `victory.exe` runs without arguments; optional profile path) |
 | `victory launch [--config <toml>]` | Launch the title headless from a launcher TOML config |
+| `victory trainer-check` | Check offline. Separately use `--prepare` to obtain and verify missing profiles, or `--licenses` for notices. |
 | `victory run <exe> --execute [--console series-x\|series-s]` | Prepare, map, bind and execute the title (low-level debugging entry) |
 | `victory preload [paths...] [--config <toml>] [--used \| --all] [--jobs N]` | Translate shaders offline and pre-build D3D12 driver pipeline caches |
 | `victory shaders [paths...] [--jobs N]` | Translate shaders into the content-addressed cache only |
@@ -276,7 +291,10 @@ For the Steam overlay or Steam Input controller mapping: in Steam choose **Add a
 | Hotkey | Action |
 | --- | --- |
 | **F3** | Toggle real-time performance, GPU/CPU per-core, RAM & VRAM HUD |
-| **F8** | Toggle vehicle camera auto-center bypass live |
+| **F5** / **LB + ↑** | Toggle the original trainer; change tabs with `Q / E` or `LB / RB` |
+| **F6** | Reload graphics by default; toggles freecam with the trainer enabled, moving reload to **F2** |
+| **Insert** / **Home** | Open the input and picture panel with the key selected in the launcher |
+| **F8** | Toggle vehicle camera auto-center bypass live; moves to **F11** when the original trainer uses **F8** for snapshots |
 | **F9** | Manually toggle mouse cursor capture |
 | **`[` / `]`** | Decrease / increase mouse sensitivity by 15% |
 | **`Alt + Enter`** | Toggle borderless fullscreen |
@@ -289,7 +307,7 @@ See **[docs/en/README.md](docs/en/README.md)** for the bilingual documentation a
 
 | Category | Document | Description |
 | --- | --- | --- |
-| **Guides & Config** | [docs/en/launcher-guide.md](docs/en/launcher-guide.md) / [docs/launcher-guide.md](docs/launcher-guide.md) | Illustrated bilingual Native GUI Launcher walkthrough (4-tab screenshots & hardware presets) |
+| **Guides & Config** | [docs/en/launcher-guide.md](docs/en/launcher-guide.md) / [docs/launcher-guide.md](docs/launcher-guide.md) | Night Drive: sidebar, graphics, components and profile migration |
 | | [docs/en/env-switches.md](docs/en/env-switches.md) | Complete `VICTORY_*` environment switches & built-in production defaults reference |
 | | [docs/en/troubleshooting.md](docs/en/troubleshooting.md) / [docs/en/windows-memory.md](docs/en/windows-memory.md) | Common issues and 32 GB RAM / 8 GB VRAM troubleshooting |
 | **Architecture & GFX** | [docs/en/architecture.md](docs/en/architecture.md) | Cross-crate architecture, execution flow, and import resolution |

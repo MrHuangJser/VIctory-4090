@@ -6,6 +6,8 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Where to resume
 
+- [Night Drive · 0.0.7 public release](engineering/2026-12-14-night-drive-native.md#night-drive-007): single-file publication, first use, version verification and rollback. The same chapter retains the N1 and N2 implementation records.
+- [Sidebar launchpad R3](engineering/2026-12-14-launcher-design.md#launcher-mfg-r3): review MFG download, verification and load status. The same entry retains R2’s 88 advanced options and multipliers.
 - [Integer divide exception in GPU unit tests](stability/2026-12-14-gpu-ci-divide.md): WARP crashed executing the empty TLAS build. Check the actual adapter before hardware RT and verify software and hardware separately.
 - **Native 1440p (HWRT on, no upscaling/FG) multi-wave optimization & strip audit (Waves 1–16)**: [2026-12-14 Native 1440p optimization & strip record](performance/2026-12-14-native-2k-40fps-optimization.md) (retains verified Waves 1–15 + `W16-1` & `W7` shader wins; strips 4 dead opt-in features plus `W16-2`/`W16-3` after 1-frame defect audit).
 - [PR #2 merge review](memory/2026-12-14-pr2-wc-merge.md) · [Reservation release and write-combined memory reuse](memory/2026-12-13-wc-release.md). Follow up on streaming cost and readback.
@@ -72,3 +74,5 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 - [J085–J090 · Module splits, recording and pipeline libraries](engineering/2026-12-09-modules.md)
 - [J091–J095 · Draw modules and graphics settings integration](engineering/2026-12-09-launcher.md)
 - [12-13 · Native GUI generic external script runtime toggle](engineering/2026-12-13-script-runtime-gui.md)
+- [12-14 · Launcher review: Night Drive, built-in trainer, graphics settings and MFG components](engineering/2026-12-14-launcher-design.md)
+- [12-14 · Native Night Drive launcher](engineering/2026-12-14-night-drive-native.md)

@@ -4,11 +4,15 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+#[cfg(windows)]
+mod embedded_trainer;
 mod inspect;
 #[cfg(windows)]
 mod launcher;
 #[cfg(windows)]
 mod play;
+#[cfg(windows)]
+mod session;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -449,6 +453,16 @@ enum Command {
     /// or with `preload`.
     #[cfg(windows)]
     ClearShaders,
+    /// Verify the built-in offline trainer and its private cache without running the title or loading plugins.
+    #[cfg(windows)]
+    TrainerCheck {
+        /// Obtain and verify missing VISE version profiles for subsequent offline use.
+        #[arg(long, conflicts_with = "licenses")]
+        prepare: bool,
+        /// Show the embedded notices instead, without writing any files.
+        #[arg(long)]
+        licenses: bool,
+    },
     /// Open the native Windows launcher GUI (the default when `victory.exe`
     /// is run with no arguments).
     #[cfg(windows)]
@@ -596,6 +610,10 @@ fn main() -> Result<()> {
     if let Command::Gui { config } = cli.command {
         return launcher::run(config);
     }
+    #[cfg(windows)]
+    if let Command::TrainerCheck { licenses, prepare } = cli.command {
+        return embedded_trainer::check(licenses, prepare);
+    }
     // Before anything else can take the address space it needs.
     #[cfg(windows)]
     victory_hle::reserve_upload_space();
@@ -673,14 +691,16 @@ fn main() -> Result<()> {
                 let home_opt = cfg.effective_home_dir().ok();
                 let sl = play::streamline_dir(&program_dir, home_opt.as_deref());
                 let ffx = play::fidelityfx_dir(&program_dir, home_opt.as_deref());
-                let env = cfg.build_launch_env(sl.as_deref(), ffx.as_deref(), None);
+                let mut env = cfg.build_launch_env(sl.as_deref(), ffx.as_deref(), None);
+                env.remove("VICTORY_TRAINER");
+                env.remove("VICTORY_MFG_UNLOCKER");
                 // Strip any inherited stale VICTORY_* keys before applying exact config
                 // so preload shader cache keys match `launch_from_config` identically.
                 let stale: Vec<_> = std::env::vars_os()
                     .map(|(k, _)| k)
                     .filter(|k| {
                         k.to_str()
-                            .is_some_and(|n| n.len() >= 8 && n[..8].eq_ignore_ascii_case("VICTORY_"))
+                            .and_then(|n| n.get(..8)).is_some_and(|n| n.eq_ignore_ascii_case("VICTORY_"))
                     })
                     .collect();
                 for k in stale {
@@ -725,7 +745,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),
         #[cfg(windows)]
-        Command::Gui { .. } => unreachable!("handled above"),
+        Command::Gui { .. } | Command::TrainerCheck { .. } => unreachable!("handled above"),
         #[cfg(windows)]
         Command::Launch { .. } => unreachable!("handled above"),
         #[cfg(windows)]
@@ -857,7 +877,7 @@ fn launch_from_config(config: Option<PathBuf>, extra_title_args: Vec<String>) ->
         .map(|(k, _)| k)
         .filter(|k| {
             k.to_str()
-                .is_some_and(|n| n.len() >= 8 && n[..8].eq_ignore_ascii_case("VICTORY_"))
+                .and_then(|n| n.get(..8)).is_some_and(|n| n.eq_ignore_ascii_case("VICTORY_"))
         })
         .collect();
     for k in stale {
