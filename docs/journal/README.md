@@ -7,7 +7,7 @@
 ## 从这里继续
 
 - **原生 1440p（HWRT 开、无超分/插帧）多轮性能优化与清退审计（Waves 1–16）**：[2026-12-14 原生 1440p 性能优化与清退记录](performance/2026-12-14-native-2k-40fps-optimization.md)（保留 Waves 1–15 + `W16-1` 实测有效优化与 `W7` 着色器优化，清退 4 项死 opt-in 及存在 1 帧脏读风险的 `W16-2`/`W16-3`）。
-- [释放保留区与复用写合并内存](memory/2026-12-13-wc-release.md)。后续核对流送开销和读回。
+- [PR #2 合并核对](memory/2026-12-14-pr2-wc-merge.md) · [释放保留区与复用写合并内存](memory/2026-12-13-wc-release.md)。后续核对流送开销和读回。
 - **HWRT `RayQuery` 负 `TMin` 与次正规数区间排序**：[2026-12-13 纯整数 `emit_sanitize_ray_desc` 加固](graphics/2026-12-13-rayquery-negative-tmin-subnormal-order.md)（0 `fcmp` / 0 `FMax`、`-0.0` 规范化与次正规数位序比较，通过 `dxil.dll`、硬件 GPU + WARP 50 组 binary32 矩阵及 `VICTORY_FAST_FLOAT` 对照验证）。
 - **逐着色器核查**：[合流缺值反例与离线三组对照](graphics/2026-12-13-shader-audit.md)。下一步记录实际采用的回退路径。
 - **地形 VT 辅助通道塌陷**：[2026-12-13 `quad_active_mask` 修复](graphics/2026-12-13-terrain-vt-helper-lane-quad-mask.md)（12/12 地形 VT 块 `0` `waveActiveBallot`，远景伪造 `mip 0` `63 -> 0`，全速无损双轮热缓存零塌陷、净提速）。
@@ -46,6 +46,7 @@
 
 ## 内存与显存
 
+- 2026-12-14 · [PR #2：保留写合并内存加固，核对合并历史](memory/2026-12-14-pr2-wc-merge.md)
 - 2026-12-13 · [释放保留区与复用写合并内存](memory/2026-12-13-wc-release.md)
 
 - [J063–J067 · 长时间内存增长、分级控制与撤回](memory/2026-12-07-commit.md)

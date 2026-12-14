@@ -2919,6 +2919,7 @@ fn coalesce_release_global_barriers_keeps_no_access_and_closes_cleanly_on_d3d12(
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success() && stdout.contains("1 passed"), "barrier child failed:\n{stdout}\n{stderr}");
+        eprint!("{stderr}");
         return;
     }
 
@@ -2977,6 +2978,7 @@ fn coalesce_release_global_barriers_keeps_no_access_and_closes_cleanly_on_d3d12(
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: standard D3D12 device creation.
     if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+        eprintln!("skipping release barrier device checks: D3D12CreateDevice failed");
         return;
     }
     let device = device.unwrap();
@@ -2997,6 +2999,7 @@ fn coalesce_release_global_barriers_keeps_no_access_and_closes_cleanly_on_d3d12(
         }
         .expect("CreateCommandList");
         let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+            eprintln!("skipping release barrier device checks: ID3D12GraphicsCommandList7 unavailable");
             return;
         };
         if let Some(q) = &info_q {
@@ -3018,5 +3021,10 @@ fn coalesce_release_global_barriers_keeps_no_access_and_closes_cleanly_on_d3d12(
             res.is_ok() && n_msgs == 0,
             "{name} failed D3D12 validation: res={res:?}, debug_messages={n_msgs}, barriers={globals:?}"
         );
+    }
+    if dbg.is_some() && info_q.is_some() {
+        eprintln!("release barriers: all command lists closed with no debug messages");
+    } else {
+        eprintln!("release barriers: all command lists closed; skipping debug checks without the layer or info queue");
     }
 }
