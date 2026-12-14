@@ -1,0 +1,70 @@
+name: GPU divide probe
+on:
+  push:
+    branches: [codex/ci-divide-probe]
+permissions:
+  contents: read
+jobs:
+  isolate:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Build the unmodified GPU test binary
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion
+          Get-Item $env:SystemRoot\System32\d3d10warp.dll,$env:SystemRoot\System32\D3D12Core.dll |
+            ForEach-Object { Write-Host $_.Name $_.VersionInfo.FileVersion }
+          $artifact = cargo test --locked -p victory-gpu --lib --no-run --message-format=json |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'victory_gpu' -and $_.executable }
+          if ($LASTEXITCODE -or !$artifact.executable) { throw 'Build failed' }
+          "GPU_TEST=$($artifact.executable)" >> $env:GITHUB_ENV
+      - name: Isolate failures without uploading memory or binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          Set-Location crates/victory-gpu
+          $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+          $lldb = Get-Command lldb.exe -ErrorAction SilentlyContinue
+          $gdb = Get-Command gdb.exe -ErrorAction SilentlyContinue
+          $traced = $false
+          $bad = 0
+          function Probe([string]$label, [string[]]$arglist) {
+            Write-Host "::group::BEGIN $label"
+            & $env:GPU_TEST @arglist
+            $code = $LASTEXITCODE
+            Write-Host ("END {0} exit=0x{1:X8}" -f $label,$code)
+            if ($code -ne 0) { $script:bad++ }
+            if (($code -band 0xffffffffL) -eq 0xc0000094L -and !$script:traced) {
+              $script:traced = $true
+              if (Test-Path $cdb) {
+                & $cdb -c 'sxe -c "kn 20; q" 0xc0000094;g' $env:GPU_TEST @arglist
+              } elseif ($lldb) {
+                & $lldb.Source -b -o run -k 'thread backtrace -c 24' -- $env:GPU_TEST @arglist
+              } elseif ($gdb) {
+                & $gdb.Source --batch -ex 'set pagination off' -ex 'handle SIGFPE stop print' -ex run -ex 'bt 24' --args $env:GPU_TEST @arglist
+              } else {
+                Write-Host 'No debugging tools; inspect the focused phase markers.'
+              }
+            }
+            Write-Host '::endgroup::'
+          }
+          $names = @(
+            'hwrt::tests::auto_compact_alloc_keeps_existing_in_as_map_until_publish'
+            'hwrt::tests::blas_compaction_copy_shrinks_and_traces_correctly'
+            'hostmem::tests::rt_committed_vs_placed_vram_and_evict_probe'
+            'host::refresh_tests::landings_title_writes_and_light_refreshes_at_once'
+            'host::card_steps::tests::shared_scratch_eliminates_flight_settle_end_to_end'
+          )
+          foreach ($name in $names) { Probe $name @('--exact','--test-threads=1','--nocapture',$name) }
+          Probe 'candidates parallel' (@('--exact','--test-threads=4','--nocapture') + $names)
+          Probe 'serial HWRT' @('--test-threads=1','--nocapture','hwrt::')
+          Probe 'original GPU suite' @()
+          if ($bad) { throw "$bad failing groups" }
+          exit 0
