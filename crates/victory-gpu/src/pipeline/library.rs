@@ -50,7 +50,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -513,14 +513,46 @@ unsafe impl Send for Library {}
 // SAFETY: as above; the other fields are an atomic and a lock.
 unsafe impl Sync for Library {}
 
-/// Held by a load of the pipeline named `name`: loads of the same name
-/// wait for each other (the host's one exception to the library's thread
-/// safety: such a load may change that pipeline's entry). Names share 64
-/// locks, so two different names seldom wait.
-fn same_name(name: &str) -> MutexGuard<'static, ()> {
-    static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+// D3D12 permits concurrent loads of different PSOs but requires callers to
+// serialize loads of the same name. Keep only the active names in each
+// stripe. The mutex protects membership and is never held across a driver call.
+struct LoadNames {
+    active: Mutex<Vec<Box<str>>>,
+    changed: Condvar,
+}
+
+struct NameGuard<'a> {
+    stripe: &'static LoadNames,
+    name: &'a str,
+}
+
+fn same_name(name: &str) -> NameGuard<'_> {
+    static NAMES: [LoadNames; 64] = [const {
+        LoadNames {
+            active: Mutex::new(Vec::new()),
+            changed: Condvar::new(),
+        }
+    }; 64];
     let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
-    LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
+    let stripe = &NAMES[at % NAMES.len()];
+    let active = stripe.active.lock().unwrap_or_else(|e| e.into_inner());
+    let mut active = stripe
+        .changed
+        .wait_while(active, |names| names.iter().any(|n| n.as_ref() == name))
+        .unwrap_or_else(|e| e.into_inner());
+    active.push(name.into());
+    NameGuard { stripe, name }
+}
+
+impl Drop for NameGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.stripe.active.lock().unwrap_or_else(|e| e.into_inner());
+        let at = active.iter().position(|n| n.as_ref() == self.name).expect("registered pipeline load");
+        active.swap_remove(at);
+        drop(active);
+        // Waiters on this stripe can be waiting for different names.
+        self.stripe.changed.notify_all();
+    }
 }
 
 /// Set while a save serialises the library.

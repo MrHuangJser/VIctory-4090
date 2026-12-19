@@ -272,3 +272,24 @@ fn promote_one_refresh_preserves_ties_and_all_other_jobs() {
         assert_eq!(jobs, expected);
     }
 }
+
+#[test]
+fn completed_host_fence_leaves_the_wait_event_unsignaled() {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    let Some(host) = super::host() else { return };
+    // A manual-reset event stays signaled if the driver was asked to wake
+    // us for an already completed value. No queue submissions are needed.
+    // SAFETY: private fence and event, live for both waits and the probe.
+    unsafe {
+        let fence: ID3D12Fence = host.device.CreateFence(7, D3D12_FENCE_FLAG_NONE).unwrap();
+        let event = CreateEventW(None, true, false, None).unwrap();
+        super::wait_host_fence(&fence, 6, event, "already past");
+        super::wait_host_fence(&fence, 7, event, "already at");
+        let status = WaitForSingleObject(event, 0);
+        CloseHandle(event).unwrap();
+        assert_eq!(status, WAIT_TIMEOUT);
+    }
+}

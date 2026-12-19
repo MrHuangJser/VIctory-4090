@@ -462,41 +462,6 @@ unsafe fn ensure_aside<'a>(
     Ok(aside.as_mut().expect("aside initialized"))
 }
 
-/// Waits on Win32 event `event` in `10_000 ms` intervals instead of bare
-/// `INFINITE`. Normal waits (< 10 s) complete in one kernel call with zero
-/// overhead; stalls >= 10 s log `tracing::warn!` with `stage`, elapsed seconds,
-/// and `GetDeviceRemovedReason()`, then continue waiting without aborting.
-///
-/// # Safety
-/// `event` must be a valid, live Win32 event handle for the duration of the wait.
-pub(crate) unsafe fn wait_event_watchdog(
-    device: Option<&ID3D12Device>,
-    event: HANDLE,
-    stage: &str,
-) -> windows::Win32::Foundation::WAIT_EVENT {
-    use windows::Win32::Foundation::WAIT_TIMEOUT;
-    const POLL_MS: u32 = 10_000;
-    let started = std::time::Instant::now();
-    loop {
-        // SAFETY: caller guarantees `event` is a valid live handle.
-        let status = unsafe { WaitForSingleObject(event, POLL_MS) };
-        if status != WAIT_TIMEOUT {
-            return status;
-        }
-        let waited_s = started.elapsed().as_secs();
-        let removed = device.map(|d| {
-            // SAFETY: plain device-removed status query.
-            unsafe { d.GetDeviceRemovedReason() }
-        });
-        tracing::warn!(
-            stage,
-            waited_s,
-            device_removed = ?removed,
-            "GPU fence wait exceeded 10s (still waiting)"
-        );
-    }
-}
-
 /// Waits on Win32 event `event` associated with `fence >= target` in `10_000 ms`
 /// intervals instead of bare `INFINITE`. Normal waits (< 10 s) complete in one
 /// kernel call with zero overhead; stalls >= 10 s log `tracing::warn!` with

@@ -4702,6 +4702,12 @@ impl Shadow {
             && (self.clean_stripes_unchanged(from, to)
                 || (single_stripe && self.clean_sub_unchanged(from, to, GUARDED, false)))
         {
+            // writing() publishes the pending range before it clears these
+            // stamps. Apply the same overlap check as nothing_new_with even
+            // on a cache hit. Disjoint ranges can still use the stamp.
+            if self.writes_pending_in(from, to) {
+                return false;
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -5811,9 +5817,7 @@ impl Shadow {
                         title.resize(len, 0);
                     }
                     let buf = &mut title[..len];
-                    buf.fill(0);
-                    // (Pages that are not there read as zeros.)
-                    crate::host::copy_mapped(buf.as_mut_ptr(), at as *const u8, len, false);
+                    Self::read_refresh_page(at, buf);
                     // SAFETY: inside the mapping of the copy's CPU side, which
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
@@ -6033,6 +6037,33 @@ impl Shadow {
             && guard_diff_copy()
     }
 
+    /// A fallback fragment never crosses a kernel page. Splitting a failed
+    /// read into 64 KiB and then 4 KiB pieces would fault on the same address
+    /// twice more. Retry only across remaps, and discard any partial read.
+    fn read_refresh_page(at: usize, buf: &mut [u8]) {
+        debug_assert!(!buf.is_empty() && at % KERNEL_PAGE + buf.len() <= KERNEL_PAGE);
+        if cfg!(feature = "diagnostics") || crate::watch::soft().is_some() {
+            buf.fill(0);
+            crate::host::copy_mapped(buf.as_mut_ptr(), at as *const u8, buf.len(), false);
+            return;
+        }
+        Self::read_refresh_fragment(buf, crate::watch::changes, |dst| crate::host::read_into(at as *const u8, dst));
+    }
+
+    // A source hole reads as zeros. Never wait for the global mapping
+    // transaction here: the remapper may itself need the refresh to finish.
+    // One immediate retry covers a mapping in progress or just replaced.
+    #[inline]
+    fn read_refresh_fragment(buf: &mut [u8], mut epoch: impl FnMut() -> u64, mut read: impl FnMut(&mut [u8]) -> bool) {
+        let before = epoch();
+        if read(buf) {
+            return;
+        }
+        if (before.is_multiple_of(2) && epoch() == before) || !read(buf) {
+            buf.fill(0);
+        }
+    }
+
     /// Scans `[from, to)` of a previously-copied guarded carded shadow in 4 KiB
     /// pages via AVX2 `safecopy::page_diff_copy`, updating the CPU mirror and
     /// appending only actually-changed 4 KiB sub-ranges into `dirty_runs`.
@@ -6059,21 +6090,25 @@ impl Shadow {
                     slot.insert(self.card_data_range(off, map_len)).ptr_at(off)
                 }
             };
+            let mut already_changed = false;
             if len == KERNEL_PAGE {
                 // SAFETY: `held_ptr` covers `KERNEL_PAGE` (4096, multiple of 128)
                 // bytes of our CPU mirror with exclusive access for this slice;
                 // `at` is title memory whose faults exit via `safecopy::failing_exit`.
                 let (ok, changed) = unsafe { crate::safecopy::page_diff_copy(at as *const u8, held_ptr, KERNEL_PAGE) };
+                already_changed = changed;
                 if ok {
                     if changed {
                         let (lo, hi) = (off, next - start);
-                        // Coalesce 1-page (4 KiB) gaps between dirty pages in
-                        // the same 64 KiB block so GPU `card_sync` avoids
-                        // fragmented tiny `CopyBufferRegion` commands.
+                        // Bridge one unchanged page only if this scan checked
+                        // it. A prior run may lie across a pending GPU write,
+                        // or even start after this page.
                         match dirty_runs.last_mut() {
                             Some((_, d_end))
                                 if *d_end == lo
-                                    || (*d_end + KERNEL_PAGE >= lo && (*d_end / PAGE) == (lo / PAGE)) =>
+                                    || (*d_end > from - start
+                                        && *d_end + KERNEL_PAGE == lo
+                                        && (*d_end - 1) / PAGE == lo / PAGE) =>
                             {
                                 *d_end = hi;
                             }
@@ -6091,12 +6126,11 @@ impl Shadow {
                     title.resize(len, 0);
                 }
                 let buf = &mut title[..len];
-                buf.fill(0);
-                crate::host::copy_mapped(buf.as_mut_ptr(), at as *const u8, len, false);
+                Self::read_refresh_page(at, buf);
                 // SAFETY: `held_ptr` covers `len` bytes inside `mapping` with
                 // exclusive slice ownership during this refresh.
                 let held = unsafe { std::slice::from_raw_parts_mut(held_ptr, len) };
-                if buf != held {
+                if already_changed || buf != held {
                     held.copy_from_slice(buf);
                     let (lo, hi) = (off, next - start);
                     match dirty_runs.last_mut() {

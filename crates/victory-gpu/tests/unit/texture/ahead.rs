@@ -26,11 +26,18 @@ fn a_placed_texture_is_filled_ahead_of_the_lists() {
     let also = told.clone();
     let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX) else { panic!("not known") };
     assert!(Arc::ptr_eq(&job, &same));
-    job.then(move || told.send(1).unwrap());
+    let state = copy.clone();
+    let (show, observed) = std::sync::mpsc::channel();
+    job.then(move || {
+        show.send(state.ahead.load(Ordering::Acquire)).unwrap();
+        told.send(1).unwrap();
+    });
     same.then(move || also.send(2).unwrap());
     send(&job);
     let wait = std::time::Duration::from_secs(20);
     assert_eq!((heard.recv_timeout(wait), heard.recv_timeout(wait)), (Ok(1), Ok(2)));
+    assert_eq!(observed.recv_timeout(wait), Ok(PENDING), "completion must follow publication callbacks");
+    wait_pending(&[texture]);
     assert!(there(texture) && claim(texture, 0, u64::MAX).is_none());
     // Level 0 as the card has it, and as the layout says.
     let layout = crate::resource::texture_memory(texture)
@@ -209,4 +216,15 @@ fn copy_bake_batch_uploads_placed_texture_on_copy_queue_without_direct_drain() {
     assert_eq!(done, vec![true]);
     assert_eq!(copy.state.load(Ordering::Acquire), 0, "CopyQueue copy must leave destination in COMMON");
     assert_eq!(copy.ahead.load(Ordering::Acquire), LISTED, "listed() must transition NONE -> LISTED");
+}
+
+#[test]
+fn demand_uploads_get_a_separate_fifo_batch_without_losing_streamed_jobs() {
+    let mut q = UploadQueue::new();
+    q.background.extend(0..128);
+    q.promote(|&n| n == 127 || n == 34);
+    q.promote(|&n| n == 34 || n == 0);
+    assert_eq!(q.next_batch().drain(..).collect::<Vec<_>>(), [34, 127, 0]);
+    assert_eq!(q.next_batch().drain(..).collect::<Vec<_>>(), (1..127).filter(|&n| n != 34).collect::<Vec<_>>());
+    assert!(q.is_empty());
 }

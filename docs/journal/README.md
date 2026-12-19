@@ -6,6 +6,7 @@
 
 ## 从这里继续
 
+- [受保护内存刷新、GPU 等待与贴图发布](performance/2026-12-19-guarded-refresh.md)
 - [夜航启动器 · 0.0.7 公开版](engineering/2026-12-14-night-drive-native.md#night-drive-007)：单程序发布、首次准备、版本校验和回退；同册保留 N1、N2 的实现记录。
 - [侧栏启动台 R3](engineering/2026-12-14-launcher-design.md#launcher-mfg-r3)：评审 MFG 下载、校验和加载状态；同册保留 R2 的 88 项高级画质与倍率。
 - [GPU 单测进程整数除零](stability/2026-12-14-gpu-ci-divide.md)：WARP 执行空 TLAS 时崩溃。硬件光追入口按实际适配器判定，软件与硬件分开验收。

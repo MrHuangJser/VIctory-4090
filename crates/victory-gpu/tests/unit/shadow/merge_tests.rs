@@ -1437,3 +1437,166 @@ fn gpu_resident_overwrites_and_holes_match_a_byte_oracle() {
     }
     gpu_resident_invalidate_range(base, base + 32);
 }
+
+#[test]
+fn guarded_clean_hits_respect_overlapping_pending_writes() {
+    use super::{GUARDED, Shadow};
+    use std::sync::atomic::Ordering;
+
+    const LEN: usize = 64 << 10;
+    let mut title = vec![0u8; 2 << 20];
+    let start = (title.as_mut_ptr() as usize).next_multiple_of(1 << 20);
+    let mut host = vec![0u8; LEN];
+    for sub_span in [false, true] {
+        let shadow = Shadow::unbacked(start as u64, host.as_mut_ptr(), LEN as u64, true);
+        shadow.watched.store(GUARDED, Ordering::Relaxed);
+        let epoch = crate::watch::test_guard_epoch(0);
+        if sub_span {
+            shadow.commit_clean_sub_if_unchanged(start, start + 8192, epoch);
+        } else {
+            shadow.clean_stripe_epochs[0].store(epoch, Ordering::Release);
+        }
+        assert!(shadow.nothing_new_raw(&[], start, 4096));
+
+        // Model the interval in writing() after publishing the range but
+        // before clearing the stripe and sub-span caches.
+        {
+            let mut pending = shadow.pending.lock().unwrap();
+            pending.push((start + 4096, start + 8192));
+            shadow.set_has_pending_true();
+        }
+        assert!(shadow.nothing_new_raw(&[], start, 4096));
+        assert!(!shadow.nothing_new_with(&[], start + 4095, 2));
+        assert!(
+            !shadow.nothing_new_raw(&[], start + 4095, 2),
+            "sub_span={sub_span}"
+        );
+        let mut pending = shadow.pending.lock().unwrap();
+        pending.clear();
+        shadow.set_has_pending_false();
+    }
+}
+
+#[test]
+fn guarded_diff_does_not_upload_across_unchecked_pages() {
+    use super::{KERNEL_PAGE as K, Shadow};
+
+    assert!(crate::safecopy::on());
+    let mut title = vec![0u8; 9 * K];
+    let base = title.as_mut_ptr() as usize;
+    let start = base.next_multiple_of(K);
+    let mut seen = vec![0u8; 8 * K];
+    let shadow = Shadow::unbacked(start as u64, seen.as_mut_ptr(), seen.len() as u64, true);
+    let mut dirty = Vec::new();
+
+    // Page 1 belongs to a different writer. It isn't part of either scan.
+    title[start - base..start - base + 4 * K].fill(1);
+    shadow.diff_copy_into(start, start + K, &mut dirty);
+    shadow.diff_copy_into(start + 2 * K, start + 4 * K, &mut dirty);
+    assert_eq!(dirty, [(0, K), (2 * K, 4 * K)]);
+    assert!(seen[K..2 * K].iter().all(|&byte| byte == 0));
+
+    // A later, lower offset must not shrink the last dirty run.
+    shadow.diff_copy_into(start + K, start + 2 * K, &mut dirty);
+    assert_eq!(dirty, [(0, K), (2 * K, 4 * K), (K, 2 * K)]);
+    assert!(seen[..4 * K].iter().all(|&byte| byte == 1));
+
+    // Keep the single-command shortcut for a gap checked in this scan.
+    dirty.clear();
+    title[start - base + 4 * K] = 1;
+    title[start - base + 6 * K] = 1;
+    shadow.diff_copy_into(start + 4 * K, start + 7 * K, &mut dirty);
+    assert_eq!(dirty, [(4 * K, 7 * K)]);
+}
+
+#[test]
+fn guarded_diff_zeroes_only_the_requested_part_of_a_hole() {
+    use super::{KERNEL_PAGE as K, Shadow};
+    use windows_sys::Win32::System::Memory::{
+        MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+    };
+
+    assert!(crate::safecopy::on());
+    // SAFETY: reserve three inaccessible pages without committing them.
+    let hole = unsafe { VirtualAlloc(std::ptr::null(), 3 * K, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!hole.is_null());
+    let start = hole as usize;
+    let mut seen = vec![7u8; 3 * K];
+    let shadow = Shadow::unbacked(start as u64, seen.as_mut_ptr(), seen.len() as u64, true);
+    let mut dirty = Vec::new();
+    shadow.diff_copy_into(start + 11, start + 3 * K - 7, &mut dirty);
+    assert_eq!(dirty, [(11, 3 * K - 7)]);
+    assert_eq!(&seen[..11], &[7; 11]);
+    assert!(seen[11..3 * K - 7].iter().all(|&byte| byte == 0));
+    assert_eq!(&seen[3 * K - 7..], &[7; 7]);
+    dirty.clear();
+    shadow.diff_copy_into(start + 11, start + 3 * K - 7, &mut dirty);
+    assert!(dirty.is_empty());
+    // SAFETY: release exactly the reservation above after the last read.
+    assert_ne!(unsafe { VirtualFree(hole, 0, MEM_RELEASE) }, 0);
+}
+
+#[test]
+#[ignore = "manual timing of guarded fallback and mapped control"]
+fn guarded_sparse_micro() {
+    use super::{KERNEL_PAGE as K, Shadow};
+    use windows_sys::Win32::System::Memory::{
+        MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+    };
+    assert!(crate::safecopy::on());
+    const N: usize = 96 * K;
+    // SAFETY: the reservation stays inaccessible until released below.
+    let ptr = unsafe { VirtualAlloc(std::ptr::null(), N, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!ptr.is_null());
+    let mut memory = vec![0u8; N + K];
+    let mut seen = vec![0u8; N];
+    for (tag, start) in [
+        ("hole", ptr as usize),
+        ("mapped", (memory.as_mut_ptr() as usize).next_multiple_of(K)),
+    ] {
+        let shadow = Shadow::unbacked(start as u64, seen.as_mut_ptr(), N as u64, true);
+        let mut dirty = Vec::new();
+        let mut times = vec![];
+        for step in 0..111 {
+            let now = std::time::Instant::now();
+            shadow.diff_copy_into(start, start + N, &mut dirty);
+            if step >= 10 {
+                times.push(now.elapsed().as_nanos());
+            }
+            assert!(dirty.is_empty());
+        }
+        times.sort();
+        println!(
+            "{tag} ns p50={} p95={} max={}",
+            times[50], times[95], times[100]
+        );
+    }
+    // SAFETY: all reads of this reservation have finished.
+    assert_ne!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0);
+}
+
+#[test]
+fn refresh_fragment_retries_once_across_remaps_without_waiting_for_an_even_epoch() {
+    use super::Shadow;
+
+    for (first, next, attempts, last_ok) in [(4, 4, 1, false), (4, 6, 2, true), (5, 5, 2, false), (4, 5, 2, false)] {
+        let mut epochs = [first, next].into_iter();
+        let mut calls = 0;
+        let mut bytes = [7u8; 16];
+        Shadow::read_refresh_fragment(
+            &mut bytes,
+            || epochs.next().expect("do not poll the mapping epoch"),
+            |buf| {
+                calls += 1;
+                buf[0] = 9; // Failed reads may leave a prefix behind.
+                if calls == 2 && last_ok {
+                    buf.fill(3);
+                    return true;
+                }
+                false
+            },
+        );
+        assert_eq!(calls, attempts);
+        assert_eq!(bytes, [if last_ok { 3 } else { 0 }; 16]);
+    }
+}

@@ -122,7 +122,65 @@ pub(crate) enum Taken {
     Known(Arc<Job>),
 }
 
-static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()), Condvar::new());
+/// Uploads named by a waiting list must not sit behind an unrelated
+/// streaming burst. Preserve FIFO order within each class, including
+/// requests promoted by earlier waiters. Workers never mix the classes.
+struct UploadQueue<T> {
+    demanded: VecDeque<T>,
+    background: VecDeque<T>,
+}
+
+impl<T> UploadQueue<T> {
+    const fn new() -> Self {
+        Self { demanded: VecDeque::new(), background: VecDeque::new() }
+    }
+
+    fn promote(&mut self, requested: impl Fn(&T) -> bool) {
+        for _ in 0..self.background.len() {
+            let item = self.background.pop_front().unwrap();
+            if requested(&item) {
+                self.demanded.push_back(item);
+            } else {
+                self.background.push_back(item);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.demanded.is_empty() && self.background.is_empty()
+    }
+
+    fn next_batch(&mut self) -> &mut VecDeque<T> {
+        if self.demanded.is_empty() { &mut self.background } else { &mut self.demanded }
+    }
+}
+
+static QUEUE: (Mutex<UploadQueue<Arc<Job>>>, Condvar) = (Mutex::new(UploadQueue::new()), Condvar::new());
+
+struct DrainGuard;
+
+impl DrainGuard {
+    /// serials is sorted. An empty slice requests a full drain.
+    fn begin(serials: &[u64]) -> Self {
+        // Hold the same mutex as wait_timeout so a worker cannot miss the
+        // wake between checking DRAINING and going to sleep.
+        let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        DRAINING.fetch_add(1, Ordering::AcqRel);
+        if !serials.is_empty() {
+            queue.promote(|job| serials.binary_search(&job.copy.serial).is_ok());
+        }
+        drop(queue);
+        QUEUE.1.notify_all();
+        Self
+    }
+}
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        DRAINING.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Those on their way, keyed by host copy serial ([`HostTexture::serial`]) for `O(1)` lookup/removal.
 static ON_THEIR_WAY: LazyLock<Mutex<HashMap<u64, Arc<Job>>>> = LazyLock::new(Default::default);
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -190,7 +248,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
-    QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
+    QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).background.push_back(job.clone());
     QUEUE.1.notify_one();
 }
 
@@ -201,15 +259,7 @@ pub(crate) fn drain() -> usize {
     if IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return 0;
     }
-    struct DrainGuard;
-    impl Drop for DrainGuard {
-        fn drop(&mut self) {
-            DRAINING.fetch_sub(1, std::sync::atomic::Ordering::Release);
-        }
-    }
-    DRAINING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    let _guard = DrainGuard;
-    QUEUE.1.notify_all();
+    let _guard = DrainGuard::begin(&[]);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = way.len();
     let started = std::time::Instant::now();
@@ -229,15 +279,7 @@ pub(crate) fn listed(copy: &HostTexture) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
-    struct DrainGuard;
-    impl Drop for DrainGuard {
-        fn drop(&mut self) {
-            DRAINING.fetch_sub(1, std::sync::atomic::Ordering::Release);
-        }
-    }
-    DRAINING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    let _guard = DrainGuard;
-    QUEUE.1.notify_all();
+    let _guard = DrainGuard::begin(&[copy.serial]);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     while way.contains_key(&copy.serial) && started.elapsed().as_millis() < 1000 {
@@ -318,9 +360,11 @@ impl Worker {
                 while queue.is_empty() {
                     queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
+                let urgent = !queue.demanded.is_empty();
+                let batch = queue.next_batch();
                 let mut bytes = 0;
                 while bytes < BATCH.0 && jobs.len() < BATCH.1
-                    && let Some(job) = queue.pop_front()
+                    && let Some(job) = batch.pop_front()
                 {
                     bytes += job.staging.read as u64;
                     jobs.push(job);
@@ -332,7 +376,7 @@ impl Worker {
                 // loading (`now_ms < 45_000`), a waiter (`drain`/`listed`) is
                 // active, or a driving/streaming burst already has >= 16 jobs
                 // in flight.
-                if !should_skip_coalesce(
+                if !urgent && !should_skip_coalesce(
                     jobs.len(),
                     bytes,
                     IN_FLIGHT.load(Ordering::Acquire),
@@ -345,12 +389,15 @@ impl Worker {
                         && DRAINING.load(std::sync::atomic::Ordering::Acquire) == 0
                     {
                         while bytes < BATCH.0 && jobs.len() < BATCH.1
-                            && let Some(job) = queue.pop_front()
+                            && let Some(job) = queue.background.pop_front()
                         {
                             bytes += job.staging.read as u64;
                             jobs.push(job);
                         }
-                        if jobs.len() >= BATCH.1 || bytes >= BATCH.0 {
+                        if jobs.len() >= BATCH.1 || bytes >= BATCH.0
+                            || IN_FLIGHT.load(Ordering::Acquire) >= 16
+                            || !queue.demanded.is_empty()
+                        {
                             break;
                         }
                         let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
@@ -453,7 +500,6 @@ fn finish(jobs: Vec<Arc<Job>>) {
         if job.staging.first == job.staging.level0 && job.copy.grown.swap(false, Relaxed) {
             crate::descriptor::host::levels_changed(job.staging.memory as u64);
         }
-        job.copy.ahead.store(DONE, Ordering::Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     for job in &jobs {
@@ -482,6 +528,9 @@ fn finish(jobs: Vec<Arc<Job>>) {
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         for job in &jobs {
+            // A list can skip wait_pending as soon as it sees DONE. The
+            // callbacks that enqueue descriptor flips must be visible first.
+            job.copy.ahead.store(DONE, Ordering::Release);
             way.remove(&job.copy.serial);
         }
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
@@ -507,7 +556,6 @@ pub(crate) fn wait_pending(resources: &[This]) -> usize {
     for &resource in resources {
         if let Some(copy) = crate::resource::made_copy(resource)
             && copy.ahead.load(Ordering::Acquire) == PENDING
-            && !serials.contains(&copy.serial)
         {
             serials.push(copy.serial);
         }
@@ -515,15 +563,9 @@ pub(crate) fn wait_pending(resources: &[This]) -> usize {
     if serials.is_empty() {
         return 0;
     }
-    struct DrainGuard;
-    impl Drop for DrainGuard {
-        fn drop(&mut self) {
-            DRAINING.fetch_sub(1, Ordering::Release);
-        }
-    }
-    DRAINING.fetch_add(1, Ordering::AcqRel);
-    let _guard = DrainGuard;
-    QUEUE.1.notify_all();
+    serials.sort_unstable();
+    serials.dedup();
+    let _guard = DrainGuard::begin(&serials);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     while serials.iter().any(|s| way.contains_key(s)) && started.elapsed().as_millis() < 2000 {
