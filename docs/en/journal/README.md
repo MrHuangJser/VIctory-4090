@@ -6,6 +6,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Where to resume
 
+- [Guarded refresh, GPU waits and texture publication](performance/2026-12-19-guarded-refresh.md)
 - [Night Drive · 0.0.7 public release](engineering/2026-12-14-night-drive-native.md#night-drive-007): single-file publication, first use, version verification and rollback. The same chapter retains the N1 and N2 implementation records.
 - [Sidebar launchpad R3](engineering/2026-12-14-launcher-design.md#launcher-mfg-r3): review MFG download, verification and load status. The same entry retains R2’s 88 advanced options and multipliers.
 - [Integer divide exception in GPU unit tests](stability/2026-12-14-gpu-ci-divide.md): WARP crashed executing the empty TLAS build. Check the actual adapter before hardware RT and verify software and hardware separately.

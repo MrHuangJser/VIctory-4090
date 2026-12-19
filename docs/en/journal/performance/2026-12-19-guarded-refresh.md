@@ -1,0 +1,33 @@
+# 2026-12-19 · Guarded refresh, GPU waits and texture publication
+
+[简体中文](../../../journal/performance/2026-12-19-guarded-refresh.md) · [Engineering journal](../README.md)
+
+## Investigating a frame drop during a turn
+
+A driving replay on an RTX 5080 at PCIe 5.0 ×8 used 1440p output, DLSS Performance and a 30 base FPS cap. Refresh time peaked at 29.1 ms during a turn. This was a per-frame average in a one-second summary. A separate 45-second trace recorded parallel refresh tasks of at least 128 KiB taking at least 750 µs. One 384 KiB task in the page comparison branch took 43.387 ms. The slowest landing and other tasks took 4.796 and 4.149 ms respectively. No plain copy crossed the reporting threshold. Tasks can overlap and elapsed times include preemption, so the trace alone cannot predict frame time savings.
+
+## Changes and regression evidence
+
+- `Shadow::nothing_new_raw` checks overlapping GPU writes even on stripe and sub-span cache hits. The test models a write published before cache invalidation. Previously a query with a one-byte overlap could reuse the stamp. It now requires a recheck while a disjoint neighbor still hits.
+- `diff_copy_into` bridges a one-page gap only if this scan checked it. A test with two scans previously expanded 12 KiB into 16 KiB by including an unchecked page. It now emits two ranges. Reverse scans preserve earlier ranges and contiguous pages still merge. A partial update before a fault retains its dirty indication on fallback.
+- `read_refresh_page` skips redundant subdivisions of a fragment inside a single page. It retries across mapping changes and zeroes just the fragment on failure. Soft views and diagnostic builds retain the original read path.
+- `wait_host_fence` uses the existing checked wait to skip event registration when the target has already been reached. Pending targets retain the watchdog, device removal and completion checks. A manual-reset event test exercises both equal and past targets. See [D3D12 completion values](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue) and [event registration](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-seteventoncompletion).
+- Background upload callbacks enqueue descriptor updates before publishing `DONE`. Previously the callback could already observe `DONE`, allowing resource-specific waits to return early. Queued uploads needed by waiting lists form separate batches, preserving FIFO within each class. Waking workers and entering a coalescing wait use the same queue mutex. Already submitted GPU work completes normally.
+
+## Verification
+
+Run on Windows. The second command runs the manual microbenchmark.
+
+```text
+cargo test -p victory-gpu --locked --lib -- --test-threads=1
+cargo test -p victory-gpu --locked --lib guarded_sparse_micro -- --ignored --nocapture --test-threads=1
+```
+
+The test build ran seven alternating trials per variant. Each trial warmed up ten times and measured 101 scans of 96 contiguous 4 KiB pages. The table reports medians of per-trial P50 and P95. This microbenchmark isolates the refresh path and cannot predict gameplay FPS.
+
+| 384 KiB scan | Previous P50 / P95 (µs) | Updated P50 / P95 (µs) |
+| --- | ---: | ---: |
+| Reserved, uncommitted | 695.8 / 784.1 | 347.8 / 409.3 |
+| Mapped, identical contents | 5.5 / 6.8 | 6.1 / 6.5 |
+
+The mapped control shows no consistent gain. A causal link between these conditions and road shadow artifacts remains unconfirmed. Follow-up measurements should compare texture arrival, the slowest 1% of base frames and frame-by-frame footage on repeated drives over the same route. The upload scheduling and memory refresh commits can be reverted independently without migrating saves or settings.
