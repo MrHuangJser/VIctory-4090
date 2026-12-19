@@ -6047,9 +6047,19 @@ impl Shadow {
             crate::host::copy_mapped(buf.as_mut_ptr(), at as *const u8, buf.len(), false);
             return;
         }
-        let since = crate::watch::changes();
-        let mut read = || crate::host::read_into(at as *const u8, buf);
-        if !read() && !crate::watch::again_after_change(since, read) {
+        Self::read_refresh_fragment(buf, crate::watch::changes, |dst| crate::host::read_into(at as *const u8, dst));
+    }
+
+    // A source hole reads as zeros. Never wait for the global mapping
+    // transaction here: the remapper may itself need the refresh to finish.
+    // One immediate retry covers a mapping in progress or just replaced.
+    #[inline]
+    fn read_refresh_fragment(buf: &mut [u8], mut epoch: impl FnMut() -> u64, mut read: impl FnMut(&mut [u8]) -> bool) {
+        let before = epoch();
+        if read(buf) {
+            return;
+        }
+        if (before.is_multiple_of(2) && epoch() == before) || !read(buf) {
             buf.fill(0);
         }
     }

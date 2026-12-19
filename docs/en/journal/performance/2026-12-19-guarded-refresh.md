@@ -10,7 +10,7 @@ A driving replay on an RTX 5080 at PCIe 5.0 ×8 used 1440p output, DLSS Performa
 
 - `Shadow::nothing_new_raw` checks overlapping GPU writes even on stripe and sub-span cache hits. The test models a write published before cache invalidation. Previously a query with a one-byte overlap could reuse the stamp. It now requires a recheck while a disjoint neighbor still hits.
 - `diff_copy_into` bridges a one-page gap only if this scan checked it. A test with two scans previously expanded 12 KiB into 16 KiB by including an unchecked page. It now emits two ranges. Reverse scans preserve earlier ranges and contiguous pages still merge. A partial update before a fault retains its dirty indication on fallback.
-- `read_refresh_page` skips redundant subdivisions of a fragment inside a single page. It retries across mapping changes and zeroes just the fragment on failure. Soft views and diagnostic builds retain the original read path.
+- `read_refresh_page` skips redundant subdivisions of a fragment inside a single page. If the first read fails during a mapping change, it retries once immediately and zeroes only the fragment on failure. It never waits for the global mapping epoch to become even. The general remap helper can wait up to a second per poll cycle and is unsuitable here. Soft views and diagnostic builds retain the original read path.
 - `wait_host_fence` uses the existing checked wait to skip event registration when the target has already been reached. Pending targets retain the watchdog, device removal and completion checks. A manual-reset event test exercises both equal and past targets. See [D3D12 completion values](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue) and [event registration](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-seteventoncompletion).
 - Background upload callbacks enqueue descriptor updates before publishing `DONE`. Previously the callback could already observe `DONE`, allowing resource-specific waits to return early. Queued uploads needed by waiting lists form separate batches, preserving FIFO within each class. Waking workers and entering a coalescing wait use the same queue mutex. Already submitted GPU work completes normally.
 
@@ -27,7 +27,7 @@ The test build ran seven alternating trials per variant. Each trial warmed up te
 
 | 384 KiB scan | Previous P50 / P95 (µs) | Updated P50 / P95 (µs) |
 | --- | ---: | ---: |
-| Reserved, uncommitted | 695.8 / 784.1 | 347.8 / 409.3 |
-| Mapped, identical contents | 5.5 / 6.8 | 6.1 / 6.5 |
+| Reserved, uncommitted | 674.2 / 707.5 | 338.8 / 353.8 |
+| Mapped, identical contents | 5.4 / 5.6 | 5.4 / 5.9 |
 
 The mapped control shows no consistent gain. A causal link between these conditions and road shadow artifacts remains unconfirmed. Follow-up measurements should compare texture arrival, the slowest 1% of base frames and frame-by-frame footage on repeated drives over the same route. The upload scheduling and memory refresh commits can be reverted independently without migrating saves or settings.

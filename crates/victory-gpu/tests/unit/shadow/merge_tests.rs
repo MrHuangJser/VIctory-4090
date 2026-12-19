@@ -1574,3 +1574,29 @@ fn guarded_sparse_micro() {
     // SAFETY: all reads of this reservation have finished.
     assert_ne!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0);
 }
+
+#[test]
+fn refresh_fragment_retries_once_across_remaps_without_waiting_for_an_even_epoch() {
+    use super::Shadow;
+
+    for (first, next, attempts, last_ok) in [(4, 4, 1, false), (4, 6, 2, true), (5, 5, 2, false), (4, 5, 2, false)] {
+        let mut epochs = [first, next].into_iter();
+        let mut calls = 0;
+        let mut bytes = [7u8; 16];
+        Shadow::read_refresh_fragment(
+            &mut bytes,
+            || epochs.next().expect("do not poll the mapping epoch"),
+            |buf| {
+                calls += 1;
+                buf[0] = 9; // Failed reads may leave a prefix behind.
+                if calls == 2 && last_ok {
+                    buf.fill(3);
+                    return true;
+                }
+                false
+            },
+        );
+        assert_eq!(calls, attempts);
+        assert_eq!(bytes, [if last_ok { 3 } else { 0 }; 16]);
+    }
+}
