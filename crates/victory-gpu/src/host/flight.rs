@@ -2591,19 +2591,17 @@ pub(super) fn fence_short(context: &str, completed: u64, target: u64) -> String 
 ///
 /// `event` is the calling thread's own, never closed while it waits.
 pub(super) unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
-    // SAFETY: the caller's fence and event, alive for the whole wait.
-    if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
-        fail(format_args!(
-            "{context}: SetEventOnCompletion({target}) failed: {e}"
-        ));
-    }
-    let status = unsafe { wait_event_watchdog(host().map(|h| &h.device), event, context) };
-    if status != WAIT_OBJECT_0 {
-        fail(format_args!("{context}: fence wait failed: {status:?}"));
-    }
-    let completed = unsafe { fence.GetCompletedValue() };
-    if !fence_reached(completed, target) {
-        fail(format_args!("{}", fence_short(context, completed, target)));
+    // The queue may pass the target between selecting the flight and
+    // reaching this point. Recheck before registering a kernel event.
+    // SAFETY: the caller owns the live fence and private wait event.
+    match unsafe { wait_fence_checked(host().map(|h| &h.device), fence, target, event, context) } {
+        Ok(()) => {}
+        Err(FenceWaitError::DeviceRemoved) => fail(format_args!("{}", fence_short(context, u64::MAX, target))),
+        Err(FenceWaitError::SetEventFailed(hr)) => {
+            fail(format_args!("{context}: SetEventOnCompletion({target}) failed: {hr:#010x}"));
+        }
+        Err(FenceWaitError::WaitFailed(status)) => fail(format_args!("{context}: fence wait failed: {status:#010x}")),
+        Err(FenceWaitError::Incomplete { completed, target }) => fail(format_args!("{}", fence_short(context, completed, target))),
     }
 }
 

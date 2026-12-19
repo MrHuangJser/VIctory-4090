@@ -3027,6 +3027,11 @@ pub(crate) fn clean_shard_epoch(start: usize, end: usize) -> Option<(u8, u64)> {
     Some((s as u8, epoch))
 }
 
+#[cfg(test)]
+pub(crate) fn test_guard_epoch(shard: u8) -> u64 {
+    SHARD_EPOCH[shard as usize].0.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Fast 1-load check: returns `true` iff zero faults, remaps, unmaps, frees,
 /// beside-writes, or journal writes touched `shard` since `clean_shard_epoch`
 /// returned `(shard, epoch)`. Callers must call `crate::heap_hooks::tell_watch()`
