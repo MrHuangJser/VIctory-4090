@@ -31,3 +31,11 @@ The test build ran seven alternating trials per variant. Each trial warmed up te
 | Mapped, identical contents | 5.4 / 5.6 | 5.4 / 5.9 |
 
 The mapped control shows no consistent gain. A causal link between these conditions and road shadow artifacts remains unconfirmed. Follow-up measurements should compare texture arrival, the slowest 1% of base frames and frame-by-frame footage on repeated drives over the same route. The upload scheduling and memory refresh commits can be reverted independently without migrating saves or settings.
+
+## Stalls between unrelated pipeline loads
+
+During one 45-second road replay, 12 pipeline loads logged durations of at least two seconds. Recomputing the original lock assignments identified six waits of 1,792–4,025 ms before driver entry. All six overlapped a different pipeline assigned to the same lock. The longest pre-call wait was 4,025 ms with an 11 ms driver call. This timer also covers the optional concurrency limit, which was unset in the replay profile. These tasks overlap. Their durations cannot be summed or treated as stalls on the main game thread.
+
+In `pipeline/library.rs`, `same_name` used to hold one of 64 stripe locks across a driver call. The lock now protects only registration and release of active names. Loads of the same name wait for the previous one to finish. Different names can enter the driver concurrently. First loads and reloads after eviction share this registry. The existing global load limit is unchanged. See [Microsoft's pipeline library threading contract](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device1-createpipelinelibrary#thread-safety).
+
+Run `cargo test -p victory-gpu --locked --lib pipeline::library::tests -- --test-threads=1` for both regressions. With two synthetic names on the same stripe, the original implementation timed out after two seconds. Now the second load enters while the first is still active. The other test checks exclusion, wakeup and reuse of the same name. These tests do not measure driver performance. The collision has no confirmed causal link to delayed textures or flickering shadows. The load synchronization change can be reverted independently without changing the cache format.

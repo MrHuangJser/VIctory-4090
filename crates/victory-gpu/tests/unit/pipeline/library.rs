@@ -294,3 +294,43 @@ fn concurrent_write_atomically_never_fails_or_truncates() {
     assert_eq!(final_bytes.len(), 4096);
     assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
 }
+
+/// Distinct 32-digit names ending in 00 and 22 collide under the previous
+/// polynomial modulo 64 (the difference is 2 * 31 + 2). Hold one load open
+/// until the other has entered the driver, without relying on real GPU timing.
+#[test]
+fn different_pipeline_names_can_load_together_despite_a_stripe_collision() {
+    let first = same_name("00000000000000000000000000000000");
+    let (send, recv) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _second = same_name("00000000000000000000000000000022");
+        let _ = send.send(());
+    });
+    let admitted = recv.recv_timeout(std::time::Duration::from_secs(2));
+    drop(first);
+    worker.join().unwrap();
+    assert!(admitted.is_ok(), "an unrelated pipeline was blocked by the first load");
+}
+
+#[test]
+fn duplicate_pipeline_loads_wait_for_release_then_reuse_the_name() {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Duration;
+
+    let first = same_name("repeat");
+    let (ready, started) = channel();
+    let (entered, loaded) = channel();
+    let worker = std::thread::spawn(move || {
+        let owned = String::from("repeat");
+        ready.send(()).unwrap();
+        let _next = same_name(&owned);
+        entered.send(()).unwrap();
+    });
+    started.recv().unwrap();
+    let blocked = loaded.recv_timeout(Duration::from_millis(50));
+    drop(first);
+    assert_eq!(blocked, Err(RecvTimeoutError::Timeout));
+    loaded.recv_timeout(Duration::from_secs(2)).unwrap();
+    worker.join().unwrap();
+    let _again = same_name("repeat");
+}
