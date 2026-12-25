@@ -731,3 +731,266 @@ fn r2_unified_tables_preserves_distinct_dwords_stride_and_lower_bound_at_same_of
     assert!(g0.entries.contains(&entry(0, 16, 4)));
     assert!(g0.entries.contains(&entry(32, 0, 4)));
 }
+
+#[test]
+fn r3_promoted_stage_cache_blocks_ahead_pending_placeholder_null_and_unready_poisoning() {
+    use super::promoted::{
+        PromotedCacheEntry, PromotedCacheKey, PromotedStageCache, PromotedSteadyFlags,
+    };
+
+    let mut cache = PromotedStageCache::default();
+    let key = PromotedCacheKey {
+        reset_gen: 7,
+        write_epoch: 11,
+        tex_write_epoch: 3,
+        heap_id: 1,
+        stage_id: 0x1000,
+        compute: false,
+        param: 5,
+        fingerprint: 0x1234_5678_9abc_def0,
+    };
+    let val = PromotedCacheEntry { base_slot: 42, shifts: 0x0000_000d };
+
+    // Any single anti-poisoning flag (`ahead::is_pending`, placeholder, null/refused, unready raw)
+    // MUST block insertion so subsequent draws re-evaluate once real textures/buffers land.
+    let poisoned_cases = [
+        PromotedSteadyFlags { ahead_pending: true, ..Default::default() },
+        PromotedSteadyFlags { is_placeholder: true, ..Default::default() },
+        PromotedSteadyFlags { is_refused_or_null: true, ..Default::default() },
+        PromotedSteadyFlags { raw_unready: true, ..Default::default() },
+    ];
+    for flags in poisoned_cases {
+        assert!(!flags.is_steady());
+        assert!(!cache.insert_if_steady(key, val, flags));
+        assert!(cache.get(&key).is_none());
+        assert_eq!(cache.len(), 0);
+    }
+
+    // All flags clear -> steady -> caches cleanly and returns exact entry.
+    let steady = PromotedSteadyFlags::default();
+    assert!(steady.is_steady());
+    assert!(cache.insert_if_steady(key, val, steady));
+    assert_eq!(cache.get(&key), Some(val));
+    assert_eq!(cache.len(), 1);
+
+    // Different epoch / fingerprint misses; `clear()` resets completely.
+    let mut key2 = key;
+    key2.tex_write_epoch += 1;
+    assert!(cache.get(&key2).is_none());
+    cache.clear();
+    assert_eq!(cache.len(), 0);
+}
+
+#[test]
+fn r3_promoted_cbv_path_and_shift_packing_match_shader_abi() {
+    use super::promoted::{
+        PromotedCbvPath, choose_promoted_cbv_path, pack_promoted_root_srv_shift,
+        pack_promoted_table_srv_shift, pack_promoted_table_uav_shift,
+    };
+
+    // 256B-aligned with >= 256B tail -> DirectShadow regardless of GPU writes.
+    assert_eq!(
+        choose_promoted_cbv_path(0x1000, 256, 64, false),
+        PromotedCbvPath::DirectShadow
+    );
+    assert_eq!(
+        choose_promoted_cbv_path(0x1000, 512, 300, true),
+        PromotedCbvPath::DirectShadow
+    );
+
+    // Short tail (< align_up(size, 256)) or unaligned VA -> CardConstInList when GPU-written,
+    // PreludeSnapshotOrScratch when CPU-filled.
+    assert_eq!(
+        choose_promoted_cbv_path(0x1000, 128, 64, true),
+        PromotedCbvPath::CardConstInList
+    );
+    assert_eq!(
+        choose_promoted_cbv_path(0x1000, 128, 64, false),
+        PromotedCbvPath::PreludeSnapshotOrScratch
+    );
+    assert_eq!(
+        choose_promoted_cbv_path(0x1040, 1024, 64, true),
+        PromotedCbvPath::CardConstInList
+    );
+    assert_eq!(
+        choose_promoted_cbv_path(0x1040, 1024, 64, false),
+        PromotedCbvPath::PreludeSnapshotOrScratch
+    );
+
+    // Shift packing must match `victory-shader/src/emit/lower.rs::promoted_raw_shift`:
+    // root SRV t128 -> k=0, t129 -> k=1; table SRV t0 -> k=15; table UAV u0 (base=2) -> k=13.
+    let mut shifts = 0u32;
+    shifts = pack_promoted_root_srv_shift(shifts, victory_shader::emit::PROMOTED_SRV_BASE, 12);
+    shifts = pack_promoted_root_srv_shift(shifts, victory_shader::emit::PROMOTED_SRV_BASE + 1, 4);
+    shifts = pack_promoted_table_srv_shift(shifts, 0, 8);
+    shifts = pack_promoted_table_uav_shift(shifts, 2, 0, 12);
+
+    assert_eq!((shifts & 3) << 2, 12); // k=0
+    assert_eq!(shifts & 12, 4); // k=1
+    assert_eq!((shifts >> (2 * 15 - 2)) & 12, 8); // k=15
+    assert_eq!((shifts >> (2 * 13 - 2)) & 12, 12); // k=13
+}
+
+#[test]
+fn r3_host_word_handles_user_zero_group_base_and_promoted_shifts() {
+    let state = super::State::default();
+    assert_eq!(
+        state.host_word(false, victory_shader::emit::USER_ZERO, 0, 0, None, 0xdead_beef),
+        0
+    );
+    assert_eq!(
+        state.host_word(true, victory_shader::emit::USER_GROUP_BASE, 0, 0, None, 0xdead_beef),
+        0
+    );
+    assert_eq!(
+        state.host_word(
+            false,
+            victory_shader::emit::USER_PROMOTED_SRV_SHIFTS,
+            0,
+            0,
+            None,
+            0xc000_0007
+        ),
+        0xc000_0007
+    );
+}
+
+#[test]
+fn r3_direct_dispatch_splits_over_65535_via_user_group_base_without_clamping() {
+    use super::promoted::{DIRECT_DISPATCH_MAX_DIM, plan_direct_dispatch_chunks};
+
+    // Within 65,535 -> single chunk, base 0, not clamped.
+    assert_eq!(
+        plan_direct_dispatch_chunks([1024, 8, 1], true),
+        (vec![(0, [1024, 8, 1])], false)
+    );
+
+    // X > 65,535 with USER_GROUP_BASE -> exact non-overlapping chunks covering all 200,000 groups.
+    let (chunks, clamped) = plan_direct_dispatch_chunks([200_000, 4, 2], true);
+    assert!(!clamped);
+    assert_eq!(
+        chunks,
+        vec![
+            (0, [DIRECT_DISPATCH_MAX_DIM, 4, 2]),
+            (DIRECT_DISPATCH_MAX_DIM, [DIRECT_DISPATCH_MAX_DIM, 4, 2]),
+            (2 * DIRECT_DISPATCH_MAX_DIM, [DIRECT_DISPATCH_MAX_DIM, 4, 2]),
+            (3 * DIRECT_DISPATCH_MAX_DIM, [200_000 - 3 * DIRECT_DISPATCH_MAX_DIM, 4, 2]),
+        ]
+    );
+    let total_x: u32 = chunks.iter().map(|c| c.1[0]).sum();
+    assert_eq!(total_x, 200_000);
+
+    // Without USER_GROUP_BASE -> falls back to clamping.
+    let (clamped_chunks, clamped) = plan_direct_dispatch_chunks([200_000, 1, 1], false);
+    assert!(clamped);
+    assert_eq!(clamped_chunks, vec![(0, [DIRECT_DISPATCH_MAX_DIM, 1, 1])]);
+}
+
+#[test]
+fn r3_promoted_stage_cache_isolates_distinct_stages_and_compute_flag_for_same_param_and_handles() {
+    use super::promoted::{
+        PromotedCacheEntry, PromotedCacheKey, PromotedStageCache, PromotedSteadyFlags,
+    };
+
+    let mut cache = PromotedStageCache::default();
+    let steady = PromotedSteadyFlags::default();
+
+    let stage_a = PromotedCacheKey {
+        reset_gen: 1,
+        write_epoch: 2,
+        tex_write_epoch: 3,
+        heap_id: 9,
+        stage_id: 0xaaaa_0000,
+        compute: false,
+        param: 4,
+        fingerprint: 0xfeed_face,
+    };
+    let stage_b = PromotedCacheKey { stage_id: 0xbbbb_0000, ..stage_a };
+    let stage_a_compute = PromotedCacheKey { compute: true, ..stage_a };
+
+    let entry_a = PromotedCacheEntry { base_slot: 10, shifts: 0x0000_0003 };
+    let entry_b = PromotedCacheEntry { base_slot: 20, shifts: 0xc000_0000 };
+    let entry_c = PromotedCacheEntry { base_slot: 30, shifts: 0x0000_000c };
+
+    assert!(cache.insert_if_steady(stage_a, entry_a, steady));
+    assert!(cache.get(&stage_b).is_none(), "distinct stage must not hit stage_a cache");
+    assert!(cache.get(&stage_a_compute).is_none(), "compute side must not hit graphics cache");
+
+    assert!(cache.insert_if_steady(stage_b, entry_b, steady));
+    assert!(cache.insert_if_steady(stage_a_compute, entry_c, steady));
+
+    assert_eq!(cache.get(&stage_a), Some(entry_a));
+    assert_eq!(cache.get(&stage_b), Some(entry_b));
+    assert_eq!(cache.get(&stage_a_compute), Some(entry_c));
+}
+
+#[test]
+fn r3_promoted_view_matches_and_2d_to_2darray_adaptation_enforce_shape_safety() {
+    use crate::descriptor::View;
+    use crate::descriptor::host::{adapt_promoted_array_view, promoted_view_matches};
+
+    let mut tex2d_srv = [0u32; 10];
+    tex2d_srv[0] = 28; // R8G8B8A8_UNORM
+    tex2d_srv[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+    tex2d_srv[4] = 2; // MostDetailedMip
+    tex2d_srv[5] = 6; // MipLevels
+    tex2d_srv[6] = 1; // PlaneSlice
+    tex2d_srv[7] = 1.5f32.to_bits(); // ResourceMinLODClamp
+    let v_tex2d_srv = View::Shader(0x1234, Some(tex2d_srv));
+
+    // Exact match on shape=2 (Texture2D) SRV; rejected as UAV or Texture2DArray (7).
+    assert!(promoted_view_matches(&v_tex2d_srv, 2, false));
+    assert!(!promoted_view_matches(&v_tex2d_srv, 2, true));
+    assert!(!promoted_view_matches(&v_tex2d_srv, 7, false));
+
+    // CBV and Sampler never match SRV or UAV promoted tables.
+    assert!(!promoted_view_matches(&View::Constant(0x1000, 256), 11, false));
+    assert!(!promoted_view_matches(&View::Sampler([0; 13]), 2, false));
+
+    // 2D -> 1-slice 2DArray SRV adaptation (`shape == 7`) preserves mip, plane, and MinLOD.
+    let adapted_srv = adapt_promoted_array_view(&v_tex2d_srv, 7, false)
+        .expect("Texture2D SRV must adapt to 1-slice Texture2DArray");
+    assert!(promoted_view_matches(&adapted_srv, 7, false));
+    let View::Shader(0x1234, Some(w)) = adapted_srv else {
+        panic!("expected adapted View::Shader");
+    };
+    assert_eq!(w[1], 5); // TEXTURE2DARRAY
+    assert_eq!(w[4], 2); // MostDetailedMip
+    assert_eq!(w[5], 6); // MipLevels
+    assert_eq!(w[6], 0); // FirstArraySlice
+    assert_eq!(w[7], 1); // ArraySize
+    assert_eq!(w[8], 1); // PlaneSlice
+    assert_eq!(w[9], 1.5f32.to_bits()); // ResourceMinLODClamp
+
+    // 2D -> 1-slice 2DArray UAV adaptation (`shape == 7`) preserves MipSlice and PlaneSlice.
+    let mut tex2d_uav = [0u32; 10];
+    tex2d_uav[0] = 28;
+    tex2d_uav[1] = 4; // D3D12_UAV_DIMENSION_TEXTURE2D
+    tex2d_uav[2] = 3; // MipSlice
+    tex2d_uav[3] = 1; // PlaneSlice
+    let v_tex2d_uav = View::Unordered(0x5678, 0, Some(tex2d_uav));
+    assert!(promoted_view_matches(&v_tex2d_uav, 2, true));
+    assert!(!promoted_view_matches(&v_tex2d_uav, 2, false));
+    let adapted_uav = adapt_promoted_array_view(&v_tex2d_uav, 7, true)
+        .expect("Texture2D UAV must adapt to 1-slice Texture2DArray");
+    assert!(promoted_view_matches(&adapted_uav, 7, true));
+    let View::Unordered(0x5678, 0, Some(uw)) = adapted_uav else {
+        panic!("expected adapted View::Unordered");
+    };
+    assert_eq!(uw[1], 5); // TEXTURE2DARRAY
+    assert_eq!(uw[2], 3); // MipSlice
+    assert_eq!(uw[3], 0); // FirstArraySlice
+    assert_eq!(uw[4], 1); // ArraySize
+    assert_eq!(uw[5], 1); // PlaneSlice
+
+    // Placed buffer SRV matches shape=11 (raw) / shape=10 (typed) and NEVER adapts to 2DArray.
+    let mut buf_res = [0u32; 14];
+    buf_res[0] = 1; // BUFFER
+    let mut raw_buf_desc = [0u32; 16];
+    raw_buf_desc[1] = 1; // BUFFER
+    raw_buf_desc[8] = 1; // RAW flag
+    let v_raw_buf = View::Placed(false, buf_res, raw_buf_desc);
+    assert!(promoted_view_matches(&v_raw_buf, 11, false));
+    assert!(!promoted_view_matches(&v_raw_buf, 10, false));
+    assert!(adapt_promoted_array_view(&v_raw_buf, 7, false).is_none());
+}

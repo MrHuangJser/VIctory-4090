@@ -20,12 +20,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL,
-    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER,
-    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_BARRIER,
-    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATES,
-    D3D12_RESOURCE_UAV_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12Device10, ID3D12GraphicsCommandList,
-    ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
+    D3D12_BUFFER_BARRIER, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_GLOBAL_BARRIER,
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_STATES, D3D12_RESOURCE_UAV_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12Device10,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -2408,6 +2408,72 @@ pub(crate) fn bridge_to_common(
         tex.set_layout(WHOLE, LAYOUT_COMMON);
     }
     out
+}
+
+/// Emits a scoped `D3D12_BUFFER_BARRIER` on `list` when Enhanced Barriers are
+/// available (`list7`), or falls back to a legacy `ResourceBarrier` transition
+/// on `buffer` otherwise (`7e11294` / `17b0a51`). Strips graphics-only sync
+/// and access bits automatically when `is_compute` is true.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buffer_barrier(
+    list: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
+    buffer: &ID3D12Resource,
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    legacy_before: D3D12_RESOURCE_STATES,
+    legacy_after: D3D12_RESOURCE_STATES,
+    is_compute: bool,
+) {
+    if let Some(l7) = list7 {
+        let (sb, ab) = if is_compute {
+            compute_global_side(sync_before, access_before)
+        } else {
+            (sync_before, access_before)
+        };
+        let (sa, aa) = if is_compute {
+            compute_global_side(sync_after, access_after)
+        } else {
+            (sync_after, access_after)
+        };
+        // SAFETY: `buffer` is kept live by the caller across `l7.Barrier`;
+        // `ManuallyDrop` borrows without AddRef/Release.
+        let res = unsafe {
+            std::mem::transmute_copy::<
+                ID3D12Resource,
+                std::mem::ManuallyDrop<Option<ID3D12Resource>>,
+            >(buffer)
+        };
+        let b = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+            pResource: res,
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        // SAFETY: `l7` is open and `b` stays alive for the duration of `Barrier`.
+        unsafe {
+            l7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: &b,
+                },
+            }]);
+        }
+    } else if legacy_before != legacy_after {
+        // SAFETY: open command list and live buffer resource.
+        unsafe {
+            crate::barstat::rb(
+                list,
+                &[crate::host::transition(buffer, legacy_before, legacy_after)],
+            );
+        }
+    }
 }
 
 /// One-time diagnostic flag used when `VICTORY_ENHANCED_TEXTURES=1` logs startup.

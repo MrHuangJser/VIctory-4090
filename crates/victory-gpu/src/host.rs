@@ -26,6 +26,9 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+/// Re-exported host shadow buffer type for cross-module `HostList` APIs.
+pub(crate) use crate::shadow::Shadow;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -2507,6 +2510,17 @@ pub(crate) struct HostList {
     pending_barriers: Mutex<crate::barriers::Batch>,
     /// Per-`(depth, twin)` sync cache for `VICTORY_TWIN_VERSIONING`.
     synced_twins: Mutex<list_ops::SyncedTwins>,
+    /// Per-list device-local constant/SRV staging pool (`CardConstPool`) for
+    /// non-256B-aligned or tail-padded promoted static table bindings.
+    card_const: Mutex<card_const::CardConstPool>,
+    /// Prelude scatter copies from `Shadow::buffer` into `card_const`.
+    card_const_scatter: Mutex<Vec<fedscatter::ScatterJob>>,
+    /// Set once `card_const` has allocated or cached entries so `reset` and
+    /// `invalidate_card_const_range` skip locking on idle lists.
+    has_card_const: std::sync::atomic::AtomicBool,
+    /// Set once `card_const_scatter` is non-empty so `plan_prelude` skips
+    /// locking when no prelude scatter snapshots were recorded.
+    has_card_scatter: std::sync::atomic::AtomicBool,
     /// Set once `enhanced_stated` or `enhanced_keep` is non-empty so lists
     /// without Enhanced textures skip locking on submission/reset.
     has_enhanced: std::sync::atomic::AtomicBool,
@@ -5296,8 +5310,10 @@ mod frame_log;
 #[cfg(test)]
 #[path = "../tests/unit/host/bus.rs"]
 mod bus;
+mod card_const;
 mod card_steps;
 mod cross;
+mod fedscatter;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
@@ -5783,6 +5799,10 @@ impl Host {
                 enhanced_keep: Mutex::default(),
                 pending_barriers: Mutex::default(),
                 synced_twins: Mutex::default(),
+                card_const: Mutex::default(),
+                card_const_scatter: Mutex::default(),
+                has_card_const: std::sync::atomic::AtomicBool::new(false),
+                has_card_scatter: std::sync::atomic::AtomicBool::new(false),
                 has_enhanced: std::sync::atomic::AtomicBool::new(false),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 tex_write_epoch: AtomicU32::new(0),
@@ -8738,7 +8758,9 @@ impl Host {
                 // before `d2c_fence` so compute never reads un-uploaded textures or
                 // stale depth twins (and `u.twin.behind` propagates cleanly).
                 let uploads = list.prelude_uploads(&mut batch);
-                if (!uploads.is_empty() || list.has_twins.load(Ordering::Relaxed))
+                if (!uploads.is_empty()
+                    || list.has_twins.load(Ordering::Relaxed)
+                    || list.has_card_scatter.load(Ordering::Acquire))
                     && let Some(plan) = list.plan_prelude(uploads)
                 {
                     // `plan_prelude` transitions textures to `first` and pre-stores
@@ -8913,12 +8935,19 @@ impl Host {
         crate::hang_watch::set_submit(crate::hang_watch::SubmitStage::ListSteps);
         if !prelude_jobs.is_empty() {
             if publish {
-                let (work, slot) = prepare_preludes();
-                prelude_work = Some(work);
-                prelude_slot = Some(slot);
-                handoff_preludes = prelude_jobs
-                    .into_iter()
-                    .map(|(slot, n, plan)| {
+                let mut pooled_jobs = Vec::with_capacity(prelude_jobs.len());
+                for (slot, n, plan) in prelude_jobs {
+                    if !plan.scatter.is_empty() {
+                        if let Some((prelude, prelude_wbi)) = runs[n].record_prelude(&plan) {
+                            lists[slot] = Some(prelude);
+                            #[cfg(feature = "diagnostics")]
+                            if wbi_trace_on() {
+                                list_seqs[slot] = prelude_wbi;
+                            }
+                            #[cfg(not(feature = "diagnostics"))]
+                            let _ = prelude_wbi;
+                        }
+                    } else {
                         #[cfg(feature = "diagnostics")]
                         let wl = runs[n].wbi_list.load(Ordering::Acquire);
                         #[cfg(not(feature = "diagnostics"))]
@@ -8926,9 +8955,15 @@ impl Host {
                             let _ = n;
                             0u32
                         };
-                        (slot, wl, plan)
-                    })
-                    .collect();
+                        pooled_jobs.push((slot, wl, plan));
+                    }
+                }
+                if !pooled_jobs.is_empty() {
+                    let (work, slot) = prepare_preludes();
+                    prelude_work = Some(work);
+                    prelude_slot = Some(slot);
+                    handoff_preludes = pooled_jobs;
+                }
             } else {
                 for (slot, n, plan) in prelude_jobs {
                     if let Some((prelude, prelude_wbi)) = runs[n].record_prelude(&plan) {

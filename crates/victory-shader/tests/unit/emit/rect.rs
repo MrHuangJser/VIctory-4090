@@ -133,6 +133,14 @@ fn pass_through() -> (super::super::HostShader, super::super::HostShader) {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         tlas_srvs: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
     };
     (
         host(crate::native::HwStage::Vs, vs),

@@ -2004,11 +2004,8 @@ impl HostHeap {
     }
 
     /// Reclaims a single dynamic slot whose placeholder or mismatched view was
-    /// not published to any draw (`#5222`), avoiding dynamic-slot pool leaks.
-    ///
-    /// Wave R3 `PROMOTE_BINDINGS` / single-slot pool pre-staged primitive:
-    /// remove `#[allow(dead_code)]` when Wave R3 wires promoted table fallback.
-    #[allow(dead_code)]
+    /// not published to any draw (`#5222`), avoiding dynamic-slot pool leaks
+    /// (wired to `draw/promoted.rs`).
     pub(crate) fn return_dynamic_slot(&self, slot: u32) {
         if slot < self.count || slot >= self.count + self.dynamic {
             return;
@@ -4021,6 +4018,380 @@ impl HostHeap {
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
         self.keep_slab(index, kept.flatten().or(stand_in), slab_pin);
     }
+
+    /// Writes a DXIL-shape-matched null SRV or UAV descriptor into dynamic slot
+    /// `index` for promoted table bindings (`PROMOTED_TABLE_SRV_SPACE`), where
+    /// `encoded_shape` is `(dxil_shape & 0x7F) | (0x80 if uint)`.
+    pub(crate) fn make_promoted_null(&self, index: u32, encoded_shape: u8, uav: bool) {
+        let shape = encoded_shape & 0x7F;
+        if shape == 11 {
+            if uav {
+                self.null_raw_uav_at(index);
+            } else {
+                self.null_raw_at(index);
+            }
+            return;
+        }
+        let Some(host) = host() else { return };
+        let fmt = if encoded_shape & 0x80 != 0 {
+            DXGI_FORMAT_R32G32B32A32_UINT
+        } else {
+            DXGI_FORMAT_R32G32B32A32_FLOAT
+        };
+        if uav {
+            let desc = match shape {
+                1 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1D,
+                    ..Default::default()
+                },
+                4 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture3D: D3D12_TEX3D_UAV { WSize: 1, ..Default::default() },
+                    },
+                },
+                6 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture1DArray: D3D12_TEX1D_ARRAY_UAV { ArraySize: 1, ..Default::default() },
+                    },
+                },
+                7 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2DArray: D3D12_TEX2D_ARRAY_UAV { ArraySize: 1, ..Default::default() },
+                    },
+                },
+                10 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV { NumElements: 1, ..Default::default() },
+                    },
+                },
+                _ => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                },
+            };
+            // SAFETY: a slot of our heap; null resource is valid with an explicit desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    self.at(index),
+                );
+            }
+        } else {
+            let desc = match shape {
+                1 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture1D: D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                },
+                4 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                },
+                5 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        TextureCube: D3D12_TEXCUBE_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                },
+                6 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            ..Default::default()
+                        },
+                    },
+                },
+                7 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            ..Default::default()
+                        },
+                    },
+                },
+                9 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                            MipLevels: 1,
+                            NumCubes: 1,
+                            ..Default::default()
+                        },
+                    },
+                },
+                10 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV { NumElements: 1, ..Default::default() },
+                    },
+                },
+                _ => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                },
+            };
+            // SAFETY: a slot of our heap; null resource is valid with an explicit desc.
+            unsafe {
+                host.device.CreateShaderResourceView(
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    self.at(index),
+                );
+            }
+        }
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, 0);
+        self.keep(index, None);
+    }
+
+    /// Writes `view` into dynamic slot `index` for a promoted table SRV/UAV
+    /// (`PROMOTED_TABLE_SRV_SPACE`), enforcing descriptor category (SRV vs UAV)
+    /// and DXIL `encoded_shape & 0x7F` dimension matching (with `Texture2D ->
+    /// 1-slice Texture2DArray` adaptation for `shape == 7`). Any mismatched,
+    /// null, or failed view falls back to [`Self::make_promoted_null`] and
+    /// returns `false` so `PromotedStageCache` never caches degraded slots.
+    pub(crate) fn make_promoted_view(
+        &self,
+        index: u32,
+        view: &View,
+        encoded_shape: u8,
+        uav: bool,
+    ) -> bool {
+        let adapted;
+        let effective = if promoted_view_matches(view, encoded_shape, uav) {
+            view
+        } else if let Some(v) = adapt_promoted_array_view(view, encoded_shape, uav) {
+            adapted = v;
+            &adapted
+        } else {
+            self.make_promoted_null(index, encoded_shape, uav);
+            return false;
+        };
+        let made = make_twinned_pinned(effective, self.at(index), None);
+        let Some((kept, slab_pin)) = made else {
+            self.make_promoted_null(index, encoded_shape, uav);
+            return false;
+        };
+        if kept.is_none() {
+            self.make_promoted_null(index, encoded_shape, uav);
+            return false;
+        }
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, view_stride_word(effective));
+        self.keep_slab(index, kept, slab_pin);
+        true
+    }
+}
+
+/// Decodes the DXIL resource shape (`1..=11`) from a 10-dword D3D12 SRV or UAV
+/// description (`None` for unsupported/unknown dimensions or buffer/texture mismatch).
+fn promoted_view_shape_from_words(words: &[u32; 10], is_buffer_res: bool, uav: bool) -> Option<u8> {
+    match words[1] {
+        // D3D12_SRV_DIMENSION_BUFFER / D3D12_UAV_DIMENSION_BUFFER
+        1 => {
+            let raw_or_struct = if uav {
+                words[5] > 0 || (words[8] & 1) != 0
+            } else {
+                words[7] > 0 || (words[8] & 1) != 0
+            };
+            Some(if raw_or_struct { 11 } else { 10 })
+        }
+        // TEXTURE1D / TEXTURE1DARRAY
+        2 if !is_buffer_res => Some(1),
+        3 if !is_buffer_res => Some(6),
+        // TEXTURE2D / TEXTURE2DARRAY
+        4 if !is_buffer_res => Some(2),
+        5 if !is_buffer_res => Some(7),
+        // TEXTURE2DMS / TEXTURE2DMSARRAY (SRV only)
+        6 if !uav && !is_buffer_res => Some(3),
+        7 if !uav && !is_buffer_res => Some(8),
+        // TEXTURE3D
+        8 if !is_buffer_res => Some(4),
+        // TEXTURECUBE / TEXTURECUBEARRAY (SRV only)
+        9 if !uav && !is_buffer_res => Some(5),
+        10 if !uav && !is_buffer_res => Some(9),
+        _ => None,
+    }
+}
+
+/// Infers the default DXIL resource shape (`1..=8`) of a title texture resource
+/// when a `View::Shader(_, None)` or `View::Unordered(_, _, None)` omits an
+/// explicit view description.
+fn default_texture_shape(resource: usize) -> Option<u8> {
+    if resource == 0 {
+        return None;
+    }
+    let copy = crate::resource::made_copy(resource as crate::object::This)?;
+    // SAFETY: `copy.texture` is a live `ID3D12Resource`.
+    let desc = unsafe { copy.texture.GetDesc() };
+    let array = desc.DepthOrArraySize > 1;
+    let msaa = desc.SampleDesc.Count > 1;
+    match desc.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => Some(if array { 6 } else { 1 }),
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => Some(match (msaa, array) {
+            (true, true) => 8,
+            (true, false) => 3,
+            (false, true) => 7,
+            (false, false) => 2,
+        }),
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => Some(4),
+        _ => None,
+    }
+}
+
+/// Returns `true` iff `view`'s category (SRV vs UAV) and effective DXIL
+/// dimension match `encoded_shape & 0x7F` for a promoted root descriptor table
+/// (`PROMOTED_TABLE_SRV_SPACE`). Rejects `View::Constant`, samplers, mismatched
+/// SRV/UAV categories, and mismatched dimensions.
+pub(crate) fn promoted_view_matches(view: &View, encoded_shape: u8, uav: bool) -> bool {
+    let expected = encoded_shape & 0x7F;
+    let actual = match view {
+        View::Shader(res, desc) if !uav && *res != 0 => match desc {
+            Some(words) => promoted_view_shape_from_words(words, false, false),
+            None => default_texture_shape(*res),
+        },
+        View::Unordered(res, _, desc) if uav && *res != 0 => match desc {
+            Some(words) => promoted_view_shape_from_words(words, false, true),
+            None => default_texture_shape(*res),
+        },
+        View::Placed(unordered, resource, desc) if *unordered == uav => {
+            let is_buf = resource[0] == 1;
+            let words: [u32; 10] = [
+                desc[0], desc[1], desc[2], desc[3], desc[4], desc[5], desc[6], desc[7], desc[8],
+                desc[9],
+            ];
+            promoted_view_shape_from_words(&words, is_buf, uav)
+        }
+        _ => None,
+    };
+    actual == Some(expected)
+}
+
+/// Adapts a `Texture2D` SRV/UAV into a 1-slice `Texture2DArray` view
+/// (`FirstArraySlice = 0, ArraySize = 1`, preserving mip, plane, and LOD clamp)
+/// when a promoted shader binding declares `Texture2DArray` (`base_shape == 7`).
+/// Never adapts buffers or other shapes.
+pub(crate) fn adapt_promoted_array_view(view: &View, encoded_shape: u8, uav: bool) -> Option<View> {
+    if (encoded_shape & 0x7F) != 7 {
+        return None;
+    }
+    const SRV_TEX2D: u32 = 4;
+    const SRV_TEX2D_ARRAY: u32 = 5;
+    const UAV_TEX2D: u32 = 4;
+    const UAV_TEX2D_ARRAY: u32 = 5;
+    let adapt_srv_words = |words: &[u32; 10]| -> [u32; 10] {
+        let mut out = *words;
+        out[1] = SRV_TEX2D_ARRAY;
+        // `D3D12_TEX2D_SRV` `[MostDetailedMip, MipLevels, PlaneSlice, MinLOD]` at `4..8`
+        // -> `D3D12_TEX2D_ARRAY_SRV` `[MostDetailedMip, MipLevels, FirstArraySlice, ArraySize, PlaneSlice, MinLOD]` at `4..10`.
+        out[6] = 0;
+        out[7] = 1;
+        out[8] = words[6];
+        out[9] = words[7];
+        out
+    };
+    let adapt_uav_words = |words: &[u32; 10]| -> [u32; 10] {
+        let mut out = *words;
+        out[1] = UAV_TEX2D_ARRAY;
+        // `D3D12_TEX2D_UAV` `[MipSlice, PlaneSlice]` at `2..4`
+        // -> `D3D12_TEX2D_ARRAY_UAV` `[MipSlice, FirstArraySlice, ArraySize, PlaneSlice]` at `2..6`.
+        out[3] = 0;
+        out[4] = 1;
+        out[5] = words[3];
+        out
+    };
+    match view {
+        View::Shader(res, Some(words)) if !uav && *res != 0 && words[1] == SRV_TEX2D => {
+            Some(View::Shader(*res, Some(adapt_srv_words(words))))
+        }
+        View::Shader(res, None) if !uav && *res != 0 && default_texture_shape(*res) == Some(2) => {
+            let words = [
+                0,
+                SRV_TEX2D_ARRAY,
+                D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                0,
+                0,
+                u32::MAX,
+                0,
+                1,
+                0,
+                0,
+            ];
+            Some(View::Shader(*res, Some(words)))
+        }
+        View::Unordered(res, counter, Some(words))
+            if uav && *res != 0 && words[1] == UAV_TEX2D =>
+        {
+            Some(View::Unordered(*res, *counter, Some(adapt_uav_words(words))))
+        }
+        View::Unordered(res, counter, None)
+            if uav && *res != 0 && default_texture_shape(*res) == Some(2) =>
+        {
+            let words = [0, UAV_TEX2D_ARRAY, 0, 0, 1, 0, 0, 0, 0, 0];
+            Some(View::Unordered(*res, *counter, Some(words)))
+        }
+        View::Placed(unordered, resource, desc) if *unordered == uav && resource[0] != 1 => {
+            let expected_dim = if uav { UAV_TEX2D } else { SRV_TEX2D };
+            if desc[1] != expected_dim {
+                return None;
+            }
+            let head: [u32; 10] = [
+                desc[0], desc[1], desc[2], desc[3], desc[4], desc[5], desc[6], desc[7], desc[8],
+                desc[9],
+            ];
+            let adapted = if uav {
+                adapt_uav_words(&head)
+            } else {
+                adapt_srv_words(&head)
+            };
+            let mut out = *desc;
+            out[..10].copy_from_slice(&adapted);
+            Some(View::Placed(*unordered, *resource, out))
+        }
+        _ => None,
+    }
+}
+
+impl HostHeap {
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
     /// from this thread's descriptor of it if the recording `recording` has

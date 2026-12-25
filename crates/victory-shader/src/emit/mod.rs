@@ -80,12 +80,15 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+mod abi;
 mod bitcode;
 #[cfg(test)]
 #[path = "../../tests/unit/emit/census_tests.rs"]
 mod census_tests;
 mod container;
 mod cost;
+mod interphigh;
+mod meshexact;
 #[cfg(all(test, windows))]
 #[path = "../../tests/unit/emit/crosslane_tests.rs"]
 mod crosslane_tests;
@@ -149,14 +152,29 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
-pub use sampler::StaticSampler;
-pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use interphigh::{
+    InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
+};
+pub use lower::{
+    host_nvidia, host_settings, lds_clamped, lds_clamped_mesh, promote_bindings_enabled,
+    root_budget_guard, sampled_marks_on, set_host_max_wave, set_host_nvidia, set_host_rdna,
+    with_pixel_mask, with_program, with_promote_cbvs_disabled,
+};
+pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use rect::rect_list_gs;
+pub use sampler::StaticSampler;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
-    constants_raw, heap_cbv_raw, mesh_single_emit, needs_null_raw_slot, program_key, raw_views,
-    set_raw_views, set_view_heap_limit, spine_handle_cache, tbuf_branchless, view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS,
+    PAIR_MISS_ENTRIES, PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE,
+    ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY,
+    SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES,
+    SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
+    USER_GROUP_BASE, USER_MEMORY_BASE, USER_PIXEL_MASK, USER_PROMOTED_SRV_SHIFTS,
+    USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_CONSTANT, VIEW_INTEGER,
+    VIEW_SIGNED, VIEW_STRIDE_BITS, constants_raw, early_depth_recover, heap_cbv_raw,
+    mesh_report_cell, mesh_report_slot, mesh_single_emit, needs_null_raw_slot, program_key,
+    raw_views, set_raw_views, set_view_heap_limit, spine_handle_cache, tbuf_branchless,
+    view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -656,6 +674,27 @@ pub fn translation_fingerprint() -> Vec<u8> {
         "VICTORY_SPINE_HANDLE_CACHE",
         "VICTORY_MESH_LINK",
         "VICTORY_QUAD_HELPER",
+        "VICTORY_EARLY_DEPTH_RECOVER",
+        "VICTORY_MESH_EXACT",
+        "VICTORY_INTERP_HIGH_HALF",
+        "VICTORY_PROMOTE_BINDINGS",
+        "VICTORY_UNIFIED_ABI_PLANNER",
+        "VICTORY_BUNDLE_TABLE_SRVS",
+        "VICTORY_PROMOTE_SAMPLERS",
+        "VICTORY_PROMOTE_TABLE_UAVS",
+        "VICTORY_PROMOTE_CBVS",
+        "VICTORY_PROMOTE_SRVS",
+        "VICTORY_PROMOTE_TABLE_SRVS",
+        "VICTORY_ROOT_BUDGET_GUARD",
+        "VICTORY_JOINED_TABLES",
+        "VICTORY_STAGE_WEIGHTS",
+        "VICTORY_BOUNDED_ROOT_BYTES",
+        "VICTORY_LIGHTING_GATES",
+        "VICTORY_WAVE_FAST_SKIP",
+        "VICTORY_LOOP_LIGHTING_GATES",
+        "VICTORY_PIXEL_WAVE_SKIP",
+        "VICTORY_SINK_REMAT",
+        "VICTORY_WAVE_UNIFORM_OPT",
     ];
     let mut out = Vec::new();
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
@@ -690,6 +729,34 @@ pub fn translation_fingerprint() -> Vec<u8> {
     if quad_helper_on() {
         out.extend_from_slice(b"VICTORY_QUAD_HELPER=1\0");
     }
+    out.push(u8::from(lower::host_nvidia()));
+    out.push(u8::from(shader::early_depth_recover()));
+    out.extend_from_slice(meshexact::mesh_exact_setting().0.name().as_bytes());
+    out.push(0);
+    out.extend_from_slice(interphigh::interp_high_half_setting().0.name().as_bytes());
+    out.push(0);
+    out.push(u8::from(lower::global_promote_bindings_enabled()));
+    out.push(u8::from(abi::unified()));
+    out.push(match abi::bundle_mode() {
+        abi::Bundle::Off => 0,
+        abi::Bundle::Overflow => 1,
+        abi::Bundle::All => 2,
+    });
+    out.push(u8::from(abi::promote_samplers()));
+    out.push(u8::from(abi::promote_table_uavs()));
+    out.push(u8::from(lower::root_budget_guard()));
+    out.push(u8::from(lower::joined_tables_enabled()));
+    out.push(u8::from(lower::stage_weights_enabled()));
+    out.extend_from_slice(&lower::bounded_root_bytes().to_le_bytes());
+    out.push(lower::cbv_promotion_mode_key());
+    out.push(lower::srv_promotion_mode_key());
+    out.push(lower::table_srv_promotion_mode_key());
+    out.push(u8::from(bitcode::opt::guarded::lighting_gates_enabled()));
+    out.push(u8::from(bitcode::opt::guarded::wave_fast_skip_enabled()));
+    out.push(u8::from(bitcode::opt::guarded::loop_lighting_gates_enabled()));
+    out.push(u8::from(bitcode::opt::guarded::pixel_wave_skip_enabled()));
+    out.push(bitcode::opt::sink_remat_setting());
+    out.push(u8::from(lower::env_switch_on("VICTORY_WAVE_UNIFORM_OPT")));
     out
 }
 
@@ -752,6 +819,80 @@ pub struct HostShader {
     /// descriptor table entry `(table_root_slot, table_dword)`. Always empty
     /// unless `VICTORY_HW_RT=1` ([`hw_rt`]).
     pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Static table-bound constant buffers promoted to native root CBVs
+    /// (`b<b_reg>` in [`ROOT_CBV_SPACE`]): `(b_reg, table_root_slot, table_entry_index)`.
+    pub promoted_cbvs: Vec<(u8, u8, u32)>,
+    /// Static read-only constant-offset table buffer SRVs promoted to native root
+    /// SRVs (`t<t_reg>` in [`ROOT_CBV_SPACE`]):
+    /// `(t_reg, table_root_slot, table_entry_index, max_bytes)`.
+    pub promoted_srvs: Vec<(u8, u8, u32, u32)>,
+    /// Static read-only table SRVs (dynamic-offset raw buffers and textures/typed buffers)
+    /// promoted to 1-DWORD native root descriptor tables (`t<t_reg>` in
+    /// [`PROMOTED_TABLE_SRV_SPACE`]):
+    /// `(t_reg, table_root_slot, table_entry_index, dxil_shape)` where `dxil_shape` is
+    /// `1,2,4,5,6,7,9,10,11` with bit `0x80` set for unsigned-integer typed views.
+    pub promoted_table_srvs: Vec<(u8, u8, u32, u8)>,
+    /// How many of [`Self::promoted_table_srvs`], counted from its end, share
+    /// one root descriptor table (a *bundle*, `VICTORY_BUNDLE_TABLE_SRVS`).
+    pub promoted_bundle: u8,
+    /// Sampler tables bound as root descriptor tables (`s<s_reg>..` in
+    /// [`PROMOTED_TABLE_SRV_SPACE`], `VICTORY_PROMOTE_SAMPLERS`):
+    /// `(first_s_reg, table_root_slot, first_entry, count)`.
+    pub promoted_samplers: Vec<(u8, u8, u32, u8)>,
+    /// Static table UAVs promoted to a 1-DWORD root descriptor table
+    /// (`u<u_reg>` in [`PROMOTED_TABLE_SRV_SPACE`], `VICTORY_PROMOTE_TABLE_UAVS`):
+    /// `(u_reg, table_root_slot, table_entry_index, dxil_shape)`.
+    pub promoted_table_uavs: Vec<(u8, u8, u32, u8)>,
+    /// Number of planned raw table SRVs (`t0..t(base-1)`) ahead of any promoted
+    /// raw table UAVs in `USER_PROMOTED_SRV_SHIFTS`.
+    pub raw_uav_shift_base: u8,
+    /// Reserved for ABI parity (always `false` on VIctory-4090 without `SLOT_TABLES`).
+    pub packed_shifts: bool,
+}
+
+/// The most DWORDs a D3D12 root signature holds.
+pub const ROOT_SIGNATURE_DWORDS: u32 = 64;
+
+/// The most root-signature DWORDs one stage's parameters may take while it
+/// carries promoted bindings (`VICTORY_ROOT_BUDGET_GUARD`).
+pub fn stage_root_cap(stage: HwStage) -> u32 {
+    match stage {
+        HwStage::Cs => ROOT_SIGNATURE_DWORDS,
+        HwStage::Ps => 36,
+        _ => 28,
+    }
+}
+
+/// The root-signature DWORDs of one stage's parameters as `victory-gpu`
+/// declares them (`pipeline/host.rs`).
+pub fn root_dwords_of(
+    user_dwords: u32,
+    root_cbvs: &[u8],
+    root_srvs: &[u8],
+    root_uavs: &[u8],
+    tables: u32,
+) -> u32 {
+    user_dwords
+        + 2 * (root_cbvs.len() + root_srvs.len() + root_uavs.len()) as u32
+        + tables
+}
+
+/// How many of `n` promoted table SRVs a bundle of `bundle` holds.
+pub fn bundle_len(n: usize, bundle: u8) -> usize {
+    let b = usize::from(bundle).min(n);
+    if b >= 2 { b } else { 0 }
+}
+
+/// The root descriptor tables the promoted bindings take, a DWORD each.
+pub fn promoted_tables_of(
+    table_srvs: usize,
+    bundle: u8,
+    samplers: usize,
+    table_uavs: usize,
+) -> u32 {
+    let bundled = bundle_len(table_srvs, bundle);
+    (table_srvs - bundled + usize::from(bundled != 0) + samplers + usize::from(table_uavs != 0))
+        as u32
 }
 
 impl HostShader {
@@ -765,6 +906,46 @@ impl HostShader {
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
+    }
+
+    /// The root-signature DWORDs this stage's parameters take ([`root_dwords_of`]).
+    pub fn root_dwords(&self) -> u32 {
+        root_dwords_of(
+            self.user_data_dwords(),
+            &self.root_cbvs,
+            &self.root_srvs,
+            &self.root_uavs,
+            promoted_tables_of(
+                self.promoted_table_srvs.len(),
+                self.promoted_bundle,
+                self.promoted_samplers.len(),
+                self.promoted_table_uavs.len(),
+            ),
+        )
+    }
+
+    /// The entries of [`Self::promoted_table_srvs`] that have a root
+    /// descriptor table each, and those of the bundle ([`Self::promoted_bundle`]).
+    pub fn table_srv_split(&self) -> (&[(u8, u8, u32, u8)], &[(u8, u8, u32, u8)]) {
+        let n = self.promoted_table_srvs.len();
+        let bundled = bundle_len(n, self.promoted_bundle);
+        self.promoted_table_srvs.split_at(n - bundled)
+    }
+
+    /// The bundle's range: its first register and its descriptor count.
+    pub fn bundle_range(&self) -> Option<(u8, u8)> {
+        let (_, bundled) = self.table_srv_split();
+        let (first, last) = (bundled.first()?.0, bundled.last()?.0);
+        Some((first, last.checked_sub(first)?.checked_add(1)?))
+    }
+
+    /// Whether any binding of the stage was promoted out of its tables.
+    pub fn has_promotions(&self) -> bool {
+        !(self.promoted_cbvs.is_empty()
+            && self.promoted_srvs.is_empty()
+            && self.promoted_table_srvs.is_empty()
+            && self.promoted_samplers.is_empty()
+            && self.promoted_table_uavs.is_empty())
     }
 }
 
@@ -2185,6 +2366,8 @@ fn emit_program_plain(
         }
         _ => EarlyDepth::NotAsked,
     };
+    let hash = u64::from_le_bytes(c.digest[0..8].try_into().unwrap());
+    interphigh::scan(hash, native.stage, p);
     let l = lower::lower(&lower::Parts {
         native,
         p,
@@ -2229,6 +2412,14 @@ fn emit_program_plain(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         tlas_srvs: l.tlas_srvs,
+        promoted_cbvs: l.promoted_cbvs,
+        promoted_srvs: l.promoted_srvs,
+        promoted_table_srvs: l.promoted_table_srvs,
+        promoted_bundle: l.promoted_bundle,
+        promoted_samplers: l.promoted_samplers,
+        promoted_table_uavs: l.promoted_table_uavs,
+        raw_uav_shift_base: l.raw_uav_shift_base,
+        packed_shifts: l.packed_shifts,
     };
     Ok((shader, wave_size))
 }

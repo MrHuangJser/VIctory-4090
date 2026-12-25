@@ -108,9 +108,12 @@ impl State {
             .flatten();
         let threads = [x, y, z];
         let groups = size.map_or(threads, |size| dispatch_groups(threads, size));
-        let ([x, y, z], clamped) = crate::list::clamp_direct_dispatch(groups);
+        let group_base_word = compute_word(p, victory_shader::emit::USER_GROUP_BASE);
+        let (chunks, clamped) =
+            promoted::plan_direct_dispatch_chunks(groups, group_base_word.is_some());
         if clamped {
-            crate::list::warn_clamped_dispatch(self.pipeline, groups, [x, y, z]);
+            let last = chunks.last().map_or([0; 3], |c| c.1);
+            crate::list::warn_clamped_dispatch(self.pipeline, groups, last);
         }
         if size.is_some() {
             if !crate::pipeline::is_builder(self.pipeline as This) {
@@ -121,11 +124,30 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
-        note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
+        let total_groups: u64 = chunks
+            .iter()
+            .map(|&(_, [cx, cy, cz])| u64::from(cx) * u64::from(cy) * u64::from(cz))
+            .sum();
+        note_defrag(p, Some(total_groups));
         #[cfg(feature = "diagnostics")]
-        let wbi_tok = list.wbi_begin(|| format!("dispatch {} ({x},{y},{z})", p.name));
-        // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        let wbi_tok = list.wbi_begin(|| {
+            format!("dispatch {} ({},{},{})", p.name, groups[0], groups[1], groups[2])
+        });
+        for &(base_x, [cx, cy, cz]) in &chunks {
+            if base_x > 0
+                && let Some((param, word)) = group_base_word
+            {
+                // SAFETY: an open list; the root signature has the `USER_GROUP_BASE` word.
+                unsafe { list.list.SetComputeRoot32BitConstant(param, base_x, word) };
+            }
+            // SAFETY: an open list with everything set.
+            unsafe { list.list.Dispatch(cx, cy, cz) };
+        }
+        if chunks.len() > 1 {
+            // Invalidate cached compute root constants so the next dispatch on this
+            // pipeline does not inherit a non-zero `USER_GROUP_BASE`.
+            self.invalidate_compute_root_consts();
+        }
         #[cfg(feature = "diagnostics")]
         list.wbi_end(wbi_tok);
         if crate::barstat::on() {
@@ -590,7 +612,7 @@ impl State {
             let _ = write!(text, " | {}:", stage.shader.hash);
             for u in &t.host.user_data {
                 let v = match u.root {
-                    RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None),
+                    RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None, 0),
                     _ => self.user_value(compute, u.slot, u.root, u.dword),
                 };
                 let _ = write!(text, " u{}={v:#x}", u.index);

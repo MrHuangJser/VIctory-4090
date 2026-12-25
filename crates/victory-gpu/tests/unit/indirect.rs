@@ -3115,3 +3115,59 @@ fn batch_costs() {
         println!("{EXECUTIONS} indirect dispatches, {what}: {best:.2} ms");
     }
 }
+
+#[test]
+fn wide_indirect_dispatch_splits_into_six_contiguous_non_overlapping_segments() {
+    use victory_shader::RootType;
+    use victory_shader::emit::{USER_GROUP_BASE, UserData};
+
+    // Locates `USER_GROUP_BASE` via `RootType::Other(USER_GROUP_BASE)`.
+    let ud = [
+        UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 },
+        UserData { index: 7, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 },
+    ];
+    assert_eq!(user_group_base_dword(&ud), Some(7));
+    assert_eq!(user_group_base_dword(&ud[..1]), None);
+
+    // 2K tile-class dispatch: 115,200 groups -> 65,535 + 49,665 + 4 empty tail segments.
+    let segs_2k = split_dispatch_x(115_200, 1, 1);
+    assert_eq!(segs_2k[0], (0, 65_535, 1, 1));
+    assert_eq!(segs_2k[1], (65_535, 49_665, 1, 1));
+    for (k, &(base, sx, sy, sz)) in segs_2k.iter().enumerate().skip(2) {
+        assert_eq!((base, sx, sy, sz), (k as u32 * 65_535, 0, 0, 0));
+    }
+
+    // 4K tile-class dispatch: 259,200 groups -> 3 full + 1 partial (62,595) + 2 empty.
+    let segs_4k = split_dispatch_x(259_200, 2, 3);
+    let mut covered = 0u32;
+    for (k, &(base, sx, sy, sz)) in segs_4k.iter().enumerate() {
+        assert_eq!(base, k as u32 * MAX_DISPATCH_X);
+        assert!(sx <= MAX_DISPATCH_X);
+        if sx > 0 {
+            assert_eq!(base, covered, "segments must be contiguous without gaps or overlap");
+            assert_eq!((sy, sz), (2, 3));
+            covered += sx;
+        } else {
+            assert_eq!((sy, sz), (0, 0));
+        }
+    }
+    assert_eq!(covered, 259_200);
+
+    // Zero Y or Z produces all-empty segments.
+    for &(_, sx, sy, sz) in &split_dispatch_x(100_000, 0, 1) {
+        assert_eq!((sx, sy, sz), (0, 0, 0));
+    }
+
+    // `batch::Table::place` reserves 3 consecutive 32B slots (96B) for `SPLIT_DISPATCH_KIND`.
+    let mut backing = vec![0u8; batch::TABLE as usize];
+    let mut ids = [0u64; batch::SOURCES];
+    ids[0] = 42;
+    // SAFETY: `backing` is `batch::TABLE` bytes and stays alive for `table`.
+    let mut table = unsafe { batch::Table::new(backing.as_mut_ptr(), 0, ids) };
+    let a = table.place(42, 0, SPLIT_DISPATCH_KIND).unwrap();
+    let b = table.place(42, 12, 2).unwrap();
+    assert_eq!(a, 0);
+    assert_eq!(b, u64::from(3 * batch::SLOT));
+    // Re-requesting the same split job deduplicates and returns the same 96B offset.
+    assert_eq!(table.place(42, 0, SPLIT_DISPATCH_KIND), Some(0));
+}

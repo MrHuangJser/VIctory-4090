@@ -143,6 +143,14 @@ fn lowered_counted(
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         tlas_srvs: lowered.tlas_srvs,
+        promoted_cbvs: lowered.promoted_cbvs,
+        promoted_srvs: lowered.promoted_srvs,
+        promoted_table_srvs: lowered.promoted_table_srvs,
+        promoted_bundle: lowered.promoted_bundle,
+        promoted_samplers: lowered.promoted_samplers,
+        promoted_table_uavs: lowered.promoted_table_uavs,
+        raw_uav_shift_base: lowered.raw_uav_shift_base,
+        packed_shifts: lowered.packed_shifts,
     })
 }
 
@@ -405,6 +413,14 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     assert_eq!(lowered.wave_size, Some(64));
     let shader = HostShader {
         tlas_srvs: lowered.tlas_srvs,
+        promoted_cbvs: lowered.promoted_cbvs,
+        promoted_srvs: lowered.promoted_srvs,
+        promoted_table_srvs: lowered.promoted_table_srvs,
+        promoted_bundle: lowered.promoted_bundle,
+        promoted_samplers: lowered.promoted_samplers,
+        promoted_table_uavs: lowered.promoted_table_uavs,
+        raw_uav_shift_base: lowered.raw_uav_shift_base,
+        packed_shifts: lowered.packed_shifts,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -950,6 +966,14 @@ fn lowered_with_wave(
     let lowered = lowered.expect("lower");
     let shader = HostShader {
         tlas_srvs: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -1644,6 +1668,14 @@ fn run_wave32_lds_on_hardware(
     }
     let shader = HostShader {
         tlas_srvs: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
         stage: HwStage::Cs,
         dxil: low.dxil,
         user_data: low.user_data,
@@ -2542,6 +2574,14 @@ fn threads_past_a_dispatch_x_count_do_nothing() {
         );
         let shader = HostShader {
             tlas_srvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
             stage: HwStage::Cs,
             dxil: lowered.dxil,
             user_data: lowered.user_data,

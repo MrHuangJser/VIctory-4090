@@ -28,6 +28,14 @@ fn shader() -> HostShader {
             shift: 5,
         }],
         tlas_srvs: vec![(232, 1, 16)],
+        promoted_cbvs: vec![(200, 1, 2)],
+        promoted_srvs: vec![(200, 1, 3, 4096)],
+        promoted_table_srvs: vec![(0, 1, 4, 2)],
+        promoted_bundle: 0,
+        promoted_samplers: vec![(0, 2, 1, 4)],
+        promoted_table_uavs: vec![(0, 1, 5, 11)],
+        raw_uav_shift_base: 1,
+        packed_shifts: false,
     }
 }
 
@@ -193,14 +201,15 @@ fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
 
 #[test]
 fn encoded_size_matches_large_and_empty_records() {
+    let key = [0x3cu8; 32];
     let mut large = shader();
     large.dxil = vec![0x5a; 1 << 20];
     large.user_data = (0..513).map(|_| shader().user_data.remove(0)).collect();
     large.samplers = vec![[1, 2, 3, 4]; 257];
     large.root_indexed_views = (0..513).map(|_| shader().root_indexed_views.remove(0)).collect();
-    let encoded = encode(&large);
+    let encoded = encode(&large, &key);
     assert_eq!(encoded.len(), encoded_len(&large));
-    assert_eq!(decode(&encoded), Some(large));
+    assert_eq!(decode(&encoded, &key), Some(large));
 
     let mut empty = shader();
     empty.dxil.clear();
@@ -212,15 +221,26 @@ fn encoded_size_matches_large_and_empty_records() {
     empty.root_uavs.clear();
     empty.root_indexed_views.clear();
     empty.tlas_srvs.clear();
-    assert_eq!(encoded_len(&empty), 44);
-    assert_eq!(decode(&encode(&empty)), Some(empty));
+    empty.promoted_cbvs.clear();
+    empty.promoted_srvs.clear();
+    empty.promoted_table_srvs.clear();
+    empty.promoted_bundle = 0;
+    empty.promoted_samplers.clear();
+    empty.promoted_table_uavs.clear();
+    empty.raw_uav_shift_base = 0;
+    empty.packed_shifts = false;
+    assert_eq!(encoded_len(&empty), HEADER_LEN + 40 + 32);
+    let empty_encoded = encode(&empty, &key);
+    assert_eq!(empty_encoded.len(), encoded_len(&empty));
+    assert_eq!(decode(&empty_encoded, &key), Some(empty));
 }
 
 #[test]
 fn impossible_record_counts_and_all_truncated_prefixes_are_rejected() {
+    let key = [0x55u8; 32];
     let s = shader();
-    let bytes = encode(&s);
-    let user = 12 + s.dxil.len();
+    let bytes = encode(&s, &key);
+    let user = HEADER_LEN + 8 + s.dxil.len();
     let samplers = user + 4 + 16 * s.user_data.len();
     let static_samplers = samplers + 4 + 16 * s.samplers.len();
     let indexed = static_samplers + 4 + 40 * s.static_samplers.len()
@@ -228,21 +248,37 @@ fn impossible_record_counts_and_all_truncated_prefixes_are_rejected() {
     for offset in [user, samplers, static_samplers, indexed] {
         let mut corrupt = bytes.clone();
         corrupt[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(decode(&corrupt), None, "count at {offset}");
+        // Re-sign the corrupt body so we exercise count-bound rejection directly too.
+        let mac = entry_mac(&key, &corrupt[HEADER_LEN..]);
+        corrupt[4..HEADER_LEN].copy_from_slice(&mac);
+        assert_eq!(decode(&corrupt, &key), None, "count at {offset}");
     }
     for end in 0..bytes.len() {
-        assert_eq!(decode(&bytes[..end]), None, "truncation at {end}");
+        assert_eq!(decode(&bytes[..end], &key), None, "truncation at {end}");
     }
-    assert_eq!(decode(&bytes), Some(s));
+    assert_eq!(decode(&bytes, &key), Some(s));
 }
 
 #[test]
-fn entries_round_trip_and_reject_damage() {
-    let bytes = encode(&shader());
-    assert_eq!(decode(&bytes), Some(shader()));
-    assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
-    assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
-    assert_eq!(decode(b"VSH0"), None);
+fn entries_round_trip_and_reject_damage_and_wrong_key() {
+    let key = [0x11u8; 32];
+    let other_key = [0x22u8; 32];
+    let bytes = encode(&shader(), &key);
+    assert_eq!(decode(&bytes, &key), Some(shader()));
+    assert_eq!(decode(&bytes, &other_key), None, "VSH5 must bind entry to key");
+    let mut flipped = bytes.clone();
+    flipped[HEADER_LEN] ^= 1;
+    assert_eq!(decode(&flipped, &key), None, "body tamper must fail MAC");
+    assert_eq!(decode(&bytes[..bytes.len() - 1], &key), None);
+    assert_eq!(decode(&[bytes.as_slice(), &[0]].concat(), &key), None);
+    assert_eq!(decode(b"VSH1", &key), None);
+    assert_eq!(decode(b"VSH0", &key), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("entry.bin");
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(read_cached_shader(&path, &key), Some(shader().dxil));
+    assert_eq!(read_cached_shader(&path, &other_key), None);
 }
 
 /// Toggling `VICTORY_BVH_NO_HIT` or `VICTORY_BVH_BUILDER` separates the

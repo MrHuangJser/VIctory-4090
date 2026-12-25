@@ -743,6 +743,14 @@ fn stub_pipeline_is_created() {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         tlas_srvs: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
     };
     let file = |var: &str, stage| {
         std::env::var(var).ok().map(|p| super::HostShader {
@@ -756,6 +764,14 @@ fn stub_pipeline_is_created() {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             tlas_srvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
         })
     };
     let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -1493,6 +1509,14 @@ fn scalar_buffer_loads_read_the_same_dwords_one_call_or_four() {
     };
     let cs = super::HostShader {
         tlas_srvs: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
         stage: super::HwStage::Cs,
         dxil,
         user_data: l.user_data,
@@ -1635,6 +1659,14 @@ fn div_fixup_corner_program_executes_on_gpu() {
     let host = super::host::Host::new(false).expect("D3D12 adapter required for this test");
     let cs = super::HostShader {
         tlas_srvs: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
         stage: super::HwStage::Cs,
         dxil,
         user_data: l.user_data,
@@ -1784,6 +1816,14 @@ fn table_constant_buffers_read_as_raw_bytes_through_their_twins() {
         };
         let cs = super::HostShader {
             tlas_srvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -1944,6 +1984,14 @@ fn root_constant_buffers_become_root_srvs_when_constants_raw_is_on() {
         };
         let cs = super::HostShader {
             tlas_srvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -2095,6 +2143,14 @@ fn valu_div_f32_sequence_executes_on_gpu() {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             tlas_srvs: l.tlas_srvs,
+            promoted_cbvs: l.promoted_cbvs,
+            promoted_srvs: l.promoted_srvs,
+            promoted_table_srvs: l.promoted_table_srvs,
+            promoted_bundle: l.promoted_bundle,
+            promoted_samplers: l.promoted_samplers,
+            promoted_table_uavs: l.promoted_table_uavs,
+            raw_uav_shift_base: l.raw_uav_shift_base,
+            packed_shifts: l.packed_shifts,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let inputs: Vec<u32> = [
@@ -3769,4 +3825,380 @@ fn post_opt_census_counting_does_not_alter_dxil_or_fingerprint() {
     });
     assert_eq!(dxil_off, dxil_on, "census counting must emit bit-identical DXIL");
     assert_eq!(fp_off, fp_on, "census counting must not change translation_fingerprint");
+}
+
+#[test]
+fn user_group_base_is_requested_for_1d_compute_and_omitted_for_2d() {
+    use crate::native::RootParam;
+    use crate::{ResourceType, RootType, UsedResource};
+
+    assert_eq!(super::USER_GROUP_BASE, 0x109);
+    assert_ne!(super::USER_GROUP_BASE, super::USER_ROOT_ADDRESS);
+
+    let run = |rsrc2: u32, words: &[u32]| {
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let bytes = crate::dxbc::build(&[]);
+        let c = Container::parse(&bytes).unwrap();
+        emit(&c, &native, &p, &st, &io, &res).unwrap()
+    };
+
+    // 1D compute (user_sgprs=1, TGID_X_EN=1 -> s0=table, s1=GroupId(0)):
+    let words_1d = [
+        0xBE84_0300u32, // s_mov_b32 s4, s0
+        0xBE85_0380,    // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000,    // s_load_dwordx4 s[8:11], s[4:5], 0
+        0x7E02_0201,    // v_mov_b32 v1, s1 (GroupId(0))
+        0x7E06_0280,    // v_mov_b32 v3, 0
+        0xE070_1000,
+        0x8002_0103,    // buffer_store_dword v1, v3, s[8:11], 0 offen
+        0xBF81_0000,    // s_endpgm
+    ];
+    let cs_1d = run((1 << 1) | (1 << 7), &words_1d);
+    assert!(
+        cs_1d.user_data.iter().any(|u| u.root == RootType::Other(super::USER_GROUP_BASE)),
+        "1D compute reading GroupId(0) must request USER_GROUP_BASE: {:?}",
+        cs_1d.user_data
+    );
+
+    // 2D compute (user_sgprs=1, TGID_X_EN=1, TGID_Y_EN=1 -> s1=GroupId(0), s2=GroupId(1)):
+    let words_2d = [
+        0xBE84_0300u32, // s_mov_b32 s4, s0
+        0xBE85_0380,    // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000,    // s_load_dwordx4 s[8:11], s[4:5], 0
+        0x8806_0201,    // s_or_b32 s6, s1, s2 (reads GroupId(0) & GroupId(1))
+        0x7E02_0206,    // v_mov_b32 v1, s6
+        0x7E06_0280,    // v_mov_b32 v3, 0
+        0xE070_1000,
+        0x8002_0103,    // buffer_store_dword v1, v3, s[8:11], 0 offen
+        0xBF81_0000,    // s_endpgm
+    ];
+    let cs_2d = run((1 << 1) | (1 << 7) | (1 << 8), &words_2d);
+    assert!(
+        !cs_2d.user_data.iter().any(|u| u.root == RootType::Other(super::USER_GROUP_BASE)),
+        "2D compute reading GroupId(1) must not request USER_GROUP_BASE: {:?}",
+        cs_2d.user_data
+    );
+}
+
+#[test]
+fn user_zero_is_emitted_on_nvidia_graphics_stages_only() {
+    use crate::native::RootParam;
+    use crate::RootType;
+
+    assert!(lower::user_zero_for(true, HwStage::Ps));
+    assert!(lower::user_zero_for(true, HwStage::Vs));
+    assert!(lower::user_zero_for(true, HwStage::Ms));
+    assert!(!lower::user_zero_for(true, HwStage::Cs));
+    assert!(!lower::user_zero_for(false, HwStage::Ps));
+
+    let words = [
+        0x7E00_0200u32, // v_mov_b32 v0, s0 (reads user data dword 0)
+        0xF800_180F,
+        0x0000_0000,    // exp mrt0, v0, v0, v0, v0 done vm
+        0xBF81_0000,    // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 1,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let target = SigElement {
+        name: "SV_Target".into(),
+        index: 0,
+        kind: 16,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 15,
+        half: false,
+    };
+    let osg1 = container::signature(&[target], false);
+    let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+    let c = Container::parse(&bytes).unwrap();
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+
+    let with_zero = lower::with_user_zero(true, || emit(&c, &native, &p, &st, &io, &res).unwrap());
+    assert!(
+        with_zero.user_data.iter().any(|u| u.root == RootType::Other(super::USER_ZERO)),
+        "NVIDIA graphics shader must include USER_ZERO in user_data: {:?}",
+        with_zero.user_data
+    );
+    let without_zero = lower::with_user_zero(false, || emit(&c, &native, &p, &st, &io, &res).unwrap());
+    assert!(
+        !without_zero.user_data.iter().any(|u| u.root == RootType::Other(super::USER_ZERO)),
+        "non-NVIDIA shader must omit USER_ZERO: {:?}",
+        without_zero.user_data
+    );
+}
+
+#[test]
+fn early_depth_recover_recovers_pure_late_ps_and_skips_depth_export() {
+    let lower_ps = |outputs_sig: Vec<SigElement>, recover_on: bool| {
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0xF800_180F,
+            0x0000_0000,    // exp mrt0, v0, v0, v0, v0 done vm
+            0xBF81_0000,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 1,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let osg1 = container::signature(&outputs_sig, false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let outputs = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+        super::shader::with_early_depth_recover(recover_on, || {
+            lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs,
+                prims: vec![],
+                mesh_stride: 0,
+            })
+            .unwrap()
+        })
+    };
+
+    let target = SigElement {
+        name: "SV_Target".into(),
+        index: 0,
+        kind: 16,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 15,
+        half: false,
+    };
+    let depth = SigElement {
+        name: "SV_Depth".into(),
+        index: 0,
+        kind: 17,
+        comp: 9,
+        interp: 0,
+        row: None,
+        col: 0,
+        cols: 1,
+        usage: 1,
+        half: false,
+    };
+
+    assert!(
+        lower_ps(vec![target.clone()], true).early_depth,
+        "pure PS with db_shader_control=0 must recover EARLY_DEPTH_STENCIL"
+    );
+    assert!(
+        !lower_ps(vec![target.clone()], false).early_depth,
+        "with recovery off, late-depth PS stays late"
+    );
+    assert!(
+        !lower_ps(vec![target, depth], true).early_depth,
+        "PS exporting SV_Depth must never recover EARLY_DEPTH_STENCIL"
+    );
+}
+
+#[test]
+fn promote_bindings_promotes_static_table_cbv_and_tracks_root_budget() {
+    use crate::native::RootParam;
+    use crate::{ResourceType, RootType, UsedResource};
+
+    // Pure bundle / table budget helpers on HostShader.
+    assert_eq!(super::bundle_len(6, 0), 0);
+    assert_eq!(super::bundle_len(6, 1), 0);
+    assert_eq!(super::bundle_len(6, 4), 4);
+    assert_eq!(super::promoted_tables_of(6, 4, 1, 2), 2 + 1 + 1 + 1);
+
+    let words = [
+        0xBE81_0380u32, // s_mov_b32 s1, 0
+        0xF408_0100,
+        0xFA00_0000,    // s_load_dwordx4 s[4:7], s[0:1], 0 (table entry 0: CBV)
+        0xF408_0200,
+        0xFA00_0010,    // s_load_dwordx4 s[8:11], s[0:1], 16 (table entry 1: UAV)
+        0xF420_0302,
+        0xFA00_0000,    // s_buffer_load_dword s12, s[4:7], 0
+        0x7E02_020C,    // v_mov_b32 v1, s12
+        0x7E06_0280,    // v_mov_b32 v3, 0
+        0xE070_1000,
+        0x8002_0103,    // buffer_store_dword v1, v3, s[8:11], 0 offen
+        0xBF81_0000,    // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 4,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2,
+            threads: [32, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let bytes = crate::dxbc::build(&[]);
+    let c = Container::parse(&bytes).unwrap();
+
+    let promoted = lower::with_promote_bindings(true, || {
+        emit(&c, &native, &p, &st, &io, &res).unwrap()
+    });
+    assert!(
+        !promoted.promoted_cbvs.is_empty(),
+        "static table CBV must be promoted when VICTORY_PROMOTE_BINDINGS=1"
+    );
+    assert!(promoted.has_promotions());
+    assert!(promoted.root_dwords() <= super::stage_root_cap(HwStage::Cs));
+
+    let disabled = super::with_promote_cbvs_disabled(|| {
+        emit(&c, &native, &p, &st, &io, &res).unwrap()
+    });
+    assert!(disabled.promoted_cbvs.is_empty());
+    assert!(!disabled.has_promotions());
+
+    // An unreachable block containing a conflicting non-CBV store on the same
+    // table entry (slot 0, entry 0) must be ignored by ABI planning rather than
+    // banning the live CBV promotion.
+    let cbv_src = res
+        .descriptors
+        .iter()
+        .find(|d| {
+            d.role == resource::Role::Resource
+                && p.blocks[d.site.0].insts[d.site.1].name() == "s_buffer_load_dword"
+        })
+        .expect("live CBV descriptor")
+        .source
+        .clone();
+    let store_inst = p.blocks[0]
+        .insts
+        .iter()
+        .find(|inst| inst.name() == "buffer_store_dword")
+        .expect("live buffer_store_dword")
+        .clone();
+    let mut p_unreach = p;
+    let dead_block = p_unreach.blocks.len();
+    p_unreach.blocks.push(ir::Block {
+        offset: 0x100,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts: vec![store_inst],
+        exit: ir::Exit::End,
+    });
+    let st_unreach = structure::structure(&p_unreach).unwrap();
+    let mut res_unreach = res;
+    res_unreach.descriptors.push(resource::Descriptor {
+        site: (dead_block, 0),
+        role: resource::Role::Resource,
+        source: cbv_src,
+    });
+    let promoted_unreach = lower::with_promote_bindings(true, || {
+        emit(&c, &native, &p_unreach, &st_unreach, &io, &res_unreach).unwrap()
+    });
+    assert_eq!(
+        promoted_unreach.promoted_cbvs, promoted.promoted_cbvs,
+        "unreachable block must not ban live static CBV promotion"
+    );
 }

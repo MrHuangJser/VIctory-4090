@@ -160,6 +160,22 @@ uint clamp_job_loaded(uint4 job, out uint out_kind, out uint out_words, out uint
         record[0] = g.x;
         record[1] = g.y;
         record[2] = g.z;
+    } else if (kind == 11u) {
+        uint3 g = uint3(record[0], record[1], record[2]);
+        g = min(g, uint3(6u * 65535u, 65535u, 65535u));
+        if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+            g = uint3(0, 0, 0);
+        }
+        cost = g.x * g.y * g.z * 64u;
+        out_asked = 0u;
+        for (uint seg = 0u; seg < 6u; seg++) {
+            uint base = seg * 65535u;
+            uint sx = (g.x > base) ? min(g.x - base, 65535u) : 0u;
+            uint sy = (sx > 0u) ? g.y : 0u;
+            uint sz = (sx > 0u) ? g.z : 0u;
+            dst_args.Store4(job.z + seg * 16u, uint4(base, sx, sy, sz));
+        }
+        return cost * (job.x >> 16);
     } else {
         // The console supplies only X for mesh dispatches.
         if (record[0] > 65535u) {
@@ -324,9 +340,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
 #endif
         if (gi < count && my_fit == 0u) {
-            uint zero_words = min(words, kind > 1u ? 3u : 2u);
-            for (uint s = 0u; s < zero_words; s++) {
-                dst_args.Store(job_z + s * 4u, 0u);
+            if (kind == 11u) {
+                for (uint seg = 0u; seg < 6u; seg++) {
+                    dst_args.Store4(job_z + seg * 16u, uint4(seg * 65535u, 0u, 0u, 0u));
+                }
+            } else {
+                uint zero_words = min(words, kind > 1u ? 3u : 2u);
+                for (uint s = 0u; s < zero_words; s++) {
+                    dst_args.Store(job_z + s * 4u, 0u);
+                }
             }
         }
         return;
@@ -351,7 +373,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         local_sum = add_sat_budget(local_sum, cost);
 #if STATS
         local_max = max(local_max, cost);
-        if (kind > 2u) {
+        if (kind == 10u) {
             local_mesh_max = max(local_mesh_max, asked);
             local_mesh_sum += min(asked, 1u << 24);
         }
@@ -495,9 +517,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint4 job = jobs.Load4(16u + slot * 16u);
             uint kind = (job.x >> 4) & 15u;
             uint words = min((job.x >> 8) & 15u, 5u);
-            uint zero_words = min(words, kind > 1u ? 3u : 2u);
-            for (uint s = 0u; s < zero_words; s++) {
-                dst_args.Store(job.z + s * 4u, 0u);
+            if (kind == 11u) {
+                for (uint seg = 0u; seg < 6u; seg++) {
+                    dst_args.Store4(job.z + seg * 16u, uint4(seg * 65535u, 0u, 0u, 0u));
+                }
+            } else {
+                uint zero_words = min(words, kind > 1u ? 3u : 2u);
+                for (uint s = 0u; s < zero_words; s++) {
+                    dst_args.Store(job.z + s * 4u, 0u);
+                }
             }
         }
     }
@@ -540,13 +568,20 @@ pub(crate) struct Table {
     base: u32,
     /// Number of jobs added so far (`<= JOBS`).
     count: u32,
+    /// Number of 32-byte output slots consumed in `dst_args` (`<= JOBS`;
+    /// normal jobs take 1 slot, [`super::SPLIT_DISPATCH_KIND`] takes 3 slots = 96 bytes).
+    dst_slots: u32,
     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
     /// 0: none).
     sources: [u64; SOURCES],
     /// Inline packed `(source, offset, kind)` keys for the first `INLINE_JOBS` jobs.
     inline_keys: [u64; INLINE_JOBS],
+    /// Output slot index in `dst_args` for the first `INLINE_JOBS` jobs.
+    inline_dst: [u32; INLINE_JOBS],
     /// Execution counts (`1..=TIMES`) for the first `INLINE_JOBS` jobs.
     inline_times: [u8; INLINE_JOBS],
+    /// Output slot index for jobs `INLINE_JOBS..count`.
+    extra_dst: Vec<u32>,
     /// Execution counts for jobs `INLINE_JOBS..count`.
     extra_times: Vec<u8>,
     /// Spilled lookup table when `count > INLINE_JOBS`.
@@ -576,6 +611,16 @@ impl Table {
         }
     }
 
+    #[inline]
+    fn dst_slot(&self, i: u32) -> u32 {
+        let idx = i as usize;
+        if idx < INLINE_JOBS {
+            self.inline_dst[idx]
+        } else {
+            self.extra_dst[idx - INLINE_JOBS]
+        }
+    }
+
     /// The place in the scratch buffer of the record of `kind` at `offset`
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no
@@ -587,7 +632,7 @@ impl Table {
         let key = pack_key(source, offset, kind);
         let table = self.at as *mut u32;
         let base = self.base;
-        let place = |i: u32| u64::from(base + i * SLOT);
+        let place_slot = |slot: u32| u64::from(base + slot * SLOT);
         let existing = match &self.overflow {
             None => (0..self.count as usize)
                 .rev()
@@ -602,16 +647,19 @@ impl Table {
                 let times = u32::from(*t);
                 // SAFETY: the job's own word of the table ([`Table::new`]).
                 unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, times)) };
-                return Some(place(i));
+                return Some(place_slot(self.dst_slot(i)));
             }
         }
         let i = self.count;
-        if i == JOBS {
+        let need_slots = if kind == super::SPLIT_DISPATCH_KIND { 3 } else { 1 };
+        let dst_slot = self.dst_slots;
+        if i == JOBS || dst_slot + need_slots > JOBS {
             return None;
         }
         let idx = i as usize;
         if idx < INLINE_JOBS {
             self.inline_keys[idx] = key;
+            self.inline_dst[idx] = dst_slot;
             self.inline_times[idx] = 1;
         } else {
             if self.overflow.is_none() {
@@ -621,22 +669,24 @@ impl Table {
                 }
                 self.overflow = Some(map);
             }
+            self.extra_dst.push(dst_slot);
             self.extra_times.push(1);
             if let Some(map) = &mut self.overflow {
                 map.insert(key, i);
             }
         }
         self.count = i + 1;
+        self.dst_slots = dst_slot + need_slots;
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
             let to = table.add(4 + 4 * idx);
             to.write_volatile(job(source, kind, 1));
             to.add(1).write_volatile(offset);
-            to.add(2).write_volatile(self.base + i * SLOT);
+            to.add(2).write_volatile(self.base + dst_slot * SLOT);
             to.add(3).write_volatile(0);
             table.write_volatile(i + 1);
         }
-        Some(place(i))
+        Some(place_slot(dst_slot))
     }
 }
 

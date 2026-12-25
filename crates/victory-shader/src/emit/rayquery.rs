@@ -334,9 +334,10 @@ impl Plan {
     }
 
     /// Whether an instruction at `(b, i)` is completely eliminated (either in
-    /// a non-callback skipped loop block, or in `dead_sites`, or a replaced
-    /// `attr_load`). Used by `Lower::new` so lifted software BVH loops don't
-    /// poison wave64/LDS/barrier detection.
+    /// a non-callback skipped loop block, outside an inline callback slice,
+    /// in `dead_sites`, or a replaced `attr_load`). Used by `Lower::new` and
+    /// `Lower::is_live_abi_site` so lifted software BVH loops don't poison
+    /// wave64/LDS/barrier detection or ABI binding promotion.
     pub(super) fn is_eliminated(&self, b: usize, i: usize) -> bool {
         if self.dead_sites.contains_key(&(b, i)) || self.attr_loads.contains_key(&(b, i)) {
             return true;
@@ -344,7 +345,33 @@ impl Plan {
         if self.by_header.contains_key(&b) {
             return true;
         }
-        self.skipped_blocks.contains(&b) && !self.callback_blocks.contains(&b)
+        if self.skipped_blocks.contains(&b) {
+            if !self.callback_blocks.contains(&b) {
+                return true;
+            }
+            let mut has_inline_for_b = false;
+            let mut in_any_inline = false;
+            for q in &self.query_list {
+                if let Some(cb) = &q.callback {
+                    match &cb.kind {
+                        CallbackKind::Blocks { blocks, .. } if blocks.contains(&b) => {
+                            return false;
+                        }
+                        CallbackKind::Inline { block, start, end } if *block == b => {
+                            has_inline_for_b = true;
+                            if (*start..*end).contains(&i) {
+                                in_any_inline = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if has_inline_for_b {
+                return !in_any_inline;
+            }
+        }
+        false
     }
 }
 

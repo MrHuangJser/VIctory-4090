@@ -9,7 +9,10 @@ use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, USER_VIEW_BIAS, UserData};
+use victory_shader::emit::{
+    PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE,
+    USER_PROMOTED_SRV_SHIFTS, USER_VIEW_BIAS, UserData,
+};
 use victory_shader::RootType;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -411,6 +414,66 @@ impl RootViewBinding {
     }
 }
 
+/// A static table CBV promoted to a native 2-DWORD root CBV (`b<b_reg>`, space 1).
+#[derive(Clone, Copy)]
+pub(crate) struct PromotedCbvBinding {
+    pub(crate) param: u32,
+    pub(crate) table_slot: u8,
+    pub(crate) entry_idx: u32,
+}
+
+/// A static constant-offset raw table buffer SRV promoted to a native 2-DWORD
+/// root SRV (`t<t_reg>`, space 1).
+#[derive(Clone, Copy)]
+pub(crate) struct PromotedSrvBinding {
+    pub(crate) param: u32,
+    pub(crate) t_reg: u8,
+    pub(crate) table_slot: u8,
+    pub(crate) entry_idx: u32,
+    pub(crate) max_bytes: u32,
+}
+
+/// A static table SRV (texture, typed buffer, or dynamic-offset raw buffer)
+/// promoted to its own 1-DWORD root descriptor table (`t<t_reg>`, space 2).
+#[derive(Clone, Copy)]
+pub(crate) struct PromotedTableSrvBinding {
+    pub(crate) param: u32,
+    pub(crate) t_reg: u8,
+    pub(crate) table_slot: u8,
+    pub(crate) entry_idx: u32,
+    pub(crate) encoded_shape: u8,
+}
+
+/// A contiguous bundle of promoted table SRVs sharing one 1-DWORD root
+/// descriptor table (`t<first_reg>..`, space 2).
+pub(crate) struct PromotedSrvBundleBinding {
+    pub(crate) param: u32,
+    pub(crate) first_reg: u8,
+    pub(crate) count: u8,
+    /// `(t_reg, table_slot, entry_idx, encoded_shape)`.
+    pub(crate) entries: Vec<(u8, u8, u32, u8)>,
+}
+
+/// A contiguous sampler range promoted to a 1-DWORD root descriptor table
+/// (`s<s_reg>..`, space 2).
+#[derive(Clone, Copy)]
+pub(crate) struct PromotedSamplerBinding {
+    pub(crate) param: u32,
+    pub(crate) table_slot: u8,
+    pub(crate) first_entry: u32,
+    pub(crate) count: u8,
+}
+
+/// All promoted table UAVs of a stage sharing one 1-DWORD root descriptor table
+/// (`u<first_reg>..`, space 2).
+pub(crate) struct PromotedUavTableBinding {
+    pub(crate) param: u32,
+    pub(crate) first_reg: u8,
+    pub(crate) count: u8,
+    /// `(u_reg, table_slot, entry_idx, encoded_shape)`.
+    pub(crate) entries: Vec<(u8, u8, u32, u8)>,
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -421,6 +484,23 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<RootViewBinding>,
+    /// Promoted static table CBVs (`b<128+>`, space 1).
+    pub(crate) promoted_cbvs: Vec<PromotedCbvBinding>,
+    /// Promoted static constant-offset raw table SRVs (`t<128+>`, space 1).
+    pub(crate) promoted_srvs: Vec<PromotedSrvBinding>,
+    /// Promoted individual 1-DWORD table SRVs (`t<n>`, space 2).
+    pub(crate) promoted_table_srvs: Vec<PromotedTableSrvBinding>,
+    /// Promoted bundled table SRVs sharing one 1-DWORD table (`t<first>..`, space 2).
+    pub(crate) promoted_srv_bundle: Option<PromotedSrvBundleBinding>,
+    /// Promoted sampler descriptor tables (`s<first>..`, space 2).
+    pub(crate) promoted_samplers: Vec<PromotedSamplerBinding>,
+    /// Promoted table UAVs sharing one 1-DWORD table (`u<first>..`, space 2).
+    pub(crate) promoted_table_uavs: Option<PromotedUavTableBinding>,
+    /// Number of raw table SRVs ahead of raw table UAVs in `USER_PROMOTED_SRV_SHIFTS`.
+    pub(crate) raw_uav_shift_base: u8,
+    /// True when this stage reads `USER_PROMOTED_SRV_SHIFTS` or carries any
+    /// promoted binding (0-cost fast skip for non-promoted stages).
+    pub(crate) has_promoted: bool,
     /// True when this stage reads `SLOT_STRIDES` or `SLOT_TABLE_STRIDES` so
     /// fresh dynamic descriptor table slots must populate `HostHeap::strides`.
     pub(crate) needs_table_strides: bool,
@@ -453,6 +533,18 @@ impl SendRoot {
 unsafe impl Send for SendRoot {}
 // SAFETY: as above.
 unsafe impl Sync for SendRoot {}
+
+/// Free-threaded wrapper for cached COM `ID3D12CommandSignature` on [`HostPipeline`].
+struct SendCommandSig(ID3D12CommandSignature);
+impl SendCommandSig {
+    fn get(&self) -> &ID3D12CommandSignature {
+        &self.0
+    }
+}
+// SAFETY: D3D12 command signatures are immutable and free-threaded.
+unsafe impl Send for SendCommandSig {}
+// SAFETY: as above.
+unsafe impl Sync for SendCommandSig {}
 
 /// Free-threaded wrapper for immutable `GraphicsState` captured by a lazy PSO
 /// reload closure (`inputs` semantic pointers reference its own owned `names`).
@@ -582,6 +674,9 @@ pub(crate) struct HostPipeline {
     /// Lazy reloader from the disk-mapped `ID3D12PipelineLibrary`.
     reload: Option<PsoReloader>,
     pub(crate) root: ID3D12RootSignature,
+    /// Lazily cached 16-byte stride 6-segment split-dispatch command signature
+    /// (`USER_GROUP_BASE`) for wide indirect compute dispatches (`P0-R3.2-2`).
+    split_dispatch_sig: OnceLock<Option<SendCommandSig>>,
     /// Bitmask of root descriptor parameters (< 64) carrying
     /// `DATA_STATIC_WHILE_SET_AT_EXECUTE` for non-TLAS data (root CBVs / static SRVs),
     /// invalidated selectively when `write_epoch` or `tex_write_epoch` advances.
@@ -672,6 +767,30 @@ impl HostPipeline {
     #[inline]
     pub(crate) fn pso_raw_hint(&self) -> usize {
         self.pso_raw.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Lazily creates and caches the 16-byte stride 6-segment split-dispatch
+    /// `ID3D12CommandSignature` bound to this pipeline's root signature at
+    /// `(root_param, base_dword)` (`USER_GROUP_BASE`).
+    pub(crate) fn split_dispatch_signature(
+        &self,
+        root_param: u32,
+        base_dword: u32,
+    ) -> Option<&ID3D12CommandSignature> {
+        self.split_dispatch_sig
+            .get_or_init(|| {
+                let host = host()?;
+                crate::indirect::split_dispatch_signature(
+                    &host.device,
+                    &self.root,
+                    root_param,
+                    base_dword,
+                )
+                .ok()
+                .map(SendCommandSig)
+            })
+            .as_ref()
+            .map(SendCommandSig::get)
     }
 
     /// Whether this pipeline is backed by the on-disk pipeline library and
@@ -878,6 +997,14 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                promoted_cbvs: Vec::new(),
+                promoted_srvs: Vec::new(),
+                promoted_table_srvs: Vec::new(),
+                promoted_srv_bundle: None,
+                promoted_samplers: Vec::new(),
+                promoted_table_uavs: None,
+                raw_uav_shift_base: t.raw_uav_shift_base,
+                has_promoted: false,
                 needs_table_strides: t.root_srvs.contains(&victory_shader::emit::SLOT_TABLE_STRIDES)
                     || t.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES),
             };
@@ -914,8 +1041,76 @@ impl HostPipeline {
                 ),
             ] {
                 for &slot in slots {
+                    let param_idx = params.len() as u32;
+                    // Promoted table CBVs (`b<128+>`) and constant-offset raw table
+                    // SRVs (`t<128..232>`) are native 2-DWORD root descriptors bound
+                    // by `draw/promoted.rs`, not title root views.
+                    if kind == D3D12_ROOT_PARAMETER_TYPE_CBV
+                        && let Some(&(_, table_slot, entry_idx)) =
+                            t.promoted_cbvs.iter().find(|&&(b_reg, _, _)| b_reg == slot)
+                    {
+                        stage.promoted_cbvs.push(PromotedCbvBinding {
+                            param: param_idx,
+                            table_slot,
+                            entry_idx,
+                        });
+                        let desc_flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+                        classify_root_desc_param(
+                            kind,
+                            slot,
+                            param_idx,
+                            desc_flags,
+                            &mut static_data_params,
+                            &mut rtas_params,
+                        );
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: kind,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                    ShaderRegister: u32::from(slot),
+                                    RegisterSpace: ROOT_CBV_SPACE,
+                                    Flags: desc_flags,
+                                },
+                            },
+                            ShaderVisibility: visibility,
+                        });
+                        continue;
+                    }
+                    if kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                        && let Some(&(t_reg, table_slot, entry_idx, max_bytes)) =
+                            t.promoted_srvs.iter().find(|&&(r, _, _, _)| r == slot)
+                    {
+                        stage.promoted_srvs.push(PromotedSrvBinding {
+                            param: param_idx,
+                            t_reg,
+                            table_slot,
+                            entry_idx,
+                            max_bytes,
+                        });
+                        let desc_flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+                        classify_root_desc_param(
+                            kind,
+                            slot,
+                            param_idx,
+                            desc_flags,
+                            &mut static_data_params,
+                            &mut rtas_params,
+                        );
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: kind,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                    ShaderRegister: u32::from(slot),
+                                    RegisterSpace: ROOT_CBV_SPACE,
+                                    Flags: desc_flags,
+                                },
+                            },
+                            ShaderVisibility: visibility,
+                        });
+                        continue;
+                    }
                     out.push(RootViewBinding::new(
-                        slot, params.len() as u32, kind, &t.user_data,
+                        slot, param_idx, kind, &t.user_data,
                     ));
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // Ours, not the title's, stay root descriptors: the
@@ -981,7 +1176,7 @@ impl HostPipeline {
                     classify_root_desc_param(
                         kind,
                         slot,
-                        params.len() as u32,
+                        param_idx,
                         desc_flags,
                         &mut static_data_params,
                         &mut rtas_params,
@@ -999,6 +1194,158 @@ impl HostPipeline {
                     });
                 }
             }
+            // Tier-3 promoted 1-DWORD root descriptor tables (`PROMOTED_TABLE_SRV_SPACE`),
+            // matching `victory_shader::emit::host::Host::root_signature_for` exactly.
+            let (own_tables, bundled) = t.table_srv_split();
+            for &(t_reg, table_slot, entry_idx, encoded_shape) in own_tables {
+                let base_shape = encoded_shape & 0x7F;
+                let range_flags = if base_shape == 10 || base_shape == 11 {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
+                } else {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                };
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                    NumDescriptors: 1,
+                    BaseShaderRegister: u32::from(t_reg),
+                    RegisterSpace: PROMOTED_TABLE_SRV_SPACE,
+                    Flags: range_flags,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                let param_idx = params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+                stage.promoted_table_srvs.push(PromotedTableSrvBinding {
+                    param: param_idx,
+                    t_reg,
+                    table_slot,
+                    entry_idx,
+                    encoded_shape,
+                });
+            }
+            if let Some((first_reg, count)) = t.bundle_range() {
+                let has_buf = bundled.iter().any(|e| matches!(e.3 & 0x7F, 10 | 11));
+                let range_flags = if has_buf {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
+                } else {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                };
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                    NumDescriptors: u32::from(count),
+                    BaseShaderRegister: u32::from(first_reg),
+                    RegisterSpace: PROMOTED_TABLE_SRV_SPACE,
+                    Flags: range_flags,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                let param_idx = params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+                stage.promoted_srv_bundle = Some(PromotedSrvBundleBinding {
+                    param: param_idx,
+                    first_reg,
+                    count,
+                    entries: bundled.to_vec(),
+                });
+            }
+            for &(s_reg, table_slot, first_entry, count) in &t.promoted_samplers {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+                    NumDescriptors: u32::from(count),
+                    BaseShaderRegister: u32::from(s_reg),
+                    RegisterSpace: PROMOTED_TABLE_SRV_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                let param_idx = params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+                stage.promoted_samplers.push(PromotedSamplerBinding {
+                    param: param_idx,
+                    table_slot,
+                    first_entry,
+                    count,
+                });
+            }
+            if !t.promoted_table_uavs.is_empty() {
+                let first_u = t.promoted_table_uavs.iter().map(|e| e.0).min().unwrap_or(0);
+                let last_u = t.promoted_table_uavs.iter().map(|e| e.0).max().unwrap_or(0);
+                let count = u32::from(last_u - first_u) + 1;
+                let has_buf = t
+                    .promoted_table_uavs
+                    .iter()
+                    .any(|e| matches!(e.3 & 0x3F, 10 | 11));
+                let range_flags = if has_buf {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
+                } else {
+                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                };
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                    NumDescriptors: count,
+                    BaseShaderRegister: u32::from(first_u),
+                    RegisterSpace: PROMOTED_TABLE_SRV_SPACE,
+                    Flags: range_flags,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                let param_idx = params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+                stage.promoted_table_uavs = Some(PromotedUavTableBinding {
+                    param: param_idx,
+                    first_reg: first_u,
+                    count: count as u8,
+                    entries: t.promoted_table_uavs.clone(),
+                });
+            }
+            stage.has_promoted = !stage.promoted_cbvs.is_empty()
+                || !stage.promoted_srvs.is_empty()
+                || !stage.promoted_table_srvs.is_empty()
+                || stage.promoted_srv_bundle.is_some()
+                || !stage.promoted_samplers.is_empty()
+                || stage.promoted_table_uavs.is_some()
+                || t.user_data
+                    .iter()
+                    .any(|u| u.root == RootType::Other(USER_PROMOTED_SRV_SHIFTS));
             super::samplers::know(&t.static_samplers);
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
@@ -1131,6 +1478,7 @@ impl HostPipeline {
                 library_name,
                 reload,
                 root,
+                split_dispatch_sig: OnceLock::new(),
                 static_data_params,
                 rtas_params,
                 unified_tables: None,
@@ -1305,6 +1653,7 @@ impl HostPipeline {
                 library_name,
                 reload,
                 root,
+                split_dispatch_sig: OnceLock::new(),
                 static_data_params,
                 rtas_params,
                 unified_tables,
@@ -1509,6 +1858,7 @@ impl HostPipeline {
             library_name,
             reload,
             root,
+            split_dispatch_sig: OnceLock::new(),
             static_data_params,
             rtas_params,
             unified_tables,

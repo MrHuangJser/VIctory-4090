@@ -47,7 +47,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 49] = [
+const KEYED: [&str; 70] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -97,6 +97,27 @@ const KEYED: [&str; 49] = [
     "VICTORY_MINMAX_NONZERO",
     "VICTORY_MED3_CLAMP",
     "VICTORY_MESH_EARLY_STORES",
+    "VICTORY_BOUNDED_ROOT_BYTES",
+    "VICTORY_BUNDLE_TABLE_SRVS",
+    "VICTORY_EARLY_DEPTH_RECOVER",
+    "VICTORY_INTERP_HIGH_HALF",
+    "VICTORY_JOINED_TABLES",
+    "VICTORY_LIGHTING_GATES",
+    "VICTORY_LOOP_LIGHTING_GATES",
+    "VICTORY_MESH_EXACT",
+    "VICTORY_PIXEL_WAVE_SKIP",
+    "VICTORY_PROMOTE_BINDINGS",
+    "VICTORY_PROMOTE_CBVS",
+    "VICTORY_PROMOTE_SAMPLERS",
+    "VICTORY_PROMOTE_SRVS",
+    "VICTORY_PROMOTE_TABLE_SRVS",
+    "VICTORY_PROMOTE_TABLE_UAVS",
+    "VICTORY_ROOT_BUDGET_GUARD",
+    "VICTORY_SINK_REMAT",
+    "VICTORY_STAGE_WEIGHTS",
+    "VICTORY_UNIFIED_ABI_PLANNER",
+    "VICTORY_WAVE_FAST_SKIP",
+    "VICTORY_WAVE_UNIFORM_OPT",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -337,47 +358,69 @@ pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<Host
 /// apart from its plain one.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
-    shader_variant_as(container, None, true)
+    shader_variant_ex(container, None, true, false)
 }
 
-/// Returns the on-disk cache path for `(container, masked)` when the shader
-/// cache is initialized, allowing `Shader::dxil_bytes()` to reload DXIL after
-/// `Shader::release_dxil()` without re-hashing `container`.
+/// Translates `container` with promoted table bindings disabled
+/// (`victory_shader::emit::with_promote_cbvs_disabled`), cached under its own
+/// salted key so guarded shaders (e.g. `sun_tile_lean_compute_guard` or
+/// `VICTORY_LEAN_SHADERS`) never collide with promoted translations.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn cached_path(container: &[u8], masked: bool) -> Option<std::path::PathBuf> {
+pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    shader_variant_ex(container, None, false, true)
+}
+
+/// Returns the on-disk cache path and VSH5 key-binding hash for
+/// `(container, masked, unpromoted)` when the shader cache is initialized,
+/// allowing `Shader::dxil_bytes()` to reload DXIL after
+/// `Shader::release_dxil()` with `blake3(key || body)` verification.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn cached_path_and_key(
+    container: &[u8],
+    masked: bool,
+    unpromoted: bool,
+) -> Option<(std::path::PathBuf, [u8; 32])> {
     let cache = CACHE.get()?;
-    let build_key = variant_key(build(), None, masked);
+    let build_key = variant_key_ex(build(), None, masked, unpromoted);
     let input = [&build_key[..], container].concat();
     let converter = Translate {
         translate: |_: &[u8]| Err(String::new()),
         produced: Mutex::new(None),
     };
     let key = CacheKey::new(&converter, &input);
-    Some(cache.path_for(&key))
+    let entry_key = *blake3::hash(&input).as_bytes();
+    Some((cache.path_for(&key), entry_key))
 }
 
-/// Reads and decodes a previously cached [`HostShader`] directly from its
-/// on-disk cache path (typically `<0.05 ms` from the OS file cache).
+/// Reads and verifies a previously cached VSH5 entry directly from its on-disk
+/// cache path using `key` (`blake3(key || body)`), returning the DXIL bytes on
+/// success (typically `<0.05 ms` from the OS file cache).
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn read_cached_shader(path: &std::path::Path) -> Option<HostShader> {
+pub(crate) fn read_cached_shader(path: &std::path::Path, key: &[u8; 32]) -> Option<Vec<u8>> {
     let bytes = std::fs::read(path).ok()?;
-    let shader = decode(&bytes)?;
+    let shader = decode(&bytes, key)?;
     HITS.fetch_add(1, Ordering::Relaxed);
-    Some(shader)
+    Some(shader.dxil)
 }
 
 fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostShader, String> {
-    shader_variant_as(container, link, false)
+    shader_variant_ex(container, link, false, false)
 }
 
 fn variant_masked(link: Option<&MeshLink<'_>>, masked: bool) -> bool {
     masked || matches!(link, Some(MeshLink::Pixel { masked: true }))
 }
 
-fn variant_key(
+#[cfg(test)]
+fn variant_key(base: [u8; 32], link: Option<&MeshLink<'_>>, masked: bool) -> [u8; 32] {
+    variant_key_ex(base, link, masked, false)
+}
+
+fn variant_key_ex(
     base: [u8; 32],
     link: Option<&MeshLink<'_>>,
     masked: bool,
+    unpromoted: bool,
 ) -> [u8; 32] {
     let masked = variant_masked(link, masked);
     let mut key = base;
@@ -403,10 +446,21 @@ fn variant_key(
         hasher.update(b"pixel-mask");
         key = *hasher.finalize().as_bytes();
     }
+    if unpromoted {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&key);
+        hasher.update(b"unpromoted");
+        key = *hasher.finalize().as_bytes();
+    }
     key
 }
 
-fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
+fn shader_variant_ex(
+    container: &[u8],
+    link: Option<MeshLink<'_>>,
+    masked: bool,
+    unpromoted: bool,
+) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use victory_shader::emit;
     // (The container's name as run logs give it, for the settings that name programs.)
@@ -418,8 +472,13 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
+        let run_masked = || if masked { emit::with_pixel_mask(run) } else { run() };
         emit::with_program(&hash[..16], || {
-            let out = if masked { emit::with_pixel_mask(run) } else { run() };
+            let out = if unpromoted {
+                emit::with_promote_cbvs_disabled(run_masked)
+            } else {
+                run_masked()
+            };
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)
             #[cfg(feature = "diagnostics")]
@@ -435,7 +494,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         })
         .map_err(|e| e.to_string())
     };
-    let key = variant_key(build(), link.as_ref(), masked);
+    let key = variant_key_ex(build(), link.as_ref(), masked, unpromoted);
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
@@ -463,7 +522,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        let encoded = encode(&shader);
+        let entry_key = *blake3::hash(input).as_bytes();
+        let encoded = encode(&shader, &entry_key);
         *self.produced.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
         Ok(encoded)
     }
@@ -476,13 +536,17 @@ fn cached(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     let input = [&build[..], container].concat();
+    let entry_key = *blake3::hash(&input).as_bytes();
     let mut converter = Translate {
         translate,
         produced: Mutex::new(None),
     };
     let key = CacheKey::new(&converter, &input);
     let path = cache.path_for(&key);
-    if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
+    if let Some(shader) = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| decode(&bytes, &entry_key))
+    {
         if !victory_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED) {
             tracing::debug!(
                 path = %path.display(),
@@ -508,7 +572,15 @@ fn cached(
     Err(format!("{:#}", published.expect_err("successful conversion retains its shader")))
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH5";
+const HEADER_LEN: usize = 36; // 4-byte MAGIC + 32-byte blake3(key || body)
+
+fn entry_mac(key: &[u8; 32], body: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(key);
+    h.update(body);
+    *h.finalize().as_bytes()
+}
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -544,9 +616,12 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// Exact VSH1 serialized size: ten fixed words, byte payloads and records.
+/// Exact VSH5 serialized size: header (MAGIC + 32-byte key-bound MAC), fixed
+/// words, byte payloads and records including all 8 promoted-binding fields.
 fn encoded_len(s: &HostShader) -> usize {
-    40 + s.dxil.len()
+    HEADER_LEN
+        + 40
+        + s.dxil.len()
         + 16 * s.user_data.len()
         + 16 * s.samplers.len()
         + 40 * s.static_samplers.len()
@@ -554,15 +629,23 @@ fn encoded_len(s: &HostShader) -> usize {
         + s.root_srvs.len()
         + s.root_uavs.len()
         + 20 * s.root_indexed_views.len()
-        + 4 + 12 * s.tlas_srvs.len()
+        + 12 * s.tlas_srvs.len()
+        + 32
+        + 12 * s.promoted_cbvs.len()
+        + 16 * s.promoted_srvs.len()
+        + 16 * s.promoted_table_srvs.len()
+        + 16 * s.promoted_samplers.len()
+        + 16 * s.promoted_table_uavs.len()
 }
 
-/// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
+/// Little-endian words and length-prefixed lists, bound to `key` via
+/// `blake3(key || body)`.
+fn encode(s: &HostShader, key: &[u8; 32]) -> Vec<u8> {
     // Allocate once; avoid growing and copying a potentially large DXIL
     // payload when its metadata is appended.
     let mut out = Vec::with_capacity(encoded_len(s));
     out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&[0u8; 32]);
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
@@ -615,19 +698,57 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
-    // Hardware-RT TLAS bindings (`VICTORY_HW_RT=1`; none without it). Every
-    // key changes with the translator's sources anyway, so no record of the
-    // form before this one is read under a key of this build.
+    // Hardware-RT TLAS bindings (`VICTORY_HW_RT=1`; none without it).
     word(&mut out, s.tlas_srvs.len() as u32);
     for &(tlas_slot, table_slot, dword) in &s.tlas_srvs {
         word(&mut out, u32::from(tlas_slot));
         word(&mut out, u32::from(table_slot));
         word(&mut out, dword);
     }
+    // Promoted static table bindings (`VICTORY_PROMOTE_BINDINGS=1`).
+    word(&mut out, s.promoted_cbvs.len() as u32);
+    for &(b_reg, table_slot, entry_index) in &s.promoted_cbvs {
+        word(&mut out, u32::from(b_reg));
+        word(&mut out, u32::from(table_slot));
+        word(&mut out, entry_index);
+    }
+    word(&mut out, s.promoted_srvs.len() as u32);
+    for &(t_reg, table_slot, entry_index, max_bytes) in &s.promoted_srvs {
+        word(&mut out, u32::from(t_reg));
+        word(&mut out, u32::from(table_slot));
+        word(&mut out, entry_index);
+        word(&mut out, max_bytes);
+    }
+    word(&mut out, s.promoted_table_srvs.len() as u32);
+    for &(t_reg, table_slot, entry_index, dxil_shape) in &s.promoted_table_srvs {
+        word(&mut out, u32::from(t_reg));
+        word(&mut out, u32::from(table_slot));
+        word(&mut out, entry_index);
+        word(&mut out, u32::from(dxil_shape));
+    }
+    word(&mut out, u32::from(s.promoted_bundle));
+    word(&mut out, s.promoted_samplers.len() as u32);
+    for &(first_s_reg, table_slot, first_entry, count) in &s.promoted_samplers {
+        word(&mut out, u32::from(first_s_reg));
+        word(&mut out, u32::from(table_slot));
+        word(&mut out, first_entry);
+        word(&mut out, u32::from(count));
+    }
+    word(&mut out, s.promoted_table_uavs.len() as u32);
+    for &(u_reg, table_slot, entry_index, dxil_shape) in &s.promoted_table_uavs {
+        word(&mut out, u32::from(u_reg));
+        word(&mut out, u32::from(table_slot));
+        word(&mut out, entry_index);
+        word(&mut out, u32::from(dxil_shape));
+    }
+    word(&mut out, u32::from(s.raw_uav_shift_base));
+    word(&mut out, u32::from(s.packed_shifts));
+    let mac = entry_mac(key, &out[HEADER_LEN..]);
+    out[4..HEADER_LEN].copy_from_slice(&mac);
     out
 }
 
-fn decode(bytes: &[u8]) -> Option<HostShader> {
+fn decode(bytes: &[u8], key: &[u8; 32]) -> Option<HostShader> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -649,10 +770,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             Some(self.take(n)?.to_vec())
         }
     }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
+    if bytes.len() < HEADER_LEN || &bytes[..4] != MAGIC {
         return None;
     }
+    let body = &bytes[HEADER_LEN..];
+    if bytes[4..HEADER_LEN] != entry_mac(key, body) {
+        return None;
+    }
+    let mut r = Reader(body);
     let stage = *STAGES.get(r.word()? as usize)?;
     let dxil = r.list()?;
     let n = r.count(16)?;
@@ -698,11 +823,63 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
-    let n = r.word()? as usize;
+    let n = r.count(12)?;
     let mut tlas_srvs = Vec::with_capacity(n.min(16));
     for _ in 0..n {
         tlas_srvs.push((u8::try_from(r.word()?).ok()?, u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.count(12)?;
+    let mut promoted_cbvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_cbvs.push((u8::try_from(r.word()?).ok()?, u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    let n = r.count(16)?;
+    let mut promoted_srvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            r.word()?,
+        ));
+    }
+    let n = r.count(16)?;
+    let mut promoted_table_srvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_table_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let promoted_bundle = u8::try_from(r.word()?).ok()?;
+    let n = r.count(16)?;
+    let mut promoted_samplers = Vec::with_capacity(n.min(32));
+    for _ in 0..n {
+        promoted_samplers.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let n = r.count(16)?;
+    let mut promoted_table_uavs = Vec::with_capacity(n.min(32));
+    for _ in 0..n {
+        promoted_table_uavs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let raw_uav_shift_base = u8::try_from(r.word()?).ok()?;
+    let packed_shifts = match r.word()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -714,6 +891,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         tlas_srvs,
+        promoted_cbvs,
+        promoted_srvs,
+        promoted_table_srvs,
+        promoted_bundle,
+        promoted_samplers,
+        promoted_table_uavs,
+        raw_uav_shift_base,
+        packed_shifts,
     })
 }
 

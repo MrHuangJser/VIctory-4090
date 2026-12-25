@@ -816,3 +816,89 @@ fn wave9_g2_opt_pre_screen() {
         "[DXIL-PRE-SCREEN] Wave9 G2a+G2b+G2c (0xbc strict IEEE): G2a wide-span(45>24)+nested-Add 4->1 LDG.E.128(mask=15), G2b b0->Extract->Add->createHandleFromHeap hoist (pre=1, lp=0), G2c strip_const_add OK"
     );
 }
+
+#[test]
+fn strict_fp_cone_protects_outputs_is_special_float_fcmp_ord_lds_and_non_finite() {
+    let mut m = Module::default();
+    let f32t = m.float();
+    let i32t = m.int(32);
+    let i8t = m.int(8);
+    let i1t = m.int(1);
+    let voidt = m.void();
+    let entry_ty = m.func_ty(voidt, vec![]);
+    m.function("main", entry_ty, None, true);
+    let b = m.new_block();
+
+    let rd_ty = m.func_ty(f32t, vec![]);
+    let rd = m.function("read_f32", rd_ty, Some(Attr::NoUnwind), false);
+    let store_out_ty = m.func_ty(voidt, vec![i32t, i32t, i32t, i8t, f32t]);
+    let store_out = m.function("dx.op.storeOutput.f32", store_out_ty, Some(Attr::NoUnwind), false);
+    let is_special_ty = m.func_ty(i1t, vec![i32t, f32t]);
+    let is_special = m.function("dx.op.isSpecialFloat.f32", is_special_ty, Some(Attr::ReadNone), false);
+    let sink_ty = m.func_ty(voidt, vec![f32t]);
+    let sink = m.function("sink_f32", sink_ty, Some(Attr::NoUnwind), false);
+    let sink_b_ty = m.func_ty(voidt, vec![i1t]);
+    let sink_b = m.function("sink_i1", sink_b_ty, Some(Attr::NoUnwind), false);
+
+    let lds = m.global("lds_fp", f32t, 3);
+    let x = m.call(b, rd, vec![]);
+    let y = m.call(b, rd, vec![]);
+    let two = m.f32(2.0f32.to_bits());
+    let zero_i = m.i32(0);
+    let zero_i8 = m.int_const(i8t, 0);
+
+    // 1. Strict output cone through LDS (`SV_Position` sig id 0).
+    let pos_pre = m.bin_flags(b, Bin::Mul, x, two, fmf::FAST);
+    m.store(b, lds, pos_pre);
+    let pos_ld = m.load(b, lds);
+    let pos_out = m.bin_flags(b, Bin::Add, pos_ld, y, fmf::FAST);
+    let op_store = m.i32(5);
+    m.call(b, store_out, vec![op_store, zero_i, zero_i, zero_i8, pos_out]);
+
+    // 2. `dx.op.isSpecialFloat.f32` backward cone.
+    let spec_arg = m.bin_flags(b, Bin::Add, x, y, fmf::FAST);
+    let op_isnan = m.i32(8);
+    let isnan_v = m.call(b, is_special, vec![op_isnan, spec_arg]);
+    m.call(b, sink_b, vec![isnan_v]);
+
+    // 3. `fcmp ord` backward cone.
+    let ord_arg = m.bin_flags(b, Bin::Sub, x, y, fmf::FAST);
+    let ord_cmp = m.cmp(b, pred::ORD, ord_arg, two);
+    m.call(b, sink_b, vec![ord_cmp]);
+
+    // 4. Local non-finite guard: `Bin::SDiv` and `Mul` consuming its potentially non-finite result.
+    let div_v = m.bin_flags(b, Bin::SDiv, x, y, fmf::ALLOW_RECIPROCAL);
+    let div_mul = m.bin_flags(b, Bin::Mul, div_v, two, fmf::FAST);
+    m.call(b, sink, vec![div_mul]);
+
+    // 5. Ordinary finite expression outside every strict cone -> stays non-strict.
+    let finite_mul = m.bin_flags(b, Bin::Mul, two, two, fmf::FAST);
+    m.call(b, sink, vec![finite_mul]);
+    m.terminate(b, Term::Ret);
+
+    m.set_strict_outputs(vec![0]);
+    let strict = m.strict_fp_insts();
+    let id_of = |v: V| match v {
+        V::Inst(i) => i as usize,
+        _ => panic!("expected inst"),
+    };
+    assert!(strict[id_of(pos_pre)], "LDS producer feeding strict output must be strict");
+    assert!(strict[id_of(pos_out)], "strict output value must be strict");
+    assert!(strict[id_of(spec_arg)], "isSpecialFloat operand must be strict");
+    assert!(strict[id_of(ord_arg)], "fcmp ord operand must be strict");
+    assert!(strict[id_of(div_v)], "Bin::SDiv must be locally protected from fast/nnan/ninf");
+    assert!(
+        strict[id_of(div_mul)],
+        "float Mul consuming may_be_non_finite Bin::SDiv must be protected"
+    );
+    assert!(
+        !strict[id_of(finite_mul)],
+        "ordinary finite Mul outside strict cones must stay fast-eligible"
+    );
+    assert!(m.may_be_non_finite(div_v, 2));
+    assert!(!m.may_be_non_finite(finite_mul, 2));
+    // Bitcode serialization succeeds cleanly with both `fast_fp = false` and `true`.
+    assert!(!m.write().is_empty());
+    m.set_fast_fp(true);
+    assert!(!m.write().is_empty());
+}

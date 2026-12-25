@@ -660,6 +660,12 @@ impl HostList {
             self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.synced_twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.has_card_const.swap(false, Ordering::Relaxed) {
+            self.card_const.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        }
+        if self.has_card_scatter.swap(false, Ordering::Relaxed) {
+            self.card_const_scatter.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.bump_tex_write_epoch();
         self.bump_tlas_epoch();
         if self.has_twins.swap(false, Ordering::Relaxed) {
@@ -1837,6 +1843,7 @@ pub(super) struct PreludePlan {
     pub(super) barriers: Vec<D3D12_RESOURCE_BARRIER>,
     pub(super) enhanced_to_copy: Vec<crate::barriers::Texture>,
     pub(super) enhanced_barriers: Vec<crate::barriers::Texture>,
+    pub(super) scatter: Vec<super::fedscatter::ScatterJob>,
     pub(super) _keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
 }
 
@@ -1870,7 +1877,12 @@ impl HostList {
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        if twins.is_empty() && uploads.is_empty() && states.is_empty() {
+        let scatter = if self.has_card_scatter.swap(false, Ordering::AcqRel) {
+            std::mem::take(&mut *self.card_const_scatter.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            Vec::new()
+        };
+        if twins.is_empty() && uploads.is_empty() && states.is_empty() && scatter.is_empty() {
             return None;
         }
         let mut syncs = Vec::new();
@@ -1995,6 +2007,7 @@ impl HostList {
             && aliasing.is_empty()
             && enhanced_to_copy.is_empty()
             && enhanced_barriers.is_empty()
+            && scatter.is_empty()
         {
             return None;
         }
@@ -2006,6 +2019,7 @@ impl HostList {
             barriers,
             enhanced_to_copy,
             enhanced_barriers,
+            scatter,
             _keep: keep_textures,
         })
     }
@@ -2064,6 +2078,11 @@ impl HostList {
                 }
                 if !plan.enhanced_barriers.is_empty() {
                     crate::barriers::record_textures(list, &plan.enhanced_barriers);
+                }
+                if !plan.scatter.is_empty()
+                    && let Some(h) = host()
+                {
+                    super::fedscatter::record(&h.device, list, &plan.scatter);
                 }
                 #[cfg(feature = "diagnostics")]
                 wbi::end_standalone(list, wbi_tok, "prelude");
@@ -2548,6 +2567,220 @@ impl HostList {
     /// title memory through a *different* host copy (`in_list_writes`), records
     /// an inline GPU-to-GPU copy (`writer.buffer -> shadow.buffer`) right now
     /// so the upcoming consumer sees the latest GPU output.
+    /// Stages `len` bytes from `shadow.buffer` at `offset` into a 256B-aligned
+    /// slot in the list's device-local [`super::card_const::CardConstPool`] via
+    /// an in-list `CopyBufferRegion` bracketed by scoped `D3D12_BUFFER_BARRIER`
+    /// (`7e11294` / `17b0a51`). Cached by host D3D12 GPU VA (`shadow.gpu(...)`)
+    /// and invalidated by [`Self::invalidate_card_const_range`] (`v0.7.3`).
+    pub(crate) fn card_constants_at(
+        &self,
+        shadow: &std::sync::Arc<crate::host::Shadow>,
+        offset: u64,
+        len: u32,
+    ) -> Option<u64> {
+        self.stage_card_const(shadow, offset, len, false)
+    }
+
+    /// Stages `len` bytes from `shadow.buffer` at `offset` into a 256B-aligned,
+    /// tail-zero-padded slot in [`super::card_const::CardConstPool`] for a
+    /// promoted raw/structured SRV.
+    pub(crate) fn card_srv_padded(
+        &self,
+        shadow: &std::sync::Arc<crate::host::Shadow>,
+        offset: u64,
+        len: u32,
+    ) -> Option<u64> {
+        self.stage_card_const(shadow, offset, len, true)
+    }
+
+    fn stage_card_const(
+        &self,
+        shadow: &std::sync::Arc<crate::host::Shadow>,
+        offset: u64,
+        len: u32,
+        for_srv: bool,
+    ) -> Option<u64> {
+        if len == 0 {
+            return None;
+        }
+        let (start, shadow_size) = shadow.span();
+        if offset >= shadow_size {
+            return None;
+        }
+        let copy_len = u64::from(len).min(shadow_size - offset) as u32;
+        if copy_len == 0 {
+            return None;
+        }
+        let title_addr = start.checked_add(offset)?;
+        let src_gpu = shadow.gpu(title_addr);
+        {
+            let pool = self.card_const.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = pool.lookup(src_gpu, len, for_srv) {
+                return Some(cached);
+            }
+        }
+        let h = host()?;
+        let padded = len.max(256).next_multiple_of(256);
+        let (dst_buf, dst_off, dst_gpu) = {
+            let mut pool = self.card_const.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = pool.lookup(src_gpu, len, for_srv) {
+                return Some(cached);
+            }
+            let (buf, off, va) = pool.alloc(&h.device, padded)?;
+            pool.insert(src_gpu, len, padded, for_srv, va);
+            (buf, off, va)
+        };
+        self.has_card_const.store(true, Ordering::Relaxed);
+        shadow.refresh(self, title_addr, u64::from(copy_len));
+        self.keep(&shadow.buffer);
+        self.keep(&dst_buf);
+        self.flush_pending_barriers();
+        let list7 = self.enhanced_list7();
+        crate::barriers::buffer_barrier(
+            &self.list,
+            list7,
+            &shadow.buffer,
+            crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
+            crate::barriers::SYNC_COPY,
+            crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
+            crate::barriers::ACCESS_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COMMON,
+            self.is_compute,
+        );
+        // SAFETY: `self.list` is open; `shadow.buffer` and `dst_buf` are kept live
+        // on `self` and `[offset..offset+copy_len]` / `[dst_off..dst_off+padded]`
+        // are bounds-checked above.
+        unsafe {
+            self.list.CopyBufferRegion(
+                &dst_buf,
+                dst_off,
+                &shadow.buffer,
+                offset,
+                u64::from(copy_len),
+            );
+            if padded > copy_len {
+                super::card_const::zero_tail(
+                    &h.device,
+                    &self.list,
+                    &dst_buf,
+                    dst_off + u64::from(copy_len),
+                    u64::from(padded - copy_len),
+                );
+            }
+        }
+        let after_access = if for_srv {
+            crate::barriers::ACCESS_SHADER_RESOURCE
+        } else {
+            crate::barriers::ACCESS_CONSTANT_BUFFER
+        };
+        crate::barriers::buffer_barrier(
+            &self.list,
+            list7,
+            &dst_buf,
+            crate::barriers::SYNC_COPY,
+            crate::barriers::SYNC_ALL_SHADING,
+            crate::barriers::ACCESS_COPY_DEST,
+            after_access,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COMMON,
+            self.is_compute,
+        );
+        Some(dst_gpu)
+    }
+
+    /// Schedules a prelude `fedscatter` snapshot from `shadow.buffer` at
+    /// `offset` (`len` bytes) into a 256B-aligned slot in
+    /// [`super::card_const::CardConstPool`]. Calls `shadow.refresh(...)` at
+    /// record time so `Shadow::buffer` is up-to-date in VRAM before the prelude
+    /// runs (strictly `Shadow`-backed, zero `heapfeed`). Falls back to an
+    /// in-list copy (`stage_card_const`) whenever an earlier write in the same
+    /// list overlaps `[title_addr, title_addr + copy_len)` so the copy never
+    /// runs before the same-list sync.
+    pub(crate) fn prelude_card_snapshot(
+        &self,
+        shadow: &std::sync::Arc<crate::host::Shadow>,
+        offset: u64,
+        len: u32,
+    ) -> Option<u64> {
+        if len == 0 {
+            return None;
+        }
+        let (start, shadow_size) = shadow.span();
+        if offset >= shadow_size {
+            return None;
+        }
+        let copy_len = u64::from(len).min(shadow_size - offset) as u32;
+        if copy_len == 0 {
+            return None;
+        }
+        let title_addr = start.checked_add(offset)?;
+        if cross::same_list_sync_on() {
+            let r_lo = title_addr as usize;
+            let r_hi = r_lo.saturating_add(copy_len as usize);
+            let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+            let overlaps = {
+                let deferred = self.deferred();
+                !deferred.in_list_writes.is_empty()
+                    && deferred
+                        .in_list_writes_bounds
+                        .is_some_and(|(w_lo, w_hi)| r_lo < w_hi && r_hi > w_lo)
+                    && !cross::resolve_same_list_writes(ptr, r_lo, r_hi, &deferred.in_list_writes)
+                        .is_empty()
+            };
+            if overlaps {
+                return self.stage_card_const(shadow, offset, len, false);
+            }
+        }
+        let src_gpu = shadow.gpu(title_addr);
+        {
+            let pool = self.card_const.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = pool.lookup(src_gpu, len, false) {
+                return Some(cached);
+            }
+        }
+        let h = host()?;
+        let padded = len.max(256).next_multiple_of(256);
+        let (dst_buf, dst_off, dst_gpu) = {
+            let mut pool = self.card_const.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = pool.lookup(src_gpu, len, false) {
+                return Some(cached);
+            }
+            let (buf, off, va) = pool.alloc(&h.device, padded)?;
+            pool.insert(src_gpu, len, padded, false, va);
+            (buf, off, va)
+        };
+        shadow.refresh(self, title_addr, u64::from(copy_len));
+        self.keep(&shadow.buffer);
+        self.keep(&dst_buf);
+        self.card_const_scatter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(super::fedscatter::ScatterJob {
+                src: shadow.buffer.clone(),
+                src_offset: offset,
+                dst: dst_buf,
+                dst_offset: dst_off,
+                len: copy_len,
+                padded,
+            });
+        self.has_card_const.store(true, Ordering::Relaxed);
+        self.has_card_scatter.store(true, Ordering::Release);
+        Some(dst_gpu)
+    }
+
+    /// Invalidates all cached [`super::card_const::CardConstPool`] entries
+    /// overlapping `[gpu, gpu + len)` (`v0.7.3`).
+    pub(crate) fn invalidate_card_const_range(&self, gpu: u64, len: u64) {
+        if len == 0 || !self.has_card_const.load(Ordering::Relaxed) {
+            return;
+        }
+        self.card_const
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_range(gpu, len);
+    }
+
     pub(crate) fn defer_refresh(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,

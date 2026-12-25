@@ -4630,6 +4630,14 @@ fn fuse_lds_bounds_runs_warp_parity_and_dxil_validation() {
                 root_uavs: vec![0],
                 root_indexed_views: Vec::new(),
                 tlas_srvs: Vec::new(),
+                promoted_cbvs: Vec::new(),
+                promoted_srvs: Vec::new(),
+                promoted_table_srvs: Vec::new(),
+                promoted_bundle: 0,
+                promoted_samplers: Vec::new(),
+                promoted_table_uavs: Vec::new(),
+                raw_uav_shift_base: 0,
+                packed_shifts: false,
             },
             has_fast_iuge,
         )
@@ -5223,6 +5231,267 @@ fn merge_single_pred_blocks_resolves_80_block_reverse_numbered_phi_chain_without
     assert!(
         matches!(&m.insts[jp_id as usize].op, Op::Phi(inc) if inc == &vec![(p_top, top), (k99, alt)]),
         "join PHI must resolve all 79 hops to (p_top, top)"
+    );
+    let _ = m.write();
+}
+
+#[test]
+fn r3_1065_fold_scaled_integer_guards_removes_redundant_zero_select() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let f32t = m.float();
+    let voidt = m.void();
+    let entry_ty = m.func_ty(voidt, vec![]);
+    m.function("main", entry_ty, None, true);
+    let b = m.new_block();
+
+    let rd_ty = m.func_ty(i32t, vec![]);
+    let rd = m.function("read_i32", rd_ty, Some(Attr::NoUnwind), false);
+    let sink_ty = m.func_ty(voidt, vec![f32t]);
+    let sink = m.function("sink_f32", sink_ty, Some(Attr::NoUnwind), false);
+
+    let raw = m.call(b, rd, vec![]);
+    let conv = m.cast(b, Cast::UiToFp, raw, f32t);
+    let zero = m.f32(0.0f32.to_bits());
+    let scale = m.f32((1.0f32 / 255.0f32).to_bits());
+    let neg_scale = m.f32((-1.0f32 / 255.0f32).to_bits());
+    let is_zero = m.cmp(b, pred::OEQ, conv, zero);
+    let prod_pos = m.bin(b, Bin::Mul, conv, scale);
+    let guarded_pos = m.select(b, is_zero, zero, prod_pos);
+    // Negative scale must NOT be folded (+0.0 * -k = -0.0 != +0.0).
+    let prod_neg = m.bin(b, Bin::Mul, conv, neg_scale);
+    let guarded_neg = m.select(b, is_zero, zero, prod_neg);
+    m.call(b, sink, vec![guarded_pos]);
+    m.call(b, sink, vec![guarded_neg]);
+    m.terminate(b, Term::Ret);
+
+    m.fold_scaled_integer_guards();
+    m.drop_dead();
+
+    let sink_args: Vec<V> = m.blocks[b]
+        .body
+        .iter()
+        .filter_map(|&id| match &m.insts[id as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name == "sink_f32" => args.first().copied(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sink_args.len(), 2);
+    assert_eq!(
+        sink_args[0], prod_pos,
+        "#1065: positive normal scale zero-guard must fold directly to Mul"
+    );
+    assert_eq!(
+        sink_args[1], guarded_neg,
+        "#1065: negative scale zero-guard must be preserved for -0.0 sign semantics"
+    );
+}
+
+#[test]
+fn r3_2512_dedup_discards_and_barriers_keep_side_effect_ordering() {
+    let mut m = Module::default();
+    m.set_pixel_stage();
+    let i32t = m.int(32);
+    let i1t = m.int(1);
+    let voidt = m.void();
+    let entry_ty = m.func_ty(voidt, vec![]);
+    m.function("main", entry_ty, None, true);
+    let b = m.new_block();
+
+    let rdb_ty = m.func_ty(i1t, vec![]);
+    let rdb = m.function("read_i1", rdb_ty, Some(Attr::NoUnwind), false);
+    let discard_ty = m.func_ty(voidt, vec![i32t, i1t]);
+    let discard = m.function("dx.op.discard", discard_ty, Some(Attr::NoUnwind), false);
+    let barrier_ty = m.func_ty(voidt, vec![i32t, i32t]);
+    let barrier = m.function("dx.op.barrier", barrier_ty, Some(Attr::NoDuplicate), false);
+    let lds = m.global("b_lds", i32t, 3);
+
+    let cond = m.call(b, rdb, vec![]);
+    let op_disc = m.i32(82);
+    let op_bar = m.i32(80);
+    let k_false = m.bool(false);
+    let k1 = m.i32(1);
+    let k3 = m.i32(3);
+    let k9 = m.i32(9);
+
+    // Duplicate discards with identical SSA predicate + false no-op.
+    m.call(b, discard, vec![op_disc, k_false]);
+    m.call(b, discard, vec![op_disc, cond]);
+    m.call(b, discard, vec![op_disc, cond]);
+
+    // Back-to-back barriers: mode 1 covered by mode 3 -> drop mode 1; separated by
+    // an LDS store -> keep the post-store barrier.
+    m.call(b, barrier, vec![op_bar, k1]);
+    m.call(b, barrier, vec![op_bar, k3]);
+    m.store(b, lds, k9);
+    m.call(b, barrier, vec![op_bar, k1]);
+    m.terminate(b, Term::Ret);
+
+    m.dedup_discards();
+    m.dedup_barriers();
+
+    let discards = m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.discard"))
+        .count();
+    assert_eq!(discards, 1, "#2512: duplicate and constant-false discards must collapse to 1");
+
+    let barriers: Vec<u32> = m.blocks[b]
+        .body
+        .iter()
+        .filter_map(|&id| m.barrier_mode(id))
+        .collect();
+    assert_eq!(
+        barriers,
+        vec![3, 1],
+        "#2512: subsumed adjacent barrier must drop while store-separated barrier stays"
+    );
+
+    let u = m.usage();
+    assert!(u.discard, "Usage::discard must report surviving dx.op.discard");
+    assert!(!u.uav_writes, "LDS store alone must not set Usage::uav_writes");
+}
+
+#[test]
+fn r3_3920_derivatives_never_cse_across_discard_and_never_wave_uniform() {
+    let mut m = Module::default();
+    m.set_pixel_stage();
+    let i32t = m.int(32);
+    let i1t = m.int(1);
+    let f32t = m.float();
+    let voidt = m.void();
+    let entry_ty = m.func_ty(voidt, vec![]);
+    m.function("main", entry_ty, None, true);
+    let b = m.new_block();
+
+    let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+    let unary = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+    let discard_ty = m.func_ty(voidt, vec![i32t, i1t]);
+    let discard = m.function("dx.op.discard", discard_ty, Some(Attr::NoUnwind), false);
+    let rdb_ty = m.func_ty(i1t, vec![]);
+    let rdb = m.function("read_i1", rdb_ty, Some(Attr::NoUnwind), false);
+    let sink_ty = m.func_ty(voidt, vec![f32t]);
+    let sink = m.function("sink_f32", sink_ty, Some(Attr::NoUnwind), false);
+
+    let op_ddx = m.i32(83); // DerivCoarseX
+    let op_disc = m.i32(82);
+    let one = m.f32(1.0f32.to_bits());
+    let cond = m.call(b, rdb, vec![]);
+
+    let d0 = m.call(b, unary, vec![op_ddx, one]);
+    m.call(b, discard, vec![op_disc, cond]);
+    let d1 = m.call(b, unary, vec![op_ddx, one]);
+    m.call(b, sink, vec![d0]);
+    m.call(b, sink, vec![d1]);
+    m.terminate(b, Term::Ret);
+
+    let facts = m.wave_uniformity();
+    let V::Inst(d0_id) = d0 else { unreachable!() };
+    assert!(
+        !facts.uni[d0_id as usize],
+        "#3920: DerivCoarseX must never be marked wave-uniform"
+    );
+
+    m.optimise(ALL);
+    let derivs = m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&id| match &m.insts[id as usize].op {
+            Op::Call(f, args) => m.is_derivative_call(*f, args),
+            _ => false,
+        })
+        .count();
+    assert_eq!(derivs, 2, "#3920: DerivCoarseX must not CSE across dx.op.discard");
+}
+
+#[test]
+fn r3_usage_reports_discard_uav_writes_and_rovs_accurately() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i64t = m.int(64);
+    let voidt = m.void();
+    let i8t = m.int(8);
+    let i8_ptr = m.ptr(i8t);
+    let handle_ty = m.named_struct("dx.types.Handle", vec![i8_ptr]);
+    let entry_ty = m.func_ty(voidt, vec![]);
+    m.function("main", entry_ty, None, true);
+    let b = m.new_block();
+
+    let h_ty = m.func_ty(handle_ty, vec![]);
+    let mk_h = m.function("mk_handle", h_ty, Some(Attr::ReadNone), false);
+    let h = m.call(b, mk_h, vec![]);
+
+    let atomic64_ty = m.func_ty(i64t, vec![i32t, handle_ty, i32t, i32t, i64t]);
+    let atomic64 = m.function("dx.op.atomicBinOp.i64", atomic64_ty, Some(Attr::NoUnwind), false);
+    let zero = m.i32(0);
+    let one64 = m.int_const(i64t, 1);
+    m.call(b, atomic64, vec![zero, h, zero, zero, one64]);
+    m.terminate(b, Term::Ret);
+
+    let u = m.usage();
+    assert!(u.atomic64, "64-bit atomic must set Usage::atomic64");
+    assert!(u.uav_writes, "64-bit atomic must also set Usage::uav_writes");
+    assert!(!u.discard);
+    assert!(!u.rovs);
+}
+
+#[test]
+fn r3_sink_and_rematerialize_and_auto_profile_compress_high_pressure_cfg() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i1t = m.int(1);
+    let voidt = m.void();
+    let entry_ty = m.func_ty(voidt, vec![]);
+    m.function("main", entry_ty, None, true);
+    let b0 = m.new_block();
+    let b1 = m.new_block();
+    let b2 = m.new_block();
+
+    let rd_ty = m.func_ty(i32t, vec![]);
+    let rd = m.function("read_i32", rd_ty, Some(Attr::NoUnwind), false);
+    let rdb_ty = m.func_ty(i1t, vec![]);
+    let rdb = m.function("read_i1", rdb_ty, Some(Attr::NoUnwind), false);
+    let sink_ty = m.func_ty(voidt, vec![i32t]);
+    let sink = m.function("sink_i32", sink_ty, Some(Attr::NoUnwind), false);
+
+    let cond = m.call(b0, rdb, vec![]);
+    let base = m.call(b0, rd, vec![]);
+    // Create 90 live values in `b0`, where 50 are pure `Add(base, k)` used only in `b1`.
+    let mut b1_only = Vec::new();
+    let mut shared = Vec::new();
+    for k in 0u32..50 {
+        let c = m.i32(k + 1);
+        b1_only.push(m.bin(b0, Bin::Add, base, c));
+    }
+    for _ in 0..40 {
+        shared.push(m.call(b0, rd, vec![]));
+    }
+    m.terminate(b0, Term::CondBr(cond, b1, b2));
+    for v in &b1_only {
+        m.call(b1, sink, vec![*v]);
+    }
+    for v in &shared {
+        m.call(b1, sink, vec![*v]);
+        m.call(b2, sink, vec![*v]);
+    }
+    m.terminate(b1, Term::Ret);
+    m.terminate(b2, Term::Ret);
+
+    let peak_before = m.peak_live_scalars();
+    assert!(peak_before >= 84, "synthetic CFG must exceed VERY_HIGH_PRESSURE_LIVE (got {peak_before})");
+    let (resolved, _) = m.resolve_auto_profile(ALL);
+    assert_eq!(resolved, OptProfile::Balanced, "OptProfile::Auto must pick Balanced on >=84 live");
+
+    m.sink_and_rematerialize(SinkRematMode::CrossBlockAndRemat);
+    let peak_after = m.peak_live_scalars();
+    assert!(
+        peak_after < peak_before,
+        "SinkRemat must reduce peak live scalars by sinking b1-only pure ops (before={peak_before}, after={peak_after})"
+    );
+    assert!(
+        m.blocks[b1].body.len() > b1_only.len() + shared.len(),
+        "b1-only pure ops must sink into b1"
     );
     let _ = m.write();
 }

@@ -46,6 +46,89 @@ use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
 
+/// D3D12 per-dimension dispatch group limit (`D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const MAX_DISPATCH_X: u32 = 65_535;
+/// Number of consecutive X segments emitted when splitting a wide (`> 65,535`)
+/// compute dispatch via `victory_shader::emit::USER_GROUP_BASE` (`6 * 65,535 = 393,210`).
+pub(crate) const DISPATCH_SPLIT_SEGMENTS: usize = 6;
+/// Maximum X group count covered by a 6-segment split dispatch.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const DISPATCH_SPLIT_MAX_X: u32 = MAX_DISPATCH_X * DISPATCH_SPLIT_SEGMENTS as u32;
+/// Byte stride per indirect split-dispatch segment (`[group_base, gx, gy, gz]`).
+pub(crate) const DISPATCH_SPLIT_STRIDE: u32 = 16;
+/// Indirect clamp `kind` for 6-segment wide dispatch splitting.
+pub(crate) const SPLIT_DISPATCH_KIND: u32 = 11;
+
+/// Returns the user-data root-constant dword index carrying
+/// [`victory_shader::emit::USER_GROUP_BASE`], if the shader declares it.
+#[allow(dead_code)]
+pub(crate) fn user_group_base_dword(user_data: &[victory_shader::emit::UserData]) -> Option<u32> {
+    user_data
+        .iter()
+        .find(|u| u.root == victory_shader::RootType::Other(victory_shader::emit::USER_GROUP_BASE))
+        .map(|u| u.index)
+}
+
+/// Splits `(gx, gy, gz)` into [`DISPATCH_SPLIT_SEGMENTS`] contiguous,
+/// non-overlapping `(group_base_x, seg_x, seg_y, seg_z)` segments whose
+/// `seg_x <= 65,535`. Unused tail segments have `seg_x = seg_y = seg_z = 0`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn split_dispatch_x(gx: u32, gy: u32, gz: u32) -> [(u32, u32, u32, u32); DISPATCH_SPLIT_SEGMENTS] {
+    let clamped_x = gx.min(DISPATCH_SPLIT_MAX_X);
+    let clamped_y = gy.min(MAX_DISPATCH_X);
+    let clamped_z = gz.min(MAX_DISPATCH_X);
+    let mut out = [(0u32, 0u32, 0u32, 0u32); DISPATCH_SPLIT_SEGMENTS];
+    for (seg, slot) in out.iter_mut().enumerate() {
+        let base = seg as u32 * MAX_DISPATCH_X;
+        let rem = clamped_x.saturating_sub(base);
+        let sx = rem.min(MAX_DISPATCH_X);
+        *slot = if sx > 0 && clamped_y > 0 && clamped_z > 0 {
+            (base, sx, clamped_y, clamped_z)
+        } else {
+            (base, 0, 0, 0)
+        };
+    }
+    out
+}
+
+/// Creates a 16-byte stride indirect `ID3D12CommandSignature` that writes one
+/// 32-bit root constant (`USER_GROUP_BASE` at `(root_param, base_dword)`) and
+/// executes `Dispatch` for each of the 6 split segments in one `ExecuteIndirect`.
+pub(crate) fn split_dispatch_signature(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    root_param: u32,
+    base_dword: u32,
+) -> windows::core::Result<ID3D12CommandSignature> {
+    let args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                    RootParameterIndex: root_param,
+                    DestOffsetIn32BitValues: base_dword,
+                    Num32BitValuesToSet: 1,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0::default(),
+        },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: DISPATCH_SPLIT_STRIDE,
+        NumArgumentDescs: args.len() as u32,
+        pArgumentDescs: args.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut sig: Option<ID3D12CommandSignature> = None;
+    // SAFETY: `desc` points to `args` on the stack; `root` is a live root signature.
+    unsafe { device.CreateCommandSignature(&desc, root, &mut sig)? };
+    sig.ok_or_else(windows::core::Error::empty)
+}
+
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
@@ -129,6 +212,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         cost = g.x * g.y * g.z * 64u;
         groups = g;
+    } else if (active && kind == 11u) {
+        uint3 g = src_args.Load3(src_at);
+        g = min(g, uint3(6u * 65535u, 65535u, 65535u));
+        if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+            g = uint3(0, 0, 0);
+        }
+        cost = g.x * g.y * g.z * 64u;
+        groups = g;
     } else if (active) {
         // The console supplies only X for mesh dispatches. Unfilled slots can have X above 65535.
         uint x = src_args.Load(src_at);
@@ -141,7 +232,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
 #if STATS
-    if (active && kind > 2) {
+    if (active && kind == 10u) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
         // asked in all.
@@ -209,7 +300,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
 #if STATS
-    if (gi == 0 && kind > 2 && n > 0) {
+    if (gi == 0 && kind == 10u && n > 0) {
         uint was;
         budget.InterlockedMax(4, largest_asked, was);
         budget.InterlockedAdd(8, all_asked, was);
@@ -226,6 +317,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         dst_args.Store2(dst_at, draw_counts);
         for (uint off = 8; off < stride; off += 4) {
             dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+        }
+    } else if (kind == 11u) {
+        if (over) {
+            groups = uint3(0, 0, 0);
+        }
+        uint seg_base_off = id.x * 96u;
+        for (uint seg = 0u; seg < 6u; seg++) {
+            uint base = seg * 65535u;
+            uint sx = (groups.x > base) ? min(groups.x - base, 65535u) : 0u;
+            uint sy = (sx > 0u) ? groups.y : 0u;
+            uint sz = (sx > 0u) ? groups.z : 0u;
+            dst_args.Store4(seg_base_off + seg * 16u, uint4(base, sx, sy, sz));
         }
     } else {
         if (over) {
@@ -372,12 +475,13 @@ fn min_stride(kind: u32) -> Option<u32> {
     match kind {
         0 => Some(16),
         1 => Some(20),
-        2 | 10 => Some(12),
+        2 | 10 | SPLIT_DISPATCH_KIND => Some(12),
         _ => None,
     }
 }
 
-/// Validates record alignment and returns the scratch byte size `stride * records`.
+/// Validates record alignment and returns the scratch byte size `stride * records`
+/// (or `96 * records` for [`SPLIT_DISPATCH_KIND`], 6 segments of 16 bytes each).
 fn validate_layout(
     (kind, stride, records): (u32, u32, u32),
     src_offset: u64,
@@ -390,7 +494,12 @@ fn validate_layout(
     if count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
         return None;
     }
-    let bytes = u64::from(stride).checked_mul(u64::from(records))?;
+    let out_stride = if kind == SPLIT_DISPATCH_KIND {
+        DISPATCH_SPLIT_STRIDE * DISPATCH_SPLIT_SEGMENTS as u32
+    } else {
+        stride
+    };
+    let bytes = u64::from(out_stride).checked_mul(u64::from(records))?;
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 

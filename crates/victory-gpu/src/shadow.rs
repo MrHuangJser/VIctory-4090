@@ -2937,6 +2937,7 @@ impl Shadow {
     }
 
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        list.invalidate_card_const_range(self.gpu(address), len);
         self.note_write_src(WRITE_SRC_COPY);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
@@ -2970,6 +2971,7 @@ impl Shadow {
     /// sub-ranges whose title page protection forbids GPU writes
     /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
+        list.invalidate_card_const_range(self.gpu(address), len);
         self.note_write_src(WRITE_SRC_UAV);
         let _ = pipeline;
         if self.place.is_some() {

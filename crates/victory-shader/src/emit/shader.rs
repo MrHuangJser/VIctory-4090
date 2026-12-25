@@ -12,6 +12,17 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Where Tier-3 promoted 1-DWORD root descriptor table SRVs, UAVs, and
+/// samplers are bound: `t0..`, `u0..`, `s0..` in this space.
+pub const PROMOTED_TABLE_SRV_SPACE: u32 = 2;
+/// First shader register (`b<PROMOTED_CBV_BASE>` in [`ROOT_CBV_SPACE`]) used
+/// for static table-bound constant buffers promoted to native root CBVs
+/// (`VICTORY_PROMOTE_BINDINGS`).
+pub const PROMOTED_CBV_BASE: u8 = 128;
+/// First shader register (`t<PROMOTED_SRV_BASE>` in [`ROOT_CBV_SPACE`]) used
+/// for static read-only raw/structured table buffer SRVs promoted to native
+/// root SRVs (`VICTORY_PROMOTE_BINDINGS`).
+pub const PROMOTED_SRV_BASE: u8 = 128;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -156,6 +167,66 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host sets: the number of
+/// the first thread group in x. The console dispatches any number of groups
+/// in one dimension; the host at most 65,535, so a larger dispatch runs in
+/// parts, each with the groups before it here. Asked for by one-dimensional
+/// compute programs. (`0x104..=0x105` is taken by [`USER_ROOT_ADDRESS`].)
+pub const USER_GROUP_BASE: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
+/// every other user-data read of a translated graphics stage, and every read of
+/// a table's constant buffer promoted to a root CBV, adds it to its row
+/// (`lower.rs` `unknown_row`, `user_zero_wanted`), preventing driver constant
+/// folding from returning stale values for root constants or promoted CBVs in
+/// graphics pipelines (#3894 / #3920).
+pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a packed 32-bit user-data dword holding 2-bit
+/// `(bias >> 2)` alignment shifts (`0, 4, 8, or 12` bytes) for up to 16
+/// promoted static table raw SRVs/UAVs.
+pub const USER_PROMOTED_SRV_SHIFTS: u32 = 0x10b;
+
+/// Buckets of the mesh count report's buffer ([`mesh_report_slot`]): a
+/// group adds to bucket `group id & 63`, which keeps the atomics apart.
+pub const MESH_REPORT_BUCKETS: u32 = 64;
+/// Dwords of one bucket of the mesh count report: the cells of
+/// [`mesh_report_cell`], the rest unused.
+pub const MESH_REPORT_DWORDS: u32 = 16;
+
+/// The cells of a bucket of the mesh count report (`VICTORY_MESH_EXACT=report`
+/// or `verify`, [`super::mesh_exact`]): dword offsets in the bucket, each a
+/// running sum (u32, wrapping) the host reads and differences.
+pub mod mesh_report_cell {
+    /// Groups of programs with a count plan, thread 0 of each.
+    pub const GROUPS: u32 = 0;
+    /// The program's own vertex count (clamped to the declared maximum).
+    pub const VERTICES: u32 = 1;
+    /// The declared maximum vertex count (what the host is told today).
+    pub const VERTICES_DECLARED: u32 = 2;
+    /// The program's own primitive count (clamped).
+    pub const PRIMITIVES: u32 = 3;
+    /// The declared maximum primitive count.
+    pub const PRIMITIVES_DECLARED: u32 = 4;
+    /// Verify: a count above the declared maximum before the clamp.
+    pub const OVER_MAX: u32 = 5;
+    /// Verify: a host wave whose lanes hold different counts.
+    pub const UNEQUAL: u32 = 6;
+    /// Verify: a lane at or past the primitive count exported a primitive that is not culled.
+    pub const CUT_PRIMITIVES: u32 = 7;
+    /// Verify: a lane at or past the vertex count exported a position.
+    pub const CUT_VERTICES: u32 = 8;
+    /// Verify: a primitive that is not culled names a vertex at or past the vertex count.
+    pub const CUT_INDICES: u32 = 9;
+    /// Groups of mesh programs without a count plan (the fallback class).
+    pub const FALLBACK_GROUPS: u32 = 10;
+    /// Cells in use.
+    pub const USED: u32 = 11;
+}
+
+/// The view-heap slot of the mesh count report's buffer: two past the null
+/// slot ([`view_heap_limit`], leaving `+1` for `NULL_RAW_SLOT`).
+pub fn mesh_report_slot() -> u32 {
+    view_heap_limit() + 2
+}
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -169,6 +240,8 @@ pub(crate) mod flags {
     pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+    /// More than 8 UAV slots declared (D3D12 64-UAV feature).
+    pub const UAVS_64: u64 = 1 << 15;
     /// Unordered views in a vertex, geometry or mesh program.
     pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
     pub const ROVS: u64 = 1 << 18;
@@ -466,6 +539,22 @@ pub(crate) struct Shader {
     pub root_tlas: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Tier-3 promoted descriptor-table SRVs in [`PROMOTED_TABLE_SRV_SPACE`]:
+    /// `(t_reg, shape, comp_type, handle)`.
+    pub table_srvs: Vec<(u8, u8, u8, V)>,
+    /// Promoted descriptor-table samplers in [`PROMOTED_TABLE_SRV_SPACE`]:
+    /// `(s_reg, cmp, handle)`.
+    pub table_samplers: Vec<(u8, bool, V)>,
+    /// Promoted descriptor-table UAVs in [`PROMOTED_TABLE_SRV_SPACE`]:
+    /// `(u_reg, shape, comp_type, handle)`.
+    pub table_uavs: Vec<(u8, u8, u8, V)>,
+    /// True when this pixel shader carries a `USER_PIXEL_MASK` entry discard
+    /// (must never recover early depth-stencil testing).
+    pub pixel_mask: bool,
+    /// True when `mesh_counts_at` emitted `setMeshOutputCounts` in a non-entry
+    /// block (`VICTORY_MESH_EXACT`): keeps `hoist_vertex_stores` from hoisting
+    /// vertex stores ahead of `setMeshOutputCounts`.
+    pub mesh_deferred_counts: bool,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -492,6 +581,9 @@ pub(crate) struct Shader {
 impl Shader {
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
+        if pixel {
+            m.set_pixel_stage();
+        }
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);
@@ -533,6 +625,11 @@ impl Shader {
             root_srvs: Vec::new(),
             root_tlas: Vec::new(),
             root_uavs: Vec::new(),
+            table_srvs: Vec::new(),
+            table_samplers: Vec::new(),
+            table_uavs: Vec::new(),
+            pixel_mask: false,
+            mesh_deferred_counts: false,
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -867,6 +964,109 @@ impl Shader {
         h
     }
 
+    /// The handle of a Tier-3 promoted 1-DWORD descriptor-table SRV `t<slot>` in
+    /// [`PROMOTED_TABLE_SRV_SPACE`], annotated with `props`, made in the entry block.
+    pub fn table_srv_handle(&mut self, slot: u8, props: (u32, u32)) -> V {
+        let shape = (props.0 & 0xFF) as u8;
+        let comp_type = if shape == 11 {
+            0u8
+        } else {
+            (props.1 & 0xFF) as u8
+        };
+        if let Some(&(_, _, _, h)) = self
+            .table_srvs
+            .iter()
+            .find(|r| r.0 == slot && r.1 == shape && r.2 == comp_type)
+        {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(PROMOTED_TABLE_SRV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, props.0, props.1);
+        if shape == 11 {
+            self.flags |= flags::RAW_BUFFERS;
+        }
+        self.table_srvs.push((slot, shape, comp_type, h));
+        h
+    }
+
+    /// The handle of promoted table sampler `s<reg>` in [`PROMOTED_TABLE_SRV_SPACE`].
+    pub fn table_sampler_handle(&mut self, reg: u8, cmp: bool) -> V {
+        if let Some(&(_, _, h)) = self.table_samplers.iter().find(|r| r.0 == reg && r.1 == cmp) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(reg));
+        let bind = [r, r, self.m.i32(PROMOTED_TABLE_SRV_SPACE), self.m.i8(3)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 14 | if cmp { 0x8000 } else { 0 }, 0);
+        self.table_samplers.push((reg, cmp, h));
+        h
+    }
+
+    /// The handle of promoted table UAV `u<reg>` in [`PROMOTED_TABLE_SRV_SPACE`].
+    pub fn table_uav_handle(&mut self, reg: u8, props: (u32, u32)) -> V {
+        let shape = (props.0 & 0xFF) as u8;
+        let comp_type = (props.1 & 0xFF) as u8;
+        if let Some(&(_, _, _, h)) = self
+            .table_uavs
+            .iter()
+            .find(|r| r.0 == reg && r.1 == shape && r.2 == comp_type)
+        {
+            return h;
+        }
+        let r = self.m.i32(u32::from(reg));
+        let bind = [r, r, self.m.i32(PROMOTED_TABLE_SRV_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, props.0 | 0x1000, props.1);
+        if shape == 11 {
+            self.flags |= flags::RAW_BUFFERS;
+        }
+        self.table_uavs.push((reg, shape, comp_type, h));
+        h
+    }
+
+    /// The mesh count report's buffer ([`mesh_report_slot`]) as a writable
+    /// raw buffer, made in `block`.
+    pub fn mesh_report_handle(&mut self, block: usize) -> V {
+        let slot = self.m.i32(mesh_report_slot());
+        let (s, n) = (self.m.bool(false), self.m.bool(false));
+        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        h
+    }
+
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
@@ -998,6 +1198,22 @@ impl Shader {
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // Protect strict outputs (`SV_Position`, `SV_Depth*`, `Clip`/`Cull`,
+        // `RT`/`VP` index) from fast-math / FMad contraction (#1141).
+        let strict_outputs: Vec<u32> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 6 | 7 | 17 | 18 | 19))
+            .map(|(id, _)| id as u32)
+            .collect();
+        self.m.set_strict_outputs(strict_outputs);
+        self.m.set_fast_fp(
+            super::fast_float() & (super::fast_float::BINOP_SAFE | super::fast_float::BINOP_FAST) != 0,
+        );
+        if self.root_uavs.len() + self.table_uavs.len() > 8 {
+            self.flags |= flags::UAVS_64;
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -1006,14 +1222,22 @@ impl Shader {
             self.m.threads = self.threads;
             self.m.wave_size = self.wave_size;
             self.m.optimise(passes);
+            if (self.threads.is_some() || self.pixel)
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+            {
+                self.m.guard_material_work();
+            }
         }
         // Vertex outputs stored where their values are made, not at the
         // console's export ([`super::bitcode::Module::hoist_vertex_stores`]);
-        // only where every lane is a vertex (mesh `t[0] <= max_vertices` or
-        // vertex stage), so a lane writes only its own in-bounds vertex.
+        // only where every lane is a vertex (mesh `t[0] <= max_vertices` with
+        // entry-block counts, or vertex stage), so a lane writes only its own
+        // in-bounds vertex after `setMeshOutputCounts`.
         // `VICTORY_MESH_EARLY_STORES=0` keeps the stores at the export.
         let early_stores_moved = if let (Some(mesh), Some(t)) = (self.mesh, self.threads)
             && t[0] <= mesh.max_vertices
+            && !self.mesh_deferred_counts
             && mesh_early_stores()
         {
             self.m.hoist_vertex_stores()
@@ -1046,12 +1270,18 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
+            }
+            if self.can_recover_early_depth(&used) && early_depth_recover() {
+                self.flags |= flags::EARLY_DEPTH_STENCIL;
+            }
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
-        if !self.root_uavs.is_empty() && !self.pixel && !compute {
+        if (!self.root_uavs.is_empty() || !self.table_uavs.is_empty()) && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
         }
         let mut resources = None;
@@ -1066,6 +1296,9 @@ impl Shader {
             || !self.root_srvs.is_empty()
             || !self.root_tlas.is_empty()
             || !self.root_uavs.is_empty()
+            || !self.table_srvs.is_empty()
+            || !self.table_samplers.is_empty()
+            || !self.table_uavs.is_empty()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -1120,14 +1353,20 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() || !self.root_tlas.is_empty() {
+            if !self.root_srvs.is_empty() || !self.root_tlas.is_empty() || !self.table_srvs.is_empty() {
                 let mut list = Vec::new();
-                if !self.root_srvs.is_empty() {
+                let raw_u = if !self.root_srvs.is_empty()
+                    || self.table_srvs.iter().any(|t| t.1 == 11)
+                {
                     let ty = self
                         .m
                         .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
                     let p = self.m.ptr(ty);
-                    let u = self.m.undef(p);
+                    Some(self.m.undef(p))
+                } else {
+                    None
+                };
+                if let Some(u) = raw_u {
                     for (slot, _) in self.root_srvs.clone() {
                         let id = list.len() as u32;
                         let ops = vec![
@@ -1182,47 +1421,157 @@ impl Shader {
                         });
                     }
                 }
-                srvs = Some(self.m.md_node(list));
-            }
-            let mut uavs = None;
-            if !self.root_uavs.is_empty() {
-                let ty = self
-                    .m
-                    .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
-                let p = self.m.ptr(ty);
-                let u = self.m.undef(p);
-                let no = self.m.bool(false);
-                let no = self.m.md_value(no);
-                let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
-                    // Id, variable, name, space, lower bound, range size,
-                    // shape (11: raw buffer), globally coherent, counter,
-                    // rasterizer ordered, no extra properties.
+                for (slot, shape, comp_type, _) in self.table_srvs.clone() {
+                    let id = list.len() as u32;
+                    let (u, extra, psv_kind) = if shape == 11 {
+                        (raw_u.expect("raw_u created for shape 11"), None, 4u32)
+                    } else {
+                        let elem = if comp_type == 5 { self.t.i32 } else { self.t.f32 };
+                        let vec4 = self.m.vector(4, elem);
+                        let cname = match (shape, comp_type) {
+                            (1, 5) => "class.Texture1D<vector<uint, 4> >",
+                            (1, _) => "class.Texture1D<vector<float, 4> >",
+                            (2, 5) => "class.Texture2D<vector<uint, 4> >",
+                            (2, _) => "class.Texture2D<vector<float, 4> >",
+                            (4, 5) => "class.Texture3D<vector<uint, 4> >",
+                            (4, _) => "class.Texture3D<vector<float, 4> >",
+                            (5, 5) => "class.TextureCube<vector<uint, 4> >",
+                            (5, _) => "class.TextureCube<vector<float, 4> >",
+                            (6, 5) => "class.Texture1DArray<vector<uint, 4> >",
+                            (6, _) => "class.Texture1DArray<vector<float, 4> >",
+                            (7, 5) => "class.Texture2DArray<vector<uint, 4> >",
+                            (7, _) => "class.Texture2DArray<vector<float, 4> >",
+                            (9, 5) => "class.TextureCubeArray<vector<uint, 4> >",
+                            (9, _) => "class.TextureCubeArray<vector<float, 4> >",
+                            (10, 5) => "class.Buffer<vector<uint, 4> >",
+                            _ => "class.Buffer<vector<float, 4> >",
+                        };
+                        let ty = self.m.named_struct(cname, vec![vec4]);
+                        let p = self.m.ptr(ty);
+                        let extra = vec![
+                            Some(i32c(&mut self, 0)),
+                            Some(i32c(&mut self, u32::from(comp_type))),
+                        ];
+                        (self.m.undef(p), Some(self.m.md_node(extra)), 3u32)
+                    };
                     let ops = vec![
-                        Some(i32c(&mut self, n as u32)),
+                        Some(i32c(&mut self, id)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                        Some(i32c(&mut self, PROMOTED_TABLE_SRV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
-                        Some(no),
-                        Some(no),
-                        Some(no),
-                        None,
+                        Some(i32c(&mut self, u32::from(shape))),
+                        Some(i32c(&mut self, 0)),
+                        extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
-                        kind: 7,
-                        space: ROOT_CBV_SPACE,
+                        kind: psv_kind,
+                        space: PROMOTED_TABLE_SRV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 11,
+                        dxil_kind: u32::from(shape),
                     });
+                }
+                srvs = Some(self.m.md_node(list));
+            }
+            let mut uavs = None;
+            if !self.root_uavs.is_empty() || !self.table_uavs.is_empty() {
+                let no = self.m.bool(false);
+                let no = self.m.md_value(no);
+                let mut list = Vec::new();
+                for (reg, shape, comp_type, _) in self.table_uavs.clone() {
+                    let id = list.len() as u32;
+                    let (u, extra, psv_kind) = if shape == 11 {
+                        let ty = self
+                            .m
+                            .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
+                        let p = self.m.ptr(ty);
+                        (self.m.undef(p), None, 7u32)
+                    } else {
+                        let elem = if comp_type == 5 { self.t.i32 } else { self.t.f32 };
+                        let vec4 = self.m.vector(4, elem);
+                        let cname = match (shape, comp_type) {
+                            (1, 5) => "class.RWTexture1D<vector<uint, 4> >",
+                            (1, _) => "class.RWTexture1D<vector<float, 4> >",
+                            (4, 5) => "class.RWTexture3D<vector<uint, 4> >",
+                            (4, _) => "class.RWTexture3D<vector<float, 4> >",
+                            (6, 5) => "class.RWTexture1DArray<vector<uint, 4> >",
+                            (6, _) => "class.RWTexture1DArray<vector<float, 4> >",
+                            (7, 5) => "class.RWTexture2DArray<vector<uint, 4> >",
+                            (7, _) => "class.RWTexture2DArray<vector<float, 4> >",
+                            (10, 5) => "class.RWBuffer<vector<uint, 4> >",
+                            (10, _) => "class.RWBuffer<vector<float, 4> >",
+                            (_, 5) => "class.RWTexture2D<vector<uint, 4> >",
+                            _ => "class.RWTexture2D<vector<float, 4> >",
+                        };
+                        let ty = self.m.named_struct(cname, vec![vec4]);
+                        let p = self.m.ptr(ty);
+                        let extra = vec![
+                            Some(i32c(&mut self, 0)),
+                            Some(i32c(&mut self, u32::from(comp_type))),
+                        ];
+                        (self.m.undef(p), Some(self.m.md_node(extra)), 6u32)
+                    };
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, PROMOTED_TABLE_SRV_SPACE)),
+                        Some(i32c(&mut self, u32::from(reg))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, u32::from(shape))),
+                        Some(no),
+                        Some(no),
+                        Some(no),
+                        extra,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: psv_kind,
+                        space: PROMOTED_TABLE_SRV_SPACE,
+                        register: u32::from(reg),
+                        dxil_kind: u32::from(shape),
+                    });
+                }
+                if !self.root_uavs.is_empty() {
+                    let ty = self
+                        .m
+                        .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
+                    let p = self.m.ptr(ty);
+                    let u = self.m.undef(p);
+                    let first = list.len();
+                    for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
+                        let n = first + n;
+                        // Id, variable, name, space, lower bound, range size,
+                        // shape (11: raw buffer), globally coherent, counter,
+                        // rasterizer ordered, no extra properties.
+                        let ops = vec![
+                            Some(i32c(&mut self, n as u32)),
+                            Some(self.m.md_value(u)),
+                            Some(empty),
+                            Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                            Some(i32c(&mut self, u32::from(slot))),
+                            Some(i32c(&mut self, 1)),
+                            Some(i32c(&mut self, 11)),
+                            Some(no),
+                            Some(no),
+                            Some(no),
+                            None,
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding {
+                            kind: 7,
+                            space: ROOT_CBV_SPACE,
+                            register: u32::from(slot),
+                            dxil_kind: 11,
+                        });
+                    }
                 }
                 uavs = Some(self.m.md_node(list));
             }
             let mut samplers = None;
-            if self.samplers > 0 {
+            if self.samplers > 0 || !self.table_samplers.is_empty() {
                 let ty = self.m.named_struct("struct.SamplerState", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
@@ -1248,6 +1597,31 @@ impl Shader {
                         dxil_kind: 14,
                     });
                 }
+                let mut declared: Vec<u8> = Vec::new();
+                for (reg, cmp, _) in self.table_samplers.clone() {
+                    if declared.contains(&reg) {
+                        continue;
+                    }
+                    declared.push(reg);
+                    let id = list.len() as u32;
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, PROMOTED_TABLE_SRV_SPACE)),
+                        Some(i32c(&mut self, u32::from(reg))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, u32::from(cmp))),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 1,
+                        space: PROMOTED_TABLE_SRV_SPACE,
+                        register: u32::from(reg),
+                        dxil_kind: 14,
+                    });
+                }
                 samplers = Some(self.m.md_node(list));
             }
             resources = Some(self.m.md_node(vec![srvs, uavs, cbvs, samplers]));
@@ -1255,7 +1629,7 @@ impl Shader {
             bindings.sort_by_key(|b| match b.kind {
                 2 => 0,
                 1 => 1,
-                7 => 3,
+                6 | 7 => 3,
                 _ => 2,
             });
         }
@@ -1330,6 +1704,8 @@ impl Shader {
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
         let mut props = Vec::new();
+        #[cfg(test)]
+        LAST_FINISH_FLAGS.set(self.flags);
         if self.flags != 0 {
             props.push(i32c(&mut self, 0));
             let i64t = self.m.int(64);
@@ -1421,6 +1797,9 @@ impl Shader {
         if self.flags & flags::UAVS_EVERY_STAGE != 0 {
             features |= 0x4;
         }
+        if self.flags & flags::UAVS_64 != 0 {
+            features |= 0x8;
+        }
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;
         }
@@ -1483,6 +1862,19 @@ impl Shader {
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
         container::build(&parts)
+    }
+
+    /// Whether this pixel shader can safely recover `EARLY_DEPTH_STENCIL`
+    /// after bitcode optimisation (`VICTORY_EARLY_DEPTH_RECOVER`): no sample
+    /// mask discard, no surviving `discard`, no surviving UAV writes or ROVs,
+    /// and no coverage / depth / stencil-ref exports.
+    pub(crate) fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.pixel
+            && !self.pixel_mask
+            && !used.discard
+            && !used.uav_writes
+            && !used.rovs
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
@@ -1568,6 +1960,51 @@ fn reconcile_row_interp(elems: &mut [SigElement]) {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`early_depth_recover`].
+    pub(crate) static EARLY_DEPTH_RECOVER_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Finalised `Shader::flags` from the most recent `Shader::finish()` on this thread.
+    static LAST_FINISH_FLAGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn last_finish_flags() -> u64 {
+    LAST_FINISH_FLAGS.get()
+}
+
+/// Runs `f` with [`early_depth_recover`] overridden on this thread (tests only).
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn with_early_depth_recover<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EARLY_DEPTH_RECOVER_HERE.set(self.0);
+        }
+    }
+    let _restore = Restore(EARLY_DEPTH_RECOVER_HERE.replace(Some(on)));
+    f()
+}
+
+/// Post-optimisation early depth-stencil recovery (`VICTORY_EARLY_DEPTH_RECOVER`,
+/// default ON in production; off in unit tests unless `=1` or overridden so
+/// existing late-depth tests keep their baseline).
+pub fn early_depth_recover() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EARLY_DEPTH_RECOVER_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            std::env::var("VICTORY_EARLY_DEPTH_RECOVER").is_ok_and(|v| v.trim() == "1")
+        } else {
+            super::lower::env_switch_on("VICTORY_EARLY_DEPTH_RECOVER")
+        }
+    })
 }
 
 #[cfg(test)]

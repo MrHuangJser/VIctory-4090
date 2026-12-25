@@ -156,8 +156,11 @@ pub(crate) struct Translated {
     /// True when `dxil` was produced from `Shader::container` via `shader_cache`
     /// and can therefore be transparently reloaded after [`Shader::release_dxil`].
     pub(crate) reloadable: bool,
-    /// Precomputed on-disk `shader_cache` path for O(1) reload after `release_dxil`.
-    pub(crate) cache_path: Option<std::path::PathBuf>,
+    /// Precomputed on-disk `shader_cache` `(path, cache_key)` for O(1) VSH5
+    /// integrity-checked reload after `release_dxil`.
+    pub(crate) cache_path: Option<(std::path::PathBuf, [u8; 32])>,
+    /// True when forced unpromoted by [`sun_tile_lean_compute_guard`].
+    pub(crate) unpromoted: bool,
     /// Oversized mesh templates are linked to a pixel signature at PSO creation.
     mesh_requires_link: bool,
     /// A compute program's threads in a group.
@@ -191,7 +194,10 @@ impl Shader {
                 // Time spent here is part of a slow pipeline's time
                 // (`slow-pipelines.txt`); this tells it from the driver's.
                 let began = std::time::Instant::now();
-                let done = translate(&self.container, self.masked);
+                let unpromoted = !self.masked
+                    && victory_shader::emit::promote_bindings_enabled()
+                    && sun_tile_lean_compute_guard(self.stage, &self.hash);
+                let done = translate(&self.container, self.masked, unpromoted);
                 let ms = began.elapsed().as_millis() as u64;
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -253,13 +259,15 @@ impl Shader {
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Some(bytes.clone());
         }
-        if let Some(path) = t.cache_path.as_deref()
-            && let Some(shader) = crate::shader_cache::read_cached_shader(path)
+        if let Some((path, key)) = t.cache_path.as_ref()
+            && let Some(dxil) = crate::shader_cache::read_cached_shader(path, key)
         {
-            return Some(shader.dxil);
+            return Some(dxil);
         }
         let reloaded = if self.masked {
             crate::shader_cache::host_shader_masked(&self.container)
+        } else if t.unpromoted {
+            crate::shader_cache::host_shader_unpromoted(&self.container)
         } else {
             crate::shader_cache::host_shader(&self.container)
         };
@@ -318,8 +326,68 @@ impl Shader {
     }
 }
 
+/// Built-in compute shader hashes (16-hex BLAKE3 prefix) for the
+/// `tiled_lighting_classify_cs` sun-tile kernels downgraded off root-binding
+/// promotion via `shader_cache::host_shader_unpromoted`.
+const LEAN_COMPUTE_HASHES: [&str; 2] = [
+    "2f03a2df10503cef",
+    "9991e29feaa26e3e",
+];
+
+/// Pure predicate for `sun_tile_lean_compute_guard`: returns `true` when
+/// `stage == "compute"` and `hash` matches a built-in lean compute guard
+/// (`2f03a2df10503cef`, `9991e29feaa26e3e`, alias `tiled_lighting_classify_cs`)
+/// or when `extra_env` (`VICTORY_LEAN_SHADERS`, comma-separated hash prefixes)
+/// matches `hash`. Setting `VICTORY_LEAN_SHADERS=0`/`none`/`off` disables the
+/// guard entirely for A/B experiments.
+pub(crate) fn sun_tile_lean_compute_guard_for(
+    stage: &str,
+    hash: &str,
+    extra_env: Option<&str>,
+) -> bool {
+    let raw = extra_env.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(v) = raw
+        && (v == "0" || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off"))
+    {
+        return false;
+    }
+    if stage == "compute"
+        && LEAN_COMPUTE_HASHES
+            .iter()
+            .any(|prefix| hash.starts_with(prefix))
+    {
+        return true;
+    }
+    let Some(list) = raw else {
+        return false;
+    };
+    for token in list.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        if token.eq_ignore_ascii_case("tiled_lighting_classify_cs") {
+            if stage == "compute"
+                && LEAN_COMPUTE_HASHES
+                    .iter()
+                    .any(|prefix| hash.starts_with(prefix))
+            {
+                return true;
+            }
+        } else if hash.starts_with(token) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(windows)]
-fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
+fn sun_tile_lean_compute_guard(stage: &str, hash: &str) -> bool {
+    static ENV: OnceLock<Option<String>> = OnceLock::new();
+    let extra = ENV
+        .get_or_init(|| std::env::var("VICTORY_LEAN_SHADERS").ok())
+        .as_deref();
+    sun_tile_lean_compute_guard_for(stage, hash, extra)
+}
+
+#[cfg(windows)]
+fn translate(container: &[u8], masked: bool, unpromoted: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -330,6 +398,8 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     };
     let host = if masked {
         crate::shader_cache::host_shader_masked(container)?
+    } else if unpromoted {
+        crate::shader_cache::host_shader_unpromoted(container)?
     } else {
         crate::shader_cache::host_shader(container)?
     };
@@ -386,13 +456,14 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         && victory_shader::emit::mesh_link_enabled()
         && victory_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
     let dxil = std::mem::take(&mut host.dxil);
-    let cache_path = crate::shader_cache::cached_path(container, masked);
+    let cache_path = crate::shader_cache::cached_path_and_key(container, masked, unpromoted);
     Ok(Translated {
         mesh_requires_link,
         host,
         dxil: Mutex::new(Some(dxil)),
         reloadable: true,
         cache_path,
+        unpromoted,
         threads,
         used,
         tables,

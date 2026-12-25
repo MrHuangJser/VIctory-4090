@@ -1629,6 +1629,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Per-list cache of steady promoted descriptor tables (`draw/promoted.rs`,
+    /// `VICTORY_PROMOTE_BINDINGS`) with `b3fd7221` anti-poisoning.
+    promoted_cache: promoted::PromotedStageCache,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -1935,6 +1938,7 @@ impl State {
         }
         out.append(&mut self.dynamic);
         self.fresh_tables.clear();
+        self.promoted_cache.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.shared_root_ready.clear();
@@ -3224,6 +3228,7 @@ macro_rules! once {
 
 mod bind;
 mod heap_textures;
+mod promoted;
 mod table_cache;
 
 use heap_textures::*;
@@ -3562,6 +3567,7 @@ impl State {
         self.host_stencil_set = false;
         self.host_depth_bounds_set = false;
         self.fresh_tables.clear();
+        self.promoted_cache.clear();
         self.root_srv_slots.clear();
         self.shared_root_ready.clear();
         self.shared_root_fast_gfx = [(0, 0, 0, 0); 32];
@@ -3688,6 +3694,12 @@ impl State {
         let mask = self.sample_mask?;
         let pixels = (0..4).fold(0, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
         (pixels != 0xf).then_some(pixels)
+    }
+
+    #[inline]
+    pub(super) fn invalidate_compute_root_consts(&mut self) {
+        self.host_root_consts.0[1][0].len = 0;
+        self.host_root_consts.0[1][1].len = 0;
     }
 
     #[inline]
@@ -4190,7 +4202,8 @@ impl State {
     }
 
     /// A user-data dword the host computes for a translated shader
-    /// (`victory_shader::emit::USER_MEMORY_BASE`, `USER_VIEW_ADDRESS`).
+    /// (`victory_shader::emit::USER_MEMORY_BASE`, `USER_VIEW_ADDRESS`,
+    /// `USER_ZERO`, `USER_GROUP_BASE`, `USER_PROMOTED_SRV_SHIFTS`).
     fn host_word(
         &self,
         compute: bool,
@@ -4198,8 +4211,21 @@ impl State {
         slot: u8,
         dword: u32,
         memory: Option<&crate::memory::Ready>,
+        promoted_shifts: u32,
     ) -> u32 {
-        use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        use victory_shader::emit::{
+            USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS, USER_ROOT_ADDRESS,
+            USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO,
+        };
+        if kind == USER_ZERO {
+            return 0;
+        }
+        if kind == USER_GROUP_BASE {
+            return 0;
+        }
+        if kind == USER_PROMOTED_SRV_SHIFTS {
+            return promoted_shifts;
+        }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
@@ -4581,7 +4607,13 @@ impl State {
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
-            && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty())
+            && p.stages.iter().any(|s| {
+                !s.root_uavs.is_empty()
+                    || !s.root_srvs.is_empty()
+                    || !s.promoted_table_srvs.is_empty()
+                    || s.promoted_srv_bundle.is_some()
+                    || s.promoted_table_uavs.is_some()
+            })
             && let Some(heap) = crate::descriptor::lent_heap()
         {
             once!("a dispatch without a view heap that needs one gets the title's");
@@ -4837,6 +4869,17 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("bind.memory_ready", &mut mark);
+            // Resolve promoted static descriptor-table bindings BEFORE setting
+            // `stage.user_data` so `USER_PROMOTED_SRV_SHIFTS` carries the exact
+            // packed 2-bit alignment shifts in one `Set*Root32BitConstants` call.
+            let promoted_shifts = if stage.has_promoted {
+                let Some(shifts) = self.bind_promoted_stage(list, stage, t, compute, writes) else {
+                    return false;
+                };
+                shifts
+            } else {
+                0
+            };
             if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
@@ -4850,8 +4893,14 @@ impl State {
                 };
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                        values[u.index as usize] = self.host_word(
+                            compute,
+                            kind,
+                            u.slot,
+                            u.dword,
+                            memory.as_ref(),
+                            promoted_shifts,
+                        );
                         continue;
                     }
                     let fresh = if u.root == RootType::Table && !made.is_empty() {
@@ -5025,6 +5074,7 @@ impl State {
                             slot,
                             0,
                             None,
+                            0,
                         ));
                     }
                     if srv {
@@ -5137,6 +5187,7 @@ impl State {
             s.refresh(list, a, len);
             if writes {
                 s.shader_writes(list, a, len, pipeline);
+                list.invalidate_card_const_range(s.gpu(a), len);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -5165,6 +5216,7 @@ impl State {
                 }
                 if writes && (!crate::host::declare_once() || entry.uav_written_epoch != cur) {
                     s.shader_writes(list, a, len, pipeline);
+                    list.invalidate_card_const_range(s.gpu(a), len);
                     entry.uav_written_epoch = list.write_epoch();
                 }
             }
@@ -6557,7 +6609,7 @@ impl State {
             }
         }
         // A draw after dispatches waits for them.
-        if kind != DISPATCH {
+        if kind != DISPATCH && kind != crate::indirect::SPLIT_DISPATCH_KIND {
             self.synced();
         }
         if batches() == 3 && self.batch.is_some() && list.batch_written(arguments, len) {
@@ -6723,17 +6775,38 @@ impl State {
             DRAW_PROF[0].fetch_add(ei_lookup_ns, Ordering::Relaxed);
             *t = std::time::Instant::now();
         }
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
-            why("no host signature");
-            return false;
+        // Wide indirect `Dispatch` without a GPU count buffer (`stride == 12`)
+        // uses the 6-segment `USER_GROUP_BASE` split signature (`P0-R3.2-2`)
+        // when the compute shader declares `USER_GROUP_BASE`; `counter.is_some()`
+        // keeps standard `DISPATCH` because the GPU count holds record count `N`.
+        let split_dispatch = (kind == DISPATCH && counter.is_none() && stride == 12)
+            .then(|| {
+                let (param, word) = compute_word(p, victory_shader::emit::USER_GROUP_BASE)?;
+                p.split_dispatch_signature(param, word)
+            })
+            .flatten();
+        let clamp_kind = if split_dispatch.is_some() {
+            crate::indirect::SPLIT_DISPATCH_KIND
+        } else {
+            kind
+        };
+        let signature: &ID3D12CommandSignature = match split_dispatch {
+            Some(sig) => sig,
+            None => {
+                let Some(sig) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+                    .then(|| host_signature(kind, stride))
+                    .flatten()
+                else {
+                    why("no host signature");
+                    return false;
+                };
+                sig
+            }
         };
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             refresh_cached_in(&mut self.indirect_refresh_cache, list, &args, arguments, len);
-            self.batched(list, &args, (arguments, len), kind)
+            self.batched(list, &args, (arguments, len), clamp_kind)
         } else {
             None
         };
@@ -6839,7 +6912,7 @@ impl State {
                             list,
                             (&args.buffer, offset),
                             count_arg,
-                            (kind, step, records),
+                            (clamp_kind, step, records),
                             &unsynced[..n],
                             sync_before,
                         )
@@ -6849,7 +6922,7 @@ impl State {
                     if windowed && records > 1 {
                         crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records), wait)
                     } else {
-                        crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records), wait)
+                        crate::indirect::bound(list, (&args.buffer, offset), count_arg, (clamp_kind, step, records), wait)
                     }
                 };
                 let Some(bounded) = bounded else {
@@ -6909,18 +6982,29 @@ impl State {
         });
         #[cfg(feature = "diagnostics")]
         let wbi_tok = list.wbi_begin(|| format!("indirect k={kind} max={max} {}", p.name));
+        let exec_max = if split_dispatch.is_some() {
+            max.saturating_mul(crate::indirect::DISPATCH_SPLIT_SEGMENTS as u32)
+        } else {
+            max
+        };
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             list.list.ExecuteIndirect(
                 signature,
-                max,
+                exec_max,
                 &bounded,
                 at,
                 counter.as_ref().map(|(s, _)| &s.buffer),
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        if split_dispatch.is_some() {
+            // `D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT` overwrote `USER_GROUP_BASE`
+            // on the GPU; invalidate cached compute root constants so the next
+            // dispatch re-uploads its user-data constants cleanly.
+            self.invalidate_compute_root_consts();
+        }
         #[cfg(feature = "diagnostics")]
         list.wbi_end(wbi_tok);
         if let Some(t) = ei_t.as_ref() {

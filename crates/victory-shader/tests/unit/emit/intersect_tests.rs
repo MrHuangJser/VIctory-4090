@@ -195,6 +195,14 @@ pub(super) fn build_compute_shader(
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         tlas_srvs: lowered.tlas_srvs,
+        promoted_cbvs: lowered.promoted_cbvs,
+        promoted_srvs: lowered.promoted_srvs,
+        promoted_table_srvs: lowered.promoted_table_srvs,
+        promoted_bundle: lowered.promoted_bundle,
+        promoted_samplers: lowered.promoted_samplers,
+        promoted_table_uavs: lowered.promoted_table_uavs,
+        raw_uav_shift_base: lowered.raw_uav_shift_base,
+        packed_shifts: lowered.packed_shifts,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -897,6 +905,14 @@ fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
         .expect("lower");
         HostShader {
             tlas_srvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
             stage: HwStage::Cs,
             dxil: lowered.dxil,
             user_data: lowered.user_data,

@@ -1142,6 +1142,14 @@ fn build_sanitize_ray_desc_uav_shader(
         root_uavs: vec![0],
         root_indexed_views: Vec::new(),
         tlas_srvs: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
     };
     (host, has_fcmp, has_fmax)
 }
@@ -1828,4 +1836,67 @@ fn sanitize_ray_desc_skip_invalid_elides_nine_dummy_selects_and_preserves_canoni
     assert_eq!(s.m.int_k(store_args[0][4]), Some((32, 0x7F)), "valid ray must preserve mask");
     assert_eq!(s.m.int_k(store_args[0][5]), Some((32, 0)), "negative TMin must still clamp to +0.0");
     assert_eq!(s.m.int_k(store_args[0][6]), Some((32, 0)), "-0.0 TMax must still canonicalize to +0.0");
+}
+
+#[test]
+fn is_eliminated_excludes_inline_callback_outer_slice() {
+    let mut plan = Plan::default();
+    plan.by_header.insert(1, 0);
+    plan.skipped_blocks.insert(2);
+    plan.skipped_blocks.insert(3);
+    plan.callback_blocks.insert(2);
+    plan.query_list.push(Query {
+        header: 1,
+        latch: 3,
+        exit: 4,
+        loop_blocks: [1, 2, 3].into_iter().collect(),
+        entry_preds: vec![0],
+        tlas: TlasSource::RootTable { tlas_slot: 0 },
+        origin_vals: [Value(0); 3],
+        dir_vals: [Value(0); 3],
+        tmax_val: Value(0),
+        active_mask: None,
+        tmin: TMin::Zero,
+        instance_mask: InstanceMask::Const(0xFF),
+        const_ray_flags: 0,
+        dyn_ray_flags: None,
+        callback: Some(Callback {
+            kind: CallbackKind::Inline {
+                block: 2,
+                start: 4,
+                end: 9,
+            },
+            cand_t: Value(0),
+            cand_inv_d: None,
+            cand_u: None,
+            cand_v: None,
+            cand_ff: None,
+            cand_tris: Vec::new(),
+            cand_insts: Vec::new(),
+            cand_flags: Vec::new(),
+            committed_t_old: Value(0),
+            committed_tri_old: None,
+            committed_inst_old: None,
+            committed_u_old: None,
+            committed_v_old: None,
+            committed_ff_old: None,
+            commit_decision: CommitDecision::Never,
+            abort_on_commit: false,
+            prebound_lanes: Vec::new(),
+            prebound_mask_phis: Vec::new(),
+            dead_old_dsts: Vec::new(),
+            forwarded_in_loop_vals: Vec::new(),
+        }),
+        accumulators: Vec::new(),
+        live_outs: Vec::new(),
+    });
+
+    assert!(plan.is_eliminated(1, 0), "lifted header must be eliminated");
+    assert!(plan.is_eliminated(3, 0), "non-callback skipped block must be eliminated");
+    assert!(plan.is_eliminated(2, 0), "inst before inline callback start must be eliminated");
+    assert!(plan.is_eliminated(2, 3), "inst at start - 1 must be eliminated");
+    assert!(!plan.is_eliminated(2, 4), "inst at inline callback start must stay live");
+    assert!(!plan.is_eliminated(2, 8), "inst at inline callback end - 1 must stay live");
+    assert!(plan.is_eliminated(2, 9), "inst at inline callback end must be eliminated");
+    assert!(!plan.is_eliminated(4, 0), "post-loop exit block must stay live");
 }

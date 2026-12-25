@@ -162,6 +162,15 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
     if on() { claim(resource, first, there) } else { None }
 }
 
+/// Whether `copy`'s background copy-queue upload is still in flight
+/// (`ahead == PENDING`). Used by `draw/promoted.rs` (`PromotedStageCache`) to
+/// prevent caching a placeholder/neutral descriptor before the real texture
+/// finishes uploading (`b3fd7221`).
+#[inline]
+pub(crate) fn is_pending(copy: &HostTexture) -> bool {
+    copy.ahead.load(Ordering::Acquire) == PENDING
+}
+
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if WORKERS_CLOSED.load(Ordering::Acquire) {
         return None;

@@ -411,3 +411,36 @@ fn shader_release_dxil_frees_ram_and_reloads_identically() {
         "reload must not re-pin dxil back into RAM"
     );
 }
+
+#[test]
+fn r3_sun_tile_lean_compute_guard_matches_builtins_alias_and_env_override() {
+    use super::sun_tile_lean_compute_guard_for;
+
+    // Built-in `tiled_lighting_classify_cs` hashes trigger on compute stage only.
+    assert!(sun_tile_lean_compute_guard_for("compute", "2f03a2df10503cef", None));
+    assert!(sun_tile_lean_compute_guard_for("compute", "9991e29feaa26e3e", None));
+    assert!(!sun_tile_lean_compute_guard_for("pixel", "2f03a2df10503cef", None));
+    assert!(!sun_tile_lean_compute_guard_for("compute", "0123456789abcdef", None));
+
+    // `VICTORY_LEAN_SHADERS` adds custom prefixes and recognizes the alias.
+    assert!(sun_tile_lean_compute_guard_for(
+        "compute",
+        "deadbeef12345678",
+        Some("tiled_lighting_classify_cs, deadbeef")
+    ));
+    assert!(sun_tile_lean_compute_guard_for(
+        "pixel",
+        "deadbeef12345678",
+        Some("deadbeef")
+    ));
+    assert!(!sun_tile_lean_compute_guard_for(
+        "compute",
+        "cafebabe00000000",
+        Some("deadbeef")
+    ));
+
+    // Explicit `0` / `none` / `off` disables even the built-in list for A/B testing.
+    assert!(!sun_tile_lean_compute_guard_for("compute", "2f03a2df10503cef", Some("0")));
+    assert!(!sun_tile_lean_compute_guard_for("compute", "9991e29feaa26e3e", Some("none")));
+    assert!(!sun_tile_lean_compute_guard_for("compute", "2f03a2df10503cef", Some("OFF")));
+}

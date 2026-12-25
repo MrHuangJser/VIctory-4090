@@ -210,6 +210,14 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
 
     let shader = HostShader {
         tlas_srvs: lowered.tlas_srvs,
+        promoted_cbvs: lowered.promoted_cbvs,
+        promoted_srvs: lowered.promoted_srvs,
+        promoted_table_srvs: lowered.promoted_table_srvs,
+        promoted_bundle: lowered.promoted_bundle,
+        promoted_samplers: lowered.promoted_samplers,
+        promoted_table_uavs: lowered.promoted_table_uavs,
+        raw_uav_shift_base: lowered.raw_uav_shift_base,
+        packed_shifts: lowered.packed_shifts,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2240,6 +2248,14 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
 
     let shader = HostShader {
         tlas_srvs: lowered.tlas_srvs,
+        promoted_cbvs: lowered.promoted_cbvs,
+        promoted_srvs: lowered.promoted_srvs,
+        promoted_table_srvs: lowered.promoted_table_srvs,
+        promoted_bundle: lowered.promoted_bundle,
+        promoted_samplers: lowered.promoted_samplers,
+        promoted_table_uavs: lowered.promoted_table_uavs,
+        raw_uav_shift_base: lowered.raw_uav_shift_base,
+        packed_shifts: lowered.packed_shifts,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2452,6 +2468,14 @@ fn build_table_typed_cs(
     })?;
     let shader = HostShader {
         tlas_srvs: lowered.tlas_srvs,
+        promoted_cbvs: lowered.promoted_cbvs,
+        promoted_srvs: lowered.promoted_srvs,
+        promoted_table_srvs: lowered.promoted_table_srvs,
+        promoted_bundle: lowered.promoted_bundle,
+        promoted_samplers: lowered.promoted_samplers,
+        promoted_table_uavs: lowered.promoted_table_uavs,
+        raw_uav_shift_base: lowered.raw_uav_shift_base,
+        packed_shifts: lowered.packed_shifts,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2956,6 +2980,14 @@ fn resource_heap_cbv_and_null_slots_never_mismatch_raw_buffer_loads() {
         .expect("lower");
         let shader = HostShader {
             tlas_srvs: lowered.tlas_srvs,
+            promoted_cbvs: lowered.promoted_cbvs,
+            promoted_srvs: lowered.promoted_srvs,
+            promoted_table_srvs: lowered.promoted_table_srvs,
+            promoted_bundle: lowered.promoted_bundle,
+            promoted_samplers: lowered.promoted_samplers,
+            promoted_table_uavs: lowered.promoted_table_uavs,
+            raw_uav_shift_base: lowered.raw_uav_shift_base,
+            packed_shifts: lowered.packed_shifts,
             stage: HwStage::Cs,
             dxil: lowered.dxil,
             user_data: lowered.user_data,
