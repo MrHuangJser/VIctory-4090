@@ -6,6 +6,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Where to resume
 
+- **R0–R3 cross-fork refactoring (native 1440p HWRT past 40 FPS & two-run live sign-off)**: [2026-12-25 R0–R3 refactoring measurements & review record](performance/2026-12-25-vodka-refactor-r0-r3.md) (native Enhanced Texture Barriers, dedicated `COMPUTE`-queue GPU detiling, `VSH5` single cache upgrade, retained `hoist_vertex_stores`, and cross-`BarrierX` coalescing; `cce3d998` Run 1 `40.36 FPS` / Run 2 `36.20 FPS` (`38.28 FPS` 2-run mean), `12,204` unique frames with `2` residual low-frequency 1-frame canopy dropouts in Run 2 and `0` character/road/texture defects).
 - [Mirror TAA weights](graphics/2026-12-16-mirror-taa.md) — R14 null-weight guard; R15 merges 0.7.6 and PSO warmup; R16 covers the fork push, build and in-place update. [R17 loading worker measurements](performance/2026-12-16-vodka-pso.md).
 - [Dark areas on the reflected character](graphics/2026-12-16-mirror-dark.md) — R1–R11 cover stage capture and the current-frame comparison.
 - [Vodka comparison](engineering/2026-12-15-vodka-review.md) — next: matched first-run checks.
@@ -74,6 +75,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 - [J079–J084 · Barriers, transfers, mapping locks and GPU gaps](performance/2026-12-09-transfer.md)
 - [J099–J104 · Frame pacing, foliage and write-watch](performance/2026-12-11-pacing.md)
 - [12-14 · Native 1440p (HWRT on, no upscaling/FG) multi-wave optimization & strip audit (Waves 1–16)](performance/2026-12-14-native-2k-40fps-optimization.md)
+- [12-25 · R0–R3 cross-fork refactoring (native Enhanced Texture Barriers, GPU detiling, single shader cache upgrade & zero-flicker sign-off)](performance/2026-12-25-vodka-refactor-r0-r3.md)
 
 ## Engineering and tools
 

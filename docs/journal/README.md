@@ -6,6 +6,7 @@
 
 ## 从这里继续
 
+- **R0–R3 跨仓吸收重构（原生 1440p HWRT 突破 40 FPS 与双跑实测收口）**：[2026-12-25 R0–R3 重构实测与审校记录](performance/2026-12-25-vodka-refactor-r0-r3.md)（原生 Enhanced Texture Barriers、独立 `COMPUTE` 队列 GPU 反平铺、`VSH5` 单次缓存升级、`hoist_vertex_stores` 保留与跨 `BarrierX` 合批；`cce3d998` Run 1 `40.36 FPS` / Run 2 `36.20 FPS`（双跑均值 `38.28 FPS`）、合计 `12,204` 唯一帧仅 Run 2 残余 `2` 处低频 1 帧树冠剔除，0 躯干/路面/纹理破损）。
 - [镜面 TAA 权重](graphics/2026-12-16-mirror-taa.md)：R14 空权重保护，R15 合并 0.7.6 和 PSO 预热，R16 推送 fork、构建与原位更新。[R17 加载期线程实测](performance/2026-12-16-vodka-pso.md)。
 - [镜中人物暗部](graphics/2026-12-16-mirror-dark.md)：R1–R11 包括分阶段采集与当前帧直通对照。
 - [Vodka 对照与迁移取舍](engineering/2026-12-15-vodka-review.md)：下一步对照首启。
@@ -74,6 +75,7 @@
 - [J079–J084 · 屏障、传送、映射锁和 GPU 空档](performance/2026-12-09-transfer.md)
 - [J099–J104 · 帧节奏、植被与写监视](performance/2026-12-11-pacing.md)
 - [12-14 · 原生 1440p（HWRT 开、无超分/插帧）多轮性能优化与清退审计（Waves 1–16）](performance/2026-12-14-native-2k-40fps-optimization.md)
+- [12-25 · R0–R3 跨仓吸收重构（原生 Enhanced Texture Barriers、GPU 反平铺、单次着色器缓存升级与零闪烁收口）](performance/2026-12-25-vodka-refactor-r0-r3.md)
 
 ## 工程与工具
 
