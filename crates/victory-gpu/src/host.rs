@@ -2617,6 +2617,9 @@ pub(crate) struct HostList {
     /// so `commit_in_list_writes` / `discard_pending_writes` skip locking
     /// `deferred` on the ~95% of draws with no shader UAV writes.
     has_pending_writes: std::sync::atomic::AtomicBool,
+    /// Fast lock-free flag: `true` once `deferred.in_list_writes` is non-empty
+    /// in this open recording (`reset` clears it).
+    has_in_list_writes: std::sync::atomic::AtomicBool,
     /// Fast atomic state mirroring `deferred.batch_writes`:
     /// `0` = `None`, `1` = `Some(empty)`, `2` = `Some(non_empty)`. Lets
     /// `batch_written` and `note_batch_write` skip locking `deferred`.
@@ -5844,6 +5847,7 @@ impl Host {
                 reset_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
                 refresh_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
                 has_pending_writes: std::sync::atomic::AtomicBool::new(false),
+                has_in_list_writes: std::sync::atomic::AtomicBool::new(false),
                 batch_write_state: std::sync::atomic::AtomicU8::new(0),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 last_reset_calls: std::sync::atomic::AtomicU64::new(0),

@@ -609,6 +609,7 @@ impl HostList {
         self.reset_gen.store(next_epoch(), Ordering::Relaxed);
         self.bump_refresh_gen();
         self.has_pending_writes.store(false, Ordering::Relaxed);
+        self.has_in_list_writes.store(false, Ordering::Relaxed);
         self.batch_write_state.store(0, Ordering::Relaxed);
         self.bump_write_epoch();
         self.changed_something();
@@ -2082,7 +2083,7 @@ impl HostList {
                 if !plan.scatter.is_empty()
                     && let Some(h) = host()
                 {
-                    super::fedscatter::record(&h.device, list, &plan.scatter);
+                    super::fedscatter::record(&h.device, list, &plan.scatter, self.is_compute);
                 }
                 #[cfg(feature = "diagnostics")]
                 wbi::end_standalone(list, wbi_tok, "prelude");
@@ -2783,6 +2784,29 @@ impl HostList {
             .invalidate_range(gpu, len);
     }
 
+    /// Returns `true` iff this open command list has already committed a GPU
+    /// write overlapping `[address, address + len)` (`#2070` / `#2075`).
+    /// Fast-exits with a single atomic load when no in-list writes exist and
+    /// checks the bounding box `in_list_writes_bounds` before scanning spans.
+    pub(crate) fn has_in_list_write_overlap(&self, address: usize, len: usize) -> bool {
+        if len == 0 || !self.has_in_list_writes.load(Ordering::Acquire) {
+            return false;
+        }
+        let r_lo = address;
+        let r_hi = address.saturating_add(len);
+        let deferred = self.deferred();
+        if !deferred
+            .in_list_writes_bounds
+            .is_some_and(|(w_lo, w_hi)| r_lo < w_hi && r_hi > w_lo)
+        {
+            return false;
+        }
+        deferred
+            .in_list_writes
+            .iter()
+            .any(|(_, w_lo, w_hi, _)| r_lo < *w_hi && *w_lo < r_hi)
+    }
+
     pub(crate) fn defer_refresh(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
@@ -3097,6 +3121,9 @@ impl HostList {
                 } else {
                     deferred.in_list_writes.push((writer, lo, hi, seq));
                 }
+            }
+            if !deferred.in_list_writes.is_empty() {
+                self.has_in_list_writes.store(true, Ordering::Release);
             }
             if !hit_readers.is_empty() {
                 // Only bump `refresh_gen` when a previously refreshed shadow

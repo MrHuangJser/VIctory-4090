@@ -6089,6 +6089,17 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
         .then_some((r.desc.width, r.desc.height, r.desc.format))
 }
 
+/// Returns `(dimension, depth_or_array_size, sample_count)` straight from the
+/// title resource's [`ResourceDesc`] without requiring a materialized host copy.
+#[cfg(windows)]
+pub(crate) fn texture_desc_dims(this: This) -> Option<(u32, u16, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    Some((r.desc.dimension, r.desc.depth_or_array_size, r.desc.sample_count))
+}
+
 /// Whether `this` is a single-sample 2D render target (`ALLOW_RENDER_TARGET`)
 /// explicitly laid out linearly (`D3D12_TEXTURE_LAYOUT_ROW_MAJOR = 1` or Xbox
 /// `0x100 | Swizzle::LINEAR = 0x100`), at least `64x64`, and not a display

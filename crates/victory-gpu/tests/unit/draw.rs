@@ -741,15 +741,18 @@ fn r3_promoted_stage_cache_blocks_ahead_pending_placeholder_null_and_unready_poi
     let mut cache = PromotedStageCache::default();
     let key = PromotedCacheKey {
         reset_gen: 7,
-        write_epoch: 11,
-        tex_write_epoch: 3,
+        heap_gen: 3,
         heap_id: 1,
         stage_id: 0x1000,
         compute: false,
         param: 5,
         fingerprint: 0x1234_5678_9abc_def0,
     };
-    let val = PromotedCacheEntry { base_slot: 42, shifts: 0x0000_000d };
+    let val = PromotedCacheEntry {
+        base_slot: 42,
+        shifts: 0x0000_000d,
+        sync_targets: Vec::new(),
+    };
 
     // Any single anti-poisoning flag (`ahead::is_pending`, placeholder, null/refused, unready raw)
     // MUST block insertion so subsequent draws re-evaluate once real textures/buffers land.
@@ -761,7 +764,7 @@ fn r3_promoted_stage_cache_blocks_ahead_pending_placeholder_null_and_unready_poi
     ];
     for flags in poisoned_cases {
         assert!(!flags.is_steady());
-        assert!(!cache.insert_if_steady(key, val, flags));
+        assert!(!cache.insert_if_steady(key, val.clone(), flags));
         assert!(cache.get(&key).is_none());
         assert_eq!(cache.len(), 0);
     }
@@ -769,13 +772,16 @@ fn r3_promoted_stage_cache_blocks_ahead_pending_placeholder_null_and_unready_poi
     // All flags clear -> steady -> caches cleanly and returns exact entry.
     let steady = PromotedSteadyFlags::default();
     assert!(steady.is_steady());
-    assert!(cache.insert_if_steady(key, val, steady));
-    assert_eq!(cache.get(&key), Some(val));
+    assert!(cache.insert_if_steady(key, val.clone(), steady));
+    let got = cache.get(&key).expect("steady entry must hit");
+    assert_eq!(got.base_slot, val.base_slot);
+    assert_eq!(got.shifts, val.shifts);
     assert_eq!(cache.len(), 1);
 
-    // Different epoch / fingerprint misses; `clear()` resets completely.
+    // Different `heap_gen` (e.g. texture eviction or TLAS rebuild) misses;
+    // `clear()` resets completely.
     let mut key2 = key;
-    key2.tex_write_epoch += 1;
+    key2.heap_gen += 1;
     assert!(cache.get(&key2).is_none());
     cache.clear();
     assert_eq!(cache.len(), 0);
@@ -897,8 +903,7 @@ fn r3_promoted_stage_cache_isolates_distinct_stages_and_compute_flag_for_same_pa
 
     let stage_a = PromotedCacheKey {
         reset_gen: 1,
-        write_epoch: 2,
-        tex_write_epoch: 3,
+        heap_gen: 3,
         heap_id: 9,
         stage_id: 0xaaaa_0000,
         compute: false,
@@ -908,26 +913,43 @@ fn r3_promoted_stage_cache_isolates_distinct_stages_and_compute_flag_for_same_pa
     let stage_b = PromotedCacheKey { stage_id: 0xbbbb_0000, ..stage_a };
     let stage_a_compute = PromotedCacheKey { compute: true, ..stage_a };
 
-    let entry_a = PromotedCacheEntry { base_slot: 10, shifts: 0x0000_0003 };
-    let entry_b = PromotedCacheEntry { base_slot: 20, shifts: 0xc000_0000 };
-    let entry_c = PromotedCacheEntry { base_slot: 30, shifts: 0x0000_000c };
+    let entry_a = PromotedCacheEntry {
+        base_slot: 10,
+        shifts: 0x0000_0003,
+        sync_targets: Vec::new(),
+    };
+    let entry_b = PromotedCacheEntry {
+        base_slot: 20,
+        shifts: 0xc000_0000,
+        sync_targets: Vec::new(),
+    };
+    let entry_c = PromotedCacheEntry {
+        base_slot: 30,
+        shifts: 0x0000_000c,
+        sync_targets: Vec::new(),
+    };
 
-    assert!(cache.insert_if_steady(stage_a, entry_a, steady));
+    assert!(cache.insert_if_steady(stage_a, entry_a.clone(), steady));
     assert!(cache.get(&stage_b).is_none(), "distinct stage must not hit stage_a cache");
     assert!(cache.get(&stage_a_compute).is_none(), "compute side must not hit graphics cache");
 
-    assert!(cache.insert_if_steady(stage_b, entry_b, steady));
-    assert!(cache.insert_if_steady(stage_a_compute, entry_c, steady));
+    assert!(cache.insert_if_steady(stage_b, entry_b.clone(), steady));
+    assert!(cache.insert_if_steady(stage_a_compute, entry_c.clone(), steady));
 
-    assert_eq!(cache.get(&stage_a), Some(entry_a));
-    assert_eq!(cache.get(&stage_b), Some(entry_b));
-    assert_eq!(cache.get(&stage_a_compute), Some(entry_c));
+    assert_eq!(cache.get(&stage_a).map(|e| (e.base_slot, e.shifts)), Some((10, 0x0000_0003)));
+    assert_eq!(cache.get(&stage_b).map(|e| (e.base_slot, e.shifts)), Some((20, 0xc000_0000)));
+    assert_eq!(
+        cache.get(&stage_a_compute).map(|e| (e.base_slot, e.shifts)),
+        Some((30, 0x0000_000c))
+    );
 }
 
 #[test]
 fn r3_promoted_view_matches_and_2d_to_2darray_adaptation_enforce_shape_safety() {
     use crate::descriptor::View;
-    use crate::descriptor::host::{adapt_promoted_array_view, promoted_view_matches};
+    use crate::descriptor::host::{
+        adapt_promoted_array_view, promoted_view_matches, texture_dims_to_dxil_shape,
+    };
 
     let mut tex2d_srv = [0u32; 10];
     tex2d_srv[0] = 28; // R8G8B8A8_UNORM
@@ -993,4 +1015,39 @@ fn r3_promoted_view_matches_and_2d_to_2darray_adaptation_enforce_shape_safety() 
     assert!(promoted_view_matches(&v_raw_buf, 11, false));
     assert!(!promoted_view_matches(&v_raw_buf, 10, false));
     assert!(adapt_promoted_array_view(&v_raw_buf, 7, false).is_none());
+
+    // `#2073`/`#2074`: `texture_dims_to_dxil_shape` resolves default texture shapes
+    // directly from `ResourceDesc` dimensions without requiring `made_copy`.
+    assert_eq!(texture_dims_to_dxil_shape(2, 1, 1), Some(1)); // Texture1D
+    assert_eq!(texture_dims_to_dxil_shape(2, 4, 1), Some(6)); // Texture1DArray
+    assert_eq!(texture_dims_to_dxil_shape(3, 1, 1), Some(2)); // Texture2D
+    assert_eq!(texture_dims_to_dxil_shape(3, 6, 1), Some(7)); // Texture2DArray
+    assert_eq!(texture_dims_to_dxil_shape(3, 1, 4), Some(3)); // Texture2DMS
+    assert_eq!(texture_dims_to_dxil_shape(3, 2, 4), Some(8)); // Texture2DMSArray
+    assert_eq!(texture_dims_to_dxil_shape(4, 16, 1), Some(4)); // Texture3D
+    assert_eq!(texture_dims_to_dxil_shape(1, 1, 1), None); // Buffer
+
+    // `#2075`: Placed texture with omitted explicit `ViewDimension` (`desc[1] == 0`)
+    // infers its shape from the packed console resource header and adapts 2D -> 2DArray.
+    let mut placed_tex2d_res = [0u32; 14];
+    placed_tex2d_res[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+    placed_tex2d_res[7] = 1 | (5 << 16); // DepthOrArraySize=1, MipLevels=5
+    placed_tex2d_res[9] = 1; // SampleCount=1
+    let mut placed_default_desc = [0u32; 16];
+    placed_default_desc[0] = 28; // Format
+    placed_default_desc[1] = 0; // Omitted ViewDimension
+    let v_placed_default = View::Placed(false, placed_tex2d_res, placed_default_desc);
+    assert!(promoted_view_matches(&v_placed_default, 2, false));
+    assert!(!promoted_view_matches(&v_placed_default, 7, false));
+    let adapted_placed = adapt_promoted_array_view(&v_placed_default, 7, false)
+        .expect("default-desc placed Texture2D must adapt to Texture2DArray");
+    assert!(promoted_view_matches(&adapted_placed, 7, false));
+
+    // `#2078` (`P0-R3.3-1`): `PROMOTED_CPU_VIEWS` texture entries survive across
+    // frames while `tex_gen` matches, whereas buffer entries expire across frames.
+    use crate::descriptor::host::promoted_cpu_entry_valid;
+    assert!(promoted_cpu_entry_valid(true, 10, 11, 5, 5));
+    assert!(!promoted_cpu_entry_valid(true, 10, 10, 5, 6));
+    assert!(promoted_cpu_entry_valid(false, 10, 10, 5, 6));
+    assert!(!promoted_cpu_entry_valid(false, 10, 11, 5, 5));
 }

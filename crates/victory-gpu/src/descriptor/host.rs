@@ -4022,164 +4022,48 @@ impl HostHeap {
     /// Writes a DXIL-shape-matched null SRV or UAV descriptor into dynamic slot
     /// `index` for promoted table bindings (`PROMOTED_TABLE_SRV_SPACE`), where
     /// `encoded_shape` is `(dxil_shape & 0x7F) | (0x80 if uint)`.
+    /// Uses a pre-built non-shader-visible CPU descriptor pool so repeated null
+    /// slots copy via `CopyDescriptorsSimple` instead of calling
+    /// `CreateShaderResourceView` / `CreateUnorderedAccessView` per draw.
     pub(crate) fn make_promoted_null(&self, index: u32, encoded_shape: u8, uav: bool) {
         let shape = encoded_shape & 0x7F;
         if shape == 11 {
             if uav {
                 self.null_raw_uav_at(index);
             } else {
-                self.null_raw_at(index);
+                self.null_raw_batched(index);
+            }
+            return;
+        }
+        if let Some(src) = cached_promoted_null(encoded_shape, uav) {
+            self.copy_from(index, src);
+            self.clear_twin(index);
+            if index < self.count {
+                self.write_stride(index, 0);
+            }
+            if index < self.count
+                || self.kept_raw.get(index as usize).is_some_and(|h| {
+                    h.load(std::sync::atomic::Ordering::Acquire) != 0
+                })
+            {
+                self.keep(index, None);
             }
             return;
         }
         let Some(host) = host() else { return };
-        let fmt = if encoded_shape & 0x80 != 0 {
-            DXGI_FORMAT_R32G32B32A32_UINT
-        } else {
-            DXGI_FORMAT_R32G32B32A32_FLOAT
-        };
-        if uav {
-            let desc = match shape {
-                1 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1D,
-                    ..Default::default()
-                },
-                4 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
-                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                        Texture3D: D3D12_TEX3D_UAV { WSize: 1, ..Default::default() },
-                    },
-                },
-                6 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
-                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                        Texture1DArray: D3D12_TEX1D_ARRAY_UAV { ArraySize: 1, ..Default::default() },
-                    },
-                },
-                7 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
-                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                        Texture2DArray: D3D12_TEX2D_ARRAY_UAV { ArraySize: 1, ..Default::default() },
-                    },
-                },
-                10 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_UAV { NumElements: 1, ..Default::default() },
-                    },
-                },
-                _ => D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                    ..Default::default()
-                },
-            };
-            // SAFETY: a slot of our heap; null resource is valid with an explicit desc.
-            unsafe {
-                host.device.CreateUnorderedAccessView(
-                    None::<&ID3D12Resource>,
-                    None::<&ID3D12Resource>,
-                    Some(&desc),
-                    self.at(index),
-                );
-            }
-        } else {
-            let desc = match shape {
-                1 => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture1D: D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() },
-                    },
-                },
-                4 => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() },
-                    },
-                },
-                5 => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        TextureCube: D3D12_TEXCUBE_SRV { MipLevels: 1, ..Default::default() },
-                    },
-                },
-                6 => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            ..Default::default()
-                        },
-                    },
-                },
-                7 => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            ..Default::default()
-                        },
-                    },
-                },
-                9 => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
-                            MipLevels: 1,
-                            NumCubes: 1,
-                            ..Default::default()
-                        },
-                    },
-                },
-                10 => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_SRV { NumElements: 1, ..Default::default() },
-                    },
-                },
-                _ => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
-                    },
-                },
-            };
-            // SAFETY: a slot of our heap; null resource is valid with an explicit desc.
-            unsafe {
-                host.device.CreateShaderResourceView(
-                    None::<&ID3D12Resource>,
-                    Some(&desc),
-                    self.at(index),
-                );
-            }
-        }
+        write_promoted_null_desc(&host.device, encoded_shape, uav, self.at(index));
         self.put(index);
         self.clear_twin(index);
-        self.write_stride(index, 0);
-        self.keep(index, None);
+        if index < self.count {
+            self.write_stride(index, 0);
+        }
+        if index < self.count
+            || self.kept_raw.get(index as usize).is_some_and(|h| {
+                h.load(std::sync::atomic::Ordering::Acquire) != 0
+            })
+        {
+            self.keep(index, None);
+        }
     }
 
     /// Writes `view` into dynamic slot `index` for a promoted table SRV/UAV
@@ -4206,20 +4090,531 @@ impl HostHeap {
             return false;
         };
         let made = make_twinned_pinned(effective, self.at(index), None);
+        // `#2074`: outer `Some((kept, slab_pin))` denotes successful creation;
+        // `kept == None` is valid for views that require no extra pinned
+        // resource and MUST NOT overwrite the descriptor with a null view.
         let Some((kept, slab_pin)) = made else {
             self.make_promoted_null(index, encoded_shape, uav);
             return false;
         };
-        if kept.is_none() {
-            self.make_promoted_null(index, encoded_shape, uav);
-            return false;
-        }
         self.put(index);
         self.clear_twin(index);
-        self.write_stride(index, view_stride_word(effective));
-        self.keep_slab(index, kept, slab_pin);
+        if index < self.count {
+            self.write_stride(index, view_stride_word(effective));
+        }
+        if index >= self.count && slab_pin.is_none() {
+            if let Some(res) = kept.as_ref() {
+                let frame = crate::frame::current();
+                let mut retired = Vec::new();
+                DYNAMIC_PIN_TLS.with(|tls| {
+                    let mut tls = tls.borrow_mut();
+                    self.pin_dynamic_ref_with(frame, res, &mut tls, &mut retired);
+                });
+                if !retired.is_empty() {
+                    crate::host::retire_resources(retired);
+                }
+            }
+        } else {
+            self.keep_slab(index, kept, slab_pin);
+        }
         true
     }
+
+    /// Zero-rebuild counterpart of [`Self::make_promoted_view`]: when `view`
+    /// matches `encoded_shape` directly (no `2D -> 2DArray` adaptation) and
+    /// `words` identifies a non-CBV, non-TLAS console descriptor record, first
+    /// probes the thread-local [`LIST_VIEWS`] read-only and otherwise uses the
+    /// dedicated thread-local non-shader-visible [`PROMOTED_CPU_VIEWS`] cache
+    /// (`D3D12_DESCRIPTOR_HEAP_FLAG_NONE`) via `CopyDescriptorsSimple` (`#2070`,
+    /// `#2078` `P0-R3.3-1`). Never writes into shared `LIST_VIEWS` so non-promoted
+    /// table bindings never observe incomplete `ListView` metadata.
+    pub(crate) fn make_promoted_view_cached(
+        &self,
+        index: u32,
+        words: Option<[u32; 3]>,
+        view: &View,
+        encoded_shape: u8,
+        uav: bool,
+    ) -> bool {
+        if !self.sampler
+            && let Some(w) = words
+            && !matches!(view, View::Constant(..))
+            && tlas_view_va(view).is_none()
+            && promoted_view_matches(view, encoded_shape, uav)
+        {
+            let frame = crate::frame::current();
+            let epoch = list_views_generation(frame);
+            let tex_gen = LIST_VIEWS_TEX_GEN.load(std::sync::atomic::Ordering::Acquire);
+            let key = view_key(w);
+            // 1. Pure read-only probe of shared `LIST_VIEWS` (zero mutation):
+            //    if an earlier non-promoted draw on this thread already created
+            //    this exact CPU descriptor, copy it directly.
+            let hit_list_views = LIST_VIEWS.with(|cell| {
+                let guard = cell.borrow();
+                let views = guard.as_ref()?;
+                if views.epoch != epoch {
+                    return None;
+                }
+                let made = views.get(key)?;
+                if !made.valid_for(frame, tex_gen) {
+                    return None;
+                }
+                let src = views.slot(made.at());
+                self.copy_from(index, src);
+                self.clear_twin(index);
+                if index < self.count {
+                    self.write_stride(index, made.stride_word);
+                    self.keep_ref(index, made.kept_ref_with(&views.pb_shadows));
+                } else if let Some(res) = made.kept_ref_with(&views.pb_shadows) {
+                    let mut retired = Vec::new();
+                    DYNAMIC_PIN_TLS.with(|tls| {
+                        let mut tls = tls.borrow_mut();
+                        self.pin_dynamic_ref_with(frame, res, &mut tls, &mut retired);
+                    });
+                    if !retired.is_empty() {
+                        crate::host::retire_resources(retired);
+                    }
+                }
+                Some(true)
+            });
+            if let Some(ok) = hit_list_views {
+                return ok;
+            }
+            // 2. Dedicated thread-local non-shader-visible `PROMOTED_CPU_VIEWS`
+            //    cache: textures validate against `(epoch, tex_gen)`; buffers
+            //    validate strictly within the same `(epoch, frame)`.
+            let is_tex = is_texture_view(view);
+            let copied = PROMOTED_CPU_VIEWS.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if guard.is_none() {
+                    *guard = PromotedCpuViews::new();
+                }
+                let cache = guard.as_mut()?;
+                if cache.epoch != epoch {
+                    cache.epoch = epoch;
+                    cache.next = 0;
+                    cache.entries.clear();
+                }
+                if let Some(entry) = cache.entries.get(&key)
+                    && promoted_cpu_entry_valid(
+                        entry.is_texture,
+                        entry.frame,
+                        frame,
+                        entry.tex_gen,
+                        tex_gen,
+                    )
+                {
+                    self.copy_from(index, cache.slot(entry.slot));
+                    self.clear_twin(index);
+                    if index < self.count {
+                        self.write_stride(index, entry.stride_word);
+                        self.keep_ref(index, entry.kept.as_ref());
+                    } else if let Some(res) = entry.kept.as_ref() {
+                        let mut retired = Vec::new();
+                        DYNAMIC_PIN_TLS.with(|tls| {
+                            let mut tls = tls.borrow_mut();
+                            self.pin_dynamic_ref_with(frame, res, &mut tls, &mut retired);
+                        });
+                        if !retired.is_empty() {
+                            crate::host::retire_resources(retired);
+                        }
+                    }
+                    return Some(true);
+                }
+                if cache.next >= PromotedCpuViews::SLOTS {
+                    cache.next = 0;
+                    cache.entries.clear();
+                }
+                let at = cache.next;
+                let dst_cpu = cache.slot(at);
+                let (kept, slab_pin) = make_twinned_pinned(view, dst_cpu, None)?;
+                self.copy_from(index, dst_cpu);
+                self.clear_twin(index);
+                let stride_word = view_stride_word(view);
+                if slab_pin.is_some() {
+                    if index < self.count {
+                        self.write_stride(index, stride_word);
+                    }
+                    self.keep_slab(index, kept, slab_pin);
+                    return Some(true);
+                }
+                if index < self.count {
+                    self.write_stride(index, stride_word);
+                    self.keep_ref(index, kept.as_ref());
+                } else if let Some(res) = kept.as_ref() {
+                    let mut retired = Vec::new();
+                    DYNAMIC_PIN_TLS.with(|tls| {
+                        let mut tls = tls.borrow_mut();
+                        self.pin_dynamic_ref_with(frame, res, &mut tls, &mut retired);
+                    });
+                    if !retired.is_empty() {
+                        crate::host::retire_resources(retired);
+                    }
+                }
+                cache.next = at + 1;
+                cache.entries.insert(
+                    key,
+                    PromotedCpuEntry {
+                        slot: at,
+                        frame,
+                        tex_gen,
+                        is_texture: is_tex,
+                        stride_word,
+                        kept,
+                    },
+                );
+                Some(true)
+            });
+            if let Some(ok) = copied {
+                return ok;
+            }
+        }
+        self.make_promoted_view(index, view, encoded_shape, uav)
+    }
+
+    /// Lock-free check whether title slot `index` is already mirrored in this
+    /// heap from the exact console descriptor record `words`.
+    #[inline]
+    pub(crate) fn slot_quick_matches(&self, index: u32, words: [u32; 3]) -> bool {
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        self.quick
+            .get(index as usize)
+            .is_some_and(|k| k.load(Ordering::Acquire) == key)
+    }
+}
+
+/// Validity predicate for [`PromotedCpuEntry`]: textures stay valid across
+/// frames while `tex_gen` matches; buffers validate strictly within the same
+/// frame so next-frame `Shadow` migration/reallocation never reuses stale CPU
+/// descriptors (`#2078` `P0-R3.3-1`).
+#[inline]
+pub(crate) fn promoted_cpu_entry_valid(
+    is_texture: bool,
+    entry_frame: u64,
+    cur_frame: u64,
+    entry_tex_gen: u64,
+    cur_tex_gen: u64,
+) -> bool {
+    if is_texture {
+        entry_tex_gen == cur_tex_gen
+    } else {
+        entry_frame == cur_frame
+    }
+}
+
+struct PromotedCpuEntry {
+    slot: u32,
+    frame: u64,
+    tex_gen: u64,
+    is_texture: bool,
+    stride_word: u32,
+    kept: Option<ID3D12Resource>,
+}
+
+struct PromotedCpuViews {
+    _heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+    epoch: (u64, u64),
+    next: u32,
+    entries: std::collections::HashMap<u64, PromotedCpuEntry>,
+}
+
+impl PromotedCpuViews {
+    const SLOTS: u32 = 2048;
+
+    fn new() -> Option<Self> {
+        let host = host()?;
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: Self::SLOTS,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: plain non-shader-visible CPU descriptor heap creation.
+        let heap: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc).ok()? };
+        // SAFETY: live descriptor heap and device.
+        let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        // SAFETY: live device.
+        let step = unsafe {
+            host.device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        } as usize;
+        Some(Self {
+            _heap: heap,
+            start,
+            step,
+            epoch: (0, 0),
+            next: 0,
+            entries: std::collections::HashMap::with_capacity(256),
+        })
+    }
+
+    #[inline]
+    fn slot(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + index as usize * self.step }
+    }
+}
+
+thread_local! {
+    static PROMOTED_CPU_VIEWS: std::cell::RefCell<Option<PromotedCpuViews>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Global descriptor-heap / texture-eviction generation for `PromotedStageCache`
+/// keys: stays constant across unrelated draw/buffer/RT barriers and bumps only
+/// when resources are released or texture mip-levels/slots are replaced (`#2070`).
+#[inline]
+pub(crate) fn promoted_heap_gen() -> u64 {
+    let g = LIST_VIEWS_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let t = LIST_VIEWS_TEX_GEN.load(std::sync::atomic::Ordering::Acquire);
+    g.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ t
+}
+
+/// Writes a shape-matched null SRV or UAV descriptor into CPU descriptor slot `at`.
+fn write_promoted_null_desc(
+    device: &ID3D12Device,
+    encoded_shape: u8,
+    uav: bool,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    let shape = encoded_shape & 0x7F;
+    let fmt = if encoded_shape & 0x80 != 0 {
+        DXGI_FORMAT_R32G32B32A32_UINT
+    } else {
+        DXGI_FORMAT_R32G32B32A32_FLOAT
+    };
+    if uav {
+        let desc = match shape {
+            1 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1D,
+                ..Default::default()
+            },
+            4 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_UAV { WSize: 1, ..Default::default() },
+                },
+            },
+            6 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture1DArray: D3D12_TEX1D_ARRAY_UAV { ArraySize: 1, ..Default::default() },
+                },
+            },
+            7 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV { ArraySize: 1, ..Default::default() },
+                },
+            },
+            10 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { NumElements: 1, ..Default::default() },
+                },
+            },
+            _ => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            },
+        };
+        // SAFETY: valid CPU descriptor slot; null resource is valid with an explicit desc.
+        unsafe {
+            device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&desc),
+                at,
+            );
+        }
+    } else {
+        let desc = match shape {
+            1 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture1D: D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            },
+            4 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            },
+            5 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCube: D3D12_TEXCUBE_SRV { MipLevels: 1, ..Default::default() },
+                },
+            },
+            6 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        ..Default::default()
+                    },
+                },
+            },
+            7 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        ..Default::default()
+                    },
+                },
+            },
+            9 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                        MipLevels: 1,
+                        NumCubes: 1,
+                        ..Default::default()
+                    },
+                },
+            },
+            10 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { NumElements: 1, ..Default::default() },
+                },
+            },
+            _ => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            },
+        };
+        // SAFETY: valid CPU descriptor slot; null resource is valid with an explicit desc.
+        unsafe {
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+        }
+    }
+}
+
+struct PromotedNullPool {
+    _heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+}
+
+// SAFETY: immutable non-shader-visible CPU descriptor heap initialized once.
+unsafe impl Send for PromotedNullPool {}
+// SAFETY: read-only source handles for `CopyDescriptorsSimple` across threads.
+unsafe impl Sync for PromotedNullPool {}
+
+/// Returns a pre-populated non-shader-visible CPU descriptor handle matching
+/// `(encoded_shape, uav)` so `make_promoted_null` copies in one
+/// `CopyDescriptorsSimple` instead of calling `Create*View` per slot.
+fn cached_promoted_null(encoded_shape: u8, uav: bool) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    static POOL: std::sync::OnceLock<Option<PromotedNullPool>> = std::sync::OnceLock::new();
+    const SHAPES: [u8; 8] = [1, 2, 4, 5, 6, 7, 9, 10];
+    let shape = encoded_shape & 0x7F;
+    let shape_idx = match shape {
+        1 => 0,
+        4 => 2,
+        5 => 3,
+        6 => 4,
+        7 => 5,
+        9 => 6,
+        10 => 7,
+        _ => 1,
+    };
+    let uint_bit = usize::from((encoded_shape & 0x80) != 0);
+    let uav_bit = usize::from(uav);
+    let slot = (uav_bit * 2 + uint_bit) * SHAPES.len() + shape_idx;
+    let pool = POOL
+        .get_or_init(|| {
+            let host = host()?;
+            let total = (SHAPES.len() * 4) as u32;
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: total,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: plain non-shader-visible CPU descriptor heap creation.
+            let heap: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc).ok()? };
+            // SAFETY: live descriptor heap and device.
+            let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+            // SAFETY: live device.
+            let step = unsafe {
+                host.device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            } as usize;
+            for is_uav in [false, true] {
+                for is_uint in [false, true] {
+                    for (si, &sh) in SHAPES.iter().enumerate() {
+                        let enc = sh | if is_uint { 0x80 } else { 0 };
+                        let idx = (usize::from(is_uav) * 2 + usize::from(is_uint)) * SHAPES.len() + si;
+                        let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + idx * step };
+                        write_promoted_null_desc(&host.device, enc, is_uav, at);
+                    }
+                }
+            }
+            Some(PromotedNullPool { _heap: heap, start, step })
+        })
+        .as_ref()?;
+    Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pool.start + slot * pool.step })
+}
+
+/// Maps raw D3D12 resource dimensions `(dimension, depth_or_array_size, sample_count)`
+/// (`2 = TEX1D, 3 = TEX2D, 4 = TEX3D`) to the default DXIL resource shape (`1..=8`).
+pub(crate) fn texture_dims_to_dxil_shape(
+    dimension: u32,
+    depth_or_array_size: u32,
+    sample_count: u32,
+) -> Option<u8> {
+    let array = depth_or_array_size > 1;
+    let msaa = sample_count > 1;
+    match dimension {
+        2 => Some(if array { 6 } else { 1 }),
+        3 => Some(match (msaa, array) {
+            (true, true) => 8,
+            (true, false) => 3,
+            (false, true) => 7,
+            (false, false) => 2,
+        }),
+        4 => Some(4),
+        _ => None,
+    }
+}
+
+/// Infers the default DXIL resource shape (`1..=8`) from a packed console
+/// `D3D12_RESOURCE_DESC` (`[u32; 14]`) used by `View::Placed`.
+fn placed_resource_default_shape(resource: &[u32; 14]) -> Option<u8> {
+    let dimension = resource[0];
+    let depth_or_array = resource[7] & 0xFFFF;
+    let sample_count = resource[9].max(1);
+    texture_dims_to_dxil_shape(dimension, depth_or_array, sample_count)
 }
 
 /// Decodes the DXIL resource shape (`1..=11`) from a 10-dword D3D12 SRV or UAV
@@ -4255,27 +4650,26 @@ fn promoted_view_shape_from_words(words: &[u32; 10], is_buffer_res: bool, uav: b
 
 /// Infers the default DXIL resource shape (`1..=8`) of a title texture resource
 /// when a `View::Shader(_, None)` or `View::Unordered(_, _, None)` omits an
-/// explicit view description.
+/// explicit view description. Reads the title's `ResourceDesc` directly so
+/// lazily unmaterialized textures never deadlock on `made_copy == None`
+/// (`#2073` / `#2074`).
 fn default_texture_shape(resource: usize) -> Option<u8> {
     if resource == 0 {
         return None;
     }
+    if let Some((dim, depth_or_array, samples)) =
+        crate::resource::texture_desc_dims(resource as crate::object::This)
+    {
+        return texture_dims_to_dxil_shape(dim, u32::from(depth_or_array), samples);
+    }
     let copy = crate::resource::made_copy(resource as crate::object::This)?;
     // SAFETY: `copy.texture` is a live `ID3D12Resource`.
     let desc = unsafe { copy.texture.GetDesc() };
-    let array = desc.DepthOrArraySize > 1;
-    let msaa = desc.SampleDesc.Count > 1;
-    match desc.Dimension {
-        D3D12_RESOURCE_DIMENSION_TEXTURE1D => Some(if array { 6 } else { 1 }),
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D => Some(match (msaa, array) {
-            (true, true) => 8,
-            (true, false) => 3,
-            (false, true) => 7,
-            (false, false) => 2,
-        }),
-        D3D12_RESOURCE_DIMENSION_TEXTURE3D => Some(4),
-        _ => None,
-    }
+    texture_dims_to_dxil_shape(
+        desc.Dimension.0 as u32,
+        u32::from(desc.DepthOrArraySize),
+        desc.SampleDesc.Count,
+    )
 }
 
 /// Returns `true` iff `view`'s category (SRV vs UAV) and effective DXIL
@@ -4286,20 +4680,26 @@ pub(crate) fn promoted_view_matches(view: &View, encoded_shape: u8, uav: bool) -
     let expected = encoded_shape & 0x7F;
     let actual = match view {
         View::Shader(res, desc) if !uav && *res != 0 => match desc {
-            Some(words) => promoted_view_shape_from_words(words, false, false),
-            None => default_texture_shape(*res),
+            Some(words) if words[1] != 0 => promoted_view_shape_from_words(words, false, false),
+            _ => default_texture_shape(*res),
         },
         View::Unordered(res, _, desc) if uav && *res != 0 => match desc {
-            Some(words) => promoted_view_shape_from_words(words, false, true),
-            None => default_texture_shape(*res),
+            Some(words) if words[1] != 0 => promoted_view_shape_from_words(words, false, true),
+            _ => default_texture_shape(*res),
         },
         View::Placed(unordered, resource, desc) if *unordered == uav => {
             let is_buf = resource[0] == 1;
-            let words: [u32; 10] = [
-                desc[0], desc[1], desc[2], desc[3], desc[4], desc[5], desc[6], desc[7], desc[8],
-                desc[9],
-            ];
-            promoted_view_shape_from_words(&words, is_buf, uav)
+            if desc[1] == 0 && !is_buf {
+                // `#2075`: placed textures with omitted explicit ViewDimension
+                // infer their default shape directly from the packed resource header.
+                placed_resource_default_shape(resource)
+            } else {
+                let words: [u32; 10] = [
+                    desc[0], desc[1], desc[2], desc[3], desc[4], desc[5], desc[6], desc[7],
+                    desc[8], desc[9],
+                ];
+                promoted_view_shape_from_words(&words, is_buf, uav)
+            }
         }
         _ => None,
     };
@@ -4371,6 +4771,26 @@ pub(crate) fn adapt_promoted_array_view(view: &View, encoded_shape: u8, uav: boo
         }
         View::Placed(unordered, resource, desc) if *unordered == uav && resource[0] != 1 => {
             let expected_dim = if uav { UAV_TEX2D } else { SRV_TEX2D };
+            if desc[1] == 0 && placed_resource_default_shape(resource) == Some(2) {
+                let mut out = *desc;
+                if uav {
+                    out[..10].copy_from_slice(&[desc[0], UAV_TEX2D_ARRAY, 0, 0, 1, 0, 0, 0, 0, 0]);
+                } else {
+                    out[..10].copy_from_slice(&[
+                        desc[0],
+                        SRV_TEX2D_ARRAY,
+                        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        0,
+                        0,
+                        u32::MAX,
+                        0,
+                        1,
+                        0,
+                        0,
+                    ]);
+                }
+                return Some(View::Placed(*unordered, *resource, out));
+            }
             if desc[1] != expected_dim {
                 return None;
             }

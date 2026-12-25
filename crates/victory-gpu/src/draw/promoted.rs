@@ -148,16 +148,19 @@ impl PromotedSteadyFlags {
     }
 }
 
-/// Cache key for a promoted descriptor-table assembly (`PromotedSrvBundle` or
-/// `PromotedUavTable`) within a single command list recording. Includes
-/// `stage_id` (`Stage` address held by `Arc<HostPipeline>`) and `compute` so
-/// cross-PSO switches with identical `(param, handles)` never cross-contaminate
-/// `USER_PROMOTED_SRV_SHIFTS` or descriptor layouts (`P1-R3.2-4`).
+/// Cache key for a promoted descriptor-table assembly (`PromotedSrvBundle`,
+/// `PromotedUavTable`, individual `promoted_table_srvs`, or fallback
+/// `promoted_samplers`) within a single command list recording.
+///
+/// Keyed by `(reset_gen, heap_gen, heap_id, stage_id, compute, param, fingerprint)`
+/// where `heap_gen` combines `list.tlas_epoch()` and `descriptor::host::promoted_heap_gen()`
+/// so unrelated draw/buffer/RT barriers never thrash the cache (`#2070`), while
+/// any TLAS rebuild, resource release, texture mip promotion, or console
+/// descriptor write (`fingerprint`) invalidates immediately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PromotedCacheKey {
     pub(crate) reset_gen: u64,
-    pub(crate) write_epoch: u64,
-    pub(crate) tex_write_epoch: u32,
+    pub(crate) heap_gen: u64,
     pub(crate) heap_id: u64,
     pub(crate) stage_id: usize,
     pub(crate) compute: bool,
@@ -165,11 +168,40 @@ pub(crate) struct PromotedCacheKey {
     pub(crate) fingerprint: u64,
 }
 
-/// Cached descriptor-table base slot and packed raw alignment shifts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Lightweight per-entry synchronization target replayed on `PromotedStageCache`
+/// hits so cached bundles never re-decode 48 console descriptors via
+/// `crate::descriptor::view`, yet still preserve buffer refreshes, UAV write
+/// tracking, `invalidate_card_const_range`, `TESTED_DEPTH`, depth-twin sync,
+/// enhanced-barrier tracking, and title-written texture uploads (`#2070`/`#2073`).
+#[derive(Clone)]
+pub(crate) enum PromotedSyncTarget {
+    /// Buffer SRV/UAV needing `shadow.refresh` (and on UAV writes:
+    /// `shadow.shader_writes` + `list.invalidate_card_const_range`).
+    Buffer {
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+        is_uav: bool,
+    },
+    /// Dynamic/writable/depth-twin/aliased texture SRV/UAV needing per-draw
+    /// state, depth-twin, or upload synchronization on cache hit.
+    Texture {
+        resource: usize,
+        first_mip: u32,
+        is_uav: bool,
+        upload_title_written: bool,
+        aliased_source: Option<usize>,
+        needs_state_or_twin: bool,
+    },
+}
+
+/// Cached descriptor-table base slot, packed raw alignment shifts, and
+/// lightweight replay targets for active buffers / writable / depth textures.
+#[derive(Clone)]
 pub(crate) struct PromotedCacheEntry {
     pub(crate) base_slot: u32,
     pub(crate) shifts: u32,
+    pub(crate) sync_targets: Vec<PromotedSyncTarget>,
 }
 
 /// Per-list cache of steady promoted descriptor tables with strict
@@ -181,8 +213,8 @@ pub(crate) struct PromotedStageCache {
 
 impl PromotedStageCache {
     #[inline]
-    pub(crate) fn get(&self, key: &PromotedCacheKey) -> Option<PromotedCacheEntry> {
-        self.entries.get(key).copied()
+    pub(crate) fn get(&self, key: &PromotedCacheKey) -> Option<&PromotedCacheEntry> {
+        self.entries.get(key)
     }
 
     /// Inserts `(key, entry)` ONLY when `flags.is_steady()` is true.
@@ -217,23 +249,187 @@ impl PromotedStageCache {
 /// scratch ranges when a promoted descriptor is missing or unmapped.
 static ZERO_SCRATCH: [u8; 256] = [0u8; 256];
 
-/// Reads the 12-byte console descriptor header of each handle in `handles`
-/// safely at recording time and folds them into a 64-bit FNV-1a fingerprint.
-fn fingerprint_descriptor_handles(handles: &[u64]) -> u64 {
+/// Computes the per-recording heap generation mixed into [`PromotedCacheKey`]:
+/// stays constant across unrelated draw/buffer/RT barriers and changes only on
+/// TLAS rebuilds, resource releases, or texture mip-level / slot swaps (`#2070`).
+#[inline]
+fn promoted_heap_gen_for(list: &HostList) -> u64 {
+    u64::from(list.tlas_epoch())
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ crate::descriptor::host::promoted_heap_gen()
+}
+
+/// Reads the 12-byte console descriptor header (`[VIEW_TAG, index, generation]`)
+/// directly in user space via [`crate::descriptor::record_at`] (zero syscalls,
+/// compatible with `VICTORY_HEAP_HOOKS` `PAGE_READONLY`) and folds `(handle, record)`
+/// into a 64-bit FNV-1a fingerprint while returning the decoded records so the
+/// cache-miss path avoids re-reading title memory.
+fn fingerprint_records<const N: usize>(handles: &[u64]) -> (u64, Few<Option<[u32; 3]>, N>) {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let mut hdr = [0u8; 12];
+    let mut records: Few<Option<[u32; 3]>, N> = Few::default();
     for &handle in handles {
         hash = (hash ^ handle).wrapping_mul(0x0000_0100_0000_01b3);
-        if handle != 0 && crate::host::read_into(handle as *const u8, &mut hdr) {
-            let lo = u64::from_le_bytes([
-                hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
-            ]);
-            let hi = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-            hash = (hash ^ lo).wrapping_mul(0x0000_0100_0000_01b3);
-            hash = (hash ^ u64::from(hi)).wrapping_mul(0x0000_0100_0000_01b3);
+        let rec = crate::descriptor::record_at(handle);
+        records.push(rec);
+        if let Some([tag, idx, generation]) = rec {
+            let packed = (u64::from(generation) << 32) | u64::from(idx);
+            hash = (hash ^ packed).wrapping_mul(0x0000_0100_0000_01b3);
+            hash = (hash ^ u64::from(tag)).wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
+    (hash, records)
+}
+
+/// Fingerprint of a single console descriptor handle and its decoded record.
+#[inline]
+fn fingerprint_single_record(handle: u64, rec: Option<[u32; 3]>) -> u64 {
+    let mut hash = (0xcbf2_9ce4_8422_2325_u64 ^ handle).wrapping_mul(0x0000_0100_0000_01b3);
+    if let Some([tag, idx, generation]) = rec {
+        let packed = (u64::from(generation) << 32) | u64::from(idx);
+        hash = (hash ^ packed).wrapping_mul(0x0000_0100_0000_01b3);
+        hash = (hash ^ u64::from(tag)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
     hash
+}
+
+/// Decodes a `View` directly from an already-read `record_at` triple without
+/// re-reading title memory.
+#[inline]
+fn view_from_record(rec: Option<[u32; 3]>) -> Option<View> {
+    let [_, idx, generation] = rec?;
+    crate::descriptor::view_at(idx, generation)
+}
+
+/// Runs full `readable_uav` preparation (texture upload / `want_level` /
+/// `seed_pending` / `alias` / `twin_use` / `TESTED_DEPTH` / `keep_enhanced_title` /
+/// `queue_state` / buffer `shadow.refresh` / `shader_writes`) for a promoted
+/// view and appends a lightweight [`PromotedSyncTarget`] ONLY when subsequent
+/// `PromotedStageCache` hits still need per-draw synchronization (`#2070`/`#2073`).
+fn prepare_and_collect_sync(
+    list: &HostList,
+    kind: ResourceType,
+    view: &View,
+    buf_writes: bool,
+    img_writes: bool,
+    out: &mut Vec<PromotedSyncTarget>,
+) {
+    readable_uav(list, kind, view, buf_writes, img_writes);
+    let placed = crate::descriptor::host::placed_texture(view);
+    let eff = placed.as_ref().unwrap_or(view);
+    if placed.is_none()
+        && let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(eff)
+    {
+        if kind == ResourceType::Uav && buf_writes {
+            list.invalidate_card_const_range(shadow.gpu(address), len);
+        }
+        out.push(PromotedSyncTarget::Buffer {
+            shadow,
+            address,
+            len,
+            is_uav: kind == ResourceType::Uav,
+        });
+        return;
+    }
+    match (eff, kind) {
+        (View::Shader(res, _), ResourceType::Srv) if *res != 0 => {
+            let this = *res as This;
+            let aliased_source = crate::resource::alias_of(this).map(|s| s.get() as usize);
+            let host_flags = crate::resource::host_copy(this).map_or(0, |t| t.flags());
+            let upload_title_written = aliased_source.is_none() && (host_flags & 0x7) == 0;
+            let is_depth_or_writable = (host_flags & 0x7) != 0
+                || crate::resource::depth_and_unordered(this)
+                || crate::resource::twin_resource(this).is_some();
+            // Static, already-uploaded, non-aliased, non-RT/depth material textures
+            // require zero per-draw replay on cache hits within the same recording.
+            if aliased_source.is_some() || is_depth_or_writable {
+                let first_mip = match (&placed, eff) {
+                    (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
+                    _ => 0,
+                };
+                out.push(PromotedSyncTarget::Texture {
+                    resource: *res,
+                    first_mip,
+                    is_uav: false,
+                    upload_title_written,
+                    aliased_source,
+                    needs_state_or_twin: is_depth_or_writable,
+                });
+            }
+        }
+        (View::Unordered(res, _, _), ResourceType::Uav) if *res != 0 => {
+            out.push(PromotedSyncTarget::Texture {
+                resource: *res,
+                first_mip: 0,
+                is_uav: true,
+                upload_title_written: false,
+                aliased_source: None,
+                needs_state_or_twin: true,
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Replays lightweight [`PromotedSyncTarget`]s on a `PromotedStageCache` hit
+/// without touching `crate::descriptor::view` or re-resolving static textures.
+fn replay_sync_targets(
+    list: &HostList,
+    targets: &[PromotedSyncTarget],
+    buf_writes: bool,
+    img_writes: bool,
+) {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    for target in targets {
+        match target {
+            PromotedSyncTarget::Buffer { shadow, address, len, is_uav } => {
+                shadow.refresh(list, *address, *len);
+                if *is_uav && buf_writes {
+                    shadow.shader_writes(list, *address, *len, 0);
+                    list.invalidate_card_const_range(shadow.gpu(*address), *len);
+                }
+            }
+            PromotedSyncTarget::Texture {
+                resource,
+                first_mip,
+                is_uav,
+                upload_title_written,
+                aliased_source,
+                needs_state_or_twin,
+            } => {
+                let this = *resource as This;
+                if *is_uav {
+                    if img_writes {
+                        list.texture_written(this);
+                    }
+                    if !list.twin_use(this, true, img_writes)
+                        && (!crate::barriers::title_enhanced() || !list.keep_enhanced_title(this))
+                    {
+                        crate::list::queue_state(list, this, UNORDERED_ACCESS);
+                    }
+                } else {
+                    crate::texture::seed_pending(list, this);
+                    let aliased = aliased_source
+                        .is_some_and(|src| crate::texture::alias(list, this, src as This));
+                    if !aliased && *upload_title_written {
+                        crate::texture::upload_from(list, this, *first_mip);
+                    }
+                    if *needs_state_or_twin {
+                        list.twin_use(this, false, false);
+                        let (tested, _) = TESTED_DEPTH.get();
+                        let state = if tested != 0 && tested == *resource {
+                            TESTED_DEPTH.set((tested, true));
+                            DEPTH_READ | SHADER_RESOURCE
+                        } else {
+                            SHADER_RESOURCE
+                        };
+                        if !crate::barriers::title_enhanced() || !list.keep_enhanced_title(this) {
+                            crate::list::queue_state(list, this, state);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Returns `true` iff `view` names a texture whose background copy-queue
@@ -284,10 +480,17 @@ impl State {
     ) -> Option<u32> {
         let mut shifts = 0u32;
         let l = &list.list;
+        let reset_gen = list.reset_gen();
+        let heap_gen = promoted_heap_gen_for(list);
+        let stage_id = std::ptr::from_ref(stage) as usize;
         // Single dynamic slots allocated during this call; committed to
         // `self.dynamic` on success, or reclaimed via `return_dynamic_slot`
         // if an allocation fails before the draw/dispatch is recorded.
         let mut single_slots: Vec<(&'static crate::descriptor::host::HostHeap, usize, u32)> =
+            Vec::new();
+        // Cache insertions deferred until every step succeeds so a failed
+        // later allocation never leaves a reclaimed slot inside `promoted_cache`.
+        let mut pending_cache: Vec<(PromotedCacheKey, PromotedCacheEntry, PromotedSteadyFlags)> =
             Vec::new();
         let reclaim_singles =
             |singles: &[(&'static crate::descriptor::host::HostHeap, usize, u32)]| {
@@ -335,9 +538,11 @@ impl State {
             None
         };
 
-        // 3. Individual Promoted Table SRVs (`t<n>`, space 2).
+        // 3. Individual Promoted Table SRVs (`t<n>`, space 2) with `PromotedStageCache`
+        //    on dynamic slots and lock-free `slot_quick_matches` on mirrored slots.
         if let Some((heap, host)) = view_heap {
             let heap_ptr = std::ptr::from_ref(heap) as usize;
+            let heap_id = host.id();
             for entry in &stage.promoted_table_srvs {
                 let table = self.table_base(compute, entry.table_slot);
                 let handle = if table != 0 {
@@ -346,65 +551,171 @@ impl State {
                     0
                 };
                 let is_raw = (entry.encoded_shape & 0x7F) == 11;
-                let view = (handle != 0).then(|| crate::descriptor::view(handle)).flatten();
+                let rec = crate::descriptor::record_at(handle);
+                let key = PromotedCacheKey {
+                    reset_gen,
+                    heap_gen,
+                    heap_id,
+                    stage_id,
+                    compute,
+                    param: entry.param,
+                    fingerprint: fingerprint_single_record(handle, rec),
+                };
+                if let Some(cached) = self.promoted_cache.get(&key) {
+                    replay_sync_targets(list, &cached.sync_targets, false, false);
+                    shifts |= cached.shifts;
+                    self.set_root_table(l, compute, entry.param, host.gpu_handle(cached.base_slot));
+                    continue;
+                }
+                let view = view_from_record(rec);
+                let mut sync_targets = Vec::new();
                 if let Some(ref v) = view {
-                    readable_uav(list, ResourceType::Srv, v, false, false);
+                    prepare_and_collect_sync(
+                        list,
+                        ResourceType::Srv,
+                        v,
+                        false,
+                        false,
+                        &mut sync_targets,
+                    );
                 }
                 if is_raw {
                     let Some(slot) = self.alloc_dynamic_raw(heap_ptr, host, 1) else {
+                        once!("promoted raw table SRV out of dynamic slots: draw dropped");
                         reclaim_singles(&single_slots);
                         return None;
                     };
                     single_slots.push((host, heap_ptr, slot));
+                    let mut steady = PromotedSteadyFlags::default();
                     let mut bias = 0u32;
-                    if let Some(ref v) = view
-                        && let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(v)
-                    {
-                        let offset = shadow.offset(address);
-                        if offset.is_multiple_of(4) {
-                            bias = (offset & 15) as u32;
-                            host.raw_srv_batched(
-                                slot,
-                                &shadow,
-                                offset - u64::from(bias),
-                                len + u64::from(bias),
-                            );
+                    if let Some(ref v) = view {
+                        if let Some((shadow, address, len)) =
+                            crate::descriptor::host::buffer_copy(v)
+                        {
+                            let offset = shadow.offset(address);
+                            if offset.is_multiple_of(4) {
+                                bias = (offset & 15) as u32;
+                                host.raw_srv_batched(
+                                    slot,
+                                    &shadow,
+                                    offset - u64::from(bias),
+                                    len + u64::from(bias),
+                                );
+                            } else {
+                                steady.raw_unready = true;
+                                host.null_raw_batched(slot);
+                            }
+                        } else if !view_is_null_resource(v) {
+                            steady.raw_unready = true;
+                            host.null_raw_batched(slot);
                         } else {
                             host.null_raw_batched(slot);
                         }
                     } else {
+                        if rec.is_some() {
+                            steady.is_refused_or_null = true;
+                        }
                         host.null_raw_batched(slot);
                     }
-                    shifts = pack_promoted_table_srv_shift(shifts, entry.t_reg, bias);
+                    let entry_shift = pack_promoted_table_srv_shift(0, entry.t_reg, bias);
+                    shifts |= entry_shift;
+                    if steady.is_steady() {
+                        pending_cache.push((
+                            key,
+                            PromotedCacheEntry {
+                                base_slot: slot,
+                                shifts: entry_shift,
+                                sync_targets,
+                            },
+                            steady,
+                        ));
+                    }
                     self.set_root_table(l, compute, entry.param, host.gpu_handle(slot));
                     continue;
                 }
                 // Non-raw view (texture / typed buffer): zero-copy bind straight from
                 // the title's mirrored view heap slot ONLY when category & DXIL shape
                 // match `entry.encoded_shape` (`P0-R3.2-3`); mismatches fall through to
-                // `make_promoted_view` (2D->2DArray adaptation or shape-matched null).
+                // `make_promoted_view_cached` (2D->2DArray adaptation or shape-matched null).
                 if let Some(ref v) = view
                     && !view_is_null_resource(v)
                     && crate::descriptor::host::promoted_view_matches(v, entry.encoded_shape, false)
                     && let Some(idx) = heap.index(handle)
                 {
-                    let mirrored = host.mirror(idx, handle, true);
-                    if mirrored.is_some() && !host.shows_none(idx) {
+                    // `#2078` (`P0-R3.3-2`): always verify both `slot_quick_matches`
+                    // AND `!shows_none(idx)` so failed-mirror null slots and
+                    // `show_new_later()` 1x1 grey `neutral()` stand-ins (`quick == 0`)
+                    // fall through cleanly to `make_promoted_view_cached`.
+                    let ready = if let Some(w) = rec {
+                        if !host.slot_quick_matches(idx, w) {
+                            let _ = host.mirror(idx, handle, true);
+                        }
+                        host.slot_quick_matches(idx, w) && !host.shows_none(idx)
+                    } else {
+                        false
+                    };
+                    if ready {
+                        let steady = PromotedSteadyFlags {
+                            ahead_pending: view_is_ahead_pending(v),
+                            ..Default::default()
+                        };
+                        if steady.is_steady() {
+                            pending_cache.push((
+                                key,
+                                PromotedCacheEntry {
+                                    base_slot: idx,
+                                    shifts: 0,
+                                    sync_targets,
+                                },
+                                steady,
+                            ));
+                        }
                         self.set_root_table(l, compute, entry.param, host.gpu_handle(idx));
                         continue;
                     }
                 }
-                // Fallback: materialize a single dynamic slot (or shape-matched null).
+                // Fallback: materialize a single dynamic slot via zero-rebuild cache
+                // (or shape-matched null).
                 let Some(slot) = self.alloc_dynamic_raw(heap_ptr, host, 1) else {
+                    once!("promoted table SRV fallback out of dynamic slots: draw dropped");
                     reclaim_singles(&single_slots);
                     return None;
                 };
                 single_slots.push((host, heap_ptr, slot));
+                let mut steady = PromotedSteadyFlags::default();
                 match view.as_ref() {
                     Some(v) if !view_is_null_resource(v) => {
-                        let _ = host.make_promoted_view(slot, v, entry.encoded_shape, false);
+                        if view_is_ahead_pending(v) {
+                            steady.ahead_pending = true;
+                        }
+                        if !host.make_promoted_view_cached(
+                            slot,
+                            rec,
+                            v,
+                            entry.encoded_shape,
+                            false,
+                        ) {
+                            steady.is_placeholder = true;
+                        }
                     }
-                    _ => host.make_promoted_null(slot, entry.encoded_shape, false),
+                    Some(_) => host.make_promoted_null(slot, entry.encoded_shape, false),
+                    None => {
+                        if rec.is_some() {
+                            steady.is_refused_or_null = true;
+                        }
+                        host.make_promoted_null(slot, entry.encoded_shape, false);
+                    }
+                }
+                if steady.is_steady() {
+                    pending_cache.push((
+                        key,
+                        PromotedCacheEntry {
+                            base_slot: slot,
+                            shifts: 0,
+                            sync_targets,
+                        },
+                        steady,
+                    ));
                 }
                 self.set_root_table(l, compute, entry.param, host.gpu_handle(slot));
             }
@@ -423,36 +734,31 @@ impl State {
                 };
                 handles.push(h);
             }
+            let (fingerprint, records) = fingerprint_records::<48>(&handles);
             let key = PromotedCacheKey {
-                reset_gen: list.reset_gen(),
-                write_epoch: list.write_epoch(),
-                tex_write_epoch: list.tex_write_epoch(),
+                reset_gen,
+                heap_gen,
                 heap_id: host.id(),
-                stage_id: std::ptr::from_ref(stage) as usize,
+                stage_id,
                 compute,
                 param: bundle.param,
-                fingerprint: fingerprint_descriptor_handles(&handles),
+                fingerprint,
             };
             if let Some(cached) = self.promoted_cache.get(&key) {
-                // Still bring textures/buffers up to date via `readable_uav` when needed.
-                for &h in &*handles {
-                    if h != 0
-                        && let Some(v) = crate::descriptor::view(h)
-                    {
-                        readable_uav(list, ResourceType::Srv, &v, false, false);
-                    }
-                }
+                replay_sync_targets(list, &cached.sync_targets, false, false);
                 shifts |= cached.shifts;
                 self.set_root_table(l, compute, bundle.param, host.gpu_handle(cached.base_slot));
             } else {
                 let count = u32::from(bundle.count);
                 let Some(base) = self.alloc_dynamic(heap_ptr, host, count) else {
+                    once!("promoted SRV bundle out of dynamic slots: draw dropped");
                     reclaim_singles(&single_slots);
                     return None;
                 };
                 let mut filled = [false; 48];
                 let mut steady = PromotedSteadyFlags::default();
                 let mut bundle_shifts = 0u32;
+                let mut sync_targets = Vec::new();
                 for (i, &(t_reg, _, _, encoded_shape)) in bundle.entries.iter().enumerate() {
                     let rel = usize::from(t_reg.saturating_sub(bundle.first_reg));
                     if rel >= bundle.count as usize {
@@ -462,15 +768,24 @@ impl State {
                         filled[rel] = true;
                     }
                     let slot = base + rel as u32;
-                    let handle = handles[i];
+                    let rec = records[i];
                     let is_raw = (encoded_shape & 0x7F) == 11;
-                    let view = (handle != 0).then(|| crate::descriptor::view(handle)).flatten();
+                    let view = view_from_record(rec);
                     let Some(ref v) = view else {
-                        steady.is_refused_or_null = true;
+                        if rec.is_some() {
+                            steady.is_refused_or_null = true;
+                        }
                         host.make_promoted_null(slot, encoded_shape, false);
                         continue;
                     };
-                    readable_uav(list, ResourceType::Srv, v, false, false);
+                    prepare_and_collect_sync(
+                        list,
+                        ResourceType::Srv,
+                        v,
+                        false,
+                        false,
+                        &mut sync_targets,
+                    );
                     if is_raw {
                         if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(v)
                         {
@@ -490,17 +805,18 @@ impl State {
                                 host.null_raw_batched(slot);
                             }
                         } else {
-                            steady.raw_unready = true;
+                            if !view_is_null_resource(v) {
+                                steady.raw_unready = true;
+                            }
                             host.null_raw_batched(slot);
                         }
+                    } else if view_is_null_resource(v) {
+                        host.make_promoted_null(slot, encoded_shape, false);
                     } else {
                         if view_is_ahead_pending(v) {
                             steady.ahead_pending = true;
                         }
-                        if view_is_null_resource(v) {
-                            steady.is_refused_or_null = true;
-                            host.make_promoted_null(slot, encoded_shape, false);
-                        } else if !host.make_promoted_view(slot, v, encoded_shape, false) {
+                        if !host.make_promoted_view_cached(slot, rec, v, encoded_shape, false) {
                             steady.is_placeholder = true;
                         }
                     }
@@ -513,7 +829,11 @@ impl State {
                 shifts |= bundle_shifts;
                 let _ = self.promoted_cache.insert_if_steady(
                     key,
-                    PromotedCacheEntry { base_slot: base, shifts: bundle_shifts },
+                    PromotedCacheEntry {
+                        base_slot: base,
+                        shifts: bundle_shifts,
+                        sync_targets,
+                    },
                     steady,
                 );
                 self.set_root_table(l, compute, bundle.param, host.gpu_handle(base));
@@ -534,6 +854,7 @@ impl State {
                 return None;
             };
             let sheap_ptr = std::ptr::from_ref(sheap) as usize;
+            let shost_id = shost.id();
             for sp in &stage.promoted_samplers {
                 let table = self.table_base(compute, sp.table_slot);
                 let handle = if table != 0 {
@@ -547,26 +868,59 @@ impl State {
                     && idx.saturating_add(count) <= shost.count()
                 {
                     for i in 0..count {
-                        let _ = shost.mirror(idx + i, handle + u64::from(i) * 16, true);
+                        let h = handle + u64::from(i) * 16;
+                        if let Some(w) = crate::descriptor::record_at(h)
+                            && shost.slot_quick_matches(idx + i, w)
+                        {
+                            continue;
+                        }
+                        let _ = shost.mirror(idx + i, h, true);
                     }
                     self.set_root_table(l, compute, sp.param, shost.gpu_handle(idx));
                     continue;
                 }
+                let mut s_handles: Few<u64, 16> = Few::default();
+                for i in 0..count {
+                    s_handles.push(if handle != 0 {
+                        handle.wrapping_add(u64::from(i) * 16)
+                    } else {
+                        0
+                    });
+                }
+                let (s_fp, s_recs) = fingerprint_records::<16>(&s_handles);
+                let s_key = PromotedCacheKey {
+                    reset_gen,
+                    heap_gen,
+                    heap_id: shost_id,
+                    stage_id,
+                    compute,
+                    param: sp.param,
+                    fingerprint: s_fp,
+                };
+                if let Some(cached) = self.promoted_cache.get(&s_key) {
+                    self.set_root_table(l, compute, sp.param, shost.gpu_handle(cached.base_slot));
+                    continue;
+                }
                 let Some(base) = self.alloc_dynamic(sheap_ptr, shost, count) else {
+                    once!("promoted sampler table out of dynamic slots: draw dropped");
                     reclaim_singles(&single_slots);
                     return None;
                 };
                 for i in 0..count {
-                    let h = if handle != 0 {
-                        handle.wrapping_add(u64::from(i) * 16)
-                    } else {
-                        0
-                    };
-                    match (h != 0).then(|| crate::descriptor::view(h)).flatten() {
+                    match view_from_record(s_recs[i as usize]) {
                         Some(v) => shost.make_at(base + i, &v),
                         None => shost.make_null(base + i),
                     }
                 }
+                let _ = self.promoted_cache.insert_if_steady(
+                    s_key,
+                    PromotedCacheEntry {
+                        base_slot: base,
+                        shifts: 0,
+                        sync_targets: Vec::new(),
+                    },
+                    PromotedSteadyFlags::default(),
+                );
                 self.set_root_table(l, compute, sp.param, shost.gpu_handle(base));
             }
         }
@@ -586,43 +940,33 @@ impl State {
                 };
                 handles.push(h);
             }
+            let (fingerprint, records) = fingerprint_records::<16>(&handles);
             let key = PromotedCacheKey {
-                reset_gen: list.reset_gen(),
-                write_epoch: list.write_epoch(),
-                tex_write_epoch: list.tex_write_epoch(),
+                reset_gen,
+                heap_gen,
                 heap_id: host.id(),
-                stage_id: std::ptr::from_ref(stage) as usize,
+                stage_id,
                 compute,
                 param: uav_tbl.param,
-                fingerprint: fingerprint_descriptor_handles(&handles),
+                fingerprint,
             };
             let buf_writes = writes && t.stores;
             let img_writes = writes && t.image_stores;
             if let Some(cached) = self.promoted_cache.get(&key) {
-                for &h in &*handles {
-                    if h != 0
-                        && let Some(v) = crate::descriptor::view(h)
-                    {
-                        readable_uav(list, ResourceType::Uav, &v, buf_writes, img_writes);
-                        if buf_writes
-                            && let Some((shadow, address, len)) =
-                                crate::descriptor::host::buffer_copy(&v)
-                        {
-                            list.invalidate_card_const_range(shadow.gpu(address), len);
-                        }
-                    }
-                }
+                replay_sync_targets(list, &cached.sync_targets, buf_writes, img_writes);
                 shifts |= cached.shifts;
                 self.set_root_table(l, compute, uav_tbl.param, host.gpu_handle(cached.base_slot));
             } else {
                 let count = u32::from(uav_tbl.count);
                 let Some(base) = self.alloc_dynamic(heap_ptr, host, count) else {
+                    once!("promoted table UAV out of dynamic slots: draw dropped");
                     reclaim_singles(&single_slots);
                     return None;
                 };
                 let mut filled = [false; 16];
                 let mut steady = PromotedSteadyFlags::default();
                 let mut uav_shifts = 0u32;
+                let mut sync_targets = Vec::new();
                 for (i, &(u_reg, _, _, encoded_shape)) in uav_tbl.entries.iter().enumerate() {
                     let rel = usize::from(u_reg.saturating_sub(uav_tbl.first_reg));
                     if rel >= uav_tbl.count as usize {
@@ -632,21 +976,24 @@ impl State {
                         filled[rel] = true;
                     }
                     let slot = base + rel as u32;
-                    let handle = handles[i];
+                    let rec = records[i];
                     let is_raw = (encoded_shape & 0x7F) == 11;
-                    let view = (handle != 0).then(|| crate::descriptor::view(handle)).flatten();
+                    let view = view_from_record(rec);
                     let Some(ref v) = view else {
-                        steady.is_refused_or_null = true;
+                        if rec.is_some() {
+                            steady.is_refused_or_null = true;
+                        }
                         host.make_promoted_null(slot, encoded_shape, true);
                         continue;
                     };
-                    readable_uav(list, ResourceType::Uav, v, buf_writes, img_writes);
-                    if buf_writes
-                        && let Some((shadow, address, len)) =
-                            crate::descriptor::host::buffer_copy(v)
-                    {
-                        list.invalidate_card_const_range(shadow.gpu(address), len);
-                    }
+                    prepare_and_collect_sync(
+                        list,
+                        ResourceType::Uav,
+                        v,
+                        buf_writes,
+                        img_writes,
+                        &mut sync_targets,
+                    );
                     if is_raw {
                         if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(v)
                             && shadow.allow_uav()
@@ -671,17 +1018,18 @@ impl State {
                                 host.null_raw_uav_at(slot);
                             }
                         } else {
-                            steady.raw_unready = true;
+                            if !view_is_null_resource(v) {
+                                steady.raw_unready = true;
+                            }
                             host.null_raw_uav_at(slot);
                         }
+                    } else if view_is_null_resource(v) {
+                        host.make_promoted_null(slot, encoded_shape, true);
                     } else {
                         if view_is_ahead_pending(v) {
                             steady.ahead_pending = true;
                         }
-                        if view_is_null_resource(v) {
-                            steady.is_refused_or_null = true;
-                            host.make_promoted_null(slot, encoded_shape, true);
-                        } else if !host.make_promoted_view(slot, v, encoded_shape, true) {
+                        if !host.make_promoted_view_cached(slot, rec, v, encoded_shape, true) {
                             steady.is_placeholder = true;
                         }
                     }
@@ -694,16 +1042,24 @@ impl State {
                 shifts |= uav_shifts;
                 let _ = self.promoted_cache.insert_if_steady(
                     key,
-                    PromotedCacheEntry { base_slot: base, shifts: uav_shifts },
+                    PromotedCacheEntry {
+                        base_slot: base,
+                        shifts: uav_shifts,
+                        sync_targets,
+                    },
                     steady,
                 );
                 self.set_root_table(l, compute, uav_tbl.param, host.gpu_handle(base));
             }
         }
 
-        // Commit all published single dynamic slots to `self.dynamic`.
+        // Commit all published single dynamic slots to `self.dynamic` and
+        // publish deferred cache entries now that all allocations succeeded.
         for &(host, heap_ptr, slot) in &single_slots {
             self.push_dynamic(heap_ptr, host.id(), slot, 1);
+        }
+        for (key, entry, steady) in pending_cache {
+            let _ = self.promoted_cache.insert_if_steady(key, entry, steady);
         }
         Some(shifts)
     }
@@ -717,15 +1073,26 @@ impl State {
             && raw_size > 0
         {
             let size = raw_size.clamp(16, 65_536);
-            if let Some(shadow) = crate::shadow::find(address, 1) {
+            // `#2075`: Check same-list placed copy FIRST (`has_placed == false`
+            // fast-exits in one Relaxed atomic load) so `DirectShadow` /
+            // `prelude_card_snapshot` never read stale `Shadow::buffer` bytes
+            // behind an in-list `place_copy`.
+            if let Some((_, placed_gpu)) = list.place_constant(address as usize, size as usize) {
+                return placed_gpu;
+            }
+            if let Some(shadow) = crate::shadow::find(address, u64::from(size))
+                .or_else(|| crate::shadow::find(address, 1))
+            {
                 let gpu = shadow.gpu(address);
                 let tail = shadow.left(address);
-                let has_gpu_writes = !self.quiet
-                    || shadow.carded()
-                    || shadow.writes_pending_in(
-                        address as usize,
-                        address.saturating_add(u64::from(size)) as usize,
-                    );
+                // `#2070` / `#2075`: Do NOT use list-global `!self.quiet` or
+                // `shadow.carded()` (all shadows are carded under `VICTORY_CARDS`).
+                // Only an actual uncommitted GPU write overlapping `[address, address + size)`
+                // in THIS open list requires an inline `CardConstInList` copy + barrier;
+                // earlier submitted lists' writes already live in `Shadow::buffer` VRAM
+                // and are captured cleanly by `prelude_card_snapshot` (`fedscatter`).
+                let has_gpu_writes =
+                    list.has_in_list_write_overlap(address as usize, size as usize);
                 match choose_promoted_cbv_path(gpu, tail, size, has_gpu_writes) {
                     PromotedCbvPath::DirectShadow => {
                         shadow.refresh(list, address, u64::from(size));
@@ -744,11 +1111,6 @@ impl State {
                             list.prelude_card_snapshot(&shadow, shadow.offset(address), size)
                         {
                             return pooled;
-                        }
-                        if let Some((_, placed_gpu)) =
-                            list.place_constant(address as usize, size as usize)
-                        {
-                            return placed_gpu;
                         }
                     }
                 }
@@ -771,13 +1133,15 @@ impl State {
         max_bytes: u32,
     ) -> (u64, u32) {
         let view = (handle != 0).then(|| crate::descriptor::view(handle)).flatten();
+        let need = u64::from(max_bytes.max(16));
         let resolved = view.as_ref().and_then(|v| match *v {
             View::Constant(addr, size) if addr != 0 && size > 0 => {
-                crate::shadow::find(addr, 1).map(|s| (s, addr, u64::from(size)))
+                crate::shadow::find(addr, u64::from(size).max(need))
+                    .or_else(|| crate::shadow::find(addr, 1))
+                    .map(|s| (s, addr, u64::from(size)))
             }
             _ => crate::descriptor::host::buffer_copy(v),
         });
-        let need = u64::from(max_bytes.max(16));
         if let Some((shadow, address, len)) = resolved {
             let offset = shadow.offset(address);
             let tail = shadow.left(address);

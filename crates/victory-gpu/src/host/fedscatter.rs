@@ -103,6 +103,7 @@ pub(crate) unsafe fn record(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
     jobs: &[ScatterJob],
+    is_compute: bool,
 ) {
     if jobs.is_empty() {
         return;
@@ -138,7 +139,7 @@ pub(crate) unsafe fn record(
             crate::barriers::ACCESS_CONSTANT_BUFFER | crate::barriers::ACCESS_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_COMMON,
-            false,
+            is_compute,
         );
     }
 }

@@ -2429,7 +2429,9 @@ pub(crate) fn forget(resource: usize) {
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
-fn view_at(i: u32, generation: u32) -> Option<View> {
+/// The view stored in slot `i` if its generation matches `generation` (and
+/// its resource is alive).
+pub(crate) fn view_at(i: u32, generation: u32) -> Option<View> {
     with_view_at(i, generation, View::clone)
 }
 
