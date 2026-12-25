@@ -113,8 +113,9 @@ impl Asked {
         let preset = match var("VICTORY_DLSS_PRESET") {
             Some(name) => plan::preset(&name)
                 .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, auto, e, f, j, k, l, m"))?,
-            // `auto` names the model per the mode the upscaling actually takes.
-            None => 0,
+            // Default to `auto`: RTX 40/50 (native FP8) pick M/L/K per mode,
+            // while RTX 20/30 automatically lock to K (`plan::resolve_for`).
+            None => plan::AUTO,
         };
         Ok(Asked {
             dlss: on("VICTORY_DLSS"),
@@ -264,6 +265,8 @@ struct Plan {
 
 static PLAN: OnceLock<Plan> = OnceLock::new();
 
+type SlReflexSleep = unsafe extern "C" fn(*const abi::FrameToken) -> i32;
+
 /// The per-feature functions, once the device is set.
 #[derive(Default)]
 struct Functions {
@@ -272,7 +275,275 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_sleep: Option<SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
+}
+
+/// Whether the active host adapter lacks native FP8 tensor acceleration
+/// (RTX 20/30 and older), cached once from DXGI adapter description.
+fn card_without_fp8() -> bool {
+    static NO_FP8: OnceLock<bool> = OnceLock::new();
+    *NO_FP8.get_or_init(|| {
+        let Some(desc) = crate::host::host().and_then(|h| h.adapter_desc()) else {
+            return false;
+        };
+        let len = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..len]);
+        plan::without_fp8_adapter(desc.VendorId, &name)
+    })
+}
+
+/// Whether Streamline Reflex enables `use_markers_to_optimize`
+/// (`VICTORY_SL_REFLEX_MARKERS_OPT`, off by default).
+fn reflex_markers_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_reflex_markers_opt(std::env::var("VICTORY_SL_REFLEX_MARKERS_OPT").ok().as_deref())
+    })
+}
+
+fn parse_reflex_markers_opt(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"]
+            .iter()
+            .any(|yes| v.eq_ignore_ascii_case(yes))
+    })
+}
+
+/// Streamline `slReflexSleep` policy (`VICTORY_SL_REFLEX_SLEEP`, default `auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlSleep {
+    /// Skips redundant `slReflexSleep` when CPU-bound or while uncapped
+    /// DLSS Frame Generation owns pacing.
+    Auto,
+    /// Sleeps whenever Reflex is active unless paused by CPU-bound detection.
+    On,
+    /// Never calls `slReflexSleep` (markers remain active).
+    Off,
+}
+
+fn parse_sl_sleep(raw: Option<&str>) -> SlSleep {
+    match raw.map(str::trim) {
+        Some(v) if ["0", "off", "false", "no"].iter().any(|s| v.eq_ignore_ascii_case(s)) => {
+            SlSleep::Off
+        }
+        Some(v) if ["1", "on", "true", "yes"].iter().any(|s| v.eq_ignore_ascii_case(s)) => {
+            SlSleep::On
+        }
+        _ => SlSleep::Auto,
+    }
+}
+
+fn sl_sleep_mode() -> SlSleep {
+    static MODE: OnceLock<SlSleep> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_sl_sleep(std::env::var("VICTORY_SL_REFLEX_SLEEP").ok().as_deref())
+    })
+}
+
+/// Pure gate deciding whether `slReflexSleep` should run for the current frame:
+/// - `Off`: never sleeps;
+/// - `On`: sleeps unless paused by CPU-bound detection;
+/// - `Auto`: sleeps unless CPU-bound, uncapped DLSS-G (`fg_active && !pacing_owns_cap`),
+///   or non-FG single-authority pacing (`!fg_active && pacing_owns_cap`).
+fn should_sl_sleep(mode: SlSleep, cpu_paused: bool, fg_active: bool, pacing_owns_cap: bool) -> bool {
+    match mode {
+        SlSleep::Off => false,
+        SlSleep::On => !cpu_paused,
+        SlSleep::Auto => !cpu_paused && (fg_active == pacing_owns_cap),
+    }
+}
+
+const REFLEX_SHARE_FRAMES: usize = 16;
+const REFLEX_CALM_FRAMES: u32 = 32;
+const REFLEX_BUSY_CONSECUTIVE: u32 = 4;
+const REFLEX_SHORT_STRETCH: u32 = 240;
+const REFLEX_CALM_MOST: u32 = 128;
+const REFLEX_EASE_FRAMES: u32 = 128;
+const REFLEX_BUSY_LOW_PCT: u64 = 88;
+const REFLEX_BUSY_HIGH_PCT: u64 = 96;
+const REFLEX_GPU_WAIT_RESUME_US: u64 = 2_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReflexChange {
+    Paused,
+    Resumed,
+}
+
+/// 16-frame rolling GPU-busy CPU-bound detector for Reflex auto-pause:
+/// - pauses Reflex sleep after `need` consecutive frames with 16-frame mean
+///   GPU busy `< 88%` (initial `need = 32`);
+/// - resumes immediately on a real GPU wait (`>= 2 ms`) or after 4 consecutive
+///   readings `>= 96%` GPU busy;
+/// - doubles `need` (capped at 128 frames) if a paused stretch ended early
+///   (`< 240` frames), and decays `need` back toward 32 after 128 net calm frames.
+struct ReflexCpuBound {
+    samples: [u64; REFLEX_SHARE_FRAMES],
+    sample_count: usize,
+    sample_head: usize,
+    calm: u32,
+    need: u32,
+    busy_high_streak: u32,
+    eased: u32,
+    paused_frames: Option<u32>,
+}
+
+impl ReflexCpuBound {
+    const fn new() -> Self {
+        Self {
+            samples: [0; REFLEX_SHARE_FRAMES],
+            sample_count: 0,
+            sample_head: 0,
+            calm: 0,
+            need: REFLEX_CALM_FRAMES,
+            busy_high_streak: 0,
+            eased: 0,
+            paused_frames: None,
+        }
+    }
+
+    fn mean_busy_pct(&self) -> Option<u64> {
+        if self.sample_count < REFLEX_SHARE_FRAMES {
+            return None;
+        }
+        let sum: u64 = self.samples.iter().copied().sum();
+        Some(sum / REFLEX_SHARE_FRAMES as u64)
+    }
+
+    fn record_frame(&mut self, busy_pct: u64, gpu_wait_us: u64) -> Option<ReflexChange> {
+        let clamped = busy_pct.min(100);
+        self.samples[self.sample_head] = clamped;
+        self.sample_head = (self.sample_head + 1) % REFLEX_SHARE_FRAMES;
+        if self.sample_count < REFLEX_SHARE_FRAMES {
+            self.sample_count += 1;
+        }
+        let mean = self.mean_busy_pct()?;
+        if let Some(stretch) = self.paused_frames {
+            let stretch = stretch.saturating_add(1);
+            self.paused_frames = Some(stretch);
+            if gpu_wait_us >= REFLEX_GPU_WAIT_RESUME_US {
+                self.busy_high_streak = 0;
+                return Some(self.resume(stretch));
+            }
+            if mean >= REFLEX_BUSY_HIGH_PCT {
+                self.busy_high_streak += 1;
+                if self.busy_high_streak >= REFLEX_BUSY_CONSECUTIVE {
+                    self.busy_high_streak = 0;
+                    return Some(self.resume(stretch));
+                }
+            } else {
+                self.busy_high_streak = 0;
+            }
+            None
+        } else {
+            if mean < REFLEX_BUSY_LOW_PCT && gpu_wait_us < 500 {
+                self.calm += 1;
+                self.eased += 1;
+                if self.need > REFLEX_CALM_FRAMES && self.eased >= REFLEX_EASE_FRAMES {
+                    self.need = (self.need / 2).max(REFLEX_CALM_FRAMES);
+                    self.eased = 0;
+                }
+                if self.calm >= self.need {
+                    self.calm = 0;
+                    self.busy_high_streak = 0;
+                    self.paused_frames = Some(0);
+                    return Some(ReflexChange::Paused);
+                }
+            } else {
+                self.calm = 0;
+                self.eased = self.eased.saturating_sub(1);
+            }
+            None
+        }
+    }
+
+    fn resume(&mut self, stretch: u32) -> ReflexChange {
+        self.paused_frames = None;
+        self.calm = 0;
+        self.eased = 0;
+        if stretch < REFLEX_SHORT_STRETCH {
+            self.need = self.need.saturating_mul(2).min(REFLEX_CALM_MOST);
+        }
+        ReflexChange::Resumed
+    }
+
+    #[cfg(test)]
+    fn is_paused(&self) -> bool {
+        self.paused_frames.is_some()
+    }
+}
+
+static REFLEX_CPU_BOUND: Mutex<ReflexCpuBound> = Mutex::new(ReflexCpuBound::new());
+static REFLEX_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Feeds one presented frame's GPU busy percentage (`0..=100`) and GPU wait
+/// duration into the 16-frame Reflex CPU-bound auto-pause detector.
+pub(crate) fn note_reflex_gpu_busy(busy_pct: u64, gpu_wait_us: u64) {
+    let change = REFLEX_CPU_BOUND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_frame(busy_pct, gpu_wait_us);
+    match change {
+        Some(ReflexChange::Paused) => {
+            REFLEX_PAUSED.store(true, Release);
+            if !FG_ACTIVE_MODE.load(Relaxed)
+                && let Some(functions) = FUNCTIONS.get()
+            {
+                let mut guard = calls();
+                if guard.reflex_on {
+                    set_reflex(functions, false);
+                    guard.reflex_on = false;
+                }
+            }
+            tracing::info!(busy_pct, "Streamline Reflex: CPU-bound stretch detected, pausing slReflexSleep");
+        }
+        Some(ReflexChange::Resumed) => {
+            REFLEX_PAUSED.store(false, Release);
+            if !FG_ACTIVE_MODE.load(Relaxed)
+                && should_sl_sleep(sl_sleep_mode(), false, false, crate::frame::pacing_owns_cap())
+                && let Some(functions) = FUNCTIONS.get()
+                && functions.reflex_set_options.is_some()
+            {
+                let mut guard = calls();
+                if !guard.reflex_on {
+                    set_reflex(functions, true);
+                    guard.reflex_on = true;
+                }
+            }
+            tracing::info!(busy_pct, gpu_wait_us, "Streamline Reflex: GPU busy again, resuming slReflexSleep");
+        }
+        None => {}
+    }
+}
+
+/// Executes `slReflexSleep` for `frame` when permitted by [`SlSleep`] and not
+/// paused by the 16-frame CPU-bound detector.
+pub(crate) fn reflex_sleep(frame: u32) {
+    let fg_active = FG_ACTIVE_MODE.load(Relaxed);
+    let cpu_paused = REFLEX_PAUSED.load(Acquire);
+    if !should_sl_sleep(sl_sleep_mode(), cpu_paused, fg_active, crate::frame::pacing_owns_cap()) {
+        return;
+    }
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let Some(sleep_fn) = functions.reflex_sleep else { return };
+    let tok = {
+        let mut guard = calls();
+        if !fg_active && !guard.reflex_on && functions.reflex_set_options.is_some() {
+            set_reflex(functions, true);
+            guard.reflex_on = true;
+        }
+        frame_token(sl, frame)
+    };
+    if let Some(tok) = tok {
+        // SAFETY: valid Streamline frame token; `CALLS` is dropped before
+        // sleeping so DLSS SR recording and Present threads never stall behind
+        // `slReflexSleep`.
+        let _ = unsafe { sleep_fn(tok) };
+    }
 }
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
@@ -725,6 +996,8 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     }
     if framegen_asked {
         features.extend([abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
+    } else if sl_sleep_mode() != SlSleep::Off {
+        features.push(abi::FEATURE_REFLEX);
     }
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
@@ -1357,6 +1630,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         functions.dlssg_set_options = f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions);
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
         functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", SlReflexSleep);
         functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
         log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
         log_version(sl, abi::FEATURE_REFLEX, "Reflex");
@@ -1378,6 +1652,16 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         if !(have && queue.is_some()) {
             tracing::warn!("DLSS Frame Generation stays off: the device hand-over to Streamline did not complete");
         }
+    } else if sl_sleep_mode() != SlSleep::Off {
+        functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", SlReflexSleep);
+        if functions.reflex_set_options.is_some() {
+            log_version(sl, abi::FEATURE_REFLEX, "Reflex");
+            if should_sl_sleep(sl_sleep_mode(), false, false, crate::frame::pacing_owns_cap()) {
+                set_reflex(&functions, true);
+                calls().reflex_on = true;
+            }
+        }
     }
     let _ = FUNCTIONS.set(functions);
     queue
@@ -1390,7 +1674,7 @@ fn set_reflex(functions: &Functions, on: bool) {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode: if on { abi::REFLEX_LOW_LATENCY } else { abi::REFLEX_OFF },
         frame_limit_us: 0,
-        use_markers_to_optimize: false,
+        use_markers_to_optimize: reflex_markers_opt(),
         virtual_key: 0,
         id_thread: 0,
     };
@@ -2270,7 +2554,11 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             output = ?camera.output,
             mode = plan::sl_mode_name(recorded.mode),
             asked = plan.asked.mode.name(),
-            preset = plan::preset_name(plan::resolve(plan.asked.preset, recorded.mode)),
+            preset = plan::preset_name(plan::resolve_for(
+                plan.asked.preset,
+                recorded.mode,
+                card_without_fp8(),
+            )),
             optimal = ?recorded.optimal,
             hdr = camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
             depth_inverted = camera.depth_inverted(),
@@ -2381,11 +2669,12 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     let output = camera.output;
     let live_preset = DLSS_PRESET_LIVE.load(Relaxed);
     let asked_preset = if live_preset != u32::MAX { live_preset } else { plan.asked.preset };
+    let without_fp8 = card_without_fp8();
     let answered = |calls: &mut Calls, mode: u32| -> Option<[[u32; 2]; 3]> {
         if let Some(&(_, _, sizes)) = calls.optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
             return sizes;
         }
-        let options = abi::DlssOptions::new(mode, output, plan::resolve(asked_preset, mode));
+        let options = abi::DlssOptions::new(mode, output, plan::resolve_for(asked_preset, mode, without_fp8));
         let mut settings = abi::DlssOptimalSettings::default();
         // SAFETY: filled options and a structure to fill.
         let code = unsafe { optimal_of(&options, &mut settings) };
@@ -2470,7 +2759,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         }
         return Err(format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render));
     };
-    let resolved_preset = plan::resolve(asked_preset, mode);
+    let resolved_preset = plan::resolve_for(asked_preset, mode, without_fp8);
     let mut options = abi::DlssOptions::new(mode, output, resolved_preset);
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
@@ -3682,6 +3971,7 @@ pub(crate) fn present_begins_with(
     }
     let fg_on = calls.framegen_on;
     FG_ACTIVE_MODE.store(fg_on, Relaxed);
+    crate::frame::set_generation_active(fg_on);
     // `P1-8 (A3)`: emit `PRESENT_START` while still holding `CALLS` (protecting
     // `token` against concurrent SR `slGetNewFrameToken` ring wraparound), and
     // do not carry the raw `FrameToken` pointer across `Present()`.
@@ -3855,7 +4145,9 @@ pub(crate) fn present_ends(presenting: Option<Presenting>, direct_fence: u64) ->
         reap_retired_fg_inputs();
         // FSR exposes no measured `num_frames_actually_presented` counter:
         // report `None` rather than fabricating `2`.
-        return if fsr::shown_per_frame().is_some() {
+        let fsr_on = fsr::shown_per_frame().is_some();
+        crate::frame::set_generation_active(fsr_on);
+        return if fsr_on {
             FgPresentStatus {
                 fg_mode_on: true,
                 fg_frames_actually_presented: None,

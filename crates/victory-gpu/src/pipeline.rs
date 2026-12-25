@@ -706,6 +706,13 @@ pub(crate) fn presented() {
     make::presented();
 }
 
+/// Ends loading-phase PSO worker expansion once the first 3D world frame
+/// (`>= 500` draws) has presented.
+#[cfg(windows)]
+pub(crate) fn end_loading_phase() {
+    make::end_loading_phase();
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {

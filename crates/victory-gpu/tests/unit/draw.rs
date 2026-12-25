@@ -418,3 +418,50 @@ fn w14_stack_few_avoids_heap_up_to_8_and_spills_past_8() {
     assert!(inline.eq_slice(&[0, 10, 20, 30, 40, 50, 60, 70, 80]));
     assert_eq!(inline.into_vec(), vec![0, 10, 20, 30, 40, 50, 60, 70, 80]);
 }
+
+
+#[test]
+fn distant_window_emissive_ps_matches_pixel_stage_only() {
+    use super::{
+        DISTANT_WINDOW_EMISSIVE_PS_HASH, distant_window_emissive_global_barrier,
+        is_distant_window_emissive_stages,
+    };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+    };
+
+    assert!(is_distant_window_emissive_stages([
+        ("vertex", "1111111111111111"),
+        ("pixel", DISTANT_WINDOW_EMISSIVE_PS_HASH),
+    ]));
+    assert!(is_distant_window_emissive_stages([(
+        "pixel",
+        "A09DCF112C9345A7",
+    )]));
+    assert!(!is_distant_window_emissive_stages([(
+        "compute",
+        DISTANT_WINDOW_EMISSIVE_PS_HASH,
+    )]));
+    assert!(!is_distant_window_emissive_stages([(
+        "vertex",
+        DISTANT_WINDOW_EMISSIVE_PS_HASH,
+    )]));
+    assert!(!is_distant_window_emissive_stages([
+        ("mesh", DISTANT_WINDOW_EMISSIVE_PS_HASH),
+        ("pixel", "0000000000000000"),
+    ]));
+
+    let b = distant_window_emissive_global_barrier();
+    assert_eq!(b.SyncBefore, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    assert_eq!(
+        b.SyncAfter,
+        D3D12_BARRIER_SYNC_DRAW | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+    );
+    assert_eq!(b.AccessBefore, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    assert_eq!(
+        b.AccessAfter,
+        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+    );
+}

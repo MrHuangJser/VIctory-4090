@@ -1743,3 +1743,65 @@ fn root_signature_flags_deny_absent_stages_and_respect_mesh_tier() {
         }
     }
 }
+
+#[test]
+fn first_bind_lock_parses_env_and_spreads_stripes() {
+    for raw in [None, Some(""), Some("1"), Some("on"), Some(" yes ")] {
+        assert!(parse_first_bind_lock(raw), "{raw:?}");
+    }
+    for raw in [Some("0"), Some(" off\r"), Some("FALSE"), Some("No")] {
+        assert!(!parse_first_bind_lock(raw), "{raw:?}");
+    }
+    let used: std::collections::HashSet<usize> = (0..256usize)
+        .map(|i| first_bind_stripe(0x1_2340_0000 + i * 0x100))
+        .collect();
+    assert!(used.iter().all(|&s| s < FIRST_BIND_STRIPES));
+    assert!(used.len() > FIRST_BIND_STRIPES / 2, "{} stripes used", used.len());
+}
+
+#[test]
+fn first_bind_serializes_concurrent_first_binds_then_bypasses_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::mpsc::channel;
+
+    let key = 0x7ff0_1234_5670usize;
+    let first = FirstBind::default();
+    let finished = AtomicBool::new(false);
+    let second_done = AtomicBool::new(false);
+    assert!(!first.done());
+    std::thread::scope(|scope| {
+        let (entered_tx, entered_rx) = channel();
+        let (go_tx, go_rx) = channel::<()>();
+        let first_ref = &first;
+        let finished_ref = &finished;
+        scope.spawn(move || {
+            first_ref.run_if(|| true, key, || {
+                entered_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                finished_ref.store(true, SeqCst);
+            });
+        });
+        entered_rx.recv().unwrap();
+        let second_done_ref = &second_done;
+        let t2 = scope.spawn(move || {
+            first_ref.run_if(|| true, key, || {
+                assert!(
+                    finished_ref.load(SeqCst),
+                    "second thread must wait for first bind to finish"
+                );
+                second_done_ref.store(true, SeqCst);
+            });
+        });
+        go_tx.send(()).unwrap();
+        t2.join().unwrap();
+        assert!(second_done.load(SeqCst));
+    });
+    assert!(first.done());
+    // Subsequent bind skips the stripe lock even if that stripe is held.
+    let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap();
+    let mut ran = false;
+    first.run_if(|| true, key, || ran = true);
+    assert!(ran);
+    first.reset();
+    assert!(!first.done());
+}

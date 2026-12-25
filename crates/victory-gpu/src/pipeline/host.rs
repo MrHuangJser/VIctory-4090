@@ -6,7 +6,8 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, USER_VIEW_BIAS, UserData};
 use victory_shader::RootType;
@@ -481,12 +482,92 @@ impl std::ops::Deref for PsoGuard<'_> {
     }
 }
 
+/// Serializes the first `SetPipelineState` of each host PSO across worker
+/// threads (`#2656`).
+///
+/// With deferred command lists (`VICTORY_THIN=1`) several translation threads
+/// can bind the same freshly created PSO concurrently. On NVIDIA drivers two
+/// simultaneous first binds of one PSO can fault inside `nvwgf2umx.dll`. One
+/// thread now runs the first bind under its address-striped mutex while peers
+/// wait; every subsequent bind takes a single lock-free `Acquire` load.
+/// `VICTORY_PSO_FIRST_BIND_LOCK=0` disables serialization.
+#[derive(Default)]
+pub(crate) struct FirstBind(AtomicBool);
+
+const FIRST_BIND_STRIPES: usize = 64;
+
+static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
+    [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
+
+fn first_bind_lock_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_first_bind_lock(std::env::var("VICTORY_PSO_FIRST_BIND_LOCK").ok().as_deref())
+    })
+}
+
+fn parse_first_bind_lock(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|off| v.eq_ignore_ascii_case(off))
+    })
+}
+
+fn first_bind_stripe(key: usize) -> usize {
+    let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
+}
+
+impl FirstBind {
+    /// Runs `bind` for PSO address `key`, holding its stripe lock until the
+    /// first bind returns, then bypassing the lock via a single `Acquire` load.
+    #[inline]
+    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        self.run_if(first_bind_lock_enabled, key, bind)
+    }
+
+    #[inline]
+    fn run_if<R>(&self, enabled: impl FnOnce() -> bool, key: usize, bind: impl FnOnce() -> R) -> R {
+        if self.0.load(AtomicOrdering::Acquire) || !enabled() {
+            return bind();
+        }
+        self.run_locked(key, bind)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let result = bind();
+        self.0.store(true, AtomicOrdering::Release);
+        result
+    }
+
+    /// Resets first-bind state when a PSO is freshly reloaded from
+    /// `ID3D12PipelineLibrary`.
+    #[inline]
+    fn reset(&self) {
+        self.0.store(false, AtomicOrdering::Release);
+    }
+
+    #[cfg(test)]
+    fn done(&self) -> bool {
+        self.0.load(AtomicOrdering::Acquire)
+    }
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pso: std::sync::RwLock<Option<ID3D12PipelineState>>,
+    /// Serializes the first `SetPipelineState` of the current resident PSO
+    /// across worker threads (`VICTORY_PSO_FIRST_BIND_LOCK`).
+    pub(crate) first_bind: FirstBind,
     /// Cached raw COM pointer while resident (0 when evicted), for diagnostics
     /// that only need an identity without forcing a reload.
     pso_raw: std::sync::atomic::AtomicUsize,
@@ -560,6 +641,7 @@ impl HostPipeline {
                 let pso = reload()?;
                 let raw = pso.as_raw() as usize;
                 crate::host::name(&pso, || self.name.clone());
+                self.first_bind.reset();
                 self.pso_raw.store(raw, Release);
                 *w = Some(pso);
                 super::library::RESIDENT.fetch_add(1, Relaxed);
@@ -970,6 +1052,7 @@ impl HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
+                first_bind: FirstBind::default(),
                 pso_raw,
                 last_used_ms,
                 drawn,
@@ -1139,6 +1222,7 @@ impl HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
+                first_bind: FirstBind::default(),
                 pso_raw,
                 last_used_ms,
                 drawn,
@@ -1338,6 +1422,7 @@ impl HostPipeline {
             compute: false,
             mesh: false,
             pso,
+            first_bind: FirstBind::default(),
             pso_raw,
             last_used_ms,
             drawn,

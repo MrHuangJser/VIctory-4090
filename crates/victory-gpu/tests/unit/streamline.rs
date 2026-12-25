@@ -303,3 +303,84 @@ fn w1_sl_fence_status_distinguishes_unavailable_from_confirmed_complete() {
     assert!(!fg_inputs_ready_to_reap(SlFenceCheck::NotRequired, false, true));
     assert!(fg_inputs_ready_to_reap(SlFenceCheck::NotRequired, true, false));
 }
+
+#[test]
+fn reflex_cpu_bound_pauses_resumes_and_applies_128_frame_backoff_with_decay() {
+    let mut state = ReflexCpuBound::new();
+    assert!(!state.is_paused());
+    assert_eq!(state.need, REFLEX_CALM_FRAMES);
+
+    // First 15 frames fill the 16-frame rolling window without triggering pause.
+    for _ in 0..15 {
+        assert_eq!(state.record_frame(50, 0), None);
+    }
+    assert!(!state.is_paused());
+
+    // 32 consecutive calm frames (< 88% mean GPU busy) pause Reflex sleep.
+    for _ in 0..31 {
+        assert_eq!(state.record_frame(50, 0), None);
+    }
+    assert_eq!(state.record_frame(50, 0), Some(ReflexChange::Paused));
+    assert!(state.is_paused());
+
+    // Fill window to 14x100 + 2x50 -> mean = 1500/16 = 93% (< 96%), streak stays 0.
+    for _ in 0..14 {
+        assert_eq!(state.record_frame(100, 0), None);
+    }
+    // Next 4 calls hit mean >= 96% (96%, 100%, 100%, 100%): resumes on the 4th consecutive reading.
+    assert_eq!(state.record_frame(100, 0), None);
+    assert_eq!(state.record_frame(100, 0), None);
+    assert_eq!(state.record_frame(100, 0), None);
+    assert_eq!(state.record_frame(100, 0), Some(ReflexChange::Resumed));
+    assert!(!state.is_paused());
+    // Short paused stretch (< 240 frames) doubles backoff `need`: 32 -> 64.
+    assert_eq!(state.need, 64);
+
+    // Backoff doubles again up to 128 cap on another short stretch.
+    for _ in 0..16 {
+        let _ = state.record_frame(50, 0);
+    }
+    let mut paused_again = false;
+    for _ in 0..64 {
+        if state.record_frame(50, 0) == Some(ReflexChange::Paused) {
+            paused_again = true;
+            break;
+        }
+    }
+    assert!(paused_again);
+    // Immediate GPU wait >= 2 ms resumes right away and doubles 64 -> 128.
+    assert_eq!(state.record_frame(50, 2_500), Some(ReflexChange::Resumed));
+    assert_eq!(state.need, 128);
+
+    // 128 calm frames decay `need` back down toward 32.
+    assert_eq!(state.record_frame(50, 0), None);
+    for _ in 0..127 {
+        let _ = state.record_frame(50, 0);
+    }
+    // After 128 calm frames `need` halved to 64 (and calm >= 64 triggers pause).
+    assert!(state.need <= 64);
+}
+
+#[test]
+fn reflex_sl_sleep_policy_and_markers_opt_default() {
+    assert!(!parse_reflex_markers_opt(None));
+    assert!(!parse_reflex_markers_opt(Some("0")));
+    assert!(parse_reflex_markers_opt(Some("1")));
+    assert!(parse_reflex_markers_opt(Some("on")));
+
+    assert_eq!(parse_sl_sleep(None), SlSleep::Auto);
+    assert_eq!(parse_sl_sleep(Some("auto")), SlSleep::Auto);
+    assert_eq!(parse_sl_sleep(Some("1")), SlSleep::On);
+    assert_eq!(parse_sl_sleep(Some("0")), SlSleep::Off);
+
+    // Auto skips sleep on uncapped FG, non-FG single-authority cap, or CPU-bound pause.
+    assert!(should_sl_sleep(SlSleep::Auto, false, false, false));
+    assert!(!should_sl_sleep(SlSleep::Auto, false, false, true));
+    assert!(!should_sl_sleep(SlSleep::Auto, true, false, false));
+    assert!(!should_sl_sleep(SlSleep::Auto, false, true, false));
+    assert!(should_sl_sleep(SlSleep::Auto, false, true, true));
+    assert!(!should_sl_sleep(SlSleep::Off, false, false, false));
+    assert!(should_sl_sleep(SlSleep::On, false, true, false));
+    assert!(should_sl_sleep(SlSleep::On, false, false, true));
+    assert!(!should_sl_sleep(SlSleep::On, true, true, false));
+}

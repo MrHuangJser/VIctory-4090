@@ -513,11 +513,47 @@ pub(crate) fn helped_stats_take() -> [u64; 3] {
     [0, 1, 2].map(|i| HELPED_STATS[i].swap(0, Relaxed))
 }
 
+/// When a blocking submission is waiting (`SUBMITTING > 0`), workers draining
+/// non-submitted background recordings (`submit_seq == 0`) yield after this
+/// many chunks (`1`) so required submission work never waits behind multi-chunk
+/// future-frame lists (`PriorityMode::Demand`).
+const WORKER_QUANTUM: usize = 1;
+static SUBMITTING: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorityMode {
+    Normal,
+    Demand,
+}
+
+#[inline]
+fn demand_mode_for(submitting: usize, enabled: bool) -> PriorityMode {
+    if enabled && submitting > 0 { PriorityMode::Demand } else { PriorityMode::Normal }
+}
+
+fn demand_enabled() -> bool {
+    crate::toggled!("VICTORY_THIN_DEMAND")
+}
+
+struct SubmittingGuard;
+impl SubmittingGuard {
+    fn enter() -> Self {
+        SUBMITTING.fetch_add(1, AcqRel);
+        Self
+    }
+}
+impl Drop for SubmittingGuard {
+    fn drop(&mut self) {
+        SUBMITTING.fetch_sub(1, AcqRel);
+    }
+}
+
 /// Called by `victory-submit` right before sleeping on a blocked `Job::Lists`.
 /// Translates one unclaimed recording on `victory-submit`'s otherwise-idle core
 /// and returns `true` if work was done (or `recs` already finished), so
 /// `Lane::step` re-checks readiness immediately without Condvar sleep latency.
 pub(crate) fn help_translate_one(recs: &[Arc<Recording>]) -> bool {
+    let _submitting = SubmittingGuard::enter();
     let mode = submit_help_mode();
     if mode == 0 {
         return false;
@@ -701,6 +737,10 @@ impl Recording {
 
     /// Waits until it is translated.
     pub(crate) fn wait(&self) {
+        if self.done() {
+            return;
+        }
+        let _submitting = SubmittingGuard::enter();
         let mut inner = held(&self.inner);
         while !self.done() {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
@@ -726,8 +766,11 @@ impl Recording {
         recycle_back(back);
     }
 
-    /// Translates what there is.
-    fn run(&self) {
+    /// Translates what there is. Under `PriorityMode::Demand` (`SUBMITTING > 0`),
+    /// yields after [`WORKER_QUANTUM`] chunk when draining a non-submitted
+    /// background recording (`submit_seq == 0`) so required submission work is
+    /// picked up immediately.
+    fn run(self: &Arc<Self>) {
         #[cfg(all(windows, not(test)))]
         struct DeferGuard(bool);
         #[cfg(all(windows, not(test)))]
@@ -753,8 +796,9 @@ impl Recording {
         let mut rec_hwrt_ns = 0u64;
         let mut rec_max_op_ns = 0u64;
         let mut rec_max_op = 0u64;
+        let mut chunks_done = 0usize;
         loop {
-            let (chunk, back) = {
+            let (chunk, back_now) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
@@ -791,10 +835,16 @@ impl Recording {
                     }
                     return;
                 };
-                if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
-                }
-                (chunk, inner.back as This)
+                (chunk, inner.back)
+            };
+            // Allocate/pop backing list strictly outside `self.inner` lock so
+            // `BACKS` / `HostList` creation never stalls recording threads.
+            let back = if back_now != 0 {
+                back_now as This
+            } else {
+                let made = back_list(self.kind) as usize;
+                held(&self.inner).back = made;
+                made as This
             };
             ran_any = true;
             let (closed, chunk_prof) = self.translate_on(back, &chunk);
@@ -814,6 +864,17 @@ impl Recording {
                 }
             }
             self.translated(chunk, closed, true);
+            chunks_done += 1;
+            if !closed
+                && chunks_done >= WORKER_QUANTUM
+                && self.sched_seq() == 0
+                && demand_mode_for(SUBMITTING.load(Acquire), demand_enabled()) == PriorityMode::Demand
+                && !held(&self.inner).chunks.is_empty()
+            {
+                enqueue_one(self.clone());
+                WORK.notify_one();
+                return;
+            }
         }
     }
 
@@ -842,12 +903,13 @@ impl Recording {
         }
         #[cfg(all(windows, not(test)))]
         let _defer = DeferGuard(crate::descriptor::host::set_defer_table_batch(true));
-        let back = {
-            let mut inner = held(&self.inner);
-            if inner.back == 0 {
-                inner.back = back_list(self.kind) as usize;
-            }
-            inner.back as This
+        let back_now = held(&self.inner).back;
+        let back = if back_now != 0 {
+            back_now as This
+        } else {
+            let made = back_list(self.kind) as usize;
+            held(&self.inner).back = made;
+            made as This
         };
         let (closed, _) = self.translate_on(back, &words);
         self.translated(words, closed, false);

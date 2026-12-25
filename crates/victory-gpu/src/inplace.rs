@@ -1286,7 +1286,7 @@ impl Rig {
             self.list.Reset(&self.allocator, None)?;
             record(&self.list);
             self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
+            crate::residency::execute_command_lists(&self.queue, &[Some(self.list.cast()?)]);
             self.done += 1;
             self.queue.Signal(&self.fence, self.done)?;
             self.fence.SetEventOnCompletion(self.done, self.event)?;

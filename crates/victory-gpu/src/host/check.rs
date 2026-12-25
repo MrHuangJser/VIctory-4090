@@ -1997,7 +1997,7 @@ impl Host {
                             crate::cardmeter::QueueKind::Direct,
                             list,
                         );
-                        self.queue.ExecuteCommandLists(&[Some(sync_cl)]);
+                        crate::residency::execute_command_lists(&self.queue, &[Some(sync_cl)]);
                         non_deferred_sync_meter = Some(sync_batch);
                         #[cfg(feature = "diagnostics")]
                         wbi::check_sync_point(&self.device, &self.queue, "card_sync", Some(sync_exec));

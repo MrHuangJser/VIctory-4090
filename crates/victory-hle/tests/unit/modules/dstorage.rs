@@ -727,9 +727,11 @@ fn lanes(staging: u64) -> Lanes {
         staged: 0,
         staging,
         starved: false,
-        clock: [0; 3],
+        barrier_prio: true,
+        barrier_overrides: 0,
+        clock: [0; 4],
         now: 0,
-        lane_now: [0; 3],
+        lane_now: [0; 4],
         done: Default::default(),
         refused: 0,
         bcpack: Default::default(),
@@ -764,10 +766,11 @@ fn priorities_share_by_bytes_about_tenfold() {
         started[job.lane as usize] += 1;
         l.finish(&job, Ok(()));
     }
-    // Normal gets about a tenth of what high and real-time get together.
-    assert_eq!(started[1] + started[2], 300, "{started:?}");
-    assert_eq!(started[0], 30, "{started:?}");
-    assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+    // Four-class Xbox DirectStorage weights (`[1000, 100, 10, 1]`):
+    // normal (0) : high (1) : real-time (2) share ~1 : 10 : 100 by bytes.
+    assert_eq!(started[0], 3, "{started:?}");
+    assert_eq!(started[1], 30, "{started:?}");
+    assert_eq!(started[2], 297, "{started:?}");
 }
 
 #[test]
@@ -1218,4 +1221,34 @@ fn scratch_buffers_are_sector_aligned_and_for_read_skips_redundant_rezero() {
     })
     .join()
     .expect("scratch test thread");
+}
+
+#[test]
+fn r1_dstorage_policy_topology_v2_and_fast_bcpack_tables_parse() {
+    let default_p = SchedulingPolicy::from_env(|_| None);
+    assert!(default_p.barrier_prio);
+    assert!(default_p.shield);
+    assert!(!default_p.topology_v2);
+
+    let explicit_prio = SchedulingPolicy::from_env(|k| (k == "VICTORY_DSTORAGE_PRIORITY").then(|| "0".into()));
+    assert!(!explicit_prio.shield, "explicit priority must disable shield");
+
+    let off_p = SchedulingPolicy::from_env(|k| match k {
+        "VICTORY_DSTORAGE_BARRIER_PRIO" => Some("0".into()),
+        "VICTORY_DSTORAGE_SHIELD" => Some("off".into()),
+        "VICTORY_DSTORAGE_TOPOLOGY_V2" => Some("1".into()),
+        _ => None,
+    });
+    assert!(!off_p.barrier_prio);
+    assert!(!off_p.shield);
+    assert!(off_p.topology_v2);
+
+    assert_eq!(topology_v2_workers(16, 16), 4);
+    assert_eq!(topology_v2_workers(16, 32), 8);
+    assert_eq!(topology_v2_workers(64, 64), 16);
+
+    // Built-in BCPack tables must parse cleanly in both fast-bcpack 0.2.0 and
+    // zero-dependency victory-formats::bcpack.
+    assert!(fast_bcpack::Tables::parse(BUILTIN_BCPACK_BYTES).is_ok());
+    assert!(Tables::builtin().is_ok());
 }

@@ -74,6 +74,10 @@ pub(super) struct Presenter {
     pub(super) presents_tearing: bool,
     /// A refused present was logged.
     pub(super) present_refused: bool,
+    /// Two-stage present gate statistics (`VICTORY_PRESENT_GATE`).
+    pub(super) gate_stats: crate::frame::GateStats,
+    /// Last time `gate_stats.report()` ran.
+    pub(super) gate_logged: std::time::Instant,
 }
 
 /// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
@@ -151,6 +155,14 @@ pub(super) struct Meter {
     #[cfg(feature = "diagnostics")]
     pub(super) each: FrameTimes,
     pub(super) drawn: u64,
+    /// Total draws at the previous presented frame (for 3D world first-frame
+    /// `>= 500` draws detection to end loading-phase PSO worker expansion).
+    pub(super) drawn_prev: u64,
+    /// Previous `SUBMISSION_US[1]` snapshot for per-frame GPU wait delta.
+    pub(super) reflex_prev_gpu_us: u64,
+    /// Most recent 1 Hz estimated active GPU time per frame (us) for Reflex
+    /// CPU-bound auto-pause (`note_reflex_gpu_busy`).
+    pub(super) last_gpu_us: Option<u64>,
     pub(super) logged: std::time::Instant,
     /// Presents counted over the same reporting window as failed table binds.
     pub(super) table_slot_frames: u64,
@@ -241,7 +253,10 @@ impl Meter {
             copy_stats_frames: 0,
             #[cfg(feature = "diagnostics")]
             each: FrameTimes::default(),
-            drawn: crate::draw::drawn(),
+            drawn,
+            drawn_prev: drawn,
+            reflex_prev_gpu_us: 0,
+            last_gpu_us: None,
             logged: now,
             table_slot_frames: 0,
             last: now,
@@ -308,8 +323,13 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         let now = std::time::Instant::now();
+        let cur_drawn = crate::draw::drawn();
+        if cur_drawn.saturating_sub(self.drawn_prev) >= 500 {
+            crate::pipeline::end_loading_phase();
+        }
+        self.drawn_prev = cur_drawn;
         if let Some(log) = &mut self.frame_log
-            && let Err(error) = log.present(now, crate::draw::drawn())
+            && let Err(error) = log.present(now, cur_drawn)
         {
             tracing::warn!(%error, "stopped writing frame CSV");
             self.frame_log = None;
@@ -322,6 +342,15 @@ impl Meter {
         }
         let elapsed_frame = now - self.last;
         let interval = self.seen_present.then_some(elapsed_frame);
+        if self.seen_present {
+            let frame_us = elapsed_frame.as_micros() as u64;
+            let sub_gpu_now = SUBMISSION_US[1].load(Ordering::Relaxed);
+            let gpu_wait_us = sub_gpu_now.saturating_sub(self.reflex_prev_gpu_us);
+            self.reflex_prev_gpu_us = sub_gpu_now;
+            let gpu_us = self.last_gpu_us.unwrap_or(gpu_wait_us);
+            let busy_pct = (gpu_us.saturating_mul(100) / frame_us.max(1)).min(100);
+            crate::streamline::note_reflex_gpu_busy(busy_pct, gpu_wait_us);
+        }
         self.seen_present = true;
         self.budget.observe(interval, first, retry);
         if let (Some(dt), Some(samples)) = (interval, &mut self.samples) {
@@ -363,6 +392,7 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
+        self.reflex_prev_gpu_us = 0;
         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
@@ -390,6 +420,8 @@ impl Meter {
         let gpu_gap_ms = cc.gpu_gap_ms;
         let gpu_gap_behind_ms = cc.gpu_gap_behind_ms;
         let card_gpu_ms = crate::cardmeter::line(frames);
+        let est_gpu_ms = card_gpu_ms.unwrap_or_else(|| (ms - gpu_gap_ms).max(0.0));
+        self.last_gpu_us = Some((est_gpu_ms * 1000.0).round() as u64);
         crate::shadow::back_line(frames);
         let (cpu_submit_ms, refreshes_ms, card_copies_ms) = submit_split_line(frames);
         if let Some(csv) = &mut self.frame_view_csv {
@@ -1577,6 +1609,14 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             wbi::check_sync_point(&self.device, &self.queue, "before_present", None);
             crate::hang_watch::set_present(crate::hang_watch::PresentStage::SwapchainPresent);
+            let gate_arrival = crate::frame::take_arrival().or_else(|| {
+                if crate::frame::pacing_owns_cap() {
+                    crate::frame::take_gate().and_then(crate::frame::Gate::wait)
+                } else {
+                    None
+                }
+            });
+            let gate_entry = std::time::Instant::now();
             let p1_start = self.begin_present_window();
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             let p1_win = self.end_present_window(p1_start);
@@ -1610,6 +1650,18 @@ impl Host {
             };
             crate::streamline::present_returned(called);
             let fg_status = crate::streamline::present_ends(presenting, sub.direct_fence);
+            let fg_active = fg_status.is_interpolating()
+                || crate::streamline::dlss_fg_active()
+                || crate::streamline::fsr_fg_active();
+            crate::frame::set_generation_active(fg_active);
+            crate::frame::note_last_present_accepted(present_succeeded);
+            if let Some(arrival) = gate_arrival {
+                arrival.finish(gate_entry, present_succeeded, &mut p.gate_stats);
+            }
+            if p.gate_logged.elapsed() >= std::time::Duration::from_secs(5) {
+                p.gate_stats.report();
+                p.gate_logged = std::time::Instant::now();
+            }
             self.commit_present_window(final_win, present_succeeded && fg_status.is_interpolating());
             crate::streamline::fsr::presented(&p.swap_chain, frame);
             crate::hang_watch::set_present(crate::hang_watch::PresentStage::Done);
@@ -1624,6 +1676,31 @@ impl Host {
             // slots (`sampled.rs:147-149` lock order contract) or predraining
             // async heap textures!
             drop(presentation);
+            // Low-frequency (1 Hz) memory & shader-cache maintenance hooks
+            // strictly outside `self.presenter`.
+            {
+                static MAINT_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+                static NEXT_MAINT_MS: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let now_ms = MAINT_EPOCH
+                    .get_or_init(std::time::Instant::now)
+                    .elapsed()
+                    .as_millis() as u64;
+                let due = NEXT_MAINT_MS.load(Ordering::Relaxed);
+                if now_ms >= due
+                    && NEXT_MAINT_MS
+                        .compare_exchange(
+                            due,
+                            now_ms.saturating_add(1_000),
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    crate::drivercache::trim_if_needed();
+                    crate::ram::on_pressure_tick();
+                }
+            }
             crate::sampled::wake_pending();
             crate::draw::predrain_async_heap_textures();
             crate::hang_watch::set_present(crate::hang_watch::PresentStage::Idle);
@@ -1791,6 +1868,8 @@ impl Host {
                 tearing,
                 presents_tearing: tearing,
                 present_refused: false,
+                gate_stats: crate::frame::GateStats::default(),
+                gate_logged: std::time::Instant::now(),
             })
         }
     }

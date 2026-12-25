@@ -1180,7 +1180,7 @@ fn encoder_thread(
                     if !waited {
                         false
                     } else {
-                        rec_queue.ExecuteCommandLists(&[Some(slot.rec_list.clone())]);
+                        crate::residency::execute_command_lists(&rec_queue, &[Some(slot.rec_list.clone())]);
                         if rec_queue.Signal(&rec_fence, rec_seq).is_err() {
                             false
                         } else if !event.is_invalid() {

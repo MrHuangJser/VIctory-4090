@@ -31,7 +31,10 @@ impl Fields {
     /// ([`aniso_point_mip`]).
     fn host(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        // Anisotropic point with one tap reads a single texel: keep it point
+        // so the host does not smooth it into bilinear.
+        let one_tap = self.mag == 2 && self.min == 2 && self.anisotropy <= 1;
+        let aniso = !one_tap && (self.mag >= 2 || self.min >= 2);
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -181,6 +184,65 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         border: [f(17), f(18), f(19), f(20)],
     }
     .host(aniso_point_mip)
+}
+
+/// Whether a host `D3D12_FILTER` selects comparison sampling via its reduction
+/// bits (`(filter >> 7) & 3 == 1`). Ordinary filters may carry an unused
+/// `ComparisonFunc` (e.g. `ALWAYS` from `CreateSamplerX`), so reduction bits
+/// alone distinguish comparison samplers (`#4160`).
+#[inline]
+pub(crate) fn is_comparison_filter(filter: u32) -> bool {
+    ((filter >> 7) & 3) == 1
+}
+
+/// Optional runtime override for 16x anisotropic filtering (`VICTORY_ANISO16`,
+/// on by default in production runs, off in unit tests unless set to `1`).
+static ASKED_ANISO16: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// Overrides whether anisotropic samplers are upgraded to 16x before first use.
+#[allow(dead_code)]
+pub fn ask_aniso16(on: bool) {
+    ASKED_ANISO16.store(u8::from(on), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether anisotropic samplers are upgraded to 16x (`VICTORY_ANISO16`, on by
+/// default in production runs).
+pub(crate) fn aniso16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = ASKED_ANISO16.load(std::sync::atomic::Ordering::Relaxed);
+        let on = if asked != u8::MAX {
+            asked != 0
+        } else {
+            crate::prod_default!("VICTORY_ANISO16")
+        };
+        tracing::info!(on, "sampler: 16x anisotropic filtering (VICTORY_ANISO16)");
+        on
+    })
+}
+
+/// Returns the effective `MaxAnisotropy` for `filter` (`D3D12_FILTER`): raises
+/// standard anisotropic samplers (linear or point mip, non-comparison,
+/// non-min/max reduction) to `16` when `aniso16` is enabled, leaving point,
+/// linear, comparison, and min/max reduction samplers untouched.
+#[inline]
+pub(crate) fn ratio(filter: u32, own: u32, aniso16: bool) -> u32 {
+    const ANISO_POINT_MIP: u32 = 0x54;
+    if aniso16
+        && !is_comparison_filter(filter)
+        && (filter == D3D12_FILTER_ANISOTROPIC.0 as u32 || filter == ANISO_POINT_MIP)
+    {
+        16
+    } else {
+        own
+    }
+}
+
+/// Applies the active 16x anisotropic policy to a host `D3D12_SAMPLER_DESC`.
+#[inline]
+pub(crate) fn filtered(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    desc.MaxAnisotropy = ratio(desc.Filter.0 as u32, desc.MaxAnisotropy, aniso16());
+    desc
 }
 
 #[cfg(test)]

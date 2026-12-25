@@ -4176,6 +4176,21 @@ impl State {
         crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
     }
 
+    /// Records the two colour table textures bound in root slot 0 by
+    /// `hair_resolve_cs` so subsequent `CopyTextureRegion` uploads into them
+    /// snapshot their source rows during recording.
+    pub(super) fn note_hair_tables(&self) {
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note_with(|| {
+                crate::hairtables::VIEWS_AT.map(|at| {
+                    let handle = first.checked_add(at)?;
+                    self.heap_of(handle)?;
+                    crate::descriptor::view(handle)
+                })
+            });
+        }
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -4536,8 +4551,7 @@ impl State {
             };
             let pso_raw = pso.as_raw() as usize;
             if self.host_pipeline != pso_raw {
-                // SAFETY: an open list and a live pipeline.
-                unsafe { l.SetPipelineState(&*pso) };
+                list.set_pipeline_state(p, &pso);
                 self.host_pipeline = pso_raw;
                 if p.mesh {
                     list.mesh_bound();
@@ -6441,6 +6455,19 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH && is_hair_resolve_cs(p) {
+            self.note_hair_tables();
+        }
+        if kind != DISPATCH
+            && is_distant_window_emissive_stages(
+                p.stages.iter().map(|s| (s.shader.stage, s.shader.hash.as_str())),
+            )
+            && distant_window_emissive_barrier_on()
+        {
+            emit_distant_window_emissive_barrier(list);
+            self.window = None;
+            self.uav_synced.clear();
+        }
         // The copies and clamp passes below are recorded past no mesh
         // pipeline (`crate::mesh_rest`; an execution's own one is bound
         // again by its bind).
@@ -6727,6 +6754,83 @@ impl State {
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("ei.after", &mut mark);
         true
+    }
+}
+
+/// Pixel shader hash for `distant_window_emissive_ps`, which reads indirect
+/// arguments and instance buffers populated by a prior compute pass.
+pub(crate) const DISTANT_WINDOW_EMISSIVE_PS_HASH: &str = "a09dcf112c9345a7";
+
+/// Whether `p` is one of the `hair_resolve_cs` compute pipelines whose root
+/// slot 0 table identifies the two hair colour tables.
+#[inline]
+pub(super) fn is_hair_resolve_cs(p: &HostPipeline) -> bool {
+    p.compute
+        && p.stages
+            .first()
+            .is_some_and(|s| crate::hairtables::resolves(&s.shader.hash))
+}
+
+/// Whether a pipeline's `(stage, hash)` pairs contain `distant_window_emissive_ps`.
+pub(crate) fn is_distant_window_emissive_stages<'a>(
+    stages: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    stages.into_iter().any(|(stage, hash)| {
+        stage == "pixel" && hash.eq_ignore_ascii_case(DISTANT_WINDOW_EMISSIVE_PS_HASH)
+    })
+}
+
+/// Whether the compute-to-indirect-draw barrier for `distant_window_emissive_ps`
+/// is enabled (`VICTORY_WINDOW_MASK_BARRIER=0` disables).
+#[inline]
+fn distant_window_emissive_barrier_on() -> bool {
+    crate::toggled!("VICTORY_WINDOW_MASK_BARRIER")
+}
+
+/// Builds the Enhanced `D3D12_GLOBAL_BARRIER` synchronizing compute UAV writes
+/// ahead of `distant_window_emissive_ps` indirect draws (`COMPUTE_SHADING/UAV ->
+/// DRAW|EXECUTE_INDIRECT / INDIRECT_ARGUMENT|SRV`).
+pub(crate) fn distant_window_emissive_global_barrier() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_DRAW | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    }
+}
+
+/// Emits the `distant_window_emissive_ps` Enhanced Global Barrier (or a legacy
+/// global UAV barrier when `ID3D12GraphicsCommandList7` is unavailable).
+fn emit_distant_window_emissive_barrier(list: &HostList) {
+    if let Some(list7) = list.enhanced_list7() {
+        let global = distant_window_emissive_global_barrier();
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: &raw const global,
+            },
+        };
+        list.record_op(crate::host::list_ops::OP_BARRIER, 1, 0);
+        // SAFETY: `list7` is an open graphics command list and `global` lives across `Barrier`.
+        unsafe { list7.Barrier(&[group]) };
+        if crate::barstat::on() {
+            crate::barstat::enhanced(1, 0, 0);
+            crate::barstat::note_enhanced_global_sync(false, false);
+        }
+    } else {
+        let mut barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            ..Default::default()
+        };
+        // SAFETY: global UAV barrier with null `pResource` on an open command list.
+        unsafe {
+            barrier.Anonymous.UAV = std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            });
+            crate::barstat::rb(&list.list, &[barrier]);
+        }
     }
 }
 

@@ -1441,6 +1441,10 @@ pub(super) fn make_twinned_pinned(
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
+                // Ensure any in-flight `EnqueueMakeResident` paging fence on this
+                // texture's underlying heap/resource has settled before publishing
+                // its view into the live shader-visible bindless heap.
+                crate::residency::settle_raw(copy.pageable_raw());
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
@@ -1516,6 +1520,9 @@ pub(super) fn make_twinned_pinned(
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
+            if let Some(copy) = crate::resource::host_copy(resource) {
+                crate::residency::settle_raw(copy.pageable_raw());
+            }
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
@@ -1578,7 +1585,10 @@ pub(super) fn make_twinned_pinned(
             };
             let cmp = desc.ComparisonFunc.0;
             let filter = desc.Filter.0 as u32;
-            if (2..=7).contains(&cmp) && ((filter & 0x80) == 0 || (filter & 0x7f) == 0) {
+            // `#4160`: D3D12 selects comparison sampling strictly via filter
+            // reduction bits (`(filter >> 7) & 3 == 1`); ordinary filters can
+            // carry an unused `ComparisonFunc` without being comparison samplers.
+            if (2..=7).contains(&cmp) && (!crate::sampler::is_comparison_filter(filter) || (filter & 0x7f) == 0) {
                 static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
                     tracing::warn!(
@@ -1588,12 +1598,16 @@ pub(super) fn make_twinned_pinned(
                     );
                 }
             }
+            let desc = crate::sampler::filtered(desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, None))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
+            let desc = crate::sampler::filtered(crate::sampler::console(
+                words,
+                crate::sampler::aniso_point_mip(device),
+            ));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, None))

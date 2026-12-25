@@ -3045,3 +3045,53 @@ fn hwrt_clone_and_defrag_enhanced_barrier_closes_cleanly_under_debug_layer() {
     host.execute(&[&list]);
     assert_eq!(host.log_messages(), None, "D3D12 Debug Layer error on CLONE + deduplicated Enhanced Barrier");
 }
+
+#[test]
+fn blackwell_adapter_detector_and_compaction_gate() {
+    assert!(is_blackwell_adapter(0x10DE, "NVIDIA GeForce RTX 5090"));
+    assert!(is_blackwell_adapter(0x10DE, "NVIDIA GeForce RTX 5090D"));
+    assert!(is_blackwell_adapter(0x10DE, "NVIDIA GeForce RTX 5070Ti"));
+    assert!(is_blackwell_adapter(0x10DE, "NVIDIA RTX PRO 6000 Blackwell"));
+    assert!(!is_blackwell_adapter(0x10DE, "NVIDIA GeForce RTX 4090 D"));
+    assert!(!is_blackwell_adapter(0x10DE, "NVIDIA GeForce RTX 4090"));
+    assert!(!is_blackwell_adapter(0x10DE, "NVIDIA RTX 5000 Ada Generation"));
+    assert!(!is_blackwell_adapter(0x10DE, "NVIDIA Quadro RTX 5000"));
+    assert!(!is_blackwell_adapter(0x1002, "AMD Radeon RX 5090"));
+
+    assert!(compact_enabled_for(None, false));
+    assert!(!compact_enabled_for(None, true));
+    assert!(compact_enabled_for(Some("1"), true));
+    assert!(!compact_enabled_for(Some("0"), false));
+}
+
+#[test]
+fn outside_guard_rejects_addresses_outside_backing_buffer() {
+    let mut out = Outside::default();
+    assert!(out.look(0x1000, 0x200, (0x1000, 0x2000)));
+    assert!(out.look(0x1e00, 0x200, (0x1000, 0x2000)));
+    assert_eq!(out.count, 0);
+
+    assert!(!out.look(0x0f00, 0x200, (0x1000, 0x2000)));
+    assert!(!out.look(0x1f00, 0x200, (0x1000, 0x2000)));
+    assert!(!out.look(0x2000, 0x100, (0x1000, 0x2000)));
+    assert!(!out.look(u64::MAX - 0x10, 0x100, (0x1000, u64::MAX)));
+    assert_eq!(out.count, 4);
+    assert_eq!(out.first, 0x0f00);
+}
+
+#[test]
+fn awaited_matches_publish_only_in_same_live_submission() {
+    let mut vas = vec![0x1000, 0x2000];
+    // Partial publish in same submission patches and keeps remaining VA.
+    assert_eq!(awaited_matches_publish(10, 10, true, &mut vas, &[0x1000]), (true, true));
+    assert_eq!(vas, vec![0x2000]);
+    // Final publish patches and removes completed entry.
+    assert_eq!(awaited_matches_publish(10, 10, true, &mut vas, &[0x2000]), (true, false));
+    assert!(vas.is_empty());
+
+    // Different submission or dead list expires immediately without patching.
+    let mut stale = vec![0x3000];
+    assert_eq!(awaited_matches_publish(10, 11, true, &mut stale, &[0x3000]), (false, false));
+    let mut dead = vec![0x4000];
+    assert_eq!(awaited_matches_publish(10, 10, false, &mut dead, &[0x4000]), (false, false));
+}

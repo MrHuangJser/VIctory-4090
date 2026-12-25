@@ -32,6 +32,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod loading;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -1492,6 +1494,77 @@ fn workers() -> bool {
                 running = true;
             }
         }
+        let extra = loading::extra_workers(workers);
+        if extra > 0 && running {
+            crate::drivercache::note_loading_active(true);
+            let mut spawned_extra = 0usize;
+            for j in 0..extra {
+                let res = std::thread::Builder::new()
+                    .name(format!("victory-pipelines-load-{j}"))
+                    .spawn(move || {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        // SAFETY: lowers only this temporary loading worker's priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                        while loading::still_loading() {
+                            let has_room = crate::ram::sample().is_some_and(|s| {
+                                loading::has_headroom(s.avail_phys, s.avail_commit)
+                            });
+                            let next_p = {
+                                let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                                if !loading::still_loading() {
+                                    break;
+                                }
+                                if !has_room {
+                                    let _ = AVAILABLE
+                                        .wait_timeout(queue, Duration::from_millis(50));
+                                    continue;
+                                }
+                                let cap = slow_limit();
+                                match queue.pop_in(false, false, cap) {
+                                    Some(p) => Some(p),
+                                    None => {
+                                        let _ = AVAILABLE
+                                            .wait_timeout(queue, Duration::from_millis(50));
+                                        continue;
+                                    }
+                                }
+                            };
+                            let Some(p) = next_p else {
+                                continue;
+                            };
+                            p.make();
+                            register_evictable(&p);
+                            let slow = p.was_slow.swap(false, Ordering::Relaxed);
+                            let unasked = p.was_unasked.swap(false, Ordering::Relaxed);
+                            let early_compute = p.was_early_compute.swap(false, Ordering::Relaxed);
+                            let bg_compute = p.was_bg_compute.swap(false, Ordering::Relaxed);
+                            if slow || unasked || early_compute || bg_compute {
+                                let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                                queue.slow_now -= usize::from(slow);
+                                queue.unasked_now -= usize::from(unasked);
+                                queue.early_compute_now -= usize::from(early_compute);
+                                queue.bg_compute_now -= usize::from(bg_compute);
+                                AVAILABLE.notify_all();
+                            }
+                            if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                                drained();
+                            }
+                        }
+                    });
+                if res.is_ok() {
+                    spawned_extra += 1;
+                }
+            }
+            if spawned_extra > 0 {
+                tracing::info!(
+                    base = workers,
+                    extra = spawned_extra,
+                    "loading-phase PSO worker expansion active (VICTORY_LOADING_PSO_BOOST=1; shrinks on first gameplay frame)"
+                );
+            }
+        }
         if let Some(every) = save_timer() {
             tracing::info!(secs = every.as_secs(), "pipeline library also saved on a timer");
             let saver = std::thread::Builder::new().name("victory-pipelines-save".into()).spawn(move || loop {
@@ -1524,6 +1597,15 @@ fn save_timer_from(v: Option<&str>) -> Option<Duration> {
 
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
+
+/// Ends loading-phase PSO worker expansion when the first 3D world frame is
+/// presented (`>= 500` draws) and wakes any parked temporary workers to exit.
+pub(super) fn end_loading_phase() {
+    if loading::mark_ended() {
+        let _guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AVAILABLE.notify_all();
+    }
+}
 
 /// The workers ran out of work: logged after a batch of 10 or more, and
 /// the cache saved (at most every 20 s).

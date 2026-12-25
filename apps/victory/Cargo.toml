@@ -20,6 +20,7 @@ blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
+mimalloc.workspace = true
 
 [build-dependencies]
 # Same dependency as the application. Pin the reviewed distribution before

@@ -225,3 +225,46 @@ fn multiplier_pairs() {
     assert_eq!(pair(Some("1,2,3")), [1.0, 1.0]);
     assert_eq!(pair(Some("x,1")), [1.0, 1.0]);
 }
+
+#[test]
+fn per_card_fp8_dlss_sr_presets_and_reserved_rr_presets() {
+    // RTX 40 / 50 (Ada / Blackwell) have native FP8; RTX 20 / 30 do not.
+    assert!(!without_fp8_adapter(0x10DE, "NVIDIA GeForce RTX 4090 D"));
+    assert!(!without_fp8_adapter(0x10DE, "NVIDIA GeForce RTX 5090"));
+    assert!(!without_fp8_adapter(0x10DE, "NVIDIA RTX 6000 Ada Generation"));
+    assert!(!without_fp8_adapter(0x10DE, "NVIDIA RTX PRO 6000 Blackwell"));
+    assert!(without_fp8_adapter(0x10DE, "NVIDIA GeForce RTX 3090"));
+    assert!(without_fp8_adapter(0x10DE, "NVIDIA GeForce RTX 2080 Ti"));
+    assert!(without_fp8_adapter(0x10DE, "NVIDIA Quadro RTX 5000"));
+    assert!(without_fp8_adapter(0x1002, "AMD Radeon RX 7900 XTX"));
+
+    // Deprecated A-D presets stay rejected.
+    for deprecated in ["a", "b", "c", "d"] {
+        assert_eq!(preset(deprecated), None, "preset {deprecated} must be rejected");
+    }
+
+    // Native FP8: Auto selects M (Perf), L (UltraPerf), K (Quality/Balanced/DLAA).
+    assert_eq!(resolve_for(AUTO, abi::DLSS_MAX_PERFORMANCE, false), 13);
+    assert_eq!(resolve_for(AUTO, abi::DLSS_ULTRA_PERFORMANCE, false), 12);
+    assert_eq!(resolve_for(AUTO, abi::DLSS_MAX_QUALITY, false), 11);
+    assert_eq!(resolve_for(AUTO, abi::DLSS_BALANCED, false), 11);
+    assert_eq!(resolve_for(AUTO, abi::DLSS_DLAA, false), 11);
+
+    // Pre-FP8 (RTX 20/30): Auto locks every mode to K (11).
+    for mode in MODES {
+        assert_eq!(resolve_for(AUTO, mode, true), 11);
+    }
+    // Explicit user override is preserved even on pre-FP8 cards.
+    assert_eq!(resolve_for(13, abi::DLSS_MAX_PERFORMANCE, true), 13);
+
+    // Reserved independent Ray Reconstruction presets.
+    assert_eq!(rr_preset("default"), Some(0));
+    assert_eq!(rr_preset("auto"), Some(0));
+    assert_eq!(rr_preset("D"), Some(4));
+    assert_eq!(rr_preset("e"), Some(5));
+    assert_eq!(rr_preset("F"), Some(6));
+    assert_eq!(rr_preset("k"), None);
+    assert_eq!(rr_preset_name(4), "d");
+    assert_eq!(rr_preset_name(5), "e");
+    assert_eq!(rr_preset_name(6), "f");
+}

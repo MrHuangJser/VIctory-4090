@@ -2994,6 +2994,19 @@ impl HostList {
         let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone(), offset));
         self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
+
+    /// Snapshots an upload whose source buffer may be reused for the next
+    /// frame before submission (`hairtables::read_at_recording`).
+    pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) {
+        fill_at_recording(dst, src, len);
+    }
+}
+
+/// Copies `len` bytes from title memory `src` into mapped host upload memory
+/// `dst` during command-list recording using the same safe-copy reader as
+/// deferred `Step::Fill` uploads.
+pub(crate) fn fill_at_recording(dst: *mut u8, src: *const u8, len: usize) {
+    mapped_io::copy_mapped(dst, src, len, false);
 }
 
 /// Per-recording command count above which `HostList::reset` replaces the
@@ -4835,7 +4848,7 @@ impl LazyFetch {
             self.list.CopyBufferRegion(&self.readback, 0, src, src_off, len as u64);
             self.list.Close().ok()?;
             let cmd: ID3D12CommandList = self.list.cast().ok()?;
-            self.queue.ExecuteCommandLists(&[Some(cmd)]);
+            crate::residency::execute_command_lists(&self.queue, &[Some(cmd)]);
             self.fence_val += 1;
             self.queue.Signal(&self.fence, self.fence_val).ok()?;
             wait_fence_checked(host().map(|h| &h.device), &self.fence, self.fence_val, self.event, "lazy_fetch_piece")
@@ -6303,7 +6316,7 @@ impl Host {
                     wbi::probe_detail(&self.device, "relay_copy_before", || {
                         format!("pieces={} bytes={total}", pieces.len())
                     });
-                    queue.ExecuteCommandLists(&lists);
+                    crate::residency::execute_command_lists(queue, &lists);
                     queue.Signal(&fence, sent)?;
                     return_done_plans(&mut done_plans);
                     meanwhile();
@@ -6321,7 +6334,7 @@ impl Host {
                 wbi::probe_detail(&self.device, "relay_direct_before", || {
                     format!("pieces={} bytes={total}", pieces.len())
                 });
-                self.queue.ExecuteCommandLists(&lists);
+                crate::residency::execute_command_lists(&self.queue, &lists);
                 let after = *order;
                 drop(order);
                 self.card_sent();
@@ -6921,7 +6934,7 @@ impl Host {
                     wbi::probe_detail(&self.device, "card_back_before", || {
                         format!("pieces={} bytes={total}", pieces.len())
                     });
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::residency::execute_command_lists(&self.queue, &[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
@@ -6999,7 +7012,7 @@ impl Host {
         let cm_batch = crate::cardmeter::prepare_submit_graphics(crate::cardmeter::QueueKind::Direct, &list.list);
         // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
         unsafe {
-            self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
+            crate::residency::execute_command_lists(&self.queue, &[Some(list.list.cast()?)]);
             // Execution has already been submitted. Returning an error here
             // would let the caller release resources without a completion
             // marker. Use the host's fatal GPU path; do not unwind teardown.
@@ -7207,7 +7220,7 @@ impl Host {
             // SAFETY: `list` is closed and owned by the presenter's `ahead` ring;
             // `victory-send` executes all `SENDS` items in strict monotonic fence order.
             let signalled = unsafe {
-                self.queue.ExecuteCommandLists(&lists);
+                crate::residency::execute_command_lists(&self.queue, &lists);
                 self.queue.Signal(&self.fence, fence)
             };
             if let Err(e) = signalled {
@@ -7236,7 +7249,7 @@ impl Host {
         // SAFETY: `list` is a closed command list owned by the presenter's
         // `ahead` ring; `self.fence` is serialized under `self.submitted`.
         let signalled = unsafe {
-            self.queue.ExecuteCommandLists(&lists);
+            crate::residency::execute_command_lists(&self.queue, &lists);
             self.queue.Signal(&self.fence, fence)
         };
         if let Err(e) = signalled {
@@ -7617,13 +7630,13 @@ impl Host {
             {
                 let pre_end = check_cut.unwrap_or(h.lists.len()).min(h.lists.len());
                 if pre_end > 0 {
-                    self.queue.ExecuteCommandLists(&h.lists[..pre_end]);
+                    crate::residency::execute_command_lists(&self.queue, &h.lists[..pre_end]);
                 }
                 let d2c = self.d2c_val.fetch_add(1, Ordering::AcqRel) + 1;
                 let _ = self.queue.Signal(d2c_fence, d2c);
                 let _ = cq.Wait(d2c_fence, d2c);
                 if !h.compute_lists.is_empty() {
-                    cq.ExecuteCommandLists(&h.compute_lists);
+                    crate::residency::execute_command_lists(cq, &h.compute_lists);
                 }
                 // Check Compute `Signal` immediately before advancing `compute_sent`
                 // or queuing a Direct `Wait` on an unsignalled fence (`P1-01a`).
@@ -7634,7 +7647,7 @@ impl Host {
                     self.compute_sent.fetch_max(h.compute_fence, Ordering::Release);
                     if pre_end < h.lists.len() {
                         let _ = self.queue.Wait(cf, h.compute_fence);
-                        self.queue.ExecuteCommandLists(&h.lists[pre_end..]);
+                        crate::residency::execute_command_lists(&self.queue, &h.lists[pre_end..]);
                     }
                     self.queue.Signal(&self.fence, h.fence)
                 }
@@ -7666,7 +7679,7 @@ impl Host {
                             let ops = h.list_ops.get(i).and_then(|o| o.as_deref());
                             wbi::before_list(&self.device, "send_published", i, total, tag, &h.list_tags);
                             let exec_seq = wbi::note_exec(h.number, lseq, tag.to_owned());
-                            self.queue.ExecuteCommandLists(&h.lists[i..i + 1]);
+                            crate::residency::execute_command_lists(&self.queue, &h.lists[i..i + 1]);
                             wbi::after_list(
                                 &self.device,
                                 &self.queue,
@@ -7680,10 +7693,10 @@ impl Host {
                             );
                         }
                     } else {
-                        self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                        crate::residency::execute_command_lists(&self.queue, &h.lists[from..to]);
                     }
                     #[cfg(not(feature = "diagnostics"))]
-                    self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                    crate::residency::execute_command_lists(&self.queue, &h.lists[from..to]);
                     from = to;
                 }
                 #[cfg(feature = "diagnostics")]
@@ -9163,13 +9176,13 @@ impl Host {
                 {
                     let pre_end = check_cut.unwrap_or(lists.len()).min(lists.len());
                     if pre_end > 0 {
-                        self.queue.ExecuteCommandLists(&lists[..pre_end]);
+                        crate::residency::execute_command_lists(&self.queue, &lists[..pre_end]);
                     }
                     let d2c = self.d2c_val.fetch_add(1, Ordering::AcqRel) + 1;
                     let _ = self.queue.Signal(d2c_fence, d2c);
                     let _ = cq.Wait(d2c_fence, d2c);
                     if !compute_lists.is_empty() {
-                        cq.ExecuteCommandLists(&compute_lists);
+                        crate::residency::execute_command_lists(cq, &compute_lists);
                     }
                     // Check Compute `Signal` immediately before advancing `compute_sent`
                     // or queuing a Direct `Wait` on an unsignalled fence (`P1-01a`).
@@ -9180,7 +9193,7 @@ impl Host {
                         self.compute_sent.fetch_max(compute_fence_val, Ordering::Release);
                         if pre_end < lists.len() {
                             let _ = self.queue.Wait(cf, compute_fence_val);
-                            self.queue.ExecuteCommandLists(&lists[pre_end..]);
+                            crate::residency::execute_command_lists(&self.queue, &lists[pre_end..]);
                         }
                         self.queue.Signal(&self.fence, *submitted)
                     }
@@ -9212,7 +9225,7 @@ impl Host {
                                 let ops = list_ops.get(i).and_then(|o| o.as_deref());
                                 wbi::before_list(&self.device, "submit", i, total, tag, &list_tags);
                                 let exec_seq = wbi::note_exec(this_submission, lseq, tag.to_owned());
-                                self.queue.ExecuteCommandLists(&lists[i..i + 1]);
+                                crate::residency::execute_command_lists(&self.queue, &lists[i..i + 1]);
                                 wbi::after_list(
                                     &self.device,
                                     &self.queue,
@@ -9226,10 +9239,10 @@ impl Host {
                                 );
                             }
                         } else {
-                            self.queue.ExecuteCommandLists(&lists[from..to]);
+                            crate::residency::execute_command_lists(&self.queue, &lists[from..to]);
                         }
                         #[cfg(not(feature = "diagnostics"))]
-                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                        crate::residency::execute_command_lists(&self.queue, &lists[from..to]);
                         from = to;
                     }
                     #[cfg(feature = "diagnostics")]
@@ -9349,13 +9362,13 @@ impl Host {
             // SAFETY: closed lists; fences and event are serialized under `submitted`.
             let direct_signalled = unsafe {
                 if pre_end > 0 {
-                    self.queue.ExecuteCommandLists(&lists[..pre_end]);
+                    crate::residency::execute_command_lists(&self.queue, &lists[..pre_end]);
                 }
                 let d2c = self.d2c_val.fetch_add(1, Ordering::AcqRel) + 1;
                 let _ = self.queue.Signal(d2c_fence, d2c);
                 let _ = cq.Wait(d2c_fence, d2c);
                 if !compute_lists.is_empty() {
-                    cq.ExecuteCommandLists(&compute_lists);
+                    crate::residency::execute_command_lists(cq, &compute_lists);
                 }
                 // Check Compute `Signal` immediately before advancing `compute_sent`
                 // or waiting on an unsignalled fence (`P1-01a`).
@@ -9366,7 +9379,7 @@ impl Host {
                     self.compute_sent.fetch_max(compute_fence_val, Ordering::Release);
                     if pre_end < lists.len() {
                         let _ = self.queue.Wait(cf, compute_fence_val);
-                        self.queue.ExecuteCommandLists(&lists[pre_end..]);
+                        crate::residency::execute_command_lists(&self.queue, &lists[pre_end..]);
                     }
                     let direct_sig = self.queue.Signal(&self.fence, *submitted);
                     if direct_sig.is_ok() {
@@ -9464,7 +9477,7 @@ impl Host {
                         let ops = list_ops.get(gi).and_then(|o| o.as_deref());
                         wbi::before_list(&self.device, "sync_submit", gi, total, tag, &list_tags);
                         let exec_seq = wbi::note_exec(this_submission, lseq, tag.to_owned());
-                        self.queue.ExecuteCommandLists(&group[j..j + 1]);
+                        crate::residency::execute_command_lists(&self.queue, &group[j..j + 1]);
                         wbi::after_list(
                             &self.device,
                             &self.queue,
@@ -9490,7 +9503,7 @@ impl Host {
                     } else {
                         0
                     };
-                    self.queue.ExecuteCommandLists(group);
+                    crate::residency::execute_command_lists(&self.queue, group);
                     if wbi_trace_on() {
                         wbi::after_submit(
                             &self.device,
@@ -9505,7 +9518,7 @@ impl Host {
                     }
                 }
                 #[cfg(not(feature = "diagnostics"))]
-                self.queue.ExecuteCommandLists(group);
+                crate::residency::execute_command_lists(&self.queue, group);
                 #[cfg(feature = "diagnostics")]
                 {
                     group_base += group.len();

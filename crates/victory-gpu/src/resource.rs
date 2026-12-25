@@ -595,7 +595,7 @@ fn twin_texture(
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
-    let _ = crate::host::resident_soon(&host.device, &texture, false);
+    let _ = crate::residency::enqueue_or_sync(&host.device, &texture, false);
     crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
     crate::host::name(&texture, || {
@@ -657,7 +657,7 @@ fn twin_texture(
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
         }
         texture.map(|texture| {
-            let _ = crate::host::resident_soon(&host.device, &texture, false);
+            let _ = crate::residency::enqueue_or_sync(&host.device, &texture, false);
             crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
             crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
             crate::host::name(&texture, || {
@@ -1404,6 +1404,11 @@ pub(crate) struct HostTexture {
     /// `ID3D12Device::Evict` after `>= 60 s` unreferenced idle (`Wave 23 Track D P3`);
     /// restored via `MakeResident` on next `hosted(this, true)`.
     evicted: std::sync::atomic::AtomicBool,
+    /// Raw `ID3D12Pageable` COM pointer backing this texture for asynchronous
+    /// residency settlement (`residency::settle_raw`): the owning `ID3D12Heap`
+    /// for pooled placed textures, `texture.as_raw()` for committed textures,
+    /// or `0` for reserved tiled resources.
+    pageable_raw: usize,
 }
 
 /// What a host copy was filled with last: the first level of it, a fast 48 KiB
@@ -1960,6 +1965,19 @@ pub(crate) fn texture_format(this: This) -> Option<u32> {
     (r.desc.dimension != BUFFER).then(|| pc_format(r.desc.format))
 }
 
+/// DXGI format code for packed HDR scene colour (`DXGI_FORMAT_R11G11B10_FLOAT`).
+#[cfg(windows)]
+pub(crate) const FORMAT_R11G11B10_FLOAT: u32 = 26;
+
+/// Whether `desc` is a writable `R11G11B10_FLOAT` (format 26) HDR scene-colour
+/// target that must be kept protected from idle residency demotion/eviction and
+/// pinned at `Priority::Critical`.
+#[cfg(windows)]
+#[inline]
+pub(crate) fn is_protected_scene_color(desc: &ResourceDesc) -> bool {
+    !fills(desc) && pc_format(desc.format) == FORMAT_R11G11B10_FLOAT
+}
+
 /// Restores WDDM residency (`MakeResident` if evicted) and original priority
 /// (`Critical`/`Elevated` if demoted to `Low`) on an already-created `HostTexture`
 /// when `hosted(this, true)` hits its fast `made.is_some()` path.
@@ -1968,10 +1986,12 @@ pub(crate) fn texture_format(this: This) -> Option<u32> {
 #[inline]
 fn restore_rt_residency(
     flags: u32,
+    format: u32,
     host: &HostTexture,
     twin: Option<&std::sync::Arc<Twin>>,
 ) {
     use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let pc_fmt = pc_format(format);
     if host.evicted.load(Acquire) {
         if let Some(h) = crate::host::host() {
             let mut res = Vec::with_capacity(3);
@@ -1985,7 +2005,7 @@ fn restore_rt_residency(
             if crate::residency::make_resident_resources(&h.device, &res) {
                 host.evicted.store(false, Release);
                 host.demoted.store(false, Relaxed);
-                if let Some(prio) = crate::residency::for_texture_flags(flags) {
+                if let Some(prio) = crate::residency::for_texture_flags_and_format(flags, pc_fmt) {
                     for r_item in &res {
                         crate::residency::set_resource(&h.device, r_item, prio);
                     }
@@ -1994,7 +2014,7 @@ fn restore_rt_residency(
         }
     } else if host.demoted.swap(false, Relaxed)
         && let Some(h) = crate::host::host()
-        && let Some(prio) = crate::residency::for_texture_flags(flags)
+        && let Some(prio) = crate::residency::for_texture_flags_and_format(flags, pc_fmt)
     {
         crate::residency::set_resource(&h.device, &host.texture, prio);
         if let Some(t) = twin {
@@ -2018,7 +2038,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((host, twin)) = made.as_ref() {
             if make {
-                restore_rt_residency(r.desc.flags, host, twin.as_ref());
+                restore_rt_residency(r.desc.flags, r.desc.format, host, twin.as_ref());
             }
             let now = crate::host::moment();
             if r.host.used.load(Relaxed) != now {
@@ -2125,11 +2145,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 base = base_level(&r.desc, first);
             }
         }
-        let (texture, castable_r9g9b9e5, init_state_override) = match texture {
-            Some(texture) => (Some(texture), false, None),
+        let (texture, castable_r9g9b9e5, init_state_override, placed_heap_raw) = match texture {
+            Some(texture) => (Some(texture), false, None, None),
             None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false) {
-                Some((t, castable, state_override)) => (Some(t), castable, state_override),
-                None => (None, false, None),
+                Some((t, castable, state_override, heap_raw)) => (Some(t), castable, state_override, heap_raw),
+                None => (None, false, None, None),
             },
         };
         let Some(texture) = texture else {
@@ -2154,9 +2174,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         r.host.twin_tried.store(false, Relaxed);
         let state = init_state_override
             .unwrap_or_else(|| crate::host::legal_state(&texture, crate::host::texture_state(r.host.state)));
-        let mut host = match tiled {
-            Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-            None => HostTexture::new(texture, state),
+        let mut host = match (tiled, placed_heap_raw) {
+            (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
+            (None, Some(heap_raw)) => HostTexture::new_placed(texture, state, heap_raw),
+            (None, None) => HostTexture::new(texture, state),
         };
         if crate::barstat::on() {
             let req = r.desc.flags & 0xf;
@@ -3595,7 +3616,11 @@ pub(crate) fn let_go_idle() {
                     }
                     // P3: collect demote/evict candidates under `TEXTURES`, then execute
                     // `SetResidencyPriority` / `Evict` strictly AFTER dropping `TEXTURES`.
-                    if crate::residency::for_texture_flags(r.desc.flags).is_some()
+                    // Format 26 (`R11G11B10_FLOAT`) writable HDR scene colour targets
+                    // are protected from demotion and eviction so previous-frame scene
+                    // colour stays resident under VRAM pressure.
+                    if crate::residency::for_texture_flags_and_format(r.desc.flags, pc_format(r.desc.format)).is_some()
+                        && !is_protected_scene_color(&r.desc)
                         && !r.host.shared_alias.load(Relaxed)
                         && crate::host::long_ago(used, IDLE_RT_DEMOTE_MS, IDLE_RT_DEMOTE_FRAMES)
                     {
@@ -4632,7 +4657,33 @@ impl HostTexture {
         self.flags
     }
 
+    /// Raw `ID3D12Pageable` COM pointer for asynchronous residency settlement
+    /// (`residency::settle_raw`): the owning pool `ID3D12Heap` for placed
+    /// textures, the `ID3D12Resource` itself for committed textures, or `0`
+    /// for reserved tiled textures.
+    #[inline]
+    pub(crate) fn pageable_raw(&self) -> usize {
+        self.pageable_raw
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+        let pageable_raw = windows::core::Interface::as_raw(&texture) as usize;
+        Self::new_with_pageable(texture, state, pageable_raw)
+    }
+
+    fn new_placed(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+        heap_raw: usize,
+    ) -> HostTexture {
+        Self::new_with_pageable(texture, state, heap_raw)
+    }
+
+    fn new_with_pageable(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+        pageable_raw: usize,
+    ) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
@@ -4654,6 +4705,7 @@ impl HostTexture {
             castable_r9g9b9e5: false,
             demoted: std::sync::atomic::AtomicBool::new(false),
             evicted: std::sync::atomic::AtomicBool::new(false),
+            pageable_raw,
         }
     }
 
@@ -4682,6 +4734,7 @@ impl HostTexture {
             castable_r9g9b9e5: false,
             demoted: std::sync::atomic::AtomicBool::new(false),
             evicted: std::sync::atomic::AtomicBool::new(false),
+            pageable_raw: 0,
         }
     }
 }
@@ -4920,7 +4973,7 @@ fn host_texture(
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
 /// tiles level by level (`crate::tiles`). Returns `(resource,
-/// castable_r9g9b9e5, initial_state_override)`.
+/// castable_r9g9b9e5, initial_state_override, placed_heap_raw)`.
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
@@ -4931,6 +4984,7 @@ fn host_texture_as(
     windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     bool,
     Option<u32>,
+    Option<usize>,
 )> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -4996,8 +5050,8 @@ fn host_texture_as(
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
-            crate::pool::texture(
+        && let Some((t, heap_raw)) = unsafe {
+            crate::pool::texture_with_heap(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
@@ -5007,7 +5061,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some((t, false, None));
+        return Some((t, false, None, Some(heap_raw)));
     }
     // Strict no-growth reuse mode (`P0-B2`): when a caller admitted this slot
     // via a bounded pool-reuse reservation, NEVER fall through to
@@ -5073,11 +5127,11 @@ fn host_texture_as(
         match made {
             Ok(()) => {
                 if let Some(t) = texture {
-                    if let Err(e) = crate::host::resident_soon(&host.device, &t, true) {
+                    if let Err(e) = crate::residency::enqueue_or_sync(&host.device, &t, true) {
                         tracing::warn!(error = %e, desc = ?d, "castable host texture is not resident");
                         return None;
                     }
-                    if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
+                    if let Some(priority) = crate::residency::for_texture_flags_and_format(d.flags, d.format) {
                         crate::residency::set_resource(&host.device, &t, priority);
                     }
                     let mem_pool = if fills(desc) {
@@ -5089,7 +5143,7 @@ fn host_texture_as(
                     crate::host::name(&t, || {
                         format!("texture {}x{} f{} flags {:#x} (castable)", d.width, d.height, d.format, d.flags)
                     });
-                    return Some((t, true, Some(0)));
+                    return Some((t, true, Some(0), None));
                 }
             }
             Err(e) => {
@@ -5148,14 +5202,14 @@ fn host_texture_as(
     if !reserved
         && made.is_ok()
         && let Some(t) = &texture
-        && let Err(e) = crate::host::resident_soon(&host.device, t, true)
+        && let Err(e) = crate::residency::enqueue_or_sync(&host.device, t, true)
     {
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
     }
     if let Some(t) = &texture {
         if !reserved {
-            if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
+            if let Some(priority) = crate::residency::for_texture_flags_and_format(d.flags, d.format) {
                 crate::residency::set_resource(&host.device, t, priority);
             }
             let mem_pool = if fills(desc) {
@@ -5169,7 +5223,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture.map(|t| (t, false, None))
+    texture.map(|t| (t, false, None, None))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -5419,6 +5473,7 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,

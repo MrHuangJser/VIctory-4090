@@ -68,3 +68,50 @@ fn waits_end_on_ticks_and_count_frames() {
     let (tick, _) = next_tick(FLIP);
     assert!(tick > flips[3]);
 }
+
+
+#[test]
+fn timer_request_returns_negative_100ns_units_and_rejects_zero() {
+    assert_eq!(timer_request(Duration::ZERO), None);
+    let (due, timeout) = timer_request(Duration::from_micros(10_000)).unwrap();
+    assert_eq!(due, -100_000);
+    assert_eq!(timeout, 60);
+    // Sub-100ns rounds up to 1 tick (-1), never 0 (absolute due time).
+    let (due, timeout) = timer_request(Duration::from_nanos(1)).unwrap();
+    assert_eq!(due, -1);
+    assert_eq!(timeout, 50);
+}
+
+#[test]
+fn sleep_spin_split_keeps_spin_tail_bounded() {
+    assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
+    assert_eq!(
+        sleep_spin_split(Duration::from_micros(500)),
+        (Duration::ZERO, Duration::from_micros(500))
+    );
+    assert_eq!(
+        sleep_spin_split(Duration::from_millis(5)),
+        (Duration::from_micros(3500), SPIN_MARGIN)
+    );
+}
+
+#[test]
+fn pacing_owns_cap_yields_whenever_frame_generation_is_active() {
+    let was = generation_active();
+    set_generation_active(true);
+    assert!(!pacing_owns_cap());
+    set_generation_active(false);
+    assert_eq!(pacing_owns_cap(), cadence::enabled() || framepace::enabled());
+    set_generation_active(was);
+}
+
+#[cfg(windows)]
+#[test]
+fn waitable_timers_are_reused_per_thread_and_never_shared() {
+    let first = waitable::handle_id();
+    assert_eq!(first, waitable::handle_id());
+    let other = std::thread::spawn(waitable::handle_id).join().unwrap();
+    if let (Some(first), Some(other)) = (first, other) {
+        assert_ne!(first, other);
+    }
+}

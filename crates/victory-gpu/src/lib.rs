@@ -48,6 +48,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
+mod drivercache;
+#[cfg(windows)]
 pub mod dxr;
 pub mod dxgi;
 #[cfg(windows)]
@@ -57,11 +59,15 @@ pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
+mod hairtables;
+#[cfg(windows)]
 mod hang_watch;
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
 pub mod heap_hooks;
+#[cfg(windows)]
+mod heap_release;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
@@ -88,6 +94,8 @@ pub mod pipeline;
 mod picked;
 #[cfg(windows)]
 mod pool;
+#[cfg(windows)]
+mod ram;
 #[cfg(windows)]
 pub(crate) mod range_util;
 #[cfg(windows)]

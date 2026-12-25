@@ -176,3 +176,46 @@ fn bias_address_and_comparison_stay_in_host_bounds() {
     );
     assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
 }
+
+#[test]
+fn one_tap_anisotropic_point_stays_point_and_aniso16_only_raises_standard_aniso() {
+    let mut w = [0u32; 27];
+    // 1-tap anisotropic point (mag=2, min=2, aniso<=1) must stay point.
+    (w[1], w[2], w[3], w[13]) = (2, 2, 1, 1);
+    let one_tap = console(&w, true);
+    assert_eq!(one_tap.Filter, D3D12_FILTER_MIN_MAG_MIP_POINT);
+    assert_eq!(one_tap.MaxAnisotropy, 1);
+    assert_eq!(ratio(one_tap.Filter.0 as u32, one_tap.MaxAnisotropy, true), 1);
+
+    // 2-tap anisotropic point stays anisotropic and upgrades to 16x when enabled.
+    w[13] = 2;
+    let two_tap = console(&w, true);
+    assert_eq!(two_tap.Filter.0, 0x54);
+    assert_eq!(ratio(two_tap.Filter.0 as u32, two_tap.MaxAnisotropy, false), 2);
+    assert_eq!(ratio(two_tap.Filter.0 as u32, two_tap.MaxAnisotropy, true), 16);
+
+    // Standard linear-mip anisotropic upgrades to 16x; comparison & min/max stay untouched.
+    (w[1], w[2], w[3], w[13]) = (3, 3, 2, 4);
+    let std_aniso = console(&w, false);
+    assert_eq!(std_aniso.Filter, D3D12_FILTER_ANISOTROPIC);
+    assert!(!is_comparison_filter(std_aniso.Filter.0 as u32));
+    assert_eq!(ratio(std_aniso.Filter.0 as u32, std_aniso.MaxAnisotropy, true), 16);
+
+    w[16] = 4; // comparison less-or-equal -> reduction bits == 1
+    let cmp_aniso = console(&w, false);
+    assert!(is_comparison_filter(cmp_aniso.Filter.0 as u32));
+    assert_eq!(ratio(cmp_aniso.Filter.0 as u32, cmp_aniso.MaxAnisotropy, true), 4);
+
+    // Ordinary filter with unused ComparisonFunc (e.g. ALWAYS=8) is NOT comparison (#4160).
+    w[16] = 8;
+    let plain_always = console(&w, false);
+    assert!(!is_comparison_filter(plain_always.Filter.0 as u32));
+    assert_eq!(ratio(plain_always.Filter.0 as u32, plain_always.MaxAnisotropy, true), 16);
+
+    // Minimum / maximum reduction samplers stay untouched.
+    w[16] = 0;
+    w[5] = 1;
+    let min_aniso = console(&w, false);
+    assert!(!is_comparison_filter(min_aniso.Filter.0 as u32));
+    assert_eq!(ratio(min_aniso.Filter.0 as u32, min_aniso.MaxAnisotropy, true), 4);
+}

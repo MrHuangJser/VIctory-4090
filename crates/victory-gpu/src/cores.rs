@@ -801,7 +801,11 @@ pub(crate) fn keep_streaming_worker(what: &str, priority: i32) {
         GetCurrentThread, SetThreadAffinityMask, SetThreadIdealProcessor, SetThreadPriority,
         SetThreadSelectedCpuSets,
     };
-    let clamped = priority.clamp(-2, 2);
+    // Guard against 8C/16T audio crackling & `prep_ms` priority inversion
+    // (`3ab56a9`): background streaming workers must never exceed `NORMAL` (0)
+    // on <=16T CPUs where they would otherwise preempt audio or `Host::submit`.
+    let max_prio = if std::thread::available_parallelism().map_or(16, |n| n.get()) <= 16 { 0 } else { 2 };
+    let clamped = priority.clamp(-2, max_prio);
     if streaming_spill_on()
         && let Some((all_sets, mask, worker_lps)) = ALL_BUT_SUBMIT.get()
     {

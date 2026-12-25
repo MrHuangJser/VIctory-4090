@@ -3241,3 +3241,23 @@ fn r0_unallocated_depth_uav_barrier_skips_cleanly_in_host_barrier_and_narrow_gro
     crate::object::release(plain);
     crate::object::release(depth);
 }
+
+
+#[test]
+fn direct_dispatch_clamps_every_axis_to_65535() {
+    for groups in [[0, 0, 0], [1, 1, 1], [65_535, 65_535, 65_535], [0, 65_535, 1]] {
+        assert_eq!(clamp_direct_dispatch(groups), (groups, false));
+    }
+    assert_eq!(
+        clamp_direct_dispatch([65_536, 1, 1]),
+        ([65_535, 1, 1], true)
+    );
+    assert_eq!(
+        clamp_direct_dispatch([10, 70_000, 2]),
+        ([10, 65_535, 2], true)
+    );
+    assert_eq!(
+        clamp_direct_dispatch([u32::MAX, 0, u32::MAX]),
+        ([65_535, 0, 65_535], true)
+    );
+}

@@ -27,6 +27,45 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// The process's Rust global allocator: mimalloc v3, whose per-thread heaps
+/// prevent translation workers and recording threads from contending on the
+/// Windows process heap lock. Only Rust's global allocator goes through
+/// mimalloc; title CRT `malloc`, `XMemVirtualAlloc`, D3D12, and the driver
+/// keep the system heaps and `VirtualAlloc`.
+///
+/// Diagnostics builds install `victory_gpu::copystat::Counting` as the global
+/// allocator instead, so disable mimalloc when `diagnostics` is active.
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// mimalloc v3 commit tuning (`libmimalloc-sys` 0.1.49 / mimalloc 3.x):
+/// purge freed pages after 200 ms instead of 1000 ms and commit page memory
+/// on demand to keep Windows commit charge low.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+#[cfg(all(windows, not(feature = "diagnostics")))]
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+#[cfg(all(windows, not(feature = "diagnostics")))]
+unsafe extern "C" {
+    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+}
+
+/// Applies mimalloc default options while letting explicit `MIMALLOC_*`
+/// environment overrides win.
+#[cfg(windows)]
+fn tune_allocator() {
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        // SAFETY: writes mimalloc's option table using valid mimalloc v3 option IDs.
+        unsafe {
+            mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+            mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        }
+    }
+}
+
 /// The Direct3D 12 runtime this program asks Windows for: Microsoft's D3D12
 /// Agility SDK 1.614, from `D3D12\D3D12Core.dll` beside victory.exe where it
 /// is there (exported by build.rs). Windows uses it only where its own is
@@ -597,6 +636,8 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    tune_allocator();
     #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]

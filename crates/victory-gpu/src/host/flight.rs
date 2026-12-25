@@ -1422,77 +1422,108 @@ pub(super) fn sender() {
             match item {
                 SendItem::Submit(handoff) => host.send_published(*handoff),
                 SendItem::Present { number, fence, run } => {
-                    let skip_pace =
-                        crate::streamline::dlss_fg_active() && async_present_fg_skip_pace_on();
-                    if !skip_pace
-                        && let Some(prev) = last_present
-                        && let Some((min_us, max_us, ratio_pct, lead_flights)) = send_present_pace_params()
-                    {
-                        let floor_us = send_present_pace_floor_us(present_ema_us, min_us, max_us, ratio_pct);
-                        if floor_us > 0 {
-                            let deadline = prev + std::time::Duration::from_micros(floor_us);
-                            // Wave 14 Rank #1: lead-fence release (`fence - 1 - lead_flights`)
-                            // wakes while ~3 flights (~2ms) of Frame N are still executing on
-                            // `host.queue`, and pre-records up to 2 queued Frame N+1 `Handoff`s
-                            // on CPU during the wait instead of sleeping cold.
-                            let wait_fence = fence.saturating_sub(1 + lead_flights);
+                    let try_preprep = |prepared_q: &mut std::collections::VecDeque<PreparedHandoff>,
+                                       preprep_blocked: &mut bool|
+                     -> bool {
+                        if !preprep_on || *preprep_blocked || prepared_q.len() >= 2 {
+                            return false;
+                        }
+                        let next_submit = {
+                            let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                            let can_pop = matches!(
+                                sends.0.front(),
+                                Some(SendItem::Submit(h)) if !(h.flown && host.card_results_low())
+                            );
+                            if can_pop {
+                                match sends.0.pop_front() {
+                                    Some(SendItem::Submit(h)) => Some(h),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(h) = next_submit {
+                            match host.prepare_published(*h, false) {
+                                Ok(prepared) => {
+                                    prepared_q.push_back(prepared);
+                                    return true;
+                                }
+                                Err(h) => {
+                                    SENDS
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .0
+                                        .push_front(SendItem::Submit(h));
+                                    *preprep_blocked = true;
+                                }
+                            }
+                        }
+                        false
+                    };
+                    if crate::frame::pacing_owns_cap() {
+                        // Single-authority non-FG pacing (`P0-R1-3`): bypass legacy
+                        // `send_present_pace` sleep loop, pre-record upcoming submits
+                        // while time remains before `gate.deadline()`, then wait the
+                        // precise `cadence::Gate` and pass its `Arrival` to `present_planes`.
+                        if let Some(gate) = crate::frame::take_gate() {
                             let mut preprep_blocked = false;
-                            // SAFETY: plain D3D12 fence completion query.
-                            while unsafe { host.fence.GetCompletedValue() } < wait_fence {
-                                if should_abort_send_pace(
-                                    SUBMIT_WAITING_FENCE.load(Ordering::Acquire),
-                                    LAST_SENT_FENCE.load(Ordering::Acquire),
-                                ) {
+                            while std::time::Instant::now() + std::time::Duration::from_micros(800)
+                                < gate.deadline()
+                            {
+                                if !try_preprep(&mut prepared_q, &mut preprep_blocked) {
                                     break;
                                 }
-                                let now = std::time::Instant::now();
-                                if now >= deadline {
-                                    break;
-                                }
-                                if preprep_on && !preprep_blocked && prepared_q.len() < 2 {
-                                    let next_submit = {
-                                        let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
-                                        let can_pop = matches!(
-                                            sends.0.front(),
-                                            Some(SendItem::Submit(h)) if !(h.flown && host.card_results_low())
-                                        );
-                                        if can_pop {
-                                            match sends.0.pop_front() {
-                                                Some(SendItem::Submit(h)) => Some(h),
-                                                _ => None,
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    };
-                                    if let Some(h) = next_submit {
-                                        match host.prepare_published(*h, false) {
-                                            Ok(prepared) => {
-                                                prepared_q.push_back(prepared);
-                                                continue;
-                                            }
-                                            Err(h) => {
-                                                SENDS
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .0
-                                                    .push_front(SendItem::Submit(h));
-                                                preprep_blocked = true;
-                                            }
-                                        }
+                            }
+                            if let Some(arrival) = gate.wait() {
+                                crate::frame::stash_arrival(arrival);
+                            }
+                        }
+                    } else {
+                        let skip_pace =
+                            crate::streamline::dlss_fg_active() && async_present_fg_skip_pace_on();
+                        if !skip_pace
+                            && let Some(prev) = last_present
+                            && let Some((min_us, max_us, ratio_pct, lead_flights)) = send_present_pace_params()
+                        {
+                            let floor_us = send_present_pace_floor_us(present_ema_us, min_us, max_us, ratio_pct);
+                            if floor_us > 0 {
+                                let deadline = prev + std::time::Duration::from_micros(floor_us);
+                                // Wave 14 Rank #1: lead-fence release (`fence - 1 - lead_flights`)
+                                // wakes while ~3 flights (~2ms) of Frame N are still executing on
+                                // `host.queue`, and pre-records up to 2 queued Frame N+1 `Handoff`s
+                                // on CPU during the wait instead of sleeping cold.
+                                let wait_fence = fence.saturating_sub(1 + lead_flights);
+                                let mut preprep_blocked = false;
+                                // SAFETY: plain D3D12 fence completion query.
+                                while unsafe { host.fence.GetCompletedValue() } < wait_fence {
+                                    if should_abort_send_pace(
+                                        SUBMIT_WAITING_FENCE.load(Ordering::Acquire),
+                                        LAST_SENT_FENCE.load(Ordering::Acquire),
+                                    ) {
+                                        break;
                                     }
-                                }
-                                let rem = deadline.saturating_duration_since(now);
-                                if rem > std::time::Duration::from_micros(1_200) {
-                                    std::thread::sleep(std::time::Duration::from_micros(400));
-                                } else {
-                                    std::hint::spin_loop();
+                                    let now = std::time::Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    if try_preprep(&mut prepared_q, &mut preprep_blocked) {
+                                        continue;
+                                    }
+                                    let rem = deadline.saturating_duration_since(now);
+                                    if rem > std::time::Duration::from_micros(1_200) {
+                                        std::thread::sleep(std::time::Duration::from_micros(400));
+                                    } else {
+                                        std::hint::spin_loop();
+                                    }
                                 }
                             }
                         }
                     }
                     SENDER_PRESENT_TICKET.set(Some((number, fence)));
                     run();
+                    // Drop any unconsumed gate arrival if `run()` returned early.
+                    let _ = crate::frame::take_arrival();
                     let now = std::time::Instant::now();
                     if let Some(prev) = last_present.replace(now) {
                         let dt_us = now.saturating_duration_since(prev).as_micros() as u64;

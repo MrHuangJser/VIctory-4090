@@ -767,3 +767,11 @@ fn split_recording_splits_compute_lists_preserving_compute_roots() {
         }
     }
 }
+
+#[test]
+fn r1_thin_priority_mode_demand_and_worker_quantum() {
+    assert_eq!(WORKER_QUANTUM, 1);
+    assert_eq!(demand_mode_for(0, true), PriorityMode::Normal);
+    assert_eq!(demand_mode_for(1, true), PriorityMode::Demand);
+    assert_eq!(demand_mode_for(3, false), PriorityMode::Normal);
+}

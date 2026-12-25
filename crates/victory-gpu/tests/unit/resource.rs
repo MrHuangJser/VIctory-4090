@@ -2699,3 +2699,48 @@ fn w2_existing_twin_never_allocates_and_stencil_twin_caches_immutable_footprints
     let release = slot::<Release>(ds_depth, 0x10);
     assert_eq!(release(ds_depth), 0);
 }
+
+
+#[cfg(windows)]
+#[test]
+fn format_26_scene_color_protection_and_hairtables_forget_on_drop() {
+    let mut rt_26 = texture(16, 16, FORMAT_R11G11B10_FLOAT, 1);
+    rt_26.flags = 0x1; // ALLOW_RENDER_TARGET
+    assert!(is_protected_scene_color(&rt_26));
+
+    let mut uav_26 = texture(16, 16, FORMAT_R11G11B10_FLOAT, 1);
+    uav_26.flags = 0x4; // ALLOW_UNORDERED_ACCESS
+    assert!(is_protected_scene_color(&uav_26));
+
+    // Read-only Format 26 texture is streamed/filled from title memory, not a writable scene target.
+    let ro_26 = texture(16, 16, FORMAT_R11G11B10_FLOAT, 1);
+    assert!(!is_protected_scene_color(&ro_26));
+
+    // Other writable RT formats remain eligible for normal idle RT policies.
+    let mut rt_rgba8 = texture(16, 16, 28, 1);
+    rt_rgba8.flags = 0x1;
+    assert!(!is_protected_scene_color(&rt_rgba8));
+
+    // Final release of a title texture forgets it from `hairtables`.
+    let null = std::ptr::null();
+    let mut res = null;
+    assert_eq!(
+        create_committed(
+            null,
+            &PROPERTIES,
+            0,
+            &texture(4, 4, 28, 1),
+            0,
+            null.cast(),
+            &RESOURCE_IIDS[0],
+            &mut res
+        ),
+        S_OK
+    );
+    let id = res as usize;
+    crate::hairtables::note_with(|| [Some(crate::descriptor::View::Shader(id, None)), None]);
+    assert!(crate::hairtables::read_at_recording(false, id));
+    type Release = extern "system" fn(This) -> u32;
+    assert_eq!(slot::<Release>(res, 0x10)(res), 0);
+    assert!(!crate::hairtables::read_at_recording(false, id));
+}

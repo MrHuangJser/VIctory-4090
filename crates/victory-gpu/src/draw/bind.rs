@@ -77,6 +77,9 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        if is_hair_resolve_cs(p) {
+            self.note_hair_tables();
+        }
         if self.sky_miss_left_out(p) {
             return;
         }
@@ -104,7 +107,11 @@ impl State {
             .then(|| p.stages.first().and_then(|s| s.translated().threads))
             .flatten();
         let threads = [x, y, z];
-        let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
+        let groups = size.map_or(threads, |size| dispatch_groups(threads, size));
+        let ([x, y, z], clamped) = crate::list::clamp_direct_dispatch(groups);
+        if clamped {
+            crate::list::warn_clamped_dispatch(self.pipeline, groups, [x, y, z]);
+        }
         if size.is_some() {
             if !crate::pipeline::is_builder(self.pipeline as This) {
                 once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");

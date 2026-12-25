@@ -788,7 +788,10 @@ impl<W: Work> Lane<W> {
                     let dt_us = now.saturating_duration_since(prev).as_micros() as u64;
                     state.present_ema_us = update_present_ema_us(state.present_ema_us, dt_us);
                 }
-                let floor_us = if W::pre_present_pace_bounds_us().is_some() || crate::host::send_present_pace_on() {
+                let floor_us = if W::pre_present_pace_bounds_us().is_some()
+                    || crate::host::send_present_pace_on()
+                    || crate::frame::pacing_owns_cap()
+                {
                     0
                 } else {
                     W::post_present_floor_us()
@@ -948,6 +951,9 @@ impl Work for Job {
     }
 
     fn pre_present_pace_bounds_us() -> Option<(u64, u64)> {
+        if crate::frame::pacing_owns_cap() {
+            return None;
+        }
         static BOUNDS: OnceLock<Option<(u64, u64)>> = OnceLock::new();
         *BOUNDS.get_or_init(|| {
             // Wave 13 Rank #1: when `VICTORY_SEND_PRESENT_PACE` is ON (default),

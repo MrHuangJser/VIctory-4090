@@ -1171,7 +1171,7 @@ impl Host {
             )]);
             list.CopyBufferRegion(&counter.readback, 0, &counter.gpu, 0, 16);
             list.Close().ok()?;
-            self.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
+            crate::residency::execute_command_lists(&self.queue, &[Some(list.cast().ok()?)]);
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             self.queue.Signal(&fence, 1).ok()?;
             let event = CreateEventW(None, false, false, None).ok()?;

@@ -2734,8 +2734,13 @@ extern "system" fn copy_texture_region(
                     };
                     // The list owns this mapped D3D12 upload buffer. Wine can
                     // report its address as MEM_FREE, so use the host-upload
-                    // path.
-                    list.defer_fill_buffer_at(&buffer, offset, staging, data, bytes as usize);
+                    // path. Snapshot immediately for `hair_resolve_cs` colour
+                    // tables whose source rows may be reused before submission.
+                    if crate::hairtables::read_at_recording(dst.kind == FOOTPRINT, dst.resource as usize) {
+                        list.fill_now(staging, data, bytes as usize);
+                    } else {
+                        list.defer_fill_buffer_at(&buffer, offset, staging, data, bytes as usize);
+                    }
                     (buffer, offset)
                 }
             };
@@ -3735,6 +3740,53 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
 /// `DriverHintX(feature, value)`: no hints for the host.
 extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
+}
+
+/// D3D12 per-axis limit for `ID3D12GraphicsCommandList::Dispatch` thread groups
+/// (`D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`).
+pub(crate) const DIRECT_DISPATCH_GROUP_LIMIT: u32 = 65_535;
+
+/// Clamps direct `Dispatch(x, y, z)` thread-group counts to the D3D12 per-axis
+/// limit (`65,535`) so oversized console dispatches never trigger device loss.
+/// Indirect `ExecuteIndirect(DISPATCH)` splitting is intentionally NOT touched
+/// here (deferred to the shader-ABI wave).
+#[inline]
+pub(crate) fn clamp_direct_dispatch(groups: [u32; 3]) -> ([u32; 3], bool) {
+    let out = [
+        groups[0].min(DIRECT_DISPATCH_GROUP_LIMIT),
+        groups[1].min(DIRECT_DISPATCH_GROUP_LIMIT),
+        groups[2].min(DIRECT_DISPATCH_GROUP_LIMIT),
+    ];
+    (out, out != groups)
+}
+
+#[cfg(windows)]
+const CLAMP_SIGNATURES: usize = 64;
+
+#[cfg(windows)]
+fn first_clamp_signature(seen: &mut Vec<(usize, [u32; 3])>, signature: (usize, [u32; 3])) -> bool {
+    if seen.len() >= CLAMP_SIGNATURES || seen.contains(&signature) {
+        return false;
+    }
+    seen.push(signature);
+    true
+}
+
+#[cfg(windows)]
+#[cold]
+pub(crate) fn warn_clamped_dispatch(pipeline: usize, requested: [u32; 3], clamped: [u32; 3]) {
+    static SEEN: std::sync::Mutex<Vec<(usize, [u32; 3])>> = std::sync::Mutex::new(Vec::new());
+    if first_clamp_signature(
+        &mut SEEN.lock().unwrap_or_else(|e| e.into_inner()),
+        (pipeline, requested),
+    ) {
+        tracing::warn!(
+            pipeline = format_args!("{pipeline:#x}"),
+            ?requested,
+            ?clamped,
+            "dispatch: clamped direct thread groups to the D3D12 per-axis limit (65535)"
+        );
+    }
 }
 
 /// `DispatchX(x, y, z, flags)`: a dispatch with console flags, of which the

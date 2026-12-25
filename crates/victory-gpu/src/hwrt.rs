@@ -82,12 +82,107 @@ fn enhanced_barriers_asked() -> bool {
     })
 }
 
+/// Pure Blackwell (RTX 50) adapter detector used to gate hardware BLAS
+/// compaction by default (RTX 50 prebuilt/auto compaction caused device loss
+/// in upstream reports `#4149` / `#4322`; explicit `VICTORY_HW_RT_COMPACT=1`
+/// still overrides).
+fn is_blackwell_adapter(vendor_id: u32, name: &str) -> bool {
+    if vendor_id != 0x10DE {
+        return false;
+    }
+    let upper = name.trim_end_matches('\0').to_ascii_uppercase();
+    let mut words = upper.split_ascii_whitespace();
+    words.clone().any(|w| w == "BLACKWELL")
+        || (!words.clone().any(|w| matches!(w, "ADA" | "QUADRO"))
+            && words.any(|w| w == "RTX")
+            && words.next().is_some_and(|model| {
+                let digits = model
+                    .strip_suffix("TI")
+                    .or_else(|| model.strip_suffix('D'))
+                    .unwrap_or(model);
+                matches!(digits.as_bytes(), [b'5', b'0', b'1'..=b'9', b'0'..=b'9'])
+            }))
+}
+
+fn is_blackwell_host() -> bool {
+    static IS_BW: OnceLock<bool> = OnceLock::new();
+    *IS_BW.get_or_init(|| {
+        let Some(desc) = host().and_then(|h| h.adapter_desc()) else {
+            return false;
+        };
+        let len = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..len]);
+        is_blackwell_adapter(desc.VendorId, &name)
+    })
+}
+
+/// Pure resolver for `VICTORY_HW_RT_COMPACT`: explicit `"0"` / `"1"` overrides
+/// adapter defaults; unset defaults to on for pre-Blackwell GPUs and off on
+/// Blackwell (RTX 50).
+fn compact_enabled_for(env: Option<&str>, blackwell: bool) -> bool {
+    match env.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !blackwell,
+    }
+}
+
 /// Whether `CopyRaytracingAccelerationStructure(..., COMPACT)` executes real
 /// hardware BLAS compaction using GPU postbuild `COMPACTED_SIZE` readbacks
-/// (on by default; set `VICTORY_HW_RT_COMPACT=0` to fall back to aliasing).
+/// (on by default on pre-Blackwell GPUs, off by default on RTX 50 Blackwell;
+/// set `VICTORY_HW_RT_COMPACT=0|1` to override).
 fn compact_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_COMPACT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let env = std::env::var("VICTORY_HW_RT_COMPACT").ok();
+        compact_enabled_for(env.as_deref(), is_blackwell_host())
+    })
+}
+
+/// Whether legacy `ResourceBarrier` fallback paths emit per-resource
+/// `D3D12_RESOURCE_UAV_BARRIER`s instead of full-pipeline global UAV barriers
+/// (`VICTORY_HW_RT_SCOPED_BARRIERS=1`, opt-in).
+fn scoped_rt_barriers_enabled() -> bool {
+    crate::asked_for!("VICTORY_HW_RT_SCOPED_BARRIERS")
+}
+
+/// Builds deduplicated per-resource legacy `D3D12_RESOURCE_BARRIER_TYPE_UAV`
+/// barriers for `resources`, falling back to a single global UAV barrier if
+/// `resources` is empty.
+///
+/// # Safety
+/// Every resource in `resources` must remain live until the enclosing
+/// `ResourceBarrier` call returns.
+unsafe fn legacy_uav_barriers(resources: &[&ID3D12Resource]) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(resources.len());
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(resources.len().max(1));
+    for &res in resources {
+        let raw = res.as_raw();
+        if !seen.contains(&raw) {
+            seen.push(raw);
+            barriers.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        // SAFETY: non-owning borrow inside `ManuallyDrop`; caller guarantees liveness.
+                        pResource: unsafe { std::mem::transmute_copy(res) },
+                    }),
+                },
+            });
+        }
+    }
+    if barriers.is_empty() {
+        barriers.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        });
+    }
+    barriers
 }
 
 /// Whether immutable static BLASes (`!ALLOW_UPDATE` without a title-requested
@@ -357,6 +452,74 @@ pub(crate) use abi::{HwRtOp, OwnedBuild, OwnedGeometry, invalidate_readable_cach
 #[allow(unused_imports)]
 use abi::*;
 mod arena;
+/// RAII guard captured by a TLAS `defer_host` closure: clears `alive` when
+/// `HostList::reset()` drops `Deferred::copies` (strictly before the list's
+/// scratch chunk holding `meta_addr` is recycled).
+struct AwaitedGuard(Arc<AtomicBool>);
+
+impl Drop for AwaitedGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Pending cross-list TLAS remap-table settlement entry: tracks a TLAS built
+/// during `submit_seq` while one or more BLASes in `as_map` had not yet run
+/// `publish_blas_batch`. When those BLASes publish later inside the same
+/// pre-submit batch, `settle_awaited_tlases` refreshes `table_ring` and updates
+/// the list's mapped `meta_addr` before `ExecuteCommandLists` fires.
+struct AwaitedTlas {
+    submit_seq: u64,
+    meta_addr: usize,
+    table_ring: Arc<TableRing>,
+    awaited_vas: Vec<u64>,
+    alive: Arc<AtomicBool>,
+}
+
+/// Pure helper returning sorted console VAs present in `rec_map` whose BLAS
+/// build is not yet published in `sub_map` (either unsubmitted or pointing to a
+/// newer recording-time `HostAs` instance).
+fn collect_awaited_vas(
+    rec_map: &BTreeMap<u64, Arc<HostAs>>,
+    sub_map: &BTreeMap<u64, Arc<HostAs>>,
+) -> Vec<u64> {
+    let mut out = Vec::new();
+    for (&va, rec_entry) in rec_map {
+        if rec_entry.kind != AsKind::Blas || va == 0 {
+            continue;
+        }
+        let missing_or_newer = !rec_entry.submitted.load(Ordering::Acquire)
+            || !sub_map.get(&va).is_some_and(|s| Arc::ptr_eq(s, rec_entry));
+        if missing_or_newer {
+            out.push(va);
+        }
+    }
+    out
+}
+
+/// Pure helper deciding whether `entry` is still eligible for same-submission
+/// `awaited` patching when `published_vas` land on `current_sub`.
+fn awaited_matches_publish(
+    submit_seq: u64,
+    current_sub: u64,
+    alive: bool,
+    awaited_vas: &mut Vec<u64>,
+    published_vas: &[u64],
+) -> (bool, bool) {
+    if !alive || submit_seq != current_sub {
+        return (false, false);
+    }
+    let before = awaited_vas.len();
+    awaited_vas.retain(|va| !published_vas.contains(va));
+    let matched = awaited_vas.len() < before;
+    let keep = !awaited_vas.is_empty();
+    (matched, keep)
+}
+
+/// Count of cross-list awaited TLAS remap tables patched once pending BLASes
+/// published in the same submission batch.
+static STATS_AWAITED_SETTLED: AtomicU64 = AtomicU64::new(0);
+
 #[allow(unused_imports)]
 use arena::*;
 struct HwRtManager {
@@ -418,6 +581,10 @@ struct HwRtManager {
     /// Immutable static BLASes built with automatic `ALLOW_COMPACTION` awaiting
     /// fence-completed `compact_rb` size readback and async `COPY_MODE_COMPACT`.
     auto_compact_queue: Mutex<std::collections::VecDeque<(u64, Weak<HostAs>)>>,
+    /// Same-submission TLAS remap tables awaiting concurrent cross-list BLAS
+    /// `publish_blas_batch` steps before `ExecuteCommandLists` fires.
+    /// Never held simultaneously with any other HWRT lock.
+    awaited_tlases: Mutex<Vec<AwaitedTlas>>,
 }
 
 // SAFETY: D3D12 devices, roots, PSOs and synchronized maps are free-threaded.
@@ -732,6 +899,7 @@ impl HwRtManager {
             recipes: Mutex::new(BTreeMap::new()),
             compact_next: AtomicU64::new(0),
             auto_compact_queue: Mutex::new(std::collections::VecDeque::new()),
+            awaited_tlases: Mutex::new(Vec::new()),
         })
     }
 
@@ -785,6 +953,7 @@ impl HwRtManager {
             buffer,
             gpu_va,
             size,
+            buf_range: (gpu_va, gpu_va.saturating_add(size)),
             allow_update: false,
             base_flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0,
             update_scratch: 0,
@@ -1163,7 +1332,7 @@ impl HwRtManager {
             ArenaKind::Staging
         };
         let finished = crate::host::submissions().1;
-        let (buffer, gpu_va, actual_size, arena_slot) = if use_arena {
+        let (buffer, gpu_va, actual_size, buf_range, arena_slot) = if use_arena {
             let arena = BlasArena::arena_for(arena_kind);
             let (chunk_idx, offset, buffer, gpu_va, reused) =
                 BlasArena::alloc(arena, &self.device, alloc_size, finished, 1)?;
@@ -1173,7 +1342,14 @@ impl HwRtManager {
             } else {
                 STATS[23].fetch_add(1, Ordering::Relaxed);
             }
-            (buffer, gpu_va, alloc_size, Some((chunk_idx, offset)))
+            let base = gpu_va.saturating_sub(offset);
+            (
+                buffer,
+                gpu_va,
+                alloc_size,
+                (base, base.saturating_add(BLAS_ARENA_BYTES)),
+                Some((chunk_idx, offset)),
+            )
         } else {
             let pooled = if blas_poolable(alloc_size) {
                 let pool = if compact_dest { &COMPACT_POOL } else { &BLAS_POOL };
@@ -1186,7 +1362,13 @@ impl HwRtManager {
             match pooled {
                 Some((buffer, gpu_va, actual_size, _)) => {
                     STATS[22].fetch_add(1, Ordering::Relaxed);
-                    (buffer, gpu_va, actual_size, None)
+                    (
+                        buffer,
+                        gpu_va,
+                        actual_size,
+                        (gpu_va, gpu_va.saturating_add(actual_size)),
+                        None,
+                    )
                 }
                 None => {
                     STATS[23].fetch_add(1, Ordering::Relaxed);
@@ -1200,7 +1382,13 @@ impl HwRtManager {
                     .ok()?;
                     // SAFETY: live resource.
                     let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-                    (buffer, gpu_va, alloc_size, None)
+                    (
+                        buffer,
+                        gpu_va,
+                        alloc_size,
+                        (gpu_va, gpu_va.saturating_add(alloc_size)),
+                        None,
+                    )
                 }
             }
         };
@@ -1210,6 +1398,7 @@ impl HwRtManager {
             buffer,
             gpu_va,
             size: actual_size,
+            buf_range,
             allow_update,
             base_flags,
             update_scratch,
@@ -1291,6 +1480,7 @@ impl HwRtManager {
             buffer,
             gpu_va,
             size: alloc_size,
+            buf_range: (gpu_va, gpu_va.saturating_add(alloc_size)),
             allow_update,
             base_flags,
             update_scratch: 0,
@@ -1410,14 +1600,21 @@ impl HwRtManager {
                 }
                 changed = true;
                 let gpu_va = entry.gpu_va;
+                let in_bounds = entry.gpu_va_in_bounds();
                 if let Some(old) = map.insert(console_va, entry) {
                     old.let_go.store(check::REPLACED, Ordering::Relaxed);
                     displaced.push(old);
                 }
-                self.table_delta
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .note_insert(console_va, gpu_va);
+                if in_bounds {
+                    self.table_delta
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .note_insert(console_va, gpu_va);
+                } else {
+                    let mut outside = Outside::default();
+                    let _ = outside.look(gpu_va, 1, (0, 0));
+                    outside.say(map.len());
+                }
             }
             if !displaced.is_empty() {
                 held_tlases = self.hold_for_live_tlases_locked(&displaced);
@@ -1438,6 +1635,7 @@ impl HwRtManager {
         }
         let mut displaced: Vec<Arc<HostAs>> = Vec::new();
         let mut held_tlases: Vec<Arc<HostAs>> = Vec::new();
+        let mut published_vas: Vec<u64> = Vec::with_capacity(entries.len());
         let mut changed = false;
         {
             let mut rec = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -1454,18 +1652,27 @@ impl HwRtManager {
                     displaced.push(old_rec);
                 }
                 if map.get(&console_va).is_some_and(|cur| Arc::ptr_eq(cur, &entry)) {
+                    published_vas.push(console_va);
                     continue;
                 }
                 changed = true;
+                published_vas.push(console_va);
                 let gpu_va = entry.gpu_va;
+                let in_bounds = entry.gpu_va_in_bounds();
                 if let Some(old) = map.insert(console_va, entry) {
                     old.let_go.store(check::REPLACED, Ordering::Relaxed);
                     displaced.push(old);
                 }
-                self.table_delta
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .note_insert(console_va, gpu_va);
+                if in_bounds {
+                    self.table_delta
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .note_insert(console_va, gpu_va);
+                } else {
+                    let mut outside = Outside::default();
+                    let _ = outside.look(gpu_va, 1, (0, 0));
+                    outside.say(map.len());
+                }
             }
             if !displaced.is_empty() {
                 held_tlases = self.hold_for_live_tlases_locked(&displaced);
@@ -1479,10 +1686,74 @@ impl HwRtManager {
         // Drop upgraded TLASes and unreferenced BLASes only after releasing all HWRT locks.
         drop(held_tlases);
         drop(displaced);
+        if !published_vas.is_empty() {
+            self.settle_awaited_tlases(&published_vas);
+        }
         #[cfg(feature = "diagnostics")]
         crate::host::wbi_probe_host_detail("hwrt_publish_blas", || {
             format!("changed={changed} displaced={displaced_n}")
         });
+    }
+
+    /// Patches any TLAS remap-table metadata queued earlier in the same
+    /// pre-submit `Host::submit` batch whose `awaited_vas` just became
+    /// submitted in `submitted_blas_map`.
+    ///
+    /// Lock discipline: never holds `awaited_tlases` while locking
+    /// `submitted_blas_map` / `blas_table` / `table_ring.state`.
+    fn settle_awaited_tlases(&self, published_vas: &[u64]) {
+        let current_sub = crate::host::submissions().0;
+        let to_patch: Vec<(usize, Arc<TableRing>, Arc<AtomicBool>)> = {
+            let mut awaited = self.awaited_tlases.lock().unwrap_or_else(|e| e.into_inner());
+            if awaited.is_empty() {
+                return;
+            }
+            let mut matched_entries = Vec::new();
+            let mut remaining = Vec::with_capacity(awaited.len());
+            for mut entry in awaited.drain(..) {
+                let alive = entry.alive.load(Ordering::Acquire);
+                let (matched, keep) = awaited_matches_publish(
+                    entry.submit_seq,
+                    current_sub,
+                    alive,
+                    &mut entry.awaited_vas,
+                    published_vas,
+                );
+                if matched {
+                    matched_entries.push((
+                        entry.meta_addr,
+                        entry.table_ring.clone(),
+                        entry.alive.clone(),
+                    ));
+                }
+                if keep {
+                    remaining.push(entry);
+                }
+            }
+            *awaited = remaining;
+            matched_entries
+        };
+        if to_patch.is_empty() {
+            return;
+        }
+        let sub_map = self
+            .submitted_blas_map
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        for (meta_addr, table_ring, alive) in to_patch {
+            if !alive.load(Ordering::Acquire) || crate::host::submissions().0 != current_sub {
+                continue;
+            }
+            let (slot_byte_off, table_mask) = self.publish_blas_table_locked(&sub_map, &table_ring);
+            let packed = u64::from(slot_byte_off) | (u64::from(table_mask) << 32);
+            // SAFETY: `alive` is still true (the owning `HostList` has not reset)
+            // and `submissions().0 == current_sub` guarantees this runs inside the
+            // same pre-submit `run_deferred` batch before `ExecuteCommandLists`.
+            unsafe {
+                (meta_addr as *mut u64).write(packed);
+            }
+            STATS_AWAITED_SETTLED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Inserts `gone` BLASes into the graveyard of every TLAS in `tlases` and
@@ -2492,6 +2763,17 @@ impl HwRtManager {
                 }
                 emit_buffer_barriers(&list7, &barriers);
             }
+        } else if scoped_rt_barriers_enabled() {
+            let mut res: Vec<&ID3D12Resource> = Vec::with_capacity(wave.len() + 1);
+            res.push(&scratch);
+            for r in wave.iter() {
+                res.push(&r.dest_as.buffer);
+            }
+            // SAFETY: open list; `scratch` and every `r.dest_as.buffer` stay live through `ResourceBarrier`.
+            unsafe {
+                let barriers = legacy_uav_barriers(&res);
+                list4.ResourceBarrier(&barriers);
+            }
         } else {
             // SAFETY: open list.
             unsafe { list4.ResourceBarrier(&[uav_barrier]) };
@@ -2700,6 +2982,23 @@ impl HwRtManager {
                             },
                         );
                     }
+                }
+            } else if scoped_rt_barriers_enabled() && !*inputs_overflowed && is_single_wave {
+                let mut res: Vec<&ID3D12Resource> =
+                    Vec::with_capacity(input_bufs.len() + wave.len() * 2);
+                for b in input_bufs.iter() {
+                    res.push(b);
+                }
+                for r in wave {
+                    res.push(&r.dest_as.buffer);
+                    if let Some(ref src) = r.src_as {
+                        res.push(&src.buffer);
+                    }
+                }
+                // SAFETY: open list; `input_bufs` and every `wave` AS buffer are live and kept on `list`.
+                unsafe {
+                    let barriers = legacy_uav_barriers(&res);
+                    list4.ResourceBarrier(&barriers);
                 }
             } else {
                 // SAFETY: open list.
@@ -3817,14 +4116,21 @@ impl HwRtManager {
                 let ring_cap = table_ring.slot_cap;
                 let dest_for_submit = dest_arc.clone();
                 let replaced_for_submit = replaced_cell.clone();
+                let awaited_alive = Arc::new(AtomicBool::new(true));
+                let awaited_guard = AwaitedGuard(awaited_alive.clone());
                 list.defer_host(move || {
+                    let _keep_alive = &awaited_guard;
                     let Some(mgr) = manager() else { return };
                     let t0 = std::time::Instant::now();
                     let this_sub = crate::host::submissions().0;
                     let seq = mgr.tlas_build_seq.fetch_add(1, Ordering::Relaxed) + 1;
                     let build_us = crate::host::now_us();
-                    let (old_graveyard, slot_byte_off, table_mask) = {
+                    let (old_graveyard, slot_byte_off, table_mask, awaited_vas) = {
+                        // Lock order: `as_map -> submitted_blas_map -> tlas_map`.
+                        let rec_map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
                         let sub_map = mgr.submitted_blas_map.read().unwrap_or_else(|e| e.into_inner());
+                        let awaited_vas = collect_awaited_vas(&rec_map, &sub_map);
+                        drop(rec_map);
                         let old = {
                             let mut hold = dest_for_submit.hold.lock().unwrap_or_else(|e| e.into_inner());
                             let old = std::mem::take(&mut hold.graveyard);
@@ -3836,7 +4142,7 @@ impl HwRtManager {
                             sc.commit(this_sub, seq, build_us);
                         }
                         let (off, mask) = mgr.publish_blas_table_locked(&sub_map, &table_ring);
-                        (old, off, mask)
+                        (old, off, mask, awaited_vas)
                     };
                     let packed = u64::from(slot_byte_off) | (u64::from(table_mask) << 32);
                     // SAFETY: `meta_addr` is a 256-byte aligned 16-byte slice
@@ -3845,6 +4151,19 @@ impl HwRtManager {
                     // scratch chunks).
                     unsafe {
                         (meta_addr as *mut u64).write(packed);
+                    }
+                    if !awaited_vas.is_empty() {
+                        let mut awaited = mgr.awaited_tlases.lock().unwrap_or_else(|e| e.into_inner());
+                        awaited.retain(|e| {
+                            e.submit_seq == this_sub && e.alive.load(Ordering::Acquire)
+                        });
+                        awaited.push(AwaitedTlas {
+                            submit_seq: this_sub,
+                            meta_addr,
+                            table_ring: table_ring.clone(),
+                            awaited_vas,
+                            alive: awaited_alive.clone(),
+                        });
                     }
                     dest_for_submit.stamp();
                     if !old_graveyard.is_empty() {
@@ -3918,6 +4237,9 @@ impl HwRtManager {
                             D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
                         );
                         emit_buffer_barriers(list7, &[src_ready]);
+                    } else if scoped_rt_barriers_enabled() {
+                        let barriers = legacy_uav_barriers(&[&src_shadow.buffer, &dst_inst_buf]);
+                        list4.ResourceBarrier(&barriers);
                     } else {
                         list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     }
@@ -4055,6 +4377,9 @@ impl HwRtManager {
                             D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
                         );
                         emit_buffer_barriers(list7, &[sync_tlas]);
+                    } else if scoped_rt_barriers_enabled() {
+                        let barriers = legacy_uav_barriers(&[&dest_as.buffer]);
+                        list4.ResourceBarrier(&barriers);
                     } else {
                         list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     }
@@ -4148,7 +4473,16 @@ impl HwRtManager {
                             ),
                         },
                     };
-                    list4.ResourceBarrier(&[uav_barrier, inst_to_uav]);
+                    if scoped_rt_barriers_enabled() {
+                        let mut barriers = legacy_uav_barriers(&[&dest_as.buffer, &scratch]);
+                        barriers.push(inst_to_uav);
+                        list4.ResourceBarrier(&barriers);
+                    } else {
+                        list4.ResourceBarrier(&[uav_barrier, inst_to_uav]);
+                    }
+                } else if scoped_rt_barriers_enabled() {
+                    let barriers = legacy_uav_barriers(&[&dest_as.buffer, &scratch]);
+                    list4.ResourceBarrier(&barriers);
                 } else {
                     list4.ResourceBarrier(&[uav_barrier]);
                 }
@@ -4306,6 +4640,7 @@ impl HwRtManager {
                     meshlet_ibs = STATS[9].load(Ordering::Relaxed),
                     remap_matched,
                     remap_missed,
+                    awaited_settled = STATS_AWAITED_SETTLED.load(Ordering::Relaxed),
                     first_missed_blas = format_args!("{first_missed_blas:#x}"),
                     live_as = live,
                     live_mb,
@@ -4693,6 +5028,13 @@ impl HwRtManager {
                     .collect();
                 emit_buffer_barriers(&list7, &barriers);
             }
+        } else if scoped_rt_barriers_enabled() {
+            let refs: Vec<&ID3D12Resource> = new_bufs.iter().collect();
+            // SAFETY: open `list4`, all `new_bufs` live and kept on `list`.
+            unsafe {
+                let barriers = legacy_uav_barriers(&refs);
+                list4.ResourceBarrier(&barriers);
+            }
         } else {
             let uav_barrier = D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -4838,6 +5180,13 @@ impl HwRtManager {
                     })
                     .collect();
                 emit_buffer_barriers(&list7, &barriers);
+            }
+        } else if scoped_rt_barriers_enabled() {
+            let refs: Vec<&ID3D12Resource> = new_bufs.iter().collect();
+            // SAFETY: open `list4`, all `new_bufs` live and kept on `list`.
+            unsafe {
+                let barriers = legacy_uav_barriers(&refs);
+                list4.ResourceBarrier(&barriers);
             }
         } else {
             let uav_barrier = D3D12_RESOURCE_BARRIER {
@@ -5011,6 +5360,7 @@ impl HwRtManager {
             list.defer_host(move || {
                 let Some(mgr) = manager() else { return };
                 let mut held_tlases = Vec::new();
+                let mut published_dest = false;
                 let overwritten = {
                     let mut map = mgr.submitted_blas_map.write().unwrap_or_else(|e| e.into_inner());
                     let chosen = map
@@ -5026,6 +5376,7 @@ impl HwRtManager {
                             .unwrap_or_else(|e| e.into_inner())
                             .note_insert(dest, gpu_va);
                         mgr.as_map_version.fetch_add(1, Ordering::Release);
+                        published_dest = true;
                         let old = prev.filter(|old| !Arc::ptr_eq(old, &chosen));
                         if let Some(ref old) = old {
                             old.let_go.store(check::REPLACED, Ordering::Relaxed);
@@ -5038,6 +5389,9 @@ impl HwRtManager {
                 };
                 drop(held_tlases);
                 drop(overwritten);
+                if published_dest {
+                    mgr.settle_awaited_tlases(std::slice::from_ref(&dest));
+                }
             });
             if idle_ms() > 0 {
                 let mut recipes = self.recipes.lock().unwrap_or_else(|e| e.into_inner());

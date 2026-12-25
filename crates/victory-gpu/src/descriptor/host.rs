@@ -776,7 +776,10 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
                 list.Close().ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-                queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
+                crate::residency::execute_command_lists(
+                    &queue,
+                    &[Some(windows::core::Interface::cast(&list).ok()?)],
+                );
                 queue.Signal(&fence, 1).ok()?;
                 // (Without an event: this waits.)
                 fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
@@ -1748,7 +1751,21 @@ impl HostHeap {
         } else {
             dynamic_slots(count, null, requested_dynamic)
         };
-        let (heap, count, size) = if null == 0 {
+        // D3D12 shader-visible sampler heaps allow up to 2048 descriptors; pad
+        // smaller title heaps to 2048 so out-of-range indices (`count..2048`)
+        // hit linear-clamp fallbacks instead of undefined or point-filtered slots
+        // (`#1272`).
+        const SAMPLER_HEAP_SLOTS: u32 = 2048;
+        let (heap, count, size) = if sampler {
+            let size = count.max(SAMPLER_HEAP_SLOTS);
+            match make(size) {
+                Ok(heap) => (heap, count, size),
+                Err(e) => {
+                    tracing::warn!(error = %e, count, size, sampler, "no host descriptor heap");
+                    return None;
+                }
+            }
+        } else if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
                 Err(e) => {
@@ -1897,10 +1914,21 @@ impl HostHeap {
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
-        // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // used-resource entry names) read a wild address. Initialize every
+        // view slot and only the title's own slots (`0..count`) of a sampler
+        // heap, preserving the linear-clamp fallbacks in `count..size` (`#1272`).
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        let initialized = initialize_slots(
+            sampler,
+            count,
+            size,
+            |i, desc| {
+                // SAFETY: `h.heap` is a live sampler heap and `i` is in `count..size`.
+                unsafe { host.device.CreateSampler(desc, h.cpu(i)) };
+            },
+            |total| h.fill_null(kind, total),
+        );
+        if let Err(e) = initialized {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
@@ -1911,13 +1939,17 @@ impl HostHeap {
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
         const BLOCK: u32 = 1 << 16;
+        let block_size = BLOCK.min(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -1947,7 +1979,7 @@ impl HostHeap {
                 } else {
                     null_view(start);
                 }
-                let fill_to = BLOCK.min(end - done);
+                let fill_to = block_size.min(end - done);
                 let mut filled = 1;
                 while filled < fill_to {
                     let n = filled.min(fill_to - filled);
@@ -1955,7 +1987,7 @@ impl HostHeap {
                     filled += n;
                 }
                 while done < end {
-                    let n = BLOCK.min(end - done);
+                    let n = block_size.min(end - done);
                     host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                     done += n;
                 }
@@ -1970,6 +2002,83 @@ impl HostHeap {
         null_sampler(self.at(index));
         self.put(index);
     }
+
+    /// Reclaims a single dynamic slot whose placeholder or mismatched view was
+    /// not published to any draw (`#5222`), avoiding dynamic-slot pool leaks.
+    ///
+    /// Wave R3 `PROMOTE_BINDINGS` / single-slot pool pre-staged primitive:
+    /// remove `#[allow(dead_code)]` when Wave R3 wires promoted table fallback.
+    #[allow(dead_code)]
+    pub(crate) fn return_dynamic_slot(&self, slot: u32) {
+        if slot < self.count || slot >= self.count + self.dynamic {
+            return;
+        }
+        self.write_stride(slot, 0);
+        self.keep_slab(slot, None, None);
+        let rel = slot - self.count;
+        let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        slots.release(rel, 1);
+        self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Linear-clamp fallback sampler written into `count..size` beyond the title's
+/// own sampler heap slots (`#1272`): preserves smooth filtering when shaders
+/// index out-of-range sampler slots instead of falling back to point sampling.
+fn fallback_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    }
+}
+
+/// Initializes a freshly created descriptor heap: for sampler heaps, writes
+/// [`fallback_sampler`] to out-of-range slots `count..size` and null-fills only
+/// the title's slots `0..count`; for view heaps, null-fills all `0..size` slots.
+fn initialize_slots(
+    sampler: bool,
+    count: u32,
+    size: u32,
+    mut write_sampler: impl FnMut(u32, &D3D12_SAMPLER_DESC),
+    fill_null: impl FnOnce(u32) -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    if sampler {
+        let desc = fallback_sampler();
+        for i in count..size {
+            write_sampler(i, &desc);
+        }
+        fill_null(count)
+    } else {
+        fill_null(size)
+    }
+}
+
+/// Whether descriptor-read contention loops yield the OS timeslice after
+/// repeated retries to avoid starving SMT writers (`VICTORY_DESC_READ_YIELD`,
+/// on unless `0`).
+///
+/// Wave R3 `PROMOTE_BINDINGS` / `Stripe` seqlock pre-staged primitive:
+/// remove `#[allow(dead_code)]` when Wave R3 wires lock-free striped reads.
+#[allow(dead_code)]
+pub(crate) fn desc_read_yield_enabled() -> bool {
+    crate::toggled!("VICTORY_DESC_READ_YIELD")
+}
+
+/// Pure retry backoff policy for descriptor contention loops: yields every 4th
+/// retry once `spins >= 4` when `enabled` is true, else spins.
+///
+/// Wave R3 `PROMOTE_BINDINGS` / `Stripe` seqlock pre-staged primitive:
+/// remove `#[allow(dead_code)]` when Wave R3 wires lock-free striped reads.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn desc_yield_on_retry(spins: u32, enabled: bool) -> bool {
+    enabled && spins >= 4 && (spins & 3) == 0
 }
 
 /// A plain point sampler at `at`.
@@ -5503,7 +5612,8 @@ impl HostHeap {
                 self.write_stride(index, 0);
             }
             let is_sampler_view = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
-            let (kept, slab_pin) = if later || is_sampler_view != self.sampler {
+            let kind_mismatch = is_sampler_view != self.sampler;
+            let (kept, slab_pin) = if later || kind_mismatch {
                 (None, None)
             } else {
                 match make_twinned_pinned(&view, self.at(index), self.twin(index)) {
@@ -5527,8 +5637,11 @@ impl HostHeap {
                 Some(buf) => self.keep_slab_batched(index, kept.flatten().or(stand_in), slab_pin, buf),
                 None => self.keep_slab(index, kept.flatten().or(stand_in), slab_pin),
             }
-            self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
-            self.quick_is(index, if later { 0 } else { key });
+            self.note_tlas_slot(index, if later || kind_mismatch { None } else { tlas_view_va(&view) });
+            if kind_mismatch {
+                self.made.set(index, 0);
+            }
+            self.quick_is(index, if later || kind_mismatch { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }

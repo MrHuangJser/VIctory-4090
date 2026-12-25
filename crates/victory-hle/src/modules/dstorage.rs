@@ -817,10 +817,55 @@ struct Scheduler {
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
+/// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+const COST: [u64; 4] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Maximum smaller requests that may bypass a blocked head-of-line read while
+/// waiting for in-flight staging space to drain.
+const MAX_HOL_BYPASS: usize = 4;
+/// Maximum polled-sync realtime overrides before the FIFO realtime winner runs.
+const MAX_BARRIER_OVERRIDES: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SchedulingPolicy {
+    barrier_prio: bool,
+    shield: bool,
+    topology_v2: bool,
+}
+
+fn dstorage_opt_in(val: Option<&str>) -> bool {
+    val.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
+fn dstorage_default_on(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+impl SchedulingPolicy {
+    fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            barrier_prio: dstorage_default_on(get("VICTORY_DSTORAGE_BARRIER_PRIO").as_deref()),
+            shield: dstorage_default_on(get("VICTORY_DSTORAGE_SHIELD").as_deref())
+                && get("VICTORY_DSTORAGE_PRIORITY").is_none(),
+            topology_v2: dstorage_opt_in(get("VICTORY_DSTORAGE_TOPOLOGY_V2").as_deref()),
+        }
+    }
+}
+
+fn scheduling_policy() -> SchedulingPolicy {
+    static POLICY: OnceLock<SchedulingPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| SchedulingPolicy::from_env(|k| std::env::var(k).ok()))
+}
+
+fn topology_v2_workers(logical: usize, total_ram_gib: u64) -> usize {
+    if total_ram_gib <= 16 {
+        (logical / 2).clamp(2, 4)
+    } else {
+        (logical / 2).clamp(4, 16)
+    }
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -832,12 +877,15 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Realtime FIFO + polled-sync escape policy (`VICTORY_DSTORAGE_BARRIER_PRIO`).
+    barrier_prio: bool,
+    barrier_overrides: u8,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; 4],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; 4],
     /// Since the last debug summary: requests, bytes written, time spent
     /// running them.
     done: (u64, u64, std::time::Duration),
@@ -855,6 +903,8 @@ struct Lane {
     capacity: usize,
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
+    /// Smaller reads admitted while the front read exceeded remaining staging.
+    bypasses: usize,
     /// Enqueued, not yet submitted.
     unsubmitted: Vec<Command>,
     /// Submitted, by sequence number: reads not started, marks (status
@@ -897,6 +947,7 @@ unsafe impl Send for Job {}
 fn scheduler() -> Option<&'static Scheduler> {
     static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
     static STARTED: OnceLock<bool> = OnceLock::new();
+    let policy = scheduling_policy();
     let scheduler = SCHEDULER.get_or_init(|| Scheduler {
         lanes: Mutex::new(Lanes {
             lanes: HashMap::new(),
@@ -905,9 +956,11 @@ fn scheduler() -> Option<&'static Scheduler> {
             staged: 0,
             staging: STAGING,
             starved: false,
-            clock: [0; 3],
+            barrier_prio: policy.barrier_prio,
+            barrier_overrides: 0,
+            clock: [0; 4],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; 4],
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
@@ -918,22 +971,36 @@ fn scheduler() -> Option<&'static Scheduler> {
         finished: Condvar::new(),
     });
     let started = STARTED.get_or_init(|| {
-        // As many workers as processors, those of the half that is not the frame's where the
-        // process was placed (`VICTORY_DSTORAGE_WORKERS=<n>`: that many), below
-        // normal priority (`VICTORY_DSTORAGE_PRIORITY=<-2..2>`, 0: normal, as before
-        // 2026-11-27). While a scene streams in, all of them unpack at once: in a crowded
-        // cutscene (timeline tl5, 176 s into a new game, 62 ms a frame) 16 workers ran 10 ms
-        // a frame each beside 8 listing threads of 20 ms, and the threads a frame waits for
-        // stood "woken, not running yet" for 9.5 ms of each frame's chain. Below them in
-        // priority the workers take the processors nobody of the frame wants. The process
-        // runs above normal (`runtime::ahead_of_other_programs`), so they still come before
-        // other programs' threads.
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
         let workers = match number("VICTORY_DSTORAGE_WORKERS") {
             Some(n) if n > 0 => n as usize,
+            _ if policy.topology_v2 => {
+                let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+                #[cfg(windows)]
+                let total_gib = {
+                    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+                    let mut m = MEMORYSTATUSEX {
+                        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                        ..Default::default()
+                    };
+                    // SAFETY: `dwLength` matches `MEMORYSTATUSEX` size.
+                    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+                        m.ullTotalPhys >> 30
+                    } else {
+                        32
+                    }
+                };
+                #[cfg(not(windows))]
+                let total_gib = 32u64;
+                topology_v2_workers(logical, total_gib)
+            }
             _ => victory_gpu::off_the_frames_cores(),
         };
-        let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
+        let priority = match number("VICTORY_DSTORAGE_PRIORITY") {
+            Some(p) => p.clamp(-2, 2),
+            None if policy.shield => -1,
+            None => -1,
+        };
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -950,7 +1017,14 @@ fn scheduler() -> Option<&'static Scheduler> {
             tracing::warn!("dstorage: no worker thread could start");
             return false;
         }
-        tracing::info!(workers = started, priority, "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)");
+        tracing::info!(
+            workers = started,
+            priority,
+            barrier_prio = policy.barrier_prio,
+            shield = policy.shield,
+            topology_v2 = policy.topology_v2,
+            "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)"
+        );
         stuck::watch(scheduler);
         true
     });
@@ -1328,25 +1402,100 @@ impl Lanes {
         }
     }
 
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// Starts the next read:
+    /// - Under `VICTORY_DSTORAGE_BARRIER_PRIO=1` (default), realtime (`class == 3`)
+    ///   queues drain in strict submission (FIFO) order so the title's streaming
+    ///   ring retires in order, while a small polled-sync queue (carrying a
+    ///   status/event mark behind few reads) may jump ahead up to
+    ///   `MAX_BARRIER_OVERRIDES` times.
+    /// - If the front read exceeds remaining staging while other reads are in
+    ///   flight, up to `MAX_HOL_BYPASS` smaller reads in the same lane may
+    ///   bypass it instead of stalling all workers.
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+        let id = if self.barrier_prio && class == 3 {
+            let fifo = busy()
+                .filter(|(_, l)| l.class == 3)
+                .filter_map(|(&id, l)| Some((l.reads.front()?.0, id)))
+                .min()?;
+            let polled = (self.barrier_overrides < MAX_BARRIER_OVERRIDES)
+                .then(|| {
+                    busy()
+                        .filter(|(id, l)| l.class == 3 && **id != fifo.1 && !l.statuses.is_empty() && l.reads.len() <= 4)
+                        .filter_map(|(&id, l)| Some((l.reads.front()?.0, id)))
+                        .min()
+                })
+                .flatten();
+            if let Some((_, pid)) = polled {
+                self.barrier_overrides += 1;
+                pid
+            } else {
+                self.barrier_overrides = 0;
+                fifo.1
+            }
+        } else {
+            let (_, _, id) = busy()
+                .filter(|(_, l)| l.class == class)
+                .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+                .min()?;
+            id
+        };
+        let (front_staging, can_bypass) = {
+            let lane = self.lanes.get(&id)?;
+            let front = lane.reads.front()?;
+            (staging_bytes(&front.1.request), lane.bypasses < MAX_HOL_BYPASS)
+        };
+        if self.staged > 0 && self.staged + front_staging > self.staging {
+            // Preserve strict in-lane FIFO ordering; only allow another lane's
+            // front read to bypass if one fits in remaining staging (`MAX_HOL_BYPASS`).
+            let other_id = if can_bypass {
+                self.lanes
+                    .iter()
+                    .filter(|(oid, l)| **oid != id && !l.reads.is_empty())
+                    .filter_map(|(&oid, l)| {
+                        let st = staging_bytes(&l.reads.front()?.1.request);
+                        (self.staged + st <= self.staging).then_some((self.clock[l.class], l.clock, oid))
+                    })
+                    .min()
+                    .map(|(_, _, oid)| oid)
+            } else {
+                None
+            };
+            if let Some(oid) = other_id {
+                if let Some(lane) = self.lanes.get_mut(&id) {
+                    lane.bypasses += 1;
+                }
+                let olane = self.lanes.get_mut(&oid)?;
+                let (oseq, Read { request: oreq, note: onote }) = olane.reads.pop_front()?;
+                let ost = staging_bytes(&oreq);
+                olane.running.insert(oseq);
+                if stuck::on() {
+                    self.running_since.insert((oid, oseq), stuck::Started::new(&oreq));
+                }
+                self.staged += ost;
+                let osize = u64::from(oreq.destination_size.max(oreq.source_size)).max(1);
+                let oclass = olane.class;
+                self.now = self.clock[oclass];
+                self.clock[oclass] += osize * COST[oclass];
+                self.lane_now[oclass] = olane.clock;
+                olane.clock += osize;
+                return Some(Job {
+                    lane: oid,
+                    seq: oseq,
+                    request: oreq,
+                    note: onote,
+                    staging: ost,
+                });
+            }
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let lane = self.lanes.get_mut(&id)?;
+        lane.bypasses = 0;
+        let (seq, Read { request, note }) = lane.reads.pop_front()?;
+        let staging = front_staging;
         lane.running.insert(seq);
         if stuck::on() {
             self.running_since.insert((id, seq), stuck::Started::new(&request));
@@ -1421,9 +1570,10 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
+            bypasses: 0,
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
@@ -2162,9 +2312,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => decode_bcpack(bc, &source, out, tables)
             .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            .map_err(|e| fail(INVALID_DATA, &e)),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -2223,10 +2373,31 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     })
 }
 
+/// Dual BCPack tables: AVX2 `fast-bcpack 0.2.0` primary decoder paired with
+/// zero-dependency `victory-formats::bcpack` fallback for BC6H/BC7 reserved
+/// control-bit edge cases (and synthetic test tables).
+struct BcpackTables {
+    fast: Option<fast_bcpack::Tables>,
+    fallback: Tables,
+}
+
+const BUILTIN_BCPACK_BYTES: &[u8] = include_bytes!("../../../victory-formats/src/bcpack-tables.bin");
+
+fn decode_bcpack(bc: u8, src: &[u8], out: &mut [u8], tables: &BcpackTables) -> Result<(), String> {
+    if let Some(fast) = &tables.fast {
+        match fast_bcpack::decode(bc, src, out, fast) {
+            Ok(()) => return Ok(()),
+            Err(_) if matches!(bc, 6 | 7) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    bcpack::decode(bc, src, out, &tables.fallback).map_err(|e| e.to_string())
+}
+
 /// The BCPack format's constant tables, parsed once for the process. If
 /// they do not parse every BCPack request fails: one warning, then debug.
-fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
-    static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
+fn bcpack_tables() -> Result<&'static BcpackTables, HRESULT> {
+    static TABLES: OnceLock<Result<BcpackTables, String>> = OnceLock::new();
     static WARNED: AtomicBool = AtomicBool::new(false);
     match TABLES.get_or_init(load_bcpack_tables) {
         Ok(tables) => Ok(tables),
@@ -2243,8 +2414,11 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 
 /// The tables VIctory ships with.
 #[cfg(not(test))]
-fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+fn load_bcpack_tables() -> Result<BcpackTables, String> {
+    let fast = fast_bcpack::Tables::parse(BUILTIN_BCPACK_BYTES)
+        .map_err(|e| format!("fast-bcpack built-in tables: {e}"))?;
+    let fallback = Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))?;
+    Ok(BcpackTables { fast: Some(fast), fallback })
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -2257,10 +2431,12 @@ fn use_bcpack_tables(dir: std::path::PathBuf) {
 }
 
 #[cfg(test)]
-fn load_bcpack_tables() -> Result<Tables, String> {
+fn load_bcpack_tables() -> Result<BcpackTables, String> {
     let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
     let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
-    Tables::parse(&bytes).map_err(|e| e.to_string())
+    let fallback = Tables::parse(&bytes).map_err(|e| e.to_string())?;
+    let fast = fast_bcpack::Tables::parse(&bytes).ok();
+    Ok(BcpackTables { fast, fallback })
 }
 
 /// A compressed request's source: borrowed from memory, or read from the

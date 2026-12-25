@@ -79,7 +79,7 @@ static LOCAL_UAV_SPARES: AtomicUsize = AtomicUsize::new(BUF_SPARE_KEPT);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let host_low = crate::residency::host_room_low();
+    let host_low = crate::residency::host_room_low() || crate::ram::should_trim_spares();
     let zone = crate::host::vram_zone(memory);
     let limit = if host_low { SPARE } else { spares(memory, !pressure) };
     // Scale empty texture blocks with VRAM budget (12 blocks = 768 MiB on 24 GiB
@@ -133,18 +133,34 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tex_drop = (drop_bytes / TEX_BLOCK).max(max_drop as u64) as usize;
     let med_drop = (drop_bytes / MED_TEX_BLOCK).max(max_drop as u64) as usize;
     let small_drop = (drop_bytes / SMALL_TEX_BLOCK).max(max_drop as u64) as usize;
+    let mut retired_heaps: Vec<(ID3D12Heap, u64)> = Vec::new();
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim_paced(tick, texture_limit, true, tex_drop, min_idle_ms);
+        let bs = pool.block_size;
+        retired_heaps.extend(pool.reclaim_paced_take(tick, texture_limit, true, tex_drop, min_idle_ms).into_iter().map(|h| (h, bs)));
     }
     if let Ok(mut pool) = MED_TEXTURES.try_lock() {
-        pool.reclaim_paced(tick, med_limit, true, med_drop, min_idle_ms);
+        let bs = pool.block_size;
+        retired_heaps.extend(pool.reclaim_paced_take(tick, med_limit, true, med_drop, min_idle_ms).into_iter().map(|h| (h, bs)));
     }
     if let Ok(mut pool) = SMALL.try_lock() {
-        pool.reclaim_paced(tick, small_limit, true, small_drop, min_idle_ms);
+        let bs = pool.block_size;
+        retired_heaps.extend(pool.reclaim_paced_take(tick, small_limit, true, small_drop, min_idle_ms).into_iter().map(|h| (h, bs)));
     }
     refresh_hud_texture_stats();
     if let Ok(mut pool) = LOCAL_UAVS.try_lock() {
-        pool.reclaim_paced(tick, local_uav_limit, true, max_drop, min_idle_ms);
+        let bs = pool.block_size;
+        retired_heaps.extend(pool.reclaim_paced_take(tick, local_uav_limit, true, max_drop, min_idle_ms).into_iter().map(|h| (h, bs)));
+    }
+    // Lower residency priority and hand retired empty heaps to `victory-heap-release`
+    // strictly off-lock so WDDM teardown never stalls pool locks or frame threads.
+    if !retired_heaps.is_empty() {
+        let device = crate::host::host().map(|h| h.device.clone());
+        for (heap, bytes) in retired_heaps {
+            if let Some(dev) = device.as_ref() {
+                crate::residency::lower_retired_heap(dev, &heap);
+            }
+            crate::heap_release::defer_heap(heap, bytes);
+        }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         pool.reclaim_paced(tick, staging_limit, true, max_drop, min_idle_ms);
@@ -652,6 +668,18 @@ impl<B: Clone> Pool<B> {
     /// `max_drop` blocks per call and requiring each dropped block to have been
     /// continuously empty for at least `min_idle_ms`.
     fn reclaim_paced(&mut self, now: u64, limit: usize, sweep: bool, max_drop: usize, min_idle_ms: u64) {
+        let _ = self.reclaim_paced_take(now, limit, sweep, max_drop, min_idle_ms);
+    }
+
+    fn reclaim_paced_take(
+        &mut self,
+        now: u64,
+        limit: usize,
+        sweep: bool,
+        max_drop: usize,
+        min_idle_ms: u64,
+    ) -> Vec<B> {
+        let mut evicted = Vec::new();
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -687,7 +715,9 @@ impl<B: Clone> Pool<B> {
                         && dropped < max_drop
                         && (min_idle_ms == 0 || now.saturating_sub(b.empty_since) >= min_idle_ms)
                     {
-                        *slot = None;
+                        if let Some(gone) = slot.take() {
+                            evicted.push(gone.memory);
+                        }
                         self.free_bytes -= self.block_size;
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(self.block_size, Ordering::Relaxed);
@@ -696,6 +726,7 @@ impl<B: Clone> Pool<B> {
                 }
             }
         }
+        evicted
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
@@ -1621,11 +1652,27 @@ pub(crate) fn reserve_texture_reuse(len: u64, align: u64) -> Option<TextureReuse
 ///
 /// # Safety
 /// `desc` is a valid description.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) unsafe fn texture(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    // SAFETY: caller upholds `desc` validity.
+    unsafe { texture_with_heap(device, desc, state) }.map(|(res, _)| res)
+}
+
+/// Like [`texture`], also returning the raw `ID3D12Heap::as_raw()` address of
+/// the backing texture pool heap so `HostTexture::pageable_raw()` can settle
+/// asynchronous residency fences on live bindless publication (`P0-R1-2`).
+///
+/// # Safety
+/// `desc` is a valid description.
+pub(crate) unsafe fn texture_with_heap(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<(ID3D12Resource, usize)> {
     if !on() {
         return None;
     }
@@ -1732,7 +1779,7 @@ pub(crate) unsafe fn texture(
                 tracing::warn!(error = %e, "no block of texture memory");
             }
             if let Some(h) = &heap {
-                if let Err(e) = crate::host::resident_soon(device, h, true) {
+                if let Err(e) = crate::residency::enqueue_or_sync(device, h, true) {
                     tracing::warn!(error = %e, "a block of texture memory is not resident");
                     return None;
                 }
@@ -1770,7 +1817,7 @@ pub(crate) unsafe fn texture(
                     )
                 });
             }
-            Some(made)
+            Some((made, heap.as_raw() as usize))
         }
         _ => {
             lock(pool).give(piece, now());

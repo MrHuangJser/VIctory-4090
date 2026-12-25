@@ -170,6 +170,9 @@ pub(super) struct HostAs {
     pub(super) buffer: ID3D12Resource,
     pub(super) gpu_va: u64,
     pub(super) size: u64,
+    /// Backing `ID3D12Resource` GPU VA bounds `[base, base + width)` used by
+    /// [`Outside`] to reject out-of-range BLAS addresses before TLAS remap.
+    pub(super) buf_range: (u64, u64),
     pub(super) allow_update: bool,
     pub(super) base_flags: i32,
     pub(super) update_scratch: u64,
@@ -217,6 +220,61 @@ pub(super) struct HostAs {
 impl HostAs {
     pub(super) fn stamp(&self) {
         self.seen_ms.fetch_max(now_ms(), Ordering::Relaxed);
+    }
+
+    /// True iff `[gpu_va, gpu_va + size)` lies strictly inside the backing
+    /// `ID3D12Resource`'s GPU virtual address range `buf_range`.
+    #[inline]
+    pub(super) fn gpu_va_in_bounds(&self) -> bool {
+        let (from, to) = self.buf_range;
+        from < to
+            && self.gpu_va >= from
+            && self.gpu_va < to
+            && self.gpu_va.checked_add(self.size).is_some_and(|end| end <= to)
+    }
+}
+
+/// Tracks BLAS table entries whose GPU VA falls outside the backing buffer's
+/// `[from, to)` range (`instances::OUTSIDE` guard). Rate-limited to once every
+/// 30 seconds so malformed addresses are logged without spamming.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct Outside {
+    pub(super) count: usize,
+    pub(super) first: u64,
+}
+
+impl Outside {
+    #[inline]
+    pub(super) fn look(&mut self, at: u64, size: u64, (from, to): (u64, u64)) -> bool {
+        let ok = from < to
+            && at >= from
+            && at < to
+            && at.checked_add(size).is_some_and(|end| end <= to);
+        if !ok {
+            if self.count == 0 {
+                self.first = at;
+            }
+            self.count += 1;
+        }
+        ok
+    }
+
+    pub(super) fn say(&self, entries: usize) {
+        const EVERY_US: u64 = 30_000_000;
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if self.count == 0 {
+            return;
+        }
+        let now = crate::host::now_us().max(1);
+        let due = |said: u64| (said == 0 || now.saturating_sub(said) >= EVERY_US).then_some(now);
+        if SAID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, due).is_ok() {
+            tracing::warn!(
+                outside = self.count,
+                entries,
+                first = format_args!("{:#x}", self.first),
+                "hwrt: BLAS entries outside backing buffer range excluded from TLAS remap table"
+            );
+        }
     }
 }
 
@@ -1189,12 +1247,20 @@ pub(super) struct CachedBlasTable {
 
 impl CachedBlasTable {
     pub(super) fn rebuild_full(&mut self, map: &BTreeMap<u64, Arc<HostAs>>, cap: u32) {
-        self.rebuild_from_pairs(
-            map.iter()
-                .filter(|&(&c_va, e)| e.kind == AsKind::Blas && c_va != 0)
-                .map(|(&c_va, e)| (c_va, e.gpu_va)),
-            cap,
-        );
+        let mut outside = Outside::default();
+        let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(map.len());
+        let mut total = 0usize;
+        for (&c_va, e) in map.iter() {
+            if e.kind != AsKind::Blas || c_va == 0 {
+                continue;
+            }
+            total += 1;
+            if outside.look(e.gpu_va, e.size, e.buf_range) {
+                pairs.push((c_va, e.gpu_va));
+            }
+        }
+        outside.say(total);
+        self.rebuild_from_pairs(pairs, cap);
     }
 
     pub(super) fn rebuild_from_pairs(&mut self, pairs: impl IntoIterator<Item = (u64, u64)>, cap: u32) {
@@ -1430,7 +1496,7 @@ impl InitQueue {
             let cl: ID3D12CommandList = self.list.cast()?;
             #[cfg(feature = "diagnostics")]
             crate::host::wbi_check_host_removed("hwrt_init_before");
-            self.queue.ExecuteCommandLists(&[Some(cl)]);
+            crate::residency::execute_command_lists(&self.queue, &[Some(cl)]);
             self.value += 1;
             self.queue.Signal(&self.fence, self.value)?;
             if let Err(err) = crate::host::wait_fence_checked(

@@ -127,8 +127,9 @@ pub fn one_size_for_all(sizes: &[(u32, Option<[u32; 2]>)]) -> Option<[u32; 2]> {
 /// one per the mode actually taken ([`resolve`]).
 pub const AUTO: u32 = u32::MAX;
 
-/// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`),
-/// or [`AUTO`] to pick it by the mode.
+/// `VICTORY_DLSS_PRESET`: the DLSS Super Resolution model for every mode
+/// (`sl::DLSSPreset`), or [`AUTO`] to pick per mode and GPU FP8 capability.
+/// Deprecated A–D presets are intentionally rejected.
 pub fn preset(name: &str) -> Option<u32> {
     Some(match name.trim().to_ascii_lowercase().as_str() {
         "" | "default" => 0,
@@ -143,20 +144,77 @@ pub fn preset(name: &str) -> Option<u32> {
     })
 }
 
-/// The model to hand to Streamline for `mode` (`sl::DLSSMode`): `asked`
-/// itself, or, for [`AUTO`], what NVIDIA's own recommendation names per
-/// mode — `M` for performance, `L` for ultra performance, `K` for the rest.
-/// `M` and `L` are the DLSS 4.5 models, whose extra tensor work is free on
-/// cards with native FP8 (RTX 40 and later) and is not on the ones before,
-/// which is why `default` (what the game ships) is left alone.
-pub fn resolve(asked: u32, mode: u32) -> u32 {
+/// Whether an adapter lacks native FP8 tensor acceleration (RTX 20 / RTX 30
+/// and older). Only Ada (RTX 40) and Blackwell (RTX 50) have native FP8 where
+/// DLSS 4.5 presets `M` and `L` run at full speed.
+pub fn without_fp8_adapter(vendor_id: u32, desc: &str) -> bool {
+    if vendor_id != 0x10DE {
+        return true;
+    }
+    let lower = desc.trim_end_matches('\0').to_ascii_lowercase();
+    if lower.contains("rtx") {
+        for word in lower.split_ascii_whitespace() {
+            match word {
+                "blackwell" | "ada" => return false,
+                "quadro" => return true,
+                _ => {}
+            }
+        }
+    }
+    let compact = lower.replace(' ', "");
+    !(compact.contains("rtx40") || compact.contains("rtx50"))
+}
+
+/// The model to hand to Streamline for `mode` (`sl::DLSSMode`), taking into
+/// account whether the card lacks native FP8 (`without_fp8`):
+/// - explicit presets (`asked != AUTO`) are preserved verbatim;
+/// - [`AUTO`] on native-FP8 cards (RTX 40/50) selects `M` (13) for Performance,
+///   `L` (12) for Ultra Performance, and `K` (11) for Quality / Balanced / DLAA;
+/// - [`AUTO`] on pre-FP8 cards (RTX 20/30) locks to `K` (11) to avoid slow FP8
+///   emulation on `M`/`L`.
+pub fn resolve_for(asked: u32, mode: u32, without_fp8: bool) -> u32 {
     if asked != AUTO {
         return asked;
+    }
+    if without_fp8 {
+        return 11;
     }
     match mode {
         abi::DLSS_MAX_PERFORMANCE => 13,
         abi::DLSS_ULTRA_PERFORMANCE => 12,
         _ => 11,
+    }
+}
+
+/// The model to hand to Streamline for `mode` (`sl::DLSSMode`), assuming a
+/// native-FP8 card (`without_fp8 = false`). Callers with adapter info should
+/// prefer [`resolve_for`].
+pub fn resolve(asked: u32, mode: u32) -> u32 {
+    resolve_for(asked, mode, false)
+}
+
+/// Reserved parser for independent DLSS Ray Reconstruction presets
+/// (`VICTORY_DLSS_RR_PRESET`, consumed by Wave R4 RR integration).
+#[allow(dead_code)]
+pub fn rr_preset(name: &str) -> Option<u32> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "" | "default" | "auto" => 0,
+        "d" => 4,
+        "e" => 5,
+        "f" => 6,
+        _ => return None,
+    })
+}
+
+/// Human-readable name for a DLSS Ray Reconstruction preset number.
+#[allow(dead_code)]
+pub fn rr_preset_name(asked: u32) -> &'static str {
+    match asked {
+        0 => "default",
+        4 => "d",
+        5 => "e",
+        6 => "f",
+        _ => "?",
     }
 }
 

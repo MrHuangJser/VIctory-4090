@@ -555,7 +555,7 @@ impl Worker {
         // SAFETY: closed copy command list with live resources; from here on
         // the GPU may have started reading the staging buffers.
         unsafe {
-            self.queue.ExecuteCommandLists(&[Some(cmd_list)]);
+            crate::residency::execute_command_lists(&self.queue, &[Some(cmd_list)]);
             if let Err(e) = self.queue.Signal(&self.fence, value) {
                 return CopyOutcome::PostSubmitUncertain(e);
             }
@@ -697,6 +697,10 @@ fn rollback_failed(jobs: Vec<Arc<Job>>, quarantine: bool) {
 }
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
+        // Ensure any asynchronous paging fence on this texture's backing
+        // pageable (placed pool heap or committed resource) has settled before
+        // publishing `ahead = DONE` and flipping live shader-visible views.
+        crate::residency::settle_raw(job.copy.pageable_raw());
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
@@ -974,7 +978,7 @@ pub(crate) fn copy_bake_batch(items: &[(This, u32)]) -> Option<Vec<bool>> {
     // SAFETY: `cl` is closed; `bake.allocator`, `copy.texture`, and `staging.buffer`
     // stay live until `SetEventOnCompletion` completes.
     let submitted = unsafe {
-        bake.queue.ExecuteCommandLists(&[Some(cl)]);
+        crate::residency::execute_command_lists(&bake.queue, &[Some(cl)]);
         bake.queue
             .Signal(&bake.fence, next_val)
             .and_then(|()| bake.fence.SetEventOnCompletion(next_val, windows::Win32::Foundation::HANDLE::default()))

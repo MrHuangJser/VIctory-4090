@@ -153,3 +153,31 @@ fn residency_set_resource_and_heap_succeed_on_host_device() {
     assert!(after[2] > before[2], "Low upload resource priority should succeed");
     assert_eq!(after[3], before[3], "no SetResidencyPriority errors expected");
 }
+
+
+#[test]
+fn failed_queue_wait_keeps_fallback_and_only_deduplicates_success() {
+    let mut waited = Vec::new();
+    let mut fallback = Vec::new();
+    let mut submit = |key, result| wait_once(&mut waited, key, &42u32, 7, &mut fallback, || result);
+    assert_eq!(submit(1, Err(-1)), Err(-1));
+    assert_eq!(submit(1, Ok(())), Ok(true));
+    assert_eq!(submit(1, Err(-2)), Ok(false));
+    assert_eq!(submit(2, Ok(())), Ok(true));
+    assert_eq!(waited, [1, 2]);
+    assert_eq!(fallback, [(42u32, 7)]);
+}
+
+#[test]
+fn format_26_writable_texture_elevates_to_critical_priority() {
+    assert_eq!(for_texture_flags_and_format(0, 26), None);
+    assert_eq!(for_texture_flags_and_format(0x4, 28), Some(Priority::Elevated));
+    assert_eq!(for_texture_flags_and_format(0x4, 26), Some(Priority::Critical));
+    assert_eq!(for_texture_flags_and_format(0x1, 26), Some(Priority::Critical));
+}
+
+#[test]
+fn settle_raw_zero_and_empty_pending_fast_paths_do_not_block() {
+    settle_raw(0);
+    settle_raw(0xdead_beef);
+}

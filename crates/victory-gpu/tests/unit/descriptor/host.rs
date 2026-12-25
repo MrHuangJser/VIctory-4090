@@ -3164,3 +3164,61 @@ fn integer_texture_views_publish_view_integer_flags_without_stride() {
     assert_eq!(view_stride_word(&make_tex_srv(71)), 0); // BC1_UNORM
     assert_eq!(view_stride_word(&make_tex_srv(10)), 0); // R16G16B16A16_FLOAT
 }
+
+#[test]
+fn sampler_heap_initialize_slots_preserves_linear_clamp_beyond_title_count() {
+    let mut written = Vec::new();
+    let mut filled_null = None;
+    initialize_slots(
+        true,
+        128,
+        2048,
+        |i, desc| {
+            written.push((i, desc.Filter, desc.AddressU, desc.AddressV, desc.AddressW, desc.MaxLOD));
+        },
+        |total| {
+            filled_null = Some(total);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(filled_null, Some(128));
+    assert_eq!(written.len(), 2048 - 128);
+    assert_eq!(written.first().unwrap().0, 128);
+    assert_eq!(written.last().unwrap().0, 2047);
+    for &(_, filter, u, v, w, max_lod) in &written {
+        assert_eq!(filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+        assert_eq!(u, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+        assert_eq!(v, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+        assert_eq!(w, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+        assert_eq!(max_lod, f32::MAX);
+    }
+
+    // View heaps still null-fill all `size` slots and write no samplers.
+    let mut view_samplers = 0usize;
+    let mut view_null = None;
+    initialize_slots(
+        false,
+        512,
+        1024,
+        |_, _| view_samplers += 1,
+        |total| {
+            view_null = Some(total);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(view_samplers, 0);
+    assert_eq!(view_null, Some(1024));
+}
+
+#[test]
+fn desc_read_yield_backoff_policy() {
+    assert!(!desc_yield_on_retry(0, true));
+    assert!(!desc_yield_on_retry(3, true));
+    assert!(desc_yield_on_retry(4, true));
+    assert!(!desc_yield_on_retry(5, true));
+    assert!(desc_yield_on_retry(8, true));
+    assert!(!desc_yield_on_retry(4, false));
+    assert!(!desc_yield_on_retry(8, false));
+}

@@ -46,21 +46,33 @@ fn real_workspace_lockfile_closure_ignores_unrelated_deps_and_tracks_shader_tree
 
     let (base, _) = compute_translator_fingerprint(tmp.path()).unwrap();
 
-    // 1. Adding brand-new unrelated crates (`mimalloc`, `fast-bcpack`) and wiring
-    //    them into `victory` / `victory-formats` MUST NOT change the fingerprint!
+    // 1. Adding brand-new unrelated crates or bumping unrelated workspace deps
+    //    (`victory` app version, `mimalloc`, `fast-bcpack`) MUST NOT change the
+    //    fingerprint!
     let extra_pkgs = concat!(
         "\n[[package]]\n",
-        "name = \"mimalloc\"\n",
+        "name = \"synthetic-unrelated-allocator\"\n",
         "version = \"0.1.52\"\n",
         "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
         "checksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n",
         "\n[[package]]\n",
-        "name = \"fast-bcpack\"\n",
+        "name = \"synthetic-unrelated-codec\"\n",
         "version = \"0.2.0\"\n",
         "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
         "checksum = \"2222222222222222222222222222222222222222222222222222222222222222\"\n",
     );
     let mut with_unrelated = format!("{real_lock}{extra_pkgs}");
+    // Also mutate real unrelated packages (`mimalloc`, `fast-bcpack`) if present.
+    for unrelated_dep in ["mimalloc", "fast-bcpack"] {
+        if let Some(start) = with_unrelated.find(&format!("name = \"{unrelated_dep}\"\n")) {
+            let checksum_tag = "checksum = \"";
+            if let Some(rel) = with_unrelated[start..].find(checksum_tag) {
+                let at = start + rel + checksum_tag.len();
+                let replacement = if with_unrelated.as_bytes()[at] == b'0' { "1" } else { "0" };
+                with_unrelated.replace_range(at..at + 1, replacement);
+            }
+        }
+    }
     // Also bump `victory` app version in Cargo.lock.
     let (prefix, rest) = with_unrelated.split_once("name = \"victory\"\nversion = \"").unwrap();
     let (_, tail) = rest.split_once('"').unwrap();
@@ -69,7 +81,7 @@ fn real_workspace_lockfile_closure_ignores_unrelated_deps_and_tracks_shader_tree
     let (after_unrelated, _) = compute_translator_fingerprint(tmp.path()).unwrap();
     assert_eq!(
         base, after_unrelated,
-        "adding unrelated deps (mimalloc / fast-bcpack) or bumping app version must keep VICTORY_TRANSLATOR stable"
+        "adding/mutating unrelated deps or bumping app version must keep VICTORY_TRANSLATOR stable"
     );
 
     // 2. Changing a direct dependency (`blake3`) OR a transitive dependency (`arrayvec`)

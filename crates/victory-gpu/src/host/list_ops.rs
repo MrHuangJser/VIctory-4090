@@ -1635,6 +1635,20 @@ impl HostList {
         }
     }
 
+    /// Binds `pso` on this command list, serializing the first
+    /// `SetPipelineState` of each host PSO across concurrent worker threads
+    /// (`VICTORY_PSO_FIRST_BIND_LOCK`).
+    pub(crate) fn set_pipeline_state(
+        &self,
+        pipeline: &crate::pipeline::host::HostPipeline,
+        pso: &ID3D12PipelineState,
+    ) {
+        pipeline.first_bind.run(pso.as_raw() as usize, || {
+            // SAFETY: open command list and resident PSO kept alive by the caller.
+            unsafe { self.list.SetPipelineState(pso) };
+        });
+    }
+
     /// The list binds a pipeline: it and its root signature are kept until
     /// the list is reset, and its name noted, the first time only (a kept
     /// object's address names no other).
