@@ -287,7 +287,7 @@ pub(crate) fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -
     };
     let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
-        LAYOUT_UNORDERED_ACCESS if depth_unordered => {
+        LAYOUT_UNORDERED_ACCESS | 20 | 26 if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
             } else {
@@ -1293,15 +1293,10 @@ fn layout_touches_twin(layout: u32) -> bool {
 fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) {
     let emit_global = layout_touches_twin(from) || layout_touches_twin(to);
     let discarded = (flags & BARRIER_FLAG_DISCARD) != 0;
-    let copy = if to == LAYOUT_UNORDERED_ACCESS
-        && !discarded
-        && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
-    {
+    let is_uav = |l: u32| matches!(l, LAYOUT_UNORDERED_ACCESS | 20 | 26);
+    let copy = if is_uav(to) && !discarded && !is_uav(from) && from != LAYOUT_UNDEFINED {
         Some(true)
-    } else if from == LAYOUT_UNORDERED_ACCESS
-        && !discarded
-        && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
-    {
+    } else if is_uav(from) && !discarded && !is_uav(to) && to != LAYOUT_UNDEFINED {
         Some(false)
     } else {
         None
@@ -1442,21 +1437,26 @@ fn compute_sync(sync: u32) -> u32 {
         | SYNC_RAYTRACING
         | SYNC_COPY
         | SYNC_EXECUTE_INDIRECT
-        | SYNC_ALL_SHADING
-        | 0x2000
         | 0x4000
         | SYNC_CLEAR_UAV
         | SYNC_BUILD_RTAS
         | SYNC_COPY_RTAS
         | SYNC_SPLIT;
+    // `SYNC_ALL_SHADING` (0x1000) and `SYNC_NON_PIXEL_SHADING` (0x2000) include
+    // graphics shader stages forbidden on a `COMPUTE` command list; narrow both
+    // to `SYNC_COMPUTE_SHADING | SYNC_RAYTRACING`.
+    const GRAPHICS_SHADING: u32 = SYNC_ALL_SHADING | 0x2000;
     if sync == SYNC_NONE || sync == SYNC_ALL {
         return sync;
     }
-    let kept = sync & VALID;
+    let mut kept = sync & VALID;
     if kept & SYNC_ALL != 0 {
         return SYNC_ALL;
     }
-    if sync & !VALID != 0 {
+    if sync & GRAPHICS_SHADING != 0 {
+        kept |= SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    }
+    if sync & !(VALID | GRAPHICS_SHADING) != 0 {
         kept | SYNC_COMPUTE_SHADING
     } else {
         kept
@@ -1497,7 +1497,8 @@ fn compute_layout(layout: u32) -> u32 {
         | LAYOUT_COPY_SOURCE
         | LAYOUT_COPY_DEST
         | 24..=29 => layout,
-        18..=23 => layout + 6,
+        // Direct-only layouts (including `18..=23`) are bridged to `LAYOUT_COMMON`
+        // on `DIRECT` before `d2c_fence`; keep `LayoutBefore` matching `COMMON`.
         _ => LAYOUT_COMMON,
     }
 }
@@ -1526,7 +1527,7 @@ fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) 
         if kept & (ACCESS_COPY_SOURCE | ACCESS_COPY_DEST) != 0 {
             sync |= SYNC_COPY;
         }
-        const SHADING: u32 = SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING | SYNC_RAYTRACING;
+        const SHADING: u32 = SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
         if (kept & ACCESS_SHADER_RESOURCE != 0 && sync & (SHADING | SYNC_BUILD_RTAS) == 0)
             || (kept & ACCESS_UNORDERED_ACCESS != 0 && sync & (SHADING | 0x4000 | SYNC_CLEAR_UAV) == 0)
         {
@@ -2149,17 +2150,21 @@ fn read_serialized_groups(bytes: &[u8], read: &mut Read) {
 
 fn finish_title_groups(list: &HostList, list7: &ID3D12GraphicsCommandList7, read: &mut Read) -> bool {
     read.prepare_for_list(list.is_compute);
-    let invalidates_twin = read.publish_layouts(|at, sub, layout, written| {
-        list.stated(&read.copies[at], sub, layout, written);
-    });
-    if invalidates_twin {
-        for copy in &read.copies {
-            list.invalidate_twin_for(copy.texture.as_raw() as usize);
+    // Invalidate `SyncedTwins` before `twin_out` for any discarded texture so
+    // stale sync state cannot suppress subsequent twin copies.
+    if read.textures.iter().any(Texture::discards_contents) {
+        for (t, &(at, _)) in read.textures.iter().zip(&read.says) {
+            if t.discards_contents() {
+                list.invalidate_twin_for(read.copies[at].texture.as_raw() as usize);
+            }
         }
     }
     if !read.twins.is_empty() {
         list.flush_pending_barriers();
     }
+    // Run UAV-exit `twin_out` BEFORE recording the title's barrier and BEFORE
+    // `publish_layouts` updates `enhanced_stated`, so `around_in_list` inside
+    // `twin_copy` / `pass_plane` observes the true pre-barrier GPU layout.
     for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
         list.twin_out(&read.copies[*at], twin, *sub);
     }
@@ -2176,9 +2181,20 @@ fn finish_title_groups(list: &HostList, list7: &ID3D12GraphicsCommandList7, read
         }
         list.changed_something();
     }
+    // Publish post-barrier layouts AFTER `record` (and BEFORE `twin_in`) so
+    // `twin_in -> around_in_list` sees the post-barrier GPU layout; invalidate
+    // `SyncedTwins` on any discard or non-UAV write transition.
+    let invalidates_twin = read.publish_layouts(|at, sub, layout, written| {
+        list.stated(&read.copies[at], sub, layout, written);
+        if written && !matches!(layout[1], LAYOUT_UNORDERED_ACCESS | 20 | 26) {
+            list.invalidate_twin_for(read.copies[at].texture.as_raw() as usize);
+        }
+    });
     if invalidates_twin {
-        for copy in &read.copies {
-            list.invalidate_twin_for(copy.texture.as_raw() as usize);
+        for (t, &(at, _)) in read.textures.iter().zip(&read.says) {
+            if t.discards_contents() {
+                list.invalidate_twin_for(read.copies[at].texture.as_raw() as usize);
+            }
         }
     }
     for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {

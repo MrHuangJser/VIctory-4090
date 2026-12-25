@@ -1616,6 +1616,10 @@ struct Hosted {
     /// `made` currently shares its target/UAV source's castable [`HostTexture`]
     /// zero-copy; cleared if that source is replaced or released.
     shared_alias: std::sync::atomic::AtomicBool,
+    /// Lock-free mirror of `made.as_ref().filter(|(h, _)| h.is_enhanced()).map_or(0, |(h, _)| h.serial)`
+    /// so [`HostList::keep_enhanced_title`] keys its TLS cache by monotonic
+    /// `HostTexture::serial` without ABA on `want_level` replacement or address reuse.
+    enhanced_serial: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1756,6 +1760,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
+    r.host.enhanced_serial.store(0, std::sync::atomic::Ordering::Release);
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
@@ -2099,7 +2104,9 @@ fn detach_shared_aliases(placed: &[usize]) {
         }
         let r = resource(p as This);
         if r.host.shared_alias.swap(false, AcqRel) {
-            *r.host.made.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            r.host.enhanced_serial.store(0, std::sync::atomic::Ordering::Release);
+            *made = None;
         }
     }
 }
@@ -2212,7 +2219,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let shared_now = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let installed = if made.is_none() {
+                let enh_serial = if src_copy.is_enhanced() { src_copy.serial } else { 0 };
                 *made = Some((src_copy, None));
+                r.host.enhanced_serial.store(enh_serial, Release);
                 r.host.shared_alias.store(true, Release);
                 true
             } else {
@@ -2364,7 +2373,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         KINDS[6].fetch_add(1, Relaxed);
         let host = std::sync::Arc::new(host);
         register_enhanced(&host);
+        let enh_serial = if host.is_enhanced() { host.serial } else { 0 };
         *made = Some((host, None));
+        r.host.enhanced_serial.store(enh_serial, Release);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -3484,6 +3495,7 @@ pub(crate) fn let_go_idle() {
                             // streamed-out textures are not re-sorted and re-locked on every
                             // subsequent over-line sweep.
                             r.host.used.store(0, Relaxed);
+                            r.host.enhanced_serial.store(0, std::sync::atomic::Ordering::Release);
                             made.take()
                         } else {
                             None
@@ -3576,6 +3588,7 @@ pub(crate) fn let_go_idle() {
                     }
                     // Detach before the remap guard goes away. The guard is
                     // released before taking the staging lock.
+                    r.host.enhanced_serial.store(0, std::sync::atomic::Ordering::Release);
                     made.take()
                 } else {
                     None
@@ -3590,6 +3603,7 @@ pub(crate) fn let_go_idle() {
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
+                r.host.enhanced_serial.store(0, std::sync::atomic::Ordering::Release);
                 pressure_gone.or_else(|| made.take())
             } else {
                 None
@@ -3757,6 +3771,7 @@ pub(crate) fn let_go_idle() {
                                 r.host.used.store(0, Relaxed);
                                 r.host.twin_tried.store(false, Relaxed);
                                 r.host.has_twin_allocated.store(false, Relaxed);
+                                r.host.enhanced_serial.store(0, std::sync::atomic::Ordering::Release);
                                 made.take()
                             } else {
                                 None
@@ -3846,6 +3861,7 @@ pub(crate) fn let_go_idle() {
                             r.host.used.store(0, Relaxed);
                             r.host.twin_tried.store(false, Relaxed);
                             r.host.has_twin_allocated.store(false, Relaxed);
+                            r.host.enhanced_serial.store(0, std::sync::atomic::Ordering::Release);
                             if let Some((host, twin)) = made.take() {
                                 dead_rts += 1;
                                 dead_bytes += host.bytes;
@@ -4347,6 +4363,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
                 r.host.used.store(0, Relaxed);
+                r.host.enhanced_serial.store(0, std::sync::atomic::Ordering::Release);
                 if let Some((host, _)) = made.take() {
                     r.host.gone.store(true, Relaxed);
                     KINDS[2].fetch_add(1, Relaxed);
@@ -4412,6 +4429,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                         r.host.wanted.store(u32::MAX, Relaxed);
                         r.host.used.store(0, Relaxed);
                         r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
+                        r.host.enhanced_serial.store(0, std::sync::atomic::Ordering::Release);
                         made.take()
                     } else {
                         None
@@ -5071,6 +5089,21 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
+/// Lock-free monotonic [`HostTexture::serial`] of `this`'s currently installed
+/// Enhanced host copy, or `0` if none is installed / non-Enhanced / buffer.
+#[cfg(windows)]
+#[inline]
+pub(crate) fn made_enhanced_serial(this: This) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return 0;
+    }
+    r.host.enhanced_serial.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Deduplicated RT/DSV creation flag census (`VICTORY_BARRIER_STATS=1` only,
 /// zero overhead when disabled). Recorded only after a `HostTexture` is
 /// actually created and installed, keyed by its monotonic `HostTexture::serial`
@@ -5711,6 +5744,7 @@ fn hand_out_resource(
             twin_tried: std::sync::atomic::AtomicBool::new(false),
             has_twin_allocated: std::sync::atomic::AtomicBool::new(false),
             shared_alias: std::sync::atomic::AtomicBool::new(false),
+            enhanced_serial: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -5771,6 +5805,7 @@ impl Drop for Resource {
                 }
             }
         }
+        *self.host.enhanced_serial.get_mut() = 0;
         let made = self
             .host
             .made

@@ -974,6 +974,58 @@ impl HostList {
             .insert(copy);
     }
 
+    /// Fast-path retention check for Enhanced title textures on hot draw/table
+    /// bind paths (`draw.rs`, `draw/table_cache.rs`): returns `true` iff
+    /// `resource` resolves to an Enhanced `HostTexture` (which is retained on
+    /// `self` until `reset()`), bypassing `PENDING_STATE_BARRIERS` and
+    /// `HostList::transition` completely.
+    ///
+    /// Uses a 64-entry direct-mapped TLS cache keyed by
+    /// `(list_ptr, reset_gen, host_serial)` (where `host_serial` is read
+    /// lock-free via `resource::made_enhanced_serial`, never reused across
+    /// `want_level` replacement or `Box<Resource>` reallocation) so repeated
+    /// binds within one list recording avoid `Resource::host` locking,
+    /// `HostList::enhanced_keep` locking, and `Arc::clone` traffic with zero ABA.
+    #[inline]
+    pub(crate) fn keep_enhanced_title(&self, resource: crate::object::This) -> bool {
+        if resource.is_null() {
+            return false;
+        }
+        const CACHE_LEN: usize = 64;
+        thread_local! {
+            static ENHANCED_KEEP_TLS: std::cell::RefCell<[(usize, u64, u64); CACHE_LEN]> =
+                const { std::cell::RefCell::new([(0, 0, 0); CACHE_LEN]) };
+        }
+        let list_ptr = std::ptr::from_ref(self) as usize;
+        let reset_gen = self.reset_gen();
+        let serial = crate::resource::made_enhanced_serial(resource);
+        if serial != 0 {
+            let slot = (((serial as usize).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ list_ptr) >> 6)
+                & (CACHE_LEN - 1);
+            let hit = ENHANCED_KEEP_TLS
+                .with(|c| c.borrow()[slot] == (list_ptr, reset_gen, serial));
+            if hit {
+                return true;
+            }
+        }
+        let Some(copy) = crate::resource::host_copy(resource) else {
+            return false;
+        };
+        if !copy.is_enhanced() {
+            return false;
+        }
+        self.keep_enhanced(&copy);
+        let copy_serial = copy.serial;
+        if copy_serial != 0 {
+            let slot = (((copy_serial as usize).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ list_ptr) >> 6)
+                & (CACHE_LEN - 1);
+            ENHANCED_KEEP_TLS.with(|c| {
+                c.borrow_mut()[slot] = (list_ptr, reset_gen, copy_serial);
+            });
+        }
+        true
+    }
+
     /// Computes the live per-subresource Enhanced layouts of `tex` at the
     /// current recording point of this list by overlaying this list's
     /// `enhanced_stated` entries onto `tex.layouts()` without mutating `tex`.
@@ -1002,6 +1054,9 @@ impl HostList {
 
     /// Records an Enhanced layout transition `[before, after]` for `copy`
     /// (`sub`) on this list, applied to `copy.layouts` in submission order.
+    /// Consecutive transitions on the same texture with identical `sub` or
+    /// `WHOLE` coalesce in-place to reduce `enhanced_stated` growth and
+    /// `apply_enhanced_layouts` lock traffic on `victory-submit`.
     pub(crate) fn stated(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
@@ -1010,10 +1065,19 @@ impl HostList {
         written: bool,
     ) {
         self.has_enhanced.store(true, Ordering::Relaxed);
-        self.enhanced_stated
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((copy.clone(), sub, layout, written));
+        {
+            let mut stated = self.enhanced_stated.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((prev_copy, prev_sub, prev_layout, prev_written)) = stated.last_mut()
+                && std::sync::Arc::ptr_eq(prev_copy, copy)
+                && (sub == crate::barriers::WHOLE || *prev_sub == sub)
+            {
+                *prev_sub = sub;
+                prev_layout[1] = layout[1];
+                *prev_written |= written;
+            } else {
+                stated.push((copy.clone(), sub, layout, written));
+            }
+        }
         if written {
             self.bump_tex_write_epoch();
         }
@@ -1398,6 +1462,8 @@ impl HostList {
         u.behind[0] = Some(false);
         u.late = false;
         u.behind[1] = Some(true);
+        drop(twins);
+        self.invalidate_twin_for(depth.texture.as_raw() as usize);
         self.changed_something();
         true
     }
@@ -1494,6 +1560,9 @@ impl HostList {
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
         }
         drop(twins);
+        if write {
+            self.invalidate_twin_for(depth.texture.as_raw() as usize);
+        }
         if copy {
             self.twin_copy(&depth, &twin, colour);
             if colour && let Some(plane) = &twin.plane {
@@ -1718,14 +1787,19 @@ impl HostList {
             return false;
         }
         let mut depth_planes = false;
+        let mut written_depths: Vec<usize> = Vec::new();
         {
             let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
             for u in twins.values_mut().filter(|u| u.writing) {
                 u.writing = false;
                 u.behind[0] = Some(true);
                 depth_planes |= u.twin.plane.is_some();
+                written_depths.push(u.depth.texture.as_raw() as usize);
                 self.changed_something();
             }
+        }
+        for depth_raw in written_depths {
+            self.invalidate_twin_for(depth_raw);
         }
         if depth_planes {
             let _ = self.twins_to_depth(true);

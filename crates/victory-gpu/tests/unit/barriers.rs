@@ -320,3 +320,48 @@ fn queue_layout_classifiers_keep_queue_common_layouts_untouched() {
         assert!(!is_direct_only_layout(l));
     }
 }
+
+#[test]
+fn compute_sanitization_maps_direct_queue_layouts_to_common_and_narrows_shading_sync() {
+    // Direct-only queue layouts (`18..=23`) were bridged to `LAYOUT_COMMON` on Direct
+    // before `d2c_fence`, so `compute_layout` MUST map them to `LAYOUT_COMMON` (not `24..=29`).
+    for l in 18..=23 {
+        let t = Texture {
+            sync: [SYNC_ALL_SHADING, 0x2000],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            layout: [l, LAYOUT_UNORDERED_ACCESS],
+            resource: 0x600 as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags: 0,
+        };
+        let ct = sanitize_compute_texture(&t);
+        assert_eq!(ct.layout[0], LAYOUT_COMMON, "Direct layout {l} must map to COMMON");
+        assert_eq!(ct.layout[1], LAYOUT_UNORDERED_ACCESS);
+        // `SYNC_ALL_SHADING` (0x1000) and `NON_PIXEL_SHADING` (0x2000) must be stripped
+        // and replaced with `SYNC_COMPUTE_SHADING | SYNC_RAYTRACING`.
+        assert_eq!(ct.sync[0] & (SYNC_ALL_SHADING | 0x2000), 0);
+        assert_eq!(ct.sync[1] & (SYNC_ALL_SHADING | 0x2000), 0);
+        assert_eq!(ct.sync[0], SYNC_COMPUTE_SHADING | SYNC_RAYTRACING);
+        assert_eq!(ct.sync[1], SYNC_COMPUTE_SHADING | SYNC_RAYTRACING);
+    }
+
+    // Global barriers carrying `SYNC_ALL_SHADING` / `NON_PIXEL_SHADING` are narrowed identically.
+    let g = Global {
+        sync: [SYNC_ALL_SHADING, 0x2000 | SYNC_COPY],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+    };
+    let cg = sanitize_compute_global(&g);
+    assert_eq!(cg.sync[0], SYNC_COMPUTE_SHADING | SYNC_RAYTRACING);
+    assert_eq!(cg.sync[1], SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_COPY);
+
+    // Queue-specific UAV layouts `20` (DIRECT_QUEUE_UNORDERED_ACCESS) and `26`
+    // (COMPUTE_QUEUE_UNORDERED_ACCESS) match `LAYOUT_UNORDERED_ACCESS` symmetrically
+    // in `side(..., depth_unordered=true)` and `twin_barrier_actions`.
+    for uav_layout in [LAYOUT_UNORDERED_ACCESS, 20, 26] {
+        let (l, a, _) = side(uav_layout, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true);
+        assert_eq!((l, a), (LAYOUT_COMMON, ACCESS_COMMON));
+        assert_eq!(twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, uav_layout, 0), (true, Some(true)));
+        assert_eq!(twin_barrier_actions(uav_layout, LAYOUT_SHADER_RESOURCE, 0), (true, Some(false)));
+        assert_eq!(twin_barrier_actions(uav_layout, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
+    }
+}

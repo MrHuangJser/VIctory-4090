@@ -675,3 +675,59 @@ fn r2_unified_tables_merges_multistage_entries_dedups_and_preserves_uav_writes()
     assert_eq!(g2.entries.len(), 1);
     assert_eq!(g2.indexed, vec![iv_ps_only]);
 }
+
+#[test]
+fn r2_unified_tables_preserves_distinct_dwords_stride_and_lower_bound_at_same_offset() {
+    use super::{StageTableInput, UnifiedTables};
+    use victory_shader::{ResourceType, RootType, UsedResource, WrittenUavs};
+
+    let entry = |lower_bound: u32, stride: u32, dwords: u8| UsedResource {
+        kind: ResourceType::Srv,
+        root: RootType::Table,
+        table_offset_dwords: 16,
+        lower_bound,
+        stride,
+        dwords,
+        user_data: 0,
+        slot: 0,
+    };
+
+    // MS/VS declares a narrow 4-dword SRV view at `(slot=0, offset=16, Srv)`,
+    // while PS declares wider `dwords`, distinct `stride`, and distinct `lower_bound`
+    // at the exact same `(slot, offset, kind)`. None may swallow another.
+    let stage_a = [entry(0, 0, 4)];
+    let stage_b = [
+        entry(0, 0, 4),   // exact duplicate -> dedup
+        entry(0, 0, 8),   // distinct dwords -> must keep
+        entry(0, 16, 4),  // distinct stride -> must keep
+        entry(32, 0, 4),  // distinct lower_bound -> must keep
+    ];
+    let unified = UnifiedTables::from_stages(&[
+        StageTableInput {
+            used: &stage_a,
+            indexed: &[],
+            written_uavs: &WrittenUavs::none(),
+            stores: false,
+            image_stores: false,
+            needs_table_strides: false,
+        },
+        StageTableInput {
+            used: &stage_b,
+            indexed: &[],
+            written_uavs: &WrittenUavs::none(),
+            stores: false,
+            image_stores: false,
+            needs_table_strides: false,
+        },
+    ])
+    .expect("two stages must produce UnifiedTables");
+
+    assert_eq!(unified.plan.groups.len(), 1);
+    let g0 = &unified.plan.groups[0];
+    assert_eq!(g0.entries.len(), 4);
+    assert_eq!(unified.plan.direct.len(), 4);
+    assert!(g0.entries.contains(&entry(0, 0, 4)));
+    assert!(g0.entries.contains(&entry(0, 0, 8)));
+    assert!(g0.entries.contains(&entry(0, 16, 4)));
+    assert!(g0.entries.contains(&entry(32, 0, 4)));
+}

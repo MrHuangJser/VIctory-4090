@@ -103,11 +103,108 @@ pub(crate) struct Host {
 
 /// Resource footprint of an in-flight `compute_queue` submission used to emit
 /// `self.queue.Wait(&compute_fence, fence)` only when a subsequent `DIRECT`
-/// submission genuinely overlaps it.
+/// submission genuinely overlaps it (texture or `Shadow` WAW/RAW/WAR hazard).
 struct ActiveComputeFlight {
     fence: u64,
     written_textures: Vec<usize>,
     read_textures: Vec<usize>,
+    written_shadows: Vec<usize>,
+    read_shadows: Vec<usize>,
+}
+
+/// Pure hazard-detection helper shared by [`Host::compute_wait_needed`] and
+/// unit tests: returns the highest `flight.fence > min_fence` among `active`
+/// whose texture or `Shadow` footprint has a WAW, RAW, or WAR hazard with
+/// `(dir_tex, dir_written_shadows, dir_read_shadows)`. Pure RAR overlaps do
+/// not stall.
+fn active_compute_hazard_fence(
+    active: &[ActiveComputeFlight],
+    min_fence: u64,
+    dir_tex: &[(usize, bool)],
+    dir_written_shadows: &[usize],
+    dir_read_shadows: &[usize],
+) -> u64 {
+    let mut need = min_fence;
+    for f in active {
+        if f.fence <= need {
+            continue;
+        }
+        let tex_hit = dir_tex.iter().any(|&(ptr, writes)| {
+            f.written_textures.contains(&ptr) || (writes && f.read_textures.contains(&ptr))
+        });
+        if tex_hit {
+            need = f.fence;
+            continue;
+        }
+        let shadow_hit = dir_read_shadows
+            .iter()
+            .any(|ptr| f.written_shadows.contains(ptr))
+            || dir_written_shadows
+                .iter()
+                .any(|ptr| f.written_shadows.contains(ptr) || f.read_shadows.contains(ptr));
+        if shadow_hit {
+            need = f.fence;
+        }
+    }
+    need
+}
+
+/// Collects deduplicated `(written_shadows, read_shadows)` `Arc::as_ptr` keys
+/// touched by `runs`, `declared`, `picked_written`, and cross-shadow copy ops
+/// (`extra_written`, `extra_read`) for cross-queue `ActiveComputeFlight` hazard tracking.
+fn collect_list_shadows(
+    runs: &[&HostList],
+    declared: &[Declared],
+    picked_written: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+    extra_written: &[usize],
+    extra_read: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut written: Vec<usize> = Vec::with_capacity(declared.len() + picked_written.len() + extra_written.len());
+    let mut read: Vec<usize> = Vec::with_capacity(extra_read.len());
+    written.extend_from_slice(extra_written);
+    read.extend_from_slice(extra_read);
+    for (shadow, _) in declared {
+        written.push(std::sync::Arc::as_ptr(shadow) as usize);
+    }
+    for (shadow, _, _) in picked_written {
+        written.push(std::sync::Arc::as_ptr(shadow) as usize);
+    }
+    for run in runs {
+        let def = run.deferred();
+        if let Some((_, cb)) = &def.coming_bundle {
+            for (shadow, ..) in &cb.spans {
+                read.push(std::sync::Arc::as_ptr(shadow) as usize);
+            }
+        }
+        if let Some(s) = def.summary.as_ref()
+            && s.copies_len == def.copies.len()
+        {
+            for (shadow, ..) in &s.spans {
+                read.push(std::sync::Arc::as_ptr(shadow) as usize);
+            }
+            written.extend_from_slice(&s.gpu_writes);
+            for &(ptr, ..) in &s.gpu_write_ranges {
+                written.push(ptr);
+            }
+        } else {
+            for step in &def.copies {
+                match step {
+                    Step::Refresh(shadow, ..) => {
+                        read.push(std::sync::Arc::as_ptr(shadow) as usize);
+                    }
+                    Step::GpuWrite(shadow, ..) | Step::GpuWriteResident(shadow, ..) => {
+                        written.push(std::sync::Arc::as_ptr(shadow) as usize);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    written.sort_unstable();
+    written.dedup();
+    read.sort_unstable();
+    read.dedup();
+    (written, read)
 }
 
 /// Bitmask of legacy `D3D12_RESOURCE_STATES` valid on a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
@@ -122,11 +219,11 @@ pub(crate) fn compute_legal_state(state: u32) -> u32 {
 }
 
 /// Whether real host Async Compute (`D3D12_COMMAND_LIST_TYPE_COMPUTE`,
-/// `VICTORY_ASYNC_COMPUTE`, default on; `=0` disables) is enabled and backed
-/// by a live host compute queue.
+/// `VICTORY_ASYNC_COMPUTE`, opt-in `=1` while multi-scene stability is verified)
+/// is enabled and backed by a live host compute queue.
 #[inline]
 pub(crate) fn async_compute_enabled() -> bool {
-    crate::toggled!("VICTORY_ASYNC_COMPUTE")
+    crate::asked_for!("VICTORY_ASYNC_COMPUTE")
         && host().is_some_and(|h| h.compute_queue.is_some() && h.compute_fence.is_some())
 }
 
@@ -2281,7 +2378,7 @@ fn create() -> anyhow::Result<Host> {
             }
         };
         tracing::info!(
-            async_compute = compute_queue.is_some() && crate::toggled!("VICTORY_ASYNC_COMPUTE"),
+            async_compute = compute_queue.is_some() && crate::asked_for!("VICTORY_ASYNC_COMPUTE"),
             "host D3D12 device ready"
         );
         crate::upload::reserve_early();
@@ -2756,12 +2853,16 @@ impl Host {
     /// Computes the minimum `compute_fence` value a `DIRECT` submission must
     /// wait on before executing on `self.queue` (`0` = zero conflict -> true overlap!).
     ///
-    /// Relies on the title's own cross-queue `Job::Wait` (`pending_direct_wait_compute`)
-    /// for buffer dependencies (avoiding false-positive stalls on 64–174 MiB shared
-    /// buffer heaps!) and checks ONLY exact `HostTexture` layout hazards (`ptr`).
+    /// Checks explicit cross-queue `Job::Wait` (`pending_direct_wait_compute`),
+    /// exact `HostTexture` layout hazards (`ptr`), and exact `Shadow` buffer
+    /// WAW/RAW/WAR hazards across in-flight `compute_queue` submissions.
     fn compute_wait_needed(
         &self,
         runs: &[&HostList],
+        declared: &[Declared],
+        picked_written: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+        extra_written_shadows: &[usize],
+        extra_read_shadows: &[usize],
     ) -> u64 {
         ASYNC_COMPUTE_WAITS[0].fetch_add(1, Ordering::Relaxed);
         let fence_need = self.pending_direct_wait_compute.swap(0, Ordering::AcqRel);
@@ -2779,8 +2880,7 @@ impl Host {
         if active.is_empty() {
             return need;
         }
-        // Check exact `HostTexture` layout hazards only (cross-queue `COMMON`
-        // transition cannot race an in-flight compute texture transition).
+        // Check exact `HostTexture` layout hazards and `Shadow` buffer WAW/RAW/WAR hazards.
         const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x400 | 0x1000;
         let mut dir_tex: Vec<(usize, bool)> = Vec::new();
         for run in runs {
@@ -2802,20 +2902,22 @@ impl Host {
                 }
             }
         }
-        let mut tex_waited = false;
-        for f in active.iter() {
-            if f.fence <= need {
-                continue;
-            }
-            for &(ptr, writes) in &dir_tex {
-                if f.written_textures.contains(&ptr) || (writes && f.read_textures.contains(&ptr)) {
-                    need = f.fence;
-                    tex_waited = true;
-                    break;
-                }
-            }
-        }
-        if tex_waited {
+        let (dir_written_shadows, dir_read_shadows) = collect_list_shadows(
+            runs,
+            declared,
+            picked_written,
+            extra_written_shadows,
+            extra_read_shadows,
+        );
+        let hazard = active_compute_hazard_fence(
+            &active,
+            need,
+            &dir_tex,
+            &dir_written_shadows,
+            &dir_read_shadows,
+        );
+        if hazard > need {
+            need = hazard;
             ASYNC_COMPUTE_WAITS[2].fetch_add(1, Ordering::Relaxed);
         }
         if need > done { need } else { 0 }
@@ -7471,17 +7573,20 @@ impl Host {
         // Start post-submission `card_check` recording on `victory-check`
         // BEFORE awaiting `victory-take` (`send::take`) so check command-list
         // recording overlaps the BAR upload copy as well as `card_sync`.
+        // Always record `card_check` as a `DIRECT` list (executed after
+        // `self.queue.Wait(cf, h.compute_fence)` on compute submissions) so
+        // `shared.differs_vram` and `shadow.before` never race across queues.
         if let Some(take) = h.take.as_mut() {
             if take.prepared_check.is_none() {
                 take.prepared_check =
-                    self.prepare_card_check(&take.declared, &take.looked, &take.dirty, h.flown, h.is_compute);
+                    self.prepare_card_check(&take.declared, &take.looked, &take.dirty, h.flown, false);
             }
             if let Some(pending) = take.pending_send_take.take() {
                 take.own = pending.wait();
             }
         }
         let mut card =
-            h.take.take().and_then(|take| self.card_record(take, None, h.flown, h.is_compute, fused_cross));
+            h.take.take().and_then(|take| self.card_record(take, None, h.flown, false, fused_cross));
         let mut cross_cl: Option<ID3D12CommandList> = None;
         if let Some(flight) = prelude_flight {
             cross_cl = flight.finish(
@@ -7522,22 +7627,15 @@ impl Host {
         let coalesce_exec = coalesce_card_exec() && self.enhanced_barriers() && place::narrow_access();
         let mut check_cut: Option<usize> = None;
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            if h.is_compute {
-                // Compute-typed `card_check` runs directly on `compute_queue`
-                // behind `h.compute_lists` before `cq.Signal(cf, h.compute_fence)`,
-                // preserving full `DIRECT`/`COMPUTE` GPU overlap with zero race!
-                h.compute_lists.push(Some(check));
-            } else {
-                if !h.lists.is_empty() && !coalesce_exec {
-                    check_cut = Some(h.lists.len());
-                }
-                h.lists.push(Some(check));
-                #[cfg(feature = "diagnostics")]
-                if wbi_trace_on() {
-                    h.list_tags.push("card_check".to_owned());
-                    h.list_seqs.push(card.as_ref().map_or(0, |c| c.check_wbi));
-                    h.list_ops.push(None);
-                }
+            if h.is_compute || (!h.lists.is_empty() && !coalesce_exec) {
+                check_cut = Some(h.lists.len());
+            }
+            h.lists.push(Some(check));
+            #[cfg(feature = "diagnostics")]
+            if wbi_trace_on() {
+                h.list_tags.push("card_check".to_owned());
+                h.list_seqs.push(card.as_ref().map_or(0, |c| c.check_wbi));
+                h.list_ops.push(None);
             }
         }
         // Splice mid-submission cross-shadow GPU copy lists in descending
@@ -8963,11 +9061,11 @@ impl Host {
                     None,
                     true,
                     Some(&mut batch.placed),
-                    is_compute_sub,
+                    false,
                 ),
             )
         } else {
-            (self.card_before(&declared, &picked, flown, is_compute_sub), None)
+            (self.card_before(&declared, &picked, flown, false), None)
         };
         if let Some(t) = t_ctake {
             SUBMIT_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -8992,19 +9090,15 @@ impl Host {
         let coalesce_exec = coalesce_card_exec() && self.enhanced_barriers() && place::narrow_access();
         let mut check_cut: Option<usize> = None;
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            if is_compute_sub {
-                compute_lists.push(Some(check));
-            } else {
-                if !lists.is_empty() && !coalesce_exec {
-                    check_cut = Some(lists.len());
-                }
-                lists.push(Some(check));
-                #[cfg(feature = "diagnostics")]
-                if wbi_trace_on() {
-                    list_tags.push("card_check".to_owned());
-                    list_seqs.push(card.as_ref().map_or(0, |c| c.check_wbi));
-                    list_ops.push(None);
-                }
+            if is_compute_sub || (!lists.is_empty() && !coalesce_exec) {
+                check_cut = Some(lists.len());
+            }
+            lists.push(Some(check));
+            #[cfg(feature = "diagnostics")]
+            if wbi_trace_on() {
+                list_tags.push("card_check".to_owned());
+                list_seqs.push(card.as_ref().map_or(0, |c| c.check_wbi));
+                list_ops.push(None);
             }
         }
         let t_xprep = prof_sub.then(std::time::Instant::now);
@@ -9021,6 +9115,32 @@ impl Host {
         } else {
             cross::empty_noncarded_reads()
         };
+        // Capture cross-shadow alias copy footprints (`mid_cross_plan` + `cross_plan`)
+        // before `mid_cross_plan` / `cross_plan.uploads` are consumed so Direct
+        // `CopyBufferRegion(reader, writer)` waits on any in-flight Compute write to
+        // `writer` (`P1-2`, e.g. `VICTORY_WC_NO_BACK` GPU-resident aliases).
+        let mut cross_read_shadows: Vec<usize> = Vec::new();
+        let mut cross_written_shadows: Vec<usize> = Vec::new();
+        if is_compute_sub || async_compute_enabled() {
+            for (writer, _, _) in &cross_plan.writers {
+                cross_read_shadows.push(std::sync::Arc::as_ptr(writer) as usize);
+            }
+            for op in &cross_plan.ops {
+                cross_read_shadows.push(std::sync::Arc::as_ptr(&op.writer) as usize);
+                cross_written_shadows.push(std::sync::Arc::as_ptr(&op.reader) as usize);
+            }
+            for pre in &cross_plan.uploads {
+                for (shadow, _) in &pre.items {
+                    cross_written_shadows.push(std::sync::Arc::as_ptr(shadow) as usize);
+                }
+            }
+            for (_, ops) in &mid_cross_plan {
+                for op in ops {
+                    cross_read_shadows.push(std::sync::Arc::as_ptr(&op.writer) as usize);
+                    cross_written_shadows.push(std::sync::Arc::as_ptr(&op.reader) as usize);
+                }
+            }
+        }
         let mut mid_cross_works: Vec<cross::CrossWork> = Vec::new();
         let mut mid_cross_handoff: Vec<(usize, Vec<cross::CrossOp>, cross::CrossSlot)> = Vec::new();
         if !mid_cross_plan.is_empty() {
@@ -9101,6 +9221,13 @@ impl Host {
         }
         split.part(4);
         let (compute_fence_val, direct_wait_compute) = if is_compute_sub {
+            let (written_shadows, read_shadows) = collect_list_shadows(
+                runs,
+                &declared,
+                &picked.written,
+                &cross_written_shadows,
+                &cross_read_shadows,
+            );
             let mut cs = self.compute_submitted.lock().unwrap_or_else(|e| e.into_inner());
             *cs += 1;
             let cf_val = *cs;
@@ -9109,6 +9236,8 @@ impl Host {
                 fence: cf_val,
                 written_textures: compute_written_tex,
                 read_textures: compute_read_tex,
+                written_shadows,
+                read_shadows,
             });
             if !compute_pre_keep.is_empty() {
                 COMPUTE_PRELUDE_RETIRE
@@ -9118,7 +9247,16 @@ impl Host {
             }
             (cf_val, 0u64)
         } else if async_compute_enabled() {
-            (0u64, self.compute_wait_needed(runs))
+            (
+                0u64,
+                self.compute_wait_needed(
+                    runs,
+                    &declared,
+                    &picked.written,
+                    &cross_written_shadows,
+                    &cross_read_shadows,
+                ),
+            )
         } else {
             (0u64, 0u64)
         };

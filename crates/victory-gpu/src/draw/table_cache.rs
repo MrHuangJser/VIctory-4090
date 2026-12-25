@@ -541,7 +541,9 @@ pub(super) fn readable_uav(list: &HostList, kind: ResourceType, view: &View, buf
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::queue_state(list, *resource as This, state);
+            if !crate::barriers::title_enhanced() || !list.keep_enhanced_title(*resource as This) {
+                crate::list::queue_state(list, *resource as This, state);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("rd.state", &mut mark);
             // `VICTORY_DUMP_READS=1`: textures shaders read are dumped with the targets too
@@ -582,7 +584,10 @@ pub(super) fn readable_uav(list: &HostList, kind: ResourceType, view: &View, buf
                 list.texture_written(*resource as This);
             }
             // Unordered access to a depth texture is its colour twin's.
-            if !list.twin_use(*resource as This, true, img_writes) {
+            if !list.twin_use(*resource as This, true, img_writes)
+                && (!crate::barriers::title_enhanced()
+                    || !list.keep_enhanced_title(*resource as This))
+            {
                 crate::list::queue_state(list, *resource as This, UNORDERED_ACCESS);
             }
             #[cfg(feature = "diagnostics")]

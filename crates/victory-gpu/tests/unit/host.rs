@@ -617,3 +617,63 @@ fn r2_enhanced_keep_deduplicates_repeated_texture_pointers() {
     assert_eq!(keep.seen_len(), 0);
     assert!(keep.insert_key_for_test(0x1000));
 }
+
+#[test]
+fn r2_active_compute_hazard_detects_shadow_and_texture_overlaps_without_rar_false_stalls() {
+    use super::{ActiveComputeFlight, active_compute_hazard_fence};
+
+    let flights = vec![
+        ActiveComputeFlight {
+            fence: 10,
+            written_textures: vec![0x100],
+            read_textures: vec![0x200],
+            written_shadows: vec![0x1000],
+            read_shadows: vec![0x2000],
+        },
+        ActiveComputeFlight {
+            fence: 12,
+            written_textures: vec![0x300],
+            read_textures: vec![],
+            written_shadows: vec![0x3000],
+            read_shadows: vec![0x4000],
+        },
+    ];
+
+    // Disjoint resources + pure RAR on both texture (0x200) and shadow (0x2000/0x4000) -> 0 (no stall).
+    assert_eq!(
+        active_compute_hazard_fence(&flights, 0, &[(0x200, false)], &[], &[0x2000, 0x4000]),
+        0
+    );
+
+    // RAW on compute-written shadow 0x1000 -> waits for fence 10.
+    assert_eq!(
+        active_compute_hazard_fence(&flights, 0, &[], &[], &[0x1000]),
+        10
+    );
+
+    // WAR on compute-read shadow 0x4000 -> waits for fence 12.
+    assert_eq!(
+        active_compute_hazard_fence(&flights, 0, &[], &[0x4000], &[]),
+        12
+    );
+
+    // WAW on compute-written shadow 0x3000 -> waits for fence 12 (respects higher min_fence too).
+    assert_eq!(
+        active_compute_hazard_fence(&flights, 10, &[], &[0x3000], &[]),
+        12
+    );
+    assert_eq!(
+        active_compute_hazard_fence(&flights, 15, &[], &[0x3000], &[]),
+        15
+    );
+
+    // Texture RAW on 0x100 -> fence 10; Texture WAR on 0x200 -> fence 10.
+    assert_eq!(
+        active_compute_hazard_fence(&flights, 0, &[(0x100, false)], &[], &[]),
+        10
+    );
+    assert_eq!(
+        active_compute_hazard_fence(&flights, 0, &[(0x200, true)], &[], &[]),
+        10
+    );
+}

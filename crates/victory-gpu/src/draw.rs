@@ -177,8 +177,10 @@ impl UnifiedTables {
         }
         let mut merged_used: Vec<UsedResource> = Vec::new();
         let mut merged_indexed: Vec<RootIndexedView> = Vec::new();
-        let mut seen_table: std::collections::HashMap<(u8, u32, ResourceType), usize> =
-            Default::default();
+        let mut seen_table: std::collections::HashMap<
+            (u8, u32, ResourceType, u32, u32, u8),
+            usize,
+        > = Default::default();
         let mut written = victory_shader::WrittenUavs::none();
         let mut stores = false;
         let mut image_stores = false;
@@ -203,7 +205,14 @@ impl UnifiedTables {
                 if u.root != RootType::Table {
                     continue;
                 }
-                let key = (u.slot, u.table_offset_dwords, u.kind);
+                let key = (
+                    u.slot,
+                    u.table_offset_dwords,
+                    u.kind,
+                    u.lower_bound,
+                    u.stride,
+                    u.dwords,
+                );
                 let merged_idx = *seen_table.entry(key).or_insert_with(|| {
                     let idx = merged_used.len();
                     merged_used.push(u);
@@ -4508,7 +4517,9 @@ impl State {
                 unsafe { l.OMSetRenderTargets(0, None, false, None) };
             }
             for &t in &self.targets {
-                crate::list::queue_state(list, t as This, RENDER_TARGET);
+                if !crate::barriers::title_enhanced() || !list.keep_enhanced_title(t as This) {
+                    crate::list::queue_state(list, t as This, RENDER_TARGET);
+                }
                 list.linear_texture_written(t as This);
             }
             self.targets_synced = true;
@@ -4535,7 +4546,11 @@ impl State {
                 DEPTH_WRITE
             };
             if state != self.last_depth_state {
-                crate::list::queue_state(list, self.depth as This, state);
+                if !crate::barriers::title_enhanced()
+                    || !list.keep_enhanced_title(self.depth as This)
+                {
+                    crate::list::queue_state(list, self.depth as This, state);
+                }
                 self.last_depth_state = state;
             }
         }
