@@ -1051,3 +1051,26 @@ fn r3_promoted_view_matches_and_2d_to_2darray_adaptation_enforce_shape_safety() 
     assert!(promoted_cpu_entry_valid(false, 10, 10, 5, 6));
     assert!(!promoted_cpu_entry_valid(false, 10, 11, 5, 5));
 }
+
+#[test]
+fn r3_promoted_sampler_base_handles_sampler_heap_sentinel_missing_table_and_clamping() {
+    use super::promoted::resolve_promoted_sampler_base;
+
+    // `u8::MAX` (`RootType::SamplerHeap` sentinel) addresses the bound sampler
+    // heap directly at `first_entry`, ignoring `table_base_idx`.
+    assert_eq!(resolve_promoted_sampler_base(u8::MAX, Some(99), 12, 4, 2048), 12);
+    assert_eq!(resolve_promoted_sampler_base(u8::MAX, None, 12, 4, 2048), 12);
+
+    // Normal `Root::Table` adds `base + first_entry`.
+    assert_eq!(resolve_promoted_sampler_base(3, Some(40), 5, 4, 2048), 45);
+
+    // Missing/unmapped table (`table == 0` -> `None`) falls back to `first_entry`
+    // without allocating dynamic slots.
+    assert_eq!(resolve_promoted_sampler_base(3, None, 7, 4, 2048), 7);
+
+    // Out-of-range start or span (`idx + count > heap_count`) clamps cleanly to
+    // `heap_count.saturating_sub(count)`.
+    assert_eq!(resolve_promoted_sampler_base(3, Some(2040), 10, 8, 2048), 2040);
+    assert_eq!(resolve_promoted_sampler_base(u8::MAX, None, 2045, 8, 2048), 2040);
+    assert_eq!(resolve_promoted_sampler_base(u8::MAX, None, 10, 16, 8), 0);
+}

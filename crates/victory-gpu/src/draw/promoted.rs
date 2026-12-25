@@ -97,6 +97,37 @@ pub(crate) fn pack_promoted_table_uav_shift(
     (shifts & !(3u32 << (2 * k))) | (bits << (2 * k))
 }
 
+/// Resolves the clamped starting descriptor slot inside a bound host sampler
+/// heap (`heap_count` slots, zero dynamic slots) for a promoted sampler table
+/// (`#2086` / `#2087`, matching `vodka::promoted_sampler_table_gpu`).
+///
+/// - When `table_slot == u8::MAX` (`RootType::SamplerHeap` sentinel emitted by
+///   `victory-shader::emit::lower::sampler_place`) or `table_base_idx` is
+///   `None`, addresses the bound sampler heap directly at `first_entry`.
+/// - Otherwise starts at `base + first_entry`.
+/// - Clamps to `heap_count.saturating_sub(count)` so out-of-range tables bind
+///   valid host sampler slots without ever invoking `alloc_dynamic` or
+///   `settle_for_fence()`.
+#[inline]
+pub(crate) fn resolve_promoted_sampler_base(
+    table_slot: u8,
+    table_base_idx: Option<u32>,
+    first_entry: u32,
+    count: u32,
+    heap_count: u32,
+) -> u32 {
+    let raw_idx = if table_slot == u8::MAX {
+        first_entry
+    } else {
+        match table_base_idx {
+            Some(base) => base.saturating_add(first_entry),
+            None => first_entry,
+        }
+    };
+    let last = heap_count.saturating_sub(count);
+    raw_idx.min(last)
+}
+
 /// Plans direct `Dispatch(x, y, z)` execution chunks: when `x > 65,535` (while
 /// `y` and `z` fit in `65,535`) and the compute shader accepts
 /// `USER_GROUP_BASE`, splits along X into `(base_x, [chunk_x, y, z])` chunks
@@ -630,6 +661,10 @@ impl State {
                             steady,
                         ));
                     }
+                    // `#2090`: promoted raw tables declare `DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS`,
+                    // so flush any deferred `PENDING_TABLE_COPIES` (`DEFER_TABLE_BATCH=1`)
+                    // before recording `Set*RootDescriptorTable`.
+                    crate::descriptor::host::flush_thread_table_batch();
                     self.set_root_table(l, compute, entry.param, host.gpu_handle(slot));
                     continue;
                 }
@@ -759,6 +794,7 @@ impl State {
                 let mut steady = PromotedSteadyFlags::default();
                 let mut bundle_shifts = 0u32;
                 let mut sync_targets = Vec::new();
+                let mut wrote_batched_raw = false;
                 for (i, &(t_reg, _, _, encoded_shape)) in bundle.entries.iter().enumerate() {
                     let rel = usize::from(t_reg.saturating_sub(bundle.first_reg));
                     if rel >= bundle.count as usize {
@@ -770,6 +806,9 @@ impl State {
                     let slot = base + rel as u32;
                     let rec = records[i];
                     let is_raw = (encoded_shape & 0x7F) == 11;
+                    if is_raw {
+                        wrote_batched_raw = true;
+                    }
                     let view = view_from_record(rec);
                     let Some(ref v) = view else {
                         if rec.is_some() {
@@ -836,11 +875,21 @@ impl State {
                     },
                     steady,
                 );
+                if wrote_batched_raw {
+                    // `#2090`: flush deferred `raw_srv_batched` / `null_raw_batched`
+                    // copies before `Set*RootDescriptorTable` on static-flagged tables.
+                    crate::descriptor::host::flush_thread_table_batch();
+                }
                 self.set_root_table(l, compute, bundle.param, host.gpu_handle(base));
             }
         }
 
         // 5. Promoted Sampler Descriptor Tables (`s<first>..`, space 2).
+        //    Host sampler heaps have `extra == 0` (zero dynamic slots; padded
+        //    to 2,048 linear-clamp samplers). Never invoke `alloc_dynamic` on a
+        //    sampler heap (`#2086`/`#2087`): bind directly inside `shost` with
+        //    `table_slot == u8::MAX` (`RootType::SamplerHeap`) and clamped
+        //    fallback matching `vodka::promoted_sampler_table_gpu`.
         if !stage.promoted_samplers.is_empty() {
             let sampler_heap = (self.heaps[1] != 0)
                 .then(|| {
@@ -853,75 +902,34 @@ impl State {
                 reclaim_singles(&single_slots);
                 return None;
             };
-            let sheap_ptr = std::ptr::from_ref(sheap) as usize;
-            let shost_id = shost.id();
+            let heap_count = shost.count();
             for sp in &stage.promoted_samplers {
-                let table = self.table_base(compute, sp.table_slot);
-                let handle = if table != 0 {
-                    table.wrapping_add(u64::from(sp.first_entry) * 16)
-                } else {
-                    0
-                };
                 let count = u32::from(sp.count);
-                if handle != 0
-                    && let Some(idx) = sheap.index(handle)
-                    && idx.saturating_add(count) <= shost.count()
-                {
-                    for i in 0..count {
-                        let h = handle + u64::from(i) * 16;
+                let table_base_idx = (sp.table_slot != u8::MAX)
+                    .then(|| self.table_base(compute, sp.table_slot))
+                    .filter(|&t| t != 0)
+                    .and_then(|t| sheap.index(t));
+                let idx = resolve_promoted_sampler_base(
+                    sp.table_slot,
+                    table_base_idx,
+                    sp.first_entry,
+                    count,
+                    heap_count,
+                );
+                for i in 0..count {
+                    let slot = idx.saturating_add(i);
+                    if slot < heap_count
+                        && let Some(h) = sheap.handle(slot)
+                    {
                         if let Some(w) = crate::descriptor::record_at(h)
-                            && shost.slot_quick_matches(idx + i, w)
+                            && shost.slot_quick_matches(slot, w)
                         {
                             continue;
                         }
-                        let _ = shost.mirror(idx + i, h, true);
-                    }
-                    self.set_root_table(l, compute, sp.param, shost.gpu_handle(idx));
-                    continue;
-                }
-                let mut s_handles: Few<u64, 16> = Few::default();
-                for i in 0..count {
-                    s_handles.push(if handle != 0 {
-                        handle.wrapping_add(u64::from(i) * 16)
-                    } else {
-                        0
-                    });
-                }
-                let (s_fp, s_recs) = fingerprint_records::<16>(&s_handles);
-                let s_key = PromotedCacheKey {
-                    reset_gen,
-                    heap_gen,
-                    heap_id: shost_id,
-                    stage_id,
-                    compute,
-                    param: sp.param,
-                    fingerprint: s_fp,
-                };
-                if let Some(cached) = self.promoted_cache.get(&s_key) {
-                    self.set_root_table(l, compute, sp.param, shost.gpu_handle(cached.base_slot));
-                    continue;
-                }
-                let Some(base) = self.alloc_dynamic(sheap_ptr, shost, count) else {
-                    once!("promoted sampler table out of dynamic slots: draw dropped");
-                    reclaim_singles(&single_slots);
-                    return None;
-                };
-                for i in 0..count {
-                    match view_from_record(s_recs[i as usize]) {
-                        Some(v) => shost.make_at(base + i, &v),
-                        None => shost.make_null(base + i),
+                        let _ = shost.mirror(slot, h, true);
                     }
                 }
-                let _ = self.promoted_cache.insert_if_steady(
-                    s_key,
-                    PromotedCacheEntry {
-                        base_slot: base,
-                        shifts: 0,
-                        sync_targets: Vec::new(),
-                    },
-                    PromotedSteadyFlags::default(),
-                );
-                self.set_root_table(l, compute, sp.param, shost.gpu_handle(base));
+                self.set_root_table(l, compute, sp.param, shost.gpu_handle(idx));
             }
         }
 
@@ -967,6 +975,7 @@ impl State {
                 let mut steady = PromotedSteadyFlags::default();
                 let mut uav_shifts = 0u32;
                 let mut sync_targets = Vec::new();
+                let mut wrote_batched_uav = false;
                 for (i, &(u_reg, _, _, encoded_shape)) in uav_tbl.entries.iter().enumerate() {
                     let rel = usize::from(u_reg.saturating_sub(uav_tbl.first_reg));
                     if rel >= uav_tbl.count as usize {
@@ -1001,6 +1010,7 @@ impl State {
                             let offset = shadow.offset(address);
                             if offset.is_multiple_of(4) {
                                 let bias = (offset & 15) as u32;
+                                wrote_batched_uav = true;
                                 host.raw_uav_batched(
                                     slot,
                                     &shadow,
@@ -1049,6 +1059,11 @@ impl State {
                     },
                     steady,
                 );
+                if wrote_batched_uav {
+                    // `#2090`: flush deferred `raw_uav_batched` copies before
+                    // `Set*RootDescriptorTable` on static-flagged UAV tables.
+                    crate::descriptor::host::flush_thread_table_batch();
+                }
                 self.set_root_table(l, compute, uav_tbl.param, host.gpu_handle(base));
             }
         }
