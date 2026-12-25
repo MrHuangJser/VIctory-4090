@@ -75,3 +75,78 @@ fn commands_change_states() {
     assert_eq!(out[0], set(1, 0, 8));
     assert!(out[1].alias && out[1].res == 4);
 }
+
+#[test]
+fn enhanced_states_never_promote_or_decay() {
+    use crate::replay::wire::{EnhancedGlobal, EnhancedTexture};
+
+    let mut s = States::default();
+    s.add_enhanced(10, 4, 0);
+    assert_eq!(s.get(10), Some(vec![0]));
+
+    // Implicit copy promotion does not mutate an Enhanced texture's layout.
+    let mut copy_changes = Vec::new();
+    changes(&Cmd::CopyResource { dst: 10, src: 1 }, &mut copy_changes);
+    for ch in &copy_changes {
+        s.change(ch);
+    }
+    assert_eq!(s.get(10), Some(vec![0]));
+
+    // Enhanced texture barrier updates tracked layout; same-layout barrier is a no-op.
+    let mut enh_changes = Vec::new();
+    changes(
+        &Cmd::EnhancedBarriers {
+            globals: vec![EnhancedGlobal {
+                sync_before: 1,
+                sync_after: 1,
+                access_before: 0,
+                access_after: 0,
+            }],
+            buffers: Vec::new(),
+            textures: vec![
+                EnhancedTexture {
+                    sync_before: 0x40,
+                    sync_after: 0x10,
+                    access_before: 0x8,
+                    access_after: 0x80,
+                    layout_before: 0,
+                    layout_after: 6,
+                    res: 10,
+                    index_or_first_mip: 2,
+                    num_mips: 0,
+                    first_slice: 0,
+                    num_slices: 0,
+                    first_plane: 0,
+                    num_planes: 0,
+                    flags: 0,
+                },
+                EnhancedTexture {
+                    sync_before: 0x80,
+                    sync_after: 0x80,
+                    access_before: 0x10,
+                    access_after: 0x10,
+                    layout_before: 6,
+                    layout_after: 6,
+                    res: 10,
+                    index_or_first_mip: ALL,
+                    num_mips: 0,
+                    first_slice: 0,
+                    num_slices: 0,
+                    first_plane: 0,
+                    num_planes: 0,
+                    flags: 0,
+                },
+            ],
+        },
+        &mut enh_changes,
+    );
+    assert_eq!(enh_changes, vec![set(10, 2, 6)]);
+    for ch in &enh_changes {
+        s.change(ch);
+    }
+    assert_eq!(s.get(10), Some(vec![0, 0, 6, 0]));
+
+    // Submission decay must never reset an Enhanced texture back to COMMON.
+    s.decay();
+    assert_eq!(s.get(10), Some(vec![0, 0, 6, 0]));
+}

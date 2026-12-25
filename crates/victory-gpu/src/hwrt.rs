@@ -4427,6 +4427,10 @@ impl HwRtManager {
                     },
                     None,
                 );
+            }
+            list.bump_tlas_epoch();
+            // SAFETY: open list, live resources kept on list.
+            unsafe {
                 if let Some(ref list7) = list7 {
                     let as_done = buf_barrier(
                         &dest_as.buffer,

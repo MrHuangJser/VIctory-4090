@@ -582,6 +582,17 @@ pub(crate) struct HostPipeline {
     /// Lazy reloader from the disk-mapped `ID3D12PipelineLibrary`.
     reload: Option<PsoReloader>,
     pub(crate) root: ID3D12RootSignature,
+    /// Bitmask of root descriptor parameters (< 64) carrying
+    /// `DATA_STATIC_WHILE_SET_AT_EXECUTE` for non-TLAS data (root CBVs / static SRVs),
+    /// invalidated selectively when `write_epoch` or `tex_write_epoch` advances.
+    pub(crate) static_data_params: u64,
+    /// Bitmask of root descriptor parameters (< 64) carrying
+    /// `DATA_STATIC_WHILE_SET_AT_EXECUTE` for hardware-RT TLAS SRVs
+    /// (`SLOT_TLAS_BASE..=SLOT_TLAS_MAX`), invalidated selectively when `tlas_epoch` advances.
+    pub(crate) rtas_params: u64,
+    /// Pipeline-level merged descriptor-table plan across all stages of a multi-stage
+    /// graphics pipeline (`VICTORY_BIND_UNIFIED`), `None` for single-stage pipelines.
+    pub(crate) unified_tables: Option<crate::draw::UnifiedTables>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -754,6 +765,57 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Classifies a root descriptor parameter into `static_data_params` (non-TLAS
+/// `DATA_STATIC_WHILE_SET_AT_EXECUTE`) or `rtas_params` (TLAS RTAS SRV), leaving
+/// `DATA_VOLATILE` parameters and indices `>= 64` clear so fine-grained epoch
+/// invalidation never re-binds volatile descriptors needlessly.
+pub(crate) fn classify_root_desc_param(
+    kind: D3D12_ROOT_PARAMETER_TYPE,
+    slot: u8,
+    param_idx: u32,
+    desc_flags: D3D12_ROOT_DESCRIPTOR_FLAGS,
+    static_data_params: &mut u64,
+    rtas_params: &mut u64,
+) {
+    if param_idx >= 64
+        || desc_flags != D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+    {
+        return;
+    }
+    let bit = 1u64 << param_idx;
+    let is_tlas = kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+        && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+            .contains(&slot);
+    if is_tlas {
+        *rtas_params |= bit;
+    } else {
+        *static_data_params |= bit;
+    }
+}
+
+/// Builds the pipeline-level unified descriptor-table plan across all stages of a
+/// multi-stage graphics pipeline (`None` for single-stage pipelines).
+fn build_unified_tables(stages: &[Stage]) -> Option<crate::draw::UnifiedTables> {
+    if stages.len() <= 1 {
+        return None;
+    }
+    let inputs: Vec<crate::draw::StageTableInput<'_>> = stages
+        .iter()
+        .map(|s| {
+            let t = s.translated();
+            crate::draw::StageTableInput {
+                used: &t.used,
+                indexed: &t.host.root_indexed_views,
+                written_uavs: &t.written_uavs,
+                stores: t.stores,
+                image_stores: t.image_stores,
+                needs_table_strides: s.needs_table_strides,
+            }
+        })
+        .collect();
+    crate::draw::UnifiedTables::from_stages(&inputs)
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
@@ -806,6 +868,8 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
+        let mut static_data_params = 0u64;
+        let mut rtas_params = 0u64;
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
@@ -914,6 +978,14 @@ impl HostPipeline {
                     } else {
                         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
                     };
+                    classify_root_desc_param(
+                        kind,
+                        slot,
+                        params.len() as u32,
+                        desc_flags,
+                        &mut static_data_params,
+                        &mut rtas_params,
+                    );
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1059,6 +1131,9 @@ impl HostPipeline {
                 library_name,
                 reload,
                 root,
+                static_data_params,
+                rtas_params,
+                unified_tables: None,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1218,6 +1293,7 @@ impl HostPipeline {
             };
             let (pso, pso_raw, last_used_ms, drawn, library_name, reload) =
                 HostPipeline::init_pso_fields(pso, lib_name, reload);
+            let unified_tables = build_unified_tables(&bound);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1229,6 +1305,9 @@ impl HostPipeline {
                 library_name,
                 reload,
                 root,
+                static_data_params,
+                rtas_params,
+                unified_tables,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1418,6 +1497,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
+        let unified_tables = build_unified_tables(&bound);
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1429,6 +1509,9 @@ impl HostPipeline {
             library_name,
             reload,
             root,
+            static_data_params,
+            rtas_params,
+            unified_tables,
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),

@@ -422,7 +422,8 @@ impl Capture {
     fn find_idle(&self, all: &[Arc<Res>]) -> HashSet<u32> {
         let mut heaps: HashMap<u32, Vec<(u64, u64, u64, u32)>> = HashMap::new();
         for res in all {
-            if let Place::Placed { heap, offset } = res.place {
+            if let Place::Placed { heap, offset } | Place::Placed2 { heap, offset, .. } = res.place
+            {
                 // SAFETY: a plain query.
                 let info = unsafe {
                     self.worker
@@ -464,7 +465,9 @@ impl Capture {
         let device = self.worker.device.clone();
         let mut pieces: Vec<Piece> = Vec::new();
         for res in all.iter().filter(|res| res.seen == Seen::No) {
-            if matches!(res.place, Place::BackBuffer {}) || self.idle.contains(&res.id) {
+            if matches!(res.place, Place::BackBuffer {} | Place::Reserved2 { .. })
+                || self.idle.contains(&res.id)
+            {
                 continue;
             }
             if res.is_buffer() {
@@ -939,7 +942,7 @@ impl Capture {
             let used: HashSet<u32> = resources
                 .iter()
                 .filter_map(|res| {
-                    if let Place::Placed { heap, .. } = res.place {
+                    if let Place::Placed { heap, .. } | Place::Placed2 { heap, .. } = res.place {
                         Some(heap)
                     } else {
                         None
@@ -1103,12 +1106,90 @@ fn copy_out(
     to: &ID3D12Resource,
 ) {
     let (mut before, mut after) = (Vec::new(), Vec::new());
+    let (mut enh_before, mut enh_after) = (Vec::new(), Vec::new());
     let mut seen = HashSet::new();
     for p in pieces.iter().filter(|p| !p.res.is_buffer()) {
         if !seen.insert(p.res.id) {
             continue;
         }
         let from = states.get(p.res.id).unwrap_or(vec![COMMON]);
+        if p.res.place.is_enhanced() {
+            let object = p.res.object();
+            let make_tex_barrier = |sub: u32,
+                                    sb: D3D12_BARRIER_SYNC,
+                                    sa: D3D12_BARRIER_SYNC,
+                                    ab: D3D12_BARRIER_ACCESS,
+                                    aa: D3D12_BARRIER_ACCESS,
+                                    lb: D3D12_BARRIER_LAYOUT,
+                                    la: D3D12_BARRIER_LAYOUT|
+             -> D3D12_TEXTURE_BARRIER {
+                // SAFETY: `object` is held alive by `p.res` for the duration of `copy_out`;
+                // the `ManuallyDrop` borrows without AddRef/Release.
+                let res = unsafe {
+                    std::mem::transmute_copy::<
+                        ID3D12Resource,
+                        std::mem::ManuallyDrop<Option<ID3D12Resource>>,
+                    >(&*object)
+                };
+                D3D12_TEXTURE_BARRIER {
+                    SyncBefore: sb,
+                    SyncAfter: sa,
+                    AccessBefore: ab,
+                    AccessAfter: aa,
+                    LayoutBefore: lb,
+                    LayoutAfter: la,
+                    pResource: res,
+                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                        IndexOrFirstMipLevel: sub,
+                        NumMipLevels: 0,
+                        FirstArraySlice: 0,
+                        NumArraySlices: 0,
+                        FirstPlane: 0,
+                        NumPlanes: 0,
+                    },
+                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                }
+            };
+            let push_pair = |sub: u32, layout: u32, eb: &mut Vec<_>, ea: &mut Vec<_>| {
+                let lb = D3D12_BARRIER_LAYOUT(layout as i32);
+                if lb == D3D12_BARRIER_LAYOUT_COPY_SOURCE || lb == D3D12_BARRIER_LAYOUT_COMMON {
+                    return;
+                }
+                let (sb, ab) = if lb == D3D12_BARRIER_LAYOUT_UNDEFINED {
+                    (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS)
+                } else {
+                    (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
+                };
+                eb.push(make_tex_barrier(
+                    sub,
+                    sb,
+                    D3D12_BARRIER_SYNC_COPY,
+                    ab,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    lb,
+                    D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+                ));
+                if lb != D3D12_BARRIER_LAYOUT_UNDEFINED {
+                    ea.push(make_tex_barrier(
+                        sub,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+                        lb,
+                    ));
+                }
+            };
+            if from.len() == 1 {
+                push_pair(ALL, from[0], &mut enh_before, &mut enh_after);
+            } else {
+                for (i, &layout) in from.iter().enumerate() {
+                    push_pair(i as u32, layout, &mut enh_before, &mut enh_after);
+                }
+            }
+            continue;
+        }
         // From the common state a texture is promoted by the copy.
         let to: Vec<u32> = from
             .iter()
@@ -1123,10 +1204,24 @@ fn copy_out(
         gpu::moves(&p.res.object(), &from, &to, &mut before);
         gpu::moves(&p.res.object(), &to, &from, &mut after);
     }
+    let list7 = (!enh_before.is_empty() || !enh_after.is_empty())
+        .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
+        .flatten();
     // SAFETY: an open list; live resources.
     unsafe {
         if !before.is_empty() {
             list.ResourceBarrier(&before);
+        }
+        if !enh_before.is_empty()
+            && let Some(l7) = &list7
+        {
+            l7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: enh_before.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pTextureBarriers: enh_before.as_ptr(),
+                },
+            }]);
         }
         for p in pieces {
             let object = p.res.object();
@@ -1147,6 +1242,17 @@ fn copy_out(
                     None,
                 );
             }
+        }
+        if !enh_after.is_empty()
+            && let Some(l7) = &list7
+        {
+            l7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: enh_after.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pTextureBarriers: enh_after.as_ptr(),
+                },
+            }]);
         }
         if !after.is_empty() {
             list.ResourceBarrier(&after);

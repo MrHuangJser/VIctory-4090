@@ -1673,6 +1673,24 @@ pub(crate) unsafe fn texture_with_heap(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<(ID3D12Resource, usize)> {
+    // SAFETY: caller upholds `desc` validity.
+    unsafe { texture_with_heap_ex(device, desc, state) }.map(|(res, heap, _)| (res, heap))
+}
+
+/// Like [`texture_with_heap`], also returning whether the placed resource was
+/// created with Enhanced Barriers initial layout (`CreatePlacedResource2` at
+/// `D3D12_BARRIER_LAYOUT_COMMON`) rather than a legacy resource state.
+///
+/// Only streamed texture pools (`TEXTURES`, `MED_TEXTURES`, `SMALL`) use this
+/// path — buffer pools (`STAGING`, `SHARED`, `LOCAL_UAV`) stay strictly Legacy.
+///
+/// # Safety
+/// `desc` is a valid description.
+pub(crate) unsafe fn texture_with_heap_ex(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<(ID3D12Resource, usize, bool)> {
     if !on() {
         return None;
     }
@@ -1789,9 +1807,46 @@ pub(crate) unsafe fn texture_with_heap(
         })?
     };
     let mut made: Option<ID3D12Resource> = None;
+    let enhanced = crate::barriers::title_enhanced();
     // SAFETY: the piece is no one else's; the heap lives while a piece of
-    // it is taken.
-    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
+    // it is taken. `CreatePlacedResource2` is used only when `title_enhanced()`
+    // confirmed `ID3D12Device10` + Enhanced Barriers support.
+    let (result, is_enhanced) = if enhanced
+        && let Ok(device10) = device.cast::<ID3D12Device10>()
+    {
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: d.Dimension,
+            Alignment: d.Alignment,
+            Width: d.Width,
+            Height: d.Height,
+            DepthOrArraySize: d.DepthOrArraySize,
+            MipLevels: d.MipLevels,
+            Format: d.Format,
+            SampleDesc: d.SampleDesc,
+            Layout: d.Layout,
+            Flags: d.Flags,
+            SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+        };
+        (
+            unsafe {
+                device10.CreatePlacedResource2(
+                    &heap,
+                    piece.start,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    None,
+                    None,
+                    &mut made,
+                )
+            },
+            true,
+        )
+    } else {
+        (
+            unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) },
+            false,
+        )
+    };
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
@@ -1817,7 +1872,7 @@ pub(crate) unsafe fn texture_with_heap(
                     )
                 });
             }
-            Some((made, heap.as_raw() as usize))
+            Some((made, heap.as_raw() as usize, is_enhanced))
         }
         _ => {
             lock(pool).give(piece, now());

@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
+pub(crate) mod barriers;
+#[cfg(windows)]
 mod barstat;
 mod ambient;
 #[cfg(windows)]

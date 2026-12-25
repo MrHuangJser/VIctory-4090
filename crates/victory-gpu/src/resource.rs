@@ -1409,6 +1409,153 @@ pub(crate) struct HostTexture {
     /// for pooled placed textures, `texture.as_raw()` for committed textures,
     /// or `0` for reserved tiled resources.
     pageable_raw: usize,
+    /// Per-subresource Enhanced Barrier layouts tracked in submission order
+    /// when `rest.is_none()` (`VICTORY_ENHANCED_TEXTURES=1`).
+    layouts: std::sync::Mutex<Layouts>,
+    /// `[mips, slices, planes]` shape of the host texture.
+    shape: [u32; 3],
+    /// `None` for Enhanced title textures created with `Create*Resource2/3`;
+    /// `Some(legacy_state)` for layer-owned legacy textures (such as depth
+    /// twins) or when `VICTORY_ENHANCED_TEXTURES=0`.
+    rest: Option<u32>,
+}
+
+/// Per-subresource Enhanced Barrier layout table (`HostTexture::layouts`):
+/// uniform `all` until a title barrier names a subresource range separately.
+#[cfg(windows)]
+pub(crate) struct Layouts {
+    all: u32,
+    each: Vec<u32>,
+}
+
+#[cfg(windows)]
+impl Layouts {
+    fn uniform(layout: u32) -> Self {
+        Self {
+            all: layout,
+            each: Vec::new(),
+        }
+    }
+
+    fn state(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+        let [mips, slices, planes] = shape;
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            self.all = layout;
+            self.each.clear();
+            return;
+        }
+        let total = (mips.saturating_mul(slices).saturating_mul(planes)) as usize;
+        if total == 0 {
+            return;
+        }
+        if self.each.is_empty() {
+            if self.all == layout {
+                return;
+            }
+            self.each = vec![self.all; total];
+        }
+        if sub[1] == 0 {
+            if let Some(slot) = self.each.get_mut(sub[0] as usize) {
+                *slot = layout;
+            }
+        } else {
+            for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
+                        let idx = (mip + slice * mips + plane * mips * slices) as usize;
+                        if let Some(slot) = self.each.get_mut(idx) {
+                            *slot = layout;
+                        }
+                    }
+                }
+            }
+        }
+        if self.each.iter().all(|&l| l == layout) {
+            self.all = layout;
+            self.each.clear();
+        }
+    }
+
+    fn snapshot(&self) -> Vec<([u32; 6], u32)> {
+        if self.each.is_empty() {
+            vec![(crate::barriers::WHOLE, self.all)]
+        } else {
+            self.each
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| ([i as u32, 0, 0, 0, 0, 0], l))
+                .collect()
+        }
+    }
+
+    /// Reconstructs a local layout table from `base` and overlays `stated`
+    /// transitions in recording order without mutating any global `HostTexture`.
+    pub(crate) fn apply_entries(
+        shape: [u32; 3],
+        base: &[([u32; 6], u32)],
+        stated: impl IntoIterator<Item = ([u32; 6], u32)>,
+    ) -> Vec<([u32; 6], u32)> {
+        let mut local = if base.len() == 1 && base[0].0 == crate::barriers::WHOLE {
+            Self::uniform(base[0].1)
+        } else {
+            let init = base.first().map_or(crate::barriers::LAYOUT_COMMON, |&(_, l)| l);
+            let mut l = Self::uniform(init);
+            for &(sub, layout) in base {
+                l.state(shape, sub, layout);
+            }
+            l
+        };
+        for (sub, layout) in stated {
+            local.state(shape, sub, layout);
+        }
+        local.snapshot()
+    }
+}
+
+/// Live Enhanced title textures indexed by raw `ID3D12Resource` COM pointer so
+/// raw-resource boundaries (`barriers::bracket_raw`, `present_planes`,
+/// `streamline`, `capture`) can look up `HostTexture::layouts` without changing
+/// callers' signatures.
+#[cfg(windows)]
+static ENHANCED_BY_RAW: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<usize, std::sync::Weak<HostTexture>>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+#[cfg(windows)]
+fn register_enhanced(arc: &std::sync::Arc<HostTexture>) {
+    if arc.is_enhanced() {
+        let key = windows::core::Interface::as_raw(&arc.texture) as usize;
+        ENHANCED_BY_RAW
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, std::sync::Arc::downgrade(arc));
+    }
+}
+
+/// Looks up a live Enhanced [`HostTexture`] by its raw `ID3D12Resource` COM
+/// pointer (`resource.as_raw() as usize`).
+#[cfg(windows)]
+pub(crate) fn host_copy_by_raw(raw: usize) -> Option<std::sync::Arc<HostTexture>> {
+    if raw == 0 || !crate::barriers::title_enhanced() {
+        return None;
+    }
+    ENHANCED_BY_RAW
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&raw)
+        .and_then(std::sync::Weak::upgrade)
+}
+
+/// Returns `(host_copy, optional_depth_twin)` for title texture `this`,
+/// creating its host copy if not yet instantiated.
+#[cfg(windows)]
+pub(crate) fn host_side(
+    this: This,
+) -> Option<(std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>)> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, true)
 }
 
 /// What a host copy was filled with last: the first level of it, a fast 48 KiB
@@ -1437,8 +1584,10 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
-    /// The state and clear value the title created the texture with.
+    /// The state, initial Enhanced layout, and clear value the title created
+    /// the texture with.
     state: u32,
+    layout: u32,
     clear: Option<[u32; 5]>,
     /// When the host copy was last asked for (`crate::host::moment`),
     /// written under `made`'s lock.
@@ -2122,11 +2271,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true).map(|(t, ..)| t) } else { None };
+            let reserved = if partly {
+                host_texture_as(&r.desc, r.host.state, r.host.layout, clear, true).map(|(t, _, _, _, enh)| (t, enh))
+            } else {
+                None
+            };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
-                .and_then(|(t, host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
+                .and_then(|((t, _), host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
             // (Both or neither: a reserved texture the card will not cut
             // into tiles is dropped here, and the old kind is made below.)
             if cut.is_some() {
@@ -2145,13 +2298,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 base = base_level(&r.desc, first);
             }
         }
-        let (texture, castable_r9g9b9e5, init_state_override, placed_heap_raw) = match texture {
-            Some(texture) => (Some(texture), false, None, None),
-            None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false) {
-                Some((t, castable, state_override, heap_raw)) => (Some(t), castable, state_override, heap_raw),
-                None => (None, false, None, None),
-            },
-        };
+        let (texture, castable_r9g9b9e5, init_state_override, placed_heap_raw, enhanced_layout) =
+            match texture {
+                Some((texture, enh_layout)) => (Some(texture), false, None, None, enh_layout),
+                None => match host_texture_as(&r.desc.levels_from(base), r.host.state, r.host.layout, clear, false) {
+                    Some((t, castable, state_override, heap_raw, enh_layout)) => {
+                        (Some(t), castable, state_override, heap_raw, enh_layout)
+                    }
+                    None => (None, false, None, None, None),
+                },
+            };
         let Some(texture) = texture else {
             if crate::pool::is_texture_reuse_only() {
                 // Transient strict-reuse miss (`P0-7`): never permanently poison
@@ -2175,9 +2331,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let state = init_state_override
             .unwrap_or_else(|| crate::host::legal_state(&texture, crate::host::texture_state(r.host.state)));
         let mut host = match (tiled, placed_heap_raw) {
-            (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
-            (None, Some(heap_raw)) => HostTexture::new_placed(texture, state, heap_raw),
-            (None, None) => HostTexture::new(texture, state),
+            (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled, enhanced_layout),
+            (None, Some(heap_raw)) => HostTexture::new_placed(texture, state, heap_raw, enhanced_layout),
+            (None, None) => HostTexture::new_with_layout(texture, state, enhanced_layout),
         };
         if crate::barstat::on() {
             let req = r.desc.flags & 0xf;
@@ -2206,7 +2362,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
-        *made = Some((std::sync::Arc::new(host), None));
+        let host = std::sync::Arc::new(host);
+        register_enhanced(&host);
+        *made = Some((host, None));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -4666,28 +4824,103 @@ impl HostTexture {
         self.pageable_raw
     }
 
+    /// True when this texture was created for native Enhanced Texture Barriers
+    /// (`rest.is_none()`).
+    #[inline]
+    pub(crate) fn is_enhanced(&self) -> bool {
+        self.rest.is_none()
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn rest(&self) -> Option<u32> {
+        self.rest
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn shape(&self) -> [u32; 3] {
+        self.shape
+    }
+
+    /// Whether this Enhanced texture's globally tracked layouts are uniformly
+    /// `D3D12_BARRIER_LAYOUT_COMMON` (required before direct `CopyQueue` /
+    /// `detile_gpu` writes).
+    pub(crate) fn is_uniform_common(&self) -> bool {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        layouts.each.is_empty() && layouts.all == crate::barriers::LAYOUT_COMMON
+    }
+
+    /// Snapshot of current per-subresource Enhanced Barrier layouts.
+    pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
+        self.layouts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
+
+    /// Updates tracked Enhanced Barrier layout for subresource range `sub`.
+    pub(crate) fn set_layout(&self, sub: [u32; 6], layout: u32) {
+        self.layouts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state(self.shape, sub, layout);
+    }
+
+    fn compute_shape(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> [u32; 3] {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        let mips = u32::from(desc.MipLevels.max(1));
+        let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(desc.DepthOrArraySize.max(1))
+        };
+        let planes = if matches!(desc.Format.0, 19..=22 | 44..=47) {
+            2
+        } else {
+            1
+        };
+        [mips, slices, planes]
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+        Self::new_with_layout(texture, state, None)
+    }
+
+    fn new_with_layout(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+        enhanced_layout: Option<u32>,
+    ) -> HostTexture {
         let pageable_raw = windows::core::Interface::as_raw(&texture) as usize;
-        Self::new_with_pageable(texture, state, pageable_raw)
+        Self::new_with_pageable(texture, state, pageable_raw, enhanced_layout)
     }
 
     fn new_placed(
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
         heap_raw: usize,
+        enhanced_layout: Option<u32>,
     ) -> HostTexture {
-        Self::new_with_pageable(texture, state, heap_raw)
+        Self::new_with_pageable(texture, state, heap_raw, enhanced_layout)
     }
 
     fn new_with_pageable(
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
         pageable_raw: usize,
+        enhanced_layout: Option<u32>,
     ) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let shape = Self::compute_shape(&desc);
+        let (init_layout, rest) = match enhanced_layout {
+            Some(l) => (l, None),
+            None => (crate::barriers::LAYOUT_COMMON, Some(state)),
+        };
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -4706,6 +4939,9 @@ impl HostTexture {
             demoted: std::sync::atomic::AtomicBool::new(false),
             evicted: std::sync::atomic::AtomicBool::new(false),
             pageable_raw,
+            layouts: std::sync::Mutex::new(Layouts::uniform(init_layout)),
+            shape,
+            rest,
         }
     }
 
@@ -4715,10 +4951,17 @@ impl HostTexture {
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
         tiled: crate::tiles::Tiled,
+        enhanced_layout: Option<u32>,
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let shape = Self::compute_shape(&desc);
+        let (init_layout, rest) = match enhanced_layout {
+            Some(l) => (l, None),
+            None => (crate::barriers::LAYOUT_COMMON, Some(state)),
+        };
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -4735,6 +4978,9 @@ impl HostTexture {
             demoted: std::sync::atomic::AtomicBool::new(false),
             evicted: std::sync::atomic::AtomicBool::new(false),
             pageable_raw: 0,
+            layouts: std::sync::Mutex::new(Layouts::uniform(init_layout)),
+            shape,
+            rest,
         }
     }
 }
@@ -4743,6 +4989,15 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        if self.is_enhanced() {
+            let key = windows::core::Interface::as_raw(&self.texture) as usize;
+            let mut reg = ENHANCED_BY_RAW
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if reg.get(&key).is_some_and(|w| w.strong_count() == 0) {
+                reg.remove(&key);
+            }
+        }
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if self.filled {
@@ -4968,16 +5223,18 @@ fn host_texture(
     state: u32,
     clear: *const c_void,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false).map(|(t, ..)| t)
+    host_texture_as(desc, state, crate::barriers::state_layout(state), clear, false).map(|(t, ..)| t)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
 /// tiles level by level (`crate::tiles`). Returns `(resource,
-/// castable_r9g9b9e5, initial_state_override, placed_heap_raw)`.
+/// castable_r9g9b9e5, initial_state_override, placed_heap_raw,
+/// enhanced_initial_layout)`.
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
     state: u32,
+    initial_layout: u32,
     clear: *const c_void,
     reserved: bool,
 ) -> Option<(
@@ -4985,6 +5242,7 @@ fn host_texture_as(
     bool,
     Option<u32>,
     Option<usize>,
+    Option<u32>,
 )> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -5041,17 +5299,22 @@ fn host_texture_as(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
+    let use_enhanced = crate::barriers::title_enhanced();
+    let depth_unordered = (desc.flags & DEPTH != 0) && (desc.flags & UNORDERED != 0);
+    let enh_init_layout = use_enhanced.then(|| crate::barriers::made_in(initial_layout, depth_unordered));
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel). A reserved texture must stay whole so `tiles` can map it.
+    // Enhanced textures cut from the streamed pool must start in `LAYOUT_COMMON`.
     if !reserved
         && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
+        && enh_init_layout.is_none_or(|l| l == crate::barriers::LAYOUT_COMMON)
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
         // SAFETY: the description has the host layout, as below.
-        && let Some((t, heap_raw)) = unsafe {
-            crate::pool::texture_with_heap(
+        && let Some((t, heap_raw, enhanced)) = unsafe {
+            crate::pool::texture_with_heap_ex(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
@@ -5061,7 +5324,8 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some((t, false, None, Some(heap_raw)));
+        let enh_layout = enhanced.then_some(crate::barriers::LAYOUT_COMMON);
+        return Some((t, false, None, Some(heap_raw), enh_layout));
     }
     // Strict no-growth reuse mode (`P0-B2`): when a caller admitted this slot
     // via a bounded pool-reuse reservation, NEVER fall through to
@@ -5110,6 +5374,10 @@ fn host_texture_as(
         } else {
             &[DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP]
         };
+        let enh_init = enh_init_layout;
+        let init_layout = enh_init
+            .map(|l| D3D12_BARRIER_LAYOUT(l as i32))
+            .unwrap_or(D3D12_BARRIER_LAYOUT_COMMON);
         let mut texture: Option<ID3D12Resource> = None;
         // SAFETY: valid `D3D12_RESOURCE_DESC1`, heap properties, castable formats, and output pointer.
         let made = unsafe {
@@ -5117,7 +5385,7 @@ fn host_texture_as(
                 &heap,
                 crate::host::fresh(0),
                 &desc1,
-                D3D12_BARRIER_LAYOUT_COMMON,
+                init_layout,
                 clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                 None::<&ID3D12ProtectedResourceSession>,
                 Some(formats),
@@ -5143,7 +5411,7 @@ fn host_texture_as(
                     crate::host::name(&t, || {
                         format!("texture {}x{} f{} flags {:#x} (castable)", d.width, d.height, d.format, d.flags)
                     });
-                    return Some((t, true, Some(0), None));
+                    return Some((t, true, Some(0), None, enh_init));
                 }
             }
             Err(e) => {
@@ -5155,20 +5423,42 @@ fn host_texture_as(
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
+    let mut created_enhanced = false;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
         d.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE.0 as u32;
-        // SAFETY: as below; a texture the title fills has no clear value.
-        unsafe {
-            host.device.CreateReservedResource(
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(
-                    crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-                ),
-                None,
-                &mut texture,
-            )
+        if let Some(init_l) = enh_init_layout
+            && let Ok(device10) = host.device.cast::<ID3D12Device10>()
+        {
+            // SAFETY: `ResourceDesc` has the exact `D3D12_RESOURCE_DESC` ABI layout
+            // verified by static assertions; `CreateReservedResource2` accepts `*const D3D12_RESOURCE_DESC`.
+            let res = unsafe {
+                device10.CreateReservedResource2(
+                    std::ptr::from_ref(&d).cast(),
+                    D3D12_BARRIER_LAYOUT(init_l as i32),
+                    None,
+                    None::<&ID3D12ProtectedResourceSession>,
+                    None,
+                    &mut texture,
+                )
+            };
+            if res.is_ok() {
+                created_enhanced = true;
+            }
+            res
+        } else {
+            // SAFETY: as below; a texture the title fills has no clear value.
+            unsafe {
+                host.device.CreateReservedResource(
+                    (&raw const d).cast(),
+                    D3D12_RESOURCE_STATES(
+                        crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
+                    ),
+                    None,
+                    &mut texture,
+                )
+            }
         }
     } else {
         // Never without zeros: unordered access (`VICTORY_NOT_ZEROED`).
@@ -5179,20 +5469,58 @@ fn host_texture_as(
         } else {
             0
         };
-        // SAFETY: the description has the host layout (checked size, same
-        // fields); the out pointer is ours.
-        unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                crate::host::fresh(level),
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(
-                    crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-                ),
-                // The same layout: format, then color or depth and stencil.
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                &mut texture,
-            )
+        if let Some(init_l) = enh_init_layout
+            && let Ok(device10) = host.device.cast::<ID3D12Device10>()
+        {
+            let desc1 = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
+                Alignment: d.alignment,
+                Width: d.width,
+                Height: d.height,
+                DepthOrArraySize: d.depth_or_array_size,
+                MipLevels: d.mip_levels,
+                Format: DXGI_FORMAT(d.format as i32),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: d.sample_count,
+                    Quality: d.sample_quality,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT(d.layout as i32),
+                Flags: D3D12_RESOURCE_FLAGS(d.flags as i32),
+                SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+            };
+            // SAFETY: valid `D3D12_RESOURCE_DESC1`, heap properties, clear value, and out pointer.
+            let res = unsafe {
+                device10.CreateCommittedResource3(
+                    &heap,
+                    crate::host::fresh(level),
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT(init_l as i32),
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    None::<&ID3D12ProtectedResourceSession>,
+                    None,
+                    &mut texture,
+                )
+            };
+            if res.is_ok() {
+                created_enhanced = true;
+            }
+            res
+        } else {
+            // SAFETY: the description has the host layout (checked size, same
+            // fields); the out pointer is ours.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    crate::host::fresh(level),
+                    (&raw const d).cast(),
+                    D3D12_RESOURCE_STATES(
+                        crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
+                    ),
+                    // The same layout: format, then color or depth and stencil.
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    &mut texture,
+                )
+            }
         }
     };
     if let Err(e) = &made {
@@ -5223,7 +5551,8 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture.map(|t| (t, false, None, None))
+    let final_enh = created_enhanced.then_some(enh_init_layout).flatten();
+    texture.map(|t| (t, false, None, None, final_enh))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -5350,12 +5679,13 @@ fn hand_out_resource(
     heap_flags: u32,
     backing: Backing,
     state: u32,
+    layout: u32,
     clear: *const c_void,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     #[cfg(not(windows))]
-    let _ = (state, clear);
+    let _ = (state, layout, clear);
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
@@ -5366,6 +5696,7 @@ fn hand_out_resource(
         host: Hosted {
             made: std::sync::Mutex::new(None),
             state,
+            layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
@@ -5513,12 +5844,17 @@ pub(crate) extern "system" fn create_committed(
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
+    #[cfg(windows)]
+    let layout = crate::barriers::state_layout(state);
+    #[cfg(not(windows))]
+    let layout = 0u32;
     hand_out_resource(
         desc,
         heap,
         heap_flags,
         Backing::Committed(memory),
         state,
+        layout,
         clear,
         iid,
         out,
@@ -5529,15 +5865,16 @@ pub(crate) extern "system" fn create_committed(
 /// (title+0x193e1b4: its back buffers, heap flag "allow display"): the
 /// committed resource creation of the enhanced-barrier interfaces,
 /// `(heap, heap flags, desc1, initial layout, clear value, protected
-/// session, castable format count, castable formats, iid, out)`. The host
-/// copy starts in the common state, as layouts are not tracked.
+/// session, castable format count, castable formats, iid, out)`.
+/// Preserves the title's `initial layout` in `Hosted::layout` for
+/// `VICTORY_ENHANCED_TEXTURES=1` while keeping `state = COMMON` for legacy fallback.
 #[allow(clippy::too_many_arguments)] // the method's own arguments
 pub(crate) extern "system" fn create_committed3(
-    this: This,
+    _: This,
     heap: *const HeapProperties,
     heap_flags: u32,
     desc: *const ResourceDesc,
-    _layout: u32,
+    layout: u32,
     clear: *const c_void,
     _protected: This,
     _castable_count: u32,
@@ -5546,7 +5883,29 @@ pub(crate) extern "system" fn create_committed3(
     out: *mut This,
 ) -> HRESULT {
     const COMMON: u32 = 0;
-    create_committed(this, heap, heap_flags, desc, COMMON, clear, iid, out)
+    // SAFETY: the title passes valid heap properties and description (null tolerated).
+    let (Some(&heap), Some(&desc)) = (unsafe { heap.as_ref() }, unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let Some(info) = footprint(&desc) else {
+        tracing::warn!(?desc, "committed3 resource with unsupported description");
+        return E_INVALIDARG;
+    };
+    let memory = match Memory::for_resource(info, heap.kind) {
+        Ok(memory) => memory,
+        Err(hr) => return hr,
+    };
+    hand_out_resource(
+        desc,
+        heap,
+        heap_flags,
+        Backing::Committed(memory),
+        COMMON,
+        layout,
+        clear,
+        iid,
+        out,
+    )
 }
 
 /// Keep the records of live registrations. Issued handles stay retired so a
@@ -5640,6 +5999,7 @@ pub(crate) extern "system" fn create_at_address(
         0,
         Backing::Address(address as *mut u8),
         COMMON,
+        layout,
         clear,
         iid,
         out,
@@ -5977,12 +6337,17 @@ pub(crate) extern "system" fn create_placed(
     }
     object::add_ref(heap);
     let backing = Backing::Placed { heap, offset };
+    #[cfg(windows)]
+    let layout = crate::barriers::state_layout(state);
+    #[cfg(not(windows))]
+    let layout = 0u32;
     hand_out_resource(
         desc,
         h.desc.properties,
         h.desc.flags,
         backing,
         state,
+        layout,
         clear,
         iid,
         out,

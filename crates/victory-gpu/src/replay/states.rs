@@ -33,6 +33,9 @@ struct One {
     subs: u32,
     /// Decays to the common state after each submission.
     decays: bool,
+    /// Created with Enhanced Barriers (`Create*Resource2/3`): tracks
+    /// `D3D12_BARRIER_LAYOUT`, never implicitly promotes or decays.
+    enhanced: bool,
     all: u32,
     each: Vec<u32>,
 }
@@ -56,7 +59,23 @@ impl States {
             One {
                 subs: subs.max(1),
                 decays,
+                enhanced: false,
                 all: state,
+                each: Vec::new(),
+            },
+        );
+    }
+
+    /// An Enhanced-Barriers texture (`Create*Resource2/3`) starts in `layout`
+    /// and never implicitly promotes or decays.
+    pub fn add_enhanced(&mut self, res: u32, subs: u32, layout: u32) {
+        self.map.insert(
+            res,
+            One {
+                subs: subs.max(1),
+                decays: false,
+                enhanced: true,
+                all: layout,
                 each: Vec::new(),
             },
         );
@@ -91,6 +110,9 @@ impl States {
         let Some(one) = self.map.get_mut(&c.res) else {
             return;
         };
+        if c.promoted && one.enhanced {
+            return;
+        }
         let new = |old: u32| match (c.promoted, old) {
             (true, COMMON) => COPY_DEST,
             (true, old) => old,
@@ -170,6 +192,27 @@ pub fn changes(cmd: &Cmd, out: &mut Vec<Change>) {
                     }
                     _ => {}
                 }
+            }
+        }
+        Cmd::EnhancedBarriers { textures, .. } => {
+            for t in textures {
+                if t.res == 0 || t.layout_before == t.layout_after {
+                    continue;
+                }
+                let sub = if t.num_mips == 0
+                    || (t.num_mips == 1 && t.num_slices == 1 && t.first_slice == 0 && t.first_plane == 0)
+                {
+                    t.index_or_first_mip
+                } else {
+                    ALL
+                };
+                out.push(Change {
+                    res: t.res,
+                    sub,
+                    after: t.layout_after as u32,
+                    promoted: false,
+                    alias: false,
+                });
             }
         }
         Cmd::CopyTexture {

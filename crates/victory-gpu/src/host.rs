@@ -122,10 +122,11 @@ pub(crate) fn compute_legal_state(state: u32) -> u32 {
 }
 
 /// Whether real host Async Compute (`D3D12_COMMAND_LIST_TYPE_COMPUTE`,
-/// `VICTORY_ASYNC_COMPUTE=1`) is enabled and backed by a live host compute queue.
+/// `VICTORY_ASYNC_COMPUTE`, default on; `=0` disables) is enabled and backed
+/// by a live host compute queue.
 #[inline]
 pub(crate) fn async_compute_enabled() -> bool {
-    crate::asked_for!("VICTORY_ASYNC_COMPUTE")
+    crate::toggled!("VICTORY_ASYNC_COMPUTE")
         && host().is_some_and(|h| h.compute_queue.is_some() && h.compute_fence.is_some())
 }
 
@@ -2280,7 +2281,7 @@ fn create() -> anyhow::Result<Host> {
             }
         };
         tracing::info!(
-            async_compute = compute_queue.is_some() && crate::asked_for!("VICTORY_ASYNC_COMPUTE"),
+            async_compute = compute_queue.is_some() && crate::toggled!("VICTORY_ASYNC_COMPUTE"),
             "host D3D12 device ready"
         );
         crate::upload::reserve_early();
@@ -2397,6 +2398,30 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
+    /// Enhanced title texture layout transitions recorded on this list as
+    /// `(copy, subresource_range, [layout_before, layout_after], written)`.
+    /// Applied to each `HostTexture`'s tracked layouts in submission order.
+    enhanced_stated: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], [u32; 2], bool)>>,
+    /// Enhanced title textures kept alive until `HostList::reset` without
+    /// entering the legacy `states` map (deduplicated via 64-bit bloom + set).
+    enhanced_keep: Mutex<list_ops::EnhancedKeep>,
+    /// Coalesced Enhanced Barriers waiting to be flushed before the next
+    /// GPU command, twin sync, or list close (`VICTORY_COALESCE_LIST_BARRIERS`).
+    pending_barriers: Mutex<crate::barriers::Batch>,
+    /// Per-`(depth, twin)` sync cache for `VICTORY_TWIN_VERSIONING`.
+    synced_twins: Mutex<list_ops::SyncedTwins>,
+    /// Set once `enhanced_stated` or `enhanced_keep` is non-empty so lists
+    /// without Enhanced textures skip locking on submission/reset.
+    has_enhanced: std::sync::atomic::AtomicBool,
+    /// Set once `pending_barriers` is non-empty so `flush_pending_barriers`
+    /// is a single relaxed atomic check when idle.
+    has_pending_barriers: std::sync::atomic::AtomicBool,
+    /// Monotonic per-list texture write epoch (bumped on reset and whenever an
+    /// Enhanced barrier transitions a texture to a write layout).
+    tex_write_epoch: AtomicU32,
+    /// Monotonic per-list TLAS build/update epoch (bumped on reset and HWRT
+    /// TLAS builds for descriptor-table invalidation).
+    tlas_epoch: AtomicU32,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
@@ -2657,13 +2682,15 @@ impl Host {
         }
     }
 
-    /// Records a standalone `COMPUTE` command list emitting `barriers`.
+    /// Records a standalone `COMPUTE` command list emitting legacy `barriers`
+    /// and/or Enhanced texture `enhanced` barriers.
     fn record_compute_barriers(
         &self,
         barriers: &[D3D12_RESOURCE_BARRIER],
+        enhanced: &[crate::barriers::Texture],
         keep: &mut Vec<Prelude>,
     ) -> Option<ID3D12CommandList> {
-        if barriers.is_empty() {
+        if barriers.is_empty() && enhanced.is_empty() {
             return None;
         }
         let (allocator, list) = self.take_compute_prelude()?;
@@ -2672,7 +2699,12 @@ impl Host {
             allocator.Reset().is_ok()
                 && list.Reset(&allocator, None).is_ok()
                 && {
-                    crate::barstat::rb(&list, barriers);
+                    if !barriers.is_empty() {
+                        crate::barstat::rb(&list, barriers);
+                    }
+                    if !enhanced.is_empty() {
+                        crate::barriers::record_textures(&list, enhanced);
+                    }
                     list.Close().is_ok()
                 }
         };
@@ -2684,13 +2716,14 @@ impl Host {
         Some(cl)
     }
 
-    /// Records a standalone `DIRECT` bridge command list transitioning textures
-    /// to `COMMON (0x0)` before `compute_queue` consumes them.
+    /// Records a standalone `DIRECT` bridge command list transitioning legacy
+    /// and/or Enhanced textures to `COMMON` before `compute_queue` consumes them.
     fn record_direct_bridge_barriers(
         &self,
         barriers: &[D3D12_RESOURCE_BARRIER],
+        enhanced: &[crate::barriers::Texture],
     ) -> Option<(ID3D12CommandList, Prelude)> {
-        if barriers.is_empty() {
+        if barriers.is_empty() && enhanced.is_empty() {
             return None;
         }
         let (allocator, list) = PRELUDES
@@ -2704,7 +2737,12 @@ impl Host {
             allocator.Reset().is_ok()
                 && list.Reset(&allocator, None).is_ok()
                 && {
-                    crate::barstat::rb(&list, barriers);
+                    if !barriers.is_empty() {
+                        crate::barstat::rb(&list, barriers);
+                    }
+                    if !enhanced.is_empty() {
+                        crate::barriers::record_textures(&list, enhanced);
+                    }
                     list.Close().is_ok()
                 }
         };
@@ -2750,6 +2788,18 @@ impl Host {
             for (&ptr, &(first, last, _)) in states.iter() {
                 let writes = (first & WRITE_STATES) != 0 || (last & WRITE_STATES) != 0;
                 dir_tex.push((ptr, writes));
+            }
+            drop(states);
+            if run.has_enhanced.load(Ordering::Relaxed) {
+                let enh = run.enhanced_stated.lock().unwrap_or_else(|e| e.into_inner());
+                for (copy, _, _, written) in enh.iter() {
+                    dir_tex.push((std::sync::Arc::as_ptr(copy) as usize, *written));
+                }
+                drop(enh);
+                let kept = run.enhanced_keep.lock().unwrap_or_else(|e| e.into_inner());
+                for copy in kept.iter() {
+                    dir_tex.push((std::sync::Arc::as_ptr(copy) as usize, false));
+                }
             }
         }
         let mut tex_waited = false;
@@ -5627,6 +5677,14 @@ impl Host {
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
                 states: Mutex::default(),
+                enhanced_stated: Mutex::default(),
+                enhanced_keep: Mutex::default(),
+                pending_barriers: Mutex::default(),
+                synced_twins: Mutex::default(),
+                has_enhanced: std::sync::atomic::AtomicBool::new(false),
+                has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
+                tex_write_epoch: AtomicU32::new(0),
+                tlas_epoch: AtomicU32::new(0),
                 twins: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
@@ -8546,6 +8604,7 @@ impl Host {
                     }
                     prelude_jobs.push((slot, 0, plan));
                 }
+                own_list.apply_enhanced_layouts();
                 lists.push(own_list.list.cast().ok());
                 #[cfg(feature = "diagnostics")]
                 if wbi_trace_on() {
@@ -8558,10 +8617,15 @@ impl Host {
                 }
             }
             let mut bridge_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+            let mut bridge_enhanced: Vec<crate::barriers::Texture> = Vec::new();
             let mut bridge_seen: Vec<usize> = Vec::new();
             let mut compute_tex_state: std::collections::HashMap<
                 usize,
                 (u32, std::sync::Arc<crate::resource::HostTexture>),
+            > = std::collections::HashMap::new();
+            let mut compute_enhanced_tex: std::collections::HashMap<
+                usize,
+                std::sync::Arc<crate::resource::HostTexture>,
             > = std::collections::HashMap::new();
             for (rel_idx, list) in guest_runs.iter().enumerate() {
                 let n = guest_start + rel_idx;
@@ -8634,12 +8698,47 @@ impl Host {
                         compute_tex_state.insert(ptr, (last, copy.clone()));
                     }
                 }
-                if let Some(cl) = self.record_compute_barriers(&pre_barriers, &mut compute_pre_keep) {
+                if list.has_enhanced.load(Ordering::Relaxed) {
+                    let enh = list.enhanced_stated.lock().unwrap_or_else(|e| e.into_inner());
+                    for (copy, _, _, written) in enh.iter() {
+                        let ptr = std::sync::Arc::as_ptr(copy) as usize;
+                        if !compute_read_tex.contains(&ptr) {
+                            compute_read_tex.push(ptr);
+                        }
+                        if *written && !compute_written_tex.contains(&ptr) {
+                            compute_written_tex.push(ptr);
+                        }
+                        if !bridge_seen.contains(&ptr) {
+                            bridge_seen.push(ptr);
+                            // Queue-common Enhanced layouts (`0/1/3/6/7/8`) are
+                            // natively shareable between DIRECT and COMPUTE; only
+                            // Direct-only layouts (`2/4/5/9/10/11/18..=23`) need
+                            // bridging on Direct before `d2c_fence`.
+                            bridge_enhanced.extend(crate::barriers::bridge_direct_only_to_common(copy));
+                        }
+                        compute_enhanced_tex.entry(ptr).or_insert_with(|| copy.clone());
+                    }
+                    drop(enh);
+                    let kept = list.enhanced_keep.lock().unwrap_or_else(|e| e.into_inner());
+                    for copy in kept.iter() {
+                        let ptr = std::sync::Arc::as_ptr(copy) as usize;
+                        if !compute_read_tex.contains(&ptr) {
+                            compute_read_tex.push(ptr);
+                        }
+                        if !bridge_seen.contains(&ptr) {
+                            bridge_seen.push(ptr);
+                            bridge_enhanced.extend(crate::barriers::bridge_direct_only_to_common(copy));
+                        }
+                    }
+                    drop(kept);
+                    list.apply_enhanced_layouts();
+                }
+                if let Some(cl) = self.record_compute_barriers(&pre_barriers, &[], &mut compute_pre_keep) {
                     compute_lists.push(Some(cl));
                 }
                 compute_lists.push(list.list.cast().ok());
             }
-            if let Some((cl, prel)) = self.record_direct_bridge_barriers(&bridge_barriers) {
+            if let Some((cl, prel)) = self.record_direct_bridge_barriers(&bridge_barriers, &bridge_enhanced) {
                 lists.push(Some(cl));
                 #[cfg(feature = "diagnostics")]
                 if wbi_trace_on() {
@@ -8650,6 +8749,7 @@ impl Host {
                 compute_bridge_prelude = Some(prel);
             }
             let mut epi_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+            let mut epi_enhanced: Vec<crate::barriers::Texture> = Vec::new();
             for (_, (end_state, copy)) in compute_tex_state {
                 if end_state != 0 {
                     epi_barriers.push(transition(
@@ -8659,7 +8759,12 @@ impl Host {
                     ));
                 }
             }
-            if let Some(cl) = self.record_compute_barriers(&epi_barriers, &mut compute_pre_keep) {
+            for copy in compute_enhanced_tex.values() {
+                // Only bridge Compute-only layouts (`24..=29`); never clobber
+                // title-specified queue-common layouts (`0/1/3/6/7/8`).
+                epi_enhanced.extend(crate::barriers::bridge_compute_only_to_common(copy));
+            }
+            if let Some(cl) = self.record_compute_barriers(&epi_barriers, &epi_enhanced, &mut compute_pre_keep) {
                 compute_lists.push(Some(cl));
             }
         } else {
@@ -8686,6 +8791,7 @@ impl Host {
                     }
                     prelude_jobs.push((slot, n, plan));
                 }
+                list.apply_enhanced_layouts();
                 lists.push(list.list.cast().ok());
                 #[cfg(feature = "diagnostics")]
                 if wbi_trace_on() {

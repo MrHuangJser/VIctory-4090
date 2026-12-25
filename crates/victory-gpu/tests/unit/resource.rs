@@ -2170,7 +2170,7 @@ fn a_texture_asked_for_without_memory_is_not_cut_from_a_block() {
     const LEVELS: u16 = 11;
     let desc = texture(1024, 1024, 98, LEVELS);
     assert!(fills(&desc));
-    let reserved = host_texture_as(&desc, 0, std::ptr::null(), true).expect("a reserved texture").0;
+    let reserved = host_texture_as(&desc, 0, 0, std::ptr::null(), true).expect("a reserved texture").0;
     assert!(
         crate::tiles::Tiled::make(&host.device, &reserved, u32::from(LEVELS)).is_some(),
         "the card cuts a reserved texture into tiles; one placed in a block has none"
@@ -2743,4 +2743,52 @@ fn format_26_scene_color_protection_and_hairtables_forget_on_drop() {
     type Release = extern "system" fn(This) -> u32;
     assert_eq!(slot::<Release>(res, 0x10)(res), 0);
     assert!(!crate::hairtables::read_at_recording(false, id));
+}
+
+#[cfg(windows)]
+#[test]
+fn r2_layouts_whole_split_partial_update_and_uniform_recollapse() {
+    let shape = [2, 2, 1]; // 4 subresources (2 mips x 2 slices)
+    let mut layouts = Layouts::uniform(crate::barriers::LAYOUT_COMMON);
+    assert_eq!(layouts.snapshot(), vec![(crate::barriers::WHOLE, crate::barriers::LAYOUT_COMMON)]);
+
+    // Partial update splits uniform layout into per-subresource entries.
+    layouts.state(shape, [0, 1, 0, 1, 0, 1], crate::barriers::LAYOUT_COPY_DEST);
+    let snap = layouts.snapshot();
+    assert_eq!(snap.len(), 4);
+    assert_eq!(snap[0], ([0, 0, 0, 0, 0, 0], crate::barriers::LAYOUT_COPY_DEST));
+    assert_eq!(snap[1], ([1, 0, 0, 0, 0, 0], crate::barriers::LAYOUT_COMMON));
+
+    // Updating the remaining subresources to the same layout re-collapses to WHOLE.
+    layouts.state(shape, [1, 1, 0, 1, 0, 1], crate::barriers::LAYOUT_COPY_DEST);
+    layouts.state(shape, [0, 2, 1, 1, 0, 1], crate::barriers::LAYOUT_COPY_DEST);
+    assert_eq!(layouts.snapshot(), vec![(crate::barriers::WHOLE, crate::barriers::LAYOUT_COPY_DEST)]);
+
+    // Whole update resets directly without allocating per-subresource storage.
+    layouts.state(shape, crate::barriers::WHOLE, crate::barriers::LAYOUT_SHADER_RESOURCE);
+    assert_eq!(
+        layouts.snapshot(),
+        vec![(crate::barriers::WHOLE, crate::barriers::LAYOUT_SHADER_RESOURCE)]
+    );
+
+    // `Layouts::apply_entries` (`layouts_of_now` core) overlays recording-order
+    // transitions onto a base snapshot without mutating `layouts`.
+    let base = layouts.snapshot();
+    let overlaid = Layouts::apply_entries(
+        shape,
+        &base,
+        [
+            ([0, 1, 0, 1, 0, 1], crate::barriers::LAYOUT_UNORDERED_ACCESS),
+            ([1, 1, 0, 1, 0, 1], crate::barriers::LAYOUT_COPY_SOURCE),
+        ],
+    );
+    assert_eq!(overlaid.len(), 4);
+    assert_eq!(overlaid[0], ([0, 0, 0, 0, 0, 0], crate::barriers::LAYOUT_UNORDERED_ACCESS));
+    assert_eq!(overlaid[1], ([1, 0, 0, 0, 0, 0], crate::barriers::LAYOUT_COPY_SOURCE));
+    assert_eq!(overlaid[2], ([2, 0, 0, 0, 0, 0], crate::barriers::LAYOUT_SHADER_RESOURCE));
+    // Original `layouts` remains untouched.
+    assert_eq!(
+        layouts.snapshot(),
+        vec![(crate::barriers::WHOLE, crate::barriers::LAYOUT_SHADER_RESOURCE)]
+    );
 }

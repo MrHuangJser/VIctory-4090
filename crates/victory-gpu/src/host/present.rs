@@ -1303,6 +1303,13 @@ impl Host {
                 format!("present_copy frame={frame} planes={}", planes.is_some())
             });
             let list = &copy.list;
+            let tex_enh = crate::resource::host_copy_by_raw(texture.as_raw() as usize)
+                .filter(|c| c.is_enhanced());
+            let over_enh = planes
+                .and_then(|(_, over)| over)
+                .and_then(|(over, _, _)| crate::resource::host_copy_by_raw(over.as_raw() as usize))
+                .filter(|c| c.is_enhanced());
+            let copy_list7 = copy.enhanced_list7();
             let cm_compose = crate::cardmeter::NamedSpanGuard::begin(list, "present_copy_compose");
             let composed = if let Some((base_fmt, over)) = planes {
                 if let Some((over, ..)) = over {
@@ -1310,16 +1317,38 @@ impl Host {
                 }
                 if let Some(composer) = p.composer.as_mut() {
                     let mut pre = Vec::with_capacity(3);
-                    if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    if tex_enh.is_none() && state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
-                    if let Some((over, over_state, _)) = over
+                    if over_enh.is_none()
+                        && let Some((over, over_state, _)) = over
                         && over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
                     {
                         pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                     crate::barstat::rb(list, &pre);
+                    let mut enh_pre = Vec::new();
+                    let mut enh_post = Vec::new();
+                    if let Some(t) = tex_enh.as_ref() {
+                        crate::barriers::append_bracket(
+                            t,
+                            crate::barriers::ACCESS_SHADER_RESOURCE,
+                            &mut enh_pre,
+                            &mut enh_post,
+                        );
+                    }
+                    if let Some(o) = over_enh.as_ref() {
+                        crate::barriers::append_bracket(
+                            o,
+                            crate::barriers::ACCESS_SHADER_RESOURCE,
+                            &mut enh_pre,
+                            &mut enh_post,
+                        );
+                    }
+                    if let Some(l7) = copy_list7 {
+                        crate::barriers::record_textures7(l7, &enh_pre);
+                    }
                     let compose_slot = slot.map_or(0, |i| i + 1);
                     if let Err(err) = composer.record(
                         self,
@@ -1359,10 +1388,11 @@ impl Host {
                         );
                     }
                     let mut post = Vec::with_capacity(3);
-                    if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    if tex_enh.is_none() && state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                     }
-                    if let Some((over, over_state, _)) = over
+                    if over_enh.is_none()
+                        && let Some((over, over_state, _)) = over
                         && over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
                     {
                         post.push(transition(over, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, over_state));
@@ -1373,17 +1403,27 @@ impl Host {
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     ));
                     crate::barstat::rb(list, &post);
+                    if let Some(l7) = copy_list7 {
+                        crate::barriers::record_textures7(l7, &enh_post);
+                    }
                     true
                 } else {
                     false
                 }
             } else if let (Some(view), Some(composer)) = (single, p.single.as_mut()) {
                 let mut pre = Vec::with_capacity(2);
-                if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                if tex_enh.is_none() && state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                     pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                 }
                 pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                 list.ResourceBarrier(&pre);
+                let (enh_pre, enh_post) = tex_enh.as_ref().map_or_else(
+                    || (Vec::new(), Vec::new()),
+                    |t| crate::barriers::bracket(t, crate::barriers::ACCESS_SHADER_RESOURCE),
+                );
+                if let Some(l7) = copy_list7 {
+                    crate::barriers::record_textures7(l7, &enh_pre);
+                }
                 if let Err(err) = composer.record(
                     self,
                     slot.map_or(0, |i| i + 1),
@@ -1402,18 +1442,22 @@ impl Host {
                     return None;
                 }
                 let mut post = Vec::with_capacity(2);
-                if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                if tex_enh.is_none() && state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                     post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                 }
                 post.push(transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST));
                 list.ResourceBarrier(&post);
+                if let Some(l7) = copy_list7 {
+                    crate::barriers::record_textures7(l7, &enh_post);
+                }
                 true
             } else {
                 false
             };
+            let mut enh_copy_post = Vec::new();
             if !composed {
                 let mut pre = Vec::with_capacity(2);
-                if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                if tex_enh.is_none() && state != D3D12_RESOURCE_STATE_COPY_SOURCE {
                     pre.push(transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
                 }
                 pre.push(transition(
@@ -1422,6 +1466,13 @@ impl Host {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ));
                 crate::barstat::rb(list, &pre);
+                if let Some(t) = tex_enh.as_ref() {
+                    let (enh_pre, post_vec) = crate::barriers::bracket(t, crate::barriers::ACCESS_COPY_SOURCE);
+                    if let Some(l7) = copy_list7 {
+                        crate::barriers::record_textures7(l7, &enh_pre);
+                    }
+                    enh_copy_post = post_vec;
+                }
                 list.CopyResource(&back, texture);
             }
             cm_compose.finish();
@@ -1520,7 +1571,7 @@ impl Host {
                 )]);
             } else {
                 let mut post = Vec::with_capacity(2);
-                if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                if tex_enh.is_none() && state != D3D12_RESOURCE_STATE_COPY_SOURCE {
                     post.push(transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state));
                 }
                 post.push(transition(
@@ -1529,7 +1580,36 @@ impl Host {
                     D3D12_RESOURCE_STATE_PRESENT,
                 ));
                 crate::barstat::rb(list, &post);
+                if let Some(l7) = copy_list7 {
+                    crate::barriers::record_textures7(l7, &enh_copy_post);
+                }
             }
+            // Bridge Enhanced title planes into `LAYOUT_COMMON` only when an
+            // external Legacy SDK (`FSR 3` or dual-plane `DLSS-G`) will read
+            // them, restoring original layouts via `from_common` after `FSR 3`
+            // so the title's cross-frame tracked layouts are never mutated.
+            let dlss_fg_dual = crate::streamline::dlss_fg_active() && composed && overlay.is_some();
+            let need_sdk_common = crate::streamline::fsr_fg_active() || dlss_fg_dual;
+            let saved_tex = if need_sdk_common
+                && let (Some(l7), Some(t)) = (copy_list7, tex_enh.as_ref())
+            {
+                crate::barriers::to_common(l7, t, false)
+            } else {
+                None
+            };
+            let saved_over = if need_sdk_common
+                && composed
+                && overlay.is_some()
+                && let (Some(l7), Some(o)) = (copy_list7, over_enh.as_ref())
+            {
+                crate::barriers::to_common(l7, o, false)
+            } else {
+                None
+            };
+            let sdk_base_state = if tex_enh.is_some() { 0 } else { state_u32 };
+            let sdk_overlay = overlay
+                .filter(|_| composed)
+                .map(|(o, s)| (o, if over_enh.is_some() { 0 } else { s }));
             // Sampled-slot bitmask readback + GPU clear (once every SWEEP_EVERY frames).
             let sampled_copied = crate::sampled::on_present(self, list, frame);
             // FSR 3 frame generation: this frame's prepare dispatch, last in
@@ -1542,10 +1622,18 @@ impl Host {
                 list,
                 [width, height],
                 format,
-                (texture, state_u32),
+                (texture, sdk_base_state),
                 composed && overlay.is_some(),
                 video,
             );
+            if !dlss_fg_dual && let Some(l7) = copy_list7 {
+                if let (Some(t), Some(saved)) = (tex_enh.as_ref(), saved_tex) {
+                    crate::barriers::from_common(l7, t, saved, false);
+                }
+                if let (Some(o), Some(saved)) = (over_enh.as_ref(), saved_over) {
+                    crate::barriers::from_common(l7, o, saved, false);
+                }
+            }
             #[cfg(feature = "diagnostics")]
             copy.wbi_end(wbi_tok);
             copy.close();
@@ -1597,8 +1685,8 @@ impl Host {
             let presenting = crate::streamline::present_begins_with(
                 frame,
                 crate::streamline::Planes {
-                    base: (texture, state_u32),
-                    overlay: overlay.filter(|_| composed),
+                    base: (texture, sdk_base_state),
+                    overlay: sdk_overlay,
                     size: [width, height],
                 },
                 video,

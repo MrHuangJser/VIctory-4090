@@ -497,29 +497,29 @@ fn dump_one(
     d: &D3D12_RESOURCE_DESC,
 ) {
     let Ok(list) = host.new_list() else { return };
-    let state = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
-    let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    // SAFETY: an open list of ours and a live texture.
-    let read = unsafe {
-        if state != copy {
-            crate::barstat::rb(&list.list, &[crate::host::transition(texture, state, copy)]);
-        }
-        let read = read_back(&host.device, &list.list, texture);
-        // The stencil plane of a depth-stencil target, which the title's
-        // lighting reads (material class in the low bits; 0x08 "inside a
-        // room", which the lamps of a room are multiplied by): the plane
-        // after the depth plane of a one-level, one-slice texture.
-        let stencil = (matches!(d.Format.0, 19..=22 | 44..=47)
-            && d.MipLevels == 1
-            && d.DepthOrArraySize == 1)
-            .then(|| read_back_of(&host.device, &list.list, texture, 1))
-            .flatten();
-        if state != copy {
-            crate::barstat::rb(&list.list, &[crate::host::transition(texture, copy, state)]);
-        }
-        (read, stencil)
-    };
-    let (read, stencil) = read;
+    let mut read = None;
+    let mut stencil = None;
+    crate::barriers::bracket_raw(
+        &list.list,
+        list.enhanced_list7(),
+        texture,
+        state,
+        crate::barriers::ACCESS_COPY_SOURCE,
+        crate::barriers::LAYOUT_COPY_SOURCE,
+        false,
+        || {
+            read = read_back(&host.device, &list.list, texture);
+            // The stencil plane of a depth-stencil target, which the title's
+            // lighting reads (material class in the low bits; 0x08 "inside a
+            // room", which the lamps of a room are multiplied by): the plane
+            // after the depth plane of a one-level, one-slice texture.
+            stencil = (matches!(d.Format.0, 19..=22 | 44..=47)
+                && d.MipLevels == 1
+                && d.DepthOrArraySize == 1)
+                .then(|| read_back_of(&host.device, &list.list, texture, 1))
+                .flatten();
+        },
+    );
     list.close();
     host.execute(&[&list]);
     if let Some((buffer, footprint)) = stencil {

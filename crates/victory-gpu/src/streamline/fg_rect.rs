@@ -19,6 +19,7 @@
 //! The rectangle is part of the configuration of every present: no context
 //! is made again when it changes.
 
+use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -410,34 +411,33 @@ impl Bars {
         }
         self.frame += 1;
         let slot = &mut self.slots[index];
-        let barriers = |a: &ID3D12Resource, s: u32, before: bool| {
-            let (from, to) = (D3D12_RESOURCE_STATES(s as i32), D3D12_RESOURCE_STATE_COPY_SOURCE);
-            let (from, to) = if before { (from, to) } else { (to, from) };
-            (from != to).then(|| crate::host::transition(a, from, to))
-        };
-        let pre: Vec<_> = [barriers(depth.0, depth.1, true), barriers(motion.0, motion.1, true)].into_iter().flatten().collect();
-        let post: Vec<_> = [barriers(depth.0, depth.1, false), barriers(motion.0, motion.1, false)].into_iter().flatten().collect();
-        // SAFETY: an open list, live resources borrowed for the copies.
-        unsafe {
-            if !pre.is_empty() {
-                list.ResourceBarrier(&pre);
-            }
-            for (texture, foot) in [(depth.0, dfoot), (motion.0, mfoot)] {
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&slot.buffer),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: foot },
-                };
-                let from = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(texture),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            }
-            if !post.is_empty() {
-                list.ResourceBarrier(&post);
-            }
+        let list7: Option<ID3D12GraphicsCommandList7> = list.cast().ok();
+        for (texture, state_u32, foot) in [(depth.0, depth.1, dfoot), (motion.0, motion.1, mfoot)] {
+            crate::barriers::bracket_raw(
+                list,
+                list7.as_ref(),
+                texture,
+                state_u32,
+                crate::barriers::ACCESS_COPY_SOURCE,
+                crate::barriers::LAYOUT_COPY_SOURCE,
+                false,
+                || {
+                    // SAFETY: an open list, live resources borrowed for the copy.
+                    unsafe {
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&slot.buffer),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: foot },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(texture),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        };
+                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    }
+                },
+            );
         }
         let entry = |desc: &D3D12_RESOURCE_DESC, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, texel, bpp| {
             (desc.Width as u32, desc.Height, f.Offset, f.Footprint.RowPitch, texel, bpp)
@@ -465,7 +465,6 @@ impl Bars {
             (if up { v.div_ceil(u64::from(display)) } else { v / u64::from(display) }) as u32
         };
         let tr = |h: u32| (scale(h, top, true), scale(h, bottom, false));
-        let state = |s: u32| D3D12_RESOURCE_STATES(s as i32);
         // Motion vectors.
         if let Some((_, bpp)) = motion_texel(md.Format) {
             let (t, b) = tr(md.Height);
@@ -497,27 +496,28 @@ impl Bars {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
-                let wanted = D3D12_RESOURCE_STATE_COPY_DEST;
-                let mut pre = Vec::new();
-                if state(motion.1) != wanted {
-                    pre.push(crate::host::transition(motion.0, state(motion.1), wanted));
-                }
-                // SAFETY: an open list; locations of live resources.
-                unsafe {
-                    if !pre.is_empty() {
-                        list.ResourceBarrier(&pre);
-                    }
-                    for (y, n) in [(0, t), (b, h - b.min(h))] {
-                        if n > 0 {
-                            let from = src(n);
-                            let area = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: n, back: 1 };
-                            list.CopyTextureRegion(&dst, 0, y, 0, &from, Some(&area));
+                let list7: Option<ID3D12GraphicsCommandList7> = list.cast().ok();
+                crate::barriers::bracket_raw(
+                    list,
+                    list7.as_ref(),
+                    motion.0,
+                    motion.1,
+                    crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::LAYOUT_COPY_DEST,
+                    false,
+                    || {
+                        // SAFETY: an open list; locations of live resources.
+                        unsafe {
+                            for (y, n) in [(0, t), (b, h - b.min(h))] {
+                                if n > 0 {
+                                    let from = src(n);
+                                    let area = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: n, back: 1 };
+                                    list.CopyTextureRegion(&dst, 0, y, 0, &from, Some(&area));
+                                }
+                            }
                         }
-                    }
-                    if !pre.is_empty() {
-                        list.ResourceBarrier(&[crate::host::transition(motion.0, wanted, state(motion.1))]);
-                    }
-                }
+                    },
+                );
             }
         }
         // Depth (a depth view of it, when it can be one).
@@ -544,19 +544,30 @@ impl Bars {
                     Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 } },
                 };
                 let handle = host.dsv(depth.0, Some(&desc));
-                let wanted = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-                // SAFETY: an open list; a live depth texture and a view just made.
-                unsafe {
-                    if state(depth.1) != wanted {
-                        list.ResourceBarrier(&[crate::host::transition(depth.0, state(depth.1), wanted)]);
-                    }
-                    if !rects.is_empty() {
-                        list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, if inverted { 0.0 } else { 1.0 }, 0, Some(&rects));
-                    }
-                    if state(depth.1) != wanted {
-                        list.ResourceBarrier(&[crate::host::transition(depth.0, wanted, state(depth.1))]);
-                    }
-                }
+                let list7: Option<ID3D12GraphicsCommandList7> = list.cast().ok();
+                crate::barriers::bracket_raw(
+                    list,
+                    list7.as_ref(),
+                    depth.0,
+                    depth.1,
+                    crate::barriers::ACCESS_DEPTH_STENCIL_WRITE,
+                    crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE,
+                    false,
+                    || {
+                        // SAFETY: an open list; a live depth texture and a view just made.
+                        unsafe {
+                            if !rects.is_empty() {
+                                list.ClearDepthStencilView(
+                                    handle,
+                                    D3D12_CLEAR_FLAG_DEPTH,
+                                    if inverted { 0.0 } else { 1.0 },
+                                    0,
+                                    Some(&rects),
+                                );
+                            }
+                        }
+                    },
+                );
             }
             _ => once!(warn, format = dd.Format.0, "FSR 3 frame generation: the depth rows outside the rectangle are not cleared (no depth view possible)"),
         }

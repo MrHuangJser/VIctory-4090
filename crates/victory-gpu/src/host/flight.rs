@@ -519,6 +519,9 @@ pub(super) fn record_prelude_pooled(plan: &PreludePlan, wbi_list: u32) -> Option
             if !plan.to_copy.is_empty() {
                 crate::barstat::rb(&list, &plan.to_copy);
             }
+            if !plan.enhanced_to_copy.is_empty() {
+                crate::barriers::record_textures(&list, &plan.enhanced_to_copy);
+            }
             for (depth, twin, colour) in &plan.syncs {
                 record_twin_copy(&list, &depth.texture, twin, *colour);
             }
@@ -527,6 +530,9 @@ pub(super) fn record_prelude_pooled(plan: &PreludePlan, wbi_list: u32) -> Option
             }
             if !plan.barriers.is_empty() {
                 crate::barstat::rb(&list, &plan.barriers);
+            }
+            if !plan.enhanced_barriers.is_empty() {
+                crate::barriers::record_textures(&list, &plan.enhanced_barriers);
             }
             #[cfg(feature = "diagnostics")]
             wbi::end_standalone(&list, wbi_tok, "prelude");
@@ -1014,6 +1020,14 @@ pub(crate) fn async_present_enabled_for(
         sampled_marks_on: victory_shader::emit::sampled_marks_on(),
         screenshot_pending: crate::screenshot::pending(),
     };
+    if gate.dlss_fg && gate.async_present_fg_on && gate.async_compute_on {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "VICTORY_ASYNC_PRESENT_FG=1 disabled while VICTORY_ASYNC_COMPUTE is active (safety gate)"
+            );
+        }
+    }
     if !async_present_policy(gate) {
         return false;
     }

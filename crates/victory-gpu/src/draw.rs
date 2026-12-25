@@ -138,6 +138,113 @@ impl<T: PartialEq, const N: usize> StackFew<T, N> {
     }
 }
 
+/// Whether multi-stage graphics pipelines run one pipeline-level unified
+/// descriptor-table collection pass (`HostPipeline::unified_tables`) instead
+/// of repeating `tables_with_written` per stage (`VICTORY_BIND_UNIFIED`, on
+/// by default; `=0` reverts to per-stage table collection).
+#[inline]
+pub(crate) fn bind_unified() -> bool {
+    crate::toggled!("VICTORY_BIND_UNIFIED")
+}
+
+/// Per-stage inputs for [`UnifiedTables::from_stages`].
+pub(crate) struct StageTableInput<'a> {
+    pub(crate) used: &'a [UsedResource],
+    pub(crate) indexed: &'a [RootIndexedView],
+    pub(crate) written_uavs: &'a victory_shader::WrittenUavs,
+    pub(crate) stores: bool,
+    pub(crate) image_stores: bool,
+    pub(crate) needs_table_strides: bool,
+}
+
+/// Pipeline-level descriptor-table plan merging all stages of a multi-stage
+/// graphics pipeline (`VICTORY_BIND_UNIFIED`) so shared descriptor tables are
+/// resolved, hashed, and mirrored once per draw instead of once per stage.
+pub(crate) struct UnifiedTables {
+    pub(crate) plan: TablePlan,
+    pub(crate) written_uavs: victory_shader::WrittenUavs,
+    pub(crate) stores: bool,
+    pub(crate) image_stores: bool,
+    pub(crate) needs_table_strides: bool,
+}
+
+impl UnifiedTables {
+    /// Merges table declarations, indexed views, and per-stage UAV write masks
+    /// across `stages` (`None` for single-stage pipelines).
+    pub(crate) fn from_stages(stages: &[StageTableInput<'_>]) -> Option<Self> {
+        if stages.len() <= 1 {
+            return None;
+        }
+        let mut merged_used: Vec<UsedResource> = Vec::new();
+        let mut merged_indexed: Vec<RootIndexedView> = Vec::new();
+        let mut seen_table: std::collections::HashMap<(u8, u32, ResourceType), usize> =
+            Default::default();
+        let mut written = victory_shader::WrittenUavs::none();
+        let mut stores = false;
+        let mut image_stores = false;
+        let mut needs_table_strides = false;
+
+        for stage in stages {
+            stores |= stage.stores;
+            image_stores |= stage.image_stores;
+            needs_table_strides |= stage.needs_table_strides;
+            if stage.stores && stage.written_uavs.all_buffer_uavs {
+                written.all_buffer_uavs = true;
+            }
+            if stage.image_stores && stage.written_uavs.all_image_uavs {
+                written.all_image_uavs = true;
+            }
+            if stage.stores {
+                written
+                    .root_buffer_uav_slots
+                    .extend_from_slice(&stage.written_uavs.root_buffer_uav_slots);
+            }
+            for (orig_idx, &u) in stage.used.iter().enumerate() {
+                if u.root != RootType::Table {
+                    continue;
+                }
+                let key = (u.slot, u.table_offset_dwords, u.kind);
+                let merged_idx = *seen_table.entry(key).or_insert_with(|| {
+                    let idx = merged_used.len();
+                    merged_used.push(u);
+                    idx
+                });
+                if stage.stores
+                    && !written.all_buffer_uavs
+                    && stage.written_uavs.writes_used_buffer(orig_idx)
+                {
+                    written.buffer_uavs.push(merged_idx);
+                }
+                if stage.image_stores
+                    && !written.all_image_uavs
+                    && stage.written_uavs.writes_used_image(orig_idx)
+                {
+                    written.image_uavs.push(merged_idx);
+                }
+            }
+            for &iv in stage.indexed {
+                if !merged_indexed.contains(&iv) {
+                    merged_indexed.push(iv);
+                }
+            }
+        }
+        written.buffer_uavs.sort_unstable();
+        written.buffer_uavs.dedup();
+        written.image_uavs.sort_unstable();
+        written.image_uavs.dedup();
+        written.root_buffer_uav_slots.sort_unstable();
+        written.root_buffer_uav_slots.dedup();
+
+        Some(Self {
+            plan: TablePlan::new(&merged_used, &merged_indexed),
+            written_uavs: written,
+            stores,
+            image_stores,
+            needs_table_strides,
+        })
+    }
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -1484,7 +1591,14 @@ pub(crate) struct State {
     /// invalidation on root-signature or heap changes costs one integer write.
     host_root_va: RootCache,
     host_root_va_mask: [u64; 2],
-    host_root_va_epoch: [u64; 2],
+    /// Last observed 4-tuple recording epoch
+    /// `(reset_gen, write_epoch, tex_write_epoch, tlas_epoch)` per side
+    /// (`[graphics, compute]`) for selective root descriptor invalidation.
+    host_root_epochs: [(u64, u64, u32, u32); 2],
+    /// Per-side bitmask of root descriptor parameters dirtied by epoch changes
+    /// (`write_epoch`/`tex_write_epoch` -> `static_data_params`;
+    /// `tlas_epoch` -> `rtas_params`) that must re-bind on next set.
+    host_root_dirty: [u64; 2],
     host_root_table: RootCache,
     host_root_table_mask: [u64; 2],
     host_root_consts: RootConstCache,
@@ -3572,6 +3686,7 @@ impl State {
         let i = usize::from(compute);
         self.host_roots[i] = 0;
         self.host_root_va_mask[i] = 0;
+        self.host_root_dirty[i] = 0;
         self.host_root_table_mask[i] = 0;
         self.host_root_consts.0[i][0].len = 0;
         self.host_root_consts.0[i][1].len = 0;
@@ -3581,6 +3696,7 @@ impl State {
     fn clear_all_host_roots(&mut self) {
         self.host_roots = [0; 2];
         self.host_root_va_mask = [0; 2];
+        self.host_root_dirty = [0; 2];
         self.host_root_table_mask = [0; 2];
         for side in &mut self.host_root_consts.0 {
             side[0].len = 0;
@@ -3594,11 +3710,15 @@ impl State {
         let p = param as usize;
         if p < 64 {
             let bit = 1u64 << p;
-            if self.host_root_va_mask[side] & bit != 0 && self.host_root_va.0[side][p] == gpu {
+            if self.host_root_va_mask[side] & bit != 0
+                && self.host_root_dirty[side] & bit == 0
+                && self.host_root_va.0[side][p] == gpu
+            {
                 return;
             }
             self.host_root_va.0[side][p] = gpu;
             self.host_root_va_mask[side] |= bit;
+            self.host_root_dirty[side] &= !bit;
         }
         // SAFETY: an open list; `gpu` is a live buffer GPU virtual address.
         unsafe {
@@ -3616,11 +3736,15 @@ impl State {
         let p = param as usize;
         if p < 64 {
             let bit = 1u64 << p;
-            if self.host_root_va_mask[side] & bit != 0 && self.host_root_va.0[side][p] == gpu {
+            if self.host_root_va_mask[side] & bit != 0
+                && self.host_root_dirty[side] & bit == 0
+                && self.host_root_va.0[side][p] == gpu
+            {
                 return;
             }
             self.host_root_va.0[side][p] = gpu;
             self.host_root_va_mask[side] |= bit;
+            self.host_root_dirty[side] &= !bit;
         }
         // SAFETY: an open list; `gpu` is a live buffer GPU virtual address.
         unsafe {
@@ -3638,11 +3762,15 @@ impl State {
         let p = param as usize;
         if p < 64 {
             let bit = 1u64 << p;
-            if self.host_root_va_mask[side] & bit != 0 && self.host_root_va.0[side][p] == gpu {
+            if self.host_root_va_mask[side] & bit != 0
+                && self.host_root_dirty[side] & bit == 0
+                && self.host_root_va.0[side][p] == gpu
+            {
                 return;
             }
             self.host_root_va.0[side][p] = gpu;
             self.host_root_va_mask[side] |= bit;
+            self.host_root_dirty[side] &= !bit;
         }
         // SAFETY: an open list; `gpu` is a live buffer GPU virtual address.
         unsafe {
@@ -4522,20 +4650,34 @@ impl State {
             let side = usize::from(compute);
             self.host_roots[side] = root;
             self.host_root_va_mask[side] = 0;
-            self.host_root_va_epoch[side] = list.write_epoch();
+            self.host_root_dirty[side] = 0;
+            self.host_root_epochs[side] = (
+                list.reset_gen(),
+                list.write_epoch(),
+                list.tex_write_epoch(),
+                list.tlas_epoch(),
+            );
             self.host_root_table_mask[side] = 0;
             self.host_root_consts.0[side][0].len = 0;
             self.host_root_consts.0[side][1].len = 0;
         } else {
             let side = usize::from(compute);
-            let wepoch = list.write_epoch();
-            if self.host_root_va_epoch[side] != wepoch {
-                // A barrier or copy advanced `write_epoch`: clear cached root
-                // descriptor VAs so `DATA_STATIC_WHILE_SET_AT_EXECUTE` root
-                // CBVs and TLAS SRVs re-bind for a fresh execution window.
-                self.host_root_va_mask[side] = 0;
-                self.host_root_va_epoch[side] = wepoch;
-            }
+            let cur = (
+                list.reset_gen(),
+                list.write_epoch(),
+                list.tex_write_epoch(),
+                list.tlas_epoch(),
+            );
+            reconcile_root_epochs(
+                &mut self.host_root_epochs[side],
+                cur,
+                p.static_data_params,
+                p.rtas_params,
+                &mut self.host_root_va_mask[side],
+                &mut self.host_root_table_mask[side],
+                &mut self.host_root_dirty[side],
+                &mut self.host_root_consts.0[side],
+            );
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -4582,19 +4724,15 @@ impl State {
             *t = std::time::Instant::now();
         }
         let mut bind_batch_ctx: Option<crate::descriptor::host::TableBatchContext> = None;
-        for stage in &p.stages {
-            let t = stage.translated();
-            STORES.set(t.stores);
-            IMAGE_STORES.set(t.image_stores);
-            if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
-                crate::picked::runs_in(list);
-            }
+        let unified_made = if !compute && bind_unified() && let Some(unified) = &p.unified_tables {
+            STORES.set(unified.stores);
+            IMAGE_STORES.set(unified.image_stores);
             let made = self.tables_with_written(
                 list,
-                &t.tables,
-                &t.written_uavs,
-                compute,
-                stage.needs_table_strides,
+                &unified.plan,
+                &unified.written_uavs,
+                false,
+                unified.needs_table_strides,
                 &mut bind_batch_ctx,
             );
             STORES.set(true);
@@ -4610,6 +4748,45 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
             }
+            Some(made)
+        } else {
+            None
+        };
+        for stage in &p.stages {
+            let t = stage.translated();
+            if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
+                crate::picked::runs_in(list);
+            }
+            let stage_made;
+            let made: &[(u8, u32)] = match &unified_made {
+                Some(shared) => shared,
+                None => {
+                    STORES.set(t.stores);
+                    IMAGE_STORES.set(t.image_stores);
+                    stage_made = self.tables_with_written(
+                        list,
+                        &t.tables,
+                        &t.written_uavs,
+                        compute,
+                        stage.needs_table_strides,
+                        &mut bind_batch_ctx,
+                    );
+                    STORES.set(true);
+                    IMAGE_STORES.set(true);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::stage("bind.tables", &mut mark);
+                    if let Some(t) = prof_t.as_mut() {
+                        DRAW_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        *t = std::time::Instant::now();
+                    }
+                    if stage_made.iter().any(|m| m.1 == u32::MAX) {
+                        TABLE_SLOT_DROPS.fetch_add(1, Ordering::Relaxed);
+                        once!("a draw whose descriptor table found no free slots is dropped");
+                        return false;
+                    }
+                    &stage_made
+                }
+            };
             if stage.shader.ambient.is_some() {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
@@ -6071,6 +6248,43 @@ impl State {
     }
 }
 
+
+/// Reconciles the 4-tuple recording epoch
+/// `(reset_gen, write_epoch, tex_write_epoch, tlas_epoch)` for one binding side
+/// (`graphics` or `compute`):
+/// - `reset_gen` change: new recording -> clears all cached root descriptors,
+///   tables, dirty bits, and root constants.
+/// - `write_epoch` or `tex_write_epoch` change: selectively marks only
+///   `static_data_params` dirty (`DATA_STATIC_WHILE_SET_AT_EXECUTE` CBV/SRV).
+/// - `tlas_epoch` change: selectively marks only `rtas_params` dirty (TLAS SRVs).
+///   `DATA_VOLATILE` root descriptors stay cached without redundant re-binds.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_root_epochs(
+    prev: &mut (u64, u64, u32, u32),
+    cur: (u64, u64, u32, u32),
+    static_data_params: u64,
+    rtas_params: u64,
+    va_mask: &mut u64,
+    table_mask: &mut u64,
+    dirty: &mut u64,
+    consts: &mut [RootConstSlot; 2],
+) {
+    if prev.0 != cur.0 {
+        *va_mask = 0;
+        *table_mask = 0;
+        *dirty = 0;
+        consts[0].len = 0;
+        consts[1].len = 0;
+    } else {
+        if prev.1 != cur.1 || prev.2 != cur.2 {
+            *dirty |= static_data_params;
+        }
+        if prev.3 != cur.3 {
+            *dirty |= rtas_params;
+        }
+    }
+    *prev = cur;
+}
 
 impl State {
     fn finish_depth_writes(&mut self, list: &HostList) {

@@ -373,25 +373,34 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     let first = list.first_use(placed as usize);
     crate::list::flush_state_barriers(list);
+    let from_enh = crate::resource::host_copy(source).filter(|c| c.is_enhanced());
+    let to_enh = crate::resource::host_copy(placed).filter(|c| c.is_enhanced());
+    let any_enh = from_enh.is_some() || to_enh.is_some();
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
-    let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
-        let state = crate::host::legal_state(texture, COPY_SOURCE);
-        let barrier = crate::host::transition(
-            texture,
-            D3D12_RESOURCE_STATES(before as i32),
-            D3D12_RESOURCE_STATES(state as i32),
-        );
-        // SAFETY: an open list and a live texture.
-        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
-        before
-    });
-    if !first && before.is_none() {
+    let before = if from_enh.is_none() {
+        list.transition(source, COPY_SOURCE).map(|(texture, before)| {
+            let state = crate::host::legal_state(texture, COPY_SOURCE);
+            let barrier = crate::host::transition(
+                texture,
+                D3D12_RESOURCE_STATES(before as i32),
+                D3D12_RESOURCE_STATES(state as i32),
+            );
+            // SAFETY: an open list and a live texture.
+            unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+            before
+        })
+    } else {
+        None
+    };
+    if !any_enh && !first && before.is_none() {
         return true;
     }
     card_writes(list, placed, to, None);
-    crate::list::ensure_state(list, placed, COPY_DEST);
+    if to_enh.is_none() {
+        crate::list::ensure_state(list, placed, COPY_DEST);
+    }
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -416,20 +425,49 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
-    // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
-    unsafe {
-        crate::barstat::rb(&list.list, &[crate::host::transition(buffer, common, written)]);
-        for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+    let do_src_to_buf = || {
+        // SAFETY: an open list and live resources; the buffer is as big as
+        // the footprints and rests in the common state between copies.
+        unsafe {
+            crate::barstat::rb(&list.list, &[crate::host::transition(buffer, common, written)]);
+            for (index, (of_written, _)) in through.parts.iter().enumerate() {
+                list.list
+                    .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+            }
+            crate::barstat::rb(&list.list, &[crate::host::transition(buffer, written, read)]);
         }
-        crate::barstat::rb(&list.list, &[crate::host::transition(buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+    };
+    if let Some(src_copy) = from_enh.as_ref() {
+        crate::barriers::around_in_list(
+            list,
+            src_copy,
+            crate::barriers::ACCESS_COPY_SOURCE,
+            crate::barriers::LAYOUT_COPY_SOURCE,
+            do_src_to_buf,
+        );
+    } else {
+        do_src_to_buf();
+    }
+    let do_buf_to_dst = || {
+        // SAFETY: an open list and live resources.
+        unsafe {
+            for (index, (_, of_read)) in through.parts.iter().enumerate() {
+                list.list
+                    .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+            }
+            crate::barstat::rb(&list.list, &[crate::host::transition(buffer, read, common)]);
         }
-        crate::barstat::rb(&list.list, &[crate::host::transition(buffer, read, common)]);
+    };
+    if let Some(dst_copy) = to_enh.as_ref() {
+        crate::barriers::around_in_list(
+            list,
+            dst_copy,
+            crate::barriers::ACCESS_COPY_DEST,
+            crate::barriers::LAYOUT_COPY_DEST,
+            do_buf_to_dst,
+        );
+    } else {
+        do_buf_to_dst();
     }
     list.keep(buffer);
     // A draw that also writes the source (a view of it handled before
@@ -784,28 +822,68 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
         }
     }
     let Some(buffer) = list.between(host, at.max(512)) else { return false };
-    crate::list::ensure_states(list, &[(source, COPY_SOURCE), (view, COPY_DEST)]);
+    let src_enh = crate::resource::host_copy(source).filter(|c| c.is_enhanced());
+    let dst_enh = crate::resource::host_copy(view).filter(|c| c.is_enhanced());
+    if src_enh.is_none() || dst_enh.is_none() {
+        let mut legacy = Vec::with_capacity(2);
+        if src_enh.is_none() {
+            legacy.push((source, COPY_SOURCE));
+        }
+        if dst_enh.is_none() {
+            legacy.push((view, COPY_DEST));
+        }
+        crate::list::ensure_states(list, &legacy);
+    }
     let location = |r: &ID3D12Resource, kind: D3D12_TEXTURE_COPY_TYPE, any: D3D12_TEXTURE_COPY_LOCATION_0| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(r) },
         Type: kind,
         Anonymous: any,
     };
-    // SAFETY: an open list; live resources in the states set above; the
-    // buffer (common, promoted to a copy destination) holds every part.
-    unsafe {
-        for &(sf, _, a, _) in &parts {
-            let into = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: a });
-            let out = location(from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sf });
-            list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+    let copy_from_src = || {
+        // SAFETY: an open list; live resources in copy states; the buffer
+        // (common, promoted to copy destination) holds every part.
+        unsafe {
+            for &(sf, _, a, _) in &parts {
+                let into = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: a });
+                let out = location(from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sf });
+                list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+            }
+            let barrier = crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list.list.ResourceBarrier(&[barrier]);
         }
-        let barrier = crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        list.list.ResourceBarrier(&[barrier]);
-        for &(_, st, _, b) in &parts {
-            let into = location(to, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: st });
-            let out = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: b });
-            list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+    };
+    if let Some(src_copy) = src_enh.as_ref() {
+        crate::barriers::around_in_list(
+            list,
+            src_copy,
+            crate::barriers::ACCESS_COPY_SOURCE,
+            crate::barriers::LAYOUT_COPY_SOURCE,
+            copy_from_src,
+        );
+    } else {
+        copy_from_src();
+    }
+    let copy_to_dst = || {
+        // SAFETY: an open list; live resources in copy states.
+        unsafe {
+            for &(_, st, _, b) in &parts {
+                let into = location(to, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: st });
+                let out = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: b });
+                list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+            }
         }
+    };
+    if let Some(dst_copy) = dst_enh.as_ref() {
+        crate::barriers::around_in_list(
+            list,
+            dst_copy,
+            crate::barriers::ACCESS_COPY_DEST,
+            crate::barriers::LAYOUT_COPY_DEST,
+            copy_to_dst,
+        );
+    } else {
+        copy_to_dst();
     }
     true
 }
@@ -1492,9 +1570,87 @@ fn record_upload(
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
     crate::list::flush_state_barriers(list);
+    let enh_copy = crate::resource::host_copy(resource).filter(|c| c.is_enhanced());
+    let first_pooled = !staging.uploaded.load(Relaxed) && crate::pool::is_pooled(texture);
+    let do_copies = || {
+        let guarded = guard_upload(list, resource);
+        // The staging/plane upload buffer lives until the list is reset.
+        for (i, footprint) in staging.footprints.iter().enumerate() {
+            #[cfg(feature = "diagnostics")]
+            {
+                let f = footprint.Footprint;
+                // SAFETY: live resources.
+                let (gpu, d) = unsafe { (source.GetGPUVirtualAddress(), texture.GetDesc()) };
+                let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
+                list.note_read(
+                    || {
+                        format!(
+                            "texture upload {resource:?} ({}x{}x{} f{} mips {}) sub {i} of {} from staging {gpu:#x}+{:#x}: offset {:#x} {}x{}x{} pitch {}",
+                            d.Width,
+                            d.Height,
+                            d.DepthOrArraySize,
+                            d.Format.0,
+                            d.MipLevels,
+                            staging.footprints.len(),
+                            staging.size,
+                            base + footprint.Offset,
+                            f.Width,
+                            f.Height,
+                            f.Depth,
+                            f.RowPitch
+                        )
+                    },
+                    (gpu + base + footprint.Offset, len),
+                );
+            }
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: staging.first - staging.level0 + i as u32,
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(source) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: base + footprint.Offset,
+                        ..*footprint
+                    },
+                },
+            };
+            // SAFETY: an open list; both locations name live resources.
+            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        if guarded {
+            // SAFETY: an open list; no predicate from here on (the title's lists
+            // set none: the engine does not pass SetPredication on).
+            unsafe { list.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+        }
+    };
+    if let Some(copy) = enh_copy.as_ref() {
+        // Enhanced textures never emit legacy `D3D12_RESOURCE_BARRIER_TYPE_ALIASING`:
+        // first pooled upload uses `UNDEFINED -> COPY_DEST (DISCARD) -> cur_layout`,
+        // subsequent uploads bracket via `around_in_list`.
+        if first_pooled {
+            crate::barriers::first_upload_in_list(list, copy, do_copies);
+        } else {
+            crate::barriers::around_in_list(
+                list,
+                copy,
+                crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::LAYOUT_COPY_DEST,
+                do_copies,
+            );
+        }
+        return;
+    }
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
-    if !staging.uploaded.load(Relaxed) && crate::pool::is_pooled(texture) {
+    if first_pooled {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1510,63 +1666,7 @@ fn record_upload(
         unsafe { crate::barstat::rb(&list.list, &[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
-    let guarded = guard_upload(list, resource);
-    // The staging/plane upload buffer lives until the list is reset.
-    for (i, footprint) in staging.footprints.iter().enumerate() {
-        #[cfg(feature = "diagnostics")]
-        {
-            let f = footprint.Footprint;
-            // SAFETY: live resources.
-            let (gpu, d) = unsafe { (source.GetGPUVirtualAddress(), texture.GetDesc()) };
-            let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
-            list.note_read(
-                || {
-                    format!(
-                        "texture upload {resource:?} ({}x{}x{} f{} mips {}) sub {i} of {} from staging {gpu:#x}+{:#x}: offset {:#x} {}x{}x{} pitch {}",
-                        d.Width,
-                        d.Height,
-                        d.DepthOrArraySize,
-                        d.Format.0,
-                        d.MipLevels,
-                        staging.footprints.len(),
-                        staging.size,
-                        base + footprint.Offset,
-                        f.Width,
-                        f.Height,
-                        f.Depth,
-                        f.RowPitch
-                    )
-                },
-                (gpu + base + footprint.Offset, len),
-            );
-        }
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: staging.first - staging.level0 + i as u32,
-            },
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(source) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: base + footprint.Offset,
-                    ..*footprint
-                },
-            },
-        };
-        // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
-    }
-    if guarded {
-        // SAFETY: an open list; no predicate from here on (the title's lists
-        // set none: the engine does not pass SetPredication on).
-        unsafe { list.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
-    }
+    do_copies();
 }
 
 /// Textures a host copy or resolve wrote, by a list already submitted
@@ -1885,49 +1985,65 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
         && let Some(host) = host()
     {
         const COPY_DEST: u32 = 0x400;
-        crate::list::ensure_state(list, resource, COPY_DEST);
-        // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
-        for level in (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0) {
-            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-            let mut bytes = 0u64;
-            // SAFETY: outputs for one subresource.
-            unsafe {
-                host.device
-                    .GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
+        let enh_copy = crate::resource::host_copy(resource).filter(|c| c.is_enhanced());
+        if enh_copy.is_none() {
+            crate::list::ensure_state(list, resource, COPY_DEST);
+        }
+        let mut do_zero = || {
+            // SAFETY: a live resource.
+            let d = unsafe { texture.GetDesc() };
+            for level in (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0) {
+                let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                let mut bytes = 0u64;
+                // SAFETY: outputs for one subresource.
+                unsafe {
+                    host.device
+                        .GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
+                }
+                if bytes == 0 || bytes == u64::MAX {
+                    unzeroed |= tiled.with_level(level);
+                    continue;
+                }
+                let made = shared_zeros(host, bytes)
+                    .inspect(|b| list.keep(b))
+                    .or_else(|| {
+                        let (buffer, data) = list.upload(host, bytes)?;
+                        // SAFETY: a mapped buffer of `bytes` bytes, just made.
+                        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+                        Some(buffer)
+                    });
+                let Some(buffer) = made else {
+                    // (With the levels that share its tiles, if it is one of
+                    // the small ones.)
+                    unzeroed |= tiled.with_level(level);
+                    continue;
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: a borrowed pointer the location never releases.
+                    pResource: unsafe { std::mem::transmute_copy(texture) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: as above; as in [`zeros`].
+                    pResource: unsafe { std::mem::transmute_copy(&buffer) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                };
+                // SAFETY: an open list; both locations name live resources.
+                unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
             }
-            if bytes == 0 || bytes == u64::MAX {
-                unzeroed |= tiled.with_level(level);
-                continue;
-            }
-            let made = shared_zeros(host, bytes)
-                .inspect(|b| list.keep(b))
-                .or_else(|| {
-                let (buffer, data) = list.upload(host, bytes)?;
-                // SAFETY: a mapped buffer of `bytes` bytes, just made.
-                unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-                Some(buffer)
-            });
-            let Some(buffer) = made else {
-                // (With the levels that share its tiles, if it is one of
-                // the small ones.)
-                unzeroed |= tiled.with_level(level);
-                continue;
-            };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: a borrowed pointer the location never releases.
-                pResource: unsafe { std::mem::transmute_copy(texture) },
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: as above; as in [`zeros`].
-                pResource: unsafe { std::mem::transmute_copy(&buffer) },
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-            };
-            // SAFETY: an open list; both locations name live resources.
-            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        };
+        if let Some(copy) = enh_copy.as_ref() {
+            crate::barriers::around_in_list(
+                list,
+                copy,
+                crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::LAYOUT_COPY_DEST,
+                do_zero,
+            );
+        } else {
+            do_zero();
         }
     }
     // A new level without its zeros gets no tiles from this list: the

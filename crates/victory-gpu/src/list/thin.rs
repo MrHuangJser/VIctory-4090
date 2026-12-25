@@ -2338,6 +2338,28 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(windows)]
+    if count > 0 && crate::barriers::title_enhanced() {
+        thread_local! {
+            static ENH_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let wrote = ENH_BUF.with_borrow_mut(|buf| {
+            buf.clear();
+            if crate::barriers::serialize_groups(count, groups, buf) {
+                front(this).put_with(
+                    BARRIER_GROUPS,
+                    &[(buf.len() as u64) | (1u64 << 62)],
+                    &[buf.as_slice()],
+                );
+                true
+            } else {
+                false
+            }
+        });
+        if wrote {
+            return;
+        }
+    }
     if count > 0 && crate::host::place::narrow_groups() {
         match super::pack_barrier_groups(count, groups) {
             super::PackedGroups::Skip => {
@@ -2628,11 +2650,20 @@ fn translate_prof(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, 
                     super::barrier(list, n as u32, at_or(w, 1));
                 }
                 BARRIER_GROUPS => {
-                    if w[0] & (1u64 << 63) != 0 {
+                    #[cfg(windows)]
+                    if w[0] & (1u64 << 62) != 0 {
+                        let byte_len = (w[0] & 0xFFFF_FFFF) as usize;
+                        let ptr: *const u8 = at_or(w, 1);
+                        // SAFETY: `barrier_groups` serialized `byte_len` bytes inline after `w[0]`.
+                        let bytes = unsafe { std::slice::from_raw_parts(ptr, byte_len) };
+                        super::replay_enhanced_barrier_groups(list, bytes);
+                    } else if w[0] & (1u64 << 63) != 0 {
                         super::replay_narrow_barrier_groups(list, (w[0] & 0xFFFF_FFFF) as usize, at_or(w, 1));
                     } else {
                         super::barrier_groups(list, n as u32, std::ptr::null());
                     }
+                    #[cfg(not(windows))]
+                    super::barrier_groups(list, n as u32, std::ptr::null());
                 }
                 VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
                 SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),

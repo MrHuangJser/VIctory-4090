@@ -53,7 +53,7 @@ fn the_render_region_is_stretched_over_the_output() {
             crate::host::transition(&source, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             crate::host::transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         ]);
-        assert!(record(host, cmds, &source, [2, 1], &output, [4, 1]));
+        assert!(record(host, &list, &source, [2, 1], &output, [4, 1]));
         cmds.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         let (buffer, footprint) = crate::capture::read_back(&host.device, cmds, &output).unwrap();
         list.close();

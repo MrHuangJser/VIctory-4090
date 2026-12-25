@@ -580,3 +580,40 @@ fn w1_late_screenshot_never_polled_on_published_async_present_and_dual_submissio
         super::PresentSubmission { flight_number: 0, direct_fence: 0 }
     );
 }
+
+#[test]
+fn r2_synced_twins_selective_invalidation_keeps_unrelated_pairs() {
+    let mut synced = super::list_ops::SyncedTwins::default();
+    synced.mark_synced(0x1000, 0x2000, true);
+    synced.mark_synced(0x3000, 0x4000, false);
+    assert_eq!(synced.len(), 2);
+    assert!(synced.is_synced(0x1000, 0x2000, true));
+    assert!(!synced.is_synced(0x1000, 0x2000, false));
+    assert!(synced.is_synced(0x3000, 0x4000, false));
+
+    // Selective invalidation by depth raw handle drops only its pair.
+    assert_eq!(synced.invalidate_for(0x1000), 1);
+    assert!(!synced.is_synced(0x1000, 0x2000, true));
+    assert!(synced.is_synced(0x3000, 0x4000, false));
+
+    // Selective invalidation by colour-twin raw handle drops its pair too.
+    assert_eq!(synced.invalidate_for(0x4000), 1);
+    assert_eq!(synced.len(), 0);
+}
+
+#[test]
+fn r2_enhanced_keep_deduplicates_repeated_texture_pointers() {
+    let mut keep = super::list_ops::EnhancedKeep::default();
+    assert!(keep.insert_key_for_test(0x1000));
+    // Consecutive duplicate hits `last` fast-path.
+    assert!(!keep.insert_key_for_test(0x1000));
+    assert!(keep.insert_key_for_test(0x2000));
+    assert!(keep.insert_key_for_test(0x3000));
+    // Non-consecutive duplicate hits bloom + set path.
+    assert!(!keep.insert_key_for_test(0x1000));
+    assert!(!keep.insert_key_for_test(0x2000));
+    assert_eq!(keep.seen_len(), 3);
+    keep.clear();
+    assert_eq!(keep.seen_len(), 0);
+    assert!(keep.insert_key_for_test(0x1000));
+}

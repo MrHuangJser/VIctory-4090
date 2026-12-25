@@ -142,7 +142,12 @@ impl State {
             self.host_pipeline = 0;
             self.clear_host_roots(true);
         }
-        self.finish_depth_writes(list);
+        // Pure buffer-only compute shaders (`!image_stores`) cannot alter any
+        // depth texture or its colour twin (`RWTexture2D`), so skip depth-twin
+        // invalidation/replay unless the compute stage may store to images.
+        if p.stages.first().is_none_or(|s| s.translated().image_stores) {
+            self.finish_depth_writes(list);
+        }
     }
 
     /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of: its first

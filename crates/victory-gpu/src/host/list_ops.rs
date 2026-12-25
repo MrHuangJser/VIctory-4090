@@ -91,6 +91,128 @@ impl OpRing {
     }
 }
 
+/// Deduplicated retention set for Enhanced title textures referenced by a
+/// [`HostList`] (`P0-3`). Uses a 64-bit bloom + `last` pointer fast-check +
+/// `HashSet<usize>` to prevent redundant `Arc::clone` traffic when high-frequency
+/// SRV/UAV/RTV/DSV bindings touch the same texture repeatedly in one list.
+#[derive(Default)]
+pub(crate) struct EnhancedKeep {
+    items: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    seen: std::collections::HashSet<usize>,
+    bloom: u64,
+    last: usize,
+}
+
+impl EnhancedKeep {
+    #[inline]
+    fn bloom_bits(key: usize) -> u64 {
+        let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (1u64 << ((h >> 58) & 63)) | (1u64 << ((h >> 52) & 63))
+    }
+
+    /// Inserts `copy` if not already retained, returning `true` when added.
+    #[inline]
+    pub(crate) fn insert(&mut self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        if self.last == key {
+            return false;
+        }
+        let bits = Self::bloom_bits(key);
+        if (self.bloom & bits) == bits && self.seen.contains(&key) {
+            self.last = key;
+            return false;
+        }
+        self.bloom |= bits;
+        self.last = key;
+        self.seen.insert(key);
+        self.items.push(copy.clone());
+        true
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, std::sync::Arc<crate::resource::HostTexture>> {
+        self.items.iter()
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.items.clear();
+        self.seen.clear();
+        self.bloom = 0;
+        self.last = 0;
+    }
+
+    /// Pure key-dedup helper for Tier 1 unit tests (identical bloom + set logic).
+    #[cfg(test)]
+    pub(crate) fn insert_key_for_test(&mut self, key: usize) -> bool {
+        if self.last == key {
+            return false;
+        }
+        let bits = Self::bloom_bits(key);
+        if (self.bloom & bits) == bits && self.seen.contains(&key) {
+            self.last = key;
+            return false;
+        }
+        self.bloom |= bits;
+        self.last = key;
+        self.seen.insert(key);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seen_len(&self) -> usize {
+        self.seen.len()
+    }
+}
+
+/// Whether per-`(depth, twin)` selective invalidation is active for depth-twin
+/// Enhanced UAV sync (`VICTORY_TWIN_VERSIONING`, default on; `=0` reverts to
+/// whole-list clear on any discard/layout invalidation).
+#[inline]
+pub(crate) fn twin_versioning_on() -> bool {
+    crate::toggled!("VICTORY_TWIN_VERSIONING")
+}
+
+/// Per-`(depth_raw, twin_raw)` sync table for depth-twin UAV handoff under
+/// Enhanced Barriers (`VICTORY_TWIN_VERSIONING`). Selective invalidation by
+/// `tex_raw` drops only entries naming that texture instead of clearing the
+/// entire command list's synced pairs.
+#[derive(Default)]
+pub(crate) struct SyncedTwins {
+    pairs: std::collections::HashMap<(usize, usize), bool>,
+}
+
+impl SyncedTwins {
+    #[inline]
+    pub(crate) fn is_synced(&self, depth_raw: usize, twin_raw: usize, to_twin: bool) -> bool {
+        self.pairs.get(&(depth_raw, twin_raw)).copied() == Some(to_twin)
+    }
+
+    #[inline]
+    pub(crate) fn mark_synced(&mut self, depth_raw: usize, twin_raw: usize, to_twin: bool) {
+        self.pairs.insert((depth_raw, twin_raw), to_twin);
+    }
+
+    /// Invalidates every entry whose depth or colour-twin raw handle equals
+    /// `tex_raw`, returning how many entries were dropped.
+    pub(crate) fn invalidate_for(&mut self, tex_raw: usize) -> usize {
+        let before = self.pairs.len();
+        self.pairs.retain(|&(d, t), _| d != tex_raw && t != tex_raw);
+        before - self.pairs.len()
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.pairs.clear();
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.pairs.len()
+    }
+}
+
 /// Whether `HostList::take_coming` waits at submission (`execute_parts_inner` /
 /// `submit`) instead of blocking `HostList::close` on a `victory-list-*` worker
 /// (`VICTORY_COMING_AT_SUBMIT`, default on; `a143b` measured up to 20.6 ms
@@ -236,6 +358,7 @@ impl HostList {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
         self.leave_mesh();
+        self.flush_pending_barriers();
         if self.has_twins.load(Ordering::Relaxed) {
             let _ = self.twins_to_depth(false);
         }
@@ -529,6 +652,16 @@ impl HostList {
         self.deferred().clear();
         self.op_ring.reset();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.has_enhanced.swap(false, Ordering::Relaxed) {
+            self.enhanced_stated.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.enhanced_keep.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_pending_barriers.swap(false, Ordering::Relaxed) {
+            self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        self.synced_twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.bump_tex_write_epoch();
+        self.bump_tlas_epoch();
         if self.has_twins.swap(false, Ordering::Relaxed) {
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -742,7 +875,16 @@ impl HostList {
     /// own past a bound mesh pipeline (a mesh dispatch, state that goes
     /// straight onto the list): the mesh pipeline stays bound.
     pub(crate) fn title_call_keeping_mesh(&self) {
+        self.flush_pending_barriers();
         self.title_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Title barrier call: counts the call and exits any bound mesh pipeline
+    /// without flushing `pending_barriers`, so consecutive `BarrierX` calls
+    /// coalesce inside `pending_barriers` until the next GPU command.
+    pub(crate) fn title_call_barrier(&self) {
+        self.title_calls.fetch_add(1, Ordering::Relaxed);
+        self.leave_mesh();
     }
 
     /// A mesh pipeline was just bound on the list.
@@ -784,12 +926,247 @@ impl HostList {
         self.title_calls.load(Ordering::Relaxed)
     }
 
+    /// Monotonic token bumped on list reset and every Enhanced texture write
+    /// layout transition (shared contract with descriptor-table caching).
+    #[inline]
+    pub(crate) fn tex_write_epoch(&self) -> u32 {
+        self.tex_write_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Bumps [`Self::tex_write_epoch`].
+    #[inline]
+    pub(crate) fn bump_tex_write_epoch(&self) {
+        self.tex_write_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Monotonic token bumped on list reset and every HWRT TLAS build/update
+    /// (shared contract with descriptor-table caching).
+    #[inline]
+    pub(crate) fn tlas_epoch(&self) -> u32 {
+        self.tlas_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Bumps [`Self::tlas_epoch`].
+    #[inline]
+    pub(crate) fn bump_tlas_epoch(&self) {
+        self.tlas_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Selectively invalidates synced depth-twin pairs referencing `tex_raw`
+    /// under `VICTORY_TWIN_VERSIONING` (or clears all pairs when `=0`).
+    pub(crate) fn invalidate_twin_for(&self, tex_raw: usize) {
+        let mut synced = self.synced_twins.lock().unwrap_or_else(|e| e.into_inner());
+        if twin_versioning_on() {
+            synced.invalidate_for(tex_raw);
+        } else {
+            synced.clear();
+        }
+    }
+
+    /// Keeps an Enhanced title texture alive on this list until `reset()`
+    /// without inserting it into the legacy `self.states` map. Deduplicated via
+    /// [`EnhancedKeep`] so repeated draw/table binds never clone the `Arc` again.
+    pub(crate) fn keep_enhanced(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+        self.has_enhanced.store(true, Ordering::Relaxed);
+        self.enhanced_keep
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(copy);
+    }
+
+    /// Computes the live per-subresource Enhanced layouts of `tex` at the
+    /// current recording point of this list by overlaying this list's
+    /// `enhanced_stated` entries onto `tex.layouts()` without mutating `tex`.
+    pub(crate) fn layouts_of_now(
+        &self,
+        tex: &crate::resource::HostTexture,
+    ) -> Vec<([u32; 6], u32)> {
+        let base = tex.layouts();
+        if !self.has_enhanced.load(Ordering::Relaxed) {
+            return base;
+        }
+        let target = std::ptr::from_ref(tex) as usize;
+        let stated = self.enhanced_stated.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ours: Vec<([u32; 6], u32)> = Vec::new();
+        for (copy, sub, [_, after], _) in stated.iter() {
+            if std::sync::Arc::as_ptr(copy) as usize == target {
+                ours.push((*sub, *after));
+            }
+        }
+        drop(stated);
+        if ours.is_empty() {
+            return base;
+        }
+        crate::resource::Layouts::apply_entries(tex.shape(), &base, ours)
+    }
+
+    /// Records an Enhanced layout transition `[before, after]` for `copy`
+    /// (`sub`) on this list, applied to `copy.layouts` in submission order.
+    pub(crate) fn stated(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        sub: [u32; 6],
+        layout: [u32; 2],
+        written: bool,
+    ) {
+        self.has_enhanced.store(true, Ordering::Relaxed);
+        self.enhanced_stated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((copy.clone(), sub, layout, written));
+        if written {
+            self.bump_tex_write_epoch();
+        }
+    }
+
+    /// Applies all recorded Enhanced layout transitions on this list to each
+    /// `HostTexture`'s tracked layout table in exact submission order.
+    pub(super) fn apply_enhanced_layouts(&self) {
+        if !self.has_enhanced.load(Ordering::Relaxed) {
+            return;
+        }
+        let stated = self.enhanced_stated.lock().unwrap_or_else(|e| e.into_inner());
+        for (copy, sub, [_, after], _) in stated.iter() {
+            copy.set_layout(*sub, *after);
+        }
+    }
+
+    /// Queues Enhanced Barriers into this list's coalescing [`barriers::Batch`],
+    /// flushing the previous batch first when a hazard/overlap boundary occurs.
+    pub(crate) fn queue_barriers(
+        &self,
+        globals: &[crate::barriers::Global],
+        textures: &[crate::barriers::Texture],
+    ) {
+        let mut batch = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        if !batch.try_merge(globals, textures) {
+            if let Some(l7) = self.enhanced_list7() {
+                batch.record(l7);
+            }
+            batch.clear();
+            let _ = batch.try_merge(globals, textures);
+        }
+        if !batch.is_empty() {
+            self.has_pending_barriers.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Flushes any pending coalesced Enhanced Barriers onto `self.list7`.
+    #[inline]
+    pub(crate) fn flush_pending_barriers(&self) {
+        if !self.has_pending_barriers.load(Ordering::Relaxed)
+            || !self.has_pending_barriers.swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
+        let mut batch = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        if !batch.is_empty() {
+            if let Some(l7) = self.enhanced_list7() {
+                batch.record(l7);
+            }
+            batch.clear();
+        }
+    }
+
+    /// Enhanced UAV entry for a depth texture with a colour twin: copies
+    /// `depth -> twin` unless `VICTORY_TWIN_VERSIONING` proves the pair is
+    /// already synced toward `twin`.
+    pub(crate) fn twin_in(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        _sub: [u32; 6],
+    ) {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        let depth_raw = depth.texture.as_raw() as usize;
+        let twin_raw = twin.colour.texture.as_raw() as usize;
+        if twin_versioning_on()
+            && self
+                .synced_twins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_synced(depth_raw, twin_raw, true)
+        {
+            return;
+        }
+        self.flush_pending_barriers();
+        self.twin_copy(depth, twin, true);
+        if let Some(plane) = &twin.plane {
+            self.settle(plane, UNORDERED_ACCESS);
+        }
+        self.synced_twins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_synced(depth_raw, twin_raw, true);
+        self.has_twins.store(true, Ordering::Relaxed);
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let u = twins
+            .entry(std::sync::Arc::as_ptr(twin) as usize)
+            .or_insert_with(|| TwinUse {
+                depth: depth.clone(),
+                twin: twin.clone(),
+                needs: [false; 2],
+                behind: [None; 2],
+                writing: false,
+                late: false,
+            });
+        u.behind[1] = Some(false);
+        self.changed_something();
+    }
+
+    /// Enhanced UAV exit for a depth texture with a colour twin: copies
+    /// `twin -> depth` (and runs `pass_plane` on Direct) unless
+    /// `VICTORY_TWIN_VERSIONING` proves the pair is already synced toward `depth`.
+    pub(crate) fn twin_out(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        _sub: [u32; 6],
+    ) {
+        let depth_raw = depth.texture.as_raw() as usize;
+        let twin_raw = twin.colour.texture.as_raw() as usize;
+        if twin_versioning_on()
+            && self
+                .synced_twins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_synced(depth_raw, twin_raw, false)
+        {
+            return;
+        }
+        self.flush_pending_barriers();
+        self.twin_copy(depth, twin, false);
+        if !self.is_compute {
+            self.pass_plane(depth, twin);
+        }
+        self.synced_twins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_synced(depth_raw, twin_raw, false);
+        self.has_twins.store(true, Ordering::Relaxed);
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let u = twins
+            .entry(std::sync::Arc::as_ptr(twin) as usize)
+            .or_insert_with(|| TwinUse {
+                depth: depth.clone(),
+                twin: twin.clone(),
+                needs: [false; 2],
+                behind: [None; 2],
+                writing: false,
+                late: false,
+            });
+        u.behind[0] = Some(false);
+        u.late = false;
+        self.changed_something();
+    }
+
     /// Whether any deferred steps or texture state transitions have been
     /// recorded into this list since creation or its last [`HostList::reset`].
     pub(crate) fn has_recorded_work(&self) -> bool {
         let def = self.deferred();
         !def.copies.is_empty()
             || def.coming_bundle.is_some()
+            || self.has_enhanced.load(Ordering::Relaxed)
             || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
@@ -803,6 +1180,10 @@ impl HostList {
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
+        if copy.is_enhanced() {
+            self.keep_enhanced(&copy);
+            return None;
+        }
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
@@ -846,6 +1227,10 @@ impl HostList {
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
+        if copy.is_enhanced() {
+            self.keep_enhanced(&copy);
+            return None;
+        }
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
@@ -887,7 +1272,12 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        self.flush_pending_barriers();
         crate::list::flush_state_barriers(self);
+        if copy.is_enhanced() {
+            self.keep_enhanced(copy);
+            return;
+        }
         let wanted = legal_for(copy.flags(), wanted);
         let wanted = if self.is_compute {
             compute_legal_state(wanted)
@@ -922,6 +1312,7 @@ impl HostList {
     /// and submits all needed texture transitions in a single `ResourceBarrier`
     /// call (flushing early if the same texture appears twice).
     fn settle_many(&self, items: &[(&std::sync::Arc<crate::resource::HostTexture>, u32)]) {
+        self.flush_pending_barriers();
         crate::list::flush_state_barriers(self);
         if items.is_empty() {
             return;
@@ -931,6 +1322,10 @@ impl HostList {
         let mut any_changed = false;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         for &(copy, raw_wanted) in items {
+            if copy.is_enhanced() {
+                self.keep_enhanced(copy);
+                continue;
+            }
             let wanted = legal_for(copy.flags(), raw_wanted);
             let wanted = if self.is_compute {
                 compute_legal_state(wanted)
@@ -1044,11 +1439,18 @@ impl HostList {
         // UAV use in a list that ALREADY touched `depth`, copy `depth -> twin`
         // in-list right here (instead of in `plan_prelude` before the depth write).
         let depth_touched_in_list = colour
-            && self
+            && (self
                 .states
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&(std::sync::Arc::as_ptr(&depth) as usize));
+                .contains_key(&(std::sync::Arc::as_ptr(&depth) as usize))
+                || (self.has_enhanced.load(Ordering::Relaxed)
+                    && self
+                        .enhanced_stated
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|(c, ..)| std::sync::Arc::ptr_eq(c, &depth))));
         self.has_twins.store(true, Ordering::Relaxed);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
@@ -1117,6 +1519,20 @@ impl HostList {
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let Some(plane) = &twin.plane else { return };
+        self.flush_pending_barriers();
+        if depth.is_enhanced() {
+            self.keep_enhanced(depth);
+            self.settle(plane, PIXEL_SHADER_RESOURCE);
+            crate::barriers::around_in_list(
+                self,
+                depth,
+                crate::barriers::ACCESS_DEPTH_STENCIL_WRITE,
+                crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE,
+                || record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views),
+            );
+            self.settle(plane, UNORDERED_ACCESS);
+            return;
+        }
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
         record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views);
@@ -1135,6 +1551,29 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
+        self.flush_pending_barriers();
+        if depth.is_enhanced() {
+            self.keep_enhanced(depth);
+            let (twin_state, depth_access, depth_layout) = if colour {
+                (
+                    COPY_DEST,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                    crate::barriers::LAYOUT_COPY_SOURCE,
+                )
+            } else {
+                (
+                    COPY_SOURCE,
+                    crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::LAYOUT_COPY_DEST,
+                )
+            };
+            self.settle(&twin.colour, twin_state);
+            crate::barriers::around_in_list(self, depth, depth_access, depth_layout, || {
+                record_twin_copy(&self.list, &depth.texture, twin, colour);
+            });
+            self.settle(&twin.colour, UNORDERED_ACCESS);
+            return;
+        }
         let (from, to) = if colour {
             (depth, &twin.colour)
         } else {
@@ -1153,6 +1592,7 @@ impl HostList {
     /// returns `true` if a depth-twin pass clobbered host pipeline/root/heap bindings.
     pub(crate) fn soft_reset_between_lists(&self) -> bool {
         self.leave_mesh();
+        self.flush_pending_barriers();
         self.commit_in_list_writes();
         if self.has_twins.load(Ordering::Relaxed) {
             self.twins_to_depth(false)
@@ -1247,6 +1687,23 @@ impl HostList {
         const COPY_SOURCE: u32 = 0x800;
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
         for target in wanted {
+            if target.copy.is_enhanced() {
+                let copy = target.copy.clone();
+                let mut recorded = None;
+                crate::barriers::around_in_list(
+                    self,
+                    &copy,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                    crate::barriers::LAYOUT_COPY_SOURCE,
+                    || {
+                        recorded = crate::texback::record(&self.list, target);
+                    },
+                );
+                if let Some(back) = recorded {
+                    self.deferred().texture_backs.push(back);
+                }
+                continue;
+            }
             self.settle(&target.copy, COPY_SOURCE);
             if let Some(back) = crate::texback::record(&self.list, target) {
                 self.deferred().texture_backs.push(back);
@@ -1304,6 +1761,8 @@ pub(super) struct PreludePlan {
     pub(super) aliasing: Vec<D3D12_RESOURCE_BARRIER>,
     pub(super) to_copy: Vec<D3D12_RESOURCE_BARRIER>,
     pub(super) barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    pub(super) enhanced_to_copy: Vec<crate::barriers::Texture>,
+    pub(super) enhanced_barriers: Vec<crate::barriers::Texture>,
     pub(super) _keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
 }
 
@@ -1357,6 +1816,8 @@ impl HostList {
         drop(twins);
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
+        let mut enhanced_to_copy = Vec::new();
+        let mut enhanced_barriers = Vec::new();
         let mut copying = std::collections::HashMap::new();
         for (depth, twin, colour) in &syncs {
             crate::texture::ahead::listed(depth);
@@ -1367,6 +1828,20 @@ impl HostList {
                 (&twin.colour, depth)
             };
             for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+                if texture.is_enhanced() {
+                    let access = if state == COPY_SOURCE {
+                        crate::barriers::ACCESS_COPY_SOURCE
+                    } else {
+                        crate::barriers::ACCESS_COPY_DEST
+                    };
+                    crate::barriers::append_bracket(
+                        texture,
+                        access,
+                        &mut enhanced_to_copy,
+                        &mut enhanced_barriers,
+                    );
+                    continue;
+                }
                 let key = std::sync::Arc::as_ptr(texture) as usize;
                 let real = texture.state.load(Ordering::Relaxed);
                 copying.insert(key, state);
@@ -1390,6 +1865,23 @@ impl HostList {
         for (upload, first_upload) in &uploads {
             let copy = &upload.copy;
             crate::texture::ahead::listed(copy);
+            if copy.is_enhanced() {
+                if *first_upload && crate::pool::is_pooled(&copy.texture) {
+                    crate::barriers::append_first_upload_bracket(
+                        copy,
+                        &mut enhanced_to_copy,
+                        &mut enhanced_barriers,
+                    );
+                } else {
+                    crate::barriers::append_bracket(
+                        copy,
+                        crate::barriers::ACCESS_COPY_DEST,
+                        &mut enhanced_to_copy,
+                        &mut enhanced_barriers,
+                    );
+                }
+                continue;
+            }
             let key = std::sync::Arc::as_ptr(copy) as usize;
             if *first_upload && crate::pool::is_pooled(&copy.texture) {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
@@ -1423,7 +1915,13 @@ impl HostList {
                 keep_textures.push(copy.clone());
             }
         }
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && aliasing.is_empty() {
+        if barriers.is_empty()
+            && syncs.is_empty()
+            && uploads.is_empty()
+            && aliasing.is_empty()
+            && enhanced_to_copy.is_empty()
+            && enhanced_barriers.is_empty()
+        {
             return None;
         }
         Some(PreludePlan {
@@ -1432,6 +1930,8 @@ impl HostList {
             aliasing,
             to_copy,
             barriers,
+            enhanced_to_copy,
+            enhanced_barriers,
             _keep: keep_textures,
         })
     }
@@ -1476,6 +1976,9 @@ impl HostList {
                 if !plan.to_copy.is_empty() {
                     crate::barstat::rb(list, &plan.to_copy);
                 }
+                if !plan.enhanced_to_copy.is_empty() {
+                    crate::barriers::record_textures(list, &plan.enhanced_to_copy);
+                }
                 for (depth, twin, colour) in &plan.syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
@@ -1484,6 +1987,9 @@ impl HostList {
                 }
                 if !plan.barriers.is_empty() {
                     crate::barstat::rb(list, &plan.barriers);
+                }
+                if !plan.enhanced_barriers.is_empty() {
+                    crate::barriers::record_textures(list, &plan.enhanced_barriers);
                 }
                 #[cfg(feature = "diagnostics")]
                 wbi::end_standalone(list, wbi_tok, "prelude");
@@ -1585,6 +2091,7 @@ impl HostList {
             }
         }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && !self.has_enhanced.load(Ordering::Relaxed)
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 

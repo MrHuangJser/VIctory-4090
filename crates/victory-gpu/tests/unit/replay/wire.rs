@@ -216,6 +216,39 @@ pub(crate) fn every_command() -> Vec<Cmd> {
             color: [0.0, 1.0, 0.5, -0.25],
             rects,
         },
+        Cmd::EnhancedBarriers {
+            globals: vec![EnhancedGlobal {
+                sync_before: 1,
+                sync_after: 0x80,
+                access_before: 0,
+                access_after: 0x10,
+            }],
+            buffers: vec![EnhancedBuffer {
+                sync_before: 0x200,
+                sync_after: 0x80,
+                access_before: 0x400,
+                access_after: 0x80,
+                res: 3,
+                offset: 0,
+                size: u64::MAX,
+            }],
+            textures: vec![EnhancedTexture {
+                sync_before: 0x40,
+                sync_after: 0x10,
+                access_before: 0x8,
+                access_after: 0x80,
+                layout_before: 2,
+                layout_after: 6,
+                res: 2,
+                index_or_first_mip: ALL,
+                num_mips: 0,
+                first_slice: 0,
+                num_slices: 0,
+                first_plane: 0,
+                num_planes: 0,
+                flags: 0,
+            }],
+        },
     ]
 }
 
@@ -296,7 +329,31 @@ fn a_frame_comes_back() {
         resources: vec![
             resource.clone(),
             Resource {
-                place: Place::Committed { props, flags: 8 },
+                place: Place::Committed {
+                    props: props.clone(),
+                    flags: 8,
+                },
+                ..resource.clone()
+            },
+            Resource {
+                place: Place::Committed3 {
+                    props,
+                    flags: 8,
+                    layout: 6,
+                },
+                ..resource.clone()
+            },
+            Resource {
+                place: Place::Placed2 {
+                    heap: 1,
+                    offset: 131072,
+                    layout: 0,
+                },
+                ..resource.clone()
+            },
+            Resource {
+                place: Place::Reserved2 { layout: 0 },
+                clear: None,
                 ..resource.clone()
             },
             Resource {

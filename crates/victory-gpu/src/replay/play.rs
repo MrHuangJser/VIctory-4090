@@ -26,7 +26,8 @@ use super::states::{
     UNORDERED_ACCESS,
 };
 use super::wire::{
-    self, ALL, Barrier, Cmd, Content, Delta, Frame, Loc, MISSING, NONE, Place, Slot, Va, ZERO, slot,
+    self, ALL, Barrier, Cmd, Content, Delta, EnhancedBuffer, EnhancedGlobal, EnhancedTexture,
+    Frame, Loc, MISSING, NONE, Place, Slot, Va, ZERO, slot,
 };
 
 pub mod diverge;
@@ -291,7 +292,11 @@ fn chosen(r: &wire::Resource, only: &[String]) -> bool {
             "min" => r.desc.width >= number,
             "max" => r.desc.width <= number,
             "seen" => {
-                matches!(&r.place, Place::Committed { props, .. } if format!("{:?}", gpu::seen(props)).eq_ignore_ascii_case(value))
+                matches!(
+                    &r.place,
+                    Place::Committed { props, .. } | Place::Committed3 { props, .. }
+                        if format!("{:?}", gpu::seen(props)).eq_ignore_ascii_case(value)
+                )
             }
             "id" => value.split_once("..").is_some_and(|(a, b)| {
                 (a.parse().unwrap_or(0)..b.parse().unwrap_or(u32::MAX)).contains(&r.id)
@@ -414,7 +419,9 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
     for r in &frame.resources {
         if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
             let place = match &r.place {
-                Place::Committed { props, .. } => format!("{:?}", gpu::seen(props)),
+                Place::Committed { props, .. } | Place::Committed3 { props, .. } => {
+                    format!("{:?}", gpu::seen(props))
+                }
                 other => format!("{other:?}"),
             };
             line(&format!("buffer {} {} bytes, {place}: {}", r.id, r.desc.width, r.name));
@@ -771,13 +778,16 @@ impl Player {
         let nonresident = |flags: i32| flags & D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0 != 0;
         let heaps = self.frame.heaps.iter().filter(|h| nonresident(h.flags)).count();
         let resources = self.frame.resources.iter().filter(|r| {
-            matches!(r.place, Place::Committed { flags, .. } if nonresident(flags))
+            matches!(
+                r.place,
+                Place::Committed { flags, .. } | Place::Committed3 { flags, .. } if nonresident(flags)
+            )
         }).count();
         tracing::debug!(heaps, resources, "recreating non-resident allocations as resident");
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
-                if let Place::Placed { heap, .. } = r.place
+                if let Place::Placed { heap, .. } | Place::Placed2 { heap, .. } = r.place
                     && r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0
                 {
                     textures.insert(heap);
@@ -807,7 +817,7 @@ impl Player {
                 .iter()
                 .filter(|r| k.contains(&r.id))
                 .filter_map(|r| match r.place {
-                    Place::Placed { heap, .. } => Some(heap),
+                    Place::Placed { heap, .. } | Place::Placed2 { heap, .. } => Some(heap),
                     _ => None,
                 })
                 .collect()
@@ -836,7 +846,9 @@ impl Player {
             }
             let is_buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
             let moved = is_buffer && chosen(r, only);
-            if moved && let Place::Committed { props, .. } = &r.place {
+            if moved
+                && let Place::Committed { props, .. } | Place::Committed3 { props, .. } = &r.place
+            {
                 let seen = gpu::seen(props);
                 let m = moves.entry(format!("{seen:?}")).or_insert((0u32, 0u64));
                 *m = (m.0 + 1, m.1 + r.desc.width);
@@ -849,7 +861,10 @@ impl Player {
             });
             let clear = clear.as_ref().map(|c| c as *const _);
             let castable_r32 = !is_buffer
-                && matches!(r.place, Place::Committed { .. } | Place::BackBuffer {})
+                && matches!(
+                    r.place,
+                    Place::Committed { .. } | Place::Committed3 { .. } | Place::BackBuffer {}
+                )
                 && matches!(r.desc.format, 39 | 42)
                 && (r.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0
                 && (r.desc.flags
@@ -957,6 +972,132 @@ impl Player {
                                 &desc,
                                 D3D12_RESOURCE_STATE_COMMON,
                                 None,
+                                &mut made,
+                            )
+                        }
+                    }
+                    Place::Committed3 {
+                        props: p,
+                        flags,
+                        layout,
+                    } => {
+                        let p = props(p, moved);
+                        let hflags = D3D12_HEAP_FLAGS(flags & !DROP);
+                        if let Ok(device10) = self.device.cast::<ID3D12Device10>() {
+                            let desc1 = D3D12_RESOURCE_DESC1 {
+                                Dimension: desc.Dimension,
+                                Alignment: desc.Alignment,
+                                Width: desc.Width,
+                                Height: desc.Height,
+                                DepthOrArraySize: desc.DepthOrArraySize,
+                                MipLevels: desc.MipLevels,
+                                Format: desc.Format,
+                                SampleDesc: desc.SampleDesc,
+                                Layout: desc.Layout,
+                                Flags: desc.Flags,
+                                SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+                            };
+                            let formats: Option<&[DXGI_FORMAT]> = if castable_r32 {
+                                use windows::Win32::Graphics::Dxgi::Common::{
+                                    DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R32_FLOAT,
+                                    DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_UINT,
+                                };
+                                Some(if r.desc.format == 39 {
+                                    &[
+                                        DXGI_FORMAT_R32_FLOAT,
+                                        DXGI_FORMAT_R32_UINT,
+                                        DXGI_FORMAT_R32_SINT,
+                                        DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                                    ]
+                                } else {
+                                    &[DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP]
+                                })
+                            } else {
+                                None
+                            };
+                            device10.CreateCommittedResource3(
+                                &p,
+                                hflags,
+                                &desc1,
+                                D3D12_BARRIER_LAYOUT(*layout),
+                                clear,
+                                None::<&ID3D12ProtectedResourceSession>,
+                                formats,
+                                &mut made,
+                            )
+                        } else {
+                            let state = if p.Type == D3D12_HEAP_TYPE_READBACK {
+                                D3D12_RESOURCE_STATE_COPY_DEST
+                            } else {
+                                D3D12_RESOURCE_STATE_COMMON
+                            };
+                            self.device.CreateCommittedResource(
+                                &p,
+                                hflags,
+                                &desc,
+                                state,
+                                clear,
+                                &mut made,
+                            )
+                        }
+                    }
+                    Place::Placed2 {
+                        heap,
+                        offset,
+                        layout,
+                    } => match self._heaps.get(heap) {
+                        Some(h) => {
+                            if let Ok(device10) = self.device.cast::<ID3D12Device10>() {
+                                let desc1 = D3D12_RESOURCE_DESC1 {
+                                    Dimension: desc.Dimension,
+                                    Alignment: desc.Alignment,
+                                    Width: desc.Width,
+                                    Height: desc.Height,
+                                    DepthOrArraySize: desc.DepthOrArraySize,
+                                    MipLevels: desc.MipLevels,
+                                    Format: desc.Format,
+                                    SampleDesc: desc.SampleDesc,
+                                    Layout: desc.Layout,
+                                    Flags: desc.Flags,
+                                    SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+                                };
+                                device10.CreatePlacedResource2(
+                                    h,
+                                    *offset,
+                                    &desc1,
+                                    D3D12_BARRIER_LAYOUT(*layout),
+                                    clear,
+                                    None,
+                                    &mut made,
+                                )
+                            } else {
+                                self.device.CreatePlacedResource(
+                                    h,
+                                    *offset,
+                                    &desc,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                    clear,
+                                    &mut made,
+                                )
+                            }
+                        }
+                        None => Err(windows::core::Error::empty()),
+                    },
+                    Place::Reserved2 { layout } => {
+                        if let Ok(device10) = self.device.cast::<ID3D12Device10>() {
+                            device10.CreateReservedResource2(
+                                &desc,
+                                D3D12_BARRIER_LAYOUT(*layout),
+                                clear,
+                                None::<&ID3D12ProtectedResourceSession>,
+                                None,
+                                &mut made,
+                            )
+                        } else {
+                            self.device.CreateReservedResource(
+                                &desc,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                clear,
                                 &mut made,
                             )
                         }
@@ -1715,7 +1856,13 @@ impl Player {
             .frame
             .resources
             .iter()
-            .filter(|r| matches!(&r.place, Place::Committed { props, .. } if props.kind == D3D12_HEAP_TYPE_UPLOAD.0))
+            .filter(|r| {
+                matches!(
+                    &r.place,
+                    Place::Committed { props, .. } | Place::Committed3 { props, .. }
+                        if props.kind == D3D12_HEAP_TYPE_UPLOAD.0
+                )
+            })
             .map(|r| r.id)
             .collect();
         let mut first = of(&self.frame.submits[0]);
@@ -1831,8 +1978,12 @@ impl Player {
                 continue;
             }
             let subs = gpu::subresources(&r.desc);
-            let decays = r.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 != 0;
-            states.add(r.id, subs, r.state[0], decays);
+            if r.place.is_enhanced() {
+                states.add_enhanced(r.id, subs, r.state[0]);
+            } else {
+                let decays = r.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 != 0;
+                states.add(r.id, subs, r.state[0], decays);
+            }
             if r.state.len() > 1 {
                 for (i, s) in r.state.iter().enumerate() {
                     states.change(&states::Change {
@@ -1874,6 +2025,32 @@ impl Player {
                                     && (*before | *after) as u32 & WRITE != 0
                                 {
                                     written.insert(*res);
+                                }
+                            }
+                        }
+                        Cmd::EnhancedBarriers { textures, .. } => {
+                            const ENH_WRITE_ACCESS: i32 = D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+                                | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                                | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0;
+                            let write_layout = |l: i32| {
+                                matches!(
+                                    D3D12_BARRIER_LAYOUT(l),
+                                    D3D12_BARRIER_LAYOUT_RENDER_TARGET
+                                        | D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS
+                                        | D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE
+                                        | D3D12_BARRIER_LAYOUT_COPY_DEST
+                                        | D3D12_BARRIER_LAYOUT_RESOLVE_DEST
+                                )
+                            };
+                            for t in textures {
+                                if t.res != NONE
+                                    && (((t.access_before | t.access_after) & ENH_WRITE_ACCESS) != 0
+                                        || write_layout(t.layout_before)
+                                        || write_layout(t.layout_after))
+                                {
+                                    written.insert(t.res);
                                 }
                             }
                         }
@@ -1952,8 +2129,12 @@ impl Player {
             .filter(|id| {
                 self.objects.get(id).is_some_and(|o| {
                     let r = &self.frame.resources[o.index];
-                    let back = matches!(&r.place, Place::Committed { props, .. } if gpu::seen(props) == Seen::ReadBack);
-                    !r.idle && !back && !matches!(r.place, Place::BackBuffer {})
+                    let back = matches!(
+                        &r.place,
+                        Place::Committed { props, .. } | Place::Committed3 { props, .. }
+                            if gpu::seen(props) == Seen::ReadBack
+                    );
+                    !r.idle && !back && !matches!(r.place, Place::BackBuffer {} | Place::Reserved2 { .. })
                 })
             })
             .collect();
@@ -2534,6 +2715,118 @@ impl Player {
         }
     }
 
+    /// Replays a recorded `ID3D12GraphicsCommandList7::Barrier` call.
+    ///
+    /// # Safety
+    /// `list` is open; every resource referenced by `buffers`/`textures` lives in `self.objects`.
+    unsafe fn enhanced_barriers(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        globals: &[EnhancedGlobal],
+        buffers: &[EnhancedBuffer],
+        textures: &[EnhancedTexture],
+    ) {
+        let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+            return;
+        };
+        let g: Vec<D3D12_GLOBAL_BARRIER> = globals
+            .iter()
+            .map(|b| D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(b.sync_before),
+                SyncAfter: D3D12_BARRIER_SYNC(b.sync_after),
+                AccessBefore: D3D12_BARRIER_ACCESS(b.access_before),
+                AccessAfter: D3D12_BARRIER_ACCESS(b.access_after),
+            })
+            .collect();
+        let buf: Vec<D3D12_BUFFER_BARRIER> = buffers
+            .iter()
+            .filter_map(|b| {
+                let res = self.resource(b.res)?;
+                // SAFETY: `res` is owned by `self.objects` for the entire replay;
+                // `ManuallyDrop` borrows without AddRef/Release.
+                let raw = unsafe {
+                    std::mem::transmute_copy::<
+                        ID3D12Resource,
+                        std::mem::ManuallyDrop<Option<ID3D12Resource>>,
+                    >(res)
+                };
+                Some(D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(b.sync_before),
+                    SyncAfter: D3D12_BARRIER_SYNC(b.sync_after),
+                    AccessBefore: D3D12_BARRIER_ACCESS(b.access_before),
+                    AccessAfter: D3D12_BARRIER_ACCESS(b.access_after),
+                    pResource: raw,
+                    Offset: b.offset,
+                    Size: b.size,
+                })
+            })
+            .collect();
+        let tex: Vec<D3D12_TEXTURE_BARRIER> = textures
+            .iter()
+            .filter_map(|t| {
+                let res = self.resource(t.res)?;
+                // SAFETY: `res` is owned by `self.objects` for the entire replay;
+                // `ManuallyDrop` borrows without AddRef/Release.
+                let raw = unsafe {
+                    std::mem::transmute_copy::<
+                        ID3D12Resource,
+                        std::mem::ManuallyDrop<Option<ID3D12Resource>>,
+                    >(res)
+                };
+                Some(D3D12_TEXTURE_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(t.sync_before),
+                    SyncAfter: D3D12_BARRIER_SYNC(t.sync_after),
+                    AccessBefore: D3D12_BARRIER_ACCESS(t.access_before),
+                    AccessAfter: D3D12_BARRIER_ACCESS(t.access_after),
+                    LayoutBefore: D3D12_BARRIER_LAYOUT(t.layout_before),
+                    LayoutAfter: D3D12_BARRIER_LAYOUT(t.layout_after),
+                    pResource: raw,
+                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                        IndexOrFirstMipLevel: t.index_or_first_mip,
+                        NumMipLevels: t.num_mips,
+                        FirstArraySlice: t.first_slice,
+                        NumArraySlices: t.num_slices,
+                        FirstPlane: t.first_plane,
+                        NumPlanes: t.num_planes,
+                    },
+                    Flags: D3D12_TEXTURE_BARRIER_FLAGS(t.flags),
+                })
+            })
+            .collect();
+        let mut groups = Vec::with_capacity(3);
+        if !g.is_empty() {
+            groups.push(D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: g.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: g.as_ptr(),
+                },
+            });
+        }
+        if !buf.is_empty() {
+            groups.push(D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: buf.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: buf.as_ptr(),
+                },
+            });
+        }
+        if !tex.is_empty() {
+            groups.push(D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: tex.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pTextureBarriers: tex.as_ptr(),
+                },
+            });
+        }
+        if !groups.is_empty() {
+            // SAFETY: `list7` is open and `g`/`buf`/`tex` stay alive across `Barrier`.
+            unsafe { list7.Barrier(&groups) };
+        }
+    }
+
     fn plain_list(&self) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
         // SAFETY: plain creation.
         unsafe {
@@ -2673,7 +2966,9 @@ impl Player {
                 // SAFETY: as above.
                 unsafe { list.EndQuery(*heap, D3D12_QUERY_TYPE_TIMESTAMP, **next) };
                 let category = match c {
-                    Cmd::Barriers { .. } | Cmd::GlobalSync {} => "barriers",
+                    Cmd::Barriers { .. } | Cmd::GlobalSync {} | Cmd::EnhancedBarriers { .. } => {
+                        "barriers"
+                    }
                     Cmd::Dispatch { .. } if clamps.contains(&bound) => "argument clamps (ours)",
                     Cmd::Dispatch { .. } if compares.contains(&bound) => {
                         "hash and compare passes (ours)"
@@ -2714,8 +3009,11 @@ impl Player {
     fn copy_kind(&self, c: &Cmd) -> &'static str {
         let pc = |id: u32| {
             self.objects.get(&id).is_some_and(|o| {
-                matches!(&self.frame.resources[o.index].place,
-                    Place::Committed { props, .. } if gpu::seen(props) != Seen::No)
+                matches!(
+                    &self.frame.resources[o.index].place,
+                    Place::Committed { props, .. } | Place::Committed3 { props, .. }
+                        if gpu::seen(props) != Seen::No
+                )
             })
         };
         let res = |l: &Loc| match l {
@@ -2901,6 +3199,11 @@ impl Player {
                     barriers(l, &all);
                 }
                 Cmd::GlobalSync {} => self.wait_for_all(l),
+                Cmd::EnhancedBarriers {
+                    globals,
+                    buffers,
+                    textures,
+                } => self.enhanced_barriers(l, globals, buffers, textures),
                 Cmd::Heaps { heaps } => {
                     let all: Vec<Option<ID3D12DescriptorHeap>> = heaps
                         .iter()

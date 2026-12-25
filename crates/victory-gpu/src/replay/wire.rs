@@ -337,6 +337,49 @@ wire_enum! {
     }
 }
 
+wire_struct! {
+    /// One global barrier inside an `ID3D12GraphicsCommandList7::Barrier` call.
+    EnhancedGlobal {
+        sync_before: i32,
+        sync_after: i32,
+        access_before: i32,
+        access_after: i32,
+    }
+}
+
+wire_struct! {
+    /// One buffer barrier inside an `ID3D12GraphicsCommandList7::Barrier` call.
+    EnhancedBuffer {
+        sync_before: i32,
+        sync_after: i32,
+        access_before: i32,
+        access_after: i32,
+        res: u32,
+        offset: u64,
+        size: u64,
+    }
+}
+
+wire_struct! {
+    /// One texture barrier inside an `ID3D12GraphicsCommandList7::Barrier` call.
+    EnhancedTexture {
+        sync_before: i32,
+        sync_after: i32,
+        access_before: i32,
+        access_after: i32,
+        layout_before: i32,
+        layout_after: i32,
+        res: u32,
+        index_or_first_mip: u32,
+        num_mips: u32,
+        first_slice: u32,
+        num_slices: u32,
+        first_plane: u32,
+        num_planes: u32,
+        flags: i32,
+    }
+}
+
 wire_enum! {
     /// A command of a list, objects by id, views by what they hold.
     Cmd {
@@ -375,12 +418,13 @@ wire_enum! {
         33 DepthBounds { min: f32, max: f32 },
         34 GlobalSync {},
         35 ClearUavFloat { heap: u32, index: u32, view: Slot, color: [f32; 4], rects: Vec<[i32; 4]> },
+        36 EnhancedBarriers { globals: Vec<EnhancedGlobal>, buffers: Vec<EnhancedBuffer>, textures: Vec<EnhancedTexture> },
     }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 35;
+const LAST_CMD: u8 = 36;
 
 impl Cmd {
     /// The commands of a list's bytes.
@@ -413,7 +457,10 @@ impl Cmd {
     }
 
     pub fn is_barrier(&self) -> bool {
-        matches!(self, Cmd::Barriers { .. } | Cmd::GlobalSync {})
+        matches!(
+            self,
+            Cmd::Barriers { .. } | Cmd::GlobalSync {} | Cmd::EnhancedBarriers { .. }
+        )
     }
 
     /// Whether it runs the pipeline bound.
@@ -460,6 +507,23 @@ wire_enum! {
         1 Placed { heap: u32, offset: u64 },
         /// A swap chain's buffer.
         2 BackBuffer {},
+        /// Enhanced-barrier committed resource (`ID3D12Device10::CreateCommittedResource3`).
+        3 Committed3 { props: HeapProps, flags: i32, layout: i32 },
+        /// Enhanced-barrier placed resource (`ID3D12Device10::CreatePlacedResource2`).
+        4 Placed2 { heap: u32, offset: u64, layout: i32 },
+        /// Enhanced-barrier reserved resource (`ID3D12Device10::CreateReservedResource2`).
+        5 Reserved2 { layout: i32 },
+    }
+}
+
+impl Place {
+    /// Whether the resource was created with the Enhanced Barriers `Create*Resource2/3`
+    /// API (tracks `D3D12_BARRIER_LAYOUT` and does not implicitly decay to `COMMON`).
+    pub fn is_enhanced(&self) -> bool {
+        matches!(
+            self,
+            Place::Committed3 { .. } | Place::Placed2 { .. } | Place::Reserved2 { .. }
+        )
     }
 }
 

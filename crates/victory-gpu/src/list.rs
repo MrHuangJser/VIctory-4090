@@ -236,6 +236,7 @@ pub(crate) fn external(this: This, work: External) -> bool {
 #[cfg(windows)]
 fn run_external(this: This, work: External) {
     with_state(this, |host, state| {
+        host.flush_pending_barriers();
         if work(host) {
             state.replay(host);
         }
@@ -1214,6 +1215,19 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             if b.flags & BEGIN_ONLY != 0 {
                 return None;
             }
+            if crate::barriers::title_enhanced()
+                && list.enhanced_list7().is_some()
+                && crate::resource::host_copy(b.first).is_some_and(|c| c.is_enhanced())
+            {
+                crate::barriers::title_transition(
+                    list,
+                    b.first as usize,
+                    b.second as u32,
+                    (b.second >> 32) as u32,
+                    b.last as u32,
+                );
+                return None;
+            }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
             let wanted = clamp_state_for_list(list, crate::host::texture_state(b.last as u32));
@@ -1226,47 +1240,73 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 last: u64::from(crate::host::legal_state(texture, wanted)),
             })
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host strips `ALLOW_UNORDERED_ACCESS` from depth
-                // textures): use `existing_twin` (`Order 4`) so a pure barrier
-                // never triggers eager `ensure_twin()` allocation. When no twin
-                // exists for a `depth_and_unordered` texture, zero host UAV
-                // writes can have happened against it, so skip without
-                // instantiating the depth texture or emitting an illegal UAV
-                // barrier. For ordinary textures, verify `legal_state(h, 0x8) == 0x8`.
-                match crate::resource::existing_twin(b.first) {
-                    Some(twin) => twin.colour.texture.as_raw().cast_const().cast(),
-                    None => {
-                        if crate::resource::depth_and_unordered(b.first) {
-                            return None;
-                        }
-                        let h = crate::resource::host_resource(b.first)?;
-                        if crate::host::legal_state(h, 0x8) != 0x8 {
-                            return None;
-                        }
-                        h.as_raw().cast_const().cast()
-                    }
+        1 => {
+            if crate::barriers::title_enhanced()
+                && ((!b.first.is_null()
+                    && crate::resource::host_copy(b.first).is_some_and(|c| c.is_enhanced()))
+                    || (b.second != 0
+                        && crate::resource::host_copy(b.second as This)
+                            .is_some_and(|c| c.is_enhanced())))
+            {
+                return None;
+            }
+            Some(Barrier {
+                first: if b.first.is_null() {
+                    b.first
+                } else {
+                    host(b.first)?
+                },
+                second: if b.second == 0 {
+                    0
+                } else {
+                    host(b.second as This)? as u64
+                },
+                ..*b
+            })
+        }
+        2 => {
+            if !b.first.is_null()
+                && crate::barriers::title_enhanced()
+                && crate::resource::existing_twin(b.first).is_none()
+                && let Some(copy) = crate::resource::host_copy(b.first)
+                && copy.is_enhanced()
+            {
+                if !crate::resource::depth_and_unordered(b.first)
+                    && crate::host::legal_state(&copy.texture, 0x8) == 0x8
+                {
+                    crate::barriers::uav_or_legacy_in_list(list, &copy.texture);
                 }
-            },
-            ..*b
-        }),
+                return None;
+            }
+            Some(Barrier {
+                first: if b.first.is_null() {
+                    b.first
+                } else {
+                    // A depth texture's unordered access is its colour twin's
+                    // (the host strips `ALLOW_UNORDERED_ACCESS` from depth
+                    // textures): use `existing_twin` (`Order 4`) so a pure barrier
+                    // never triggers eager `ensure_twin()` allocation. When no twin
+                    // exists for a `depth_and_unordered` texture, zero host UAV
+                    // writes can have happened against it, so skip without
+                    // instantiating the depth texture or emitting an illegal UAV
+                    // barrier. For ordinary textures, verify `legal_state(h, 0x8) == 0x8`.
+                    match crate::resource::existing_twin(b.first) {
+                        Some(twin) => twin.colour.texture.as_raw().cast_const().cast(),
+                        None => {
+                            if crate::resource::depth_and_unordered(b.first) {
+                                return None;
+                            }
+                            let h = crate::resource::host_resource(b.first)?;
+                            if crate::host::legal_state(h, 0x8) != 0x8 {
+                                return None;
+                            }
+                            h.as_raw().cast_const().cast()
+                        }
+                    }
+                },
+                ..*b
+            })
+        }
         _ => None,
     }
 }
@@ -1647,6 +1687,9 @@ impl Drop for StateBarrierGuard<'_> {
         if !self.owner {
             return;
         }
+        if !std::thread::panicking() {
+            self.list.flush_pending_barriers();
+        }
         let ptr = std::ptr::from_ref(self.list) as usize;
         PENDING_STATE_BARRIERS.with_borrow_mut(|pending| {
             if pending.list_ptr == ptr {
@@ -1689,6 +1732,7 @@ pub(crate) fn batch_state_barriers(list: &crate::host::HostList) -> StateBarrier
 /// or TLAS build) so command-list barrier ordering stays exact.
 #[cfg(windows)]
 pub(crate) fn flush_state_barriers(list: &crate::host::HostList) {
+    list.flush_pending_barriers();
     let ptr = std::ptr::from_ref(list) as usize;
     PENDING_STATE_BARRIERS.with_borrow_mut(|pending| {
         if pending.list_ptr == ptr && !pending.barriers.is_empty() {
@@ -4390,6 +4434,7 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         flush_pending_narrow(this);
         with_state_on(host_list_held(this), this, "execute_indirect", |list, s| {
+            list.flush_pending_barriers();
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
@@ -6590,12 +6635,42 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
     });
 }
 
+/// Replays a thin-list serialized `BarrierX` payload directly into native
+/// Enhanced Texture & Global Barriers (`VICTORY_ENHANCED_TEXTURES`).
+#[cfg(windows)]
+pub(crate) fn replay_enhanced_barrier_groups(this: This, bytes: &[u8]) {
+    if let Some(list) = host_list_held(this)
+        && list.enhanced_list7().is_some()
+    {
+        list.title_call_barrier();
+        let orders_indirect = crate::barriers::title_groups_serialized(list, bytes);
+        with_state(this, |_, state| state.synced());
+        if orders_indirect {
+            title_wait(this, true);
+        }
+    }
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(windows)]
+    if count > 0
+        && crate::barriers::title_enhanced()
+        && let Some(list) = host_list_held(this)
+        && list.enhanced_list7().is_some()
+    {
+        list.title_call_barrier();
+        let orders_indirect = crate::barriers::title_groups(list, count, groups);
+        with_state(this, |_, state| state.synced());
+        if orders_indirect {
+            title_wait(this, true);
+        }
+        return;
+    }
     // The groups are read only where what they say is used: in diagnostics
     // builds, or with `VICTORY_GROUP_WAITS` set. Else every call waits, as
     // before, and nothing of them is looked at.

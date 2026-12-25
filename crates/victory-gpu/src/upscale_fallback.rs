@@ -121,12 +121,13 @@ fn read_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 /// state), at `size`. Whether it was recorded.
 pub(crate) fn record(
     host: &Host,
-    list: &ID3D12GraphicsCommandList,
+    host_list: &crate::host::HostList,
     source: &ID3D12Resource,
     render: [u32; 2],
     output: &ID3D12Resource,
     size: [u32; 2],
 ) -> bool {
+    let list = &host_list.list;
     // SAFETY: live resources.
     let (s, o) = unsafe { (source.GetDesc(), output.GetDesc()) };
     let (Some(read), Some(store)) = (read_format(s.Format), store_format(o.Format)) else {
@@ -187,15 +188,10 @@ pub(crate) fn record(
         list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(2 * slot * p.step) });
         list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
-        // What reads the output next sees all of it.
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::transmute_copy(output) }),
-            },
-        }]);
     }
+    // What reads the output next sees all of it (Enhanced UAV barrier using
+    // in-list layout when `VICTORY_ENHANCED_TEXTURES=1`, Legacy UAV barrier otherwise).
+    crate::barriers::uav_or_legacy_in_list(host_list, output);
     true
 }
 
@@ -228,7 +224,7 @@ pub fn upscale(up: &Upscale) -> bool {
             if read & SHADER_READ == 0 || write != UNORDERED {
                 return false;
             }
-            if !record(host, &host_list.list, &source, render, &target, size) {
+            if !record(host, host_list, &source, render, &target, size) {
                 return false;
             }
             crate::external::output_written(output);

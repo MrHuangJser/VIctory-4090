@@ -1805,3 +1805,66 @@ fn first_bind_serializes_concurrent_first_binds_then_bypasses_lock() {
     first.reset();
     assert!(!first.done());
 }
+
+#[test]
+fn r2_classify_root_desc_param_splits_static_data_rtas_and_ignores_volatile() {
+    let mut static_data = 0u64;
+    let mut rtas = 0u64;
+
+    // Root CBV with DATA_STATIC_WHILE_SET_AT_EXECUTE -> static_data_params only.
+    classify_root_desc_param(
+        D3D12_ROOT_PARAMETER_TYPE_CBV,
+        0,
+        1,
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+        &mut static_data,
+        &mut rtas,
+    );
+    // TLAS SRV (SLOT_TLAS_BASE..=SLOT_TLAS_MAX) with DATA_STATIC_WHILE_SET_AT_EXECUTE -> rtas_params only.
+    classify_root_desc_param(
+        D3D12_ROOT_PARAMETER_TYPE_SRV,
+        victory_shader::emit::SLOT_TLAS_BASE,
+        4,
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+        &mut static_data,
+        &mut rtas,
+    );
+    classify_root_desc_param(
+        D3D12_ROOT_PARAMETER_TYPE_SRV,
+        victory_shader::emit::SLOT_TLAS_MAX,
+        7,
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+        &mut static_data,
+        &mut rtas,
+    );
+    // DATA_VOLATILE root SRV/UAV (SLOT_STRIDES, SLOT_MEMORY, root UAV) -> neither mask.
+    classify_root_desc_param(
+        D3D12_ROOT_PARAMETER_TYPE_SRV,
+        victory_shader::emit::SLOT_STRIDES,
+        2,
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+        &mut static_data,
+        &mut rtas,
+    );
+    classify_root_desc_param(
+        D3D12_ROOT_PARAMETER_TYPE_UAV,
+        victory_shader::emit::SLOT_SAMPLED,
+        3,
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+        &mut static_data,
+        &mut rtas,
+    );
+    // Out-of-range param index >= 64 -> safely ignored.
+    classify_root_desc_param(
+        D3D12_ROOT_PARAMETER_TYPE_CBV,
+        1,
+        64,
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+        &mut static_data,
+        &mut rtas,
+    );
+
+    assert_eq!(static_data, 1u64 << 1);
+    assert_eq!(rtas, (1u64 << 4) | (1u64 << 7));
+    assert_eq!(static_data & rtas, 0);
+}

@@ -1964,6 +1964,81 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// 3-slot ring of layer-owned Legacy textures (`D3D12_RESOURCE_STATE_COMMON`)
+/// used to snapshot Enhanced title depth/motion inputs before DLSS-G tags them
+/// at Present (`P0-R2-2(c)`), keeping Streamline 100% isolated from Enhanced layouts.
+struct LegacyFgCache {
+    device_raw: usize,
+    spec: (u64, u32, i32),
+    ring: Vec<ID3D12Resource>,
+    turn: usize,
+}
+
+// SAFETY: `ID3D12Resource` COM handles are free-threaded.
+unsafe impl Send for LegacyFgCache {}
+
+static FG_DEPTH_CACHE: Mutex<Option<LegacyFgCache>> = Mutex::new(None);
+static FG_MOTION_CACHE: Mutex<Option<LegacyFgCache>> = Mutex::new(None);
+
+fn copy_enhanced_to_legacy_fg(
+    cache: &Mutex<Option<LegacyFgCache>>,
+    host: &crate::host::HostList,
+    tex: &Arc<crate::resource::HostTexture>,
+) -> Option<ID3D12Resource> {
+    let h = crate::host::host()?;
+    // SAFETY: live D3D12 texture.
+    let mut desc = unsafe { tex.texture.GetDesc() };
+    let spec = (desc.Width, desc.Height, desc.Format.0);
+    let dev_raw = h.device.as_raw() as usize;
+    let dst = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_new = guard.as_ref().is_none_or(|c| c.device_raw != dev_raw || c.spec != spec || c.ring.is_empty());
+        if needs_new {
+            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut ring = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let mut res: Option<ID3D12Resource> = None;
+                // SAFETY: plain committed Legacy texture creation in `COMMON`.
+                let ok = unsafe {
+                    h.device.CreateCommittedResource(
+                        &props,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut res,
+                    )
+                };
+                if ok.is_err() {
+                    return None;
+                }
+                ring.push(res?);
+            }
+            *guard = Some(LegacyFgCache { device_raw: dev_raw, spec, ring, turn: 0 });
+        }
+        let c = guard.as_mut()?;
+        let slot = c.ring[c.turn % c.ring.len()].clone();
+        c.turn = c.turn.wrapping_add(1);
+        slot
+    };
+    crate::barriers::around_in_list(
+        host,
+        tex,
+        crate::barriers::ACCESS_COPY_SOURCE,
+        crate::barriers::LAYOUT_COPY_SOURCE,
+        || {
+            // SAFETY: open command list; `dst` is a layer-owned Legacy texture in
+            // `COMMON` (implicitly promotes to `COPY_DEST` and decays to `COMMON`).
+            unsafe {
+                host.list.CopyResource(&dst, &tex.texture);
+            }
+        },
+    );
+    host.keep(&dst);
+    Some(dst)
+}
+
 /// Frame generation: what the present after this list's submission tags,
 /// noted on the host list ([`submitted`] then makes it the latest).
 fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
@@ -1982,9 +2057,18 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
                 view_space_to_meters = up.view_space_to_meters, "FSR 4: recorded upscale inputs");
         });
     }
+    let (depth_src, motion_src) = if crate::barriers::title_enhanced() && dlss_fg_active() {
+        let d = copy_enhanced_to_legacy_fg(&FG_DEPTH_CACHE, host, &depth)
+            .map_or_else(|| Source::Host(depth), |r| Source::Fixed(r, 0));
+        let m = copy_enhanced_to_legacy_fg(&FG_MOTION_CACHE, host, &motion)
+            .map_or_else(|| Source::Host(motion), |r| Source::Fixed(r, 0));
+        (d, m)
+    } else {
+        (Source::Host(depth), Source::Host(motion))
+    };
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms, view_space_to_meters: up.view_space_to_meters, pose: None });
+    pending.push(Noted { id, depth: depth_src, motion: motion_src, camera: up.camera, frame_ms: up.frame_ms, view_space_to_meters: up.view_space_to_meters, pose: None });
     drop(pending);
     *LAST_SCENE_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     host.mark_upscale(id);
@@ -2006,6 +2090,8 @@ struct Noted {
 pub(crate) struct Inputs {
     pub(crate) depth: (ID3D12Resource, u32),
     pub(crate) motion: (ID3D12Resource, u32),
+    pub(crate) depth_host: Option<Arc<crate::resource::HostTexture>>,
+    pub(crate) motion_host: Option<Arc<crate::resource::HostTexture>>,
     pub(crate) camera: plan::Camera,
     pub(crate) frame_ms: f32,
     pub(crate) view_space_to_meters: f32,
@@ -2013,6 +2099,13 @@ pub(crate) struct Inputs {
 }
 
 impl Source {
+    fn host_texture(&self) -> Option<Arc<crate::resource::HostTexture>> {
+        match self {
+            Source::Host(t) => Some(t.clone()),
+            Source::Fixed(..) => None,
+        }
+    }
+
     fn current(&self) -> (ID3D12Resource, u32) {
         match self {
             Source::Host(t) => (t.texture.clone(), t.state.load(Relaxed)),
@@ -2042,7 +2135,16 @@ pub(crate) fn fresh_inputs() -> Option<Inputs> {
     let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
     let n = latest.as_ref().filter(|n| n.id > PRESENTED_ID.load(Relaxed))?;
     PRESENTED_ID.store(n.id, Relaxed);
-    Some(Inputs { depth: n.depth.current(), motion: n.motion.current(), camera: n.camera, frame_ms: n.frame_ms, view_space_to_meters: n.view_space_to_meters, pose: n.pose })
+    Some(Inputs {
+        depth: n.depth.current(),
+        motion: n.motion.current(),
+        depth_host: n.depth.host_texture(),
+        motion_host: n.motion.host_texture(),
+        camera: n.camera,
+        frame_ms: n.frame_ms,
+        view_space_to_meters: n.view_space_to_meters,
+        pose: n.pose,
+    })
 }
 
 /// How many title presents after the last sign of a movie frame generation
@@ -2345,32 +2447,28 @@ fn bypass_dlss_pass(
     let (in_desc, out_desc) = unsafe { (colour.0.GetDesc(), output.0.GetDesc()) };
     let has_jitter = jitter[0].abs() > 1e-4 || jitter[1].abs() > 1e-4;
     if render == out_size && in_desc.Format == out_desc.Format && !has_jitter {
-        let in_state = D3D12_RESOURCE_STATES(colour.1 as i32);
-        let out_state = D3D12_RESOURCE_STATES(output.1 as i32);
-        let mut pre = Vec::with_capacity(2);
-        if in_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
-            pre.push(crate::host::transition(&colour.0, in_state, D3D12_RESOURCE_STATE_COPY_SOURCE));
-        }
-        if out_state != D3D12_RESOURCE_STATE_COPY_DEST {
-            pre.push(crate::host::transition(&output.0, out_state, D3D12_RESOURCE_STATE_COPY_DEST));
-        }
-        // SAFETY: open command list and valid resource barriers/copy.
-        unsafe {
-            if !pre.is_empty() {
-                crate::barstat::rb(&host.list, &pre);
-            }
-            host.list.CopyResource(&output.0, &colour.0);
-            let mut post = Vec::with_capacity(2);
-            if in_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
-                post.push(crate::host::transition(&colour.0, D3D12_RESOURCE_STATE_COPY_SOURCE, in_state));
-            }
-            if out_state != D3D12_RESOURCE_STATE_COPY_DEST {
-                post.push(crate::host::transition(&output.0, D3D12_RESOURCE_STATE_COPY_DEST, out_state));
-            }
-            if !post.is_empty() {
-                crate::barstat::rb(&host.list, &post);
-            }
-        }
+        crate::barriers::bracket_raw_in_list(
+            host,
+            &colour.0,
+            colour.1,
+            crate::barriers::ACCESS_COPY_SOURCE,
+            crate::barriers::LAYOUT_COPY_SOURCE,
+            || {
+                crate::barriers::bracket_raw_in_list(
+                    host,
+                    &output.0,
+                    output.1,
+                    crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::LAYOUT_COPY_DEST,
+                    || {
+                        // SAFETY: open command list and compatible live textures.
+                        unsafe {
+                            host.list.CopyResource(&output.0, &colour.0);
+                        }
+                    },
+                );
+            },
+        );
         return true;
     }
 
@@ -2527,9 +2625,31 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
+    let mut eval_textures = textures.clone();
+    let enhanced = crate::barriers::title_enhanced();
+    let mut saved_enhanced: Vec<(Arc<crate::resource::HostTexture>, crate::barriers::SavedLayouts)> = Vec::new();
+    if enhanced {
+        for i in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT] {
+            if eval_textures[i].is_some()
+                && !up.resources[i].0.is_null()
+                && let Some(tex) = crate::resource::host_copy(up.resources[i].0)
+                && let Some(saved) = crate::barriers::to_common_in_list(host, &tex)
+            {
+                if let Some(entry) = eval_textures[i].as_mut() {
+                    entry.1 = 0; // D3D12_RESOURCE_STATE_COMMON
+                }
+                saved_enhanced.push((tex, saved));
+            }
+        }
+    }
     #[cfg(feature = "diagnostics")]
     let wbi_tok = host.wbi_begin(|| format!("dlss_eval id={id}"));
-    let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id);
+    let recorded = record(host.list.as_raw(), &eval_textures, &camera, up.pre_exposure, id);
+    if enhanced {
+        for (tex, saved) in saved_enhanced {
+            crate::barriers::from_common_in_list(host, &tex, saved);
+        }
+    }
     #[cfg(feature = "diagnostics")]
     host.wbi_end(wbi_tok);
     let recorded = match recorded {
@@ -3189,11 +3309,30 @@ pub(crate) fn before_target_draw(
     const COPY_SOURCE: u32 = 0x800;
     {
         let _cm_span = crate::cardmeter::NamedSpanGuard::begin(&list.list, "streamline_hudless_copy");
-        crate::list::ensure_state(list, target, COPY_SOURCE);
-        // SAFETY: an open list; the source is in the copy source state in it,
-        // ours stays a copy's destination; same size, one level, formats of one
-        // family.
-        unsafe { list.list.CopyResource(&copy, texture) };
+        if crate::barriers::title_enhanced()
+            && crate::resource::host_copy_by_raw(texture.as_raw() as usize)
+                .is_some_and(|t| t.is_enhanced())
+        {
+            crate::barriers::bracket_raw_in_list(
+                list,
+                texture,
+                0,
+                crate::barriers::ACCESS_COPY_SOURCE,
+                crate::barriers::LAYOUT_COPY_SOURCE,
+                || {
+                    // SAFETY: an open list; the Enhanced source is bracketed into
+                    // `LAYOUT_COPY_SOURCE`, ours stays a copy's destination; same size,
+                    // one level, formats of one family.
+                    unsafe { list.list.CopyResource(&copy, texture) };
+                },
+            );
+        } else {
+            crate::list::ensure_state(list, target, COPY_SOURCE);
+            // SAFETY: an open list; the source is in the copy source state in it,
+            // ours stays a copy's destination; same size, one level, formats of one
+            // family.
+            unsafe { list.list.CopyResource(&copy, texture) };
+        }
     }
     list.keep(&copy);
     list.keep(texture);

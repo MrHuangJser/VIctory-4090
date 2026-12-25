@@ -24,6 +24,8 @@ use super::Staging;
 use crate::object::This;
 use crate::resource::HostTexture;
 
+mod detile_gpu;
+
 /// [`HostTexture::ahead`]: no upload was asked for yet; one is on its way
 /// here; it has run; one was recorded into a list.
 pub(crate) const NONE: u8 = 0;
@@ -179,6 +181,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
+        || (copy.is_enhanced() && !copy.is_uniform_common())
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
@@ -217,17 +220,28 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     Some(Taken::New(job))
 }
 
-/// Sends a job of [`take`] on its way. Checks `WORKERS_CLOSED` under the same
-/// `QUEUE.0` mutex that the last exiting worker acquires before closing and
-/// draining, so a racing `send()` can never strand a `PENDING` job (`P1-B11`).
+/// Sends a job of [`take`] on its way, routing eligible large BC1–BC7 2D
+/// textures to the dedicated `COMPUTE` GPU-detile queue when `VICTORY_GPU_DETILE`
+/// is active and falling back non-blockingly to the CPU `CopyQueue` workers.
 pub(crate) fn send(job: &Arc<Job>) {
+    if detile_gpu::try_send(job) {
+        return;
+    }
+    enqueue_cpu(job.clone());
+}
+
+/// Enqueues `job` onto the CPU + `CopyQueue` workers. Checks `WORKERS_CLOSED`
+/// under the same `QUEUE.0` mutex that the last exiting worker acquires before
+/// closing and draining, so a racing `send()` can never strand a `PENDING` job
+/// (`P1-B11`).
+pub(super) fn enqueue_cpu(job: Arc<Job>) {
     let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
     if WORKERS_CLOSED.load(Ordering::Acquire) {
         drop(queue);
-        rollback_failed(vec![job.clone()], false);
+        rollback_failed(vec![job], false);
         return;
     }
-    queue.push_back(job.clone());
+    queue.push_back(job);
     drop(queue);
     QUEUE.1.notify_one();
 }
@@ -248,6 +262,7 @@ pub(crate) fn drain() -> usize {
     DRAINING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let _guard = DrainGuard;
     QUEUE.1.notify_all();
+    detile_gpu::notify_all();
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = way.len();
     let started = std::time::Instant::now();
@@ -283,6 +298,7 @@ pub(crate) fn listed(copy: &HostTexture) -> bool {
     DRAINING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let _guard = DrainGuard;
     QUEUE.1.notify_all();
+    detile_gpu::notify_all();
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     while way.contains_key(&copy.serial) && started.elapsed().as_millis() < 1000 {
@@ -788,6 +804,7 @@ pub(crate) fn wait_pending(resources: &[This]) -> usize {
     DRAINING.fetch_add(1, Ordering::AcqRel);
     let _guard = DrainGuard;
     QUEUE.1.notify_all();
+    detile_gpu::notify_all();
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     while serials.iter().any(|s| way.contains_key(s)) && started.elapsed().as_millis() < 2000 {

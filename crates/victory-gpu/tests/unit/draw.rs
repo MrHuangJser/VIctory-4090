@@ -465,3 +465,213 @@ fn distant_window_emissive_ps_matches_pixel_stage_only() {
         D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
     );
 }
+
+#[test]
+fn r2_reconcile_root_epochs_selectively_dirties_static_data_and_rtas_only() {
+    use super::{RootConstSlot, reconcile_root_epochs};
+
+    let static_data_params: u64 = (1 << 1) | (1 << 2);
+    let rtas_params: u64 = 1 << 5;
+    let volatile_params: u64 = (1 << 0) | (1 << 3);
+
+    let mut prev = (10u64, 100u64, 20u32, 30u32);
+    let mut va_mask = static_data_params | rtas_params | volatile_params;
+    let mut table_mask = 0b1010u64;
+    let mut dirty = 0u64;
+    let mut consts = [RootConstSlot::default(), RootConstSlot::default()];
+    consts[0].len = 4;
+    consts[1].len = 2;
+
+    // 1. Unchanged 4-tuple epoch: nothing dirtied or cleared.
+    reconcile_root_epochs(
+        &mut prev,
+        (10, 100, 20, 30),
+        static_data_params,
+        rtas_params,
+        &mut va_mask,
+        &mut table_mask,
+        &mut dirty,
+        &mut consts,
+    );
+    assert_eq!(dirty, 0);
+    assert_eq!(va_mask, static_data_params | rtas_params | volatile_params);
+    assert_eq!(table_mask, 0b1010);
+    assert_eq!((consts[0].len, consts[1].len), (4, 2));
+
+    // 2. Buffer `write_epoch` bump: ONLY `static_data_params` dirtied (RTAS & volatile untouched).
+    reconcile_root_epochs(
+        &mut prev,
+        (10, 101, 20, 30),
+        static_data_params,
+        rtas_params,
+        &mut va_mask,
+        &mut table_mask,
+        &mut dirty,
+        &mut consts,
+    );
+    assert_eq!(dirty, static_data_params);
+    assert_eq!(dirty & rtas_params, 0);
+    assert_eq!(dirty & volatile_params, 0);
+    assert_eq!(va_mask, static_data_params | rtas_params | volatile_params);
+    assert_eq!(table_mask, 0b1010);
+
+    // Simulate re-binding param 1 (clears bit 1) while param 2 stays dirty.
+    dirty &= !(1u64 << 1);
+    assert_eq!(dirty, 1u64 << 2);
+
+    // 3. `tlas_epoch` bump: adds ONLY `rtas_params` without disturbing remaining dirty bits or volatile bits.
+    reconcile_root_epochs(
+        &mut prev,
+        (10, 101, 20, 31),
+        static_data_params,
+        rtas_params,
+        &mut va_mask,
+        &mut table_mask,
+        &mut dirty,
+        &mut consts,
+    );
+    assert_eq!(dirty, (1u64 << 2) | rtas_params);
+    assert_eq!(dirty & volatile_params, 0);
+
+    // 4. `tex_write_epoch` bump: dirties `static_data_params` again.
+    dirty = 0;
+    reconcile_root_epochs(
+        &mut prev,
+        (10, 101, 21, 31),
+        static_data_params,
+        rtas_params,
+        &mut va_mask,
+        &mut table_mask,
+        &mut dirty,
+        &mut consts,
+    );
+    assert_eq!(dirty, static_data_params);
+    assert_eq!(dirty & rtas_params, 0);
+
+    // 5. `reset_gen` bump (new command list recording): clears all cached masks and constants.
+    reconcile_root_epochs(
+        &mut prev,
+        (11, 101, 21, 31),
+        static_data_params,
+        rtas_params,
+        &mut va_mask,
+        &mut table_mask,
+        &mut dirty,
+        &mut consts,
+    );
+    assert_eq!(va_mask, 0);
+    assert_eq!(table_mask, 0);
+    assert_eq!(dirty, 0);
+    assert_eq!((consts[0].len, consts[1].len), (0, 0));
+    assert_eq!(prev, (11, 101, 21, 31));
+}
+
+#[test]
+fn r2_unified_tables_merges_multistage_entries_dedups_and_preserves_uav_writes() {
+    use super::{StageTableInput, UnifiedTables};
+    use victory_shader::resource::RootIndexedView;
+    use victory_shader::{ResourceType, RootType, UsedResource, WrittenUavs};
+
+    let used_entry = |slot: u8, table_offset_dwords: u32, kind: ResourceType| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 8,
+        user_data: 0,
+        slot,
+    };
+
+    let vs_used = [
+        used_entry(0, 0, ResourceType::Cbv),
+        used_entry(0, 16, ResourceType::Srv),
+    ];
+    let ps_used = [
+        used_entry(0, 16, ResourceType::Srv), // duplicate of VS entry -> must dedup
+        used_entry(0, 16, ResourceType::Uav), // same offset, distinct kind -> must keep separate
+        used_entry(0, 40, ResourceType::Uav), // extends max_dword to 40
+        used_entry(2, 8, ResourceType::Srv),  // distinct slot
+    ];
+    let iv_shared = RootIndexedView {
+        table_slot: 0,
+        constant_slot: 1,
+        constant_dword: 0,
+        byte_offset: 32,
+        shift: 5,
+    };
+    let iv_ps_only = RootIndexedView {
+        table_slot: 2,
+        constant_slot: 1,
+        constant_dword: 1,
+        byte_offset: 0,
+        shift: 5,
+    };
+
+    // Single-stage pipeline returns None (uses its own per-stage TablePlan).
+    let single = [StageTableInput {
+        used: &vs_used,
+        indexed: &[iv_shared],
+        written_uavs: &WrittenUavs::none(),
+        stores: false,
+        image_stores: false,
+        needs_table_strides: false,
+    }];
+    assert!(UnifiedTables::from_stages(&single).is_none());
+
+    // VS has `stores=false, image_stores=false` even with `WrittenUavs::all()` -> must NOT taint merged UAV writes.
+    // PS writes buffer UAV at ps_used[1] and image UAV at ps_used[2].
+    let ps_written = WrittenUavs {
+        all_buffer_uavs: false,
+        all_image_uavs: false,
+        buffer_uavs: vec![1],
+        image_uavs: vec![2],
+        root_buffer_uav_slots: vec![5],
+    };
+    let unified = UnifiedTables::from_stages(&[
+        StageTableInput {
+            used: &vs_used,
+            indexed: &[iv_shared],
+            written_uavs: &WrittenUavs::all(),
+            stores: false,
+            image_stores: false,
+            needs_table_strides: false,
+        },
+        StageTableInput {
+            used: &ps_used,
+            indexed: &[iv_shared, iv_ps_only],
+            written_uavs: &ps_written,
+            stores: true,
+            image_stores: true,
+            needs_table_strides: true,
+        },
+    ])
+    .expect("multi-stage graphics pipeline must produce UnifiedTables");
+
+    assert!(unified.stores);
+    assert!(unified.image_stores);
+    assert!(unified.needs_table_strides);
+    assert!(!unified.written_uavs.all_buffer_uavs);
+    assert!(!unified.written_uavs.all_image_uavs);
+    assert_eq!(unified.written_uavs.root_buffer_uav_slots, vec![5]);
+
+    // 2 groups: slot 0 (4 deduplicated entries: cbv@0, srv@16, uav@16, uav@40) and slot 2 (1 entry: srv@8).
+    assert_eq!(unified.plan.groups.len(), 2);
+    assert_eq!(unified.plan.direct.len(), 5);
+    let g0 = &unified.plan.groups[0];
+    assert_eq!(g0.slot, 0);
+    assert!(g0.has_cbv);
+    assert!(g0.has_uav);
+    assert_eq!(g0.max_dword, 40);
+    assert_eq!(g0.entries.len(), 4);
+    assert_eq!(g0.indexed, vec![iv_shared]);
+    // Remapped merged indices: [0]=cbv@0, [1]=srv@16, [2]=uav@16 (buf write), [3]=uav@40 (img write).
+    assert!(!unified.written_uavs.writes_used_buffer(1));
+    assert!(unified.written_uavs.writes_used_buffer(2));
+    assert!(!unified.written_uavs.writes_used_image(2));
+    assert!(unified.written_uavs.writes_used_image(3));
+    let g2 = &unified.plan.groups[1];
+    assert_eq!(g2.slot, 2);
+    assert_eq!(g2.entries.len(), 1);
+    assert_eq!(g2.indexed, vec![iv_ps_only]);
+}

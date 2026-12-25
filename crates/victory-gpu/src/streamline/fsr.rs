@@ -873,9 +873,24 @@ pub(crate) fn before_present(
         } else {
             camera::Pose::LEGACY
         };
-        let depth = Resource::texture(&inputs.depth.0, inputs.depth.1);
-        let motion = Resource::texture(&inputs.motion.0, inputs.motion.1);
         live.bars.before_prepare(list, &camera, size, (&inputs.depth.0, inputs.depth.1), (&inputs.motion.0, inputs.motion.1));
+        let list7: Option<ID3D12GraphicsCommandList7> = if crate::barriers::title_enhanced() {
+            list.cast().ok()
+        } else {
+            None
+        };
+        let saved_depth = list7
+            .as_ref()
+            .zip(inputs.depth_host.as_ref())
+            .and_then(|(l7, tex)| crate::barriers::to_common(l7, tex, false));
+        let saved_motion = list7
+            .as_ref()
+            .zip(inputs.motion_host.as_ref())
+            .and_then(|(l7, tex)| crate::barriers::to_common(l7, tex, false));
+        let depth_state = if saved_depth.is_some() { 0 } else { inputs.depth.1 };
+        let motion_state = if saved_motion.is_some() { 0 } else { inputs.motion.1 };
+        let depth = Resource::texture(&inputs.depth.0, depth_state);
+        let motion = Resource::texture(&inputs.motion.0, motion_state);
         // SAFETY: live textures.
         let (depth_desc, motion_desc) = unsafe { (inputs.depth.0.GetDesc(), inputs.motion.0.GetDesc()) };
         live.bars.note(size, [depth_desc.Width as u32, depth_desc.Height], [motion_desc.Width as u32, motion_desc.Height]);
@@ -904,6 +919,12 @@ pub(crate) fn before_present(
         // SAFETY: our context and a filled description of live textures in
         // the states they are in when `list` runs.
         let code = unsafe { (ffx.dispatch)(&mut **context, (&raw mut prepare).cast()) };
+        if let (Some(l7), Some(tex), Some(saved)) = (list7.as_ref(), inputs.depth_host.as_ref(), saved_depth) {
+            crate::barriers::from_common(l7, tex, saved, false);
+        }
+        if let (Some(l7), Some(tex), Some(saved)) = (list7.as_ref(), inputs.motion_host.as_ref(), saved_motion) {
+            crate::barriers::from_common(l7, tex, saved, false);
+        }
         if code == OK {
             prepared = true;
             once!(

@@ -24,7 +24,10 @@ use windows::core::{BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR};
 
 use super::hook::{self, method, noted_entry, orig};
 use super::states::{self, Change, States};
-use super::wire::{self, ALL, Barrier, Cmd, Loc, NONE, Part, Place, Slot, Va, Wire, slot};
+use super::wire::{
+    self, ALL, Barrier, Cmd, EnhancedBuffer, EnhancedGlobal, EnhancedTexture, Loc, NONE, Part,
+    Place, Slot, Va, Wire, slot,
+};
 use super::{gpu, pso, snap};
 
 type Ptr = *mut c_void;
@@ -552,11 +555,11 @@ impl Recorder {
         let desc = gpu::from_desc(&d);
         let id = self.id();
         let seen = match &place {
-            Place::Committed { props, .. } => gpu::seen(props),
-            Place::Placed { heap, .. } => lock(&self.heaps)
+            Place::Committed { props, .. } | Place::Committed3 { props, .. } => gpu::seen(props),
+            Place::Placed { heap, .. } | Place::Placed2 { heap, .. } => lock(&self.heaps)
                 .get(heap)
                 .map_or(gpu::Seen::No, |h| gpu::seen(&h.props)),
-            Place::BackBuffer {} => gpu::Seen::No,
+            Place::BackBuffer {} | Place::Reserved2 { .. } => gpu::Seen::No,
         };
         let subs = gpu::subresources(&desc);
         let is_buffer = desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
@@ -566,13 +569,17 @@ impl Recorder {
         } else {
             0
         };
-        let placed = matches!(place, Place::Placed { .. });
+        let placed = matches!(place, Place::Placed { .. } | Place::Placed2 { .. });
         let late = self.watching.load(Ordering::SeqCst);
         {
             let mut states = lock(&self.states);
             if !is_buffer {
-                let decays = d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 != 0;
-                states.add(id, subs, made_in as u32, decays);
+                if place.is_enhanced() {
+                    states.add_enhanced(id, subs, made_in as u32);
+                } else {
+                    let decays = d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 != 0;
+                    states.add(id, subs, made_in as u32, decays);
+                }
             }
             if placed {
                 states.in_use(id);
@@ -980,6 +987,18 @@ fn device_table(t: &mut [usize; hook::SLOTS]) {
     );
     set!(t, ID3D12Device1_Vtbl.CreatePipelineLibrary = create_library);
     set!(t, ID3D12Device2_Vtbl.CreatePipelineState = create_stream);
+    set!(
+        t,
+        ID3D12Device10_Vtbl.CreateCommittedResource3 = create_committed3
+    );
+    set!(
+        t,
+        ID3D12Device10_Vtbl.CreatePlacedResource2 = create_placed2
+    );
+    set!(
+        t,
+        ID3D12Device10_Vtbl.CreateReservedResource2 = create_reserved2
+    );
     let _ = device_rest(t);
 }
 
@@ -995,9 +1014,6 @@ fn device_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)]
         ID3D12Device8_Vtbl.CreateCommittedResource2,
         ID3D12Device8_Vtbl.CreatePlacedResource1,
         ID3D12Device8_Vtbl.CreateSamplerFeedbackUnorderedAccessView,
-        ID3D12Device10_Vtbl.CreateCommittedResource3,
-        ID3D12Device10_Vtbl.CreatePlacedResource2,
-        ID3D12Device10_Vtbl.CreateReservedResource2,
         ID3D12Device11_Vtbl.CreateSampler2,
     );
     NAMES
@@ -1703,6 +1719,135 @@ unsafe extern "system" fn create_placed(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn create_committed3(
+    this: Ptr,
+    props: *const D3D12_HEAP_PROPERTIES,
+    flags: D3D12_HEAP_FLAGS,
+    desc: *const D3D12_RESOURCE_DESC1,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear: *const D3D12_CLEAR_VALUE,
+    session: Ptr,
+    num_castable: u32,
+    castable: *const DXGI_FORMAT,
+    iid: *const GUID,
+    out: Out,
+) -> HRESULT {
+    // SAFETY: forwards caller arguments verbatim to the hooked device vtable.
+    unsafe {
+        let hr = own!(this, ID3D12Device10_Vtbl.CreateCommittedResource3)(
+            this,
+            props,
+            flags,
+            desc,
+            layout,
+            clear,
+            session,
+            num_castable,
+            castable,
+            iid,
+            out,
+        );
+        if let Some((r, p)) = made(hr, out) {
+            let place = Place::Committed3 {
+                props: gpu::from_props(&*props),
+                flags: flags.0,
+                layout: layout.0,
+            };
+            r.add(p, place, layout.0, clear_of(clear));
+        }
+        hr
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn create_placed2(
+    this: Ptr,
+    heap: Ptr,
+    offset: u64,
+    desc: *const D3D12_RESOURCE_DESC1,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear: *const D3D12_CLEAR_VALUE,
+    num_castable: u32,
+    castable: *const DXGI_FORMAT,
+    iid: *const GUID,
+    out: Out,
+) -> HRESULT {
+    // SAFETY: forwards caller arguments verbatim to the hooked device vtable.
+    unsafe {
+        let hr = own!(this, ID3D12Device10_Vtbl.CreatePlacedResource2)(
+            this,
+            heap,
+            offset,
+            desc,
+            layout,
+            clear,
+            num_castable,
+            castable,
+            iid,
+            out,
+        );
+        if let Some((r, p)) = made(hr, out) {
+            let heap = r.ids.get(heap as usize).unwrap_or_else(|| {
+                let id = r.id();
+                let d = borrow::<ID3D12Heap>(heap).GetDesc();
+                r.problem("a heap opened from existing memory: a replay makes one like it");
+                lock(&r.heaps).insert(id, heap_of(id, &d));
+                r.ids.set(heap as usize, id);
+                id
+            });
+            r.add(
+                p,
+                Place::Placed2 {
+                    heap,
+                    offset,
+                    layout: layout.0,
+                },
+                layout.0,
+                clear_of(clear),
+            );
+        }
+        hr
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn create_reserved2(
+    this: Ptr,
+    desc: *const D3D12_RESOURCE_DESC,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear: *const D3D12_CLEAR_VALUE,
+    session: Ptr,
+    num_castable: u32,
+    castable: *const DXGI_FORMAT,
+    iid: *const GUID,
+    out: Out,
+) -> HRESULT {
+    // SAFETY: forwards caller arguments verbatim to the hooked device vtable.
+    unsafe {
+        let hr = own!(this, ID3D12Device10_Vtbl.CreateReservedResource2)(
+            this,
+            desc,
+            layout,
+            clear,
+            session,
+            num_castable,
+            castable,
+            iid,
+            out,
+        );
+        if let Some((r, p)) = made(hr, out) {
+            r.add(
+                p,
+                Place::Reserved2 { layout: layout.0 },
+                layout.0,
+                clear_of(clear),
+            );
+        }
+        hr
+    }
+}
+
 unsafe extern "system" fn create_cbv(
     this: Ptr,
     desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC,
@@ -2321,13 +2466,16 @@ unsafe extern "system" fn enhanced_barrier(this: Ptr, n: u32, groups: *const D3D
     // SAFETY: the original call owns these arrays for the duration of the hook.
     unsafe {
         own!(this, ID3D12GraphicsCommandList7_Vtbl.Barrier)(this, n, groups);
-        if n == 0 {
+        if n == 0 || groups.is_null() {
             return;
         }
         // This is the full-queue synchronization emitted by host::place.
-        let first = &*groups;
-        if n == 1 && first.Type == D3D12_BARRIER_TYPE_GLOBAL && first.NumBarriers == 1 {
-            let barrier = &*first.Anonymous.pGlobalBarriers;
+        let slice = std::slice::from_raw_parts(groups, n as usize);
+        if slice.len() == 1
+            && slice[0].Type == D3D12_BARRIER_TYPE_GLOBAL
+            && slice[0].NumBarriers == 1
+        {
+            let barrier = &*slice[0].Anonymous.pGlobalBarriers;
             if barrier.SyncBefore == D3D12_BARRIER_SYNC_ALL
                 && barrier.SyncAfter == D3D12_BARRIER_SYNC_ALL
                 && barrier.AccessBefore == D3D12_BARRIER_ACCESS_COMMON
@@ -2337,9 +2485,76 @@ unsafe extern "system" fn enhanced_barrier(this: Ptr, n: u32, groups: *const D3D
                 return;
             }
         }
-        if let Some((r, _)) = of(this) {
-            r.problem("unsupported enhanced Barrier call is not recorded");
-        }
+        note_change(this, |r| {
+            let mut globals = Vec::new();
+            let mut buffers = Vec::new();
+            let mut textures = Vec::new();
+            for g in slice {
+                if g.NumBarriers == 0 {
+                    continue;
+                }
+                match g.Type {
+                    D3D12_BARRIER_TYPE_GLOBAL => {
+                        let ptr = g.Anonymous.pGlobalBarriers;
+                        if !ptr.is_null() {
+                            for b in std::slice::from_raw_parts(ptr, g.NumBarriers as usize) {
+                                globals.push(EnhancedGlobal {
+                                    sync_before: b.SyncBefore.0,
+                                    sync_after: b.SyncAfter.0,
+                                    access_before: b.AccessBefore.0,
+                                    access_after: b.AccessAfter.0,
+                                });
+                            }
+                        }
+                    }
+                    D3D12_BARRIER_TYPE_BUFFER => {
+                        let ptr = g.Anonymous.pBufferBarriers;
+                        if !ptr.is_null() {
+                            for b in std::slice::from_raw_parts(ptr, g.NumBarriers as usize) {
+                                buffers.push(EnhancedBuffer {
+                                    sync_before: b.SyncBefore.0,
+                                    sync_after: b.SyncAfter.0,
+                                    access_before: b.AccessBefore.0,
+                                    access_after: b.AccessAfter.0,
+                                    res: r.resource(std::mem::transmute_copy::<_, Ptr>(&b.pResource)),
+                                    offset: b.Offset,
+                                    size: b.Size,
+                                });
+                            }
+                        }
+                    }
+                    D3D12_BARRIER_TYPE_TEXTURE => {
+                        let ptr = g.Anonymous.pTextureBarriers;
+                        if !ptr.is_null() {
+                            for b in std::slice::from_raw_parts(ptr, g.NumBarriers as usize) {
+                                textures.push(EnhancedTexture {
+                                    sync_before: b.SyncBefore.0,
+                                    sync_after: b.SyncAfter.0,
+                                    access_before: b.AccessBefore.0,
+                                    access_after: b.AccessAfter.0,
+                                    layout_before: b.LayoutBefore.0,
+                                    layout_after: b.LayoutAfter.0,
+                                    res: r.resource(std::mem::transmute_copy::<_, Ptr>(&b.pResource)),
+                                    index_or_first_mip: b.Subresources.IndexOrFirstMipLevel,
+                                    num_mips: b.Subresources.NumMipLevels,
+                                    first_slice: b.Subresources.FirstArraySlice,
+                                    num_slices: b.Subresources.NumArraySlices,
+                                    first_plane: b.Subresources.FirstPlane,
+                                    num_planes: b.Subresources.NumPlanes,
+                                    flags: b.Flags.0,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Cmd::EnhancedBarriers {
+                globals,
+                buffers,
+                textures,
+            }
+        });
     }
 }
 
