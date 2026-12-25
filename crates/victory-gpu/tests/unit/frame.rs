@@ -101,8 +101,19 @@ fn pacing_owns_cap_yields_whenever_frame_generation_is_active() {
     set_generation_active(true);
     assert!(!pacing_owns_cap());
     set_generation_active(false);
-    assert_eq!(pacing_owns_cap(), cadence::enabled() || framepace::enabled());
+    assert_eq!(
+        pacing_owns_cap(),
+        framepace::enabled() || (cadence::enabled() && !async_present_pipeline())
+    );
     set_generation_active(was);
+}
+
+#[test]
+fn present_gate_is_disabled_under_async_present_pipeline() {
+    assert!(should_arm_present_gate(true, false, false));
+    assert!(!should_arm_present_gate(false, false, false));
+    assert!(!should_arm_present_gate(true, true, false));
+    assert!(!should_arm_present_gate(true, false, true));
 }
 
 #[cfg(windows)]

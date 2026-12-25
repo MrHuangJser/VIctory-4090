@@ -1463,21 +1463,18 @@ pub(super) fn sender() {
                     };
                     if crate::frame::pacing_owns_cap() {
                         // Single-authority non-FG pacing (`P0-R1-3`): bypass legacy
-                        // `send_present_pace` sleep loop, pre-record upcoming submits
-                        // while time remains before `gate.deadline()`, then wait the
-                        // precise `cadence::Gate` and pass its `Arrival` to `present_planes`.
-                        if let Some(gate) = crate::frame::take_gate() {
+                        // `send_present_pace` sleep loop (adaptive `framepace` holds
+                        // `WaitFrameEventX(FLIP)` synchronously under async submit;
+                        // synchronous-submit `cadence::Gate::wait` runs right before
+                        // `swap_chain.Present()` inside `present_planes` so compose,
+                        // HUD, recorder, and Streamline work never trigger overruns).
+                        // Only pre-record the next frame's handoff while the GPU
+                        // is still finishing the current frame so an already-ready
+                        // Present is never delayed by 0.2-0.5 ms.
+                        // SAFETY: plain D3D12 fence completion query.
+                        if unsafe { host.fence.GetCompletedValue() } < fence.saturating_sub(1) {
                             let mut preprep_blocked = false;
-                            while std::time::Instant::now() + std::time::Duration::from_micros(800)
-                                < gate.deadline()
-                            {
-                                if !try_preprep(&mut prepared_q, &mut preprep_blocked) {
-                                    break;
-                                }
-                            }
-                            if let Some(arrival) = gate.wait() {
-                                crate::frame::stash_arrival(arrival);
-                            }
+                            let _ = try_preprep(&mut prepared_q, &mut preprep_blocked);
                         }
                     } else {
                         let skip_pace =
@@ -1522,8 +1519,6 @@ pub(super) fn sender() {
                     }
                     SENDER_PRESENT_TICKET.set(Some((number, fence)));
                     run();
-                    // Drop any unconsumed gate arrival if `run()` returned early.
-                    let _ = crate::frame::take_arrival();
                     let now = std::time::Instant::now();
                     if let Some(prev) = last_present.replace(now) {
                         let dt_us = now.saturating_duration_since(prev).as_micros() as u64;

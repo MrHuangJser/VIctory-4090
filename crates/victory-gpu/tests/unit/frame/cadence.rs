@@ -75,7 +75,7 @@ fn split_releases_early_and_anchors_within_wake_tolerance() {
     assert!(split.release_at < split.deadline);
     fc.complete(INDEX, 0, &plan, now);
     let gate = split.released(0, &mut plan);
-    let deadline = gate.deadline();
+    let deadline = gate.deadline;
     assert!(fc.arm_gate(gate));
     let gate = fc.timer.as_mut().unwrap().cadence.pending.take().unwrap();
     // Arrival on time with small jitter stays on grid.

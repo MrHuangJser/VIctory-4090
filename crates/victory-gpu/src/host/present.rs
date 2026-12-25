@@ -1609,13 +1609,11 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             wbi::check_sync_point(&self.device, &self.queue, "before_present", None);
             crate::hang_watch::set_present(crate::hang_watch::PresentStage::SwapchainPresent);
-            let gate_arrival = crate::frame::take_arrival().or_else(|| {
-                if crate::frame::pacing_owns_cap() {
-                    crate::frame::take_gate().and_then(crate::frame::Gate::wait)
-                } else {
-                    None
-                }
-            });
+            let gate_arrival = if crate::frame::pacing_owns_cap() {
+                crate::frame::take_gate().and_then(crate::frame::Gate::wait)
+            } else {
+                None
+            };
             let gate_entry = std::time::Instant::now();
             let p1_start = self.begin_present_window();
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });

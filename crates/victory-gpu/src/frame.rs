@@ -64,23 +64,33 @@ static GENERATION_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Whether the most recent `swap_chain.Present` succeeded.
 static LAST_PRESENT_ACCEPTED: AtomicBool = AtomicBool::new(true);
 
-#[cfg(windows)]
-thread_local! {
-    static PENDING_ARRIVAL: std::cell::RefCell<Option<cadence::Arrival>> =
-        const { std::cell::RefCell::new(None) };
+/// Returns `true` when `Present()` runs asynchronously on `victory-send`
+/// (`host::late_free_present()`). Under async presentation, the title's next
+/// `WaitFrameEventX(FLIP)` can fire before the previous frame reaches
+/// `swap_chain.Present()`, so `cadence::Split` cannot defer `pacer.released()`
+/// to `victory-send` without lagging `pacer.anchor` by two frames (~48 ms) and
+/// driving `framepace` to its 50 ms ceiling.
+#[inline]
+fn async_present_pipeline() -> bool {
+    #[cfg(windows)]
+    {
+        crate::host::late_free_present()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
-/// Stashes a waited [`cadence::Arrival`] on the current thread (typically
-/// `victory-send`) so `host/present.rs` finishes it right after `Present()`.
-#[cfg(windows)]
-pub(crate) fn stash_arrival(arrival: cadence::Arrival) {
-    PENDING_ARRIVAL.with(|slot| *slot.borrow_mut() = Some(arrival));
-}
-
-/// Takes any stashed [`cadence::Arrival`] on the current thread.
-#[cfg(windows)]
-pub(crate) fn take_arrival() -> Option<cadence::Arrival> {
-    PENDING_ARRIVAL.with(|slot| slot.borrow_mut().take())
+/// Pure policy helper deciding whether `cadence::Split` should arm a present
+/// gate for a blocking `FLIP`.
+#[inline]
+pub(crate) const fn should_arm_present_gate(
+    gate_enabled: bool,
+    generating: bool,
+    async_present: bool,
+) -> bool {
+    gate_enabled && !generating && !async_present
 }
 
 /// Updates whether frame generation (DLSS-G or FSR-FG) currently owns present
@@ -107,13 +117,14 @@ pub(crate) fn note_last_present_accepted(accepted: bool) {
     LAST_PRESENT_ACCEPTED.store(accepted, Ordering::Relaxed);
 }
 
-/// Returns `true` when non-FG single-authority pacing (`VICTORY_PRESENT_GATE`
-/// or `VICTORY_FRAME_PACING`) owns the pacing budget so legacy
-/// `VICTORY_PRESENT_PACE` (`queue/behind.rs`) and `VICTORY_SEND_PRESENT_PACE`
-/// (`host/flight.rs`) automatically bypass without stacking sleeps.
+/// Returns `true` when non-FG single-authority pacing (`VICTORY_FRAME_PACING`
+/// or synchronous-submit `VICTORY_PRESENT_GATE`) owns the pacing budget so
+/// legacy `VICTORY_PRESENT_PACE` (`queue/behind.rs`) and
+/// `VICTORY_SEND_PRESENT_PACE` (`host/flight.rs`) bypass without stacking.
 #[inline]
 pub(crate) fn pacing_owns_cap() -> bool {
-    !GENERATION_ACTIVE.load(Ordering::Relaxed) && (cadence::enabled() || framepace::enabled())
+    !GENERATION_ACTIVE.load(Ordering::Relaxed)
+        && (framepace::enabled() || (cadence::enabled() && !async_present_pipeline()))
 }
 
 /// Leave the coupled millisecond override off when the loader could not
@@ -748,7 +759,7 @@ pub(crate) extern "system" fn wait(
         let interval_us = interval.as_micros() as u32;
         let reserve = if kind == FLIP && limit >= interval && !interval.is_zero() {
             cadence::GATE_ARMED.store(false, Ordering::Relaxed);
-            let direct = gate_enabled && !generating;
+            let direct = should_arm_present_gate(gate_enabled, generating, async_present_pipeline());
             timer
                 .cadence
                 .begin(now, interval, direct, 0)

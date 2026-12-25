@@ -211,12 +211,6 @@ pub(crate) fn take_gate() -> Option<Gate> {
 }
 
 impl Gate {
-    /// Target presentation instant for this gate.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn deadline(&self) -> Instant {
-        self.deadline
-    }
-
     fn anchor(&self, ready: Instant, entry: Instant, interval: Duration) -> Instant {
         // Bounded wake jitter stays on the original grid. Late work and
         // larger oversleeps start a fresh period with no catch-up credit.
