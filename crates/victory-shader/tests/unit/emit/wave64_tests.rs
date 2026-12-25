@@ -422,27 +422,36 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     shader
 }
 
-/// Dword 0 of the UAV after `shader` ran with root constants `constants`; none without a
-/// device that takes it.
+/// Dword 0 of the UAV after `shader` (a 64-lane wave shader) ran with root
+/// constants `constants`; none without a 64-lane SM 6.6 hardware device.
 fn dispatched(shader: &HostShader, constants: &[u32]) -> Option<u32> {
-    dispatched_words(shader, constants, 1).map(|words| words[0])
+    dispatched_words_for_wave(shader, constants, 1, 64).map(|words| words[0])
 }
 
-/// The first `dwords` dwords of the UAV after `shader` ran with root constants `constants`;
-/// none without a device that takes it.
+/// The first `dwords` dwords of the UAV after `shader` (a 32-lane wave shader)
+/// ran with root constants `constants`; none without a 32-lane SM 6.6 device.
 fn dispatched_words(shader: &HostShader, constants: &[u32], dwords: u32) -> Option<Vec<u32>> {
+    dispatched_words_for_wave(shader, constants, dwords, 32)
+}
+
+fn dispatched_words_for_wave(
+    shader: &HostShader,
+    constants: &[u32],
+    dwords: u32,
+    wave_lanes: u32,
+) -> Option<Vec<u32>> {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware device; not run");
         return None;
     };
-    let (root, pso) = match host.compute_pipeline(shader) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("the hardware device does not take this program (waves of 64?): {e}; not run");
-            return None;
-        }
-    };
+    if !host.supports_wave_size(wave_lanes) {
+        eprintln!("device lacks {wave_lanes}-lane waves; not run");
+        return None;
+    }
+    let (root, pso) = host
+        .compute_pipeline(shader)
+        .unwrap_or_else(|e| panic!("compute_pipeline failed on {wave_lanes}-lane capable device: {e}"));
     let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
     for u in &shader.user_data {
         if u.root == RootType::Constants {
@@ -729,10 +738,13 @@ fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
         eprintln!("no SM 6.6 hardware device; not run");
         return None;
     };
-    let Ok((root, pso)) = host.compute_pipeline(shader) else {
-        eprintln!("the hardware device does not take this program; not run");
+    if !host.supports_wave_size(32) {
+        eprintln!("device lacks 32-lane waves; not run");
         return None;
-    };
+    }
+    let (root, pso) = host
+        .compute_pipeline(shader)
+        .unwrap_or_else(|e| panic!("wave32 compute_pipeline failed on wave32-capable device: {e}"));
     let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
     for u in &shader.user_data {
         if let (RootType::Constants, 0, d @ 0..=1) = (u.root, u.slot, u.dword) {
@@ -1085,13 +1097,13 @@ fn run_group64_on_hosts(shader: &HostShader, s0: u32, out_dwords: u32) -> Vec<(&
             eprintln!("no SM 6.6 {label} device; skipped");
             continue;
         };
-        let (root, pso) = match host.compute_pipeline(shader) {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("{label} device rejected compute pipeline (WaveSize(32)?): {e}; skipped");
-                continue;
-            }
-        };
+        if !host.supports_wave_size(32) {
+            eprintln!("{label} device lacks 32-lane waves (WaveSize(32)); skipped");
+            continue;
+        }
+        let (root, pso) = host
+            .compute_pipeline(shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed on wave32-capable device: {e}"));
         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
         for u in &shader.user_data {
             if let (RootType::Constants, 0, 0) = (u.root, u.slot, u.dword) {
@@ -1112,7 +1124,9 @@ fn run_group64_on_hosts(shader: &HostShader, s0: u32, out_dwords: u32) -> Vec<(&
             .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
         ran.push((label, out[0][..out_dwords as usize].to_vec()));
     }
-    assert!(!ran.is_empty(), "neither hardware nor WARP SM 6.6 device available");
+    if ran.is_empty() {
+        eprintln!("no wave32-capable SM 6.6 device available; skipped");
+    }
     ran
 }
 
@@ -2667,11 +2681,37 @@ fn nv05d1_native_readlane_gpu_reference() {
                 .expect("DXIL validation");
         }
 
-        let got = dispatched_words(
-            &shader,
-            &[0; 4],
-            threads,
-        ).expect("NV05D1 requires hardware GPU readback");
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("NV05D1 hardware GPU readback skipped (no hardware device)");
+            return;
+        };
+        if !host.supports_wave_size(32) {
+            eprintln!("NV05D1 hardware GPU readback skipped (device lacks 32-lane waves)");
+            return;
+        }
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .expect("NV05D1 compute_pipeline failed on wave32-capable device");
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if u.root == RootType::Constants {
+                ud[u.index as usize] = 0;
+            }
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(threads)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("NV05D1 dispatch failed on wave32-capable device");
+        let got = out[0][..threads as usize].to_vec();
 
         assert_eq!(
             got,
@@ -2990,6 +3030,10 @@ fn run_on_card(shader: &HostShader, threads: u32, constants: &[u32], misses: boo
         eprintln!("no SM 6.6 hardware device; not run");
         return None;
     };
+    if !host.supports_wave_size(32) {
+        eprintln!("device lacks 32-lane waves; not run");
+        return None;
+    }
     let (root, pso) = match host.compute_pipeline(shader) {
         Ok(x) => x,
         Err(e) => panic!("the pair form must run on a 32-lane card: {e}"),

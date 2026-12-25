@@ -379,6 +379,13 @@ pub(crate) struct Twin {
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// Immutable stencil-plane copyable footprints queried once at twin
+    /// creation from the same `GetCopyableFootprints` call that sizes
+    /// `through` (`Order 2`), eliminating per-frame `GetDesc()` +
+    /// `GetCopyableFootprints()` + `Vec` allocations on `xfer_depth_twins`.
+    /// Empty for single-plane depth twins.
+    pub(crate) stencil_footprints:
+        Box<[windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
@@ -471,6 +478,24 @@ fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
     }
     *twin = created.clone();
     created
+}
+
+/// Returns the colour twin of title texture `this` ONLY if it has already been
+/// allocated — NEVER triggers `hosted()` or `ensure_twin()` (`Order 4`).
+/// Pure barrier paths call this so single-plane depth targets never allocate a
+/// twin until an actual UAV view/binding requires one.
+#[cfg(windows)]
+pub(crate) fn existing_twin(this: This) -> Option<std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if !r.host.has_twin_allocated.load(Relaxed) {
+        return None;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().and_then(|(_, twin)| twin.clone())
 }
 
 /// The colour twin of title texture `this`, if it has one (allocated lazily on
@@ -578,20 +603,22 @@ fn twin_texture(
     });
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
-    // depth plane's in the texture's subresources).
-    let through = if stencil {
+    // depth plane's in the texture's subresources). Cache the immutable
+    // per-subresource footprints from this exact call (`Order 2`).
+    let (through, stencil_footprints) = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
+        let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
         let mut bytes = 0;
-        // SAFETY: a plain query; the out pointer is ours.
+        // SAFETY: a plain query writing `planes` footprints and total bytes.
         unsafe {
             host.device.GetCopyableFootprints(
                 &of,
                 planes,
                 planes,
                 0,
-                None,
+                Some(rows.as_mut_ptr()),
                 None,
                 None,
                 Some(&mut bytes),
@@ -601,9 +628,9 @@ fn twin_texture(
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
-        Some(buffer)
+        (Some(buffer), rows.into_boxed_slice())
     } else {
-        None
+        (None, Vec::new().into_boxed_slice())
     };
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
@@ -650,6 +677,7 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
         behind: std::sync::atomic::AtomicU32::new(initial_behind),
         through,
+        stencil_footprints,
         plane,
         plane_views: Default::default(),
     }))
@@ -2105,6 +2133,21 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             },
         };
         let Some(texture) = texture else {
+            if crate::pool::is_texture_reuse_only() {
+                // Transient strict-reuse miss (`P0-7`): never permanently poison
+                // `r.host.refused = true` so subsequent passes can retry cleanly.
+                crate::pool::note_texture_reuse_miss();
+                return None;
+            }
+            if crate::barstat::on() {
+                let req = r.desc.flags & 0xf;
+                if (req & (CreationFlagCensus::TARGET | CreationFlagCensus::DEPTH)) != 0 {
+                    creation_flag_census()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_failed(req);
+                }
+            }
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -2115,6 +2158,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
+        if crate::barstat::on() {
+            let req = r.desc.flags & 0xf;
+            if (req & (CreationFlagCensus::TARGET | CreationFlagCensus::DEPTH)) != 0 {
+                creation_flag_census()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_created(host.serial, req, host.flags(), clear.is_null());
+            }
+        }
         host.castable_r9g9b9e5 = castable_r9g9b9e5;
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -2323,7 +2375,7 @@ fn first_upload_allowance_mb() -> u64 {
 /// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512) sets it; 0 keeps
 /// the old strict line.
 #[cfg(windows)]
-pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
+pub(crate) fn room_for_first_upload_why(memory: Option<[u64; 4]>, reserve: u64) -> FirstUpload {
     let mb = first_upload_allowance_mb();
     let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
     // One look at the free part of the texture heaps: the same bytes are
@@ -2349,7 +2401,13 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
         if memory.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free() } else { 0 },
     );
     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    why == FirstUpload::Allow
+    why
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
+    room_for_first_upload_why(memory, reserve) == FirstUpload::Allow
 }
 
 /// Why a slot that has never had a host texture was refused or admitted just
@@ -2757,20 +2815,40 @@ fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, fram
     line_for(budget)
 }
 
+/// Optional override for the high-VRAM (`>= 14 GiB`) default room line
+/// percentage (`VICTORY_ROOM_LINE_PCT`, clamped `80..=90`, default `86`).
+/// Allows independent A/B testing (e.g. `88%` on 24 GiB cards) while keeping
+/// the safe `86%` default strictly below `BarHeapPool` (`90%`) and `hwrt` (`91%`).
+#[cfg(any(windows, test))]
+fn room_line_pct_override() -> u64 {
+    static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("VICTORY_ROOM_LINE_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(86, |p| p.clamp(80, 90))
+    })
+}
+
 /// The budget less what is left free for the host's own needs that are
 /// made with no room test (render target bursts, buffer copies, upload
 /// buffers): on `>= 14 GiB` DXGI budgets (16–24+ GiB GPUs), cap at `86%`
-/// (strictly below `BarHeapPool`'s `90%`, `hwrt`'s `91%`, and `cross-shadow`
-/// `BAR`'s `92%` cutoffs so driving texture streams never evict `BAR 64 MB`
-/// or `HWRT` arenas mid-drive, while still leaving `> 18 GiB` on 24 GiB cards).
-/// On smaller (`< 14 GiB`) budgets, keep 768 MiB or 5% free, never under 90%.
+/// by default (`VICTORY_ROOM_LINE_PCT`, clamped `80..=90`, strictly below
+/// `BarHeapPool`'s `90%`, `hwrt`'s `91%`, and `cross-shadow` `BAR`'s `92%`
+/// cutoffs). On smaller (`< 14 GiB`) budgets, keep 768 MiB or 5% free, never
+/// under 90%.
 #[cfg(any(windows, test))]
-fn line_for(budget: u64) -> u64 {
+fn line_for_with(budget: u64, high_vram_pct: u64) -> u64 {
     const HIGH_VRAM_BUDGET: u64 = 14 << 30;
     if budget >= HIGH_VRAM_BUDGET {
-        return budget / 100 * 86;
+        return budget / 100 * high_vram_pct.clamp(80, 90);
     }
     budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
+}
+
+#[cfg(any(windows, test))]
+fn line_for(budget: u64) -> u64 {
+    line_for_with(budget, room_line_pct_override())
 }
 
 /// Whether the card can give `len` more bytes to a copy of title memory (a ray-tracing arena or a
@@ -4685,6 +4763,149 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
+/// Deduplicated RT/DSV creation flag census (`VICTORY_BARRIER_STATS=1` only,
+/// zero overhead when disabled). Recorded only after a `HostTexture` is
+/// actually created and installed, keyed by its monotonic `HostTexture::serial`
+/// (never by reusable pointer addresses), using real `HostTexture::flags()`
+/// (`GetDesc().Flags`). Failed allocations are counted separately under
+/// `rt_failed` / `dsv_failed` and never added to realized totals.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct CreationFlagCensus {
+    seen_serials: std::collections::HashSet<u64>,
+    dirty: bool,
+    rt_total: u64,
+    rt_req_uav: u64,
+    rt_real_uav: u64,
+    rt_uav_stripped: u64,
+    rt_clear_none: u64,
+    rt_failed: u64,
+    dsv_total: u64,
+    dsv_req_uav: u64,
+    dsv_real_uav: u64,
+    dsv_uav_stripped: u64,
+    dsv_clear_none: u64,
+    dsv_failed: u64,
+}
+
+#[cfg(any(windows, test))]
+impl CreationFlagCensus {
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+
+    fn record_created(
+        &mut self,
+        serial: u64,
+        requested_flags: u32,
+        realized_flags: u32,
+        clear_none: bool,
+    ) -> bool {
+        let is_rt = (requested_flags & Self::TARGET) != 0;
+        let is_dsv = (requested_flags & Self::DEPTH) != 0;
+        if !is_rt && !is_dsv {
+            return false;
+        }
+        if !self.seen_serials.insert(serial) {
+            return false;
+        }
+        let req_uav = (requested_flags & Self::UNORDERED) != 0;
+        let real_uav = (realized_flags & Self::UNORDERED) != 0;
+        if is_rt {
+            self.rt_total += 1;
+            if req_uav {
+                self.rt_req_uav += 1;
+                if !real_uav {
+                    self.rt_uav_stripped += 1;
+                }
+            }
+            if real_uav {
+                self.rt_real_uav += 1;
+            }
+            if clear_none {
+                self.rt_clear_none += 1;
+            }
+        }
+        if is_dsv {
+            self.dsv_total += 1;
+            if req_uav {
+                self.dsv_req_uav += 1;
+                if !real_uav {
+                    self.dsv_uav_stripped += 1;
+                }
+            }
+            if real_uav {
+                self.dsv_real_uav += 1;
+            }
+            if clear_none {
+                self.dsv_clear_none += 1;
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn record_failed(&mut self, requested_flags: u32) -> bool {
+        let is_rt = (requested_flags & Self::TARGET) != 0;
+        let is_dsv = (requested_flags & Self::DEPTH) != 0;
+        if !is_rt && !is_dsv {
+            return false;
+        }
+        if is_rt {
+            self.rt_failed += 1;
+        }
+        if is_dsv {
+            self.dsv_failed += 1;
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn take_line_if_dirty(&mut self) -> Option<String> {
+        if !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        Some(format!(
+            "creation_flags(uniq): rt={}(req_uav={} real_uav={} strip_uav={} clear_none={} failed={}) dsv={}(req_uav={} real_uav={} strip_uav={} clear_none={} failed={})",
+            self.rt_total,
+            self.rt_req_uav,
+            self.rt_real_uav,
+            self.rt_uav_stripped,
+            self.rt_clear_none,
+            self.rt_failed,
+            self.dsv_total,
+            self.dsv_req_uav,
+            self.dsv_real_uav,
+            self.dsv_uav_stripped,
+            self.dsv_clear_none,
+            self.dsv_failed,
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn creation_flag_census() -> &'static std::sync::Mutex<CreationFlagCensus> {
+    static CENSUS: std::sync::OnceLock<std::sync::Mutex<CreationFlagCensus>> = std::sync::OnceLock::new();
+    CENSUS.get_or_init(|| std::sync::Mutex::new(CreationFlagCensus::default()))
+}
+
+/// Returns a deduplicated summary of unique RT/DSV creation flags (requested
+/// vs realized `ALLOW_UNORDERED_ACCESS`, `clear_value.is_none()`, and failed
+/// allocations) when `VICTORY_BARRIER_STATS=1` is enabled and new events
+/// occurred since the previous call; returns `None` otherwise (zero overhead
+/// when off).
+#[cfg(windows)]
+pub(crate) fn creation_flag_census_line() -> Option<String> {
+    if !crate::barstat::on() {
+        return None;
+    }
+    creation_flag_census()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_line_if_dirty()
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
@@ -4787,6 +5008,12 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
         return Some((t, false, None));
+    }
+    // Strict no-growth reuse mode (`P0-B2`): when a caller admitted this slot
+    // via a bounded pool-reuse reservation, NEVER fall through to
+    // `CreateCommittedResource` if `pool::texture` could not satisfy it.
+    if crate::pool::is_texture_reuse_only() {
+        return None;
     }
     // Relaxed format casting for `R32_UINT` / `R32_TYPELESS` UAV textures:
     // packed `R9G9B9E5` radiance written into `R32_UINT` UAVs and sampled via

@@ -272,3 +272,311 @@ fn promote_one_refresh_preserves_ties_and_all_other_jobs() {
         assert_eq!(jobs, expected);
     }
 }
+
+#[test]
+fn card_clock_streaming_present_window_handles_all_geometries_and_over_64_idles() {
+    let mut st = super::CardClockState::new();
+    let t0 = std::time::Instant::now();
+
+    // 1. Register an in-flight Present window [1000, 100_000] and stream 100
+    //    short idle stretches inside it (> 64, proving zero cap truncation).
+    st.begin_present();
+    let p1_bounds = Some(super::PresentBounds {
+        start_us: 1000,
+        worked_at_start: 100,
+        end_us: None,
+        worked_at_end: None,
+    });
+    let mut total_idle = 0u64;
+    let mut total_behind = 0u64;
+    let mut w = 100u64;
+    for i in 0..100u64 {
+        st.sent += 1;
+        let target = st.sent;
+        let idle_start = 1100 + i * 500;
+        let idle_end = idle_start + 200;
+        assert!(st.on_queue_empty(target, t0, idle_start, w));
+        w += 75;
+        let closed = st.finish_active_idle_after_signal(200, idle_end, w, p1_bounds);
+        assert_eq!(closed, Some((200, 75)));
+        total_idle += 200;
+        total_behind += 75;
+    }
+    let win = st.end_present(1000, 100, 100_000, w);
+    assert_eq!(win.dxgi_present_us, 99_000);
+    st.commit_present(win, true);
+
+    let drained = st.take_totals();
+    assert_eq!(drained.idle_us, total_idle);
+    assert_eq!(drained.behind_us, total_behind);
+    assert_eq!(drained.dxgi_present_us, 99_000);
+    assert_eq!(drained.fg_present_overlap_us, total_idle);
+    assert_eq!(drained.behind_fg_overlap_us, total_behind);
+    // Atomic drain resets all 6 counters together.
+    assert_eq!(st.take_totals(), super::CardClockTotals::default());
+
+    // 2. Left straddle: idle starts before Present [200_000, 200_500], closes during Present [200_200, 200_800].
+    st.sent += 1;
+    let t_left = st.sent;
+    assert!(st.on_queue_empty(t_left, t0, 200_000, 10_000));
+    st.begin_present();
+    let p_left = Some(super::PresentBounds {
+        start_us: 200_200,
+        worked_at_start: 10_080,
+        end_us: None,
+        worked_at_end: None,
+    });
+    assert_eq!(st.finish_active_idle_after_signal(500, 200_500, 10_200, p_left), Some((500, 200)));
+    let w_left = st.end_present(200_200, 10_080, 200_800, 10_300);
+    st.commit_present(w_left, true);
+    let d_left = st.take_totals();
+    assert_eq!(d_left.idle_us, 500);
+    assert_eq!(d_left.fg_present_overlap_us, 300);
+    assert_eq!(d_left.behind_fg_overlap_us, 120);
+
+    // 3. Present strictly inside an open idle that closes AFTER commit_present.
+    st.sent += 1;
+    let t_open = st.sent;
+    assert!(st.on_queue_empty(t_open, t0, 300_000, 20_000));
+    st.begin_present();
+    let w_open = st.end_present(300_200, 20_100, 300_600, 20_250);
+    st.commit_present(w_open, true);
+    // Idle has not closed yet: dxgi_present_us is recorded, FG overlap defers until idle closes.
+    let mid = st.take_totals();
+    assert_eq!(mid.dxgi_present_us, 400);
+    assert_eq!(mid.idle_us, 0);
+    assert_eq!(mid.fg_present_overlap_us, 0);
+    assert_eq!(st.finish_active_idle_after_signal(1000, 301_000, 20_400, None), Some((1000, 400)));
+    let after = st.take_totals();
+    assert_eq!(after.idle_us, 1000);
+    assert_eq!(after.fg_present_overlap_us, 400);
+    assert_eq!(after.behind_fg_overlap_us, 150);
+
+    // 4. Open idle closes BETWEEN end_present and commit_present -> overlap still flushed cleanly.
+    st.sent += 1;
+    let t_race = st.sent;
+    assert!(st.on_queue_empty(t_race, t0, 400_200, 30_000));
+    st.begin_present();
+    let w_race = st.end_present(400_000, 29_950, 400_500, 30_120);
+    // Idle closes before commit_present arrives!
+    assert_eq!(st.finish_active_idle_after_signal(600, 400_800, 30_200, None), Some((600, 200)));
+    st.commit_present(w_race, true);
+    let d_race = st.take_totals();
+    assert_eq!(d_race.idle_us, 600);
+    assert_eq!(d_race.dxgi_present_us, 500);
+    assert_eq!(d_race.fg_present_overlap_us, 300);
+    assert_eq!(d_race.behind_fg_overlap_us, 120);
+}
+
+/// Codex Round-2 P1-05/06: lock-free publication of `present_end_us` immediately
+/// after `Present()` returns clamps concurrent `card_sent()` idle closure strictly
+/// to `[present_start_us, present_end_us]`, and an idle closing before
+/// `present_start_us` is published contributes zero overlap.
+#[test]
+fn card_clock_present_end_publication_clamps_concurrent_idle_closure() {
+    let mut st = super::CardClockState::new();
+    let t0 = std::time::Instant::now();
+
+    // Case A: Present slot registered, but `present_start_us` not yet published -> 0 overlap.
+    st.sent += 1;
+    let t1 = st.sent;
+    assert!(st.on_queue_empty(t1, t0, 500, 10));
+    st.begin_present();
+    assert_eq!(st.finish_active_idle_after_signal(100, 600, 40, None), Some((100, 30)));
+    let w0 = st.end_present(700, 50, 900, 80);
+    st.commit_present(w0, true);
+    let d0 = st.take_totals();
+    assert_eq!(d0.dxgi_present_us, 200);
+    assert_eq!(d0.fg_present_overlap_us, 0);
+    assert_eq!(d0.behind_fg_overlap_us, 0);
+
+    // Case B: Present [1200, 1500] already returned and published `end_us = Some(1500)`
+    // lock-free before acquiring `CardClock::state`; meanwhile `card_sent()` closes
+    // idle [1000, 2000] with post-Present work [250 -> 450]. Overlap MUST clamp to
+    // [1200, 1500] (300 us wall, 100 us behind), NOT [1200, 2000] (800 us / 300 us)!
+    st.sent += 1;
+    let t2 = st.sent;
+    assert!(st.on_queue_empty(t2, t0, 1000, 100));
+    st.begin_present();
+    let published_bounds = Some(super::PresentBounds {
+        start_us: 1200,
+        worked_at_start: 150,
+        end_us: Some(1500),
+        worked_at_end: Some(250),
+    });
+    assert_eq!(
+        st.finish_active_idle_after_signal(1000, 2000, 450, published_bounds),
+        Some((1000, 350))
+    );
+    let w1 = st.end_present(1200, 150, 1500, 250);
+    st.commit_present(w1, true);
+    let d1 = st.take_totals();
+    assert_eq!(d1.dxgi_present_us, 300);
+    assert_eq!(d1.idle_us, 1000);
+    assert_eq!(d1.behind_us, 350);
+    assert_eq!(d1.fg_present_overlap_us, 300);
+    assert_eq!(d1.behind_fg_overlap_us, 100);
+}
+
+#[test]
+fn card_clock_failed_or_unmeasured_present_records_dxgi_without_fg_overlap() {
+    let mut st = super::CardClockState::new();
+    let t0 = std::time::Instant::now();
+    st.sent += 1;
+    let t1 = st.sent;
+    assert!(st.on_queue_empty(t1, t0, 1000, 50));
+    st.begin_present();
+    let p_bounds = Some(super::PresentBounds {
+        start_us: 1100,
+        worked_at_start: 80,
+        end_us: None,
+        worked_at_end: None,
+    });
+    assert_eq!(st.finish_active_idle_after_signal(500, 1500, 200, p_bounds), Some((500, 150)));
+    let win = st.end_present(1100, 80, 1900, 220);
+    // Failed Present, FG off, or unmeasured FSR (`fg_frames_actually_presented == None`):
+    // dxgi_present_us is accumulated, while FG overlap stays strictly 0.
+    st.commit_present(win, false);
+    let drained = st.take_totals();
+    assert_eq!(drained.dxgi_present_us, 800);
+    assert_eq!(drained.idle_us, 500);
+    assert_eq!(drained.fg_present_overlap_us, 0);
+    assert_eq!(drained.behind_fg_overlap_us, 0);
+}
+
+#[test]
+fn working_clock_snapshot_is_monotonic_without_tearing() {
+    let mut w = super::WorkingClock::new();
+    assert_eq!(w.read(100), 0);
+    assert!(!w.set(true, 100));
+    assert_eq!(w.read(150), 50);
+    assert!(w.set(false, 220));
+    assert_eq!(w.read(300), 120);
+    assert!(!w.set(true, 300));
+    assert_eq!(w.read(340), 160);
+    assert!(w.set(true, 340));
+    assert_eq!(w.read(400), 220);
+}
+
+#[test]
+fn w1_async_present_policy_matrix_and_inflight_cap() {
+    use super::{AsyncPresentGate, async_present_policy, max_inflight_async_presents};
+
+    let base = AsyncPresentGate {
+        split_send: true,
+        late_free_present: true,
+        async_present_on: true,
+        dlss_fg: false,
+        fsr_fg: false,
+        async_present_fg_on: false,
+        async_compute_on: false,
+        gpu_record_on: false,
+        sampled_marks_on: false,
+        screenshot_pending: false,
+    };
+    // Non-FG baseline allowed; pending screenshot blocks.
+    assert!(async_present_policy(base));
+    assert!(!async_present_policy(AsyncPresentGate { screenshot_pending: true, ..base }));
+    // FSR 3/4 ALWAYS stays synchronous even with `VICTORY_ASYNC_PRESENT_FG=1`.
+    assert!(!async_present_policy(AsyncPresentGate { fsr_fg: true, async_present_fg_on: true, ..base }));
+    // DLSS-G requires opt-in `VICTORY_ASYNC_PRESENT_FG=1`.
+    assert!(!async_present_policy(AsyncPresentGate { dlss_fg: true, ..base }));
+    assert!(async_present_policy(AsyncPresentGate { dlss_fg: true, async_present_fg_on: true, ..base }));
+    // DLSS-G async Present excludes async compute (`P0-A3`/`P0-A4`) and prudently
+    // gates off GPU recording & sampled marks (`P0-A8`).
+    assert!(!async_present_policy(AsyncPresentGate {
+        dlss_fg: true,
+        async_present_fg_on: true,
+        async_compute_on: true,
+        ..base
+    }));
+    assert!(!async_present_policy(AsyncPresentGate {
+        dlss_fg: true,
+        async_present_fg_on: true,
+        gpu_record_on: true,
+        ..base
+    }));
+    assert!(!async_present_policy(AsyncPresentGate {
+        dlss_fg: true,
+        async_present_fg_on: true,
+        sampled_marks_on: true,
+        ..base
+    }));
+    // In-flight cap: 1 under DLSS-G, 2 without FG.
+    assert_eq!(max_inflight_async_presents(true), 1);
+    assert_eq!(max_inflight_async_presents(false), 2);
+}
+
+#[test]
+fn w1_late_screenshot_never_polled_on_published_async_present_and_dual_submission_counters() {
+    use super::present::{PresentReadbackPlan, plan_present_readback, should_poll_late_screenshot};
+
+    // `P0-A1` + `P2`: directly test production readback planner called by
+    // `present_placed_with`. Published async Present NEVER polls late
+    // screenshots, NEVER sets `read_now`, and ALWAYS routes to `p.ahead`.
+    assert!(!should_poll_late_screenshot(true));
+    assert!(should_poll_late_screenshot(false));
+    assert_eq!(
+        plan_present_readback(true, true, false, false, false, false, true),
+        PresentReadbackPlan {
+            record_capture: false,
+            read_now: false,
+            use_ahead_slot: true,
+        }
+    );
+
+    // `P1-10 (A8)`: synchronous screenshot sets `read_now = true` and uses
+    // `&p.copy` (`use_ahead_slot = false`) WITHOUT spuriously recording a
+    // diagnostics `capture`!
+    assert_eq!(
+        plan_present_readback(false, true, false, false, false, false, true),
+        PresentReadbackPlan {
+            record_capture: false,
+            read_now: true,
+            use_ahead_slot: false,
+        }
+    );
+
+    // `P1-10 (A8)`: `capture::wanted && capture::ahead` keeps `record_capture = true`
+    // while using `p.ahead` (`read_now = false, use_ahead_slot = true`) so
+    // `capture::save_after(..., sub.flight_number)` is live and reachable!
+    assert_eq!(
+        plan_present_readback(false, true, true, true, false, false, false),
+        PresentReadbackPlan {
+            record_capture: true,
+            read_now: false,
+            use_ahead_slot: true,
+        }
+    );
+
+    // Synchronous capture (`!capture::ahead` or `capture::listed`) drains now.
+    assert_eq!(
+        plan_present_readback(false, true, true, false, false, false, false),
+        PresentReadbackPlan {
+            record_capture: true,
+            read_now: true,
+            use_ahead_slot: false,
+        }
+    );
+    assert_eq!(
+        plan_present_readback(false, true, false, true, true, false, false),
+        PresentReadbackPlan {
+            record_capture: true,
+            read_now: true,
+            use_ahead_slot: false,
+        }
+    );
+
+    // `P0-A8`: `flight_number` and `direct_fence` remain independently addressable.
+    let sub = super::PresentSubmission {
+        flight_number: 42,
+        direct_fence: 109,
+    };
+    assert_eq!(sub.flight_number, 42);
+    assert_eq!(sub.direct_fence, 109);
+    assert_ne!(sub.flight_number, sub.direct_fence);
+    assert_eq!(
+        super::PresentSubmission::default(),
+        super::PresentSubmission { flight_number: 0, direct_fence: 0 }
+    );
+}

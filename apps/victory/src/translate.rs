@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use victory_shader::emit::host::{self, Host};
 use victory_shader::emit::{self, validator::Validator};
 use victory_shader::structure::{self, Atom, LaneExit};
@@ -146,6 +146,52 @@ impl Tally {
 type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader, Vec<u8>)>>>;
 
 /// The optional checks after emission, one set per thread.
+struct CensusWriter {
+    file: Mutex<std::fs::File>,
+    fingerprint: String,
+    error: Mutex<Option<anyhow::Error>>,
+}
+
+impl CensusWriter {
+    fn open(path: &Path) -> Result<Self> {
+        victory_core::ensure_outside_repo(path)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("opening census output {}", path.display()))?;
+        let fingerprint = blake3::hash(&emit::translation_fingerprint())
+            .to_hex()
+            .to_string();
+        Ok(Self {
+            file: Mutex::new(file),
+            fingerprint,
+            error: Mutex::new(None),
+        })
+    }
+
+    fn write_line(&self, line: &str) {
+        use std::io::Write;
+        if let Err(err) = lock(&self.file).write_all(line.as_bytes()) {
+            let mut slot = lock(&self.error);
+            if slot.is_none() {
+                *slot = Some(anyhow::Error::new(err).context("writing shader census row"));
+            }
+        }
+    }
+
+    fn finish(&self) -> Result<()> {
+        use std::io::Write;
+        if let Some(err) = lock(&self.error).take() {
+            return Err(err);
+        }
+        lock(&self.file)
+            .flush()
+            .context("flushing shader census output")?;
+        Ok(())
+    }
+}
+
 struct Checks<'a> {
     pairs: &'a [(String, String)],
     /// Shaders named in `VICTORY_PAIRS` (`vs+ps,...`, label substrings),
@@ -153,6 +199,7 @@ struct Checks<'a> {
     keep: Option<Kept>,
     validator: Option<Validator>,
     host: Option<(Host, emit::HostShader)>,
+    census: Option<&'a CensusWriter>,
 }
 
 /// `translate --warm <file>`: the containers whose hash the file names are
@@ -260,9 +307,13 @@ pub fn run(
     list: bool,
     jobs: Option<usize>,
 ) -> Result<()> {
-    // Dumped shaders and validator reports are game-derived (rule #1).
+    // Dumped shaders, census tables and validator reports are game-derived (rule #1).
     if let Some(dir) = std::env::var_os("VICTORY_EMIT_DUMP") {
         victory_core::ensure_outside_repo(Path::new(&dir))?;
+    }
+    let census_path = std::env::var_os("VICTORY_SHADER_CENSUS").map(PathBuf::from);
+    if let Some(path) = &census_path {
+        victory_core::ensure_outside_repo(path)?;
     }
     let paths = crate::default_paths(paths)?;
     // `VICTORY_HOST_MAX_WAVE=32`: translate as for a host whose waves have
@@ -272,6 +323,9 @@ pub fn run(
     }
     // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
     victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1"));
+    // Open census writer AFTER applying host-wave and RDNA settings so its
+    // `translation_fingerprint()` reflects the final effective configuration.
+    let census = census_path.as_deref().map(CensusWriter::open).transpose()?;
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -327,6 +381,7 @@ pub fn run(
                             host: pipelines
                                 .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
                                 .flatten(),
+                            census: census.as_ref(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
@@ -336,6 +391,9 @@ pub fn run(
                 }
             });
         }
+    }
+    if let Some(census) = &census {
+        census.finish()?;
     }
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
@@ -575,6 +633,14 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     Ok(())
 }
 
+/// Key used to deduplicate shader containers during `victory translate`:
+/// in census mode, deduplicate by full container hash so containers wrapping
+/// identical DXIL code with distinct container hashes never drop non-deterministically
+/// under parallel traversal; otherwise keep code-hash deduplication.
+fn dedup_hash(container_digest: blake3::Hash, code_digest: blake3::Hash, census_mode: bool) -> blake3::Hash {
+    if census_mode { container_digest } else { code_digest }
+}
+
 fn translate(
     source: &Source,
     path: &Path,
@@ -587,8 +653,11 @@ fn translate(
         return t.fail("corrupt record".into(), example);
     };
     // The hash a run's log names the shader by (`hash=` in "first bind",
-    // "shader does not translate", "host pipeline refused").
-    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    // "shader does not translate", "host pipeline refused"), plus the full
+    // 64-hex container BLAKE3 for collision-free census joins against cardmeter.
+    let container_digest = blake3::hash(&bytes);
+    let container_hash = container_digest.to_hex().to_string();
+    let hash = &container_hash[..16];
     // Diagnostics: `VICTORY_TRANSLATE_ONLY=<hash prefix>,...` translates
     // those containers alone.
     static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -634,7 +703,8 @@ fn translate(
             let _ = std::fs::write(std::path::Path::new(dir).join(format!("{name}.{hash}.cdxil")), &bytes[..]);
         }
     }
-    if !lock(seen).insert(code) {
+    let dedup_key = dedup_hash(container_digest, code, checks.census.is_some());
+    if !lock(seen).insert(dedup_key) {
         t.duplicates += 1;
         if t.list {
             t.lines.push(format!("{}  duplicate", example()));
@@ -649,7 +719,7 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, &bytes, programs, &example, t, checks);
+    translate_programs(&container, &bytes, &container_hash, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -665,6 +735,7 @@ fn translate(
 fn translate_programs(
     container: &Container,
     bytes: &[u8],
+    container_hash: &str,
     programs: Vec<NativeProgram>,
     example: &dyn Fn() -> String,
     t: &mut Tally,
@@ -735,7 +806,6 @@ fn translate_programs(
                     *counter(t, p.stage, 0) += 1;
                     match emit::emit(container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
-                            census_line(&label(), &p, &program, &shader);
                             // `VICTORY_EMIT_OUT=<dir>`: each emitted shader's DXIL, to read with `dxc -dumpbin`
                             if let Some(dir) = std::env::var_os("VICTORY_EMIT_OUT") {
                                 let name: String = label().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
@@ -751,7 +821,12 @@ fn translate_programs(
                                 );
                             }
                             *counter(t, p.stage, 1) += 1;
-                            check(shader, bytes, t, checks, label);
+                            let ctx = CensusContext {
+                                container_hash,
+                                native: &p,
+                                program: &program,
+                            };
+                            check(shader, bytes, t, checks, &ctx, label);
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t
                             .fail(format!("emit: {what}"), || {
@@ -772,27 +847,79 @@ fn translate_programs(
     }
 }
 
-/// `VICTORY_SHADER_CENSUS=<file>`: one line per emitted program, appended:
-/// its label, the console program's instructions by encoding class (a
-/// static count of the whole program, not of one thread's path), and the
-/// host module's instructions by kind (`emit::census::KINDS`).
-fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &emit::HostShader) {
-    use std::io::Write;
+struct CensusContext<'a> {
+    container_hash: &'a str,
+    native: &'a NativeProgram,
+    program: &'a ir::Program,
+}
+
+/// Stable stage name matching `victory-gpu`'s `cardmeter` pipeline reports
+/// (`[vertex <hash16>, pixel <hash16>]`, `[compute <hash16>]`, `[mesh <hash16>]`, ...).
+fn stage_name(stage: HwStage) -> &'static str {
+    match stage {
+        HwStage::Vs => "vertex",
+        HwStage::Ps => "pixel",
+        HwStage::Cs => "compute",
+        HwStage::Ms => "mesh",
+        HwStage::Gs => "geometry",
+        HwStage::Hs => "hull",
+        HwStage::Ls => "local",
+        HwStage::Es => "export",
+    }
+}
+
+/// Formats one tab-separated `VICTORY_SHADER_CENSUS` row with stable `stage`,
+/// final emission `variant` (`standalone` or `linked`), full 64-hex container
+/// BLAKE3 hash, translator fingerprint hash, console encoding-class counts,
+/// and all post-opt DXIL census columns (`emit::census::KINDS`).
+#[allow(clippy::too_many_arguments)]
+fn format_census_line(
+    label: &str,
+    stage: HwStage,
+    variant: &str,
+    container_hash: &str,
+    fingerprint: &str,
+    wave64: bool,
+    console: [u32; 9],
+    census: &emit::census::Census,
+) -> String {
+    let mut line = format!(
+        "{label}\tstage={}\tvariant={variant}\tcontainer_hash={container_hash}\tfp={fingerprint}\twave64={}",
+        stage_name(stage),
+        u8::from(wave64)
+    );
+    for (name, n) in [
+        "c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other",
+    ]
+    .iter()
+    .zip(console)
+    {
+        line.push_str(&format!("\t{name}={n}"));
+    }
+    for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
+        line.push_str(&format!("\t{name}={n}"));
+    }
+    line.push('\n');
+    line
+}
+
+/// Appends one census row for the final selected `shader` (after any oversized
+/// mesh linking in [`check`]). Errors are captured on `writer` and returned by
+/// [`run`].
+fn census_line(
+    writer: &CensusWriter,
+    label: &str,
+    variant: &str,
+    ctx: &CensusContext,
+    shader: &emit::HostShader,
+) {
     use victory_shader::gfx10::Fields;
-    static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
-    let Some(out) = OUT.get_or_init(|| {
-        let path = std::env::var_os("VICTORY_SHADER_CENSUS")?;
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
-        Some(Mutex::new(file))
-    }) else {
-        return;
-    };
     let Some(census) = emit::census::take(&shader.dxil) else {
         return;
     };
     // total, vector, scalar, descriptor loads, buffer and memory, image, LDS, control, other
     let mut console = [0u32; 9];
-    for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+    for inst in ctx.program.blocks.iter().flat_map(|b| &b.insts) {
         console[0] += 1;
         let k = match &inst.fields {
             Fields::Valu(_) => 1,
@@ -806,15 +933,17 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
         };
         console[k] += 1;
     }
-    let mut line = format!("{label}\twave64={}", u8::from(native.wave64));
-    for (name, n) in ["c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other"].iter().zip(console) {
-        line.push_str(&format!("\t{name}={n}"));
-    }
-    for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
-        line.push_str(&format!("\t{name}={n}"));
-    }
-    line.push('\n');
-    let _ = lock(out).write_all(line.as_bytes());
+    let line = format_census_line(
+        label,
+        ctx.native.stage,
+        variant,
+        ctx.container_hash,
+        &writer.fingerprint,
+        ctx.native.wave64,
+        console,
+        &census,
+    );
+    writer.write_line(&line);
 }
 
 /// Validates an emitted shader if asked to.
@@ -823,6 +952,7 @@ fn check(
     source: &[u8],
     t: &mut Tally,
     checks: &mut Checks,
+    ctx: &CensusContext,
     label: impl Fn() -> String,
 ) {
     let oversized = shader.stage == HwStage::Ms
@@ -834,16 +964,23 @@ fn check(
             lock(keep).push((name, shader.clone(), source.to_vec()));
         }
     }
+    let mut variant = "standalone";
     if oversized && (checks.validator.is_some() || checks.host.is_some()) {
         // The standalone check pairs the mesh with a pixel shader reading no
         // varyings. VICTORY_PAIRS above checks the material-specific link.
         match emit::link_mesh(source, None) {
-            Ok(linked) => shader = linked,
+            Ok(linked) => {
+                shader = linked;
+                variant = "linked";
+            }
             Err(e) => return t.fail(format!("mesh link: {e}"), label),
         }
         if t.list {
             t.lines.push(format!("{}  linked (no pixel inputs)", label()));
         }
+    }
+    if let Some(writer) = checks.census {
+        census_line(writer, &label(), variant, ctx, &shader);
     }
     // With `--list`: a hash of the module and of what the host binds for it,
     // to show which shaders a change to the translator touches.

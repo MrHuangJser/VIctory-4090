@@ -555,7 +555,7 @@ fn a_copy_behind_a_flight_reads_what_the_flight_wrote() {
         let c = host.new_list().unwrap();
         c.defer_copy((start + 1_200_000) as *mut u8, (start + HALF + 100) as *const u8, 1500);
         c.close();
-        let number = host.execute_own(&c);
+        let number = host.execute_own(&c).flight_number;
         settle_now(WHY_SYNC);
         assert!(FINISHED.load(Ordering::Acquire) >= number);
         let wanted: Vec<u8> = (0..2000)
@@ -916,7 +916,7 @@ fn shared_scratch_eliminates_flight_settle_end_to_end() {
 
         host.execute_own(&flight);
         let t0 = std::time::Instant::now();
-        let num = host.execute_own(&pass);
+        let num = host.execute_own(&pass).flight_number;
         submit_us.push(t0.elapsed().as_micros() as u64);
 
         settle_now(WHY_SYNC);

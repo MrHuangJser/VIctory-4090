@@ -798,7 +798,7 @@ pub fn run(
     // differ leaves the title as it is, and says which.
     #[cfg(windows)]
     if execute && victory_hle::heap_hooks::on() {
-        use victory_loader::heap_sites::{apply, sites};
+        use victory_loader::heap_sites::{ApplyError, apply, sites};
         let size = image.info().size_of_image as usize;
         let sites = sites();
         // SAFETY: the image stays mapped, nothing of it has run yet, and the
@@ -810,9 +810,15 @@ pub fn run(
                 // The trace of the writers no hook took, beside the crash log.
                 victory_hle::heap_hooks::trace_to(temp.with_file_name("heap-writers.tsv"));
             }
-            Err(why) => {
+            Err(ApplyError::Refused(why)) => {
                 println!("heap hooks: off for this executable: {why}");
                 victory_hle::heap_hooks::refused(&why);
+            }
+            Err(err @ ApplyError::PartialPatch { .. }) => {
+                eprintln!(
+                    "heap hooks: fatal: installation failed after partially patching the title image; aborting launch: {err}"
+                );
+                anyhow::bail!("heap hooks installation failed after partial patch (cannot start title): {err}");
             }
         }
     }

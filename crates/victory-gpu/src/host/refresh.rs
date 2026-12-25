@@ -296,6 +296,17 @@ pub(super) struct Batch {
     /// during `run_deferred` and committed into `GPU_RESIDENT_MAP` strictly in
     /// `Host::submit` order (after `cross::plan` resolves prior writers).
     pub(super) resident_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Reusable write-set scratch `W` (`[(dst, end), ...64 KiB physical aliases]`)
+    /// for [`Batch::title_written_range`] (`C1` Phase 1, zero per-write alloc).
+    alias_scratch: Vec<(usize, usize)>,
+    /// Unresolved local write ranges applied since the last full [`Batch::flush`],
+    /// used by [`Batch::add`] to prevent coalescing a pending refresh across a
+    /// local write boundary (Codex §C3).
+    local_write_ranges: Vec<(usize, usize)>,
+    /// Reusable scratch for overlapping `due` textures during local flush.
+    local_flush_due: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// Reusable scratch for overlapping `refreshes` extracted via `swap_remove`.
+    local_flush_refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 thread_local! {
@@ -352,6 +363,21 @@ pub(super) const STEAL_CHUNK: usize = 128 << 10;
 /// confirmed-dirty large span to Phase B work-stealing so smaller `128..=256 KiB`
 /// spans execute inline without paying a second `wide_each_scoped` barrier.
 pub(super) const STEAL_MIN_SPAN: usize = 256 << 10;
+
+/// Opt-in (`VICTORY_LOCAL_REFRESH=1`, default off): Codex Order 7 `C1` Phase 1
+/// address-local refresh in [`Batch::title_written_range`], flushing only
+/// pending refreshes and texture stagings whose spans intersect the written
+/// range `W` (including 64 KiB physical aliases) instead of flushing all
+/// unrelated shadows in the submission.
+pub(super) fn local_refresh_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::asked_for!("VICTORY_LOCAL_REFRESH"))
+}
+
+#[inline]
+fn ranges_intersect(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+    ranges.iter().any(|&(a, b)| from < b && to > a)
+}
 
 /// Opt-in (`VICTORY_REFRESH_STEAL=1`, default off): whether confirmed-dirty
 /// large spans (`> 256 KiB`) in [`Batch::refresh_front`] are split into
@@ -698,6 +724,10 @@ impl Batch {
         self.declared.clear();
         self.declared_at.clear();
         self.resident_writes.clear();
+        self.alias_scratch.clear();
+        self.local_write_ranges.clear();
+        self.local_flush_due.clear();
+        self.local_flush_refreshes.clear();
         SPARE_BATCH.set(Some(self));
     }
 
@@ -1503,10 +1533,23 @@ impl Batch {
             self.last_ahead = (key, from, to);
             return;
         }
-        match self.index.get(&key) {
-            Some(&at) => {
-                let r = &mut self.refreshes[at];
-                (r.1, r.2) = (r.1.min(address), r.2.max(end));
+        match self.index.get(&key).copied() {
+            Some(at) => {
+                let (cur_from, cur_to) = (self.refreshes[at].1, self.refreshes[at].2);
+                let (merged_from, merged_to) = (cur_from.min(address), cur_to.max(end));
+                // Codex §C3: never widen a pending pre-write refresh across an
+                // unresolved local write boundary; flush the old span first,
+                // then queue the new span cleanly.
+                if !self.local_write_ranges.is_empty()
+                    && ranges_intersect(&self.local_write_ranges, merged_from, merged_to)
+                {
+                    self.flush_one(shadow);
+                    self.index.insert(key, self.refreshes.len());
+                    self.refreshes.push((shadow.clone(), address, end));
+                } else {
+                    let r = &mut self.refreshes[at];
+                    (r.1, r.2) = (merged_from, merged_to);
+                }
             }
             None => {
                 self.index.insert(key, self.refreshes.len());
@@ -1624,40 +1667,215 @@ impl Batch {
         self.textures.clear();
     }
 
-    /// Before a step that writes title memory `[dst, dst + len)`: pending
-    /// refreshes are done first, then ONLY `ahead` and `textures` entries whose
-    /// spans overlap `[dst, dst + len)` (or any aliased 64 KiB physical view)
-    /// are invalidated, instead of clearing all ~3,000 entries.
+    /// Before a step that writes title memory `[dst, dst + len)`:
+    /// - Default (`VICTORY_LOCAL_REFRESH=0`): flushes all pending refreshes,
+    ///   then invalidates only overlapping `ahead`/`textures` entries.
+    /// - Opt-in (`VICTORY_LOCAL_REFRESH=1`, Codex Order 7 `C1` Phase 1):
+    ///   executes the 9-step address-local refresh protocol, flushing only
+    ///   pending `due` textures and `refreshes` intersecting `W` (target range
+    ///   plus live 64 KiB physical aliases) while preventing cross-write-boundary
+    ///   widening in [`Batch::add`].
     pub(super) fn title_written_range(&mut self, dst: usize, len: usize) {
-        self.flush();
+        self.title_written_range_with_mode(dst, len, local_refresh_enabled(), &[]);
+    }
+
+    pub(super) fn title_written_range_with_mode(
+        &mut self,
+        dst: usize,
+        len: usize,
+        local: bool,
+        extra_aliases: &[(usize, usize)],
+    ) {
+        if !local {
+            if !self.fills.is_empty() {
+                self.fill();
+            }
+            self.flush();
+            if len == 0 {
+                return;
+            }
+            self.last_ahead = (0, 0, 0);
+            self.fill_write_set(dst, len, extra_aliases);
+            if self.ahead_active {
+                for slot in &mut self.spans {
+                    if slot.pre_from < slot.pre_to && ranges_intersect(&self.alias_scratch, slot.pre_from, slot.pre_to) {
+                        slot.pre_from = usize::MAX;
+                        slot.pre_to = 0;
+                    }
+                }
+            }
+            if !self.ahead.is_empty() {
+                let write_set = &self.alias_scratch;
+                self.ahead.retain(|_, &mut (from, to)| !ranges_intersect(write_set, from, to));
+            }
+            if !self.textures.is_empty() {
+                let write_set = &self.alias_scratch;
+                self.textures.retain(|_, &mut (from, to)| !ranges_intersect(write_set, from, to));
+            }
+            return;
+        }
+
+        // Step 1: empty write is a no-op.
         if len == 0 {
             return;
         }
-        self.last_ahead = (0, 0, 0);
-        let end = dst.saturating_add(len);
-        const BLOCK: usize = 64 << 10;
-        let aliases: Vec<(usize, usize)> = crate::inplace::shown_elsewhere_in(std::iter::once((dst / BLOCK * BLOCK, end)))
-            .into_iter()
-            .flat_map(|(_, others)| others)
-            .map(|other| (other, other.saturating_add(BLOCK)))
-            .collect();
-        let hits = |from: usize, to: usize| {
-            (from < end && to > dst) || aliases.iter().any(|&(a, b)| from < b && to > a)
-        };
+        // Step 2: build write set `W` = `[dst, dst + len)` + live 64 KiB physical aliases.
+        self.fill_write_set(dst, len, extra_aliases);
+        // Step 3: flush pending `fills` before title memory is overwritten.
+        if !self.fills.is_empty() {
+            self.fill();
+        }
+        // Step 4: refresh ONLY `self.due` textures intersecting `W`, and
+        // invalidate ONLY `self.textures` deduplication entries hitting `W`.
+        if !self.due.is_empty() {
+            self.local_flush_due.clear();
+            let mut i = 0;
+            while i < self.due.len() {
+                let (from, tlen) = self.due[i].memory();
+                if ranges_intersect(&self.alias_scratch, from, from.saturating_add(tlen)) {
+                    let staging = self.due.swap_remove(i);
+                    self.local_flush_due.push(staging);
+                } else {
+                    i += 1;
+                }
+            }
+            if !self.local_flush_due.is_empty() {
+                Self::refresh_staging_list(&mut self.local_flush_due);
+            }
+        }
+        if !self.textures.is_empty() {
+            let write_set = &self.alias_scratch;
+            self.textures.retain(|_, &mut (from, to)| !ranges_intersect(write_set, from, to));
+        }
+        // Steps 5-7: extract ONLY `self.refreshes` intersecting `W` via
+        // `swap_remove` (fixing `self.index` for the moved tail entry immediately),
+        // call `tell_watch()`, obtain valid `ahead_snap` (kept / non-kept), and
+        // run dirty check + update on the extracted slice.
+        if !self.refreshes.is_empty() {
+            self.local_flush_refreshes.clear();
+            let mut i = 0;
+            while i < self.refreshes.len() {
+                let (_, from, to) = self.refreshes[i];
+                if ranges_intersect(&self.alias_scratch, from, to) {
+                    let item = self.refreshes.swap_remove(i);
+                    let removed_key = std::sync::Arc::as_ptr(&item.0) as usize;
+                    self.index.remove(&removed_key);
+                    if let Some(moved) = self.refreshes.get(i) {
+                        self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, i);
+                    }
+                    self.local_flush_refreshes.push(item);
+                } else {
+                    i += 1;
+                }
+            }
+            if !self.local_flush_refreshes.is_empty() {
+                self.flush_extracted_local_refreshes();
+            }
+        }
+        // Record `W` in `local_write_ranges` so subsequent `Batch::add` cannot
+        // widen an unflushed pre-write shadow across this write boundary (§C3).
+        if !self.refreshes.is_empty() {
+            if self.local_write_ranges.len() + self.alias_scratch.len() > 256 {
+                self.flush();
+            } else {
+                self.local_write_ranges.extend_from_slice(&self.alias_scratch);
+            }
+        }
+        // Step 8: invalidate ONLY `W`-hitting entries in `last_ahead`, `spans.pre`, `ahead`.
+        if self.last_ahead.0 != 0
+            && ranges_intersect(&self.alias_scratch, self.last_ahead.1, self.last_ahead.2)
+        {
+            self.last_ahead = (0, 0, 0);
+        }
         if self.ahead_active {
             for slot in &mut self.spans {
-                if slot.pre_from < slot.pre_to && hits(slot.pre_from, slot.pre_to) {
+                if slot.pre_from < slot.pre_to && ranges_intersect(&self.alias_scratch, slot.pre_from, slot.pre_to) {
                     slot.pre_from = usize::MAX;
                     slot.pre_to = 0;
                 }
             }
         }
         if !self.ahead.is_empty() {
-            self.ahead.retain(|_, &mut (from, to)| !hits(from, to));
+            let write_set = &self.alias_scratch;
+            self.ahead.retain(|_, &mut (from, to)| !ranges_intersect(write_set, from, to));
         }
-        if !self.textures.is_empty() {
-            self.textures.retain(|_, &mut (from, to)| !hits(from, to));
+    }
+
+    fn fill_write_set(&mut self, dst: usize, len: usize, extra_aliases: &[(usize, usize)]) {
+        self.alias_scratch.clear();
+        let end = dst.saturating_add(len);
+        self.alias_scratch.push((dst, end));
+        const BLOCK: usize = 64 << 10;
+        for (_, others) in crate::inplace::shown_elsewhere_in(std::iter::once((dst / BLOCK * BLOCK, end))) {
+            for other in others {
+                self.alias_scratch.push((other, other.saturating_add(BLOCK)));
+            }
         }
+        self.alias_scratch.extend_from_slice(extra_aliases);
+    }
+
+    fn flush_extracted_local_refreshes(&mut self) {
+        let (began, all) = (std::time::Instant::now(), self.local_flush_refreshes.len());
+        let _flush = crate::timeline::span("local refreshes of copies");
+        let kept = crate::watch::is_kept();
+        crate::heap_hooks::tell_watch();
+        if kept {
+            self.refresh_ahead_snap_if_stale();
+        } else {
+            let ep = crate::watch::ahead_asked_epoch();
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            self.ahead_snap_epoch = ep;
+        }
+        let started = std::time::Instant::now();
+        let ahead_snap = &self.ahead_snap;
+        self.local_flush_refreshes
+            .retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+        let sift_us = started.elapsed().as_micros() as u64;
+        crate::cores::log::note(crate::cores::log::COPIES, sift_us);
+        PREPARING[0].fetch_add(sift_us, Ordering::Relaxed);
+        FLUSHES[2].fetch_add((all - self.local_flush_refreshes.len()) as u64, Ordering::Relaxed);
+        if !self.local_flush_refreshes.is_empty() {
+            let ahead = !kept && self.local_flush_refreshes.len() > 1;
+            if ahead {
+                let ask_started = std::time::Instant::now();
+                let ranges: Vec<(usize, usize)> = self
+                    .local_flush_refreshes
+                    .iter()
+                    .filter(|r| r.0.asked_ahead())
+                    .map(|r| (r.1, r.2))
+                    .collect();
+                crate::watch::ask_ahead(&ranges);
+                PREPARING[0].fetch_add(ask_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            }
+            let ahead_snap = &self.ahead_snap;
+            if wide_refresh() && self.local_flush_refreshes.len() >= 2 {
+                let w_started = std::time::Instant::now();
+                let before = PREPARING[0].load(Ordering::Relaxed);
+                FLUSHES[3].fetch_add(self.local_flush_refreshes.len() as u64, Ordering::Relaxed);
+                crate::shadow::wide_each_scoped(self.local_flush_refreshes.len(), 1, &|lo, hi| {
+                    let _in_wide = crate::shadow::enter_refresh_wide();
+                    for (shadow, from, to) in &self.local_flush_refreshes[lo..hi] {
+                        Self::update_with(ahead_snap, shadow, *from, *to);
+                    }
+                });
+                self.local_flush_refreshes.clear();
+                let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
+                PREPARING[0].fetch_sub(summed.saturating_sub(w_started.elapsed().as_micros() as u64), Ordering::Relaxed);
+            } else {
+                for (shadow, from, to) in self.local_flush_refreshes.drain(..) {
+                    Self::update_with(ahead_snap, &shadow, from, to);
+                }
+            }
+            if ahead {
+                crate::watch::ask_ahead_done();
+            }
+        }
+        let ns = began.elapsed().as_nanos() as u64;
+        SPLIT[6].fetch_add(ns, Ordering::Relaxed);
+        HUD_XFER_UP_NS.fetch_add(ns, Ordering::Relaxed);
+        FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+        FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -2328,29 +2546,34 @@ impl Batch {
         HUD_XFER_UP_NS.fetch_add(ns, Ordering::Relaxed);
     }
 
-    /// The textures due are brought up to date.
-    pub(super) fn refresh_textures(&mut self) {
-        if self.due.len() < 2 || !wide_refresh() {
-            self.due.drain(..).for_each(|staging| staging.refresh());
+    fn refresh_staging_list(due: &mut Vec<std::sync::Arc<crate::texture::Staging>>) {
+        if due.len() < 2 || !wide_refresh() {
+            due.drain(..).for_each(|staging| staging.refresh());
             return;
         }
         let _textures = crate::timeline::span("textures brought up to date");
         // The time counted is the time it took, not the threads' sum.
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
-        crate::shadow::wide_each_scoped(self.due.len(), 1, &|lo, hi| {
-            for staging in &self.due[lo..hi] {
+        crate::shadow::wide_each_scoped(due.len(), 1, &|lo, hi| {
+            for staging in &due[lo..hi] {
                 staging.refresh();
             }
         });
-        self.due.clear();
+        due.clear();
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+    }
+
+    /// The textures due are brought up to date.
+    pub(super) fn refresh_textures(&mut self) {
+        Self::refresh_staging_list(&mut self.due);
     }
 
     pub(super) fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        self.local_write_ranges.clear();
         if self.refreshes.is_empty() {
             return;
         }

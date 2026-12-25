@@ -410,3 +410,23 @@ fn addon_opt_in_is_independent_of_the_multiplier_and_absent_on_fsr() {
         }
     }
 }
+
+/// `P1-A13`: Safe mode explicitly forces `VICTORY_HEAP_HOOKS=0` while Optimal
+/// mode leaves heap hooks unset (opt-in default off).
+#[test]
+fn w1_safe_run_mode_disables_heap_hooks() {
+    let optimal = LauncherConfig {
+        run_mode: RunMode::Optimal,
+        ..Default::default()
+    };
+    assert_eq!(optimal.build_launch_env(None, None, None).get("VICTORY_HEAP_HOOKS"), None);
+
+    let safe = LauncherConfig {
+        run_mode: RunMode::Safe,
+        ..Default::default()
+    };
+    assert_eq!(
+        safe.build_launch_env(None, None, None).get("VICTORY_HEAP_HOOKS").map(String::as_str),
+        Some("0")
+    );
+}

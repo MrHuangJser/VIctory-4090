@@ -183,12 +183,24 @@ pub(super) fn tune_flags_enabled() -> bool {
     crate::prod_default!("VICTORY_HW_RT_TUNE_FLAGS")
 }
 
-/// Pure helper for [`pc_build_flags`] so flag-tuning parity can be unit tested.
-pub(super) fn pc_build_flags_with(
+/// Whether dynamic (`ALLOW_UPDATE` / `PERFORM_UPDATE`) BLASes opt into
+/// `PREFER_FAST_TRACE | ALLOW_UPDATE` (never combined with `PREFER_FAST_BUILD`)
+/// across initial build, `PERFORM_UPDATE` refit, fallback rebuild, cache
+/// matching, and title prebuild queries.
+/// Off by default; `VICTORY_HW_RT_DYNAMIC_FAST_TRACE=1` opts in for A/B testing.
+pub(super) fn dynamic_fast_trace_enabled() -> bool {
+    crate::asked_for!("VICTORY_HW_RT_DYNAMIC_FAST_TRACE")
+}
+
+/// Pure helper for [`pc_build_flags`] with explicit `tune` and
+/// `dynamic_fast_trace` controls so every flag-consistency invariant can be
+/// unit tested without environment mutation.
+pub(super) fn pc_build_flags_with_opts(
     flags: u32,
     want_compaction: bool,
     is_tlas: bool,
     tune: bool,
+    dynamic_fast_trace: bool,
 ) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
     // PC bits: ALLOW_UPDATE(0x1) | ALLOW_COMPACTION(0x2) | PREFER_FAST_TRACE(0x4)
     //        | PREFER_FAST_BUILD(0x8) | MINIMIZE_MEMORY(0x10) | PERFORM_UPDATE(0x20)
@@ -200,11 +212,17 @@ pub(super) fn pc_build_flags_with(
     if want_compaction {
         f |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
     }
-    if tune {
+    let is_dynamic_blas = !is_tlas && (f & (ALLOW_UPDATE | PERFORM_UPDATE)) != 0;
+    if is_dynamic_blas && dynamic_fast_trace {
+        // Opt-in dynamic fast-trace: keep `ALLOW_UPDATE` consistent with
+        // `flush_blas_batch` (`cur_base_flags |= ALLOW_UPDATE`) and clear
+        // `PREFER_FAST_BUILD` so D3D12 never sees both preference bits set.
+        f = (f & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE | ALLOW_UPDATE;
+    } else if tune {
         if is_tlas {
             // TLAS is small (~1,200 instances) and traversed by millions of rays/frame.
             f = (f & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE;
-        } else if (f & (ALLOW_UPDATE | PERFORM_UPDATE)) != 0 {
+        } else if is_dynamic_blas {
             // Dynamic/skinned BLASes refit ~54 times/frame; deterministic across
             // initial ALLOW_UPDATE build and subsequent PERFORM_UPDATE refits.
             f = (f & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD;
@@ -219,13 +237,55 @@ pub(super) fn pc_build_flags_with(
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(f as i32)
 }
 
+/// Pure helper for [`pc_build_flags`] so flag-tuning parity can be unit tested.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn pc_build_flags_with(
+    flags: u32,
+    want_compaction: bool,
+    is_tlas: bool,
+    tune: bool,
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
+    pc_build_flags_with_opts(flags, want_compaction, is_tlas, tune, false)
+}
+
 /// Masks console build flags to PC-valid `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS`.
 pub(super) fn pc_build_flags(
     flags: u32,
     want_compaction: bool,
     is_tlas: bool,
 ) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
-    pc_build_flags_with(flags, want_compaction, is_tlas, tune_flags_enabled())
+    pc_build_flags_with_opts(
+        flags,
+        want_compaction,
+        is_tlas,
+        tune_flags_enabled(),
+        dynamic_fast_trace_enabled(),
+    )
+}
+
+/// Computes canonical non-`PERFORM_UPDATE` BLAS `base_flags` shared by initial
+/// build, `PERFORM_UPDATE` refit matching, fallback rebuild, and cache matching.
+pub(super) fn blas_base_flags(
+    flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
+    was_update_req: bool,
+) -> i32 {
+    const ALLOW_UPDATE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0;
+    const PERFORM_UPDATE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
+    let mut base = flags.0 & !PERFORM_UPDATE;
+    if was_update_req {
+        base |= ALLOW_UPDATE;
+    }
+    base
+}
+
+/// Whether an existing BLAS's `src_base_flags` is flag-compatible for a DXR 1.1
+/// `PERFORM_UPDATE` refit against `cur_base_flags`, ignoring `ALLOW_COMPACTION`
+/// (which may differ independently of refit compatibility). Returning `false`
+/// triggers a full fallback rebuild with `cur_base_flags`.
+pub(super) fn blas_refit_flags_match(cur_base_flags: i32, src_base_flags: i32) -> bool {
+    const ALLOW_COMPACT: i32 =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0;
+    (cur_base_flags & !ALLOW_COMPACT) == (src_base_flags & !ALLOW_COMPACT)
 }
 
 /// The title's own XboxBvhBuilder input formats (as its builder's

@@ -44,7 +44,25 @@ const BACK_TO_BACK: usize = 14;
 const UNKNOWN_BINDING: usize = 15;
 const UNKNOWN_BETWEEN: usize = 16;
 const UNKNOWN_END: usize = 17;
-const COUNTERS: usize = 18;
+const RAW_TEX_BARRIERS: usize = 18;
+const RAW_TEX_LAYOUT_UNDEFINED: usize = 19;
+const RAW_TEX_FLAG_DISCARD: usize = 20;
+const DEPTH_UNORDERED_GLOBAL: usize = 21;
+const UAV_TO_OTHER_GLOBAL: usize = 22;
+const NARROW_ENH_GLOBAL_REQ: usize = 23;
+const NARROW_ENH_GLOBAL_EMIT: usize = 24;
+const NARROW_ENH_BUF_REQ: usize = 25;
+const NARROW_ENH_BUF_EMIT: usize = 26;
+const GLOBAL_BOTH_ALL: usize = 27;
+const GLOBAL_ONE_ALL: usize = 28;
+const GLOBAL_NEITHER_ALL: usize = 29;
+const TEX_TRANSITION_REPLACED: usize = 30;
+const TEX_FIRST_TOUCH_DEFERRED: usize = 31;
+const TEX_SAME_STATE_FALLBACK: usize = 32;
+const RAW_TEX_DISCARD_CANDIDATE: usize = 33;
+const RAW_TEX_DISCARD_OVERLAP: usize = 34;
+const UAV_TO_OTHER_DEDUPED: usize = 35;
+const COUNTERS: usize = 36;
 /// Run histograms follow the counters: seven buckets each.
 const BUCKETS: usize = 7;
 const RUNS: usize = COUNTERS;
@@ -104,6 +122,136 @@ pub(crate) fn enhanced(globals: usize, buffers: usize, textures: usize) {
         add(ENH_BUFFER, buffers as u64);
         add(ENH_TEXTURE, textures as u64);
     }
+}
+
+/// Counts a raw `TitleTextureBarrier` prior to classification when
+/// `VICTORY_BARRIER_STATS=1`: `layout_before == 0xFFFF_FFFF (UNDEFINED)` and
+/// `flags & 0x1 (DISCARD)`.
+#[inline]
+pub(crate) fn note_raw_texture_barrier(layout_before: u32, flags: u32) {
+    if on() {
+        record_raw_texture_barrier(layout_before, flags);
+    }
+}
+
+#[inline]
+fn record_raw_texture_barrier(layout_before: u32, flags: u32) {
+    const LAYOUT_UNDEFINED: u32 = 0xFFFF_FFFF;
+    const FLAG_DISCARD: u32 = 0x1;
+    let is_undefined = layout_before == LAYOUT_UNDEFINED;
+    let is_discard = (flags & FLAG_DISCARD) != 0;
+    add(RAW_TEX_BARRIERS, 1);
+    if is_undefined {
+        add(RAW_TEX_LAYOUT_UNDEFINED, 1);
+    }
+    if is_discard {
+        add(RAW_TEX_FLAG_DISCARD, 1);
+    }
+    if is_undefined || is_discard {
+        add(RAW_TEX_DISCARD_CANDIDATE, 1);
+    }
+    if is_undefined && is_discard {
+        add(RAW_TEX_DISCARD_OVERLAP, 1);
+    }
+}
+
+/// Counts emitted enhanced `D3D12_GLOBAL_BARRIER` sync-scope breakdown when
+/// `VICTORY_BARRIER_STATS=1`: both sides `SYNC_ALL`, one side `SYNC_ALL`, or
+/// neither side `SYNC_ALL` (`Order 1`).
+#[inline]
+pub(crate) fn note_enhanced_global_sync(sync_before_all: bool, sync_after_all: bool) {
+    if on() {
+        record_enhanced_global_sync(sync_before_all, sync_after_all);
+    }
+}
+
+#[inline]
+fn record_enhanced_global_sync(sync_before_all: bool, sync_after_all: bool) {
+    match (sync_before_all, sync_after_all) {
+        (true, true) => add(GLOBAL_BOTH_ALL, 1),
+        (true, false) | (false, true) => add(GLOBAL_ONE_ALL, 1),
+        (false, false) => add(GLOBAL_NEITHER_ALL, 1),
+    }
+}
+
+/// Counts a narrow per-texture barrier successfully replaced by a targeted
+/// legacy `TRANSITION` (`Order 1`).
+#[inline]
+pub(crate) fn note_tex_transition_replaced() {
+    if on() {
+        add(TEX_TRANSITION_REPLACED, 1);
+    }
+}
+
+/// Counts a narrow per-texture barrier whose first touch in the list was
+/// deferred to `plan_prelude` (`Order 1`).
+#[inline]
+pub(crate) fn note_tex_first_touch_deferred() {
+    if on() {
+        add(TEX_FIRST_TOUCH_DEFERRED, 1);
+    }
+}
+
+/// Counts a narrow per-texture barrier that found the texture already in its
+/// target state (`Order 1`).
+#[inline]
+pub(crate) fn note_tex_same_state_fallback() {
+    if on() {
+        add(TEX_SAME_STATE_FALLBACK, 1);
+    }
+}
+
+/// Counts a `from_uav_to_other` fallback global barrier eliminated by the
+/// same-batch full-resource `UAV -> non-UAV` dedup certificate (`Order 4`).
+#[inline]
+pub(crate) fn note_uav_to_other_deduped() {
+    if on() {
+        add(UAV_TO_OTHER_DEDUPED, 1);
+    }
+}
+
+/// Counts a `depth_and_unordered` texture barrier fallback that triggered `push_global`.
+#[inline]
+pub(crate) fn note_depth_and_unordered_global() {
+    if on() {
+        add(DEPTH_UNORDERED_GLOBAL, 1);
+    }
+}
+
+/// Counts a `from_uav_to_other` texture barrier that triggered `push_global`.
+#[inline]
+pub(crate) fn note_from_uav_to_other_global() {
+    if on() {
+        add(UAV_TO_OTHER_GLOBAL, 1);
+    }
+}
+
+/// Counts requested vs actually emitted global and buffer enhanced barriers in
+/// `emit_narrow_barrier_groups` (capturing coalescing, subsumed-buffer pruning,
+/// and legacy fallback).
+#[inline]
+pub(crate) fn note_narrow_enhanced(
+    req_globals: usize,
+    req_buffers: usize,
+    emit_globals: usize,
+    emit_buffers: usize,
+) {
+    if on() {
+        record_narrow_enhanced(req_globals, req_buffers, emit_globals, emit_buffers);
+    }
+}
+
+#[inline]
+fn record_narrow_enhanced(
+    req_globals: usize,
+    req_buffers: usize,
+    emit_globals: usize,
+    emit_buffers: usize,
+) {
+    add(NARROW_ENH_GLOBAL_REQ, req_globals as u64);
+    add(NARROW_ENH_BUF_REQ, req_buffers as u64);
+    add(NARROW_ENH_GLOBAL_EMIT, emit_globals as u64);
+    add(NARROW_ENH_BUF_EMIT, emit_buffers as u64);
 }
 
 /// Something a dispatch touches: a range of title memory, or a host texture.
@@ -274,8 +422,13 @@ pub(crate) fn log(frames: f64) {
     };
     tracing::info!(
         "barrier stats per frame (VICTORY_BARRIER_STATS=1): ResourceBarrier calls {:.0} with barriers: global UAV {:.0}, \
-         per-resource UAV {:.0}, transition {:.0}, aliasing {:.0}; enhanced Barrier calls {:.0} with global {:.0}, buffer {:.0}, \
-         texture {:.0}; dispatches {:.0} direct + {:.0} indirect; title UAV-type waits (barrier, barrier group, pipeline sync) \
+         per-resource UAV {:.0}, transition {:.0}, aliasing {:.0}; enhanced Barrier calls {:.0} with global {:.0} \
+         (both_all {:.1}, one_all {:.1}, neither_all {:.1}), buffer {:.0}, texture {:.0}; \
+         raw tex barriers {:.1} (layout_undefined {:.1}, flag_discard {:.1}, discard_cand {:.1}, discard_overlap {:.1}); \
+         narrow tex outcomes: replaced {:.1}, first_touch_deferred {:.1}, same_state_fallback {:.1}, uav_deduped {:.1}; \
+         narrow push_global: depth_and_unordered {:.1}, from_uav_to_other {:.1}; \
+         narrow enhanced req/emit: global {:.1}/{:.1}, buffer {:.1}/{:.1}; \
+         dispatches {:.0} direct + {:.0} indirect; title UAV-type waits (barrier, barrier group, pipeline sync) \
          {:.0}: redundant {:.0} (the next dispatch touches nothing the dispatches since the last needed wait touched, unless \
          both only read it; hazards counted: read after write, write after write, write after read), needed {:.0} (it does), \
          unknown {:.0} bindings + {:.0} draw/copy/list start between + {:.0} at list end (counted as needed), back-to-back \
@@ -289,8 +442,26 @@ pub(crate) fn log(frames: f64) {
         c[ALIASING],
         c[ENH_CALLS],
         c[ENH_GLOBAL],
+        c[GLOBAL_BOTH_ALL],
+        c[GLOBAL_ONE_ALL],
+        c[GLOBAL_NEITHER_ALL],
         c[ENH_BUFFER],
         c[ENH_TEXTURE],
+        c[RAW_TEX_BARRIERS],
+        c[RAW_TEX_LAYOUT_UNDEFINED],
+        c[RAW_TEX_FLAG_DISCARD],
+        c[RAW_TEX_DISCARD_CANDIDATE],
+        c[RAW_TEX_DISCARD_OVERLAP],
+        c[TEX_TRANSITION_REPLACED],
+        c[TEX_FIRST_TOUCH_DEFERRED],
+        c[TEX_SAME_STATE_FALLBACK],
+        c[UAV_TO_OTHER_DEDUPED],
+        c[DEPTH_UNORDERED_GLOBAL],
+        c[UAV_TO_OTHER_GLOBAL],
+        c[NARROW_ENH_GLOBAL_REQ],
+        c[NARROW_ENH_GLOBAL_EMIT],
+        c[NARROW_ENH_BUF_REQ],
+        c[NARROW_ENH_BUF_EMIT],
         c[DISPATCH_DIRECT],
         c[DISPATCH_INDIRECT],
         c[TITLE_WAITS],

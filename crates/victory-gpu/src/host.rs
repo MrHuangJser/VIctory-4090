@@ -1427,54 +1427,407 @@ pub(super) static HUD_XFER_BACK_US: std::sync::atomic::AtomicU64 =
 static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
-/// The card's clock, for the frame line of every run, in microseconds since
-/// the last one: how long the card had nothing of ours queued; how much of
-/// that while the thread that holds the submission lock was working (the
-/// card idle behind us: preparing and copying back are done with the card
-/// standing); and how long that thread stood waiting for the card.
-///
-/// Every send of lists to the queue is followed by a signal on a fence of
-/// the clock's own ([`Host::card_sent`]). A thread of the clock waits for
-/// the newest signal and notes the moment the card reached it with nothing
-/// newer sent; the next send ends that idle stretch.
-static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Period accumulators for the card's clock, drained atomically in a single
+/// snapshot under `CardClock::state` (`card_clock_line`) so cross-counter
+/// ratios (`fg_present_overlap <= idle`, `behind_fg <= behind`) never tear
+/// across reporting windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CardClockTotals {
+    /// How long the card had nothing of ours queued (`gpu_gap_ms`).
+    idle_us: u64,
+    /// How much of `idle_us` elapsed while the submitting thread was working (`gpu_gap_behind_ms`).
+    behind_us: u64,
+    /// How long the submitting thread stood waiting for the card.
+    stood_us: u64,
+    /// Wall-clock microseconds strictly inside DXGI `Present()` calls (including retry).
+    dxgi_present_us: u64,
+    /// Exact interval overlap between GPU queue-empty stretches and verified
+    /// interpolating FG `Present()` calls (`gpu_gap_fg_present_overlap_ms`).
+    fg_present_overlap_us: u64,
+    /// Exact interval overlap between GPU queue-empty stretches while the
+    /// submitting thread worked and verified interpolating FG `Present()` calls
+    /// (`gpu_gap_behind_fg_overlap_ms`).
+    behind_fg_overlap_us: u64,
+}
 
-/// Of the thread that holds the submission lock: the microseconds it has
-/// worked so far (preparing, copying back; not its waits for the card), and
-/// since when it works now ([`now_us`] plus one; 0: it does not).
-static WORKING: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+impl CardClockTotals {
+    fn absorb(&mut self, other: CardClockTotals) {
+        self.idle_us = self.idle_us.saturating_add(other.idle_us);
+        self.behind_us = self.behind_us.saturating_add(other.behind_us);
+        self.stood_us = self.stood_us.saturating_add(other.stood_us);
+        self.dxgi_present_us = self.dxgi_present_us.saturating_add(other.dxgi_present_us);
+        self.fg_present_overlap_us = self.fg_present_overlap_us.saturating_add(other.fg_present_overlap_us);
+        self.behind_fg_overlap_us = self.behind_fg_overlap_us.saturating_add(other.behind_fg_overlap_us);
+    }
+}
+
+/// Fallback accumulator used only before `CardClock` is created on the first send.
+static PRE_CLOCK_TOTALS: Mutex<CardClockTotals> = Mutex::new(CardClockTotals {
+    idle_us: 0,
+    behind_us: 0,
+    stood_us: 0,
+    dxgi_present_us: 0,
+    fg_present_overlap_us: 0,
+    behind_fg_overlap_us: 0,
+});
+
+/// Reference to the initialized `CardClock` so `stood()` and `card_clock_line()`
+/// can share the exact same single-mutex totals snapshot without needing `&Host`.
+static CARD_CLOCK_REF: OnceLock<&'static CardClock> = OnceLock::new();
+
+/// Exact overlap in microseconds between `[a_start, a_end]` and `[b_start, b_end]`:
+/// `max(0, min(a_end, b_end) - max(a_start, b_start))`.
+#[inline]
+fn interval_overlap_us(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> u64 {
+    let lo = a_start.max(b_start);
+    let hi = a_end.min(b_end);
+    hi.saturating_sub(lo)
+}
+
+/// A currently open GPU queue-empty stretch.
+#[derive(Clone, Copy, Debug)]
+struct ActiveIdleInterval {
+    id: u64,
+    start_instant: std::time::Instant,
+    start_us: u64,
+    worked_at_start: u64,
+    /// Confirmed FG overlap from verified interpolating `Present()` calls that
+    /// ended while this idle stretch was still open (flushed atomically when
+    /// this idle stretch closes so `fg_present_overlap <= idle` always holds).
+    confirmed_fg_overlap_us: u64,
+    confirmed_fg_behind_overlap_us: u64,
+}
+
+/// An in-flight DXGI `Present()` window registered immediately before
+/// `swap_chain.Present()` and closed immediately after `Present()` returns.
+/// `CardClock::state` is NEVER held across DXGI `Present()`; exact `[start, end]`
+/// timestamps are published lock-free right outside the lock (`P1-05`/`P1-06`)
+/// so any number of queue-empty stretches closing during `Present()` stream
+/// directly into this struct with O(1) memory, zero cap truncation, and strict
+/// clamping to `[start_us, end_us]`.
+#[derive(Clone, Copy, Debug, Default)]
+struct InflightPresent {
+    /// Streaming overlap accumulated from idle stretches that closed while
+    /// this `Present()` was in flight.
+    closed_fg_overlap_us: u64,
+    closed_fg_behind_overlap_us: u64,
+}
+
+/// Lock-free start sample returned by [`Host::begin_present_window`] after
+/// releasing `CardClock::state` and strictly before invoking DXGI `Present()`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PresentWindowStart {
+    start_us: u64,
+    worked_at_start: u64,
+}
+
+/// Lock-free bounds of the currently active DXGI `Present()` call, loaded
+/// atomically inside [`Host::card_sent`] so idle stretches closing concurrently
+/// with `Present()` return are clamped strictly to `[start_us, end_us]`.
+#[derive(Clone, Copy, Debug)]
+struct PresentBounds {
+    start_us: u64,
+    worked_at_start: u64,
+    end_us: Option<u64>,
+    worked_at_end: Option<u64>,
+}
+
+/// Closed `Present()` measurement awaiting `present_ends()` confirmation of
+/// whether FG actually interpolated frames (`present_succeeded && fg_status.is_interpolating()`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ClosedPresentWindow {
+    dxgi_present_us: u64,
+    closed_fg_overlap_us: u64,
+    closed_fg_behind_overlap_us: u64,
+    active_idle_id: Option<u64>,
+    active_fg_overlap_us: u64,
+    active_fg_behind_overlap_us: u64,
+}
+
+/// Pure streaming interval-intersection state machine protected by
+/// `CardClock::state`.
+struct CardClockState {
+    sent: u64,
+    next_idle_id: u64,
+    active_idle: Option<ActiveIdleInterval>,
+    inflight_present: Option<InflightPresent>,
+    totals: CardClockTotals,
+}
+
+impl CardClockState {
+    fn new() -> Self {
+        Self {
+            sent: 0,
+            next_idle_id: 1,
+            active_idle: None,
+            inflight_present: None,
+            totals: CardClockTotals::default(),
+        }
+    }
+
+    fn on_queue_empty(&mut self, target: u64, now_instant: std::time::Instant, now_us_val: u64, worked_now: u64) -> bool {
+        if self.sent == target && self.active_idle.is_none() {
+            let id = self.next_idle_id;
+            self.next_idle_id = self.next_idle_id.wrapping_add(1).max(1);
+            self.active_idle = Some(ActiveIdleInterval {
+                id,
+                start_instant: now_instant,
+                start_us: now_us_val,
+                worked_at_start: worked_now,
+                confirmed_fg_overlap_us: 0,
+                confirmed_fg_behind_overlap_us: 0,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Closes an active idle stretch AFTER `self.queue.Signal(&clock.fence, target)`
+    /// (preserving the exact original HUD `Instant::elapsed()` boundary, `P1-07`)
+    /// and streams any overlap with an in-flight `Present()` window clamped
+    /// strictly to `present_bounds` (`[start_us, end_us]`).
+    /// Returns `Some((idle_us, behind_us))` for the monotonic HUD atomics.
+    fn finish_active_idle_after_signal(
+        &mut self,
+        hud_idle_us: u64,
+        end_us: u64,
+        worked_now: u64,
+        present_bounds: Option<PresentBounds>,
+    ) -> Option<(u64, u64)> {
+        let active = self.active_idle.take()?;
+        let eff_end_us = end_us.max(active.start_us);
+        let idle_us = hud_idle_us;
+        let behind_us = worked_now.saturating_sub(active.worked_at_start);
+        let clamped_behind = behind_us.min(idle_us);
+
+        // Stream overlap directly into any currently in-flight `Present()`
+        // window (unlimited count of idle stretches per Present, zero cap).
+        // If `Present()` has already published its lock-free `end_us`, clamp
+        // strictly to `[pb.start_us, pb.end_us]` so post-Present idle/work
+        // time can never bleed into FG overlap (`P1-05`/`P1-06`).
+        if let (Some(p), Some(pb)) = (&mut self.inflight_present, present_bounds) {
+            let p_hi = pb.end_us.map_or(eff_end_us, |pe| pe.max(pb.start_us).min(eff_end_us));
+            let ov = interval_overlap_us(active.start_us, eff_end_us, pb.start_us, p_hi).min(idle_us);
+            if ov > 0 {
+                let w_lo = if active.start_us >= pb.start_us {
+                    active.worked_at_start
+                } else {
+                    pb.worked_at_start
+                };
+                let w_hi = match (pb.end_us, pb.worked_at_end) {
+                    (Some(pe), Some(we)) if pe <= eff_end_us => we.min(worked_now),
+                    _ => worked_now,
+                };
+                let behind_ov = w_hi.saturating_sub(w_lo).min(ov).min(clamped_behind);
+                p.closed_fg_overlap_us = p.closed_fg_overlap_us.saturating_add(ov);
+                p.closed_fg_behind_overlap_us = p.closed_fg_behind_overlap_us.saturating_add(behind_ov);
+            }
+        }
+
+        let fg_ov = active.confirmed_fg_overlap_us.min(idle_us);
+        let fg_behind_ov = active
+            .confirmed_fg_behind_overlap_us
+            .min(clamped_behind)
+            .min(fg_ov);
+        self.totals.idle_us = self.totals.idle_us.saturating_add(idle_us);
+        self.totals.behind_us = self.totals.behind_us.saturating_add(behind_us);
+        self.totals.fg_present_overlap_us = self.totals.fg_present_overlap_us.saturating_add(fg_ov);
+        self.totals.behind_fg_overlap_us = self.totals.behind_fg_overlap_us.saturating_add(fg_behind_ov);
+        Some((idle_us, behind_us))
+    }
+
+    /// Registers an in-flight DXGI `Present()` slot before unlocking
+    /// `CardClock::state`; the caller publishes lock-free `start_us` /
+    /// `worked_start` strictly after unlocking and right before `Present()`.
+    fn begin_present(&mut self) {
+        self.inflight_present = Some(InflightPresent::default());
+    }
+
+    /// Closes the in-flight DXGI `Present()` window using the lock-free
+    /// `[start_us, end_us]` timestamps sampled strictly around `swap_chain.Present()`.
+    fn end_present(
+        &mut self,
+        start_us: u64,
+        worked_start: u64,
+        end_us: u64,
+        worked_end: u64,
+    ) -> ClosedPresentWindow {
+        let Some(p) = self.inflight_present.take() else {
+            return ClosedPresentWindow::default();
+        };
+        let eff_end = end_us.max(start_us);
+        let dxgi_present_us = eff_end.saturating_sub(start_us);
+        let closed_fg_overlap_us = p.closed_fg_overlap_us.min(dxgi_present_us);
+        let closed_fg_behind_overlap_us = p.closed_fg_behind_overlap_us.min(closed_fg_overlap_us);
+        let remaining_budget = dxgi_present_us.saturating_sub(closed_fg_overlap_us);
+        let (active_idle_id, active_fg_overlap_us, active_fg_behind_overlap_us) =
+            if let Some(active) = &self.active_idle {
+                let ov = interval_overlap_us(active.start_us, eff_end, start_us, eff_end).min(remaining_budget);
+                if ov > 0 {
+                    let w_lo = if active.start_us >= start_us {
+                        active.worked_at_start
+                    } else {
+                        worked_start
+                    };
+                    let behind_ov = worked_end.saturating_sub(w_lo).min(ov);
+                    (Some(active.id), ov, behind_ov)
+                } else {
+                    (None, 0, 0)
+                }
+            } else {
+                (None, 0, 0)
+            };
+        ClosedPresentWindow {
+            dxgi_present_us,
+            closed_fg_overlap_us,
+            closed_fg_behind_overlap_us,
+            active_idle_id,
+            active_fg_overlap_us,
+            active_fg_behind_overlap_us,
+        }
+    }
+
+    /// Commits a closed `Present()` window into `totals`. Always accumulates
+    /// `dxgi_present_us`; only attributes FG overlap when `fg_interpolating` is
+    /// true (`Present` succeeded AND `slDLSSGGetState` verified `> 1` frames).
+    fn commit_present(&mut self, win: ClosedPresentWindow, fg_interpolating: bool) {
+        self.totals.dxgi_present_us = self.totals.dxgi_present_us.saturating_add(win.dxgi_present_us);
+        if !fg_interpolating {
+            return;
+        }
+        self.totals.fg_present_overlap_us = self
+            .totals
+            .fg_present_overlap_us
+            .saturating_add(win.closed_fg_overlap_us);
+        self.totals.behind_fg_overlap_us = self
+            .totals
+            .behind_fg_overlap_us
+            .saturating_add(win.closed_fg_behind_overlap_us);
+        if let Some(idle_id) = win.active_idle_id {
+            if let Some(active) = &mut self.active_idle
+                && active.id == idle_id
+            {
+                active.confirmed_fg_overlap_us = active
+                    .confirmed_fg_overlap_us
+                    .saturating_add(win.active_fg_overlap_us);
+                active.confirmed_fg_behind_overlap_us = active
+                    .confirmed_fg_behind_overlap_us
+                    .saturating_add(win.active_fg_behind_overlap_us);
+            } else {
+                // That idle stretch closed in the window between `end_present`
+                // and `commit_present`, so its `idle_us` is already in `totals`.
+                self.totals.fg_present_overlap_us = self
+                    .totals
+                    .fg_present_overlap_us
+                    .saturating_add(win.active_fg_overlap_us);
+                self.totals.behind_fg_overlap_us = self
+                    .totals
+                    .behind_fg_overlap_us
+                    .saturating_add(win.active_fg_behind_overlap_us);
+            }
+        }
+    }
+
+    /// Atomically drains all 6 period accumulators in a single consistent snapshot.
+    fn take_totals(&mut self) -> CardClockTotals {
+        std::mem::take(&mut self.totals)
+    }
+}
+
+/// Per-frame summary returned by [`card_clock_line`] for `perf summary`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CardClockSample {
+    pub(super) gpu_gap_ms: f64,
+    pub(super) gpu_gap_behind_ms: f64,
+    pub(super) dxgi_present_ms: f64,
+    pub(super) gpu_gap_fg_present_overlap_ms: f64,
+    pub(super) gpu_gap_behind_fg_overlap_ms: f64,
+}
+
+/// Consistent, tear-free working-time accumulator for the thread holding the
+/// submission lock (`P1-06`: replaces unsynchronized dual-atomic read).
+struct WorkingClock {
+    acc_us: u64,
+    since_us: Option<u64>,
+}
+
+impl WorkingClock {
+    const fn new() -> Self {
+        Self {
+            acc_us: 0,
+            since_us: None,
+        }
+    }
+
+    fn set(&mut self, on: bool, now: u64) -> bool {
+        let was = self.since_us.is_some();
+        if let Some(since) = self.since_us.take() {
+            self.acc_us = self.acc_us.saturating_add(now.saturating_sub(since));
+        }
+        if on {
+            self.since_us = Some(now);
+        }
+        was
+    }
+
+    fn read(&self, now: u64) -> u64 {
+        match self.since_us {
+            Some(since) => self.acc_us.saturating_add(now.saturating_sub(since)),
+            None => self.acc_us,
+        }
+    }
+}
+
+static WORKING: Mutex<WorkingClock> = Mutex::new(WorkingClock::new());
 
 /// The thread that holds the submission lock starts (`on`) or stops
 /// working; whether it worked until now.
 fn working(on: bool) -> bool {
-    let now = now_us() + 1;
-    let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
-    if since != 0 {
-        WORKING[0].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
-    }
-    since != 0
+    let mut w = WORKING.lock().unwrap_or_else(|e| e.into_inner());
+    w.set(on, now_us())
 }
 
-/// [`WORKING`] as of now: microseconds worked so far.
+/// [`WORKING`] as of now: consistent, tear-free microseconds worked so far.
 fn worked() -> u64 {
-    let since = WORKING[1].load(Ordering::Relaxed);
-    let now = if since != 0 { (now_us() + 1).saturating_sub(since) } else { 0 };
-    WORKING[0].load(Ordering::Relaxed) + now
+    let w = WORKING.lock().unwrap_or_else(|e| e.into_inner());
+    w.read(now_us())
+}
+
+/// [`WORKING`] evaluated at a previously captured `at_us` timestamp.
+fn worked_at(at_us: u64) -> u64 {
+    let w = WORKING.lock().unwrap_or_else(|e| e.into_inner());
+    w.read(at_us)
 }
 
 /// The thread that holds the submission lock stood waiting for the card
-/// from `since` until now ([`CARD_CLOCK_US`]).
+/// from `since` until now.
 fn stood(since: std::time::Instant) {
-    CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let us = since.elapsed().as_micros() as u64;
+    if let Some(clock) = CARD_CLOCK_REF.get() {
+        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.totals.stood_us = state.totals.stood_us.saturating_add(us);
+    } else {
+        let mut pre = PRE_CLOCK_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+        pre.stood_us = pre.stood_us.saturating_add(us);
+    }
 }
 
-/// What [`CARD_CLOCK_US`] is measured with.
+/// What the card's clock is measured with.
 struct CardClock {
     fence: ID3D12Fence,
-    /// Signals sent so far; and, while the card has reached the last of
-    /// them, since when and what [`worked`] said then.
-    state: Mutex<(u64, Option<(std::time::Instant, u64)>)>,
+    /// Single-mutex state for sent signal count, active idle stretch, streaming
+    /// in-flight Present window, and all 6 period summary accumulators.
+    state: Mutex<CardClockState>,
     sent: std::sync::Condvar,
+    /// Lock-free `Present()` start/end timestamps (`u64::MAX` when unset)
+    /// published strictly outside `state` right before/after DXGI `Present()`
+    /// so `card_sent()` clamps overlap to the exact `[start, end]` window
+    /// (`P1-05`/`P1-06`).
+    present_start_us: std::sync::atomic::AtomicU64,
+    present_start_worked: std::sync::atomic::AtomicU64,
+    present_end_us: std::sync::atomic::AtomicU64,
+    present_end_worked: std::sync::atomic::AtomicU64,
 }
 
 // SAFETY: a fence (free-threaded) behind a lock.
@@ -1493,10 +1846,10 @@ fn card_clock_watch(clock: &'static CardClock) {
     loop {
         let target = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            while state.0 == seen {
+            while state.sent == seen {
                 state = clock.sent.wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            state.0
+            state.sent
         };
         // SAFETY: the clock's fence and this thread's event.
         seen = target;
@@ -1509,23 +1862,46 @@ fn card_clock_watch(clock: &'static CardClock) {
             continue;
         }
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.0 == target && state.1.is_none() {
-            state.1 = Some((std::time::Instant::now(), worked()));
+        if state.on_queue_empty(target, std::time::Instant::now(), now_us(), worked()) {
             crate::timeline::point("queue observed empty", target);
         }
     }
 }
 
-/// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time.
-fn card_clock_line(frames: f64, ms: f64) -> (f64, f64) {
-    let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+/// For the frame-rate line: all 6 card-clock accumulators drained in one
+/// consistent snapshot, `ms` being the frame's time.
+fn card_clock_line(frames: f64, ms: f64) -> CardClockSample {
+    let mut totals = std::mem::take(&mut *PRE_CLOCK_TOTALS.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(clock) = CARD_CLOCK_REF.get() {
+        let clock_totals = clock
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_totals();
+        totals.absorb(clock_totals);
+    }
+    let to_ms = |us: u64| us as f64 / 1000.0 / frames;
+    let idle = to_ms(totals.idle_us);
+    let behind = to_ms(totals.behind_us);
+    let stood = to_ms(totals.stood_us);
+    let dxgi_present = to_ms(totals.dxgi_present_us);
+    let fg_overlap = to_ms(totals.fg_present_overlap_us);
+    let behind_fg_overlap = to_ms(totals.behind_fg_overlap_us);
+    let (fg_on, fg_presented) = crate::streamline::fg_state_snapshot();
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
-         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest outside marked submit work; the submitting thread stood waiting for the card {stood:.1} ms",
+         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest outside marked submit work; \
+         the submitting thread stood waiting for the card {stood:.1} ms; \
+         dxgi_present {dxgi_present:.2} ms, fg_present_overlap {fg_overlap:.2} ms (behind_fg {behind_fg_overlap:.2} ms; fg_on={fg_on}, fg_presented={fg_presented:?})",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
-    (idle, behind)
+    CardClockSample {
+        gpu_gap_ms: idle,
+        gpu_gap_behind_ms: behind,
+        dxgi_present_ms: dxgi_present,
+        gpu_gap_fg_present_overlap_ms: fg_overlap,
+        gpu_gap_behind_fg_overlap_ms: behind_fg_overlap,
+    }
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -2119,10 +2495,10 @@ pub(crate) struct HostList {
     _alive: Counted,
     /// The pair of timestamps its run is timed with since its last reset
     /// (`crate::cardmeter`), or none.
-    meter: AtomicU32,
+    meter: Mutex<crate::cardmeter::Span>,
     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
     /// last, open until the next one is bound or the list closes.
-    pipeline_meter: AtomicU32,
+    pipeline_meter: Mutex<crate::cardmeter::Span>,
     /// With `VICTORY_GPU_MARKERS=1`: whether a per-pipeline D3D12 `BeginEvent`
     /// is currently open on `self.list` and must be closed before the next bind
     /// or `Close()`.
@@ -2437,9 +2813,31 @@ impl Host {
     }
 }
 
+impl HostList {
+    /// Read-only check used by `VICTORY_BARRIER_STATS=1` (`Order 1`) to
+    /// distinguish first-touch texture barriers deferred to `plan_prelude`
+    /// from already-tracked same-state barriers without touching `list_ops.rs`.
+    pub(crate) fn has_state_for(&self, resource: crate::object::This) -> bool {
+        let Some(copy) = crate::resource::host_copy(resource) else {
+            return false;
+        };
+        let key = std::sync::Arc::as_ptr(&copy) as usize;
+        self.states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key)
+    }
+}
+
 impl Drop for HostList {
     fn drop(&mut self) {
-        if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+        let abandoned_hudless = self.take_hudless();
+        if abandoned_hudless != 0 {
+            crate::streamline::hudless_cancelled(abandoned_hudless);
+        }
+        crate::cardmeter::cancel_list(&self.list);
+        if let Some(p) = self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            crate::cardmeter::cancel_list(&(p.0).1);
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
         let mut uavs = Vec::new();
@@ -3011,6 +3409,7 @@ fn record_twin_copy(
     twin: &crate::resource::Twin,
     colour: bool,
 ) {
+    let _cm_span = crate::cardmeter::NamedSpanGuard::begin(list, "xfer_depth_twins");
     let (from, to) = if colour {
         (depth, &twin.colour.texture)
     } else {
@@ -3034,25 +3433,13 @@ fn record_twin_copy(
     // A stencil plane and its twin: each mip and slice of the plane goes
     // into the buffer, laid out as the host lays the plane out for copies,
     // and from the buffer into the other texture, whole subresources both
-    // times. In the depth texture the stencil plane's subresources follow
-    // the depth plane's; the twin has the one plane.
-    let Some(host) = host() else { return };
-    // SAFETY: a live texture.
-    let of = unsafe { depth.GetDesc() };
-    let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
-    let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
-    // SAFETY: a plain query writing `planes` footprints.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &of,
-            planes,
-            planes,
-            0,
-            Some(rows.as_mut_ptr()),
-            None,
-            None,
-            None,
-        );
+    // times. Reuse the immutable footprints cached at `Twin` creation (`Order 2`)
+    // instead of querying `GetDesc()` + `GetCopyableFootprints()` + allocating
+    // a `Vec` on every sync.
+    let rows = &twin.stencil_footprints;
+    let planes = rows.len() as u32;
+    if planes == 0 {
+        return;
     }
     let (first_from, first_to) = if colour { (planes, 0) } else { (0, planes) };
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -4734,7 +5121,7 @@ mod flight;
 #[cfg(feature = "diagnostics")]
 pub(crate) use flight::wide_write;
 pub use flight::{land_before_remap, written_hull_may_overlap};
-pub(crate) use flight::{JOIN_STOP, WHY_SYNC, async_present_enabled_for, flights_in_air, joinable, joins, late_met, late_met_known, late_signal, note_title_memory_remapped, off_line, publish_present, settle_for_fence, settle_for_present, settle_now, wait_published_sent, will_meet};
+pub(crate) use flight::{JOIN_STOP, WHY_SYNC, async_present_enabled_for, flights_in_air, joinable, joins, late_met, late_met_known, late_signal, note_title_memory_remapped, off_line, publish_present, settle_for_fence, settle_for_present, settle_now, wait_direct_fence, wait_direct_queue_idle, wait_fence_on_host, wait_published_sent, will_meet};
 #[allow(unused_imports)]
 use flight::*;
 pub(crate) use flight::send_present_pace_on;
@@ -5209,7 +5596,7 @@ impl Host {
             } else {
                 crate::cardmeter::Kind::Lists
             };
-            let meter = crate::cardmeter::begin(&list, meter_kind).raw();
+            let meter = crate::cardmeter::begin(&list, meter_kind);
             #[cfg(feature = "diagnostics")]
             let wbi_list = AtomicU32::new(wbi::alloc_and_begin_list(&list));
             let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
@@ -5256,8 +5643,8 @@ impl Host {
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 rests: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
-                meter: AtomicU32::new(meter),
-                pipeline_meter: AtomicU32::new(u32::MAX),
+                meter: Mutex::new(meter),
+                pipeline_meter: Mutex::new(crate::cardmeter::Span::NONE),
                 marker_open: std::sync::atomic::AtomicBool::new(false),
                 op_ring: list_ops::OpRing::new(),
                 #[cfg(feature = "diagnostics")]
@@ -5282,11 +5669,16 @@ impl Host {
                 let fence = unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
                 Some(CardClock {
                     fence,
-                    state: Mutex::new((0, None)),
+                    state: Mutex::new(CardClockState::new()),
                     sent: std::sync::Condvar::new(),
+                    present_start_us: std::sync::atomic::AtomicU64::new(u64::MAX),
+                    present_start_worked: std::sync::atomic::AtomicU64::new(0),
+                    present_end_us: std::sync::atomic::AtomicU64::new(u64::MAX),
+                    present_end_worked: std::sync::atomic::AtomicU64::new(u64::MAX),
                 })
             })
             .as_ref()?;
+        let _ = CARD_CLOCK_REF.set(clock);
         WATCH.call_once(|| {
             if let Err(e) = std::thread::Builder::new().name("victory-card-clock".into()).spawn(move || card_clock_watch(clock)) {
                 tracing::warn!(error = %e, "no thread for the card's clock: the frame line's idle times stay 0");
@@ -5297,7 +5689,8 @@ impl Host {
 
     /// Lists of ours just went to the queue: the clock's signal goes
     /// behind them, and an idle stretch of the card, if one was under way,
-    /// ends here ([`CARD_CLOCK_US`]).
+    /// ends here (preserving the exact original HUD `Instant::elapsed()`
+    /// boundary strictly after `self.queue.Signal`, `P1-07`).
     fn card_sent(&self) {
         let Some(clock) = self.card_clock() else {
             return;
@@ -5305,21 +5698,112 @@ impl Host {
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         // Invalidate an older observation even if the new signal fails. The watcher can
         // only open the next gap after observing this value with no later send.
-        state.0 += 1;
-        let target = state.0;
+        state.sent += 1;
+        let target = state.sent;
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queue.Signal(&clock.fence, target) };
-        if let Some((since, worked_then)) = state.1.take() {
+        if let Some(start_instant) = state.active_idle.map(|a| a.start_instant) {
             crate::timeline::point("queue empty interval ends", target);
-            let idle_us = since.elapsed().as_micros() as u64;
-            let behind_us = worked().saturating_sub(worked_then);
-            CARD_CLOCK_US[0].fetch_add(idle_us, Ordering::Relaxed);
-            HUD_CARD_IDLE_US.fetch_add(idle_us, Ordering::Relaxed);
-            CARD_CLOCK_US[1].fetch_add(behind_us, Ordering::Relaxed);
-            HUD_CARD_IDLE_BEHIND_US.fetch_add(behind_us, Ordering::Relaxed);
+            let hud_idle_us = start_instant.elapsed().as_micros() as u64;
+            let end_us = now_us();
+            let worked_now = worked();
+            let p_start = clock.present_start_us.load(Ordering::Acquire);
+            let present_bounds = (p_start != u64::MAX).then(|| {
+                let worked_at_start = clock.present_start_worked.load(Ordering::Relaxed);
+                let p_end_raw = clock.present_end_us.load(Ordering::Acquire);
+                let (end_us_opt, worked_at_end) = if p_end_raw != u64::MAX {
+                    let w_end_raw = clock.present_end_worked.load(Ordering::Acquire);
+                    let w_end = if w_end_raw != u64::MAX {
+                        w_end_raw
+                    } else {
+                        worked_at(p_end_raw)
+                    };
+                    (Some(p_end_raw), Some(w_end))
+                } else {
+                    (None, None)
+                };
+                PresentBounds {
+                    start_us: p_start,
+                    worked_at_start,
+                    end_us: end_us_opt,
+                    worked_at_end,
+                }
+            });
+            if let Some((idle_us, behind_us)) =
+                state.finish_active_idle_after_signal(hud_idle_us, end_us, worked_now, present_bounds)
+            {
+                HUD_CARD_IDLE_US.fetch_add(idle_us, Ordering::Relaxed);
+                HUD_CARD_IDLE_BEHIND_US.fetch_add(behind_us, Ordering::Relaxed);
+            }
         }
         drop(state);
         clock.sent.notify_one();
+    }
+
+    /// Registers an in-flight DXGI `Present()` window, releases
+    /// `CardClock::state`, and samples + publishes the exact start timestamp
+    /// strictly after unlocking and immediately before `swap_chain.Present()`
+    /// (`P1-05`/`P1-06`).
+    pub(super) fn begin_present_window(&self) -> PresentWindowStart {
+        if let Some(clock) = self.card_clock() {
+            clock.present_start_us.store(u64::MAX, Ordering::Relaxed);
+            clock.present_end_us.store(u64::MAX, Ordering::Relaxed);
+            clock.present_end_worked.store(u64::MAX, Ordering::Relaxed);
+            {
+                let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.begin_present();
+            }
+            let worked_start = worked();
+            let start_us = now_us();
+            clock.present_start_worked.store(worked_start, Ordering::Relaxed);
+            clock.present_start_us.store(start_us, Ordering::Release);
+            PresentWindowStart {
+                start_us,
+                worked_at_start: worked_start,
+            }
+        } else {
+            PresentWindowStart {
+                start_us: now_us(),
+                worked_at_start: 0,
+            }
+        }
+    }
+
+    /// Captures and immediately publishes `present_end_us` lock-free right
+    /// after `swap_chain.Present()` returns (strictly BEFORE acquiring
+    /// `WORKING` or `CardClock::state`), then samples `worked_at(end_us)` and
+    /// closes the in-flight window under lock (`P1-05`/`P1-06`).
+    pub(super) fn end_present_window(&self, start: PresentWindowStart) -> ClosedPresentWindow {
+        let end_us = now_us();
+        if let Some(clock) = self.card_clock() {
+            clock.present_end_us.store(end_us, Ordering::Release);
+            let worked_end = worked_at(end_us);
+            clock.present_end_worked.store(worked_end, Ordering::Release);
+            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+            let win = state.end_present(start.start_us, start.worked_at_start, end_us, worked_end);
+            clock.present_start_us.store(u64::MAX, Ordering::Relaxed);
+            clock.present_end_us.store(u64::MAX, Ordering::Relaxed);
+            clock.present_end_worked.store(u64::MAX, Ordering::Relaxed);
+            win
+        } else {
+            ClosedPresentWindow {
+                dxgi_present_us: end_us.saturating_sub(start.start_us),
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Commits a closed DXGI `Present()` window into the single-lock
+    /// `CardClock` accumulators once `present_ends()` confirms whether FG
+    /// actually interpolated frames.
+    pub(super) fn commit_present_window(&self, win: ClosedPresentWindow, fg_interpolating: bool) {
+        if let Some(clock) = self.card_clock() {
+            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.commit_present(win, fg_interpolating);
+        } else {
+            let mut pre = PRE_CLOCK_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+            pre.dxgi_present_us = pre.dxgi_present_us.saturating_add(win.dxgi_present_us);
+        }
     }
 
     /// Whether the host has what copies in the card's memory need (three
@@ -6512,6 +6996,7 @@ impl Host {
     pub(crate) fn execute_unwaited(&self, list: &HostList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // One sender at a time, as for every other submission to this queue.
         let _order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let cm_batch = crate::cardmeter::prepare_submit_graphics(crate::cardmeter::QueueKind::Direct, &list.list);
         // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
         unsafe {
             self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
@@ -6519,8 +7004,10 @@ impl Host {
             // would let the caller release resources without a completion
             // marker. Use the host's fatal GPU path; do not unwind teardown.
             if let Err(e) = self.queue.Signal(fence, value) {
+                cm_batch.abandon_after_exec();
                 fail(format_args!("combined SR: queue Signal({value}) failed after submission: {e}"));
             }
+            cm_batch.commit_external_fence(fence.clone(), value);
             Ok(())
         }
     }
@@ -6675,22 +7162,48 @@ impl Host {
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
-    /// Direct lightweight submission for our own present-copy command list
-    /// (`present_placed` when `slot.is_some()`): the list carries no title
-    /// deferred copies, descriptor heaps, shadows, or write-watch ranges, so
-    /// it bypasses `Host::submit` (`begin_sync_heaps`, `ask_first`, `Batch`,
-    /// `card_before`, `make_waiting`) and executes straight onto `self.queue`.
-    fn execute_own_direct(&self, list: &HostList) -> u64 {
+    /// Dual submission counters returned by present-copy execution (`P0-A8`):
+    /// - `flight_number` tracks logical landing order (`FINISHED` / `p.ahead` reuse);
+    /// - `direct_fence` tracks the actual `host.fence` value signalled on `self.queue`
+    ///   (for GPU-fence consumers such as `GpuRecorder` and `sampled::sent`).
+    ///
+    /// Returns `None` if an async-published present copy had to be cancelled
+    /// (e.g. command list interface cast failure; its reserved monotonic fence
+    /// is still signalled so `line()`/`relay` never stall, `P1-9 (A1)`).
+    fn execute_own_direct(&self, list: &HostList, async_ticket: bool) -> Option<PresentSubmission> {
         late_threads();
-        let Ok(cl) = list.list.cast::<ID3D12CommandList>() else {
-            return self.execute_own(list);
-        };
-        let lists = [Some(cl)];
-        if let Some((number, fence)) = SENDER_PRESENT_TICKET.take() {
-            // Fast path on `victory-send`: `(number, fence)` and its `Late::Run`
-            // entry were already reserved under `self.submitted` in exact FIFO
-            // order before `SendItem::Present` was pushed onto `SENDS`.
+        if async_ticket {
+            // Fast path on `victory-send` (`P0-A1`): MUST consume the pre-reserved
+            // `(number, fence)` ticket and NEVER fall back to `execute_own()`,
+            // `execute()`, or `self.submitted.lock()`.
+            let Some((number, fence)) = SENDER_PRESENT_TICKET.take() else {
+                fail(format_args!("async present executed without a pre-reserved ticket"));
+            };
+            let cl = match list.list.cast::<ID3D12CommandList>() {
+                Ok(cl) => cl,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        number,
+                        fence,
+                        "async present cancelled: command list cast to ID3D12CommandList failed"
+                    );
+                    // Always signal the reserved monotonic fence or abort fatally so
+                    // `line()` / `relay` never stall behind an unsignalled fence.
+                    // SAFETY: live queue and fence on `victory-send`.
+                    if let Err(se) = unsafe { self.queue.Signal(&self.fence, fence) } {
+                        fail(format_args!("async present cast ({e}) and fallback signal ({se}) failed"));
+                    }
+                    note_sent_fence(fence);
+                    self.card_sent();
+                    LINE_MOVED.notify_one();
+                    RELAY_MOVED.notify_one();
+                    return None;
+                }
+            };
+            let lists = [Some(cl)];
             self.wait_compute_on_direct_for_present();
+            let cm_batch = crate::cardmeter::prepare_submit(crate::cardmeter::QueueKind::Direct, &lists);
             // SAFETY: `list` is closed and owned by the presenter's `ahead` ring;
             // `victory-send` executes all `SENDS` items in strict monotonic fence order.
             let signalled = unsafe {
@@ -6698,20 +7211,28 @@ impl Host {
                 self.queue.Signal(&self.fence, fence)
             };
             if let Err(e) = signalled {
+                cm_batch.abandon_after_exec();
                 fail(format_args!("a present copy sent ahead could not be followed by a signal ({e})"));
             }
             note_sent_fence(fence);
             self.card_sent();
+            cm_batch.commit(fence);
             LINE_MOVED.notify_one();
             RELAY_MOVED.notify_one();
-            return number;
+            return Some(PresentSubmission { flight_number: number, direct_fence: fence });
         }
+        let Ok(cl) = list.list.cast::<ID3D12CommandList>() else {
+            tracing::warn!("present copy cancelled: command list cast to ID3D12CommandList failed");
+            return None;
+        };
+        let lists = [Some(cl)];
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         wait_sent();
         *submitted += 1;
         let fence = *submitted;
         let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         self.wait_compute_on_direct_for_present();
+        let cm_batch = crate::cardmeter::prepare_submit(crate::cardmeter::QueueKind::Direct, &lists);
         // SAFETY: `list` is a closed command list owned by the presenter's
         // `ahead` ring; `self.fence` is serialized under `self.submitted`.
         let signalled = unsafe {
@@ -6719,10 +7240,12 @@ impl Host {
             self.queue.Signal(&self.fence, fence)
         };
         if let Err(e) = signalled {
+            cm_batch.abandon_after_exec();
             fail(format_args!("a present copy sent ahead could not be followed by a signal ({e})"));
         }
         note_sent_fence(fence);
         self.card_sent();
+        cm_batch.commit(fence);
         {
             let mut line = line();
             let Line { line: items, lists: flying, target, .. } = &mut *line;
@@ -6751,7 +7274,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        Some(PresentSubmission { flight_number: number, direct_fence: fence })
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -6760,19 +7283,20 @@ impl Host {
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
     #[allow(dead_code)]
-    fn execute_own(&self, list: &HostList) -> u64 {
+    fn execute_own(&self, list: &HostList) -> PresentSubmission {
         late_threads();
         let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
-            return 0;
+            return PresentSubmission::default();
         };
         let number = sent.number;
+        let fence = *submitted;
         {
             let mut line = line();
             line.joined(&sent.back, &sent.texture_back_ranges, &sent.back_copy_ranges);
             let Line { line: items, lists: flying, target, .. } = &mut *line;
             *flying += 1;
             crate::hang_watch::set_flights_in_air(*flying);
-            *target = *submitted;
+            *target = fence;
             crate::hang_watch::note_direct_fence_sent(*target);
             items.push(Late::Run(Flight {
                 number,
@@ -6796,7 +7320,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        PresentSubmission { flight_number: number, direct_fence: fence }
     }
 
     /// Pure-CPU command-list recording half of [`Host::send_published`]
@@ -6994,6 +7518,10 @@ impl Host {
                 *c += 1;
             }
         }
+        // Carry any non-deferred `card_sync` spans prepared right before its
+        // `ExecuteCommandLists` into `execute_prepared` so they commit strictly
+        // after `self.queue.Signal(&self.fence, h.fence)` succeeds (`P1-01b`).
+        let sync_meter = card.as_mut().and_then(|c| c.sync_meter.take());
         // The plan goes with its flight before the card can reach it.
         if let Some(card) = card {
             let mut line = line();
@@ -7006,7 +7534,7 @@ impl Host {
             }
         }
         split.part(4);
-        Ok(PreparedHandoff { h, check_cut, began, split })
+        Ok(PreparedHandoff { h, check_cut, began, split, sync_meter })
     }
 
     /// GPU submission half of [`Host::send_published`]: waits on `HostHeap`
@@ -7014,7 +7542,7 @@ impl Host {
     /// lists on `self.queue`, and signals `h.fence` in strict monotonic order.
     fn execute_prepared(&self, prepared: PreparedHandoff) {
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
-        let PreparedHandoff { mut h, mut check_cut, began, split } = prepared;
+        let PreparedHandoff { mut h, mut check_cut, began, split, sync_meter } = prepared;
         crate::hang_watch::set_send(crate::hang_watch::SendStage::WaitHeapRecords);
         let mut stage = crate::timeline::span("sending: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
@@ -7064,6 +7592,19 @@ impl Host {
         }
         cuts.sort_unstable();
         cuts.dedup();
+        let mut cm_direct = crate::cardmeter::prepare_submit(crate::cardmeter::QueueKind::Direct, &h.lists);
+        if let Some(sm) = sync_meter {
+            cm_direct.extend(sm);
+        }
+        let cm_compute = if h.is_compute && !h.compute_lists.is_empty() {
+            Some(crate::cardmeter::prepare_submit(
+                crate::cardmeter::QueueKind::Compute,
+                &h.compute_lists,
+            ))
+        } else {
+            None
+        };
+        let mut compute_failed: Option<windows::core::Error> = None;
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
@@ -7084,13 +7625,19 @@ impl Host {
                 if !h.compute_lists.is_empty() {
                     cq.ExecuteCommandLists(&h.compute_lists);
                 }
-                let _ = cq.Signal(cf, h.compute_fence);
-                self.compute_sent.fetch_max(h.compute_fence, Ordering::Release);
-                if pre_end < h.lists.len() {
-                    let _ = self.queue.Wait(cf, h.compute_fence);
-                    self.queue.ExecuteCommandLists(&h.lists[pre_end..]);
+                // Check Compute `Signal` immediately before advancing `compute_sent`
+                // or queuing a Direct `Wait` on an unsignalled fence (`P1-01a`).
+                if let Err(e) = cq.Signal(cf, h.compute_fence) {
+                    compute_failed = Some(e);
+                    Ok(())
+                } else {
+                    self.compute_sent.fetch_max(h.compute_fence, Ordering::Release);
+                    if pre_end < h.lists.len() {
+                        let _ = self.queue.Wait(cf, h.compute_fence);
+                        self.queue.ExecuteCommandLists(&h.lists[pre_end..]);
+                    }
+                    self.queue.Signal(&self.fence, h.fence)
                 }
-                self.queue.Signal(&self.fence, h.fence)
             } else {
                 let wait_c = h.direct_wait_compute.min(self.compute_sent.load(Ordering::Acquire));
                 if wait_c > 0
@@ -7157,11 +7704,29 @@ impl Host {
         };
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp, false);
+        if let Some(e) = compute_failed {
+            cm_direct.abandon_after_exec();
+            if let Some(cm_c) = cm_compute {
+                cm_c.abandon_after_exec();
+            }
+            fail(format_args!("async compute submission could not be followed by a signal ({e})"));
+        }
         if let Err(e) = signalled {
+            cm_direct.abandon_after_exec();
+            if let Some(cm_c) = cm_compute {
+                cm_c.abandon_after_exec();
+            }
             fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
         }
         note_sent_fence(h.fence);
         self.card_sent();
+        cm_direct.commit(h.fence);
+        for &id in &h.hudless_ids {
+            crate::streamline::hudless_set_submit_fence(id, h.fence);
+        }
+        if let Some(cm_c) = cm_compute {
+            cm_c.commit(h.compute_fence);
+        }
         split.part(5);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
         SEND_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -7434,6 +7999,7 @@ impl Host {
         next("submit: upscaling bookkeeping");
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
+        let mut hudless_ids: Vec<u64> = Vec::new();
         for run in runs {
             let id = run.take_upscale();
             if crate::streamline::fsr::ml_active() {
@@ -7444,7 +8010,12 @@ impl Host {
             }
             let id = run.take_hudless();
             if id != 0 {
-                crate::streamline::hudless_submitted(id);
+                // `P0-1 (A7)`: hold with un-retirable `u64::MAX` until
+                // `ExecuteCommandLists` + `Signal` succeeds and binds the
+                // actual signalled direct fence (avoiding `*submitted + 1`
+                // prediction skew from intervening non-relay `card_back`).
+                crate::streamline::hudless_submitted(id, u64::MAX);
+                hudless_ids.push(id);
             }
         }
         let was_working = working(true);
@@ -8485,6 +9056,7 @@ impl Host {
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
                 own_record: own.as_mut().and_then(card_steps::Taken::take_pending_record),
+                hudless_ids,
                 #[cfg(feature = "diagnostics")]
                 list_tags,
                 #[cfg(feature = "diagnostics")]
@@ -8567,6 +9139,19 @@ impl Host {
             }
             cuts.sort_unstable();
             cuts.dedup();
+            let mut cm_direct = crate::cardmeter::prepare_submit(crate::cardmeter::QueueKind::Direct, &lists);
+            if let Some(sm) = card.as_mut().and_then(|c| c.sync_meter.take()) {
+                cm_direct.extend(sm);
+            }
+            let cm_compute = if is_compute_sub && !compute_lists.is_empty() {
+                Some(crate::cardmeter::prepare_submit(
+                    crate::cardmeter::QueueKind::Compute,
+                    &compute_lists,
+                ))
+            } else {
+                None
+            };
+            let mut compute_failed: Option<windows::core::Error> = None;
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 if is_compute_sub
@@ -8586,13 +9171,19 @@ impl Host {
                     if !compute_lists.is_empty() {
                         cq.ExecuteCommandLists(&compute_lists);
                     }
-                    let _ = cq.Signal(cf, compute_fence_val);
-                    self.compute_sent.fetch_max(compute_fence_val, Ordering::Release);
-                    if pre_end < lists.len() {
-                        let _ = self.queue.Wait(cf, compute_fence_val);
-                        self.queue.ExecuteCommandLists(&lists[pre_end..]);
+                    // Check Compute `Signal` immediately before advancing `compute_sent`
+                    // or queuing a Direct `Wait` on an unsignalled fence (`P1-01a`).
+                    if let Err(e) = cq.Signal(cf, compute_fence_val) {
+                        compute_failed = Some(e);
+                        Ok(())
+                    } else {
+                        self.compute_sent.fetch_max(compute_fence_val, Ordering::Release);
+                        if pre_end < lists.len() {
+                            let _ = self.queue.Wait(cf, compute_fence_val);
+                            self.queue.ExecuteCommandLists(&lists[pre_end..]);
+                        }
+                        self.queue.Signal(&self.fence, *submitted)
                     }
-                    self.queue.Signal(&self.fence, *submitted)
                 } else {
                     let wait_c = direct_wait_compute.min(self.compute_sent.load(Ordering::Acquire));
                     if wait_c > 0
@@ -8661,11 +9252,29 @@ impl Host {
             wbi::probe_detail(&self.device, "submit_after_signal", || format!("S{this_submission}"));
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, false);
+            if let Some(e) = compute_failed {
+                cm_direct.abandon_after_exec();
+                if let Some(cm_c) = cm_compute {
+                    cm_c.abandon_after_exec();
+                }
+                fail(format_args!("async compute submission could not be followed by a signal ({e})"));
+            }
             if let Err(e) = signalled {
+                cm_direct.abandon_after_exec();
+                if let Some(cm_c) = cm_compute {
+                    cm_c.abandon_after_exec();
+                }
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             note_sent_fence(*submitted);
             self.card_sent();
+            cm_direct.commit(*submitted);
+            for &id in &hudless_ids {
+                crate::streamline::hudless_set_submit_fence(id, *submitted);
+            }
+            if let Some(cm_c) = cm_compute {
+                cm_c.commit(compute_fence_val);
+            }
             next("submit: noting what is in the air");
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
@@ -8724,8 +9333,21 @@ impl Host {
                     .push((*submitted, prel));
             }
             let pre_end = check_cut.unwrap_or(lists.len()).min(lists.len());
+            let mut cm_direct = crate::cardmeter::prepare_submit(crate::cardmeter::QueueKind::Direct, &lists);
+            if let Some(sm) = card.as_mut().and_then(|c| c.sync_meter.take()) {
+                cm_direct.extend(sm);
+            }
+            let cm_compute = if !compute_lists.is_empty() {
+                Some(crate::cardmeter::prepare_submit(
+                    crate::cardmeter::QueueKind::Compute,
+                    &compute_lists,
+                ))
+            } else {
+                None
+            };
+            let mut compute_failed: Option<windows::core::Error> = None;
             // SAFETY: closed lists; fences and event are serialized under `submitted`.
-            unsafe {
+            let direct_signalled = unsafe {
                 if pre_end > 0 {
                     self.queue.ExecuteCommandLists(&lists[..pre_end]);
                 }
@@ -8735,17 +9357,56 @@ impl Host {
                 if !compute_lists.is_empty() {
                     cq.ExecuteCommandLists(&compute_lists);
                 }
-                let _ = cq.Signal(cf, compute_fence_val);
-                self.compute_sent.fetch_max(compute_fence_val, Ordering::Release);
-                if pre_end < lists.len() {
-                    let _ = self.queue.Wait(cf, compute_fence_val);
-                    self.queue.ExecuteCommandLists(&lists[pre_end..]);
+                // Check Compute `Signal` immediately before advancing `compute_sent`
+                // or waiting on an unsignalled fence (`P1-01a`).
+                if let Err(e) = cq.Signal(cf, compute_fence_val) {
+                    compute_failed = Some(e);
+                    Ok(())
+                } else {
+                    self.compute_sent.fetch_max(compute_fence_val, Ordering::Release);
+                    if pre_end < lists.len() {
+                        let _ = self.queue.Wait(cf, compute_fence_val);
+                        self.queue.ExecuteCommandLists(&lists[pre_end..]);
+                    }
+                    let direct_sig = self.queue.Signal(&self.fence, *submitted);
+                    if direct_sig.is_ok() {
+                        wait_host_fence(cf, compute_fence_val, self.event, "sync_compute");
+                        wait_host_fence(&self.fence, *submitted, self.event, "sync_compute_direct");
+                    }
+                    direct_sig
                 }
-                let _ = self.queue.Signal(&self.fence, *submitted);
-                wait_host_fence(cf, compute_fence_val, self.event, "sync_compute");
-                wait_host_fence(&self.fence, *submitted, self.event, "sync_compute_direct");
+            };
+            if let Some(e) = compute_failed {
+                cm_direct.abandon_after_exec();
+                if let Some(cm_c) = cm_compute {
+                    cm_c.abandon_after_exec();
+                }
+                fail(format_args!("async compute submission could not be followed by a signal ({e})"));
+            }
+            if let Err(e) = direct_signalled {
+                cm_direct.abandon_after_exec();
+                if let Some(cm_c) = cm_compute {
+                    cm_c.abandon_after_exec();
+                }
+                fail(format_args!("sync compute direct submission could not be followed by a signal ({e})"));
             }
             self.card_sent();
+            cm_direct.commit(*submitted);
+            for &id in &hudless_ids {
+                crate::streamline::hudless_set_submit_fence(id, *submitted);
+            }
+            if let Some(cm_c) = cm_compute {
+                cm_c.commit(compute_fence_val);
+            }
+            if let Some(card) = card {
+                self.card_done(card);
+            }
+            if let Some(work) = cross_work {
+                cross::give_back(work);
+            }
+            for work in mid_cross_works {
+                cross::give_back(work);
+            }
             batch.give_back();
             working(was_working);
             submitting(0, 0);
@@ -8758,12 +9419,19 @@ impl Host {
             let _ = unsafe { self.queue.Wait(cf, direct_wait_compute) };
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
+        // Include any prefixed deferred `card_sync` / `cross_copy` lists
+        // (`0..firsts[0]`) in the first execution group so they execute and
+        // receive cardmeter fence binding strictly with what actually runs (`P1-02`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if self::timing() {
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if self::timing() && !firsts.is_empty() {
             firsts
                 .iter()
+                .enumerate()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
-                .map(|(&a, &b)| &lists[a..b])
+                .map(|((idx, &a), &b)| {
+                    let start = if idx == 0 { 0 } else { a };
+                    &lists[start..b]
+                })
                 .collect()
         } else {
             vec![&lists[..]]
@@ -8773,8 +9441,16 @@ impl Host {
         submitting(2, runs.len());
         #[cfg(feature = "diagnostics")]
         let mut group_base = 0usize;
+        let mut all_groups_signaled = true;
+        let mut last_sync_fence: Option<u64> = None;
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
+            let mut cm_direct = crate::cardmeter::prepare_submit(crate::cardmeter::QueueKind::Direct, group);
+            if i == 0
+                && let Some(sm) = card.as_mut().and_then(|c| c.sync_meter.take())
+            {
+                cm_direct.extend(sm);
+            }
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
@@ -8836,6 +9512,16 @@ impl Host {
                 }
                 self.card_sent();
                 let signaled = self.queue.Signal(&self.fence, *submitted);
+                if signaled.is_ok() {
+                    cm_direct.commit(*submitted);
+                    if all_groups_signaled {
+                        last_sync_fence = Some(*submitted);
+                    }
+                } else {
+                    cm_direct.abandon_after_exec();
+                    all_groups_signaled = false;
+                    last_sync_fence = None;
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, false);
                 match signaled {
@@ -8879,6 +9565,11 @@ impl Host {
                 }
             }
             let _ = (i, started);
+        }
+        if let Some(fence) = last_sync_fence {
+            for &id in &hudless_ids {
+                crate::streamline::hudless_set_submit_fence(id, fence);
+            }
         }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
@@ -9162,6 +9853,35 @@ impl Host {
         };
         // SAFETY: a plain query.
         unsafe { cq.GetTimestampFrequency() }.unwrap_or(0)
+    }
+
+    /// Last completed value of the host `DIRECT` submission fence (`u64::MAX` on device removed).
+    pub(crate) fn direct_fence_completed(&self) -> u64 {
+        // SAFETY: plain fence query on our live direct fence.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
+    /// Last completed value of the host `COMPUTE` fence (`0` if unavailable; `u64::MAX` on device removed).
+    pub(crate) fn compute_fence_completed(&self) -> u64 {
+        let Some(cf) = self.compute_fence.as_ref() else {
+            return 0;
+        };
+        // SAFETY: plain fence query on our live compute fence.
+        unsafe { cf.GetCompletedValue() }
+    }
+
+    /// Reads `(gpu_ticks, qpc_ticks)` via `GetClockCalibration` on the host
+    /// `DIRECT` (`compute == false`) or `COMPUTE` (`compute == true`) queue.
+    pub(crate) fn clock_calibration(&self, compute: bool) -> Option<(u64, u64)> {
+        let queue = if compute {
+            self.compute_queue.as_ref()?
+        } else {
+            &self.queue
+        };
+        let (mut gpu, mut pc) = (0u64, 0u64);
+        // SAFETY: plain clock calibration query on our live queue.
+        unsafe { queue.GetClockCalibration(&mut gpu, &mut pc).ok()? };
+        Some((gpu, pc))
     }
 
     /// Moves the debug layer's messages into our log; returns the first
@@ -10127,7 +10847,7 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 mod present;
 pub use present::BUFFERS;
 #[allow(unused_imports)]
-pub(crate) use present::{LAST_DXGI_PRESENT_US, METER_FPS_TENTHS};
+pub(crate) use present::{LAST_DXGI_PRESENT_US, METER_FPS_TENTHS, PresentOptions};
 #[cfg(feature = "diagnostics")]
 #[allow(unused_imports)]
 use present::FrameTimes;

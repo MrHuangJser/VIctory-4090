@@ -5,11 +5,11 @@
 //! the module a thread wrote last are read with [`take`]. The `translate`
 //! command writes them as a table (see `apps/victory/src/translate.rs`).
 
-use super::{Cast, Module, Op, Tag, Term, V};
+use super::{Bin, Cast, Module, Op, Tag, Term, V};
 use std::cell::RefCell;
 
 /// The kinds, in the order of [`Census::counts`].
-pub const KINDS: [&str; 26] = [
+pub const KINDS: [&str; 31] = [
     "total",
     "arith",
     "math_call",
@@ -36,12 +36,24 @@ pub const KINDS: [&str; 26] = [
     "clamp",
     "loop_counter",
     "blocks",
+    "nonuniform_handle",
+    "f16_emulated",
+    "guarded_either_diamonds",
+    "rq_allocs",
+    "precise_fmad_split",
 ];
 
 /// Instruction counts of one written module, by [`KINDS`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Census {
     pub counts: [u32; KINDS.len()],
+}
+
+impl Census {
+    /// Count for `kind` in [`KINDS`], if named.
+    pub fn get(&self, kind: &str) -> Option<u32> {
+        KINDS.iter().position(|k| *k == kind).map(|i| self.counts[i])
+    }
 }
 
 thread_local! {
@@ -178,18 +190,31 @@ impl Module {
             }
         }
         let mut c = Census::default();
+        let mut in_final = vec![false; self.insts.len()];
+        let mut has_cond_pred = vec![false; self.blocks.len()];
+        let k_nonuniform = k("nonuniform_handle");
+        let k_f16_emulated = k("f16_emulated");
+        let k_guarded_either = k("guarded_either_diamonds");
+        let k_rq_allocs = k("rq_allocs");
+        let k_precise_fmad = k("precise_fmad_split");
         for (b, blk) in self.blocks.iter().enumerate() {
             if !seen[b] {
                 continue;
             }
             c.counts[k("blocks")] += 1;
-            let _: Option<Term> = blk.term;
+            if let Some(Term::CondBr(_, t, f)) = blk.term
+                && t != f
+            {
+                has_cond_pred[t] = true;
+                has_cond_pred[f] = true;
+            }
             for &i in blk
                 .phis
                 .iter()
                 .filter(|&&i| live[i as usize])
                 .chain(&blk.body)
             {
+                in_final[i as usize] = true;
                 c.counts[0] += 1;
                 let at = match &self.insts[i as usize].op {
                     Op::Bin(..) | Op::Cmp(..) => k("arith"),
@@ -202,16 +227,64 @@ impl Module {
                     Op::Load(_) | Op::VolatileLoad(_) => k("lds_load"),
                     Op::Store(..) => k("lds_store"),
                     Op::AtomicRmw(..) | Op::CmpXchg(..) => k("atomic"),
-                    Op::Call(f, _) => call_kind[*f as usize],
+                    Op::Call(f, args) => {
+                        let fname = self.funcs[*f as usize].name.as_str();
+                        if fname == "dx.op.allocateRayQuery" {
+                            c.counts[k_rq_allocs] += 1;
+                        } else {
+                            let nu_arg = match fname {
+                                "dx.op.createHandleFromHeap" | "dx.op.createHandleFromBinding" => {
+                                    args.get(3)
+                                }
+                                "dx.op.createHandle" => args.get(4),
+                                _ => None,
+                            };
+                            if nu_arg.is_some_and(|&a| self.int_k(a) == Some((1, 1))) {
+                                c.counts[k_nonuniform] += 1;
+                            }
+                        }
+                        call_kind[*f as usize]
+                    }
                 };
                 c.counts[at] += 1;
                 match self.tags.get(&i) {
                     Some(Tag::Guard) => c.counts[k("guard_select")] += 1,
                     Some(Tag::Clamp) => c.counts[k("clamp")] += 1,
                     Some(Tag::Counter) => c.counts[k("loop_counter")] += 1,
+                    Some(Tag::PreciseFmadSplit) => {
+                        if let Op::Bin(Bin::Add | Bin::Sub, a, b) = self.insts[i as usize].op {
+                            let is_fmul = |v: V| {
+                                matches!(
+                                    v,
+                                    V::Inst(j)
+                                        if matches!(self.insts[j as usize].op, Op::Bin(Bin::Mul, ..))
+                                )
+                            };
+                            if is_fmul(a) || is_fmul(b) {
+                                c.counts[k_precise_fmad] += 1;
+                            }
+                        }
+                    }
                     None => {}
                 }
                 let _ = V::Inst(i);
+            }
+        }
+        if !self.f16_emulated_by_inst.is_empty() {
+            let mut live_f16_ops = std::collections::HashSet::new();
+            for (&inst_id, op_ids) in &self.f16_emulated_by_inst {
+                if in_final.get(inst_id as usize).copied().unwrap_or(false) {
+                    live_f16_ops.extend(op_ids.iter().copied());
+                }
+            }
+            c.counts[k_f16_emulated] = live_f16_ops.len() as u32;
+        }
+        for &check_b in &self.guarded_either_checks {
+            if seen.get(check_b).copied().unwrap_or(false)
+                && has_cond_pred[check_b]
+                && matches!(self.blocks[check_b].term, Some(Term::CondBr(_, t, f)) if t != f)
+            {
+                c.counts[k_guarded_either] += 1;
             }
         }
         c
@@ -250,3 +323,7 @@ impl Module {
         modes
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/emit/bitcode/census.rs"]
+mod tests;

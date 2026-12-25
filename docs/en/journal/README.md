@@ -6,6 +6,9 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Where to resume
 
+- [Mirror TAA weights](graphics/2026-12-16-mirror-taa.md) — R14 null-weight guard; R15 merges 0.7.6 and PSO warmup; R16 covers the fork push, build and in-place update. [R17 loading worker measurements](performance/2026-12-16-vodka-pso.md).
+- [Dark areas on the reflected character](graphics/2026-12-16-mirror-dark.md) — R1–R11 cover stage capture and the current-frame comparison.
+- [Vodka comparison](engineering/2026-12-15-vodka-review.md) — next: matched first-run checks.
 - [Night Drive · 0.0.7 public release](engineering/2026-12-14-night-drive-native.md#night-drive-007): single-file publication, first use, version verification and rollback. The same chapter retains the N1 and N2 implementation records.
 - [Sidebar launchpad R3](engineering/2026-12-14-launcher-design.md#launcher-mfg-r3): review MFG download, verification and load status. The same entry retains R2’s 88 advanced options and multipliers.
 - [Integer divide exception in GPU unit tests](stability/2026-12-14-gpu-ci-divide.md): WARP crashed executing the empty TLAS build. Check the actual adapter before hardware RT and verify software and hardware separately.
@@ -16,6 +19,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 - **Shoreline mixed-waterline bottle flicker**: [2026-12-13 shoreline transparent batch binary toggle & `replay/play.rs` castable texture fix](graphics/2026-12-13-slot1-shoreline-bottle-flicker.md) (confirmed vanilla title CPU worker race on a mixed-waterline batch, not a `victory` defect; fixed offline replay `CreateCommittedResource3`).
 - **Grass terrain VT flicker**: [2026-12-13 bindless UAV enhanced barriers, RDNA2 `d16` integer image & HWRT barrier fix](graphics/2026-12-13-terrain-vt-barrier-flicker.md) (signed off across 2 consecutive lossless runs / 4,200 frames, 0 defects, 0 FPS regression).
 - **Per-shader audit**: [missing join input and three offline comparisons](graphics/2026-12-13-shader-audit.md). Next, record the fallback actually selected.
+- [Night headlight bands](graphics/2026-12-15-headlight-comparison.md) — next: matched scene.
 - **Headlight bands**: [J113 evidence](graphics/2026-12-12-headlights.md#j113). C1 is gone. C2 improved the signpost scene; there is no matched toggle comparison for the later quad reduction.
 - **Long-session freeze**: [2026-12-13 torn-fetch direct rescue & byte-granular merge hardening](stability/2026-12-13-relay-torn-fetch-and-merge-hardening.md) · [2026-12-13 `texback::TICKETS` ↔ `xmem::PHYSICAL` deadlock fix & `hang_watch`](stability/2026-12-13-texback-physical-deadlock-and-hang-watch.md) (see also [J112 lock order, residency and watchdog](stability/2026-12-12-freeze.md#j112)).
 - **Long-play `Close()` 0x80070057**: [2026-12-13 cross-family `CopyTextureRegion` & `placed_twins` bridge](stability/2026-12-13-close-copy-invalidarg.md).
@@ -37,6 +41,8 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 ## Rendering and shaders
 
+- [12-16 · Mirror TAA: shadow cutoff and constant binding](graphics/2026-12-16-mirror-taa.md)
+- [12-16 · Dark areas on the reflected character: comparing two render paths](graphics/2026-12-16-mirror-dark.md)
 - [12-13 · HWRT `RayQuery` negative-`TMin` clamping and pure-integer subnormal extent ordering](graphics/2026-12-13-rayquery-negative-tmin-subnormal-order.md)
 - [12-13 · Terrain Virtual Texture (VT) helper-lane `quad_active_mask` fix](graphics/2026-12-13-terrain-vt-helper-lane-quad-mask.md)
 - [12-13 · `GPU_RESIDENT_MAP` ownership & initial-refresh guards, `mid_cross` copy barrier & HWRT auto-compact churn fix](graphics/2026-12-13-resident-map-cross-splice-and-hwrt-churn.md)
@@ -62,6 +68,7 @@ Start with a symptom or topic. The [timeline](timeline.md) preserves the order o
 
 - [J017–J021 · Native 1440p baselines and research methods](performance/first-baselines.md)
 - [J029–J034 · CPU 10–12D: uploads, submission and landing](performance/cpu-10-12.md)
+- [2026-12-16 · VODKA PSO replay](performance/2026-12-16-vodka-pso.md)
 - [J035–J040 · CPU 12E–12H: scheduling and caches](performance/cpu-12-13.md)
 - [J056–J062 · Road workloads and dual-CCD scheduling](performance/2026-12-07-road.md)
 - [J079–J084 · Barriers, transfers, mapping locks and GPU gaps](performance/2026-12-09-transfer.md)

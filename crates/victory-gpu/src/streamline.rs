@@ -401,10 +401,21 @@ pub fn mfg_loaded() -> bool {
     MFG_LOADED.load(Acquire)
 }
 
+/// Whether NVIDIA DLSS Frame Generation (Streamline proxy swap chain) is active.
+pub(crate) fn dlss_fg_active() -> bool {
+    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
+}
+
+/// Whether AMD FSR 3 / FSR 4 frame generation is active (kept strictly synchronous).
+pub(crate) fn fsr_fg_active() -> bool {
+    fsr::fg_active() || fsr::ml_active()
+}
+
 /// Whether any Streamline/DLSS-G or FSR frame-generation hook is active on the
-/// swap chain (used to keep frame-token sequencing synchronous with Present).
+/// swap chain (preserves original `fg_active()` semantics).
+#[allow(dead_code)]
 pub(crate) fn fg_active() -> bool {
-    FG_READY.load(Acquire) || fsr::fg_active() || fsr::ml_active()
+    FG_READY.load(Acquire) || fsr_fg_active()
 }
 
 /// Streamline's watchdog noticed that the combined diagnostic skipped its present hook.
@@ -1724,6 +1735,21 @@ impl Source {
             Source::Fixed(t, state) => (t.clone(), *state),
         }
     }
+
+    /// Snapshots both ownership (`Source::Host(Arc<HostTexture>)` or `Fixed`)
+    /// and the current resource state at the `victory-submit` handoff boundary
+    /// (reusing [`Source::current`], `P0-A4`/`P0-A6`).
+    fn snapshot(&self) -> (Source, u32) {
+        let (_, state) = self.current();
+        (self.clone(), state)
+    }
+
+    fn tagged_with_state(&self, state: u32) -> abi::Resource {
+        match self {
+            Source::Host(t) => abi::Resource::texture(t.texture.as_raw(), state),
+            Source::Fixed(t, _) => abi::Resource::texture(t.as_raw(), state),
+        }
+    }
 }
 
 /// The latest upscaling submitted since the last present that took one, if
@@ -1939,15 +1965,6 @@ const SCENE_UPSCALED_MS: u64 = 250;
 enum Source {
     Host(Arc<crate::resource::HostTexture>),
     Fixed(ID3D12Resource, u32),
-}
-
-impl Source {
-    fn tagged(&self) -> abi::Resource {
-        match self {
-            Source::Host(t) => abi::Resource::texture(t.texture.as_raw(), t.state.load(Relaxed)),
-            Source::Fixed(t, state) => abi::Resource::texture(t.as_raw(), *state),
-        }
-    }
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2494,8 +2511,18 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         .collect();
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
-    // SAFETY: an open command list; inputs that live through the call.
-    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+    let code = {
+        let borrowed = (!list.is_null() && crate::cardmeter::pipelines()).then(|| {
+            // SAFETY: `list` is a live non-null `ID3D12GraphicsCommandList` borrowed
+            // for this call; `ManuallyDrop` ensures we never call `Release`.
+            std::mem::ManuallyDrop::new(unsafe { ID3D12GraphicsCommandList::from_raw(list) })
+        });
+        let _cm_span = borrowed
+            .as_ref()
+            .map(|cmd| crate::cardmeter::NamedSpanGuard::begin(cmd, "streamline_dlss_sr"));
+        // SAFETY: an open command list; inputs that live through the call.
+        unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) }
+    };
     let Some(over_budget) = evaluated(code) else {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     };
@@ -2550,10 +2577,9 @@ static HUDLESS_WANTED: AtomicBool = AtomicBool::new(false);
 static SHOWN: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
 static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
-/// A copy of a presented texture taken in front of the interface composite.
+/// Synthetic hudless texture entry injected only by `upscaler-check` / `probe/fg.rs`.
 struct Copied {
     id: u64,
-    /// The host texture copied (its address).
     target: usize,
     texture: ID3D12Resource,
 }
@@ -2561,24 +2587,251 @@ struct Copied {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Copied {}
 
-/// The copies recorded in lists not submitted yet, and those submitted and
-/// not presented yet, in submission order.
-static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+/// Synthetic probe-only hudless queue (production frames exclusively use the
+/// 4-slot ownership-tracked [`HUD_TEXTURES`] pool).
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
-static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// The two textures the copies go to in turn (a present reads one while the
-/// next frame's lists may already be recorded), with their size and format.
+/// Holds the active synchronous FSR hudless reservation until the next FSR
+/// present or resize/shutdown so the slot is never overwritten mid-frame.
+static FSR_HELD_HUDLESS: Mutex<Option<ReservedHudless>> = Mutex::new(None);
+
+/// Number of ownership-tracked hudless texture slots (`P0-A7`): enough for
+/// concurrent recording, submitted, and in-flight present without overwriting
+/// an active slot.
+const HUDLESS_SLOTS: usize = 4;
+
+/// Explicit ownership state for each hudless colour texture slot (`P0-1 / A7`).
+/// Never reclaims `Recording` slots by copy-ID age: unsubmitted recordings are
+/// explicitly cancelled by `HostList::reset`/`Drop`, and superseded `Submitted`
+/// slots retire strictly by direct-queue GPU fence (`Retiring { retire_fence }`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudlessSlotState {
+    Available,
+    Recording { copy_id: u64, target: usize },
+    Submitted { copy_id: u64, target: usize, submit_fence: u64 },
+    ReservedForPresent { copy_id: u64, target: usize },
+    Retiring { copy_id: u64, retire_fence: u64 },
+}
+
+/// Pure ownership-stateful slot machine for hudless copies (`P0-1 / A7`):
+/// transitions `Available -> Recording -> Submitted -> ReservedForPresent -> Available`
+/// (with explicit `Recording -> Available` cancellation and `Submitted -> Retiring
+/// -> Available` fence retirement), bound to `(pool_gen, target, copy_id)` so a
+/// full pool skips gracefully instead of overwriting live GPU data.
+#[derive(Clone, Debug)]
+struct HudlessSlotMachine {
+    pool_gen: u64,
+    states: [HudlessSlotState; HUDLESS_SLOTS],
+}
+
+impl HudlessSlotMachine {
+    const fn new(pool_gen: u64) -> Self {
+        Self {
+            pool_gen,
+            states: [HudlessSlotState::Available; HUDLESS_SLOTS],
+        }
+    }
+
+    /// Reclaims any `Retiring` slot whose direct-queue GPU fence has completed.
+    /// `retire_fence == u64::MAX` is an unsignalled submission placeholder and
+    /// is NEVER retired until bound to a real fence via [`set_submit_fence`].
+    fn reap_retiring(&mut self, completed_fence: u64) {
+        if completed_fence == u64::MAX {
+            return;
+        }
+        for slot in &mut self.states {
+            if let HudlessSlotState::Retiring { retire_fence, .. } = *slot
+                && (retire_fence == 0 || (retire_fence != u64::MAX && completed_fence >= retire_fence))
+            {
+                *slot = HudlessSlotState::Available;
+            }
+        }
+    }
+
+    fn acquire_for_recording(&mut self, copy_id: u64, target: usize, completed_fence: u64) -> Option<usize> {
+        self.reap_retiring(completed_fence);
+        let idx = self
+            .states
+            .iter()
+            .position(|s| *s == HudlessSlotState::Available)?;
+        self.states[idx] = HudlessSlotState::Recording { copy_id, target };
+        Some(idx)
+    }
+
+    /// Explicitly cancels an unsubmitted `Recording` slot when its owning
+    /// `HostList` is reset or dropped without being submitted (`P0-1 / A7`).
+    fn cancel_recording(&mut self, copy_id: u64) -> bool {
+        for slot in &mut self.states {
+            if let HudlessSlotState::Recording { copy_id: id, .. } = *slot
+                && id == copy_id
+            {
+                *slot = HudlessSlotState::Available;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn mark_submitted(&mut self, copy_id: u64, submit_fence: u64) -> bool {
+        for slot in &mut self.states {
+            if let HudlessSlotState::Recording { copy_id: id, target } = *slot
+                && id == copy_id
+            {
+                *slot = HudlessSlotState::Submitted {
+                    copy_id,
+                    target,
+                    submit_fence,
+                };
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Binds a `Submitted` (or already-superseded `Retiring`) hudless copy to
+    /// the actual direct-queue fence signalled after `ExecuteCommandLists` +
+    /// `Signal` succeeded (`P0-1 / A7`).
+    fn set_submit_fence(&mut self, copy_id: u64, actual_fence: u64) -> bool {
+        for slot in &mut self.states {
+            match slot {
+                HudlessSlotState::Submitted {
+                    copy_id: id,
+                    submit_fence,
+                    ..
+                } if *id == copy_id => {
+                    *submit_fence = actual_fence;
+                    return true;
+                }
+                HudlessSlotState::Retiring {
+                    copy_id: id,
+                    retire_fence,
+                } if *id == copy_id => {
+                    *retire_fence = actual_fence;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Reserves the oldest submitted copy matching `target` for an upcoming
+    /// present (`Submitted -> ReservedForPresent`) and safely retires any
+    /// superseded `Submitted` copies for the same `target` by GPU fence
+    /// (`Available` if already completed, otherwise `Retiring { copy_id, retire_fence }`).
+    fn reserve_for_present(&mut self, target: usize, completed_fence: u64) -> Option<(usize, u64)> {
+        self.reap_retiring(completed_fence);
+        let mut best: Option<(usize, u64)> = None;
+        for (idx, slot) in self.states.iter().enumerate() {
+            if let HudlessSlotState::Submitted { copy_id, target: t, .. } = *slot
+                && t == target
+                && best.is_none_or(|(_, best_id)| copy_id < best_id)
+            {
+                best = Some((idx, copy_id));
+            }
+        }
+        let (chosen_idx, chosen_id) = best?;
+        let valid_completed = completed_fence != u64::MAX;
+        for (idx, slot) in self.states.iter_mut().enumerate() {
+            if idx == chosen_idx {
+                *slot = HudlessSlotState::ReservedForPresent {
+                    copy_id: chosen_id,
+                    target,
+                };
+            } else if let HudlessSlotState::Submitted {
+                copy_id,
+                target: t,
+                submit_fence,
+            } = *slot
+                && t == target
+            {
+                if submit_fence == 0
+                    || (submit_fence != u64::MAX && valid_completed && completed_fence >= submit_fence)
+                {
+                    *slot = HudlessSlotState::Available;
+                } else {
+                    *slot = HudlessSlotState::Retiring {
+                        copy_id,
+                        retire_fence: submit_fence,
+                    };
+                }
+            }
+        }
+        Some((chosen_idx, chosen_id))
+    }
+
+    /// Returns `(slot_idx, direct_fence)` for any slots whose GPU copies may
+    /// still be in flight when replacing the pool on size/format change.
+    fn inflight_fences(&self) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        for (idx, slot) in self.states.iter().enumerate() {
+            match *slot {
+                HudlessSlotState::Submitted { submit_fence, .. } if submit_fence > 0 => {
+                    out.push((idx, submit_fence));
+                }
+                HudlessSlotState::Retiring { retire_fence, .. } if retire_fence > 0 => {
+                    out.push((idx, retire_fence));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn release_reserved(&mut self, pool_gen: u64, slot_idx: usize, copy_id: u64) -> bool {
+        if self.pool_gen != pool_gen {
+            return false;
+        }
+        if let Some(slot) = self.states.get_mut(slot_idx)
+            && matches!(*slot, HudlessSlotState::ReservedForPresent { copy_id: id, .. } if id == copy_id)
+        {
+            *slot = HudlessSlotState::Available;
+            return true;
+        }
+        false
+    }
+}
+
+static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
+static HUD_POOL_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Four ownership-tracked hudless copy textures (`Available -> Recording ->
+/// Submitted -> ReservedForPresent -> Available`), recreated with a bumped
+/// `pool_gen` on size/format change (`P0-A7`).
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 2],
+    machine: HudlessSlotMachine,
+    textures: [ID3D12Resource; HUDLESS_SLOTS],
 }
 
-// SAFETY: as above.
+// SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for HudlessTextures {}
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+
+/// RAII ownership handle for a hudless texture slot reserved exclusively for
+/// one present (`ReservedForPresent`), releasing back to `Available` on `Drop`
+/// only after GPU input processing completes (`P0-A4`/`P0-A7`).
+pub(crate) struct ReservedHudless {
+    pool_gen: u64,
+    slot_idx: usize,
+    copy_id: u64,
+    texture: ID3D12Resource,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for ReservedHudless {}
+
+impl Drop for ReservedHudless {
+    fn drop(&mut self) {
+        let mut guard = lock(&HUD_TEXTURES);
+        if let Some(pool) = guard.as_mut() {
+            pool.machine
+                .release_reserved(self.pool_gen, self.slot_idx, self.copy_id);
+        }
+    }
+}
 
 // Since the last line about it (every ten seconds): copies recorded, presents
 // tagged with one, presents with frame generation on that had none, composite
@@ -2641,21 +2894,20 @@ pub(crate) fn before_target_draw(
     }
     let began = std::time::Instant::now();
     let id = HUD_NEXT_ID.fetch_add(1, Relaxed) + 1;
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some(copy) = acquire_hudless_for_recording(texture, id, shown) else { return };
     // The target as a copy's source: the composite's own preparation makes
     // it a render target again.
     const COPY_SOURCE: u32 = 0x800;
-    crate::list::ensure_state(list, target, COPY_SOURCE);
-    // SAFETY: an open list; the source is in the copy source state in it,
-    // ours stays a copy's destination; same size, one level, formats of one
-    // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    {
+        let _cm_span = crate::cardmeter::NamedSpanGuard::begin(&list.list, "streamline_hudless_copy");
+        crate::list::ensure_state(list, target, COPY_SOURCE);
+        // SAFETY: an open list; the source is in the copy source state in it,
+        // ours stays a copy's destination; same size, one level, formats of one
+        // family.
+        unsafe { list.list.CopyResource(&copy, texture) };
+    }
     list.keep(&copy);
     list.keep(texture);
-    let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
-    drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Relaxed);
     spent(T_COPY, began);
@@ -2672,12 +2924,20 @@ pub(crate) fn before_target_draw(
     );
 }
 
-/// One of the two textures the colour without the interface is copied to
-/// (copy `id`'s), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+/// Acquires an `Available` hudless copy slot (`Available -> Recording`) for
+/// `(copy_id, target)` from the 4-slot ownership pool, creating/recreating the
+/// pool on size/format change. Returns `None` gracefully when all 4 slots are
+/// busy so live GPU data is never overwritten (`P0-A7`).
+fn acquire_hudless_for_recording(
+    target_tex: &ID3D12Resource,
+    copy_id: u64,
+    target_key: usize,
+) -> Option<ID3D12Resource> {
+    // Reap completed presents first (outside `HUD_TEXTURES` lock) so retired
+    // `ReservedForPresent` slots return to `Available` promptly.
+    reap_retired_fg_inputs();
     // SAFETY: a live texture.
-    let desc = unsafe { target.GetDesc() };
+    let desc = unsafe { target_tex.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && desc.DepthOrArraySize == 1
         && desc.MipLevels == 1
@@ -2694,50 +2954,406 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let mut textures = lock(&HUD_TEXTURES);
-    if textures.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
-        let device = &crate::host::host()?.device;
-        let make = || texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST);
-        match (make(), make()) {
-            (Ok(a), Ok(b)) => *textures = Some(HudlessTextures { size, format: format.0, textures: [a, b] }),
-            (Err(e), _) | (_, Err(e)) => {
-                once!(warn, error = %e, "DLSS Frame Generation: no texture for the colour without the interface; none is tagged");
-                return None;
+    let completed_fence = crate::host::host().map_or(0, |h| h.direct_fence_completed());
+    let mut retired_old_pool: Vec<(u64, Source)> = Vec::new();
+    let acquired = {
+        let mut textures = lock(&HUD_TEXTURES);
+        if textures.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+            let device = &crate::host::host()?.device;
+            let make = || texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST);
+            match (make(), make(), make(), make()) {
+                (Ok(a), Ok(b), Ok(c), Ok(d)) => {
+                    let pool_gen = HUD_POOL_GEN.fetch_add(1, Relaxed);
+                    let old = textures.replace(HudlessTextures {
+                        size,
+                        format: format.0,
+                        machine: HudlessSlotMachine::new(pool_gen),
+                        textures: [a, b, c, d],
+                    });
+                    if let Some(old_pool) = old {
+                        for (idx, fence) in old_pool.machine.inflight_fences() {
+                            retired_old_pool.push((
+                                fence,
+                                Source::Fixed(old_pool.textures[idx].clone(), COPY_DEST),
+                            ));
+                        }
+                    }
+                }
+                (Err(e), _, _, _)
+                | (_, Err(e), _, _)
+                | (_, _, Err(e), _)
+                | (_, _, _, Err(e)) => {
+                    once!(warn, error = %e, "DLSS Frame Generation: no texture for the colour without the interface; none is tagged");
+                    return None;
+                }
             }
         }
+        let pool = textures.as_mut()?;
+        let slot_idx = pool
+            .machine
+            .acquire_for_recording(copy_id, target_key, completed_fence)?;
+        Some(pool.textures[slot_idx].clone())
+    };
+    if !retired_old_pool.is_empty() {
+        let mut q = lock(&RETIRED_FG_INPUTS);
+        for (fence, src) in retired_old_pool {
+            let (sl_fence, direct_fence) = if fence == u64::MAX {
+                (SlFenceState::Unavailable, 0)
+            } else {
+                (SlFenceState::NotRequired, fence)
+            };
+            q.push_back(InflightFgInputs {
+                sl_fence,
+                direct_fence,
+                _sources: vec![src],
+                _hudless: None,
+            });
+        }
     }
-    textures.as_ref().map(|t| t.textures[(id % 2) as usize].clone())
+    acquired
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
-/// is submitted (in submission order, before the present that follows it).
-pub(crate) fn hudless_submitted(id: u64) {
-    let copied = {
-        let mut pending = lock(&HUD_PENDING);
-        let at = pending.iter().position(|c| c.id == id);
-        at.map(|i| pending.swap_remove(i))
-    };
-    if let Some(copied) = copied {
-        let mut submitted = lock(&HUD_SUBMITTED);
-        if submitted.len() >= 8 {
-            submitted.remove(0);
-        }
-        submitted.push(copied);
+/// is submitted (in submission order, before the present that follows it):
+/// transitions its slot `Recording -> Submitted` tagged with `submit_fence`
+/// (initially `u64::MAX` until `ExecuteCommandLists` + `Signal` succeeds).
+pub(crate) fn hudless_submitted(id: u64, submit_fence: u64) {
+    let mut textures = lock(&HUD_TEXTURES);
+    if let Some(pool) = textures.as_mut() {
+        pool.machine.mark_submitted(id, submit_fence);
     }
 }
 
-/// At a present of host texture `shown`: it is one the title presents
-/// ([`SHOWN`]), and the first copy of it submitted since its last present,
-/// if any, is the frame's colour without the interface.
-fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
-    let shown = shown.as_raw() as usize;
-    if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
-        SHOWN[SHOWN_NEXT.fetch_add(1, Relaxed) as usize % SHOWN.len()].store(shown, Relaxed);
+/// Binds an already-submitted hudless copy `id` to the real direct-queue
+/// `actual_fence` after `ExecuteCommandLists` + `Signal` succeeded (`P0-1`).
+pub(crate) fn hudless_set_submit_fence(id: u64, actual_fence: u64) {
+    let mut textures = lock(&HUD_TEXTURES);
+    if let Some(pool) = textures.as_mut() {
+        pool.machine.set_submit_fence(id, actual_fence);
     }
+}
+
+/// A host list that recorded copy `id` of the colour without the interface
+/// was reset or dropped without being submitted: explicitly releases its
+/// `Recording` slot back to `Available` (`P0-1 / A7`).
+pub(crate) fn hudless_cancelled(id: u64) {
+    let mut textures = lock(&HUD_TEXTURES);
+    if let Some(pool) = textures.as_mut() {
+        pool.machine.cancel_recording(id);
+    }
+}
+
+/// At a present of host texture `shown`: registers `shown` in [`SHOWN`] and
+/// reserves the oldest matching `Submitted` hudless slot (`Submitted ->
+/// ReservedForPresent`), returning an RAII [`ReservedHudless`] handle.
+fn reserve_hudless_for(shown: &ID3D12Resource) -> Option<ReservedHudless> {
+    let shown_key = shown.as_raw() as usize;
+    if !SHOWN.iter().any(|s| s.load(Relaxed) == shown_key) {
+        SHOWN[SHOWN_NEXT.fetch_add(1, Relaxed) as usize % SHOWN.len()].store(shown_key, Relaxed);
+    }
+    reap_retired_fg_inputs();
+    let completed_fence = crate::host::host().map_or(0, |h| h.direct_fence_completed());
+    {
+        let mut textures = lock(&HUD_TEXTURES);
+        if let Some(pool) = textures.as_mut()
+            && let Some((slot_idx, copy_id)) = pool.machine.reserve_for_present(shown_key, completed_fence)
+        {
+            return Some(ReservedHudless {
+                pool_gen: pool.machine.pool_gen,
+                slot_idx,
+                copy_id,
+                texture: pool.textures[slot_idx].clone(),
+            });
+        }
+    }
+    // Synthetic probe fallback (`probe/fg.rs` / `check_run`), `pool_gen = 0` so
+    // dropping never touches production slots (`HUD_POOL_GEN` starts at `1`).
     let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown);
-    first.map(|c| c.texture)
+    let first = submitted
+        .iter()
+        .position(|c| c.target == shown_key)
+        .map(|i| submitted.remove(i));
+    submitted.retain(|c| c.target != shown_key);
+    first.map(|c| ReservedHudless {
+        pool_gen: 0,
+        slot_idx: 0,
+        copy_id: c.id,
+        texture: c.texture,
+    })
+}
+
+/// Synchronous FSR helper: reserves the frame's hudless slot and holds its
+/// RAII guard in [`FSR_HELD_HUDLESS`] until the next synchronous present/resize.
+fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+    let reserved = reserve_hudless_for(shown)?;
+    let tex = reserved.texture.clone();
+    *lock(&FSR_HELD_HUDLESS) = Some(reserved);
+    Some(tex)
+}
+
+/// Completion-fence tracking for Streamline FG input processing (`P0-2 / A4/A7`).
+/// Strictly distinguishes a confirmed fence from an unavailable/failed/zero fence
+/// so `Unavailable` is NEVER treated as immediately completed!
+enum SlFenceState {
+    /// Streamline returned a live completion fence with a non-zero target value.
+    Tracked(ID3D12Fence, u64),
+    /// No Streamline FG interpolation was active for this entry (e.g. FG was off
+    /// or old hudless pool textures retired on resize): gated by `direct_fence`.
+    NotRequired,
+    /// Streamline FG was ON for this present, but `slDLSSGGetState` was missing,
+    /// failed, or returned a null/zero completion fence. Requires conservative
+    /// direct-queue idle confirmation (`gpu_settled == true`) before release.
+    Unavailable,
+}
+
+/// Pure status projection of [`SlFenceState`] for production completion checks
+/// and direct Tier 1 unit testing (`P0-2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlFenceCheck {
+    Tracked { completed: u64, target: u64 },
+    NotRequired,
+    Unavailable,
+}
+
+#[inline]
+fn fg_inputs_ready_to_reap(sl: SlFenceCheck, direct_done: bool, gpu_settled: bool) -> bool {
+    if !direct_done {
+        return false;
+    }
+    match sl {
+        SlFenceCheck::Tracked { completed, target } => completed != u64::MAX && completed >= target,
+        SlFenceCheck::NotRequired => true,
+        SlFenceCheck::Unavailable => gpu_settled,
+    }
+}
+
+/// In-flight FG input ownership held until Streamline's
+/// `inputs_processing_completion_fence` AND our direct queue fence complete
+/// (`P0-2 / A4/A7`).
+struct InflightFgInputs {
+    sl_fence: SlFenceState,
+    direct_fence: u64,
+    _sources: Vec<Source>,
+    _hudless: Option<ReservedHudless>,
+}
+
+// SAFETY: D3D12 fences/resources and `Arc<HostTexture>` are `Send`.
+unsafe impl Send for InflightFgInputs {}
+
+static RETIRED_FG_INPUTS: Mutex<std::collections::VecDeque<InflightFgInputs>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// Drops any completed [`InflightFgInputs`] whose GPU fences have finished,
+/// releasing `Arc<HostTexture>` references and `ReservedHudless` slots strictly
+/// outside the `RETIRED_FG_INPUTS` lock (avoiding lock nesting with `HUD_TEXTURES`).
+/// When `gpu_settled` is `false`, `SlFenceState::Unavailable` entries are NEVER
+/// treated as complete.
+fn reap_retired_fg_inputs_with_settled(gpu_settled: bool) {
+    let mut done_items = Vec::new();
+    {
+        let mut q = lock(&RETIRED_FG_INPUTS);
+        if q.is_empty() {
+            return;
+        }
+        let host_opt = crate::host::host();
+        let mut kept = std::collections::VecDeque::with_capacity(q.len());
+        while let Some(item) = q.pop_front() {
+            let sl_check = match &item.sl_fence {
+                SlFenceState::Tracked(fence, val) => {
+                    // SAFETY: live COM-refcounted `ID3D12Fence` owned by `item`.
+                    let v = unsafe { fence.GetCompletedValue() };
+                    SlFenceCheck::Tracked { completed: v, target: *val }
+                }
+                SlFenceState::NotRequired => SlFenceCheck::NotRequired,
+                SlFenceState::Unavailable => SlFenceCheck::Unavailable,
+            };
+            let direct_done = item.direct_fence == 0
+                || host_opt.is_none_or(|h| h.fence_reached(item.direct_fence));
+            if fg_inputs_ready_to_reap(sl_check, direct_done, gpu_settled) {
+                done_items.push(item);
+            } else {
+                kept.push_back(item);
+            }
+        }
+        *q = kept;
+    }
+    drop(done_items);
+}
+
+fn reap_retired_fg_inputs() {
+    reap_retired_fg_inputs_with_settled(false);
+}
+
+/// Drains `RETIRED_FG_INPUTS` and `FSR_HELD_HUDLESS` only AFTER explicitly
+/// waiting for every entry's `direct_fence` AND Streamline `sl_fence` (plus a
+/// fresh post-Present direct-queue `Signal` wait if any entry had
+/// `SlFenceState::Unavailable` or an active FSR hudless reservation).
+/// Any item whose GPU fence / idle wait returns `false` is re-queued and NEVER
+/// dropped while still potentially referenced by the GPU (`P0-2 / A4/A7`).
+fn drain_retired_fg_inputs() {
+    let fsr_held = lock(&FSR_HELD_HUDLESS).take();
+    let drained: Vec<InflightFgInputs> = {
+        let mut q = lock(&RETIRED_FG_INPUTS);
+        q.drain(..).collect()
+    };
+    let mut needs_queue_idle = fsr_held.is_some();
+    let mut statuses: Vec<(InflightFgInputs, bool, bool)> = Vec::with_capacity(drained.len());
+    for item in drained {
+        let direct_ok = if item.direct_fence > 0 {
+            crate::host::wait_direct_fence(item.direct_fence, "streamline_fg_drain_direct")
+        } else {
+            true
+        };
+        let sl_ok = match &item.sl_fence {
+            SlFenceState::Tracked(fence, val) => {
+                crate::host::wait_fence_on_host(fence, *val, "streamline_fg_drain_sl")
+            }
+            SlFenceState::Unavailable => {
+                needs_queue_idle = true;
+                false
+            }
+            SlFenceState::NotRequired => true,
+        };
+        statuses.push((item, direct_ok, sl_ok));
+    }
+    let idle_ok = if needs_queue_idle {
+        crate::host::wait_direct_queue_idle("streamline_fg_drain_idle")
+    } else {
+        true
+    };
+    if let Some(fsr) = fsr_held {
+        if idle_ok {
+            drop(fsr);
+        } else {
+            let mut slot = lock(&FSR_HELD_HUDLESS);
+            if slot.is_none() {
+                *slot = Some(fsr);
+            }
+        }
+    }
+    let mut done_items = Vec::new();
+    let mut keep_items = Vec::new();
+    for (item, direct_ok, sl_ok) in statuses {
+        let effective_sl_ok = match item.sl_fence {
+            SlFenceState::Unavailable => idle_ok,
+            _ => sl_ok,
+        };
+        if direct_ok && effective_sl_ok {
+            done_items.push(item);
+        } else {
+            keep_items.push(item);
+        }
+    }
+    if !keep_items.is_empty() {
+        let mut q = lock(&RETIRED_FG_INPUTS);
+        for item in keep_items.into_iter().rev() {
+            q.push_front(item);
+        }
+    }
+    drop(done_items);
+}
+
+/// One frame's upscaling inputs snapshotted on `victory-submit` before handing
+/// an async DLSS-G Present off to `victory-send` (`P0-A4`/`P0-A6`).
+struct CapturedUpscale {
+    depth: Source,
+    depth_state: u32,
+    motion: Source,
+    motion_state: u32,
+    camera: plan::Camera,
+}
+
+/// Complete per-frame DLSS-G input snapshot captured synchronously at the
+/// `victory-submit` boundary before Frame N+1 starts preparing.
+pub(crate) struct CapturedFgInputs {
+    fresh: Option<CapturedUpscale>,
+    hudless: Option<ReservedHudless>,
+    wanted: u32,
+    video: bool,
+}
+
+// SAFETY: `Source`, `ReservedHudless`, and `plan::Camera` are `Send`.
+unsafe impl Send for CapturedFgInputs {}
+
+/// Explicit input acquisition mode for [`present_begins_with`] (`P0-A6`):
+/// - `SynchronousLookup`: legacy synchronous present reads `SUBMITTED` and
+///   reserves hudless directly on the calling thread.
+/// - `Captured`: async DLSS-G present uses ONLY the snapshotted payload; when
+///   `fresh` is `None`, it sends null tags / keeps FG off for this frame and
+///   NEVER falls back to reading global `SUBMITTED`!
+/// - `FrameGenerationDisabled`: explicitly suppresses FG tagging for this frame.
+pub(crate) enum PresentInputMode {
+    SynchronousLookup,
+    Captured(Box<CapturedFgInputs>),
+    #[allow(dead_code)]
+    FrameGenerationDisabled,
+}
+
+/// Production input resolver used directly by [`present_begins_with`] (`P0-A6`):
+/// `sync_lookup` is invoked ONLY for [`PresentInputMode::SynchronousLookup`];
+/// an empty [`PresentInputMode::Captured`] snapshot NEVER calls `sync_lookup`
+/// and NEVER falls back to global `SUBMITTED`.
+fn resolve_present_inputs(
+    input_mode: PresentInputMode,
+    video: bool,
+    sync_lookup: impl FnOnce() -> (u32, Option<CapturedUpscale>, Option<ReservedHudless>),
+) -> (u32, bool, Option<CapturedUpscale>, Option<ReservedHudless>) {
+    match input_mode {
+        PresentInputMode::FrameGenerationDisabled => (0u32, video, None, None),
+        PresentInputMode::Captured(cap) => {
+            let cap = *cap;
+            (cap.wanted, cap.video, cap.fresh, cap.hudless)
+        }
+        PresentInputMode::SynchronousLookup => {
+            let (w, fresh, h) = sync_lookup();
+            (w, video, fresh, h)
+        }
+    }
+}
+
+/// Captures ownership-bearing DLSS-G inputs (`Source::Host` + snapshotted
+/// states + `camera` + reserved hudless slot + `wanted` + `video`) on
+/// `victory-submit` strictly BEFORE publishing an async DLSS-G Present onto
+/// `victory-send` (`P0-A4`/`P0-A6`/`P0-A7`).
+pub(crate) fn capture_present_inputs(
+    base_texture: &ID3D12Resource,
+    has_overlay: bool,
+    video: bool,
+) -> PresentInputMode {
+    if !dlss_fg_active() {
+        return PresentInputMode::SynchronousLookup;
+    }
+    reap_retired_fg_inputs();
+    let fresh = {
+        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+        latest
+            .as_ref()
+            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
+            .map(|n| {
+                PRESENTED_ID.store(n.id, Relaxed);
+                let (depth, depth_state) = n.depth.snapshot();
+                let (motion, motion_state) = n.motion.snapshot();
+                CapturedUpscale {
+                    depth,
+                    depth_state,
+                    motion,
+                    motion_state,
+                    camera: n.camera,
+                }
+            })
+    };
+    let wanted = framegen_wanted();
+    let hudless = if !has_overlay && wanted != 0 && hudless_wanted() {
+        reserve_hudless_for(base_texture)
+    } else {
+        None
+    };
+    PresentInputMode::Captured(Box::new(CapturedFgInputs {
+        fresh,
+        hudless,
+        wanted,
+        video,
+    }))
 }
 
 /// The planes a present shows (Series S: the scene and the interface over
@@ -2749,17 +3365,66 @@ pub(crate) struct Planes<'a> {
 }
 
 /// What [`present_begins`] began, for [`present_ends`].
+/// Never stores a borrowed raw `FrameToken` across `Present()` (`P1-8 / A3`):
+/// `present_ends` re-acquires the token for `frame` strictly under `CALLS`.
 pub(crate) struct Presenting {
-    token: *mut abi::FrameToken,
     frame: u32,
+    /// Whether DLSS-G was actually configured ON for this present (distinct from
+    /// ordinary Streamline `presenting.is_some()` when Reflex or a menu keeps
+    /// the marker path alive with FG off).
+    framegen_on: bool,
+    /// Ownership of all tagged `Source`s (depth, motion, and dual-plane base +
+    /// overlay) kept alive until `present_ends` binds them to Streamline's
+    /// completion fence and `direct_fence` (`P0-2 / A4`).
+    retained_sources: Vec<Source>,
+    /// Ownership of the reserved hudless slot, kept alive until GPU input
+    /// processing finishes (`P0-2 / A4/A7`).
+    retained_hudless: Option<ReservedHudless>,
 }
 
-/// Before our swap chain's Present of title frame `frame`: with frame
-/// generation, the frame's latency markers, constants and tags, and whether
-/// frame generation runs on it (it does when an upscaling was submitted
-/// since the last present, and the present is not a movie plane).
-pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Option<Presenting> {
-    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+/// Effective Frame Generation outcome observed for a completed `Present()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FgPresentStatus {
+    /// Whether FG (DLSS-G or FSR FG) was actually enabled for this present.
+    pub(crate) fg_mode_on: bool,
+    /// Actual frames presented from `slDLSSGGetState` (`None` when not queried
+    /// or query failed; `Some(per)` for active FSR FG).
+    pub(crate) fg_frames_actually_presented: Option<u32>,
+}
+
+impl FgPresentStatus {
+    /// True strictly when FG mode was enabled AND actually produced interpolated
+    /// frames (`fg_frames_actually_presented > 1`).
+    #[inline]
+    pub(crate) fn is_interpolating(self) -> bool {
+        self.fg_mode_on && self.fg_frames_actually_presented.is_some_and(|n| n > 1)
+    }
+}
+
+/// Lock-free mirror of the latest effective DLSS-G on/off state from the
+/// presenting thread (`calls.framegen_on`).
+static FG_ACTIVE_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Snapshot of `(fg_mode_on, fg_frames_actually_presented)` for logging and
+/// `CardClock` diagnostics. FSR exposes no measured presented-frame counter,
+/// so its count is reported as `None` (never fabricated as `2`).
+pub(crate) fn fg_state_snapshot() -> (bool, Option<u32>) {
+    if fsr::shown_per_frame().is_some() {
+        return (true, None);
+    }
+    (FG_ACTIVE_MODE.load(Relaxed), measured_dlss_frames())
+}
+
+/// Before our swap chain's Present of title frame `frame` using explicit
+/// [`PresentInputMode`] (`P0-A6`): synchronous lookup, pre-captured async
+/// snapshot (which NEVER falls back to global `SUBMITTED`), or disabled.
+pub(crate) fn present_begins_with(
+    frame: u64,
+    planes: Planes<'_>,
+    video: bool,
+    input_mode: PresentInputMode,
+) -> Option<Presenting> {
+    if !dlss_fg_active() {
         return None;
     }
     // The tagged textures' states are those the submissions before this
@@ -2781,17 +3446,41 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             set_framegen([2, 4, 0, 6][(n / every % 4) as usize]);
         }
     }
-    let wanted = framegen_wanted();
+    let (wanted, eff_video, fresh_cap, hudless) = resolve_present_inputs(input_mode, video, || {
+        let w = framegen_wanted();
+        let h = if planes.overlay.is_none() && w != 0 && hudless_wanted() {
+            reserve_hudless_for(planes.base.0)
+        } else {
+            None
+        };
+        let fresh = {
+            let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+            latest
+                .as_ref()
+                .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
+                .map(|n| {
+                    PRESENTED_ID.store(n.id, Relaxed);
+                    let (depth, depth_state) = n.depth.snapshot();
+                    let (motion, motion_state) = n.motion.snapshot();
+                    CapturedUpscale {
+                        depth,
+                        depth_state,
+                        motion,
+                        motion_state,
+                        camera: n.camera,
+                    }
+                })
+        };
+        (w, fresh, h)
+    });
     // When frame generation is off and already disabled in Streamline, skip
     // per-frame token creation, 4x PCL markers, slSetConstants, slSetTagForFrame,
     // and hudless lookup; Streamline's proxy swap chain still observes Present().
     if wanted == 0 && !calls.framegen_on && !calls.reflex_on {
+        FG_ACTIVE_MODE.store(false, Relaxed);
         FG_OFF.fetch_add(1, Relaxed);
         return None;
     }
-    // Where the interface is no plane of its own (Series X): the copy of
-    // this texture taken in front of the title's interface composite.
-    let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else {
         once!(warn, "DLSS Frame Generation: present_begins: Streamline or its functions not set");
         return None;
@@ -2824,16 +3513,17 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
-    let fresh = {
-        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        latest
-            .as_ref()
-            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
-    };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let on = if let Some((id, depth, motion, camera)) = fresh {
-        PRESENTED_ID.store(id, Relaxed);
+    let mut retained_sources: Vec<Source> = Vec::new();
+    let mut retained_hudless: Option<ReservedHudless> = None;
+    let on = if let Some(CapturedUpscale {
+        depth,
+        depth_state,
+        motion,
+        motion_state,
+        camera,
+    }) = fresh_cap
+    {
         let plan = PLAN.get()?;
         // (Frame generation reads the camera's planes and matrices: the
         // nearer plane is the near one, whichever way the title names them.)
@@ -2845,8 +3535,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
         }
         let mut resources = vec![
-            (depth.tagged(), abi::BUFFER_DEPTH, camera.render),
-            (motion.tagged(), abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
+            (depth.tagged_with_state(depth_state), abi::BUFFER_DEPTH, camera.render),
+            (motion.tagged_with_state(motion_state), abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
         ];
         // Two planes: the scene is the colour without the interface, the
         // interface plane its colour and alpha (premultiplied, as `compose`
@@ -2854,12 +3544,16 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         if let Some((over, over_state)) = planes.overlay {
             resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
             resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
-        } else if let Some(copy) = &hudless {
-            // One plane with the interface drawn into it: the copy taken in
-            // front of the interface composite (ours, always a copy's
-            // destination; Streamline holds it until the tags of the frame
-            // go).
-            resources.push((abi::Resource::texture(copy.as_raw(), COPY_DEST), abi::BUFFER_HUDLESS_COLOR, planes.size));
+            // `P0-2 (A4)`: retain COM ownership of BOTH dual-plane tagged
+            // resources (`base` and `overlay`) until Streamline finishes reading them.
+            retained_sources.push(Source::Fixed(planes.base.0.clone(), planes.base.1));
+            retained_sources.push(Source::Fixed(over.clone(), over_state));
+        } else if let Some(copy) = hudless {
+            // One plane with the interface drawn into it: ownership of this
+            // reserved hudless slot stays in `Presenting` until GPU completion
+            // (`P0-A4`/`P0-A7`).
+            resources.push((abi::Resource::texture(copy.texture.as_raw(), COPY_DEST), abi::BUFFER_HUDLESS_COLOR, planes.size));
+            retained_hudless = Some(copy);
             HUD_COUNTS[HUD_TAGGED].fetch_add(1, Relaxed);
         } else if hudless_wanted() {
             HUD_COUNTS[HUD_MISSING].fetch_add(1, Relaxed);
@@ -2868,19 +3562,21 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             .iter_mut()
             .map(|(r, kind, size)| abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*size)))
             .collect();
-        // SAFETY: tags of live textures in the states they are in at the
-        // present (the line of submissions sends the present after them).
+        // SAFETY: tags of live textures in the snapshotted states they are in at
+        // this present; ownership stays in `Presenting` until GPU completion.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
         if code != 0 {
             once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
         }
+        retained_sources.push(depth);
+        retained_sources.push(motion);
         once!(
             info,
             render = ?camera.render,
             output = ?camera.output,
             back_buffer = ?planes.size,
             interface_plane = planes.overlay.is_some(),
-            interface_free_copy = hudless.is_some(),
+            interface_free_copy = retained_hudless.is_some(),
             depth_state = format_args!("{:#x}", resources[0].0.state),
             motion_state = format_args!("{:#x}", resources[1].0.state),
             near = constants.camera_near,
@@ -2893,7 +3589,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         );
         // A movie plane was recorded for this present: the tags are kept in
         // step, but generation must not interpolate the black bars.
-        if video { false } else { code == 0 }
+        if eff_video { false } else { code == 0 }
     } else {
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
@@ -2984,10 +3680,20 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     } else {
         FG_OFF.fetch_add(1, Relaxed);
     }
-    drop(calls);
+    let fg_on = calls.framegen_on;
+    FG_ACTIVE_MODE.store(fg_on, Relaxed);
+    // `P1-8 (A3)`: emit `PRESENT_START` while still holding `CALLS` (protecting
+    // `token` against concurrent SR `slGetNewFrameToken` ring wraparound), and
+    // do not carry the raw `FrameToken` pointer across `Present()`.
     mark(abi::PRESENT_START);
+    drop(calls);
     spent(T_BEFORE, began);
-    Some(Presenting { token, frame })
+    Some(Presenting {
+        frame,
+        framegen_on: fg_on,
+        retained_sources,
+        retained_hudless,
+    })
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -3136,21 +3842,80 @@ pub(crate) fn framegen_reading() -> FramegenReading {
 }
 
 /// After our swap chain's Present: the frame's last marker, the next
-/// frame's first, and what frame generation reports.
-pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { token, frame }) = presenting else { return };
-    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
-    let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
+/// frame's first, what frame generation reports, and GPU fence-tracked
+/// retirement of retained input resources (`P0-A4`/`P0-A7`).
+pub(crate) fn present_ends(presenting: Option<Presenting>, direct_fence: u64) -> FgPresentStatus {
+    let Some(Presenting {
+        frame,
+        framegen_on,
+        retained_sources,
+        retained_hudless,
+    }) = presenting
+    else {
+        reap_retired_fg_inputs();
+        // FSR exposes no measured `num_frames_actually_presented` counter:
+        // report `None` rather than fabricating `2`.
+        return if fsr::shown_per_frame().is_some() {
+            FgPresentStatus {
+                fg_mode_on: true,
+                fg_frames_actually_presented: None,
+            }
+        } else {
+            FgPresentStatus::default()
+        };
+    };
+    let retire_without_sl_fence = |retained_sources: Vec<Source>, retained_hudless: Option<ReservedHudless>| {
+        if !retained_sources.is_empty() || retained_hudless.is_some() {
+            let sl_fence = if framegen_on {
+                SlFenceState::Unavailable
+            } else {
+                SlFenceState::NotRequired
+            };
+            let unavailable = matches!(sl_fence, SlFenceState::Unavailable);
+            lock(&RETIRED_FG_INPUTS).push_back(InflightFgInputs {
+                sl_fence,
+                direct_fence,
+                _sources: retained_sources,
+                _hudless: retained_hudless,
+            });
+            if unavailable {
+                if crate::host::wait_direct_queue_idle("streamline_fg_missing_fns") {
+                    reap_retired_fg_inputs_with_settled(true);
+                }
+                return;
+            }
+        }
+        reap_retired_fg_inputs();
+    };
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else {
+        retire_without_sl_fence(retained_sources, retained_hudless);
+        return FgPresentStatus { fg_mode_on: framegen_on, fg_frames_actually_presented: None };
+    };
+    let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else {
+        retire_without_sl_fence(retained_sources, retained_hudless);
+        return FgPresentStatus { fg_mode_on: framegen_on, fg_frames_actually_presented: None };
+    };
     let began = std::time::Instant::now();
-    // SAFETY: a marker for this frame's token.
-    unsafe { marker(abi::PRESENT_END, token) };
+    // `P1-8 (A3)`: acquire `CALLS` BEFORE touching Streamline tokens/markers
+    // and re-acquire the frame token for `frame` inside the lock so concurrent
+    // SR evaluations cannot wrap the 6-slot token ring underneath us.
     let mut calls = calls();
+    if let Some(tok) = frame_token(sl, frame) {
+        // SAFETY: valid token for `frame` acquired under `CALLS`.
+        unsafe { marker(abi::PRESENT_END, tok) };
+    }
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
-        // SAFETY: as above, for the next frame.
+        // SAFETY: as above, for the next frame under `CALLS`.
         unsafe { marker(abi::SIMULATION_START, next) };
         calls.simulating = Some(frame.wrapping_add(1));
     }
     spent(T_MARKERS, began);
+    let mut presented_count: Option<u32> = None;
+    let mut sl_fence = if calls.framegen_on {
+        SlFenceState::Unavailable
+    } else {
+        SlFenceState::NotRequired
+    };
     if calls.framegen_on {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -3176,6 +3941,22 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             }
         }
         if state_read(code) {
+            presented_count = Some(state.num_frames_actually_presented);
+            if !state.inputs_processing_completion_fence.is_null()
+                && state.last_present_inputs_processing_completion_fence_value > 0
+            {
+                // SAFETY: Streamline returns a borrowed live D3D12 fence pointer
+                // in `DlssgState::inputs_processing_completion_fence`. Wrapping in
+                // `ManuallyDrop` avoids releasing Streamline's reference while
+                // `.clone()` takes our own COM-counted reference.
+                let borrowed = std::mem::ManuallyDrop::new(unsafe {
+                    ID3D12Fence::from_raw(state.inputs_processing_completion_fence)
+                });
+                sl_fence = SlFenceState::Tracked(
+                    (*borrowed).clone(),
+                    state.last_present_inputs_processing_completion_fence_value,
+                );
+            }
             FG_PER.store(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -3209,6 +3990,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                 // SAFETY: filled options for viewport 0, on the presenting thread.
                 let code = unsafe { set_options(&viewport, &options) };
                 calls.framegen_on = false;
+                FG_ACTIVE_MODE.store(false, Relaxed);
                 calls.framegen_times = 0;
                 FG_PER.store(1, Relaxed);
                 let rearms = FG_REARMS.fetch_add(1, Relaxed) + 1;
@@ -3222,7 +4004,35 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             }
         }
     }
+    drop(calls);
+    let sl_unavailable = matches!(sl_fence, SlFenceState::Unavailable);
+    if !retained_sources.is_empty() || retained_hudless.is_some() {
+        lock(&RETIRED_FG_INPUTS).push_back(InflightFgInputs {
+            sl_fence,
+            direct_fence,
+            _sources: retained_sources,
+            _hudless: retained_hudless,
+        });
+        if sl_unavailable {
+            once!(
+                warn,
+                frame,
+                "DLSS Frame Generation: inputs_processing_completion_fence unavailable; falling back to conservative direct-queue settle before releasing tagged inputs"
+            );
+            if crate::host::wait_direct_queue_idle("streamline_fg_fence_unavailable") {
+                reap_retired_fg_inputs_with_settled(true);
+            }
+        } else {
+            reap_retired_fg_inputs();
+        }
+    } else {
+        reap_retired_fg_inputs();
+    }
     spent(T_AFTER, began);
+    FgPresentStatus {
+        fg_mode_on: framegen_on,
+        fg_frames_actually_presented: presented_count,
+    }
 }
 
 /// Presents in a row in which DLSS Frame Generation, on and asked for 2 or more frames,
@@ -3294,11 +4104,13 @@ fn stuck_step(was: Stuck, asked: u32, shown: u32, limit: u32) -> (Stuck, bool) {
 /// Our swap chain's buffers are about to be made again: frame generation is
 /// off until the next present with an upscaling (Streamline asks so).
 pub(crate) fn resizing() {
-    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+    drain_retired_fg_inputs();
+    if !dlss_fg_active() {
         return;
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut calls = calls();
+    FG_ACTIVE_MODE.store(false, Relaxed);
     if calls.framegen_on {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -3351,6 +4163,7 @@ fn shut_down() -> Option<String> {
         ready.store(false, Release);
     }
     *lock(&SUBMITTED) = None;
+    *lock(&HUD_TEXTURES) = None;
     lock(&HUD_SUBMITTED).clear();
     // SAFETY: initialised; nothing of it is in use or called from here on.
     let code = unsafe { (sl.shutdown)() };

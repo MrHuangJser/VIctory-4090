@@ -3566,3 +3566,207 @@ fn quad_active_mask_nested_if_restores_outer_mask_and_falls_back_on_loops() {
     );
     assert_eq!(plan_dead.emit_branches.len(), 1);
 }
+
+/// Helper: lowers a wave32 compute body that reads `v0`, `v1`, `v2` from a UAV
+/// and writes `v1` back, returning `(dxil, Census)`.
+fn emit_cs_for_census(body: &[u32], ff_mask: u32) -> (Vec<u8>, super::census::Census) {
+    use crate::native::RootParam;
+    use crate::{ResourceType, RootType, UsedResource};
+    // s_mov_b32 s1, 0; s_load_dwordx4 s[8:11], s[0:1], 0
+    // v_lshlrev_b32 v3, 2, v0
+    // buffer_load_dwordx2 v[1:2], v3, s[8:11], 0 offen
+    let mut words = vec![
+        0xBE81_0380,
+        0xF408_0200,
+        0xFA00_0000,
+        0x3406_0082,
+        0xE034_1000,
+        0x8002_0103,
+    ];
+    words.extend_from_slice(body);
+    // buffer_store_dword v1, v3, s[8:11], 0 offen; s_endpgm
+    words.extend_from_slice(&[0xE070_1000, 0x8002_0103, 0xBF81_0000]);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2,
+            threads: [32, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, None).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let container = crate::dxbc::build(&[]);
+    let c = Container::parse(&container).unwrap();
+    super::with_fast_float(ff_mask, || {
+        super::census::counting(|| {
+            let shader = emit(&c, &native, &p, &st, &io, &res).unwrap();
+            let census = super::census::take(&shader.dxil).expect("census recorded");
+            (shader.dxil, census)
+        })
+    })
+}
+
+#[test]
+fn post_opt_census_counts_valu16_packed16_and_excludes_bare_cvt() {
+    // v_add_f16 v1, v1, v2 (VOP2 op 0x32)
+    let v_add_f16: u32 = (0x32 << 25) | (1 << 17) | (2 << 9) | 257;
+    let (_, c_add16) = emit_cs_for_census(&[v_add_f16], 0);
+    assert_eq!(
+        c_add16.get("f16_emulated"),
+        Some(1),
+        "single valu16_op v_add_f16 must count as 1 emulated source op, not raw convert count"
+    );
+
+    // v_pk_add_f16 v1, v1, v2 (VOP3P op 0x0f, op_sel_hi = 0b11)
+    let v_pk_add_f16: [u32; 2] = [0xCC00_0000 | (0x0F << 16) | 1, 257 | (258 << 9) | (3 << 27)];
+    let (_, c_pk16) = emit_cs_for_census(&v_pk_add_f16, 0);
+    assert_eq!(
+        c_pk16.get("f16_emulated"),
+        Some(1),
+        "single packed16 v_pk_add_f16 must count as 1 emulated source op, not 6 converts"
+    );
+
+    // Bare conversions: v_cvt_f16_f32 v1, v1 (VOP1 0x0a) and v_cvt_f32_f16 v1, v1 (VOP1 0x0b).
+    let v_cvt_f16_f32: u32 = 0x7E00_0000 | (1 << 17) | (0x0A << 9) | 257;
+    let v_cvt_f32_f16: u32 = 0x7E00_0000 | (1 << 17) | (0x0B << 9) | 257;
+    let (_, c_cvt) = emit_cs_for_census(&[v_cvt_f16_f32, v_cvt_f32_f16], 0);
+    assert_eq!(
+        c_cvt.get("f16_emulated"),
+        Some(0),
+        "bare f16<->f32 conversions must not inflate f16_emulated"
+    );
+
+    // 16-bit integer ops: v_add_nc_u16 (VOP3 0x303) and v_pk_add_u16 (VOP3P 0x0a).
+    let v_add_nc_u16: [u32; 2] = [0xD400_0000 | (0x303 << 16) | 1, 257 | (258 << 9)];
+    let v_pk_add_u16: [u32; 2] = [0xCC00_0000 | (0x0A << 16) | 1, 257 | (258 << 9) | (3 << 27)];
+    let (_, c_int16) = emit_cs_for_census(&[v_add_nc_u16[0], v_add_nc_u16[1], v_pk_add_u16[0], v_pk_add_u16[1]], 0);
+    assert_eq!(c_int16.get("f16_emulated"), Some(0));
+
+    // Mixed-precision FMA: v_fma_mixlo_f16 (VOP3P 0x021) outputs emulated f16 (counts as 1),
+    // while v_fma_mix_f32 (VOP3P 0x020) outputs f32 (counts as 0).
+    let v_fma_mixlo_f16: [u32; 2] = [0xCC00_0000 | (0x21 << 16) | 1, 256 | (257 << 9) | (258 << 18)];
+    let (_, c_mix_f16) = emit_cs_for_census(&v_fma_mixlo_f16, 0);
+    assert_eq!(c_mix_f16.get("f16_emulated"), Some(1));
+    let v_fma_mix_f32: [u32; 2] = [0xCC00_0000 | (0x20 << 16) | 1, 256 | (257 << 9) | (258 << 18)];
+    let (_, c_mix_f32) = emit_cs_for_census(&v_fma_mix_f32, 0);
+    assert_eq!(c_mix_f32.get("f16_emulated"), Some(0));
+}
+
+#[test]
+fn post_opt_census_counts_precise_fmad_split_by_provenance_only() {
+    // v_mad_f32 v1, v0, v1, v2 (VOP3 op 0x141)
+    let v_mad_f32: [u32; 2] = [0xD400_0000 | (0x141 << 16) | 1, 256 | (257 << 9) | (258 << 18)];
+    // Non-fused (fast_float = 0): split fmul + fadd -> precise_fmad_split == 1.
+    let (_, c_split) = emit_cs_for_census(&v_mad_f32, 0);
+    assert_eq!(c_split.get("precise_fmad_split"), Some(1));
+
+    // Fused (fast_float = FMAD): emits dx.op.tertiary.f32(FMad) -> precise_fmad_split == 0.
+    let (_, c_fused) = emit_cs_for_census(&v_mad_f32, super::fast_float::FMAD);
+    assert_eq!(c_fused.get("precise_fmad_split"), Some(0));
+
+    // v_mac_f32 v1, v0, v2 (VOP2 op 0x1f): non-fused -> precise_fmad_split == 1.
+    let v_mac_f32: u32 = (0x1F << 25) | (1 << 17) | (2 << 9) | 256;
+    let (_, c_mac_split) = emit_cs_for_census(&[v_mac_f32], 0);
+    assert_eq!(c_mac_split.get("precise_fmad_split"), Some(1));
+    let (_, c_mac_fused) = emit_cs_for_census(&[v_mac_f32], super::fast_float::FMAD);
+    assert_eq!(c_mac_fused.get("precise_fmad_split"), Some(0));
+
+    // Arbitrary separate v_mul_f32 v1, v0, v1 + v_add_f32 v1, v1, v2: must NOT count.
+    let v_mul_f32: u32 = (0x08 << 25) | (1 << 17) | (1 << 9) | 256;
+    let v_add_f32: u32 = (0x03 << 25) | (1 << 17) | (2 << 9) | 257;
+    let (_, c_separate) = emit_cs_for_census(&[v_mul_f32, v_add_f32], 0);
+    assert_eq!(
+        c_separate.get("precise_fmad_split"),
+        Some(0),
+        "separate v_mul_f32 + v_add_f32 must not be counted as precise_fmad_split"
+    );
+}
+
+#[test]
+fn post_opt_census_counting_does_not_alter_dxil_or_fingerprint() {
+    use crate::native::RootParam;
+    use crate::{ResourceType, RootType, UsedResource};
+    let fp_off = super::translation_fingerprint();
+    let v_mad_f32: [u32; 2] = [0xD400_0000 | (0x141 << 16) | 1, 256 | (257 << 9) | (258 << 18)];
+    let v_add_f16: u32 = (0x32 << 25) | (1 << 17) | (2 << 9) | 257;
+    let words = [
+        0xBE81_0380,
+        0xF408_0200,
+        0xFA00_0000,
+        0x3406_0082,
+        0xE034_1000,
+        0x8002_0103,
+        v_mad_f32[0],
+        v_mad_f32[1],
+        v_add_f16,
+        0xE070_1000,
+        0x8002_0103,
+        0xBF81_0000,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2,
+            threads: [32, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, None).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let container = crate::dxbc::build(&[]);
+    let c = Container::parse(&container).unwrap();
+
+    let dxil_off = emit(&c, &native, &p, &st, &io, &res).unwrap().dxil;
+    let (dxil_on, fp_on) = super::census::counting(|| {
+        let s = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        let _ = super::census::take(&s.dxil).expect("census recorded");
+        (s.dxil, super::translation_fingerprint())
+    });
+    assert_eq!(dxil_off, dxil_on, "census counting must emit bit-identical DXIL");
+    assert_eq!(fp_off, fp_on, "census counting must not change translation_fingerprint");
+}

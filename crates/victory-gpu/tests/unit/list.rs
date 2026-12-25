@@ -3028,3 +3028,216 @@ fn coalesce_release_global_barriers_keeps_no_access_and_closes_cleanly_on_d3d12(
         eprintln!("release barriers: all command lists closed; skipping debug checks without the layer or info queue");
     }
 }
+
+#[test]
+fn w2_uav_transition_cert_dedups_same_batch_and_invalidates_on_reentry_or_boundary() {
+    const UAV: u32 = 0x8;
+    const PS_SRV: u32 = 0x80;
+    const NP_SRV: u32 = 0x40;
+    const RTV: u32 = 0x4;
+    const COPY_DEST: u32 = 0x400;
+
+    let tex_a = 0x1_0000usize;
+    let tex_b = 0x2_0000usize;
+    let mut certs = UavTransitionCertTable::new();
+    certs.reset_for_batch(7);
+
+    // Non-UAV source or writable/UAV destination MUST NOT produce a certificate.
+    certs.record_proven_uav_transition(tex_a, RTV, PS_SRV);
+    assert!(!certs.is_covered(tex_a, PS_SRV, 7));
+    certs.record_proven_uav_transition(tex_a, UAV, RTV);
+    assert!(!certs.is_covered(tex_a, RTV, 7));
+    certs.record_proven_uav_transition(tex_a, UAV, COPY_DEST);
+    assert!(!certs.is_covered(tex_a, COPY_DEST, 7));
+    certs.record_proven_uav_transition(tex_a, UAV, UAV);
+    assert!(!certs.is_covered(tex_a, UAV, 7));
+
+    // Proven full-resource `UAV -> PS_SRV` certifies exact `(phys_tex, dst_state, gen)`.
+    certs.record_proven_uav_transition(tex_a, UAV, PS_SRV);
+    certs.record_proven_uav_transition(tex_b, UAV, NP_SRV);
+    assert!(certs.is_covered(tex_a, PS_SRV, 7));
+    assert!(certs.is_covered(tex_b, NP_SRV, 7));
+    // Mismatched destination state or recording generation MUST NOT match.
+    assert!(!certs.is_covered(tex_a, NP_SRV, 7));
+    assert!(!certs.is_covered(tex_a, PS_SRV, 8));
+
+    // Re-entering UAV / incompatible transition / write on `tex_a` invalidates
+    // `tex_a` immediately while keeping unrelated `tex_b` valid.
+    certs.invalidate_texture(tex_a);
+    assert!(!certs.is_covered(tex_a, PS_SRV, 7));
+    assert!(certs.is_covered(tex_b, NP_SRV, 7));
+
+    // Crossing a barrier ordering interval invalidates ALL certificates.
+    certs.advance_ordering_interval();
+    assert!(!certs.is_covered(tex_b, NP_SRV, 7));
+
+    // Re-certifying in the new ordering interval works, and a new batch/gen resets cleanly.
+    certs.record_proven_uav_transition(tex_a, UAV, PS_SRV);
+    assert!(certs.is_covered(tex_a, PS_SRV, 7));
+    certs.reset_for_batch(8);
+    assert!(!certs.is_covered(tex_a, PS_SRV, 7));
+    assert!(!certs.is_covered(tex_a, PS_SRV, 8));
+}
+
+/// R0 P0 + P1 (`#1951`): an unallocated-twin `depth_and_unordered` texture
+/// MUST NOT trigger eager host/twin allocation, illegal `D3D12_RESOURCE_UAV_BARRIER`
+/// emission in `host_barrier`, or a spurious global barrier in
+/// `emit_narrow_barrier_groups`; plain non-UAV textures must also be rejected
+/// by `host_barrier` `kind == 2`.
+#[cfg(windows)]
+#[test]
+fn r0_unallocated_depth_uav_barrier_skips_cleanly_in_host_barrier_and_narrow_groups() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
+    use crate::object::guid;
+    use crate::resource::{HeapProperties, ResourceDesc, create_committed};
+
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    assert_eq!(std::mem::size_of::<HeapProperties>(), std::mem::size_of::<D3D12_HEAP_PROPERTIES>());
+    assert_eq!(std::mem::size_of::<ResourceDesc>(), std::mem::size_of::<D3D12_RESOURCE_DESC>());
+    let null: This = std::ptr::null();
+    let res_iid = guid(
+        0x696442be,
+        0xa72e,
+        0x4059,
+        [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+    );
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    // Single-plane depth+UAV texture (D16_UNORM = 55, flags = 6 = DEPTH | UNORDERED).
+    let depth_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 8,
+        Height: 8,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_D16_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut depth: This = null;
+    assert_eq!(
+        create_committed(
+            null,
+            std::ptr::from_ref(&heap).cast(),
+            0,
+            std::ptr::from_ref(&depth_desc).cast(),
+            0x10,
+            null.cast(),
+            &res_iid,
+            &mut depth
+        ),
+        S_OK
+    );
+    // Plain non-UAV 2D texture (R8G8B8A8_UNORM = 28, flags = 0).
+    let plain_desc = D3D12_RESOURCE_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..depth_desc
+    };
+    let mut plain: This = null;
+    assert_eq!(
+        create_committed(
+            null,
+            std::ptr::from_ref(&heap).cast(),
+            0,
+            std::ptr::from_ref(&plain_desc).cast(),
+            0,
+            null.cast(),
+            &res_iid,
+            &mut plain
+        ),
+        S_OK
+    );
+
+    let mut allocator: This = null;
+    assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+    let mut this: This = null;
+    assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut this), S_OK);
+    let hl = host_list(this).expect("host list");
+
+    assert!(crate::resource::depth_and_unordered(depth));
+    assert!(crate::resource::existing_twin(depth).is_none());
+    // Committed host depth texture has `ALLOW_UNORDERED_ACCESS` stripped, so
+    // falling through to `host(b.first)?` would emit an illegal UAV barrier.
+    if let Some(hc) = crate::resource::host_copy(depth) {
+        assert_ne!(
+            crate::host::legal_state(&hc.texture, 0x8),
+            0x8,
+            "host depth copy must have UAV flag stripped"
+        );
+    }
+
+    // 1. `host_barrier` `kind == 2` on unallocated-twin depth+UAV texture -> `None`
+    //    with zero twin allocation and zero illegal UAV barrier on depth texture.
+    let uav_depth = Barrier {
+        kind: 2,
+        flags: 0,
+        first: depth,
+        second: 0,
+        last: 0,
+    };
+    assert!(host_barrier(hl, &uav_depth).is_none());
+    assert!(crate::resource::existing_twin(depth).is_none());
+
+    // 2. `host_barrier` `kind == 2` on plain non-UAV texture -> `None`
+    //    (`legal_state(h, 0x8) != 0x8`).
+    let uav_plain = Barrier {
+        kind: 2,
+        flags: 0,
+        first: plain,
+        second: 0,
+        last: 0,
+    };
+    assert!(host_barrier(hl, &uav_plain).is_none());
+
+    // 3. `emit_narrow_barrier_groups` `kind == 1` on unallocated-twin depth+UAV
+    //    texture -> skipped cleanly with zero twin allocation, zero global
+    //    enhanced barrier, and zero legacy global UAV fallback.
+    let before_legacy_global = crate::host::place::NARROW_STATS[3].load(Relaxed);
+    let item = [CompactBarrier {
+        kind: 1,
+        _pad: 0,
+        resource: depth,
+        sync_before: 0x20, // SYNC_COMPUTE_SHADING
+        sync_after: 0x20,
+        access_before: 0x10, // ACCESS_UNORDERED_ACCESS
+        access_after: 0x10,
+    }];
+    emit_narrow_barrier_groups(this, &item);
+    assert!(crate::resource::existing_twin(depth).is_none());
+    assert_eq!(
+        crate::host::place::NARROW_STATS[3].load(Relaxed),
+        before_legacy_global,
+        "unallocated-twin depth UAV barrier must not trigger legacy global UAV fallback"
+    );
+    BARRIER_SCRATCH.with_borrow(|sc| {
+        assert!(
+            sc.globals.is_empty(),
+            "unallocated-twin depth UAV barrier must not emit spurious enhanced global barrier"
+        );
+        assert!(
+            sc.legacy_uavs.is_empty(),
+            "unallocated-twin depth UAV barrier must not emit legacy UAV barrier"
+        );
+    });
+
+    hl.close();
+    assert_eq!(host.log_messages(), None, "D3D12 validation errors after R0 depth UAV skip");
+    crate::object::release(this);
+    crate::object::release(allocator);
+    crate::object::release(plain);
+    crate::object::release(depth);
+}

@@ -1115,7 +1115,6 @@ extern "system" fn present(
     }
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
-        const COPY_SOURCE: u32 = 0x800;
         let base_res = if planes > 0
             // SAFETY: the title passes `planes` plane descriptions.
             && let Some(plane) = unsafe { plane_parameters.as_ref() }
@@ -1129,11 +1128,15 @@ extern "system" fn present(
         };
         let take_copy = |resource: This| {
             crate::resource::host_copy(resource).map(|copy| {
-                let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
-                crate::resource::host_transition(resource, state);
-                // (Lists not translated yet leave it in no state yet: the
-                // one it is in when its turn in the line comes.)
-                let state = if crate::list::thin::wanted() { u32::MAX } else { state };
+                // `OK-A5`: read-only state load without temporarily mutating
+                // global `HostTexture::state` via paired `host_transition` swaps.
+                // (Lists not translated yet leave it in no state yet: the one
+                // it is in when its turn in the line comes.)
+                let state = if crate::list::thin::wanted() {
+                    u32::MAX
+                } else {
+                    copy.state.load(Ordering::Acquire)
+                };
                 (resource as usize, copy, state)
             })
         };
@@ -1302,10 +1305,22 @@ fn show_planes(
     overlay: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
     what: Shown,
 ) {
+    show_planes_with(texture, state, overlay, what, crate::host::PresentOptions::synchronous());
+}
+
+/// [`show_planes`] with explicit [`crate::host::PresentOptions`].
+#[cfg(windows)]
+fn show_planes_with(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    state: u32,
+    overlay: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
+    what: Shown,
+    opts: crate::host::PresentOptions,
+) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_placed(texture, state, overlay, what.placement, what.frame, what.video);
+    let shown = host.present_placed_with(texture, state, overlay, what.placement, what.frame, what.video, opts);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]

@@ -2737,11 +2737,9 @@ impl HwRtManager {
                 }
             }
             // If the title requested PERFORM_UPDATE, ensure ALLOW_UPDATE is set
+            // Compute canonical non-PERFORM_UPDATE base flags for this build/refit
             // so even a first-time fallback rebuild is refittable on subsequent frames.
-            let mut cur_base_flags = pb.flags.0 & !PERFORM_UPDATE;
-            if pb.was_update_req {
-                cur_base_flags |= ALLOW_UPDATE;
-            }
+            let mut cur_base_flags = blas_base_flags(pb.flags, pb.was_update_req);
 
             // Attempt a spec-compliant DXR 1.1 BLAS PERFORM_UPDATE refit when
             // source exists (and is already submitted or built earlier in this
@@ -2779,8 +2777,7 @@ impl HwRtManager {
                             RefitPlan::None
                         }
                         Some(src_entry)
-                            if (cur_base_flags & !ALLOW_COMPACT)
-                                != (src_entry.base_flags & !ALLOW_COMPACT) =>
+                            if !blas_refit_flags_match(cur_base_flags, src_entry.base_flags) =>
                         {
                             REFIT_FB_REASONS[3].fetch_add(1, Ordering::Relaxed);
                             RefitPlan::None

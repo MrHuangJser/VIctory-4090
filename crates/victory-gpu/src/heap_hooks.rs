@@ -133,6 +133,10 @@ struct Image {
 
 static IMAGE: std::sync::RwLock<Option<Image>> = std::sync::RwLock::new(None);
 static HOOKED: AtomicBool = AtomicBool::new(false);
+/// Set only when the launcher explicitly attempted `heap_sites::apply` and
+/// received a clean preflight refusal (`P1-A13`: keeps `replay`/unit tests
+/// from emitting spurious "not hooked" notices when the launcher never ran).
+static REFUSED: AtomicBool = AtomicBool::new(false);
 
 /// The heap's first byte and length as the stubs compare them before they
 /// save anything (16 bytes beside the stubs, given by the launcher): kept with
@@ -184,6 +188,7 @@ pub(crate) fn stubs_made(base: usize, size: usize, stubs: Vec<(usize, usize, usi
 /// whose bytes differ: another build of the title). The heaps are synced by
 /// their pages, as without the switch.
 pub fn refused(why: &str) {
+    REFUSED.store(true, Release);
     tracing::warn!(
         why,
         "heap hooks: off for this executable, the view heap is synced by its pages (VICTORY_HEAP_HOOKS=1)"
@@ -1240,8 +1245,10 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     if !working() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::info!("heap hooks (VICTORY_HEAP_HOOKS=1): not working, the title's stores were not hooked (the launcher's log says why)"));
+        if REFUSED.load(Acquire) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!("heap hooks (VICTORY_HEAP_HOOKS=1): not working, the title's stores were not hooked (the launcher's log says why)"));
+        }
         return;
     }
     let c: [f64; 14] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);

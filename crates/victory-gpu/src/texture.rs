@@ -1162,7 +1162,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     let texture = &copy.texture;
-    ahead::listed(&copy);
+    if !ahead::listed(&copy) {
+        return;
+    }
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
@@ -1274,6 +1276,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             _ => mapped_bytes(staging.memory, staging.read),
         };
         staging.expected.store(there, Relaxed);
+    }
+    if !ahead::listed(&copy) {
+        return;
     }
     record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
     // When the list is submitted, its copy takes what the staging buffer
@@ -1408,6 +1413,9 @@ impl PreludeUpload {
                     "prelude upload left out: the host wrote the texture after the list that samples it was recorded"
                 );
             }
+            return None;
+        }
+        if !ahead::listed(&self.copy) {
             return None;
         }
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {

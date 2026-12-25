@@ -417,6 +417,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.bypass_guarded_selects();
                     changed |= self.prune();
+                    changed |= self.merge_single_pred_blocks();
                 }
                 if !changed {
                     break;
@@ -425,13 +426,23 @@ impl Module {
             if passes & FOLD != 0 && self.elide_bounded_loop_counters() {
                 let _ = self.merge(passes);
                 let _ = self.prune();
+                let _ = self.merge_single_pred_blocks();
             }
             let mut post_changed = false;
             if passes & REUSE != 0 && self.hoist_handles() {
                 post_changed = true;
                 let _ = self.merge(passes);
             }
-            if passes & (FOLD | REUSE) == (FOLD | REUSE) && self.fuse_guarded_diamonds() {
+            if passes & (FOLD | REUSE) == (FOLD | REUSE) {
+                if self.merge_single_pred_blocks() {
+                    post_changed = true;
+                }
+                if self.fuse_guarded_diamonds() {
+                    post_changed = true;
+                    let _ = self.merge(passes);
+                }
+            }
+            if passes & FOLD != 0 && self.fuse_lds_bounds_runs() {
                 post_changed = true;
                 let _ = self.merge(passes);
             }
@@ -446,17 +457,32 @@ impl Module {
                     post_changed = true;
                 }
             }
-            if passes & (FOLD | REUSE) != 0 && self.clear_uniform_handle_flags() {
-                post_changed = true;
-            }
             if passes & FOLD != 0 && self.merge_adjacent_barriers() {
                 post_changed = true;
             }
             let _ = post_changed;
-            if passes & (FOLD | FACTS) == (FOLD | FACTS) && self.rebranch_guarded_clusters() {
+            let rebranched = passes & (FOLD | FACTS) == (FOLD | FACTS)
+                && self.rebranch_guarded_clusters();
+            if rebranched {
                 let _ = self.merge(passes);
                 let _ = self.bypass_guarded_selects();
                 let _ = self.prune();
+                let _ = self.merge_single_pred_blocks();
+            }
+            // S2-2: run destructive `clear_uniform_handle_flags()` strictly on the
+            // final post-rebranch CFG so `rebranch_guarded_clusters()` can never
+            // sink/tail-move a wave op into a divergent merge block after its
+            // handle's `nonUniform` flag was already cleared.
+            let mut cleared_handles = false;
+            if passes & (FOLD | REUSE) != 0 && self.clear_uniform_handle_flags() {
+                cleared_handles = true;
+                let _ = self.merge(passes);
+            }
+            if (rebranched || cleared_handles)
+                && passes & LOADS != 0
+                && self.coalesce_raw_buffer_loads()
+            {
+                let _ = self.merge(passes);
             }
         }
         if passes & DEAD != 0 {
@@ -4587,6 +4613,7 @@ impl Module {
                 map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
             }
         }
+        self.propagate_census_repl(&repl);
         true
     }
 
@@ -4630,6 +4657,459 @@ impl Module {
             }
         }
         true
+    }
+
+    /// Merges reachable unconditional single-predecessor bridge blocks `A -> B`
+    /// where `A != B`, `B != 0`, `A` ends in `Term::Br(B)`, and `preds[B] == [A]`.
+    ///
+    /// Strictly preserves SSA and CFG semantics (never touches conditional branches):
+    /// 1. Replaces single-predecessor PHIs in `B` across all reachable PHIs,
+    ///    instructions, and branch conditions (plus census provenance);
+    /// 2. Rewrites all successor PHIs' incoming block `B -> A` (keeping loop
+    ///    back-edges including single-block self-loops valid);
+    /// 3. Remaps `guarded_either_checks` census block metadata `B -> A`.
+    fn merge_single_pred_blocks(&mut self) -> bool {
+        let n_blocks = self.blocks.len();
+        if n_blocks <= 1 {
+            return false;
+        }
+        let reached = self.reached();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+        for (b, &r) in reached.iter().enumerate() {
+            if !r {
+                continue;
+            }
+            for &s in successors(self.blocks[b].term).iter() {
+                preds[s].push(b);
+            }
+        }
+        let mut dead = vec![false; n_blocks];
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut any_repl = false;
+        let mut any_changed = false;
+
+        let resolve_repl = |repl: &[Option<V>], mut v: V| -> V {
+            for _ in 0..repl.len() {
+                match v {
+                    V::Inst(id) => match repl.get(id as usize).and_then(|&r| r) {
+                        Some(next) if next != v => v = next,
+                        _ => break,
+                    },
+                    _ => break,
+                }
+            }
+            v
+        };
+
+        for a in 0..n_blocks {
+            if !reached[a] || dead[a] {
+                continue;
+            }
+            while let Some(Term::Br(b)) = self.blocks[a].term {
+                if b == a
+                    || b == 0
+                    || !reached[b]
+                    || dead[b]
+                    || preds[b].len() != 1
+                    || preds[b][0] != a
+                {
+                    break;
+                }
+                // Verify every PHI in `b` has an exact single non-self incoming edge from `a`.
+                let mut phi_vals: Vec<(u32, V)> = Vec::with_capacity(self.blocks[b].phis.len());
+                let mut phis_ok = true;
+                for &p in &self.blocks[b].phis {
+                    if let Op::Phi(inc) = &self.insts[p as usize].op
+                        && inc.len() == 1
+                        && inc[0].1 == a
+                    {
+                        let val = resolve_repl(&repl, inc[0].0);
+                        if val == V::Inst(p) {
+                            phis_ok = false;
+                            break;
+                        }
+                        phi_vals.push((p, val));
+                    } else {
+                        phis_ok = false;
+                        break;
+                    }
+                }
+                if !phis_ok {
+                    break;
+                }
+                for (p, val) in phi_vals {
+                    repl[p as usize] = Some(val);
+                    any_repl = true;
+                }
+                self.blocks[b].phis.clear();
+                let b_body = std::mem::take(&mut self.blocks[b].body);
+                let b_term = self.blocks[b].term.take();
+                dead[b] = true;
+                preds[b].clear();
+
+                self.blocks[a].body.extend(b_body);
+                self.blocks[a].term = b_term;
+
+                // Rewrite successor PHIs' `from: b -> a` and keep `preds` up to date.
+                let succs = successors(b_term);
+                for &s in succs.iter() {
+                    for p_from in &mut preds[s] {
+                        if *p_from == b {
+                            *p_from = a;
+                        }
+                    }
+                    let phis_len = self.blocks[s].phis.len();
+                    for pi in 0..phis_len {
+                        let p = self.blocks[s].phis[pi];
+                        if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                            for (_, from) in inc.iter_mut() {
+                                if *from == b {
+                                    *from = a;
+                                }
+                            }
+                        }
+                    }
+                }
+                for cb in &mut self.guarded_either_checks {
+                    if *cb == b {
+                        *cb = a;
+                    }
+                }
+                any_changed = true;
+            }
+        }
+
+        if any_repl {
+            // Rewrite every operand of every reachable surviving PHI, body inst,
+            // and `CondBr` condition through the transitive replacement map.
+            for b in 0..n_blocks {
+                if !reached[b] || dead[b] {
+                    continue;
+                }
+                let phis_len = self.blocks[b].phis.len();
+                for pi in 0..phis_len {
+                    let p = self.blocks[b].phis[pi];
+                    map_operands(&mut self.insts[p as usize].op, |v| resolve_repl(&repl, v));
+                }
+                let body_len = self.blocks[b].body.len();
+                for bi in 0..body_len {
+                    let id = self.blocks[b].body[bi];
+                    map_operands(&mut self.insts[id as usize].op, |v| resolve_repl(&repl, v));
+                }
+                if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
+                    let nc = resolve_repl(&repl, c);
+                    if nc != c {
+                        self.blocks[b].term = Some(Term::CondBr(nc, t, f));
+                    }
+                }
+            }
+            self.propagate_census_repl(&repl);
+        }
+        any_changed
+    }
+
+    /// Fuses consecutive title LDS bounds-checked store diamonds (`K >= 4`, chunked
+    /// at `<= 32` to prevent code bloat) sharing the same LDS allocation, exact base
+    /// byte address progression `((base + 4*j) >> 2) < limit` (`j = 0..K-1`), and
+    /// non-zero `limit` (`limit == 0` is the disabled sentinel, never matched), with
+    /// zero intervening loads/atomics/barriers/volatile ops/unrelated control flow.
+    ///
+    /// Uses the underflow-free fast-path predicate:
+    /// `limit >= k && base <= u32::MAX - 4*(k - 1) && (base >> 2) <= limit - k`
+    /// executing all `K` stores branchlessly on the fast path while preserving the
+    /// exact original per-element wrap-safe slow path whenever `limit < k`,
+    /// `base + 4*(k-1)` wraps 32-bit unsigned arithmetic, or any element is OOB.
+    fn fuse_lds_bounds_runs(&mut self) -> bool {
+        const MIN_LDS_FUSE_RUN: usize = 4;
+        const MAX_LDS_FUSE_RUN: usize = 32;
+        if self.blocks.len() < 1 + 2 * MIN_LDS_FUSE_RUN {
+            return false;
+        }
+        let effects = self.effects();
+        let reached = self.reached();
+        let n_blocks = self.blocks.len();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+        for (b, &r) in reached.iter().enumerate() {
+            if !r {
+                continue;
+            }
+            for &s in successors(self.blocks[b].term).iter() {
+                preds[s].push(b);
+            }
+        }
+        // Count instruction uses across all reachable blocks so we know whether
+        // each bounds compare `cmp_j` is exclusively consumed by `head_j`'s branch.
+        let mut use_count = vec![0u32; self.insts.len()];
+        for (b, &r) in reached.iter().enumerate() {
+            if !r {
+                continue;
+            }
+            for &p in &self.blocks[b].phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        use_count[u as usize] = use_count[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            for &id in &self.blocks[b].body {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        use_count[u as usize] = use_count[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = self.blocks[b].term {
+                use_count[c as usize] = use_count[c as usize].saturating_add(1);
+            }
+        }
+
+        let is_pure_inter_inst = |m: &Self, id: u32| -> bool {
+            let inst = &m.insts[id as usize];
+            match &inst.op {
+                Op::Bin(op, ..) => !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem),
+                Op::Cast(cast, _) => !matches!(cast, Cast::FpToUi | Cast::FpToSi),
+                Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+                Op::Call(..) => m.class(&effects, id) == Effect::Pure,
+                _ => false,
+            }
+        };
+
+        struct LdsDiamond {
+            head: usize,
+            store_blk: usize,
+            join: usize,
+            cmp_id: u32,
+            lds_global: u32,
+            at_val: V,
+            idx_val: V,
+            limit_val: V,
+            store_val: V,
+            root_base: V,
+            byte_off: u32,
+        }
+
+        let match_diamond = |m: &Self, head: usize| -> Option<LdsDiamond> {
+            let Some(Term::CondBr(V::Inst(cmp_id), store_blk, join)) = m.blocks[head].term else {
+                return None;
+            };
+            if store_blk == join || store_blk == head || join == head {
+                return None;
+            }
+            if preds[store_blk].len() != 1 || preds[store_blk][0] != head {
+                return None;
+            }
+            if !m.blocks[store_blk].phis.is_empty()
+                || !matches!(m.blocks[store_blk].term, Some(Term::Br(x)) if x == join)
+            {
+                return None;
+            }
+            // Match `cmp_id = Cmp(pred::IULT, idx_val, limit_val)` where `limit_val != 0`.
+            let Op::Cmp(pred::IULT, idx_val, limit_val) = m.insts[cmp_id as usize].op else {
+                return None;
+            };
+            if m.int_k(limit_val).is_some_and(|(_, k)| k == 0) {
+                return None;
+            }
+            // Match `idx_val = Bin(LShr, at_val, 2)`.
+            let V::Inst(idx_id) = idx_val else {
+                return None;
+            };
+            let Op::Bin(Bin::LShr, at_val, sh) = m.insts[idx_id as usize].op else {
+                return None;
+            };
+            if m.int_k(sh) != Some((32, 2)) {
+                return None;
+            }
+            let (Some(root_base), byte_off) = m.decompose_byte_addr(at_val) else {
+                return None;
+            };
+            // Match exact title LDS store body `[Gep(_, Global(lds_g), [0, idx_val]), Store(gep, val)]`.
+            let sbody = &m.blocks[store_blk].body;
+            if sbody.len() != 2 {
+                return None;
+            }
+            let (gep_id, store_id) = (sbody[0], sbody[1]);
+            if use_count[gep_id as usize] != 1 {
+                return None;
+            }
+            let Op::Gep(_, V::Global(lds_g), indices) = &m.insts[gep_id as usize].op else {
+                return None;
+            };
+            if m.globals[*lds_g as usize].space != 3
+                || indices.len() != 2
+                || m.int_k(indices[0]) != Some((32, 0))
+                || indices[1] != idx_val
+            {
+                return None;
+            }
+            let Op::Store(V::Inst(st_ptr), store_val) = m.insts[store_id as usize].op else {
+                return None;
+            };
+            if st_ptr != gep_id {
+                return None;
+            }
+            // `store_val` must not be defined inside `store_blk` (already guaranteed since
+            // `sbody == [gep_id, store_id]` and `gep_id` has use_count == 1 as `st_ptr`).
+            if store_val == V::Inst(gep_id) || store_val == V::Inst(store_id) {
+                return None;
+            }
+            Some(LdsDiamond {
+                head,
+                store_blk,
+                join,
+                cmp_id,
+                lds_global: *lds_g,
+                at_val,
+                idx_val,
+                limit_val,
+                store_val,
+                root_base,
+                byte_off,
+            })
+        };
+
+        let has_exact_preds_2 = |ps: &[usize], x: usize, y: usize| -> bool {
+            ps.len() == 2 && ((ps[0] == x && ps[1] == y) || (ps[0] == y && ps[1] == x))
+        };
+
+        let mut consumed = vec![false; n_blocks];
+        let mut any_changed = false;
+
+        for start_blk in 0..n_blocks {
+            if !reached[start_blk] || consumed[start_blk] {
+                continue;
+            }
+            let mut cur_start = start_blk;
+            while cur_start < n_blocks && reached[cur_start] && !consumed[cur_start] {
+                let Some(d0) = match_diamond(self, cur_start) else {
+                    break;
+                };
+                if consumed[d0.store_blk] || consumed[d0.join] {
+                    break;
+                }
+                let mut run: Vec<LdsDiamond> = Vec::with_capacity(MAX_LDS_FUSE_RUN);
+                let mut seen_in_run: std::collections::HashSet<usize> = Default::default();
+                seen_in_run.insert(d0.head);
+                seen_in_run.insert(d0.store_blk);
+                seen_in_run.insert(d0.join);
+                let lds_g = d0.lds_global;
+                let root_base = d0.root_base;
+                let off0 = d0.byte_off;
+                let limit_val = d0.limit_val;
+                let mut next_head = d0.join;
+                let mut prev_head = d0.head;
+                let mut prev_store = d0.store_blk;
+                run.push(d0);
+
+                while run.len() < MAX_LDS_FUSE_RUN {
+                    if consumed[next_head]
+                        || !has_exact_preds_2(&preds[next_head], prev_head, prev_store)
+                        || !self.blocks[next_head].phis.is_empty()
+                        || !self.blocks[next_head]
+                            .body
+                            .iter()
+                            .all(|&id| is_pure_inter_inst(self, id))
+                    {
+                        break;
+                    }
+                    let Some(dn) = match_diamond(self, next_head) else {
+                        break;
+                    };
+                    let expected_off = off0.wrapping_add(4 * run.len() as u32);
+                    if dn.lds_global != lds_g
+                        || dn.root_base != root_base
+                        || dn.byte_off != expected_off
+                        || dn.limit_val != limit_val
+                        || consumed[dn.store_blk]
+                        || consumed[dn.join]
+                        || seen_in_run.contains(&dn.store_blk)
+                        || seen_in_run.contains(&dn.join)
+                    {
+                        break;
+                    }
+                    seen_in_run.insert(dn.store_blk);
+                    seen_in_run.insert(dn.join);
+                    prev_head = dn.head;
+                    prev_store = dn.store_blk;
+                    next_head = dn.join;
+                    run.push(dn);
+                }
+
+                let k = run.len();
+                let final_join = run[k - 1].join;
+                if k < MIN_LDS_FUSE_RUN
+                    || !self.blocks[final_join].phis.is_empty()
+                    || !has_exact_preds_2(&preds[final_join], run[k - 1].head, run[k - 1].store_blk)
+                {
+                    break;
+                }
+                // If `limit_val` is a compile-time constant `< k`, the fast path is
+                // provably unreachable (`limit >= k` is always false) — skip fusing
+                // to avoid emitting dead fast-path blocks.
+                if self.int_k(limit_val).is_some_and(|(_, lim)| lim < k as u64) {
+                    for d in &run {
+                        consumed[d.head] = true;
+                        consumed[d.store_blk] = true;
+                    }
+                    cur_start = final_join;
+                    continue;
+                }
+
+                // Commit fusion:
+                // 1. Move pure instructions from `head_1..head_{k-1}` (except single-use
+                //    `cmp_j` which stays in slow-path `head_j`) into `head_0` so all
+                //    `idx_j` / `store_val` dominate both `fast_blk` and the slow path.
+                let head_0 = run[0].head;
+                let run_base = run[0].at_val;
+                let base_dw = run[0].idx_val;
+                for d in run.iter().skip(1) {
+                    let old_body = std::mem::take(&mut self.blocks[d.head].body);
+                    let mut keep_in_slow = Vec::new();
+                    for id in old_body {
+                        if id == d.cmp_id && use_count[id as usize] == 1 {
+                            keep_in_slow.push(id);
+                        } else {
+                            self.blocks[head_0].body.push(id);
+                        }
+                    }
+                    self.blocks[d.head].body = keep_in_slow;
+                }
+
+                // 2. Emit exact underflow-free fast-path predicate in `head_0`:
+                //    `limit >= k && base <= u32::MAX - 4*(k - 1) && (base >> 2) <= limit - k`
+                let k_v = self.i32(k as u32);
+                let max_base = self.i32(u32::MAX - 4 * (k as u32 - 1));
+                let c_lim = self.cmp(head_0, pred::IUGE, limit_val, k_v);
+                let c_wrap = self.cmp(head_0, pred::IULE, run_base, max_base);
+                let lim_minus_k = self.bin(head_0, Bin::Sub, limit_val, k_v);
+                let c_idx = self.cmp(head_0, pred::IULE, base_dw, lim_minus_k);
+                let c01 = self.bin(head_0, Bin::And, c_lim, c_wrap);
+                let fast_ok = self.bin(head_0, Bin::And, c01, c_idx);
+
+                // 3. Build `fast_blk` (branchless `K` stores) and `slow_0` (original diamond 0).
+                let fast_blk = self.new_block();
+                let slow_0 = self.new_block();
+                for d in &run {
+                    let ptr = self.element(fast_blk, V::Global(lds_g), d.idx_val);
+                    self.store(fast_blk, ptr, d.store_val);
+                }
+                self.terminate(fast_blk, Term::Br(final_join));
+                self.terminate(
+                    slow_0,
+                    Term::CondBr(V::Inst(run[0].cmp_id), run[0].store_blk, run[0].join),
+                );
+                self.blocks[head_0].term = Some(Term::CondBr(fast_ok, fast_blk, slow_0));
+
+                for d in &run {
+                    consumed[d.head] = true;
+                    consumed[d.store_blk] = true;
+                }
+                any_changed = true;
+                // Continue scanning from `final_join` for any subsequent chunk (e.g., 256 -> 8x32).
+                cur_start = final_join;
+            }
+        }
+        any_changed
     }
 
     /// Whether instruction `i` must stay whatever reads it.
@@ -4798,32 +5278,43 @@ impl Module {
                     | "dx.op.annotateHandle"
             )
         };
-        let is_hoistable_feeder = |m: &Self, i: u32| -> bool {
+        let is_safe_shift_amt = |m: &Self, rhs: V, bits: u32| -> bool {
+            if m.int_k(rhs).is_some_and(|(_, k)| k < bits as u64) {
+                return true;
+            }
+            if let V::Inst(ri) = rhs
+                && let Op::Bin(Bin::And, a, b) = m.insts[ri as usize].op
+            {
+                return m.int_k(a).is_some_and(|(_, k)| k < bits as u64)
+                    || m.int_k(b).is_some_and(|(_, k)| k < bits as u64);
+            }
+            false
+        };
+        // Strictly safe non-trapping integer/bit/unpack operations eligible as
+        // `RootKind::PureInt` LICM roots or feeders (excludes integer div/rem,
+        // unverified shift amounts, float-to-int casts, pointer arithmetic, and
+        // lane-sensitive calls).
+        let is_safe_pure_int = |m: &Self, i: u32| -> bool {
             let inst = &m.insts[i as usize];
+            let Some(bits) = m.int_bits(inst.ty) else {
+                return false;
+            };
             match &inst.op {
-                Op::Bin(op, ..) => {
-                    m.int_bits(inst.ty).is_some()
-                        && !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem)
+                Op::Bin(op, _, rhs) => match op {
+                    Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor => true,
+                    Bin::Shl | Bin::LShr | Bin::AShr => is_safe_shift_amt(m, *rhs, bits),
+                    Bin::UDiv | Bin::SDiv | Bin::URem => false,
+                },
+                Op::Cast(cast, _) => {
+                    matches!(cast, Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast)
                 }
-                Op::Cast(..) | Op::Extract(..) | Op::Cmp(..) | Op::Select(..) => true,
+                Op::Cmp(p, ..) => *p >= 32,
+                Op::Select(..) | Op::Extract(..) => true,
                 Op::Call(f, args) => {
-                    let name = m.funcs[*f as usize].name.as_str();
-                    if matches!(
-                        name,
-                        "dx.op.createHandleFromHeap"
-                            | "dx.op.createHandleFromBinding"
-                            | "dx.op.annotateHandle"
-                            | "dx.op.getDimensions"
-                    ) || name.starts_with("dx.op.cbufferLoadLegacy")
-                        || m.is_hoistable_root_srv_load(i)
-                    {
-                        true
-                    } else if name == "dx.op.binary.i32" && args.len() == 3 {
-                        m.int_k(args[0])
+                    m.funcs[*f as usize].name == "dx.op.binary.i32"
+                        && args.len() == 3
+                        && m.int_k(args[0])
                             .is_some_and(|(_, k)| (37..=40).contains(&k))
-                    } else {
-                        false
-                    }
                 }
                 _ => false,
             }
@@ -4897,12 +5388,137 @@ impl Module {
             m.funcs[*cf as usize].name == "dx.op.createHandleFromHeap"
                 && matches!(cargs.get(2).and_then(|&s| m.int_k(s)), Some((_, 0)))
         };
+        // Classify any single instruction for per-instruction slice move legality (D2):
+        // every instruction in a candidate slice MUST independently satisfy its own
+        // hoistability & zero-speculation proof relative to `target`.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum InstHoistClass {
+            Pure,
+            Handle,
+            SrvLoad,
+            RootCbvOrDim,
+            HeapCbv,
+            Forbidden,
+        }
+        let classify_inst = |m: &Self, i: u32| -> InstHoistClass {
+            if is_handle_op(m, i) {
+                return InstHoistClass::Handle;
+            }
+            if m.is_hoistable_root_srv_load(i) {
+                return InstHoistClass::SrvLoad;
+            }
+            let inst = &m.insts[i as usize];
+            match &inst.op {
+                Op::Call(f, args) => {
+                    let name = m.funcs[*f as usize].name.as_str();
+                    if name.starts_with("dx.op.cbufferLoadLegacy") {
+                        if args.get(1).is_some_and(|&h| is_root_binding_handle(m, h)) {
+                            InstHoistClass::RootCbvOrDim
+                        } else if args.get(1).is_some_and(|&h| is_heap_cbv_handle(m, h)) {
+                            InstHoistClass::HeapCbv
+                        } else {
+                            InstHoistClass::Forbidden
+                        }
+                    } else if name == "dx.op.getDimensions" {
+                        if args.get(1).is_some_and(|&h| is_root_binding_handle(m, h)) {
+                            InstHoistClass::RootCbvOrDim
+                        } else {
+                            InstHoistClass::Forbidden
+                        }
+                    } else if is_safe_pure_int(m, i) {
+                        InstHoistClass::Pure
+                    } else {
+                        InstHoistClass::Forbidden
+                    }
+                }
+                Op::Bin(..) => {
+                    if is_safe_pure_int(m, i) {
+                        InstHoistClass::Pure
+                    } else {
+                        InstHoistClass::Forbidden
+                    }
+                }
+                Op::Cast(cast, _) => {
+                    if matches!(
+                        cast,
+                        Cast::Trunc
+                            | Cast::ZExt
+                            | Cast::SExt
+                            | Cast::Bitcast
+                            | Cast::UiToFp
+                            | Cast::SiToFp
+                    ) {
+                        InstHoistClass::Pure
+                    } else {
+                        InstHoistClass::Forbidden
+                    }
+                }
+                Op::Cmp(p, ..) => {
+                    if *p >= 32 {
+                        InstHoistClass::Pure
+                    } else {
+                        InstHoistClass::Forbidden
+                    }
+                }
+                Op::Extract(..) | Op::Select(..) => InstHoistClass::Pure,
+                _ => InstHoistClass::Forbidden,
+            }
+        };
+        let must_exec_uncond = |m: &Self, target: usize, blk: usize| -> bool {
+            let mut cur = target;
+            for _ in 0..m.blocks.len() {
+                if cur == blk {
+                    return true;
+                }
+                match m.blocks[cur].term {
+                    Some(Term::Br(next)) => cur = next,
+                    _ => break,
+                }
+            }
+            false
+        };
+
+        // Scan complete in-cycle users across body instructions, PHIs, AND branch
+        // terminators so `LIVE_OUT_BUDGET` accurately counts every value crossing
+        // from `target` into any cycle block.
+        #[derive(Clone, Copy)]
+        enum CycleUse {
+            Inst(u32),
+            Term,
+        }
+        let mut cycle_uses: Vec<Vec<CycleUse>> = vec![Vec::new(); n_insts];
+        let mut cycle_users: Vec<Vec<u32>> = vec![Vec::new(); n_insts];
+        for &b in &tree.order {
+            if !on_cycle[b] {
+                continue;
+            }
+            for &p in &self.blocks[b].phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        cycle_uses[u as usize].push(CycleUse::Inst(p));
+                    }
+                });
+            }
+            for &i in &self.blocks[b].body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        cycle_uses[u as usize].push(CycleUse::Inst(i));
+                        cycle_users[u as usize].push(i);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = self.blocks[b].term {
+                cycle_uses[c as usize].push(CycleUse::Term);
+            }
+        }
+
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum RootKind {
             Handle,
             SrvLoad,
             CbvOrDim,
             HeapCbv,
+            PureInt,
         }
         let mut loop_roots: Vec<(u32, usize, RootKind)> = Vec::new();
         for &b in &tree.order {
@@ -4929,6 +5545,8 @@ impl Module {
                     && args.get(1).is_some_and(|&h| is_heap_cbv_handle(self, h))
                 {
                     loop_roots.push((i, b, RootKind::HeapCbv));
+                } else if is_safe_pure_int(self, i) && !cycle_uses[i as usize].is_empty() {
+                    loop_roots.push((i, b, RootKind::PureInt));
                 }
             }
         }
@@ -4936,48 +5554,132 @@ impl Module {
             return false;
         }
 
-        // In-cycle user lists so hoisted `SLOT_STRIDES` / CBV / `getDimensions`
-        // loads can cascade their pure bit/offset decode chain into the same
-        // preheader (shrinking loop live ranges).
-        let mut cycle_users: Vec<Vec<u32>> = vec![Vec::new(); n_insts];
-        for &b in &tree.order {
-            if !on_cycle[b] {
-                continue;
-            }
-            for &i in &self.blocks[b].body {
-                for_each_operand(&self.insts[i as usize].op, |v| {
-                    if let V::Inst(u) = v {
-                        cycle_users[u as usize].push(i);
-                    }
-                });
-            }
-        }
-
         let mut dom_depth = vec![0usize; self.blocks.len()];
         for &b in &tree.order[1..] {
             dom_depth[b] = dom_depth[tree.idom[b]] + 1;
         }
 
-        // Order `CbvOrDim` and `SrvLoad` roots before `Handle` roots so hoisted
-        // `b0` user-data `cbufferLoadLegacy(binding)` + cascaded `Extract`/`Add`
-        // indices are already outside the cycle when `createHandleFromHeap` runs,
-        // and `HeapCbv` last so its `annotateHandle(createHandleFromHeap(..))`
-        // handle is already hoisted before the CBV load is checked.
-        loop_roots.sort_by_key(|&(_, _, kind)| match kind {
-            RootKind::CbvOrDim => 0u8,
-            RootKind::SrvLoad => 1u8,
-            RootKind::Handle => 2u8,
-            RootKind::HeapCbv => 3u8,
+        // Order `CbvOrDim` -> `SrvLoad` -> `Handle` -> `HeapCbv` -> `PureInt`
+        // (with `PureInt` ordered bottom-up so full invariant chains hoist together
+        // in one slice rather than charging dead intermediate links as live-outs).
+        loop_roots.sort_by(|&(ai, ab, ak), &(bi, bb, bk)| {
+            let rank = |k: RootKind| match k {
+                RootKind::CbvOrDim => 0u8,
+                RootKind::SrvLoad => 1u8,
+                RootKind::Handle => 2u8,
+                RootKind::HeapCbv => 3u8,
+                RootKind::PureInt => 4u8,
+            };
+            rank(ak).cmp(&rank(bk)).then_with(|| {
+                if ak == RootKind::PureInt {
+                    (tree.number[bb], pos_in_blk[bi as usize])
+                        .cmp(&(tree.number[ab], pos_in_blk[ai as usize]))
+                } else {
+                    (tree.number[ab], pos_in_blk[ai as usize])
+                        .cmp(&(tree.number[bb], pos_in_blk[bi as usize]))
+                }
+            })
         });
+
+        let ty_slots = |m: &Self, ty: Ty| -> usize {
+            match &m.types[ty.0 as usize] {
+                TypeDef::Void => 0,
+                TypeDef::Int(bits) => {
+                    if *bits > 32 {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                TypeDef::Double | TypeDef::Ptr(..) => 2,
+                TypeDef::Float => 1,
+                TypeDef::Struct(name, fields) => {
+                    if name.as_deref() == Some("dx.types.Handle") {
+                        1
+                    } else {
+                        fields
+                            .iter()
+                            .take(4)
+                            .map(|f| match &m.types[f.0 as usize] {
+                                TypeDef::Int(b) if *b > 32 => 2,
+                                TypeDef::Double | TypeDef::Ptr(..) => 2,
+                                TypeDef::Void => 0,
+                                _ => 1,
+                            })
+                            .sum::<usize>()
+                            .max(1)
+                    }
+                }
+                _ => 1,
+            }
+        };
+
+        // Computes how many 32-bit live-out slots hoisted instruction `u` currently
+        // occupies across loop boundaries (counting only unmoved in-cycle uses; for
+        // structs consumed strictly via `Extract`, charges unique extracted lanes).
+        let live_out_cost = |m: &Self,
+                             u: u32,
+                             moved: &[bool],
+                             extra_moved: &std::collections::HashSet<u32>|
+         -> usize {
+            let mut any_remaining = false;
+            let mut all_extract = true;
+            let mut lanes: Vec<u32> = Vec::new();
+            for &cu in &cycle_uses[u as usize] {
+                match cu {
+                    CycleUse::Term => {
+                        any_remaining = true;
+                        all_extract = false;
+                    }
+                    CycleUse::Inst(uid) => {
+                        if moved[uid as usize] || extra_moved.contains(&uid) {
+                            continue;
+                        }
+                        any_remaining = true;
+                        if let Op::Extract(V::Inst(src), lane) = m.insts[uid as usize].op
+                            && src == u
+                        {
+                            if !lanes.contains(&lane) {
+                                lanes.push(lane);
+                            }
+                        } else {
+                            all_extract = false;
+                        }
+                    }
+                }
+            }
+            if !any_remaining {
+                return 0;
+            }
+            let ty = m.insts[u as usize].ty;
+            if all_extract
+                && !lanes.is_empty()
+                && let TypeDef::Struct(name, fields) = &m.types[ty.0 as usize]
+                && name.as_deref() != Some("dx.types.Handle")
+            {
+                return lanes
+                    .iter()
+                    .map(|&l| {
+                        fields
+                            .get(l as usize)
+                            .map_or(1, |&fty| ty_slots(m, fty))
+                    })
+                    .sum();
+            }
+            ty_slots(m, ty)
+        };
 
         const MAX_HOISTED_HANDLES_PER_PREHEADER: usize = 16;
         const MAX_HOISTED_SRV_LOADS_PER_PREHEADER: usize = 6;
         const MAX_HOISTED_CBV_LOADS_PER_PREHEADER: usize = 16;
         const MAX_CASCADED_F32_PER_PREHEADER: usize = 8;
+        const LIVE_OUT_BUDGET: usize = 48;
         let mut hoisted_handles_per_target = vec![0usize; self.blocks.len()];
         let mut hoisted_loads_per_target = vec![0usize; self.blocks.len()];
         let mut hoisted_cbvs_per_target = vec![0usize; self.blocks.len()];
         let mut cascaded_f32_per_target = vec![0usize; self.blocks.len()];
+        let mut live_out_map: Vec<HashMap<u32, usize>> = vec![HashMap::new(); self.blocks.len()];
+        let mut live_out_total = vec![0usize; self.blocks.len()];
         let mut moved = vec![false; n_insts];
         let mut any_changed = false;
 
@@ -5006,7 +5708,9 @@ impl Module {
                             return;
                         }
                         if on_cycle[db] {
-                            if is_phi[u as usize] || !is_hoistable_feeder(self, u) {
+                            if is_phi[u as usize]
+                                || classify_inst(self, u) == InstHoistClass::Forbidden
+                            {
                                 ok = false;
                                 return;
                             }
@@ -5030,55 +5734,98 @@ impl Module {
             if on_cycle[target] || !tree.dominates(req_dom, target) {
                 continue;
             }
-            match kind {
-                RootKind::SrvLoad => {
-                    if hoisted_loads_per_target[target] >= MAX_HOISTED_SRV_LOADS_PER_PREHEADER {
-                        continue;
-                    }
-                }
-                RootKind::CbvOrDim => {
-                    if hoisted_cbvs_per_target[target] >= MAX_HOISTED_CBV_LOADS_PER_PREHEADER {
-                        continue;
-                    }
-                }
-                RootKind::HeapCbv => {
-                    if hoisted_cbvs_per_target[target] >= MAX_HOISTED_CBV_LOADS_PER_PREHEADER {
-                        continue;
-                    }
-                    // SM 6.6 strict zero-speculation `must_exec_uncond` proof:
-                    // hoist a bindless `ResourceDescriptorHeap` CBV load ONLY if
-                    // `target` unconditionally reaches `root_b` strictly through
-                    // `Term::Br` edges (guaranteed iter-0 execution on every lane
-                    // at `target`, never speculating across any conditional branch).
-                    let mut cur = target;
-                    let mut must_exec_uncond = false;
-                    for _ in 0..self.blocks.len() {
-                        if cur == root_b {
-                            must_exec_uncond = true;
-                            break;
-                        }
-                        match self.blocks[cur].term {
-                            Some(Term::Br(next)) => cur = next,
-                            _ => break,
-                        }
-                    }
-                    if !must_exec_uncond {
-                        continue;
-                    }
-                }
-                RootKind::Handle => {
-                    if hoisted_handles_per_target[target] >= MAX_HOISTED_HANDLES_PER_PREHEADER {
-                        continue;
-                    }
-                }
-            }
-            // Verify every instruction in `slice` is dominated by `target` (or already moved).
-            if slice
-                .iter()
-                .any(|&i| !moved[i as usize] && !tree.dominates(target, def_block[i as usize]))
+            if kind == RootKind::Handle
+                && hoisted_handles_per_target[target] >= MAX_HOISTED_HANDLES_PER_PREHEADER
             {
                 continue;
             }
+
+            // D2 per-instruction slice verification: EVERY unmoved instruction in
+            // `slice` must independently satisfy dominance, move legality, zero-speculation
+            // (`must_exec_uncond(target, def_block[i])` for `HeapCbv`), and preheader caps!
+            let mut slice_cbvs = 0usize;
+            let mut slice_srvs = 0usize;
+            let mut slice_ok = true;
+            for &i in &slice {
+                if moved[i as usize] {
+                    continue;
+                }
+                let ib = def_block[i as usize];
+                if !tree.dominates(target, ib) {
+                    slice_ok = false;
+                    break;
+                }
+                match classify_inst(self, i) {
+                    InstHoistClass::Forbidden => {
+                        slice_ok = false;
+                        break;
+                    }
+                    InstHoistClass::HeapCbv => {
+                        if !must_exec_uncond(self, target, ib) {
+                            slice_ok = false;
+                            break;
+                        }
+                        slice_cbvs += 1;
+                    }
+                    InstHoistClass::RootCbvOrDim => {
+                        slice_cbvs += 1;
+                    }
+                    InstHoistClass::SrvLoad => {
+                        slice_srvs += 1;
+                    }
+                    InstHoistClass::Handle | InstHoistClass::Pure => {}
+                }
+            }
+            if !slice_ok
+                || hoisted_cbvs_per_target[target] + slice_cbvs
+                    > MAX_HOISTED_CBV_LOADS_PER_PREHEADER
+                || hoisted_loads_per_target[target] + slice_srvs
+                    > MAX_HOISTED_SRV_LOADS_PER_PREHEADER
+            {
+                continue;
+            }
+
+            // Unified `LIVE_OUT_BUDGET` check: charge unique new 32-bit live-out slots
+            // and credit any already-hoisted operands in `target` whose last cycle use
+            // is absorbed by this slice.
+            let mut added_slots = 0usize;
+            let mut new_costs: Vec<(u32, usize)> = Vec::new();
+            for &i in &slice {
+                if !moved[i as usize] {
+                    let c = live_out_cost(self, i, &moved, &in_slice);
+                    if c > 0 {
+                        added_slots += c;
+                        new_costs.push((i, c));
+                    }
+                }
+            }
+            let mut affected_existing: std::collections::HashSet<u32> = Default::default();
+            for &i in &slice {
+                if !moved[i as usize] {
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        if let V::Inst(u) = v
+                            && live_out_map[target].contains_key(&u)
+                        {
+                            affected_existing.insert(u);
+                        }
+                    });
+                }
+            }
+            let mut freed_slots = 0usize;
+            let mut updated_existing: Vec<(u32, usize)> = Vec::new();
+            for u in affected_existing {
+                let old_c = live_out_map[target][&u];
+                let new_c = live_out_cost(self, u, &moved, &in_slice);
+                freed_slots += old_c.saturating_sub(new_c);
+                updated_existing.push((u, new_c));
+            }
+            let projected_total = live_out_total[target]
+                .saturating_add(added_slots)
+                .saturating_sub(freed_slots);
+            if projected_total > LIVE_OUT_BUDGET {
+                continue;
+            }
+
             // Order slice in dominance / original program order so defs precede uses.
             slice.sort_by_key(|&i| (tree.number[def_block[i as usize]], pos_in_blk[i as usize]));
             for i in slice {
@@ -5089,14 +5836,26 @@ impl Module {
                     any_changed = true;
                 }
             }
-            if matches!(kind, RootKind::SrvLoad | RootKind::CbvOrDim | RootKind::HeapCbv) {
-                if kind == RootKind::SrvLoad {
-                    hoisted_loads_per_target[target] += 1;
+            hoisted_cbvs_per_target[target] += slice_cbvs;
+            hoisted_loads_per_target[target] += slice_srvs;
+            if kind == RootKind::Handle {
+                hoisted_handles_per_target[target] += 1;
+            }
+            for (u, new_c) in updated_existing {
+                if new_c == 0 {
+                    live_out_map[target].remove(&u);
                 } else {
-                    hoisted_cbvs_per_target[target] += 1;
+                    live_out_map[target].insert(u, new_c);
                 }
-                // Cascade pure in-cycle bit/offset decode consumers (`Extract`, `Cast`,
-                // `Cmp`, pure integer binops) plus bit-exact IEEE-754 `f32`
+            }
+            for (u, c) in new_costs {
+                live_out_map[target].insert(u, c);
+            }
+            live_out_total[target] = projected_total;
+
+            if matches!(kind, RootKind::SrvLoad | RootKind::CbvOrDim | RootKind::HeapCbv) {
+                // Cascade pure in-cycle bit/offset decode consumers (`Extract`, safe `Cast`,
+                // int `Cmp`, safe pure integer binops) plus bit-exact IEEE-754 `f32`
                 // `Add/Sub/Mul`/`FMad`/`Select` (preserving original flags; capped
                 // per preheader to protect SM VGPR occupancy) whose operands all
                 // dominate `target`.
@@ -5120,24 +5879,35 @@ impl Module {
                         let inst = &self.insts[u as usize];
                         let mut is_f32_cascade = false;
                         let cascade_ok = match &inst.op {
-                            Op::Extract(..) | Op::Cast(..) | Op::Cmp(..) => true,
+                            Op::Extract(..) => true,
+                            Op::Cast(cast, _) => matches!(
+                                cast,
+                                Cast::Trunc
+                                    | Cast::ZExt
+                                    | Cast::SExt
+                                    | Cast::Bitcast
+                                    | Cast::UiToFp
+                                    | Cast::SiToFp
+                            ),
+                            Op::Cmp(p, ..) => *p >= 32,
                             Op::Select(..) => {
                                 is_f32_cascade = self.types[inst.ty.0 as usize] == TypeDef::Float;
                                 true
                             }
-                            Op::Bin(op, ..) => {
-                                if self.int_bits(inst.ty).is_some() {
-                                    matches!(
-                                        op,
+                            Op::Bin(op, _, rhs) => {
+                                if let Some(bits) = self.int_bits(inst.ty) {
+                                    match op {
                                         Bin::Add
-                                            | Bin::Sub
-                                            | Bin::Mul
-                                            | Bin::Shl
-                                            | Bin::And
-                                            | Bin::Or
-                                            | Bin::Xor
-                                            | Bin::LShr
-                                    )
+                                        | Bin::Sub
+                                        | Bin::Mul
+                                        | Bin::And
+                                        | Bin::Or
+                                        | Bin::Xor => true,
+                                        Bin::Shl | Bin::LShr | Bin::AShr => {
+                                            is_safe_shift_amt(self, *rhs, bits)
+                                        }
+                                        Bin::UDiv | Bin::SDiv | Bin::URem => false,
+                                    }
                                 } else if self.types[inst.ty.0 as usize] == TypeDef::Float
                                     && matches!(op, Bin::Add | Bin::Sub | Bin::Mul)
                                 {
@@ -5181,20 +5951,56 @@ impl Module {
                                 }
                             }
                         });
-                        if ops_ready {
-                            moved[u as usize] = true;
-                            self.blocks[target].body.push(u);
-                            def_block[u as usize] = target;
-                            cascaded += 1;
-                            if is_f32_cascade {
-                                cascaded_f32_per_target[target] += 1;
-                            }
-                            fwd.push(u);
+                        if !ops_ready {
+                            continue;
                         }
+                        // Check `LIVE_OUT_BUDGET` delta before cascading `u`.
+                        let mut one_set: std::collections::HashSet<u32> = Default::default();
+                        one_set.insert(u);
+                        let add_u = live_out_cost(self, u, &moved, &one_set);
+                        let mut aff: std::collections::HashSet<u32> = Default::default();
+                        for_each_operand(&inst.op, |v| {
+                            if let V::Inst(op_u) = v
+                                && live_out_map[target].contains_key(&op_u)
+                            {
+                                aff.insert(op_u);
+                            }
+                        });
+                        let mut free_u = 0usize;
+                        let mut upd_u: Vec<(u32, usize)> = Vec::new();
+                        for op_u in aff {
+                            let old_c = live_out_map[target][&op_u];
+                            let new_c = live_out_cost(self, op_u, &moved, &one_set);
+                            free_u += old_c.saturating_sub(new_c);
+                            upd_u.push((op_u, new_c));
+                        }
+                        let proj = live_out_total[target]
+                            .saturating_add(add_u)
+                            .saturating_sub(free_u);
+                        if proj > LIVE_OUT_BUDGET {
+                            continue;
+                        }
+                        moved[u as usize] = true;
+                        self.blocks[target].body.push(u);
+                        def_block[u as usize] = target;
+                        cascaded += 1;
+                        if is_f32_cascade {
+                            cascaded_f32_per_target[target] += 1;
+                        }
+                        for (op_u, new_c) in upd_u {
+                            if new_c == 0 {
+                                live_out_map[target].remove(&op_u);
+                            } else {
+                                live_out_map[target].insert(op_u, new_c);
+                            }
+                        }
+                        if add_u > 0 {
+                            live_out_map[target].insert(u, add_u);
+                        }
+                        live_out_total[target] = proj;
+                        fwd.push(u);
                     }
                 }
-            } else {
-                hoisted_handles_per_target[target] += 1;
             }
         }
         if any_changed {
@@ -6452,6 +7258,7 @@ impl Module {
                 map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
             }
         }
+        self.propagate_census_repl(&repl);
         true
     }
 
@@ -6547,10 +7354,9 @@ impl Module {
         if self.blocks.is_empty() {
             return false;
         }
-        let raw_fns: Vec<u32> = ["dx.op.rawBufferLoad.f32", "dx.op.rawBufferLoad.i32"]
-            .iter()
-            .filter_map(|n| self.func_ids.get(*n).copied())
-            .collect();
+        let f32_fn = self.func_ids.get("dx.op.rawBufferLoad.f32").copied();
+        let i32_fn = self.func_ids.get("dx.op.rawBufferLoad.i32").copied();
+        let raw_fns: Vec<u32> = [f32_fn, i32_fn].into_iter().flatten().collect();
         if raw_fns.is_empty() {
             return false;
         }
@@ -6635,12 +7441,18 @@ impl Module {
 
         let mut any_changed = false;
         let i8_t = self.int(8);
+        let i32_t = self.int(32);
         let mask_vals = [
             self.int_const(i8_t, 1),
             self.int_const(i8_t, 3),
             self.int_const(i8_t, 7),
             self.int_const(i8_t, 15),
         ];
+        // Deferred per-block insertions `block -> (existing_inst_id -> [new_insts_before_it])`
+        // for mixed `f32`/`i32` coalescing (`i32` extract inserted immediately before each
+        // rewritten `bitcast` consumer in its own block, applied after all blocks finish so
+        // `def_pos` / `extract_users` indices stay in bounds).
+        let mut insert_before_inst: HashMap<usize, HashMap<u32, Vec<u32>>> = HashMap::new();
 
         for (b, &is_reached) in reached.iter().enumerate() {
             if !is_reached || self.blocks[b].body.len() < 2 {
@@ -6669,8 +7481,9 @@ impl Module {
             let mut moved_ids: std::collections::HashSet<u32> = Default::default();
 
             for (seg_start, seg_end, want_imm_root) in ranges {
-                // Group coalescable rawBufferLoads in `seg_start..seg_end` by `(fn, handle, base)`.
-                let mut groups: HashMap<(u32, V, Option<V>), Vec<(u32, u32, u32, usize)>> =
+                // Group coalescable rawBufferLoads in `seg_start..seg_end` by `(handle, base)`
+                // across both `rawBufferLoad.f32` and `rawBufferLoad.i32` (S3-2).
+                let mut groups: HashMap<(V, Option<V>), Vec<(u32, u32, u32, usize, u32)>> =
                     HashMap::new();
                 for pos in seg_start..seg_end {
                     let i = self.blocks[b].body[pos];
@@ -6710,26 +7523,28 @@ impl Module {
                     }
                     let (base, off) = self.decompose_byte_addr(args[2]);
                     groups
-                        .entry((*f, args[1], base))
+                        .entry((args[1], base))
                         .or_default()
-                        .push((off, count, i, pos));
+                        .push((off, count, i, pos, *f));
                 }
-                let mut group_list: Vec<((u32, V, Option<V>), Vec<(u32, u32, u32, usize)>)> =
+                let mut group_list: Vec<((V, Option<V>), Vec<(u32, u32, u32, usize, u32)>)> =
                     groups.into_iter().filter(|(_, v)| v.len() >= 2).collect();
                 group_list.sort_by_key(|(_, v)| v[0].3);
 
-                for ((_, _, base), mut entries) in group_list {
-                    entries.sort_by_key(|&(off, count, _, pos)| (off, std::cmp::Reverse(count), pos));
+                for ((_, base), mut entries) in group_list {
+                    entries.sort_by_key(|&(off, count, _, pos, _)| {
+                        (off, std::cmp::Reverse(count), pos)
+                    });
                     entries.dedup_by_key(|e| e.0);
                     let mut used = vec![false; entries.len()];
                     for idx in 0..entries.len() {
                         if used[idx] {
                             continue;
                         }
-                        let (off0, count0, load0, pos0) = entries[idx];
+                        let (off0, count0, load0, pos0, fn0) = entries[idx];
                         const MAX_COALESCE_SPAN: usize = 128;
-                        let mut run: Vec<(usize, u32, u32, u32, usize)> =
-                            vec![(idx, 0, count0, load0, pos0)];
+                        let mut run: Vec<(usize, u32, u32, u32, usize, u32)> =
+                            vec![(idx, 0, count0, load0, pos0, fn0)];
                         let mut total_dwords = count0;
                         let mut run_min_pos = pos0;
                         let mut run_max_pos = pos0;
@@ -6739,7 +7554,7 @@ impl Module {
                                 scan += 1;
                                 continue;
                             }
-                            let (off_n, count_n, load_n, pos_n) = entries[scan];
+                            let (off_n, count_n, load_n, pos_n, fn_n) = entries[scan];
                             let expected = off0.wrapping_add(4 * total_dwords);
                             if off_n < expected {
                                 scan += 1;
@@ -6756,7 +7571,7 @@ impl Module {
                             if next_max - next_min > MAX_COALESCE_SPAN {
                                 break;
                             }
-                            run.push((scan, total_dwords, count_n, load_n, pos_n));
+                            run.push((scan, total_dwords, count_n, load_n, pos_n, fn_n));
                             total_dwords += count_n;
                             run_min_pos = next_min;
                             run_max_pos = next_max;
@@ -6765,6 +7580,20 @@ impl Module {
                         if run.len() < 2 {
                             continue;
                         }
+                        let is_mixed = run.iter().any(|e| e.5 != fn0);
+                        let mixed_i32 = if is_mixed {
+                            let Some(i32_id) = i32_fn else {
+                                continue;
+                            };
+                            let Some(sample_i32) =
+                                run.iter().find(|e| e.5 == i32_id).map(|e| e.3)
+                            else {
+                                continue;
+                            };
+                            Some((i32_id, self.insts[sample_i32 as usize].ty))
+                        } else {
+                            None
+                        };
                         let min_pos = run.iter().map(|e| e.4).min().unwrap();
                         let earliest_use = run[1..]
                             .iter()
@@ -6793,7 +7622,13 @@ impl Module {
                             continue;
                         }
                         // Widen `load0`'s mask to `(1 << total_dwords) - 1`, rewrite extracts, drop `run[1..]`.
-                        if let Op::Call(_, args) = &mut self.insts[load0 as usize].op {
+                        if let Some((i32_id, resret_i32)) = mixed_i32 {
+                            self.insts[load0 as usize].ty = resret_i32;
+                            if let Op::Call(f, args) = &mut self.insts[load0 as usize].op {
+                                *f = i32_id;
+                                args[4] = mask_vals[total_dwords as usize - 1];
+                            }
+                        } else if let Op::Call(_, args) = &mut self.insts[load0 as usize].op {
                             args[4] = mask_vals[total_dwords as usize - 1];
                         }
                         if need_move {
@@ -6801,12 +7636,49 @@ impl Module {
                             move_before.entry(min_pos).or_default().push(load0);
                         }
                         used[idx] = true;
-                        for &(eidx, lane_base, _, load_k, _) in run.iter().skip(1) {
-                            used[eidx] = true;
-                            remove_set.insert(load_k);
-                            for &(ex_id, orig_lane) in &extract_users[load_k as usize] {
-                                self.insts[ex_id as usize].op =
-                                    Op::Extract(V::Inst(load0), lane_base + orig_lane);
+                        if let Some((i32_id, _)) = mixed_i32 {
+                            for (rpos, &(eidx, lane_base, _, load_k, _, fn_k)) in
+                                run.iter().enumerate()
+                            {
+                                if rpos > 0 {
+                                    used[eidx] = true;
+                                    remove_set.insert(load_k);
+                                }
+                                if fn_k == i32_id {
+                                    if rpos > 0 {
+                                        for &(ex_id, orig_lane) in &extract_users[load_k as usize] {
+                                            self.insts[ex_id as usize].op =
+                                                Op::Extract(V::Inst(load0), lane_base + orig_lane);
+                                        }
+                                    }
+                                } else {
+                                    for &(ex_id, orig_lane) in &extract_users[load_k as usize] {
+                                        let ex_blk = def_pos[ex_id as usize].0;
+                                        let new_ex = self.insts.len() as u32;
+                                        self.insts.push(super::Inst {
+                                            ty: i32_t,
+                                            op: Op::Extract(V::Inst(load0), lane_base + orig_lane),
+                                            flags: 0,
+                                        });
+                                        insert_before_inst
+                                            .entry(ex_blk)
+                                            .or_default()
+                                            .entry(ex_id)
+                                            .or_default()
+                                            .push(new_ex);
+                                        self.insts[ex_id as usize].op =
+                                            Op::Cast(Cast::Bitcast, V::Inst(new_ex));
+                                    }
+                                }
+                            }
+                        } else {
+                            for &(eidx, lane_base, _, load_k, _, _) in run.iter().skip(1) {
+                                used[eidx] = true;
+                                remove_set.insert(load_k);
+                                for &(ex_id, orig_lane) in &extract_users[load_k as usize] {
+                                    self.insts[ex_id as usize].op =
+                                        Op::Extract(V::Inst(load0), lane_base + orig_lane);
+                                }
                             }
                         }
                         any_changed = true;
@@ -6826,6 +7698,17 @@ impl Module {
                 }
                 self.blocks[b].body = new_body;
             }
+        }
+        for (blk_idx, insertions) in insert_before_inst {
+            let old = std::mem::take(&mut self.blocks[blk_idx].body);
+            let mut new_body = Vec::with_capacity(old.len() + insertions.len());
+            for i in old {
+                if let Some(add) = insertions.get(&i) {
+                    new_body.extend_from_slice(add);
+                }
+                new_body.push(i);
+            }
+            self.blocks[blk_idx].body = new_body;
         }
         any_changed
     }
@@ -7197,14 +8080,48 @@ impl Module {
             return false;
         }
 
-        // Pre-index proven read-only (non-UAV) annotated handles so uniform
-        // SRV/CBV rawBufferLoads can propagate wave-uniformity soundly.
+        // Pre-index proven read-only (non-UAV) handles so uniform SRV/CBV
+        // rawBufferLoads can propagate wave-uniformity soundly:
+        // - `dx.op.createHandleFromBinding(217, ResBind{lower, upper, space, class}, idx, nonUniform)`:
+        //   explicitly decode binding class & range (`lower <= upper`, `class == 0` SRV or
+        //   `class == 2` CBV -> read-only; `class == 1` UAV -> writable, never read-only).
+        // - `dx.op.annotateHandle(216, handle, ResProps{props0, props1})`:
+        //   `(props0 & 0x1000) == 0` and the underlying handle is not a UAV binding.
         let n_insts = self.insts.len();
+        let mut uav_binding = vec![false; n_insts];
         let mut readonly_handle = vec![false; n_insts];
+        for (i, inst) in self.insts.iter().enumerate() {
+            if let Op::Call(f, args) = &inst.op
+                && Some(*f) == bind_fn
+                && args.len() == 4
+                && self.int_k(args[0]) == Some((32, 217))
+                && let V::Const(ci) = args[1]
+                && let Const::Aggregate(elems) = &self.consts[ci as usize].1
+                && elems.len() == 4
+                && let (
+                    Some((32, lower)),
+                    Some((32, upper)),
+                    Some((32, _space)),
+                    Some((8, class)),
+                ) = (
+                    self.int_k(V::Const(elems[0])),
+                    self.int_k(V::Const(elems[1])),
+                    self.int_k(V::Const(elems[2])),
+                    self.int_k(V::Const(elems[3])),
+                )
+            {
+                if class == 1 {
+                    uav_binding[i] = true;
+                } else if lower <= upper && (class == 0 || class == 2) {
+                    readonly_handle[i] = true;
+                }
+            }
+        }
         for (i, inst) in self.insts.iter().enumerate() {
             if let Op::Call(f, args) = &inst.op
                 && self.funcs[*f as usize].name == "dx.op.annotateHandle"
                 && args.len() == 3
+                && !matches!(args[1], V::Inst(inner) if uav_binding[inner as usize])
                 && let V::Const(ci) = args[2]
                 && let Const::Aggregate(elems) = &self.consts[ci as usize].1
                 && let Some(&p0_ci) = elems.first()
@@ -7297,14 +8214,20 @@ impl Module {
                         }
                         Op::Call(f, args) => {
                             let name = self.funcs[*f as usize].name.as_str();
-                            if name == "dx.op.groupId.i32"
-                                || name.starts_with("dx.op.waveReadLaneFirst.")
+                            if name == "dx.op.groupId.i32" {
+                                true
+                            } else if name.starts_with("dx.op.waveReadLaneFirst.")
                                 || name.starts_with("dx.op.waveActive")
                                 || name == "dx.op.waveAllBitCount"
                             {
-                                true
+                                // Only provably wave-uniform across its dominated uses when
+                                // executed under uniform control flow; inside divergent branches
+                                // or loops, active-lane epochs can diverge or reconverge at
+                                // downstream merges, so keep `nonUniform=true` conservatively.
+                                uniform_cf[b]
                             } else if name.starts_with("dx.op.waveReadLaneAt.") {
-                                args.get(2).is_some_and(|&lane| is_unif(&uniform_inst, lane))
+                                uniform_cf[b]
+                                    && args.get(2).is_some_and(|&lane| is_unif(&uniform_inst, lane))
                             } else if name.starts_with("dx.op.cbufferLoadLegacy.")
                                 || name == "dx.op.getDimensions"
                                 || name == "dx.op.createHandleFromBinding"
@@ -8207,6 +9130,7 @@ impl Module {
                     map_operands(&mut f_op, |v| resolve(&false_repl, v));
                     let f_clone_id = self.insts.len() as u32;
                     self.insts.push(super::Inst { ty, op: f_op, flags });
+                    self.clone_census_provenance(id, f_clone_id);
                     false_repl.resize(self.insts.len(), None);
                     false_repl[id as usize] = Some(V::Inst(f_clone_id));
                     out_repl.resize(self.insts.len(), None);
@@ -8233,6 +9157,7 @@ impl Module {
                     // we will remap its operands with `out_repl` after phis are created.
                     let clone_id = self.insts.len() as u32;
                     self.insts.push(super::Inst { ty, op: orig_op, flags });
+                    self.clone_census_provenance(id, clone_id);
                     out_repl.resize(self.insts.len(), None);
                     false_repl.resize(self.insts.len(), None);
                     then_repl.resize(self.insts.len(), None);

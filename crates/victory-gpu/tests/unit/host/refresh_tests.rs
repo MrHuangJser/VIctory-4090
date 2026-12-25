@@ -2107,3 +2107,120 @@ fn gpu_resident_publication_is_independent_of_readback_and_batch_reuse() {
         batch = Batch::reused();
     }
 }
+
+/// Codex Order 7 (`C1` Phase 1) differential test: runs the exact same sequence
+/// of overlapping writes, unrelated shadows, 64 KiB physical aliases, `Step::Fill`,
+/// `Step::Placed`, `Step::GpuWrite`, `Step::GpuWriteResident`, `Step::Run`, and
+/// post-write `Batch::add` widening across a write gap under `local = false`
+/// (full flush) vs `local = true` (`VICTORY_LOCAL_REFRESH=1`) and asserts 100%
+/// bit-for-bit identical shadow backing buffers and batch metadata.
+#[test]
+fn w2_local_refresh_differential_matches_full_refresh_across_aliases_and_write_gaps() {
+    let _one = one_submission();
+    const BUF_LEN: usize = 4 * PAGE;
+
+    let run_scenario = |local: bool| -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<(usize, usize)>, bool) {
+        let base = title(BUF_LEN, false);
+        let mut backing_hit = vec![0x11u8; 4096];
+        let mut backing_unrel = vec![0x22u8; 4096];
+        let mut backing_alias = vec![0x33u8; 4096];
+        let mut backing_wide = vec![0x44u8; 3 * 4096];
+        let mut fill_dst = vec![0x00u8; 256];
+
+        // Seed distinct initial title bytes in each region.
+        // SAFETY: `base` is a committed `BUF_LEN`-byte RW allocation owned by this test.
+        unsafe {
+            std::slice::from_raw_parts_mut(base as *mut u8, 4096).fill(0xA1);
+            std::slice::from_raw_parts_mut((base + PAGE) as *mut u8, 4096).fill(0xB2);
+            std::slice::from_raw_parts_mut((base + 2 * PAGE) as *mut u8, 4096).fill(0xC3);
+            std::slice::from_raw_parts_mut((base + 3 * PAGE) as *mut u8, 4096).fill(0xD4);
+            std::slice::from_raw_parts_mut((base + 3 * PAGE + 4096) as *mut u8, 4096).fill(0xD5);
+            std::slice::from_raw_parts_mut((base + 3 * PAGE + 8192) as *mut u8, 4096).fill(0xD6);
+        }
+
+        let sh_hit = Shadow::unbacked(base as u64, backing_hit.as_mut_ptr(), 4096, true);
+        let sh_unrel = Shadow::unbacked((base + PAGE) as u64, backing_unrel.as_mut_ptr(), 4096, true);
+        let sh_alias = Shadow::unbacked((base + 2 * PAGE) as u64, backing_alias.as_mut_ptr(), 4096, true);
+        let sh_wide = Shadow::unbacked((base + 3 * PAGE) as u64, backing_wide.as_mut_ptr(), (3 * 4096) as u64, true);
+
+        let mut batch = Batch::default();
+        // Seed `ahead` and `textures` entries covering hit, unrelated, and alias ranges.
+        let hit_key = Arc::as_ptr(&sh_hit) as usize;
+        let unrel_key = Arc::as_ptr(&sh_unrel) as usize;
+        let alias_key = Arc::as_ptr(&sh_alias) as usize;
+        batch.ahead.insert(hit_key, (base, base + 16));
+        batch.ahead.insert(unrel_key, (base + PAGE, base + PAGE + 16));
+        batch.ahead.insert(alias_key, (base + 2 * PAGE, base + 2 * PAGE + 16));
+        batch.last_ahead = (hit_key, base, base + 16);
+        batch.textures.insert(0x101, (base, base + 4096));
+        batch.textures.insert(0x102, (base + PAGE, base + PAGE + 4096));
+        batch.textures.insert(0x103, (base + 2 * PAGE, base + 2 * PAGE + 4096));
+
+        // Queue pending refreshes + a pending `Step::Fill` reading from `base`.
+        batch.add(&sh_wide, base + 3 * PAGE, 4096);
+        batch.fills.push((fill_dst.as_mut_ptr() as usize, base, 256));
+        batch.add(&sh_hit, base, 4096);
+        batch.add(&sh_unrel, base + PAGE, 4096);
+        batch.add(&sh_alias, base + 2 * PAGE, 4096);
+
+        // 1. Overlapping write on `base` with 64 KiB physical alias at `base + 2*PAGE`.
+        //    In local mode, `sh_hit` and `sh_alias` MUST flush before overwrite,
+        //    `sh_unrel` MUST stay pending with valid `batch.index`, `fills` MUST flush.
+        batch.title_written_range_with_mode(base, 4096, local, &[(base + 2 * PAGE, base + 3 * PAGE)]);
+        if local {
+            assert!(!batch.index.contains_key(&hit_key), "hit shadow must be flushed locally");
+            assert!(!batch.index.contains_key(&alias_key), "aliased shadow must be flushed locally");
+            let unrel_idx = *batch.index.get(&unrel_key).expect("unrelated shadow must remain pending");
+            assert!(Arc::ptr_eq(&batch.refreshes[unrel_idx].0, &sh_unrel), "swap_remove must preserve batch.index");
+            assert!(!batch.ahead.contains_key(&hit_key));
+            assert!(!batch.ahead.contains_key(&alias_key));
+            assert!(batch.ahead.contains_key(&unrel_key));
+            assert!(!batch.textures.contains_key(&0x101));
+            assert!(!batch.textures.contains_key(&0x103));
+            assert!(batch.textures.contains_key(&0x102));
+        }
+        // Overwrite `base` and its alias `base + 2*PAGE` after the pre-write refresh.
+        // SAFETY: committed RW test memory.
+        unsafe {
+            std::slice::from_raw_parts_mut(base as *mut u8, 4096).fill(0xEE);
+            std::slice::from_raw_parts_mut((base + 2 * PAGE) as *mut u8, 4096).fill(0xEF);
+        }
+
+        // 2. Codex §C3 write-gap widening test (`Step::Placed`-style write into middle 4K of `sh_wide`):
+        //    `sh_wide` has pending `[0..4K)`; write touches `[4K..8K)` with `0xDD`;
+        //    subsequent `add(&sh_wide, 8K..12K)` MUST NOT widen across `[4K..8K)` and copy `0xDD`!
+        batch.title_written_range_with_mode(base + 3 * PAGE + 4096, 4096, local, &[]);
+        // SAFETY: committed RW test memory.
+        unsafe {
+            std::slice::from_raw_parts_mut((base + 3 * PAGE + 4096) as *mut u8, 4096).fill(0xDD);
+        }
+        batch.add(&sh_wide, base + 3 * PAGE + 8192, 4096);
+
+        // 3. `Step::GpuWrite` + `Step::GpuWriteResident` + `Step::Run` (`title_written()`).
+        batch.flush_one(&sh_unrel);
+        assert!(batch.note_gpu_write(&sh_unrel, base + PAGE, 4096));
+        batch.note_gpu_write_resident(&sh_unrel, base + PAGE, 4096);
+        batch.title_written();
+        let all_cleared = batch.refreshes.is_empty() && batch.ahead.is_empty() && batch.textures.is_empty();
+        let res_spans: Vec<(usize, usize)> = batch
+            .take_resident_writes()
+            .into_iter()
+            .map(|(_, lo, hi)| (lo - base, hi - base))
+            .collect();
+        batch.give_back();
+
+        (backing_hit, backing_unrel, backing_alias, backing_wide, fill_dst, res_spans, all_cleared)
+    };
+
+    let full = run_scenario(false);
+    let local = run_scenario(true);
+    assert_eq!(local.0, full.0, "hit shadow backing must match full refresh bit-for-bit");
+    assert_eq!(local.1, full.1, "unrelated shadow backing must match full refresh bit-for-bit");
+    assert_eq!(local.2, full.2, "64 KiB aliased shadow backing must match full refresh bit-for-bit");
+    assert_eq!(local.3, full.3, "write-gap shadow backing must match full refresh bit-for-bit (no gap widening!)");
+    assert!(local.3[4096..8192].iter().all(|&b| b == 0x44), "gap bytes must never be overwritten by widened add");
+    assert_eq!(local.4, full.4, "Step::Fill destination must match full refresh bit-for-bit");
+    assert!(local.4.iter().all(|&b| b == 0xA1), "Step::Fill must capture pre-write bytes");
+    assert_eq!(local.5, full.5, "Step::GpuWriteResident spans must match");
+    assert!(local.6 && full.6, "Step::Run title_written() must clear all remaining state");
+}

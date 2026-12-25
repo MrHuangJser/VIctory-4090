@@ -210,3 +210,99 @@ fn copy_bake_batch_uploads_placed_texture_on_copy_queue_without_direct_drain() {
     assert_eq!(copy.state.load(Ordering::Acquire), 0, "CopyQueue copy must leave destination in COMMON");
     assert_eq!(copy.ahead.load(Ordering::Acquire), LISTED, "listed() must transition NONE -> LISTED");
 }
+
+#[test]
+fn w1_copy_failure_rolls_back_or_quarantines_without_flipping_descriptors() {
+    use std::sync::atomic::AtomicBool;
+    use windows::Win32::Foundation::E_FAIL;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let Some(host) = crate::host::host() else { return };
+    let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+    let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+    // SAFETY: private allocation owned by this test.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+    assert!(!at.is_null(), "VirtualAlloc failed");
+    // SAFETY: valid writable allocation verified non-null above.
+    unsafe { std::ptr::write_bytes(at, 0x33, whole) };
+    let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+    crate::resource::want_level(texture, 0);
+    let copy = crate::resource::host_copy(texture).unwrap();
+    if !crate::pool::fresh(&copy.texture) {
+        return;
+    }
+
+    // 1. Pre-submit failure: must NOT run `job.then` flip callback (neither pending
+    //    nor late-registered!), must NOT mark `uploaded`, must reset `ahead` to `NONE`
+    //    for clean retry, and must NOT quarantine the job.
+    let Some(Taken::New(job1)) = claim(texture, 0, u64::MAX) else { panic!("claim1") };
+    let flipped1 = Arc::new(AtomicBool::new(false));
+    let f1 = flipped1.clone();
+    job1.then(move || f1.store(true, Ordering::Release));
+    let q_before = QUARANTINED_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).len();
+    settle_copy_outcome(
+        0,
+        vec![job1.clone()],
+        CopyOutcome::PreSubmitFailed { err: windows::core::Error::from(E_FAIL), close_failed: false },
+    );
+    assert!(!flipped1.load(Ordering::Acquire), "pre-submit failure must never flip descriptors");
+    // Late callback registered AFTER failure must ALSO be dropped without running (`P0-5`).
+    let late_ran = Arc::new(AtomicBool::new(false));
+    let lr = late_ran.clone();
+    job1.then(move || lr.store(true, Ordering::Release));
+    assert!(!late_ran.load(Ordering::Acquire), "late callback on failed job must never run");
+    assert!(!job1.staging.uploaded.load(Ordering::Acquire), "pre-submit failure must not mark uploaded");
+    assert_eq!(copy.ahead.load(Ordering::Acquire), NONE, "pre-submit failure must roll back ahead -> NONE");
+    assert_eq!(
+        QUARANTINED_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        q_before,
+        "pre-submit failure must not quarantine"
+    );
+
+    // 2. Post-submit uncertain failure: must NOT flip descriptors (pending or late),
+    //    must transition `ahead` to terminal `FAILED` (never back to `NONE`!),
+    //    and must quarantine the `Arc<Job>` alive.
+    let Some(Taken::New(job2)) = claim(texture, 0, u64::MAX) else { panic!("claim2 after rollback") };
+    let flipped2 = Arc::new(AtomicBool::new(false));
+    let f2 = flipped2.clone();
+    job2.then(move || f2.store(true, Ordering::Release));
+    settle_copy_outcome(0, vec![job2.clone()], CopyOutcome::PostSubmitUncertain(windows::core::Error::from(E_FAIL)));
+    assert!(!flipped2.load(Ordering::Acquire), "post-submit uncertain failure must never flip descriptors");
+    let late_ran2 = Arc::new(AtomicBool::new(false));
+    let lr2 = late_ran2.clone();
+    job2.then(move || lr2.store(true, Ordering::Release));
+    assert!(!late_ran2.load(Ordering::Acquire), "late callback on post-submit uncertain job must never run");
+    assert!(!job2.staging.uploaded.load(Ordering::Acquire), "post-submit uncertain failure must not mark uploaded");
+    assert_eq!(copy.ahead.load(Ordering::Acquire), FAILED, "post-submit uncertain failure must leave ahead in FAILED");
+    assert!(claim(texture, 0, u64::MAX).is_none(), "FAILED copy must not be re-claimed concurrently");
+    assert!(
+        !listed(&copy),
+        "listed() must return false on FAILED/quarantined copy so texture.rs never overwrites it"
+    );
+    assert_eq!(
+        QUARANTINED_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        q_before + 1,
+        "post-submit uncertain failure must quarantine in-flight job alive"
+    );
+
+    // 3. `Worker::replace_recording` (`P0-6`): post-submit recovery swaps out the
+    //    allocator & command list so the old allocator is never reused!
+    if let Some(queue) = workers()
+        && let Ok(mut worker) = Worker::new(99, &host.device, queue.clone())
+    {
+        let old_alloc_ptr = worker.allocator.as_raw() as usize;
+        let old_list_ptr = worker.list.as_raw() as usize;
+        let (quarantined_alloc, quarantined_list, _quarantined_fence) =
+            worker.replace_recording().expect("replace_recording must build fresh objects");
+        assert_eq!(quarantined_alloc.as_raw() as usize, old_alloc_ptr);
+        assert_eq!(quarantined_list.as_raw() as usize, old_list_ptr);
+        assert_ne!(worker.allocator.as_raw() as usize, old_alloc_ptr, "new allocator must replace quarantined one");
+        assert_ne!(worker.list.as_raw() as usize, old_list_ptr, "new list must replace quarantined one");
+    }
+
+    // 4. `WORKERS_CLOSED` (`P1-B11`): when all copy workers retire, `claim()`
+    //    returns `None` immediately so uploads fall back to synchronous lists
+    //    instead of stranding `PENDING` jobs in `QUEUE`.
+    let prev_closed = WORKERS_CLOSED.swap(true, Ordering::AcqRel);
+    assert!(workers().is_none(), "workers() must refuse new claims once closed");
+    WORKERS_CLOSED.store(prev_closed, Ordering::Release);
+}

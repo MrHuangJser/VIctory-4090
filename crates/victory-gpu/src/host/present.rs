@@ -386,7 +386,9 @@ impl Meter {
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
-        let (gpu_gap_ms, gpu_gap_behind_ms) = card_clock_line(frames, ms);
+        let cc = card_clock_line(frames, ms);
+        let gpu_gap_ms = cc.gpu_gap_ms;
+        let gpu_gap_behind_ms = cc.gpu_gap_behind_ms;
         let card_gpu_ms = crate::cardmeter::line(frames);
         crate::shadow::back_line(frames);
         let (cpu_submit_ms, refreshes_ms, card_copies_ms) = submit_split_line(frames);
@@ -396,7 +398,7 @@ impl Meter {
                 .map_or(0, |[_, used, ..]| used >> 20);
             let (_, commit_bytes) = hud::process_memory();
             csv.update_telemetry(
-                card_gpu_ms.unwrap_or(gpu),
+                card_gpu_ms.unwrap_or(f64::NAN),
                 cpu_submit_ms,
                 vram_used_mb,
                 commit_bytes >> 20,
@@ -404,18 +406,18 @@ impl Meter {
         }
         let xfer_up_ms = refreshes_ms + card_copies_ms;
         if let Some((n, p50, p95, p99, max)) = ft {
-            let eff_gpu_ms = card_gpu_ms.unwrap_or(gpu);
-            let gpu_util_pct = if p50 > 0.0 {
-                ((eff_gpu_ms / f64::from(p50)) * 100.0).min(100.0)
-            } else {
-                0.0
+            let gpu_busy_str = card_gpu_ms.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.1}"));
+            let gpu_util_str = match card_gpu_ms {
+                Some(eff_gpu_ms) if p50 > 0.0 => {
+                    format!("{:.0}", ((eff_gpu_ms / f64::from(p50)) * 100.0).min(100.0))
+                }
+                _ => "n/a".to_owned(),
             };
-            let bottleneck = if cpu_submit_ms >= eff_gpu_ms * 1.15 {
-                "cpu_submit"
-            } else if eff_gpu_ms >= cpu_submit_ms * 1.15 {
-                "gpu"
-            } else {
-                "balanced"
+            let bottleneck = match card_gpu_ms {
+                Some(eff_gpu_ms) if cpu_submit_ms >= eff_gpu_ms * 1.15 => "cpu_submit",
+                Some(eff_gpu_ms) if eff_gpu_ms >= cpu_submit_ms * 1.15 => "gpu",
+                Some(_) => "balanced",
+                None => "unknown",
             };
             tracing::info!(
                 target: "victory_gpu::perf",
@@ -430,11 +432,14 @@ impl Meter {
                 card_copies_ms = format_args!("{card_copies_ms:.1}"),
                 xfer_up_ms = format_args!("{xfer_up_ms:.1}"),
                 cpu_back_ms = format_args!("{back_ms:.1}"),
-                gpu_busy_ms = format_args!("{eff_gpu_ms:.1}"),
+                gpu_busy_ms = %gpu_busy_str,
                 gpu_gap_ms = format_args!("{gpu_gap_ms:.1}"),
                 gpu_gap_behind_ms = format_args!("{gpu_gap_behind_ms:.1}"),
+                dxgi_present_ms = format_args!("{:.2}", cc.dxgi_present_ms),
+                gpu_gap_fg_present_overlap_ms = format_args!("{:.2}", cc.gpu_gap_fg_present_overlap_ms),
+                gpu_gap_behind_fg_overlap_ms = format_args!("{:.2}", cc.gpu_gap_behind_fg_overlap_ms),
                 gpu_wait_ms = format_args!("{gpu:.1}"),
-                gpu_util_pct = format_args!("{gpu_util_pct:.0}"),
+                gpu_util_pct = %gpu_util_str,
                 bottleneck,
                 "perf summary"
             );
@@ -591,6 +596,10 @@ impl Meter {
                      first-upload room decisions: {allow} allowed, {explicit} refused by an explicit byte limit, {no_memory} without memory info, \
                      {allowance_off} with the allowance off, {filled} at the texture-copy ceiling, {whole} at the whole-card budget"
                 );
+                tracing::info!("{}", crate::draw::first_upload_refusal_line());
+                if let Some(census) = crate::resource::creation_flag_census_line() {
+                    tracing::info!("{census}");
+                }
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
                 let rest = all.saturating_sub(looks + mapped + same + staged + made + views);
@@ -918,6 +927,73 @@ impl Meter {
     }
 }
 
+/// Immutable per-present policy captured BEFORE publishing onto `victory-send`
+/// (`P0-A1`/`P0-A6`): once published asynchronously, `victory-send` MUST NOT
+/// re-poll `screenshot::take()`, resize/create swap chains, or fall back to
+/// synchronous `execute()` / `execute_own()` / `settle_now()`.
+pub(crate) struct PresentOptions {
+    pub(crate) async_published: bool,
+    pub(crate) fg_inputs: crate::streamline::PresentInputMode,
+}
+
+impl PresentOptions {
+    pub(crate) fn synchronous() -> Self {
+        Self {
+            async_published: false,
+            fg_inputs: crate::streamline::PresentInputMode::SynchronousLookup,
+        }
+    }
+}
+
+/// Production routing decision for present-frame readbacks (`P0-A1`/`P1-10`).
+/// Separates screenshot polling, diagnostics capture ownership (`record_capture`),
+/// synchronous drain (`read_now`), and `p.ahead` ring selection (`use_ahead_slot`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PresentReadbackPlan {
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(super) record_capture: bool,
+    pub(super) read_now: bool,
+    pub(super) use_ahead_slot: bool,
+}
+
+/// Production policy (`P0-A1`): once an async Present is published onto
+/// `victory-send`, late screenshots arriving on another thread are NOT polled
+/// here (they stay pending for the next synchronous Present).
+#[inline]
+pub(super) fn should_poll_late_screenshot(async_published: bool) -> bool {
+    !async_published
+}
+
+/// Production readback planner called directly by [`Host::present_placed_with`]
+/// (`P0-A1`/`P1-10`):
+/// - `record_capture` is true ONLY for diagnostics capture requests
+///   (`capture_wanted || capture_listed`), never merely because a screenshot ran;
+/// - `capture_wanted && capture_ahead` keeps `read_now = false` and runs on
+///   `p.ahead` so `capture::save_after(..., sub.flight_number)` stays live;
+/// - `async_published` NEVER sets `read_now = true` and ALWAYS requires an
+///   `ahead` slot.
+pub(super) fn plan_present_readback(
+    async_published: bool,
+    late_free_present: bool,
+    capture_wanted: bool,
+    capture_ahead: bool,
+    capture_listed: bool,
+    present_seen_wanted: bool,
+    shot_taken: bool,
+) -> PresentReadbackPlan {
+    let effective_shot = should_poll_late_screenshot(async_published) && shot_taken;
+    let capture_read_now = !async_published && ((capture_wanted && !capture_ahead) || capture_listed);
+    let capture_async_ahead = capture_wanted && capture_ahead;
+    let record_capture = capture_read_now || capture_async_ahead;
+    let read_now = !async_published && (capture_read_now || present_seen_wanted || effective_shot);
+    let use_ahead_slot = async_published || (late_free_present && !read_now);
+    PresentReadbackPlan {
+        record_capture,
+        read_now,
+        use_ahead_slot,
+    }
+}
+
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
@@ -956,6 +1032,30 @@ impl Host {
         frame: u64,
         video: bool,
     ) -> Option<bool> {
+        self.present_placed_with(
+            texture,
+            state,
+            overlay,
+            placement,
+            frame,
+            video,
+            PresentOptions::synchronous(),
+        )
+    }
+
+    /// [`Host::present_placed`] with explicit [`PresentOptions`] (async
+    /// published ticket vs synchronous path + pre-captured FG inputs).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_placed_with(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        placement: [crate::compose::Placement; 2],
+        frame: u64,
+        video: bool,
+        opts: PresentOptions,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let base_view = crate::compose::view(&desc);
@@ -987,12 +1087,22 @@ impl Host {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
         };
+        // `P0-A2`: any non-async path (direct present, resize, format change,
+        // screenshot, fallback) MUST drain `victory-send` BEFORE acquiring
+        // `self.presenter` to prevent ABBA deadlock with `victory-send`.
+        if !opts.async_published {
+            wait_published_sent();
+        }
         crate::hang_watch::ensure_started();
         crate::hang_watch::set_present(crate::hang_watch::PresentStage::WaitPresentLock);
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() {
+            if opts.async_published {
+                tracing::warn!(frame, "async present skipped: swap chain not yet initialized");
+                return None;
+            }
             *presenter = match retry.attempt(Instant::now(), || self.presenter(width, height, format))? {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -1004,6 +1114,17 @@ impl Host {
         let state_u32 = state;
         let p = presenter.as_mut()?;
         if planes.is_some() && p.composer.as_ref().is_none_or(|c| c.format() != format) {
+            if opts.async_published {
+                tracing::warn!(frame, "async present skipped: composer not ready for format");
+                return None;
+            }
+            // `P0-3 (A2)`: before dropping/replacing an existing composer on a
+            // format change, settle the direct queue so no in-flight `ahead`
+            // present list still references the old PSO / root signature / heap.
+            if p.composer.is_some() {
+                settle_now(WHY_SYNC);
+                p.composer = None;
+            }
             match crate::compose::Composer::new(self, format).map_err(|e| e.to_string()) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
@@ -1015,6 +1136,10 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            if opts.async_published {
+                tracing::warn!(frame, width, height, "async present skipped: swap chain dimensions/format changed");
+                return None;
+            }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::streamline::resizing();
@@ -1059,6 +1184,10 @@ impl Host {
             }
         }
         if single.is_some() && p.single.is_none() {
+            if opts.async_published {
+                tracing::warn!(frame, "async present skipped: single-plane composer not ready");
+                return None;
+            }
             match crate::compose::Composer::single(self, format) {
                 Ok(c) => p.single = Some(c),
                 // The plane cannot be copied into this swap chain.
@@ -1071,7 +1200,9 @@ impl Host {
         READY_PRESENT[0].store(p.width, Ordering::Release);
         READY_PRESENT[1].store(p.height, Ordering::Release);
         READY_PRESENT[2].store(p.format.0 as u32, Ordering::Release);
-        let composer_bits = u32::from(p.composer.is_some()) | (u32::from(p.single.is_some()) << 1);
+        let composer_bits = u32::from(p.composer.is_some())
+            | (u32::from(p.single.is_some()) << 1)
+            | (u32::from(p.ahead.len() >= 3) << 2);
         READY_PRESENT[3].store(composer_bits, Ordering::Release);
         super::live_config::poll();
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
@@ -1084,17 +1215,37 @@ impl Host {
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
+            // `P0-A1`/`P1-10`: an already-published async Present NEVER re-polls
+            // `screenshot::take()` (leaving any late screenshot pending for
+            // the next synchronous Present), NEVER falls back to `&p.copy` +
+            // synchronous `self.execute()`, and separates `capture` ownership
+            // from immediate `read_now`.
             #[cfg(feature = "diagnostics")]
-            let read_now = (crate::capture::wanted(frame) && !crate::capture::ahead()) || crate::capture::listed(frame);
+            let (capture_wanted, capture_ahead, capture_listed) = (
+                crate::capture::wanted(frame),
+                crate::capture::ahead(),
+                crate::capture::listed(frame),
+            );
             #[cfg(not(feature = "diagnostics"))]
-            let read_now = false;
+            let (capture_wanted, capture_ahead, capture_listed) = (false, false, false);
             #[cfg(test)]
-            let read_now = read_now || present_seen::wanted();
-            // A screenshot the title asked for (`crate::screenshot`) is read
-            // back at once too.
-            let shot = crate::screenshot::take();
-            let read_now = read_now || shot.is_some();
-            let slot = if late_free_present() && !read_now {
+            let present_seen_wanted = present_seen::wanted();
+            #[cfg(not(test))]
+            let present_seen_wanted = false;
+            let shot = should_poll_late_screenshot(opts.async_published)
+                .then(crate::screenshot::take)
+                .flatten();
+            let readback_plan = plan_present_readback(
+                opts.async_published,
+                late_free_present(),
+                capture_wanted,
+                capture_ahead,
+                capture_listed,
+                present_seen_wanted,
+                shot.is_some(),
+            );
+            debug_assert!(!opts.async_published || !readback_plan.read_now);
+            let slot = if readback_plan.use_ahead_slot {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -1105,6 +1256,10 @@ impl Host {
             } else {
                 None
             };
+            if opts.async_published && slot.is_none() {
+                tracing::warn!(frame, "async present cancelled safely: no ahead command list available");
+                return None;
+            }
             let copy = match slot {
                 Some(i) => &p.ahead[i].0,
                 None => &p.copy,
@@ -1116,6 +1271,7 @@ impl Host {
                 format!("present_copy frame={frame} planes={}", planes.is_some())
             });
             let list = &copy.list;
+            let cm_compose = crate::cardmeter::NamedSpanGuard::begin(list, "present_copy_compose");
             let composed = if let Some((base_fmt, over)) = planes {
                 if let Some((over, ..)) = over {
                     copy.keep(over);
@@ -1142,10 +1298,16 @@ impl Host {
                         &back,
                         (width, height),
                     ) {
+                        cm_compose.finish();
                         #[cfg(feature = "diagnostics")]
                         copy.wbi_end(wbi_tok);
                         copy.close();
+                        crate::cardmeter::cancel_list(&copy.list);
                         drop(back);
+                        if opts.async_published {
+                            tracing::warn!(%err, frame, "async present cancelled safely: could not record display composite");
+                            return None;
+                        }
                         // The mutex goes back first: the fallback present locks it again.
                         drop(presentation);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
@@ -1199,9 +1361,11 @@ impl Host {
                     &back,
                     (width, height),
                 ) {
+                    cm_compose.finish();
                     #[cfg(feature = "diagnostics")]
                     copy.wbi_end(wbi_tok);
                     copy.close();
+                    crate::cardmeter::cancel_list(&copy.list);
                     tracing::warn!(%err, format = desc.Format.0, "could not record the single-plane draw; frame not shown");
                     return None;
                 }
@@ -1228,10 +1392,14 @@ impl Host {
                 crate::barstat::rb(list, &pre);
                 list.CopyResource(&back, texture);
             }
-            // (`read_now`: asked once per frame; a `now` file landing between two asks
-            // must not send a read-back of a list that was sent ahead.)
+            cm_compose.finish();
+            // (`readback_plan.record_capture`: decided once per frame, cleanly
+            // separated from screenshot `read_now` so `capture::ahead()` uses
+            // `p.ahead` + `capture::save_after` while synchronous capture uses
+            // `&p.copy` + `capture::save_read_back`.)
             #[cfg(feature = "diagnostics")]
-            let capture = read_now
+            let capture = readback_plan
+                .record_capture
                 .then(|| {
                     if composed {
                         crate::barstat::rb(list, &[transition(
@@ -1305,7 +1473,10 @@ impl Host {
             #[cfg(test)]
             present_seen::read(&self.device, list, &back);
             crate::hang_watch::set_present(crate::hang_watch::PresentStage::OverlayDraw);
-            p.hud.draw(self, copy, &back, (width, height), format);
+            {
+                let _cm_hud = crate::cardmeter::NamedSpanGuard::begin(list, "hud_draw");
+                p.hud.draw(self, copy, &back, (width, height), format);
+            }
             let gpu_rec = p.recorder.record_frame(&self.device, list, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
@@ -1346,29 +1517,33 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             copy.wbi_end(wbi_tok);
             copy.close();
-            let flown = match slot {
+            let sub = match slot {
                 Some(i) => {
-                    let flown = self.execute_own_direct(copy);
-                    p.ahead[i].1 = flown;
-                    flown
+                    let Some(sub) = self.execute_own_direct(copy, opts.async_published) else {
+                        // `P1-9 (A1)`: async present copy was cancelled (e.g.
+                        // command list cast failed); do not update `p.ahead`,
+                        // record/readback, or call `swap_chain.Present()`.
+                        return None;
+                    };
+                    p.ahead[i].1 = sub.flight_number;
+                    sub
                 }
                 None => {
+                    debug_assert!(!opts.async_published);
                     self.execute(&[copy]);
-                    0
+                    PresentSubmission::default()
                 }
             };
             if let Some(pending) = gpu_rec {
-                p.recorder.submitted(pending, flown);
+                p.recorder.submitted(pending, sub.direct_fence);
             }
             if sampled_copied {
-                crate::sampled::sent(flown, frame);
+                crate::sampled::sent(sub.direct_fence, frame);
             }
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
-                crate::popwatch::sent(taken, flown, frame);
+                crate::popwatch::sent(taken, sub.flight_number, frame);
             }
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = flown;
             // The list was run and waited for (`read_now`): the rows are there.
             if let Some((path, buffer, footprint)) = shot {
                 crate::screenshot::save(path, &buffer, &footprint);
@@ -1376,7 +1551,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
                 if slot.is_some() {
-                    crate::capture::save_after(frame, buffer, footprint, flown);
+                    crate::capture::save_after(frame, buffer, footprint, sub.flight_number);
                 } else {
                     crate::capture::save_read_back(frame, &buffer, &footprint);
                 }
@@ -1387,7 +1562,7 @@ impl Host {
             // Frame generation: the frame's markers, constants and tags.
             let _marker_present = markers::scoped_queue(&self.queue, "Present");
             crate::hang_watch::set_present(crate::hang_watch::PresentStage::StreamlinePre);
-            let presenting = crate::streamline::present_begins(
+            let presenting = crate::streamline::present_begins_with(
                 frame,
                 crate::streamline::Planes {
                     base: (texture, state_u32),
@@ -1395,32 +1570,47 @@ impl Host {
                     size: [width, height],
                 },
                 video,
+                opts.fg_inputs,
             );
             crate::hang_watch::set_present(crate::hang_watch::PresentStage::StreamlinePresent);
             let called = crate::streamline::present_called(&presenting);
             #[cfg(feature = "diagnostics")]
             wbi::check_sync_point(&self.device, &self.queue, "before_present", None);
-            let t_dxgi = crate::watch::prof_refresh().then(Instant::now);
             crate::hang_watch::set_present(crate::hang_watch::PresentStage::SwapchainPresent);
+            let p1_start = self.begin_present_window();
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
-            if let Some(t) = t_dxgi {
-                LAST_DXGI_PRESENT_US.store(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let p1_win = self.end_present_window(p1_start);
+            if crate::watch::prof_refresh() {
+                LAST_DXGI_PRESENT_US.store(p1_win.dxgi_present_us, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
             wbi::check_sync_point(&self.device, &self.queue, "after_present", None);
             let mut retry = None;
-            if shown.is_err() && p.presents_tearing {
+            let mut present_succeeded = shown.is_ok();
+            let final_win = if shown.is_err() && p.presents_tearing {
+                // Failed tearing present: commit its DXGI wall time with 0 FG overlap,
+                // then measure the retry `Present()` strictly by itself (excluding the warning log).
+                self.commit_present_window(p1_win, false);
                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
                 // were not shown. The rest of the run presents at the next refresh.
                 tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
                 p.presents_tearing = false;
-                retry = Some(p.swap_chain.Present(0, DXGI_PRESENT(0)).0);
-            } else if shown.is_err() && !p.present_refused {
-                p.present_refused = true;
-                tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
-            }
+                let p2_start = self.begin_present_window();
+                let r = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                let p2_win = self.end_present_window(p2_start);
+                present_succeeded = r.is_ok();
+                retry = Some(r.0);
+                p2_win
+            } else {
+                if shown.is_err() && !p.present_refused {
+                    p.present_refused = true;
+                    tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+                }
+                p1_win
+            };
             crate::streamline::present_returned(called);
-            crate::streamline::present_ends(presenting);
+            let fg_status = crate::streamline::present_ends(presenting, sub.direct_fence);
+            self.commit_present_window(final_win, present_succeeded && fg_status.is_interpolating());
             crate::streamline::fsr::presented(&p.swap_chain, frame);
             crate::hang_watch::set_present(crate::hang_watch::PresentStage::Done);
             crate::hang_watch::note_present();
@@ -1430,6 +1620,10 @@ impl Host {
             showing.end();
             #[cfg(feature = "diagnostics")]
             let black = probe.is_some_and(|b| crate::capture::black(&b));
+            // `P1-A9`: explicitly release `self.presenter` BEFORE waking sampled
+            // slots (`sampled.rs:147-149` lock order contract) or predraining
+            // async heap textures!
+            drop(presentation);
             crate::sampled::wake_pending();
             crate::draw::predrain_async_heap_textures();
             crate::hang_watch::set_present(crate::hang_watch::PresentStage::Idle);
@@ -1444,6 +1638,7 @@ impl Host {
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
+        wait_published_sent();
         settle_now(WHY_SYNC);
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = Presentation::default();
     }
@@ -1569,6 +1764,15 @@ impl Host {
             no_alt_enter(&swap_chain, hwnd);
             let copy = self.new_list()?;
             copy.close();
+            // Pre-allocate 3 ahead present lists so steady-state async Present
+            // (`P0-A1`/`P1-9`) never needs to allocate D3D12 lists on `victory-send`
+            // and never silently ignores allocation failures while advertising readiness.
+            let mut ahead = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let list = self.new_list()?;
+                list.close();
+                ahead.push((list, 0));
+            }
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
@@ -1577,7 +1781,7 @@ impl Host {
                 height,
                 format,
                 copy,
-                ahead: Vec::new(),
+                ahead,
                 hwnd,
                 meter: Meter::new(),
                 composer: None,

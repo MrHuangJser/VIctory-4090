@@ -1230,10 +1230,27 @@ impl Work for Job {
                         let st = if ov_state == u32::MAX { ov.state.load(Relaxed) } else { ov_state };
                         (ov, st)
                     });
+                    // For async DLSS-G Present (`VICTORY_ASYNC_PRESENT_FG=1`), snapshot
+                    // ownership-bearing FG inputs (`Source::Host` + states + camera +
+                    // reserved hudless slot + `wanted` + `video`) strictly here on
+                    // `victory-submit` before publishing onto `victory-send` (`P0-A6`).
+                    let fg_inputs = if can_async && crate::streamline::dlss_fg_active() {
+                        crate::streamline::capture_present_inputs(
+                            &texture.texture,
+                            overlay.is_some(),
+                            shown.video,
+                        )
+                    } else {
+                        crate::streamline::PresentInputMode::SynchronousLookup
+                    };
+                    let opts = crate::host::PresentOptions {
+                        async_published: can_async,
+                        fg_inputs,
+                    };
                     let run_present = move || {
                         let t_s0 = trace_snap.map(|_| Instant::now());
                         let over = overlay.as_ref().map(|(ov, st)| (&ov.texture, *st));
-                        super::show_planes(&texture.texture, state, over, shown);
+                        super::show_planes_with(&texture.texture, state, over, shown, opts);
                         QUEUED.fetch_sub(1, Relaxed);
                         if let (
                             Some((t_lane, title_dt, lane_dt, lane_lat, busy, unfold, help, w_emp, w_rec, w_oth, subs, q_at)),
@@ -1273,6 +1290,9 @@ impl Work for Job {
                     if can_async {
                         crate::host::publish_present(run_present);
                     } else {
+                        // `P0-A2`: drain `victory-send` BEFORE synchronous Present
+                        // acquires `self.presenter` to prevent ABBA deadlock.
+                        crate::host::wait_published_sent();
                         run_present();
                     }
                 } else {
@@ -1380,6 +1400,9 @@ pub(super) fn on() -> bool {
 pub(super) fn leave() {
     LANE.wait_presents(0);
     LANE.drain();
+    // `P0-A2`: also wait for `victory-send` to finish every published Present
+    // before the title's thread resumes synchronous presenting.
+    crate::host::wait_published_sent();
 }
 
 /// Starts the thread, once: whether there is one.

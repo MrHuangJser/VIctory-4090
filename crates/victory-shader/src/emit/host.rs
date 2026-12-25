@@ -1,7 +1,12 @@
 //! Host D3D12 checks for emitted shaders: pipeline creation and, for
 //! tests, drawing a full-screen triangle and reading the target back.
 
+#[cfg(test)]
+use std::collections::HashMap;
 use std::ffi::CString;
+use std::sync::Once;
+#[cfg(test)]
+use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -15,7 +20,44 @@ use crate::dxbc::{Container, FourCC};
 
 pub struct Host {
     pub device: ID3D12Device,
+    #[cfg(test)]
+    runner: Arc<Mutex<Option<Runner>>>,
 }
+
+#[cfg(test)]
+type DeviceKey = (bool, bool, Option<String>);
+
+#[cfg(test)]
+struct Runner {
+    queue: ID3D12CommandQueue,
+    alloc: ID3D12CommandAllocator,
+    fence: ID3D12Fence,
+    fence_value: u64,
+}
+
+// SAFETY: `Runner` is only accessed while holding its owning `Mutex`
+// (`Host::runner`), and every submission waits for `fence` completion before
+// returning and before the next `Reset`.
+#[cfg(test)]
+unsafe impl Send for Runner {}
+
+#[cfg(test)]
+struct CachedDevice {
+    device: ID3D12Device,
+    runner: Arc<Mutex<Option<Runner>>>,
+}
+
+// SAFETY: D3D12 `ID3D12Device` is free-threaded per the Direct3D 12
+// specification; cloning performs an atomic COM `AddRef`, and `runner`
+// serialises queue/allocator/fence reuse behind a `Mutex`.
+#[cfg(test)]
+unsafe impl Send for CachedDevice {}
+// SAFETY: same as `Send` above.
+#[cfg(test)]
+unsafe impl Sync for CachedDevice {}
+
+#[cfg(test)]
+static DEVICE_CREATE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
@@ -123,21 +165,111 @@ fn pick_adapter<A>(all: Vec<(A, String, u64, bool)>, named: Option<&str>) -> Opt
 mod adapter_tests;
 
 impl Host {
+    /// Number of times `create_device` has actually constructed a fresh
+    /// `ID3D12Device` in this test process (for verifying device cache reuse).
+    #[cfg(test)]
+    pub(crate) fn device_create_count() -> usize {
+        DEVICE_CREATE_COUNT.load(Ordering::Relaxed)
+    }
+
+    /// Whether this device supports SM 6.0+ wave operations with `lanes`
+    /// lanes per wave (e.g. `32` for hardware GPUs vs `4` on WARP).
+    #[cfg(test)]
+    pub fn supports_wave_size(&self, lanes: u32) -> bool {
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: plain D3D12 feature query with valid output struct and size.
+        let ok = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut opts).cast(),
+                size_of_val(&opts) as u32,
+            )
+        }
+        .is_ok();
+        ok && opts.WaveOps.as_bool()
+            && opts.WaveLaneCountMin <= lanes
+            && lanes <= opts.WaveLaneCountMax
+    }
+
     /// The card `hardware_adapter` takes (else the default adapter), or WARP
-    /// with `warp` (or `VICTORY_WARP=1`).
+    /// with `warp` (or `VICTORY_WARP=1`). Non-test builds keep the original
+    /// uncached device creation path.
+    #[cfg(not(test))]
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+        let debug = std::env::var_os("VICTORY_D3D12_DEBUG").is_some();
+        let device = Self::create_device(warp, debug)?;
+        Ok(Host { device })
+    }
+
+    /// Test-only cached `Host::new(warp)`:
+    /// 1. Explicit `VICTORY_WARP=1` routes both `warp=false` and `warp=true`
+    ///    to the cached WARP device (so WARP-compatible `Host::new(false)`
+    ///    differential tests still execute on WARP).
+    /// 2. Explicit `VICTORY_WARP=0` honours `warp` verbatim (`false` -> cached
+    ///    physical hardware GPU, `true` -> cached WARP).
+    /// 3. Unset `VICTORY_WARP` defaults to WARP-only (`warp=false` returns
+    ///    `Err` like a GPU-less CI runner, avoiding NVIDIA driver telemetry
+    ///    writes on `C:`).
+    ///
+    /// Reuses one validated `ID3D12Device` per `(warp, debug, adapter_env)`.
+    #[cfg(test)]
+    pub fn new(warp: bool) -> Result<Self, String> {
+        static DEVICES: Mutex<Option<HashMap<DeviceKey, CachedDevice>>> = Mutex::new(None);
+        let warp_env = std::env::var("VICTORY_WARP").ok();
+        let warp = if warp || warp_env.as_deref() == Some("1") {
+            true
+        } else if warp_env.as_deref() == Some("0") {
+            false
+        } else {
+            return Err("WARP-only test mode (set VICTORY_WARP=1 for WARP or VICTORY_WARP=0 for hardware GPU)".to_owned());
+        };
+        let debug = std::env::var_os("VICTORY_D3D12_DEBUG").is_some();
+        let adapter_env = if warp {
+            None
+        } else {
+            std::env::var("VICTORY_ADAPTER").ok()
+        };
+        let key = (warp, debug, adapter_env);
+        let mut cache = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+        let map = cache.get_or_insert_with(HashMap::new);
+        if let Some(entry) = map.get(&key) {
+            // SAFETY: `GetDeviceRemovedReason` is a thread-safe D3D12 query on a live device.
+            if unsafe { entry.device.GetDeviceRemovedReason() }.is_ok() {
+                return Ok(Host {
+                    device: entry.device.clone(),
+                    runner: Arc::clone(&entry.runner),
+                });
+            }
+            map.remove(&key);
+        }
+        let device = Self::create_device(warp, debug)?;
+        DEVICE_CREATE_COUNT.fetch_add(1, Ordering::Relaxed);
+        let entry = CachedDevice {
+            device: device.clone(),
+            runner: Arc::new(Mutex::new(None)),
+        };
+        let runner = Arc::clone(&entry.runner);
+        map.insert(key, entry);
+        Ok(Host { device, runner })
+    }
+
+    fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, String> {
+        static DEBUG_LAYER: Once = Once::new();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
-            // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
-            // refused pipeline's error then carries.
-            if std::env::var_os("VICTORY_D3D12_DEBUG").is_some() {
-                let mut debug: Option<ID3D12Debug> = None;
-                if D3D12GetDebugInterface(&mut debug).is_ok()
-                    && let Some(debug) = debug
-                {
-                    debug.EnableDebugLayer();
-                }
+            // `VICTORY_D3D12_DEBUG`: enable the debug layer at most once per
+            // process before device creation (calling `EnableDebugLayer` while
+            // another device is live triggers device removal).
+            if debug {
+                DEBUG_LAYER.call_once(|| {
+                    let mut dbg: Option<ID3D12Debug> = None;
+                    if D3D12GetDebugInterface(&mut dbg).is_ok()
+                        && let Some(dbg) = dbg
+                    {
+                        dbg.EnableDebugLayer();
+                    }
+                });
             }
             let mut device: Option<ID3D12Device> = None;
             if warp {
@@ -189,7 +321,7 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
-            Ok(Host { device })
+            Ok(device)
         }
     }
 
@@ -724,6 +856,95 @@ pub struct Draw<'a> {
 
 #[cfg(test)]
 impl Host {
+    /// Executes a recorded `list` on the cached direct queue/allocator/fence
+    /// and waits for completion.
+    fn with_runner<R>(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        record: impl FnOnce(&ID3D12GraphicsCommandList) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let dev = &self.device;
+        let mut guard = self.runner.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `guard` serialises queue/allocator/fence access; every call
+        // waits on `fence` before returning so `alloc.Reset()` is always safe.
+        unsafe {
+            if guard.is_none() {
+                let queue: ID3D12CommandQueue = dev
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .map_err(err)?;
+                let alloc: ID3D12CommandAllocator = dev
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .map_err(err)?;
+                let fence: ID3D12Fence = dev
+                    .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                    .map_err(err)?;
+                *guard = Some(Runner {
+                    queue,
+                    alloc,
+                    fence,
+                    fence_value: 0,
+                });
+            }
+            let runner = guard.as_mut().expect("runner initialised");
+            runner.alloc.Reset().map_err(err)?;
+            let list: ID3D12GraphicsCommandList = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &runner.alloc, pso)
+                .map_err(err)?;
+            let result = record(&list)?;
+            list.Close().map_err(err)?;
+            runner
+                .queue
+                .ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+            drop(list);
+            runner.fence_value += 1;
+            let target = runner.fence_value;
+            if let Err(e) = runner.queue.Signal(&runner.fence, target) {
+                // `ExecuteCommandLists` has already submitted the command list:
+                // never drop `runner` (queue/allocator) or `result` (recorded
+                // resources) until device removal or a recovery fence confirms
+                // GPU completion. If neither can be confirmed, quarantine them
+                // so in-flight GPU memory is never reclaimed early.
+                let drained = if dev.GetDeviceRemovedReason().is_err() {
+                    true
+                } else if let Ok(recovery) = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
+                    && runner.queue.Signal(&recovery, 1).is_ok()
+                {
+                    while recovery.GetCompletedValue() < 1 {
+                        if dev.GetDeviceRemovedReason().is_err() {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    true
+                } else {
+                    false
+                };
+                if drained {
+                    *guard = None;
+                } else {
+                    std::mem::forget((guard.take(), result, root.clone(), pso.clone()));
+                }
+                return Err(err(e));
+            }
+            while runner.fence.GetCompletedValue() < target {
+                if let Err(e) = dev.GetDeviceRemovedReason() {
+                    *guard = None;
+                    return Err(format!("device removed: {}", err(e)));
+                }
+                std::thread::yield_now();
+            }
+            if let Err(e) = dev.GetDeviceRemovedReason() {
+                *guard = None;
+                return Err(format!("device removed: {}", err(e)));
+            }
+            Ok(result)
+        }
+    }
+
     /// Draws one triangle into an RGBA32F target and returns its texels.
     pub fn draw(
         &self,
@@ -733,21 +954,11 @@ impl Host {
     ) -> Result<Vec<[f32; 4]>, String> {
         let dev = &self.device;
         let (w, h) = d.size;
+        let pitch = (w as usize * 16).next_multiple_of(256);
+        let (readback, keep) = self.with_runner(root, pso, |list| {
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
-        // are kept alive until the fence says the GPU is done.
+        // are kept alive until `with_runner` waits for the fence.
         unsafe {
-            let queue: ID3D12CommandQueue = dev
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    ..Default::default()
-                })
-                .map_err(err)?;
-            let alloc: ID3D12CommandAllocator = dev
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                .map_err(err)?;
-            let list: ID3D12GraphicsCommandList = dev
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, pso)
-                .map_err(err)?;
             let tex_desc = |w: u32, h: u32, flags| D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                 Width: u64::from(w),
@@ -1009,22 +1220,16 @@ impl Host {
                 },
             };
             list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-            list.Close().map_err(err)?;
-            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
-            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
-            queue.Signal(&fence, 1).map_err(err)?;
-            while fence.GetCompletedValue() < 1 {
-                if dev.GetDeviceRemovedReason().is_err() {
-                    return Err(format!(
-                        "device removed: {}",
-                        err(dev.GetDeviceRemovedReason().unwrap_err())
-                    ));
-                }
-                std::thread::yield_now();
+            keep.push(target);
+            if let Some(vb) = vb {
+                keep.push(vb);
             }
-            if let Err(e) = dev.GetDeviceRemovedReason() {
-                return Err(format!("device removed: {}", err(e)));
-            }
+            Ok((readback, (keep, rtv_heap, views, sampler_heap)))
+        }
+        })?;
+        // SAFETY: `with_runner` waited on the fence, so `readback` holds the
+        // completed render target copy and `keep` stayed live throughout.
+        unsafe {
             let mut p = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut p)).map_err(err)?;
             let mut out = Vec::with_capacity((w * h) as usize);
@@ -1126,21 +1331,10 @@ impl Host {
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
         let dev = &self.device;
+        let (uavs, keep) = self.with_runner(root, pso, |list| {
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
-        // stay alive until the fence says the GPU is done.
+        // stay alive until `with_runner` waits for the fence.
         unsafe {
-            let queue: ID3D12CommandQueue = dev
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    ..Default::default()
-                })
-                .map_err(err)?;
-            let alloc: ID3D12CommandAllocator = dev
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                .map_err(err)?;
-            let list: ID3D12GraphicsCommandList = dev
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, pso)
-                .map_err(err)?;
             let make = |heap: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC, state| {
                 let mut r: Option<ID3D12Resource> = None;
                 dev.CreateCommittedResource(
@@ -1617,16 +1811,12 @@ impl Host {
                     None => list.CopyBufferRegion(rb, 0, r, 0, u64::from(*n) * 4),
                 }
             }
-            list.Close().map_err(err)?;
-            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
-            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
-            queue.Signal(&fence, 1).map_err(err)?;
-            while fence.GetCompletedValue() < 1 {
-                if let Err(e) = dev.GetDeviceRemovedReason() {
-                    return Err(format!("device removed: {}", err(e)));
-                }
-                std::thread::yield_now();
-            }
+            Ok((uavs, (keep, views, samplers)))
+        }
+        })?;
+        // SAFETY: `with_runner` waited on the fence, so all readback buffers
+        // hold completed copies and `keep` stayed live throughout.
+        unsafe {
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();

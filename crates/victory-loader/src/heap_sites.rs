@@ -1323,11 +1323,67 @@ pub struct Hooked {
     pub len: usize,
 }
 
+/// Failure classification for [`apply`] (`P0-A12`):
+/// - [`ApplyError::Refused`]: clean preflight refusal before any byte of the
+///   title image was modified. Safe to fall back to page-guarded heap syncing.
+/// - [`ApplyError::PartialPatch`]: failure after `patched > 0` sites were
+///   already overwritten in the title image. Unrecoverable — callers MUST abort
+///   launch and MUST NOT enter `spawn_main`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyError {
+    Refused(String),
+    PartialPatch {
+        patched: usize,
+        total: usize,
+        reason: String,
+    },
+}
+
+impl ApplyError {
+    #[inline]
+    pub fn is_partial_patch(&self) -> bool {
+        matches!(self, Self::PartialPatch { .. })
+    }
+
+    #[inline]
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Refused(why) => why.as_str(),
+            Self::PartialPatch { reason, .. } => reason.as_str(),
+        }
+    }
+}
+
+impl std::fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(why) => f.write_str(why),
+            Self::PartialPatch { patched, total, reason } => write!(
+                f,
+                "partially patched title image ({patched}/{total} sites written before failure): {reason}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ApplyError {}
+
+/// Classifies a failure during the image-patching loop: `patched == 0` means
+/// zero bytes of the title image were modified (clean refusal); `patched > 0`
+/// means the image is partially patched and unrecoverable (`P0-A12`).
+pub(crate) fn classify_patch_failure(patched: usize, total: usize, reason: String) -> ApplyError {
+    if patched == 0 {
+        ApplyError::Refused(reason)
+    } else {
+        ApplyError::PartialPatch { patched, total, reason }
+    }
+}
+
 /// Hooks every site of `sites` in the image at `base` (`size` bytes), or
 /// none: the stubs read the cells at `cells` and ask `resolve` for a block's
-/// way to our view. What each became, or why none was hooked (a site whose
-/// window differs is named with its place, its length and the tag found there,
-/// never with the title's bytes).
+/// way to our view. What each became, or why it failed ([`ApplyError::Refused`]
+/// when zero title bytes changed, [`ApplyError::PartialPatch`] when at least
+/// one site was already overwritten).
 ///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet; `cells` and
@@ -1339,7 +1395,7 @@ pub unsafe fn apply(
     cells: usize,
     resolve: usize,
     sites: &[Site],
-) -> Result<(Vec<Hooked>, usize), String> {
+) -> Result<(Vec<Hooked>, usize), ApplyError> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -1350,10 +1406,10 @@ pub unsafe fn apply(
             || site.span + site.span_len() > len
             || site.span_len() < 5
         {
-            return Err(format!(
+            return Err(ApplyError::Refused(format!(
                 "{} (title+{:#x}) is not a span of the image",
                 site.name, site.window
-            ));
+            )));
         }
         // SAFETY: inside the mapped image (checked above).
         let there = unsafe { std::slice::from_raw_parts((base + site.window) as *const u8, len) };
@@ -1369,15 +1425,17 @@ pub unsafe fn apply(
         }
     }
     if !differ.is_empty() {
-        return Err(format!(
+        return Err(ApplyError::Refused(format!(
             "the title's bytes differ at {} of {} places (another build?): {}",
             differ.len(),
             sites.len(),
             differ.join(", ")
-        ));
+        )));
     }
     if !std::is_x86_feature_detected!("avx") {
-        return Err("the CPU has no AVX, which the stubs keep the vector registers with".into());
+        return Err(ApplyError::Refused(
+            "the CPU has no AVX, which the stubs keep the vector registers with".into(),
+        ));
     }
     // No two spans meet. (Named with their places: the generator's sites share one name, and
     // it is the place that says which store is meant.)
@@ -1387,16 +1445,18 @@ pub unsafe fn apply(
         .collect();
     spans.sort_unstable();
     if let Some(w) = spans.windows(2).find(|w| w[1].0 < w[0].1) {
-        return Err(format!(
+        return Err(ApplyError::Refused(format!(
             "{} (title+{:#x}) and {} (title+{:#x}) overlap",
             w[0].2, w[0].3, w[1].2, w[1].3
-        ));
+        )));
     }
     // The mirror of the heap's place (16 bytes), the call, then the stubs.
-    let place = room(base, AREA).ok_or("no room for code near the title's")?;
+    let place = room(base, AREA)
+        .ok_or_else(|| ApplyError::Refused("no room for code near the title's".into()))?;
     let mirror = place;
     let slow_at = place + 64;
-    let slow = slow(slow_at, resolve).ok_or("the call's code could not be made")?;
+    let slow = slow(slow_at, resolve)
+        .ok_or_else(|| ApplyError::Refused("the call's code could not be made".into()))?;
     let mut used = (64 + slow.len()).next_multiple_of(16);
     let mut made: Vec<(Hooked, Vec<u8>, [u8; 5])> = Vec::new();
     for site in sites {
@@ -1409,23 +1469,23 @@ pub unsafe fn apply(
         // The window again: a stub is made of the title's own bytes, which the table no
         // longer carries, and they are only taken when they are what its tag stands for.
         let Some(table) = site.window(there) else {
-            return Err(format!(
+            return Err(ApplyError::Refused(format!(
                 "{} (title+{:#x}): the image's bytes there are not the recorded ones",
                 site.name, site.window
-            ));
+            )));
         };
         let (Some(body), Some(jump)) = (
             stub_with(site, &table, there, at, to, cells, slow_at, mirror, 0),
             crate::console_insn::jump(at, to),
         ) else {
-            return Err(format!(
+            return Err(ApplyError::Refused(format!(
                 "{} (title+{:#x}): not a store the stubs take, or out of reach",
                 site.name,
                 site.window + site.span
-            ));
+            )));
         };
         if used + body.len() > AREA {
-            return Err("no room for code near the title's".into());
+            return Err(ApplyError::Refused("no room for code near the title's".into()));
         }
         used += body.len().next_multiple_of(16);
         made.push((
@@ -1445,23 +1505,37 @@ pub unsafe fn apply(
         // SAFETY: as above.
         unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), hooked.stub as *mut u8, body.len()) };
     }
-    for (site, (hooked, _, jump)) in sites.iter().zip(&made) {
+    let total = made.len();
+    for (patched, (site, (hooked, _, jump))) in sites.iter().zip(&made).enumerate() {
         let (at, len) = (base + hooked.span, site.span_len());
         let mut old = 0;
         // SAFETY: the span, in the title's code, which nothing runs yet; made
         // writable for this and put back.
         unsafe {
             if VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                // (Those before stay hooked: the image is not run.)
-                return Err(format!(
-                    "{}: Windows would not make the title's code writable",
-                    site.name
+                return Err(classify_patch_failure(
+                    patched,
+                    total,
+                    format!("{}: Windows would not make the title's code writable", site.name),
                 ));
             }
             std::ptr::write_bytes(at as *mut u8, 0x90, len);
             std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, jump.len());
-            VirtualProtect(at as *const _, len, old, &mut old);
-            FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
+            let mut restored = 0;
+            if VirtualProtect(at as *const _, len, old, &mut restored) == 0 {
+                return Err(classify_patch_failure(
+                    patched + 1,
+                    total,
+                    format!("{}: Windows would not restore the title's code protection", site.name),
+                ));
+            }
+            if FlushInstructionCache(GetCurrentProcess(), at as *const _, len) == 0 {
+                return Err(classify_patch_failure(
+                    patched + 1,
+                    total,
+                    format!("{}: Windows would not flush the instruction cache after patching", site.name),
+                ));
+            }
         }
     }
     tracing::info!(

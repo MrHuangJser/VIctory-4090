@@ -2056,11 +2056,581 @@ fn first_upload_window_bytes() -> u64 {
 
 static FIRST_UPLOAD_WINDOW: std::sync::Mutex<(u64, u64, u32)> = std::sync::Mutex::new((0, 0, 0));
 
-fn first_upload_reserve(bytes: u64, memory: Option<[u64; 4]>, reserve: u64) -> bool {
-    let now = crate::host::now_ms() / first_upload_window_ms();
-    let (cap_bytes, cap_count) = first_upload_window_limits(memory, reserve);
-    let mut window = FIRST_UPLOAD_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-    first_upload_spend(&mut window, now, bytes, cap_bytes, cap_count)
+/// Window-level spending outcome for [`first_upload_spend_outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FirstUploadWindowOutcome {
+    Admitted,
+    OversizedWaiting,
+    RefusedBytes,
+    RefusedCount,
+}
+
+/// Per-slot first-upload admission decision recorded by [`FirstUploadStats`]
+/// without altering any existing gating condition or short-circuit order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FirstUploadDecision {
+    /// Passed visibility, room, and window reservation (before `admit_texture_pass`).
+    WindowReserved,
+    /// Passed `admit_texture_pass` as well: genuinely admitted for upload.
+    Admitted,
+    NotVisible,
+    RoomRefused(crate::resource::FirstUpload),
+    WindowRefusedBytes,
+    WindowRefusedCount,
+    OversizedWaiting,
+    HostPressureRefused,
+}
+
+/// Atomic breakdown of over-the-line first-upload decisions plus a monotonic
+/// mutex-serialized wall-clock admission gap tracker (`max_gap_ms`).
+pub(super) struct FirstUploadStats {
+    first_visible: AtomicU64,
+    first_not_visible: AtomicU64,
+    first_room_allowed: AtomicU64,
+    first_room_refused_filled: AtomicU64,
+    first_room_refused_whole: AtomicU64,
+    first_room_refused_other: AtomicU64,
+    first_window_reserved: AtomicU64,
+    first_upload_admitted: AtomicU64,
+    first_window_refused_bytes: AtomicU64,
+    first_window_refused_count: AtomicU64,
+    first_oversized_waiting: AtomicU64,
+    first_host_pressure_refused: AtomicU64,
+    /// `(last_admitted_ms, max_gap_ms)` updated monotonically under a short
+    /// lock so out-of-order timestamps across threads never regress
+    /// `last_admitted_ms` or inflate `max_gap_ms`.
+    admitted_gap: std::sync::Mutex<(u64, u64)>,
+}
+
+impl FirstUploadStats {
+    const fn new() -> Self {
+        Self {
+            first_visible: AtomicU64::new(0),
+            first_not_visible: AtomicU64::new(0),
+            first_room_allowed: AtomicU64::new(0),
+            first_room_refused_filled: AtomicU64::new(0),
+            first_room_refused_whole: AtomicU64::new(0),
+            first_room_refused_other: AtomicU64::new(0),
+            first_window_reserved: AtomicU64::new(0),
+            first_upload_admitted: AtomicU64::new(0),
+            first_window_refused_bytes: AtomicU64::new(0),
+            first_window_refused_count: AtomicU64::new(0),
+            first_oversized_waiting: AtomicU64::new(0),
+            first_host_pressure_refused: AtomicU64::new(0),
+            admitted_gap: std::sync::Mutex::new((0, 0)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_visibility(&self, visible: bool) {
+        if visible {
+            self.first_visible.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.first_not_visible.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_room_allowed(&self) {
+        self.first_room_allowed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record(&self, decision: FirstUploadDecision, now_ms: u64) {
+        match decision {
+            FirstUploadDecision::WindowReserved => {
+                self.first_window_reserved.fetch_add(1, Ordering::Relaxed);
+            }
+            FirstUploadDecision::Admitted => {
+                self.first_upload_admitted.fetch_add(1, Ordering::Relaxed);
+                let stamp = now_ms.max(1);
+                let mut g = self.admitted_gap.lock().unwrap_or_else(|e| e.into_inner());
+                if g.0 != 0 && stamp > g.0 {
+                    let gap = stamp - g.0;
+                    if gap > g.1 {
+                        g.1 = gap;
+                    }
+                }
+                if stamp > g.0 {
+                    g.0 = stamp;
+                }
+            }
+            FirstUploadDecision::NotVisible => {}
+            FirstUploadDecision::RoomRefused(why) => match why {
+                crate::resource::FirstUpload::FilledCeiling => {
+                    self.first_room_refused_filled.fetch_add(1, Ordering::Relaxed);
+                }
+                crate::resource::FirstUpload::WholeCard => {
+                    self.first_room_refused_whole.fetch_add(1, Ordering::Relaxed);
+                }
+                crate::resource::FirstUpload::Allow
+                | crate::resource::FirstUpload::ExplicitBudget
+                | crate::resource::FirstUpload::NoMemory
+                | crate::resource::FirstUpload::AllowanceOff => {
+                    self.first_room_refused_other.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            FirstUploadDecision::WindowRefusedBytes => {
+                self.first_window_refused_bytes.fetch_add(1, Ordering::Relaxed);
+            }
+            FirstUploadDecision::WindowRefusedCount => {
+                self.first_window_refused_count.fetch_add(1, Ordering::Relaxed);
+            }
+            FirstUploadDecision::OversizedWaiting => {
+                self.first_oversized_waiting.fetch_add(1, Ordering::Relaxed);
+            }
+            FirstUploadDecision::HostPressureRefused => {
+                self.first_host_pressure_refused.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn take_line(&self) -> String {
+        let vis = self.first_visible.swap(0, Ordering::Relaxed);
+        let nvis = self.first_not_visible.swap(0, Ordering::Relaxed);
+        let room_ok = self.first_room_allowed.swap(0, Ordering::Relaxed);
+        let ref_ceil = self.first_room_refused_filled.swap(0, Ordering::Relaxed);
+        let ref_card = self.first_room_refused_whole.swap(0, Ordering::Relaxed);
+        let ref_oth = self.first_room_refused_other.swap(0, Ordering::Relaxed);
+        let win_res = self.first_window_reserved.swap(0, Ordering::Relaxed);
+        let admitted = self.first_upload_admitted.swap(0, Ordering::Relaxed);
+        let ref_bytes = self.first_window_refused_bytes.swap(0, Ordering::Relaxed);
+        let ref_cnt = self.first_window_refused_count.swap(0, Ordering::Relaxed);
+        let ref_big = self.first_oversized_waiting.swap(0, Ordering::Relaxed);
+        let host_p = self.first_host_pressure_refused.swap(0, Ordering::Relaxed);
+        let max_gap_ms = {
+            let mut g = self.admitted_gap.lock().unwrap_or_else(|e| e.into_inner());
+            let gap = g.1;
+            g.1 = 0;
+            gap
+        };
+        format!(
+            "first_upload: vis={vis} not_vis={nvis} room_ok={room_ok} room_ref(ceil={ref_ceil} card={ref_card} oth={ref_oth}) win_res={win_res} admitted={admitted} win_ref(bytes={ref_bytes} cnt={ref_cnt} oversized={ref_big}) host_p={host_p} max_gap_ms={max_gap_ms}"
+        )
+    }
+}
+
+pub(super) static FIRST_UPLOAD_STATS: FirstUploadStats = FirstUploadStats::new();
+
+/// Atomically swaps period first-upload refusal counters and returns one
+/// compact telemetry line (including `max_gap_ms` between consecutive
+/// successful admissions).
+pub(crate) fn first_upload_refusal_line() -> String {
+    FIRST_UPLOAD_STATS.take_line()
+}
+
+/// Host physical RAM pressure zone (`P0-B5`, Wave 2A swamp fix):
+/// - `Green`: `>= 4 GiB` physical free, no `critical_commit`, no `upload_refused`
+///   -> full bounded zero-VRAM-growth reuse lane (`64 MiB/s`, `1024/s`).
+/// - `Yellow`: OS file-cache soft dip (`768 MiB <= avail_phys < 4 GiB`),
+///   `!critical_commit`, `!upload_refused`, AND `available_commit >= 8 GiB`
+///   -> conservative bounded zero-VRAM-growth reuse lane (`16 MiB/s`, `256/s`)
+///   so already-resident pool free blocks can still serve new visible terrain
+///   textures without growing VRAM or causing black/blurry swamp grass.
+/// - `Red`: hard memory crisis (`critical_commit`, `upload_refused`,
+///   `avail_phys < 768 MiB`, `available_commit < 8 GiB`, or unknown `None`)
+///   -> reuse lane 100% closed (fail-closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostRamZone {
+    Green,
+    Yellow,
+    Red,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReuseLaneMode {
+    Off,
+    Conservative,
+    Full,
+}
+
+pub(super) fn host_ram_zone_for(
+    headroom_bytes: Option<u64>,
+    available_commit_bytes: Option<u64>,
+    critical_commit: bool,
+    upload_refused: bool,
+) -> HostRamZone {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if critical_commit || upload_refused {
+        return HostRamZone::Red;
+    }
+    match headroom_bytes {
+        // Fail closed (`P1-11`): before a valid physical-RAM sample exists,
+        // never claim `Green`/`Yellow` or open the bounded reuse lane.
+        None => HostRamZone::Red,
+        Some(h) if h < 768 * MIB => HostRamZone::Red,
+        Some(h) if h < 4 * GIB => {
+            if available_commit_bytes.is_some_and(|c| c >= 8 * GIB) {
+                HostRamZone::Yellow
+            } else {
+                HostRamZone::Red
+            }
+        }
+        Some(_) => HostRamZone::Green,
+    }
+}
+
+/// Cached 1 Hz snapshot of Windows available commit bytes (zero hot-path syscalls).
+fn cached_available_commit() -> Option<u64> {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+    let now = crate::host::coarse_ms();
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    let cached = COMMIT.load(Ordering::Relaxed);
+    if cached != u64::MAX && now.saturating_sub(prev) < 1000 {
+        return Some(cached);
+    }
+    if LAST_MS.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        if let Some(status) = crate::residency::memory_status() {
+            let bytes = crate::residency::available_commit(&status);
+            COMMIT.store(bytes, Ordering::Relaxed);
+            return Some(bytes);
+        }
+        return None;
+    }
+    (cached != u64::MAX).then_some(cached)
+}
+
+pub(super) fn current_host_ram_zone() -> HostRamZone {
+    host_ram_zone_for(
+        crate::residency::headroom(),
+        cached_available_commit(),
+        crate::residency::critical_commit(),
+        crate::residency::upload_refused(),
+    )
+}
+
+/// Proportional WDDM shared-memory spill line (`P0-B6`): `1800 MiB` on
+/// `< 10 GiB` shared budgets (16 GB hosts), scaling smoothly to
+/// `(shared_budget / 4).clamp(2560 MiB, 4096 MiB)` on 32–64 GB hosts.
+pub(super) fn shared_spill_line(shared_budget: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if shared_budget == 0 || shared_budget < 10 * GIB {
+        1800 * MIB
+    } else {
+        (shared_budget / 4).clamp(2560 * MIB, 4096 * MIB)
+    }
+}
+
+/// Whether and at what rate the bounded zero-VRAM-growth pool-reuse lane is
+/// eligible for a first-upload slot (`P0-B5` + `P0-B6` + `P0-B2` + Wave 2A).
+pub(super) fn reuse_lane_mode_for(
+    host_zone: HostRamZone,
+    memory: Option<[u64; 4]>,
+) -> ReuseLaneMode {
+    if host_zone == HostRamZone::Red {
+        return ReuseLaneMode::Off;
+    }
+    if let Some([_, _, shared_budget, shared_used]) = memory
+        && shared_used >= shared_spill_line(shared_budget)
+    {
+        return ReuseLaneMode::Off;
+    }
+    match host_zone {
+        HostRamZone::Green => ReuseLaneMode::Full,
+        HostRamZone::Yellow => ReuseLaneMode::Conservative,
+        HostRamZone::Red => ReuseLaneMode::Off,
+    }
+}
+
+/// Continuous-refill bounded token bucket for implicit first-upload pacing
+/// (`P1-B9` + `P0-B7` + `P1-B8`).
+///
+/// - Refills smoothly at 1 ms granularity from a monotonic lock-internal clock
+///   (eliminating 4.7–5.14 s hard-wall blackouts and cross-thread bucket resets).
+/// - Uses a signed byte balance (`bytes_bal`) so a single oversized texture
+///   (`burst_bytes < bytes <= max_single_bytes`, up to `32 MiB`) can borrow
+///   credit once the bucket reaches full burst (`bytes_bal >= burst_bytes`)
+///   and repay at the exact bounded average rate, while refusing without
+///   spending when below full burst so smaller visible textures are never
+///   blocked (`P0-B7`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FirstUploadBucket {
+    last_ms: u64,
+    bytes_bal: i64,
+    bytes_rem: u64,
+    count_milli: u64,
+    count_rem: u64,
+    /// Dedicated small-texture guarantee reserve (`<= 64 KiB` visible faces)
+    /// carved out of the total byte rate (`75% main + 25% small`, with `small`
+    /// overflow flowing back to `main` so total byte rate stays strictly
+    /// `<= 100%`, `P1-13`).
+    small_reserve: u64,
+    small_rem: u64,
+    /// Monotonic expiry timestamp (`ms`, 0 = inactive) for `oversized_pending`
+    /// so a vanished oversized texture cannot permanently block `> 64 KiB`
+    /// ordinary uploads (`P1-13`).
+    oversized_pending_until_ms: u64,
+    initialized: bool,
+}
+
+impl FirstUploadBucket {
+    const SMALL_TEX_MAX: u64 = 64 << 10;
+    const SMALL_RESERVE_CAP: u64 = 256 << 10;
+    const OVERSIZED_PENDING_TTL_MS: u64 = 2_000;
+
+    const fn new() -> Self {
+        Self {
+            last_ms: 0,
+            bytes_bal: 0,
+            bytes_rem: 0,
+            count_milli: 0,
+            count_rem: 0,
+            small_reserve: 0,
+            small_rem: 0,
+            oversized_pending_until_ms: 0,
+            initialized: false,
+        }
+    }
+
+    /// Spends `(bytes, 1)` against a smooth token bucket with exact remainder
+    /// accumulation (`P1-13`), uncapped debt-repayment refill (`bytes_bal < 0`),
+    /// strict `<= 100%` total byte-rate split (`75% main + 25% small` with
+    /// overflow back to `main`), and TTL-bounded oversized-vs-small arbitration.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spend(
+        &mut self,
+        now_ms: u64,
+        bytes: u64,
+        rate_bytes_per_s: u64,
+        burst_bytes: u64,
+        rate_count_milli_per_s: u64,
+        burst_count: u32,
+        max_single_bytes: u64,
+    ) -> FirstUploadWindowOutcome {
+        let burst_bytes_i = burst_bytes.min(i64::MAX as u64) as i64;
+        let burst_count_milli = u64::from(burst_count).saturating_mul(1000);
+        let small_cap = Self::SMALL_RESERVE_CAP.min(burst_bytes);
+        if !self.initialized {
+            self.initialized = true;
+            self.last_ms = now_ms;
+            self.bytes_bal = burst_bytes_i;
+            self.count_milli = burst_count_milli;
+            self.small_reserve = small_cap;
+        } else if now_ms > self.last_ms {
+            let raw_dt = now_ms - self.last_ms;
+            self.last_ms = now_ms;
+            // When repaying negative debt (`bytes_bal < 0`), do NOT truncate `dt_ms`
+            // to 5 s so a 32 MiB debt clears completely after 10 s idle (`P1-13`).
+            let dt_bytes = if self.bytes_bal < 0 { raw_dt.min(60_000) } else { raw_dt.min(5_000) };
+            let dt_other = raw_dt.min(5_000);
+
+            // Split `rate_bytes_per_s` strictly into `main_rate (75%) + small_rate (25%)`
+            // (`main_rate + small_rate == rate_bytes_per_s`), with any `small_reserve`
+            // overflow flowing back to `main`, keeping total byte rate `<= 100%`.
+            let small_rate = rate_bytes_per_s / 4;
+            let main_rate = rate_bytes_per_s - small_rate;
+
+            let num_s = u128::from(small_rate) * u128::from(dt_bytes) + u128::from(self.small_rem);
+            let add_small = (num_s / 1000).min(u64::MAX as u128) as u64;
+            self.small_rem = (num_s % 1000) as u64;
+            let room_small = small_cap.saturating_sub(self.small_reserve);
+            let to_small = add_small.min(room_small);
+            let overflow_to_main = add_small - to_small;
+            self.small_reserve += to_small;
+
+            let num_b = u128::from(main_rate) * u128::from(dt_bytes) + u128::from(self.bytes_rem);
+            let add_main = (num_b / 1000).min(i64::MAX as u128) as i64;
+            self.bytes_rem = (num_b % 1000) as u64;
+            let add_total_main = add_main.saturating_add(overflow_to_main.min(i64::MAX as u64) as i64);
+            self.bytes_bal = self.bytes_bal.saturating_add(add_total_main).min(burst_bytes_i);
+
+            let num_c = u128::from(rate_count_milli_per_s) * u128::from(dt_other) + u128::from(self.count_rem);
+            let add_count = (num_c / 1000).min(u64::MAX as u128) as u64;
+            self.count_rem = (num_c % 1000) as u64;
+            self.count_milli = self.count_milli.saturating_add(add_count).min(burst_count_milli);
+        }
+
+        if self.oversized_pending_until_ms != 0 && self.last_ms >= self.oversized_pending_until_ms {
+            self.oversized_pending_until_ms = 0;
+        }
+        let oversized_pending = self.oversized_pending_until_ms != 0;
+
+        if bytes > max_single_bytes {
+            return FirstUploadWindowOutcome::OversizedWaiting;
+        }
+        if burst_count == 0 || self.count_milli < 1000 {
+            return FirstUploadWindowOutcome::RefusedCount;
+        }
+        let need_i = bytes.min(i64::MAX as u64) as i64;
+        if bytes > burst_bytes {
+            // Oversized single texture (`burst_bytes < bytes <= max_single_bytes`):
+            // admit by borrowing once main `bytes_bal` reaches full `burst_bytes_i`;
+            // otherwise arm a TTL-bounded `oversized_pending` window so main
+            // `bytes_bal` is protected from being drained by small trickles (`P1-13`).
+            if self.bytes_bal >= burst_bytes_i {
+                self.bytes_bal = self.bytes_bal.saturating_sub(need_i);
+                self.count_milli -= 1000;
+                self.oversized_pending_until_ms = 0;
+                return FirstUploadWindowOutcome::Admitted;
+            }
+            self.oversized_pending_until_ms = self.last_ms.saturating_add(Self::OVERSIZED_PENDING_TTL_MS);
+            return FirstUploadWindowOutcome::OversizedWaiting;
+        }
+
+        // Small visible texture (`<= 64 KiB`) while an oversized texture is waiting
+        // OR while main bucket is repaying debt (`bytes_bal < need_i`): draw from
+        // the bounded `small_reserve` so small faces are never completely locked out
+        // AND main `bytes_bal` still refills cleanly for the waiting oversized texture!
+        if bytes <= Self::SMALL_TEX_MAX && (oversized_pending || self.bytes_bal < need_i) {
+            if self.small_reserve >= bytes {
+                self.small_reserve -= bytes;
+                self.count_milli -= 1000;
+                return FirstUploadWindowOutcome::Admitted;
+            }
+            return FirstUploadWindowOutcome::RefusedBytes;
+        }
+
+        if !oversized_pending && self.bytes_bal >= need_i {
+            self.bytes_bal -= need_i;
+            self.count_milli -= 1000;
+            FirstUploadWindowOutcome::Admitted
+        } else {
+            FirstUploadWindowOutcome::RefusedBytes
+        }
+    }
+}
+
+/// Smooth implicit token bucket for heap-growth first uploads (`P1-B9` + `P0-B7`).
+static FIRST_UPLOAD_BUCKET: std::sync::Mutex<FirstUploadBucket> = std::sync::Mutex::new(FirstUploadBucket::new());
+
+/// Independent bounded token bucket for verified zero-growth pool-reuse first
+/// uploads (`P0-B2` + `P0-B5`): strictly separated from `FIRST_UPLOAD_BUCKET`
+/// so reuse traffic never pollutes heap-growth accounting.
+static REUSE_UPLOAD_BUCKET: std::sync::Mutex<FirstUploadBucket> = std::sync::Mutex::new(FirstUploadBucket::new());
+
+/// Parameters for the smooth `500 ms` implicit pacing bucket (exact average
+/// rate parity with the prior `5,000 ms` windows: `acute` = `6.4 MiB/s` &
+/// `102.4/s`; `vram/shared` = `4.8 MiB/s` & `102.4/s`; healthy = full headroom).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SmoothBucketParams {
+    rate_bytes_per_s: u64,
+    burst_bytes: u64,
+    rate_count_milli_per_s: u64,
+    burst_count: u32,
+    max_single_bytes: u64,
+    acute_capped: bool,
+}
+
+fn smooth_bucket_params(
+    memory: Option<[u64; 4]>,
+    reserve: u64,
+    acute_pressure: bool,
+) -> SmoothBucketParams {
+    const MIB: u64 = 1 << 20;
+    const SHARED_SPILL_BYTES: u64 = 1800 * MIB;
+    const MAX_SINGLE_TEX: u64 = 32 * MIB;
+    let head = crate::resource::first_upload_headroom(memory, reserve);
+    if acute_pressure {
+        // 32 MiB / 5s = 6.4 MiB/s; 512 / 5s = 102.4/s; 500 ms burst = 3.2 MiB / 51.
+        let rate_b = (32 * MIB) / 5;
+        let burst_b = head.min(rate_b / 2);
+        SmoothBucketParams {
+            rate_bytes_per_s: rate_b,
+            burst_bytes: burst_b,
+            rate_count_milli_per_s: 102_400,
+            burst_count: 51,
+            max_single_bytes: head.min(MAX_SINGLE_TEX),
+            acute_capped: true,
+        }
+    } else if let Some([budget, used, _, shared_used]) = memory
+        && ((budget > 0 && used >= budget / 100 * 86) || shared_used >= SHARED_SPILL_BYTES)
+    {
+        // 24 MiB / 5s = 4.8 MiB/s; 512 / 5s = 102.4/s; 500 ms burst = 2.4 MiB / 51.
+        let rate_b = (24 * MIB) / 5;
+        let burst_b = head.min(rate_b / 2);
+        SmoothBucketParams {
+            rate_bytes_per_s: rate_b,
+            burst_bytes: burst_b,
+            rate_count_milli_per_s: 102_400,
+            burst_count: 51,
+            max_single_bytes: head.min(MAX_SINGLE_TEX),
+            acute_capped: false,
+        }
+    } else {
+        // Healthy memory: full headroom, unlimited count.
+        SmoothBucketParams {
+            rate_bytes_per_s: head,
+            burst_bytes: head,
+            rate_count_milli_per_s: u64::from(u32::MAX),
+            burst_count: u32::MAX,
+            max_single_bytes: head,
+            acute_capped: false,
+        }
+    }
+}
+
+/// Attempts admission via the independent bounded pool-reuse lane (`P0-B2` +
+/// `P0-B5` + `P1-12`): returns `Some(TextureReuseReservation)` ONLY when:
+/// 1. Neither `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB` nor `_MS` is explicitly
+///    set (explicit overrides like `WINDOW_MB=0` are 100% honored);
+/// 2. `HostRamZone::Green` (`>= 4 GiB` physical free, no acute/critical/OOM)
+///    and no true WDDM shared-memory spill (note: the reuse lane guarantees
+///    zero destination-VRAM heap growth, while upload staging remains bounded
+///    by `allow_staging_growth` + `HostRamZone::Green`);
+/// 3. An actual aligned slice is atomically reserved from an already-resident
+///    texture pool block (`pool::reserve_texture_reuse`);
+/// 4. The independent bounded `REUSE_UPLOAD_BUCKET` (`64 MiB/s`, `1024 tex/s`,
+///    `500 ms` burst `32 MiB / 512`) admits the upload.
+///
+/// If the bucket refuses, the reservation is dropped immediately (returning
+/// the slice to the pool with zero VRAM growth).
+pub(super) fn try_reserve_first_upload_reuse(
+    bytes: u64,
+    memory: Option<[u64; 4]>,
+) -> Option<crate::pool::TextureReuseReservation> {
+    const MIB: u64 = 1 << 20;
+    if has_explicit_first_upload_window() {
+        return None;
+    }
+    let (rate_b, burst_b, rate_c, burst_c) = match reuse_lane_mode_for(current_host_ram_zone(), memory) {
+        ReuseLaneMode::Off => return None,
+        ReuseLaneMode::Conservative => (16 * MIB, 8 * MIB, 256_000, 128),
+        ReuseLaneMode::Full => (64 * MIB, 32 * MIB, 1_024_000, 512),
+    };
+    let align = if bytes <= (64 << 10) { 4 << 10 } else { 64 << 10 };
+    let reservation = crate::pool::reserve_texture_reuse(bytes, align)?;
+    let admitted = {
+        let mut bucket = REUSE_UPLOAD_BUCKET.lock().unwrap_or_else(|e| e.into_inner());
+        let now_ms = crate::host::now_ms();
+        bucket.spend(now_ms, bytes, rate_b, burst_b, rate_c, burst_c, 32 * MIB)
+            == FirstUploadWindowOutcome::Admitted
+    };
+    admitted.then_some(reservation)
+}
+
+fn has_explicit_first_upload_window() -> bool {
+    static EXPLICIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EXPLICIT.get_or_init(|| {
+        std::env::var_os("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB").is_some()
+            || std::env::var_os("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MS").is_some()
+    })
+}
+
+fn first_upload_reserve_outcome(bytes: u64, memory: Option<[u64; 4]>, reserve: u64) -> (FirstUploadWindowOutcome, bool) {
+    let acute = crate::residency::acute_physical_pressure();
+    if has_explicit_first_upload_window() {
+        let (cap_bytes, cap_count, acute_capped) = first_upload_window_limits_with_acute(memory, reserve, acute);
+        let mut window = FIRST_UPLOAD_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        // Sample monotonic clock INSIDE lock (`P1-B9`) so concurrent threads
+        // can never roll `window.0` backwards and reset the window.
+        let now = (crate::host::now_ms() / first_upload_window_ms()).max(window.0);
+        return (first_upload_spend_outcome(&mut window, now, bytes, cap_bytes, cap_count), acute_capped);
+    }
+    let params = smooth_bucket_params(memory, reserve, acute);
+    let mut bucket = FIRST_UPLOAD_BUCKET.lock().unwrap_or_else(|e| e.into_inner());
+    let now_ms = crate::host::now_ms();
+    let out = bucket.spend(
+        now_ms,
+        bytes,
+        params.rate_bytes_per_s,
+        params.burst_bytes,
+        params.rate_count_milli_per_s,
+        params.burst_count,
+        params.max_single_bytes,
+    );
+    (out, params.acute_capped)
 }
 
 /// Without an explicit `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB`, the window
@@ -2068,60 +2638,70 @@ fn first_upload_reserve(bytes: u64, memory: Option<[u64; 4]>, reserve: u64) -> b
 /// upload is still checked against `room_for_first_upload`, so the 72% line
 /// and 80% ceiling remain the binding limits as the window drains.
 ///
-/// Pure limits calculation `(cap_bytes, cap_count)` for [`first_upload_window_limits`]:
-/// - Explicit `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB`: `(cap, u32::MAX)`.
-/// - Acute host physical RAM pressure (`< 1.5 GiB` free): `(head.min(32 MiB), 512)`.
+/// Pure limits calculation `(cap_bytes, cap_count, acute_capped)` for
+/// [`first_upload_window_limits_with_acute`]:
+/// - Explicit `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB`: `(cap, u32::MAX, false)`.
+/// - Acute host physical RAM pressure (`< 1.5 GiB` free): `(head.min(32 MiB), 512, true)`.
 /// - VRAM / shared-spill pressure (`local_used >= 86%` of `local_budget` OR
-///   `shared_used >= 1800 MiB`): `(head.min(24 MiB), 512)` — prevents multi-thousand
-///   tiny-texture WDDM shared-SysRAM floods during highway driving while still
-///   admitting ~102 hero/face/UI textures/s.
-/// - Healthy memory: `(head, u32::MAX)`.
+///   `shared_used >= 1800 MiB`): `(head.min(24 MiB), 512, false)`.
+/// - Healthy memory: `(head, u32::MAX, false)`.
+fn first_upload_window_limits_detail(
+    explicit: Option<u64>,
+    memory: Option<[u64; 4]>,
+    reserve: u64,
+    acute_pressure: bool,
+) -> (u64, u32, bool) {
+    const PRESSURE_COUNT_CAP: u32 = 512;
+    const SHARED_SPILL_BYTES: u64 = 1800u64 << 20;
+    if let Some(cap) = explicit {
+        (cap, u32::MAX, false)
+    } else {
+        let head = crate::resource::first_upload_headroom(memory, reserve);
+        if acute_pressure {
+            (head.min(32 << 20), PRESSURE_COUNT_CAP, true)
+        } else if let Some([budget, used, _, shared_used]) = memory
+            && ((budget > 0 && used >= budget / 100 * 86) || shared_used >= SHARED_SPILL_BYTES)
+        {
+            (head.min(24 << 20), PRESSURE_COUNT_CAP, false)
+        } else {
+            (head, u32::MAX, false)
+        }
+    }
+}
+
+#[cfg(test)]
 fn first_upload_window_limits_with(
     explicit: Option<u64>,
     memory: Option<[u64; 4]>,
     reserve: u64,
     acute_pressure: bool,
 ) -> (u64, u32) {
-    const PRESSURE_COUNT_CAP: u32 = 512;
-    const SHARED_SPILL_BYTES: u64 = 1800u64 << 20;
-    if let Some(cap) = explicit {
-        (cap, u32::MAX)
-    } else {
-        let head = crate::resource::first_upload_headroom(memory, reserve);
-        if acute_pressure {
-            (head.min(32 << 20), PRESSURE_COUNT_CAP)
-        } else if let Some([budget, used, _, shared_used]) = memory
-            && ((budget > 0 && used >= budget / 100 * 86) || shared_used >= SHARED_SPILL_BYTES)
-        {
-            (head.min(24 << 20), PRESSURE_COUNT_CAP)
-        } else {
-            (head, u32::MAX)
-        }
-    }
+    let (cap_bytes, cap_count, _) = first_upload_window_limits_detail(explicit, memory, reserve, acute_pressure);
+    (cap_bytes, cap_count)
 }
 
-fn first_upload_window_limits(memory: Option<[u64; 4]>, reserve: u64) -> (u64, u32) {
+fn first_upload_window_limits_with_acute(
+    memory: Option<[u64; 4]>,
+    reserve: u64,
+    acute_pressure: bool,
+) -> (u64, u32, bool) {
     static EXPLICIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let explicit = EXPLICIT
         .get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB").is_some())
         .then(first_upload_window_bytes);
-    first_upload_window_limits_with(
-        explicit,
-        memory,
-        reserve,
-        crate::residency::acute_physical_pressure(),
-    )
+    first_upload_window_limits_detail(explicit, memory, reserve, acute_pressure)
 }
 
-/// The accounting in [`first_upload_reserve`], kept separate so a test can
-/// prove that small faces do not use a 64 MiB room-check floor as their cost.
-fn first_upload_spend(
+/// Detailed accounting for [`first_upload_spend`], distinguishing oversized
+/// single-request refusals (`bytes > cap_bytes`), count-cap refusals, and
+/// cumulative byte-cap refusals without changing any admission predicate.
+fn first_upload_spend_outcome(
     window: &mut (u64, u64, u32),
     now: u64,
     bytes: u64,
     cap_bytes: u64,
     cap_count: u32,
-) -> bool {
+) -> FirstUploadWindowOutcome {
     if window.0 != now || now.wrapping_sub(window.0) > 1 {
         // A request past the cap is refused and spends nothing: the window
         // starts empty, so the smaller faces of the same window still go.
@@ -2129,17 +2709,40 @@ fn first_upload_spend(
         // starved (a defect named on issue #1496).
         let fits = bytes <= cap_bytes && cap_count > 0;
         *window = (now, if fits { bytes } else { 0 }, u32::from(fits));
-        return fits;
+        return if fits {
+            FirstUploadWindowOutcome::Admitted
+        } else if cap_count == 0 {
+            FirstUploadWindowOutcome::RefusedCount
+        } else {
+            FirstUploadWindowOutcome::OversizedWaiting
+        };
     }
     let spent_bytes = window.1.saturating_add(bytes);
     let spent_count = window.2.saturating_add(1);
     if spent_bytes <= cap_bytes && spent_count <= cap_count {
         window.1 = spent_bytes;
         window.2 = spent_count;
-        true
+        FirstUploadWindowOutcome::Admitted
+    } else if bytes > cap_bytes {
+        FirstUploadWindowOutcome::OversizedWaiting
+    } else if spent_count > cap_count {
+        FirstUploadWindowOutcome::RefusedCount
     } else {
-        false
+        FirstUploadWindowOutcome::RefusedBytes
     }
+}
+
+/// The accounting in [`first_upload_reserve_outcome`], kept separate so a test
+/// can prove that small faces do not use a 64 MiB room-check floor as their cost.
+#[cfg(test)]
+fn first_upload_spend(
+    window: &mut (u64, u64, u32),
+    now: u64,
+    bytes: u64,
+    cap_bytes: u64,
+    cap_count: u32,
+) -> bool {
+    first_upload_spend_outcome(window, now, bytes, cap_bytes, cap_count) == FirstUploadWindowOutcome::Admitted
 }
 
 #[cfg(test)]

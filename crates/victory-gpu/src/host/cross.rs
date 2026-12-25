@@ -289,6 +289,156 @@ const MAX_RING_SLABS: usize = 4;
 const BAR_CROSS_POOL_MOST: u64 = (MAX_RING_SLABS as u64) * (RING_SLAB_BYTES as u64);
 static BAR_CROSS_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Order 1 & Order 3 BAR / cross-copy diagnostics (swapped in [`log`]):
+/// `[0]` trimmed pre-upload bytes actually copied from BAR VRAM slabs,
+/// `[1]` trimmed pre-upload bytes actually copied from SysRAM uploads,
+/// `[2]` BAR slab allocations attempted in-budget that failed (`mapped_card_buffer_local` -> `None`),
+/// `[3]` BAR slab allocations rejected by pool cap or VRAM budget (`cross_bar_room` -> `false`),
+/// `[4]` ring-sized uploads that fell back to dedicated SysRAM because all `MAX_RING_SLABS` were full,
+/// `[5]` large (`> RING_SLAB_BYTES`) uploads that fell back to dedicated SysRAM,
+/// `[6]` `w_bars` overflow fallbacks to `D3D12_GLOBAL_BARRIER` (`> 256` unique buffers),
+/// `[7]` raw `CopyBufferRegion` regions before `G5` coalescing,
+/// `[8]` emitted `CopyBufferRegion` calls after `G5` coalescing.
+static BAR_DIAG: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const BD_PRE_UP_BAR_BYTES: usize = 0;
+const BD_PRE_UP_SYSRAM_BYTES: usize = 1;
+const BD_BAR_ALLOC_FAIL: usize = 2;
+const BD_BAR_BUDGET_REJECT: usize = 3;
+const BD_BAR_RING_FULL: usize = 4;
+const BD_BAR_LARGE_FALLBACK: usize = 5;
+const BD_W_BARS_OVERFLOW: usize = 6;
+const BD_COPY_REGIONS_RAW: usize = 7;
+const BD_COPY_REGIONS_MERGED: usize = 8;
+
+/// Opt-in `VICTORY_CROSS_COALESCE=1` (`Order 3 / G5`): merges strictly
+/// adjacent, physically contiguous `CopyBufferRegion` calls sharing the exact
+/// same underlying distinct source and destination `ID3D12Resource` with zero
+/// intervening barriers and zero reordering (Codex §B3).
+#[inline]
+fn cross_coalesce_on() -> bool {
+    crate::asked_for!("VICTORY_CROSS_COALESCE")
+}
+
+/// One physical `CopyBufferRegion` descriptor (underlying `ID3D12Resource`
+/// identities and physical byte offsets including `Shadow::offset()` /
+/// `PreUpload::base_offset`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PhysicalCopy {
+    dst_raw: usize,
+    dst_off: u64,
+    src_raw: usize,
+    src_off: u64,
+    len: u64,
+}
+
+/// Strictly adjacent, non-reordering physical copy merge check (`Order 3 / G5`):
+/// merges `prev` and `next` ONLY when they target the same underlying distinct
+/// physical `(dst_raw, src_raw)` resources, are non-empty, have strictly
+/// contiguous physical offsets on both sides, and cannot overflow `u64`.
+#[inline]
+fn try_merge_physical_copy(prev: PhysicalCopy, next: PhysicalCopy) -> Option<PhysicalCopy> {
+    if prev.len == 0
+        || next.len == 0
+        || prev.dst_raw != next.dst_raw
+        || prev.src_raw != next.src_raw
+        || prev.dst_raw == prev.src_raw
+    {
+        return None;
+    }
+    if prev.dst_off.checked_add(prev.len) != Some(next.dst_off)
+        || prev.src_off.checked_add(prev.len) != Some(next.src_off)
+    {
+        return None;
+    }
+    let merged_len = prev.len.checked_add(next.len)?;
+    prev.dst_off.checked_add(merged_len)?;
+    prev.src_off.checked_add(merged_len)?;
+    Some(PhysicalCopy {
+        len: merged_len,
+        ..prev
+    })
+}
+
+/// Zero-allocation in-order `CopyBufferRegion` emitter supporting opt-in `G5`
+/// adjacent physical coalescing (`VICTORY_CROSS_COALESCE=1`). Callers MUST
+/// call [`flush`] before emitting any barrier or transitioning phases so no
+/// coalesced copy can ever cross a barrier or dependency boundary.
+struct PhysicalCopyEmitter<'a> {
+    coalesce: bool,
+    pending: Option<(&'a ID3D12Resource, &'a ID3D12Resource, PhysicalCopy)>,
+    raw_regions: u64,
+    merged_regions: u64,
+}
+
+impl<'a> PhysicalCopyEmitter<'a> {
+    #[inline]
+    fn new(coalesce: bool) -> Self {
+        Self {
+            coalesce,
+            pending: None,
+            raw_regions: 0,
+            merged_regions: 0,
+        }
+    }
+
+    /// # Safety
+    /// Same as `ID3D12GraphicsCommandList::CopyBufferRegion`; `dst` and `src`
+    /// must remain live until [`flush`] completes.
+    #[inline]
+    unsafe fn push(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        dst: &'a ID3D12Resource,
+        dst_off: u64,
+        src: &'a ID3D12Resource,
+        src_off: u64,
+        len: u64,
+    ) {
+        self.raw_regions += 1;
+        let next = PhysicalCopy {
+            dst_raw: dst.as_raw() as usize,
+            dst_off,
+            src_raw: src.as_raw() as usize,
+            src_off,
+            len,
+        };
+        if !self.coalesce {
+            // SAFETY: upheld by caller.
+            unsafe { list.CopyBufferRegion(dst, dst_off, src, src_off, len) };
+            self.merged_regions += 1;
+            return;
+        }
+        if let Some((p_dst, p_src, prev)) = self.pending
+            && let Some(merged) = try_merge_physical_copy(prev, next)
+        {
+            self.pending = Some((p_dst, p_src, merged));
+            return;
+        }
+        // SAFETY: upheld by caller.
+        unsafe { self.flush(list) };
+        self.pending = Some((dst, src, next));
+    }
+
+    /// # Safety
+    /// `list` must be open and any pending `dst`/`src` resources live.
+    #[inline]
+    unsafe fn flush(&mut self, list: &ID3D12GraphicsCommandList) {
+        if let Some((dst, src, copy)) = self.pending.take() {
+            // SAFETY: upheld by caller.
+            unsafe { list.CopyBufferRegion(dst, copy.dst_off, src, copy.src_off, copy.len) };
+            self.merged_regions += 1;
+        }
+    }
+
+    #[inline]
+    fn record_stats(&self) {
+        if self.raw_regions != 0 {
+            BAR_DIAG[BD_COPY_REGIONS_RAW].fetch_add(self.raw_regions, Ordering::Relaxed);
+            BAR_DIAG[BD_COPY_REGIONS_MERGED].fetch_add(self.merged_regions, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Whether [`CROSS_RING`] prefers Resizable BAR `D3D12_HEAP_TYPE_GPU_UPLOAD`
 /// VRAM slabs (`VICTORY_CROSS_BAR=0` disables; on by default in production so
 /// `Xfer:CrossSync` reads pre-uploads at full GDDR6X bandwidth instead of
@@ -531,18 +681,28 @@ fn take_pooled_upload(host: &Host, need: usize) -> Option<PooledUpload> {
             ring.iter().filter(|s| s.is_some()).count() < MAX_RING_SLABS
         };
         let made_slab = if can_add {
-            if cross_bar_on()
-                && cross_bar_room(host, RING_SLAB_BYTES as u64)
-                && let Some((buffer, ptr)) = host.mapped_card_buffer_local(RING_SLAB_BYTES as u64, false)
-            {
-                BAR_CROSS_BYTES.fetch_add(RING_SLAB_BYTES as u64, Ordering::Relaxed);
-                name(&buffer, || "cross-shadow pre-upload ring (BAR 32 MiB)".into());
-                Some((buffer, ptr, false, true))
+            if cross_bar_on() && host.mapped_card_memory() {
+                if cross_bar_room(host, RING_SLAB_BYTES as u64) {
+                    if let Some((buffer, ptr)) = host.mapped_card_buffer_local(RING_SLAB_BYTES as u64, false) {
+                        BAR_CROSS_BYTES.fetch_add(RING_SLAB_BYTES as u64, Ordering::Relaxed);
+                        name(&buffer, || "cross-shadow pre-upload ring (BAR 32 MiB)".into());
+                        Some((buffer, ptr, false, true))
+                    } else {
+                        BAR_DIAG[BD_BAR_ALLOC_FAIL].fetch_add(1, Ordering::Relaxed);
+                        host.upload_buffer_maybe_wb(RING_SLAB_BYTES as u64, true)
+                            .map(|(buffer, ptr, is_wb)| (buffer, ptr, is_wb, false))
+                    }
+                } else {
+                    BAR_DIAG[BD_BAR_BUDGET_REJECT].fetch_add(1, Ordering::Relaxed);
+                    host.upload_buffer_maybe_wb(RING_SLAB_BYTES as u64, true)
+                        .map(|(buffer, ptr, is_wb)| (buffer, ptr, is_wb, false))
+                }
             } else {
                 host.upload_buffer_maybe_wb(RING_SLAB_BYTES as u64, true)
                     .map(|(buffer, ptr, is_wb)| (buffer, ptr, is_wb, false))
             }
         } else {
+            BAR_DIAG[BD_BAR_RING_FULL].fetch_add(1, Ordering::Relaxed);
             None
         };
         if let Some((buffer, ptr, is_wb, on_card)) = made_slab {
@@ -582,6 +742,8 @@ fn take_pooled_upload(host: &Host, need: usize) -> Option<PooledUpload> {
                 ring_ticket: Some((slab_idx, ticket)),
             });
         }
+    } else {
+        BAR_DIAG[BD_BAR_LARGE_FALLBACK].fetch_add(1, Ordering::Relaxed);
     }
     let cap = aligned.next_power_of_two().max(64 << 10);
     let (buffer, ptr, is_wb) = host.upload_buffer_maybe_wb(cap as u64, true)?;
@@ -1466,6 +1628,8 @@ pub(super) fn record_same_list_sync(
         }
     }
     let mut bytes_copied = 0u64;
+    let coalesce = cross_coalesce_on();
+    let _cm_span = crate::cardmeter::NamedSpanGuard::begin(&list.list, "xfer_cross_sync");
     if let Some(list7) = list.enhanced_list7() {
         let make_barrier = |res: &ID3D12Resource,
                             sb: D3D12_BARRIER_SYNC,
@@ -1536,10 +1700,13 @@ pub(super) fn record_same_list_sync(
         // were clamped to each resource's width.
         unsafe {
             list7.Barrier(&pre_group);
+            let mut emitter = PhysicalCopyEmitter::new(coalesce);
             for &(writer, r_off, w_off, len, ..) in &valid {
-                list.list.CopyBufferRegion(&reader.buffer, r_off, &writer.buffer, w_off, len);
+                emitter.push(&list.list, &reader.buffer, r_off, &writer.buffer, w_off, len);
                 bytes_copied += len;
             }
+            emitter.flush(&list.list);
+            emitter.record_stats();
         }
         drop_barriers(&mut pre);
 
@@ -1603,10 +1770,13 @@ pub(super) fn record_same_list_sync(
         // without assuming legacy state tracking on implicitly promoted buffers.
         unsafe {
             crate::barstat::rb(&list.list, &legacy_sync);
+            let mut emitter = PhysicalCopyEmitter::new(coalesce);
             for &(writer, r_off, w_off, len, ..) in &valid {
-                list.list.CopyBufferRegion(&reader.buffer, r_off, &writer.buffer, w_off, len);
+                emitter.push(&list.list, &reader.buffer, r_off, &writer.buffer, w_off, len);
                 bytes_copied += len;
             }
+            emitter.flush(&list.list);
+            emitter.record_stats();
             crate::barstat::rb(&list.list, &legacy_sync);
         }
     }
@@ -3359,7 +3529,10 @@ unsafe fn record_body_on_open_list(
 ) -> windows::core::Result<(u64, u64, u64)> {
     let mut bytes_copied = 0u64;
     let mut pre_upload_bytes = 0u64;
+    let mut pre_up_bar_bytes = 0u64;
+    let mut pre_up_sysram_bytes = 0u64;
     let mut rehashed = 0u64;
+    let coalesce = cross_coalesce_on();
     // Resource pointer -> `(resource_ref, current_state)` via index into
     // `uploads` or `ops` so we can transition every touched buffer back to `COMMON`.
     #[derive(Clone, Copy)]
@@ -3382,6 +3555,7 @@ unsafe fn record_body_on_open_list(
     // buffer is live, in `COMMON` (`GENERIC_READ` for uploads), and in bounds.
     unsafe {
         let _marker = crate::host::markers::scoped_list(list, "Xfer:CrossSync");
+        let _cm_span = crate::cardmeter::NamedSpanGuard::begin(list, "xfer_cross_sync");
             // Flush prior shader/copy accesses on the queue before copying from
             // `ops` writers or overwriting `ops` readers / `PreUpload` destinations.
             // Prefer per-buffer Enhanced barriers (capped at 256 unique buffers) so
@@ -3467,6 +3641,9 @@ unsafe fn record_body_on_open_list(
                     if !overflow && !w_bars.is_empty() {
                         place::emit_buf_barriers(list7, &w_bars);
                     } else {
+                        if overflow {
+                            BAR_DIAG[BD_W_BARS_OVERFLOW].fetch_add(1, Ordering::Relaxed);
+                        }
                         let g = [D3D12_GLOBAL_BARRIER {
                             SyncBefore: place::BUF_SYNC_ALL,
                             SyncAfter: D3D12_BARRIER_SYNC_COPY,
@@ -3474,6 +3651,10 @@ unsafe fn record_body_on_open_list(
                             AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
                         }];
                         crate::barstat::enhanced(1, 0, 0);
+                        crate::barstat::note_enhanced_global_sync(
+                            g[0].SyncBefore == D3D12_BARRIER_SYNC_ALL,
+                            g[0].SyncAfter == D3D12_BARRIER_SYNC_ALL,
+                        );
                         list7.Barrier(&[D3D12_BARRIER_GROUP {
                             Type: D3D12_BARRIER_TYPE_GLOBAL,
                             NumBarriers: 1,
@@ -3517,6 +3698,7 @@ unsafe fn record_body_on_open_list(
                 }
                 let mut segs: Vec<(usize, usize)> = Vec::new();
                 let mut next_segs: Vec<(usize, usize)> = Vec::new();
+                let mut emitter = PhysicalCopyEmitter::new(coalesce);
                 for u in uploads.iter() {
                     for (dst, runs) in &u.items {
                         for &(run_from, run_to, src_off) in runs {
@@ -3549,7 +3731,8 @@ unsafe fn record_body_on_open_list(
                             }
                             for &(a, b) in &segs {
                                 let len = (b - a) as u64;
-                                list.CopyBufferRegion(
+                                emitter.push(
+                                    list,
                                     &dst.buffer,
                                     dst.offset(a as u64),
                                     &u.upload.buffer,
@@ -3558,10 +3741,16 @@ unsafe fn record_body_on_open_list(
                                 );
                                 bytes_copied += len;
                                 pre_upload_bytes += len;
+                                if u.upload.on_card {
+                                    pre_up_bar_bytes += len;
+                                } else {
+                                    pre_up_sysram_bytes += len;
+                                }
                             }
                         }
                     }
                 }
+                emitter.flush(list);
                 // Pre-batch upload destinations whose first `ops` role is `writer`.
                 if !state_map.is_empty() && !ops.is_empty() {
                     let flip = prebatch_upload_writers(
@@ -3610,11 +3799,13 @@ unsafe fn record_body_on_open_list(
                         }
                     }
                     if step_n > 0 {
+                        emitter.flush(list);
                         let bars = std::slice::from_raw_parts(step_bars.as_ptr().cast(), step_n);
                         place::emit_buf_barriers(list7, bars);
                     }
                     let len = (op.hi - op.lo) as u64;
-                    list.CopyBufferRegion(
+                    emitter.push(
+                        list,
                         &op.reader.buffer,
                         op.reader.offset(op.lo as u64),
                         &op.writer.buffer,
@@ -3623,6 +3814,8 @@ unsafe fn record_body_on_open_list(
                     );
                     bytes_copied += len;
                 }
+                emitter.flush(list);
+                emitter.record_stats();
                 // 3. Re-hash carded readers so `card_check` won't mistake forwarded bytes
                 // for shader writes of a later submission.
                 if let Some(shared) = CARD_SHARED.get() {
@@ -3710,6 +3903,7 @@ unsafe fn record_body_on_open_list(
                 }
                 let mut segs: Vec<(usize, usize)> = Vec::new();
                 let mut next_segs: Vec<(usize, usize)> = Vec::new();
+                let mut emitter = PhysicalCopyEmitter::new(coalesce);
                 for u in uploads.iter() {
                     for (dst, runs) in &u.items {
                         for &(run_from, run_to, src_off) in runs {
@@ -3742,7 +3936,8 @@ unsafe fn record_body_on_open_list(
                             }
                             for &(a, b) in &segs {
                                 let len = (b - a) as u64;
-                                list.CopyBufferRegion(
+                                emitter.push(
+                                    list,
                                     &dst.buffer,
                                     dst.offset(a as u64),
                                     &u.upload.buffer,
@@ -3751,10 +3946,16 @@ unsafe fn record_body_on_open_list(
                                 );
                                 bytes_copied += len;
                                 pre_upload_bytes += len;
+                                if u.upload.on_card {
+                                    pre_up_bar_bytes += len;
+                                } else {
+                                    pre_up_sysram_bytes += len;
+                                }
                             }
                         }
                     }
                 }
+                emitter.flush(list);
                 // 2. Cross-shadow GPU-to-GPU copies from in-flight writers to readers.
                 for (i, op) in ops.iter().enumerate() {
                     let w_raw = op.writer.buffer.as_raw() as usize;
@@ -3762,6 +3963,7 @@ unsafe fn record_body_on_open_list(
                         std::collections::hash_map::Entry::Occupied(mut e) => {
                             let cur = &mut e.get_mut().1;
                             if *cur != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                                emitter.flush(list);
                                 crate::barstat::rb(list, &[transition(&op.writer.buffer, *cur, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                                 *cur = D3D12_RESOURCE_STATE_COPY_SOURCE;
                             }
@@ -3775,6 +3977,7 @@ unsafe fn record_body_on_open_list(
                         std::collections::hash_map::Entry::Occupied(mut e) => {
                             let cur = &mut e.get_mut().1;
                             if *cur != D3D12_RESOURCE_STATE_COPY_DEST {
+                                emitter.flush(list);
                                 crate::barstat::rb(list, &[transition(&op.reader.buffer, *cur, D3D12_RESOURCE_STATE_COPY_DEST)]);
                                 *cur = D3D12_RESOURCE_STATE_COPY_DEST;
                             }
@@ -3785,7 +3988,8 @@ unsafe fn record_body_on_open_list(
                         }
                     }
                     let len = (op.hi - op.lo) as u64;
-                    list.CopyBufferRegion(
+                    emitter.push(
+                        list,
                         &op.reader.buffer,
                         op.reader.offset(op.lo as u64),
                         &op.writer.buffer,
@@ -3794,6 +3998,8 @@ unsafe fn record_body_on_open_list(
                     );
                     bytes_copied += len;
                 }
+                emitter.flush(list);
+                emitter.record_stats();
                 // If any carded reader already has `card_before` piece hashes, re-hash
                 // its touched 64 KiB pieces so future `card_check` passes do not treat
                 // these forwarded bytes as shader writes of a later submission.
@@ -3861,6 +4067,12 @@ unsafe fn record_body_on_open_list(
                     crate::barstat::rb(list, &done);
                 }
             }
+        if pre_up_bar_bytes != 0 {
+            BAR_DIAG[BD_PRE_UP_BAR_BYTES].fetch_add(pre_up_bar_bytes, Ordering::Relaxed);
+        }
+        if pre_up_sysram_bytes != 0 {
+            BAR_DIAG[BD_PRE_UP_SYSRAM_BYTES].fetch_add(pre_up_sysram_bytes, Ordering::Relaxed);
+        }
         Ok((bytes_copied, pre_upload_bytes, rehashed))
     }
 }
@@ -3960,6 +4172,7 @@ pub(super) fn record_into(
     // uploads), and every offset+length lies inside its buffer.
     let recorded = unsafe {
         (|| -> windows::core::Result<(ID3D12CommandList, u64, u64, u64)> {
+            crate::cardmeter::cancel_list(list);
             allocator.Reset()?;
             list.Reset(allocator, None)?;
             let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync);
@@ -3973,7 +4186,10 @@ pub(super) fn record_into(
     };
     let (cl, bytes_copied, pre_upload_bytes, rehashed) = match recorded {
         Ok(res) => res,
-        Err(e) => fail(format_args!("cross-shadow GPU copy list could not be recorded ({e})")),
+        Err(e) => {
+            crate::cardmeter::cancel_list(list);
+            fail(format_args!("cross-shadow GPU copy list could not be recorded ({e})"))
+        }
     };
     store_recorded(ops, uploads, slot, Some(prelude), bytes_copied, pre_upload_bytes, rehashed);
     Some(cl)
@@ -3996,6 +4212,7 @@ pub(super) fn give_back(work: CrossWork) {
     if let Some(rec) = work.recorded.lock().unwrap_or_else(|e| e.into_inner()).take() {
         return_pooled_uploads(rec.uploads);
         if let Some(prelude) = rec.prelude {
+            crate::cardmeter::cancel_list(&prelude.1);
             CROSS_WORK.lock().unwrap_or_else(|e| e.into_inner()).push(prelude);
         }
     }
@@ -4007,14 +4224,40 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let ow: [u64; 5] = std::array::from_fn(|i| OTHER_WAIT_WHY[i].swap(0, Ordering::Relaxed));
+    let bd: [u64; 9] = std::array::from_fn(|i| BAR_DIAG[i].swap(0, Ordering::Relaxed));
+    let (bar_live_slabs, bar_retained_slabs) = {
+        let ring = CROSS_RING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = 0usize;
+        let mut retained = 0usize;
+        for slab in ring.iter().flatten() {
+            if slab.on_card {
+                retained += 1;
+                if !slab.state.live.is_empty() {
+                    live += 1;
+                }
+            }
+        }
+        (live, retained)
+    };
     tracing::info!(
-        "cross-shadow GPU syncs per frame (VICTORY_CROSS_SHADOW_SYNC=1): {:.2} ops ({:.1} KB total, {:.1} KB pre-up, BAR {} MB) in {:.2} submissions; \
+        "cross-shadow GPU syncs per frame (VICTORY_CROSS_SHADOW_SYNC=1): {:.2} ops ({:.1} KB total, {:.1} KB pre-up [bar={:.1} KB sysram={:.1} KB], BAR {} MB, bar_live_slabs={}, bar_retained_slabs={}, bar_alloc_fail={}, bar_budget_reject={}, bar_ring_full={}, bar_large_dedicated_fallback={}, w_bars_overflow={}, copy_regions={:.1}->{:.1}) in {:.2} submissions; \
          {:.2} fallback waits ({:.2} other: land={:.2} bk={:.2} tb={:.2} own={:.2} lw={:.2}), {:.2} non-carded fence waits, {:.2} pre-uploads, {:.2} reader rehashes, \
          {:.2} join_cross_raw, {:.2} intra_cuts ({:.2} spliced, {:.2} mid_batches), {:.2} intra_part_raw, {:.2} same_list_raw ({:.2} synced, {:.1} KB)",
         s[0] as f64 / frames,
         s[1] as f64 / 1024.0 / frames,
         s[14] as f64 / 1024.0 / frames,
+        bd[BD_PRE_UP_BAR_BYTES] as f64 / 1024.0 / frames,
+        bd[BD_PRE_UP_SYSRAM_BYTES] as f64 / 1024.0 / frames,
         BAR_CROSS_BYTES.load(Ordering::Relaxed) >> 20,
+        bar_live_slabs,
+        bar_retained_slabs,
+        bd[BD_BAR_ALLOC_FAIL],
+        bd[BD_BAR_BUDGET_REJECT],
+        bd[BD_BAR_RING_FULL],
+        bd[BD_BAR_LARGE_FALLBACK],
+        bd[BD_W_BARS_OVERFLOW],
+        bd[BD_COPY_REGIONS_RAW] as f64 / frames,
+        bd[BD_COPY_REGIONS_MERGED] as f64 / frames,
         s[2] as f64 / frames,
         s[3] as f64 / frames,
         s[7] as f64 / frames,

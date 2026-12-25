@@ -396,14 +396,18 @@ fn a_branch_on_a_constant_goes_one_way() {
     m.set_phi(q, vec![(p, meet), (y, other)]);
     m.call(join, writes, vec![q, q]);
     m.optimise(ALL);
-    assert!(matches!(m.blocks[then].term, Some(Term::Br(t)) if t == deep));
-    assert_eq!(stores(&m, meet), [[x, x]]);
+    // `prune` collapses `then -> deep` and `merge_single_pred_blocks` merges the
+    // unconditional chain `then -> deep -> meet` directly into `then -> join`.
+    assert!(matches!(m.blocks[then].term, Some(Term::Br(t)) if t == join));
+    assert_eq!(stores(&m, then), [[x, x]]);
     assert!(m.blocks[meet].phis.is_empty());
     assert_eq!(body(&m, never), 0, "emptied: nothing reaches it");
+    assert_eq!(body(&m, deep), 0, "merged into then");
+    assert_eq!(body(&m, meet), 0, "merged into then");
     let Op::Phi(incoming) = &m.insts[m.blocks[join].phis[0] as usize].op else {
         panic!()
     };
-    assert_eq!(incoming, &vec![(x, meet), (y, other)]);
+    assert_eq!(incoming, &vec![(x, then), (y, other)]);
     let _ = b;
     m.write();
 }
@@ -4029,5 +4033,1196 @@ fn hoist_heap_cbv_requires_must_exec_and_cascades_bit_exact_f32() {
     assert!(in_block(&m, cond_blk, ld_dom2), "conditional cross-offset heap CBV must NOT speculatively hoist");
     assert!(in_block(&m, cond_blk, ld_cond), "unproven conditional heap CBV must NOT hoist");
     assert!(in_block(&m, head, ld_noncbv), "non-CBuffer annotated handle must NOT hoist");
+    let _ = m.write();
+}
+
+#[test]
+fn coalesce_raw_buffer_loads_mixed_f32_and_i32_with_bitcasts_and_guards() {
+    let mut m = Module::default();
+    let i32_t = m.int(32);
+    let i8_t = m.int(8);
+    let f32_t = m.float();
+    let void = m.void();
+    let p_i8 = m.ptr_in(i8_t, 0);
+    let handle_t = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let res_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32_t, f32_t, f32_t, f32_t, i32_t]);
+    let res_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32_t, i32_t, i32_t, i32_t, i32_t]);
+    let ty_rd_i = m.func_ty(i32_t, vec![]);
+    let ty_rd_h = m.func_ty(handle_t, vec![]);
+    let ty_load_f = m.func_ty(res_f32, vec![i32_t, handle_t, i32_t, i32_t, i8_t, i32_t]);
+    let ty_load_i = m.func_ty(res_i32, vec![i32_t, handle_t, i32_t, i32_t, i8_t, i32_t]);
+    let ty_store_i = m.func_ty(void, vec![i32_t, handle_t, i32_t, i32_t, i32_t]);
+    let ty_sink = m.func_ty(void, vec![f32_t, i32_t]);
+    let rd_i = m.function("rd_i", ty_rd_i, None, false);
+    let rd_h = m.function("rd_h", ty_rd_h, None, false);
+    let raw_f = m.function("dx.op.rawBufferLoad.f32", ty_load_f, Some(Attr::ReadOnly), false);
+    let raw_i = m.function("dx.op.rawBufferLoad.i32", ty_load_i, Some(Attr::ReadOnly), false);
+    let raw_store = m.function("dx.op.rawBufferStore.i32", ty_store_i, None, false);
+    let sink = m.function("sink", ty_sink, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+
+    let b0 = m.new_block();
+    let b1 = m.new_block();
+    let h = m.call(b0, rd_h, vec![]);
+    let idx = m.call(b0, rd_i, vec![]);
+    let (op_load, op_store) = (m.i32(139), m.i32(140));
+    let (undef, mask1, mask3, align4) = (
+        m.undef(i32_t),
+        m.int_const(i8_t, 1),
+        m.int_const(i8_t, 3),
+        m.i32(4),
+    );
+    let (k0, k4, k8, k12, k16, k20, k32, k36) = (
+        m.i32(0),
+        m.i32(4),
+        m.i32(8),
+        m.i32(12),
+        m.i32(16),
+        m.i32(20),
+        m.i32(32),
+        m.i32(36),
+    );
+    let base16 = m.bin(b0, Bin::Shl, idx, k4);
+
+    // 1. f32-first mixed 4-dword run: [f32 vec2 @ +0, i32 scalar @ +8, f32 scalar @ +12]
+    //    with one float consumer in a dominated successor block `b1` -> single wide
+    //    `rawBufferLoad.i32` (`mask = 15`), bitcasts ONLY for float consumers.
+    let lf0 = m.call(b0, raw_f, vec![op_load, h, base16, undef, mask3, align4]);
+    let a8 = m.bin(b0, Bin::Add, base16, k8);
+    let li2 = m.call(b0, raw_i, vec![op_load, h, a8, undef, mask1, align4]);
+    let a12 = m.bin(b0, Bin::Add, base16, k12);
+    let lf3 = m.call(b0, raw_f, vec![op_load, h, a12, undef, mask1, align4]);
+    let f_x = m.extract(b0, lf0, 0);
+    let f_y = m.extract(b0, lf0, 1);
+    let i_z = m.extract(b0, li2, 0);
+
+    // 2. i32-first mixed 2-dword run: [i32 @ +16, f32 @ +20] -> single wide `rawBufferLoad.i32` (`mask = 3`).
+    let a16 = m.bin(b0, Bin::Add, base16, k16);
+    let a20 = m.bin(b0, Bin::Add, base16, k20);
+    let g_i0 = m.call(b0, raw_i, vec![op_load, h, a16, undef, mask1, align4]);
+    let g_f1 = m.call(b0, raw_f, vec![op_load, h, a20, undef, mask1, align4]);
+    let gi_x = m.extract(b0, g_i0, 0);
+    let gf_y = m.extract(b0, g_f1, 0);
+
+    // 3. Negative: status extract (lane == 4) on one load MUST prevent mixed coalescing!
+    let a32 = m.bin(b0, Bin::Add, base16, k32);
+    let a36 = m.bin(b0, Bin::Add, base16, k36);
+    let s_i = m.call(b0, raw_i, vec![op_load, h, a32, undef, mask1, align4]);
+    let s_f = m.call(b0, raw_f, vec![op_load, h, a36, undef, mask1, align4]);
+    let si_v = m.extract(b0, s_i, 0);
+    let si_stat = m.extract(b0, s_i, 4);
+    let sf_v = m.extract(b0, s_f, 0);
+
+    // 4. Negative: intervening aliasing store prevents mixed coalescing!
+    let w_f = m.call(b0, raw_f, vec![op_load, h, k0, undef, mask1, align4]);
+    m.call(b0, raw_store, vec![op_store, h, k4, undef, si_stat]);
+    let w_i = m.call(b0, raw_i, vec![op_load, h, k4, undef, mask1, align4]);
+    let wf_v = m.extract(b0, w_f, 0);
+    let wi_v = m.extract(b0, w_i, 0);
+
+    m.terminate(b0, Term::Br(b1));
+    // Cross-block extract of `lf3` in dominated successor `b1`:
+    let f_w = m.extract(b1, lf3, 0);
+    let fsum0 = m.bin(b1, Bin::Add, f_x, f_y);
+    let fsum1 = m.bin(b1, Bin::Add, fsum0, f_w);
+    let fsum2 = m.bin(b1, Bin::Add, fsum1, gf_y);
+    let fsum3 = m.bin(b1, Bin::Add, fsum2, sf_v);
+    let fsum4 = m.bin(b1, Bin::Add, fsum3, wf_v);
+    let isum0 = m.bin(b1, Bin::Add, i_z, gi_x);
+    let isum1 = m.bin(b1, Bin::Add, isum0, si_v);
+    let isum2 = m.bin(b1, Bin::Add, isum1, wi_v);
+    m.call(b1, sink, vec![fsum4, isum2]);
+    m.terminate(b1, Term::Ret);
+
+    m.optimise(LOADS | DEAD);
+
+    let V::Func(f32_id) = raw_f else { unreachable!() };
+    let V::Func(i32_id) = raw_i else { unreachable!() };
+    let mut f_masks = Vec::new();
+    let mut i_masks = Vec::new();
+    for &id in &m.blocks[b0].body {
+        if let Op::Call(f, args) = &m.insts[id as usize].op {
+            if *f == f32_id {
+                f_masks.push(m.int_k(args[4]).unwrap().1);
+            } else if *f == i32_id {
+                i_masks.push(m.int_k(args[4]).unwrap().1);
+            }
+        }
+    }
+    // Coalesced: 4-dword mixed (mask=15) + 2-dword mixed (mask=3) as i32;
+    // Uncoalesced: status-checked (i32 mask=1, f32 mask=1) + store-split (f32 mask=1, i32 mask=1).
+    assert_eq!(i_masks, vec![15, 3, 1, 1], "mixed f32/i32 runs must coalesce into wide rawBufferLoad.i32");
+    assert_eq!(f_masks, vec![1, 1], "only uncoalescable f32 loads should remain");
+
+    // Verify cross-block float extract `f_w` in `b1` was rewritten to `Bitcast(new_extract)`
+    // with `new_extract` inserted immediately before `f_w` in `b1`.
+    let V::Inst(fw_id) = f_w else { unreachable!() };
+    let fw_pos = m.blocks[b1].body.iter().position(|&id| id == fw_id).expect("f_w in b1");
+    assert!(fw_pos >= 1, "new i32 extract must precede rewritten f_w bitcast in b1");
+    let Op::Cast(Cast::Bitcast, V::Inst(ex_before)) = m.insts[fw_id as usize].op else {
+        panic!("f_w must be rewritten to Bitcast");
+    };
+    assert_eq!(m.blocks[b1].body[fw_pos - 1], ex_before);
+    assert_eq!(m.insts[fw_id as usize].ty, f32_t);
+    assert_eq!(m.insts[ex_before as usize].ty, i32_t);
+    assert!(matches!(m.insts[ex_before as usize].op, Op::Extract(_, 3)));
+
+    // Verify i32 consumer `i_z` was NOT given an unnecessary bitcast.
+    let V::Inst(iz_id) = i_z else { unreachable!() };
+    assert!(matches!(m.insts[iz_id as usize].op, Op::Extract(_, 2)));
+
+    let _ = m.write();
+}
+
+#[test]
+fn clear_uniform_handle_flags_binding_readonly_and_divergent_wave_soundness() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i8t = m.int(8);
+    let i1t = m.int(1);
+    let void = m.void();
+    let p_i8 = m.ptr(i8t);
+    let handle_t = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+    let res_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+
+    let gid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let wrlf_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let bind_fn_ty = m.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+    let heap_fn_ty = m.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+    let load_ty = m.func_ty(res_i32, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+    let sink_ty = m.func_ty(void, vec![handle_t, handle_t, handle_t, handle_t, handle_t]);
+
+    let gid = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+    let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+    // Match production `emit/lower.rs` (`Attr::NoUnwind`, NOT `ReadNone`) so
+    // dominator-tree CSE never silently eliminates the divergent-branch wave op.
+    let wrlf = m.function("dx.op.waveReadLaneFirst.i32", wrlf_ty, Some(Attr::NoUnwind), false);
+    let mk_bind = m.function("dx.op.createHandleFromBinding", bind_fn_ty, Some(Attr::ReadNone), false);
+    let mk_heap = m.function("dx.op.createHandleFromHeap", heap_fn_ty, Some(Attr::ReadNone), false);
+    let raw_load = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+    let sink = m.function("sink", sink_ty, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+
+    let b0 = m.new_block();
+    let b_then = m.new_block();
+    let b_else = m.new_block();
+    let b_join = m.new_block();
+
+    let (k0, k4, k1, op_gid, op_tid, op_wrlf, op_bind, op_heap, op_load) = (
+        m.i32(0),
+        m.i32(4),
+        m.i32(1),
+        m.i32(94),
+        m.i32(93),
+        m.i32(118),
+        m.i32(217),
+        m.i32(218),
+        m.i32(139),
+    );
+    let (yes, no, undef, mask1) = (m.bool(true), m.bool(false), m.undef(i32t), m.int_const(i8t, 1));
+    let g = m.call(b0, gid, vec![op_gid, k0]);
+    let t = m.call(b0, tid, vec![op_tid, k0]);
+
+    let (k10, c_srv, c_uav) = (m.i32(10), m.int_const(i8t, 0), m.int_const(i8t, 1));
+    // 1. Unannotated SRV binding (class=0, lower=0 <= upper=10) -> read-only ->
+    //    uniform rawBufferLoad propagates uniformity to clear downstream heap nonUniform.
+    let srv_bind = m.aggregate(bind_t, &[k0, k10, k0, c_srv]);
+    let h_srv = m.call(b0, mk_bind, vec![op_bind, srv_bind, g, yes]);
+    let ld_srv = m.call(b0, raw_load, vec![op_load, h_srv, k0, undef, mask1, k4]);
+    let idx_srv = m.extract(b0, ld_srv, 0);
+    let heap_from_srv = m.call(b0, mk_heap, vec![op_heap, idx_srv, no, yes]);
+
+    // 2. Unannotated UAV binding (class=1) -> writable -> rawBufferLoad MUST NOT
+    //    be treated as read-only uniform, so downstream heap keeps nonUniform=true!
+    let uav_bind = m.aggregate(bind_t, &[k0, k10, k0, c_uav]);
+    let h_uav = m.call(b0, mk_bind, vec![op_bind, uav_bind, g, yes]);
+    let ld_uav = m.call(b0, raw_load, vec![op_load, h_uav, k0, undef, mask1, k4]);
+    let idx_uav = m.extract(b0, ld_uav, 0);
+    let heap_from_uav = m.call(b0, mk_heap, vec![op_heap, idx_uav, no, yes]);
+
+    // 3. Uniform-CF waveReadLaneFirst in `b0` -> safe to clear nonUniform=false.
+    let u_wave = m.call(b0, wrlf, vec![op_wrlf, t]);
+    let heap_from_unif_wave = m.call(b0, mk_heap, vec![op_heap, u_wave, no, yes]);
+
+    // 4. Divergent branch + merge: waveReadLaneFirst inside divergent `b_then`
+    //    and PHI at divergent `b_join` MUST strictly preserve nonUniform=true!
+    let div_cond = m.cmp(b0, pred::EQ, t, k0);
+    m.terminate(b0, Term::CondBr(div_cond, b_then, b_else));
+
+    let div_wave = m.call(b_then, wrlf, vec![op_wrlf, t]);
+    let heap_in_div_branch = m.call(b_then, mk_heap, vec![op_heap, div_wave, no, yes]);
+    m.terminate(b_then, Term::Br(b_join));
+
+    m.terminate(b_else, Term::Br(b_join));
+
+    let phi_idx = m.phi(b_join, i32t);
+    m.set_phi(phi_idx, vec![(div_wave, b_then), (k1, b_else)]);
+    let heap_at_div_merge = m.call(b_join, mk_heap, vec![op_heap, phi_idx, no, yes]);
+    let phi_h = m.phi(b_join, handle_t);
+    m.set_phi(phi_h, vec![(heap_in_div_branch, b_then), (heap_from_srv, b_else)]);
+    m.call(
+        b_join,
+        sink,
+        vec![heap_from_srv, heap_from_uav, heap_from_unif_wave, phi_h, heap_at_div_merge],
+    );
+    m.terminate(b_join, Term::Ret);
+
+    m.optimise(ALL);
+
+    let non_unif = |m: &Module, v: V| -> u64 {
+        let V::Inst(id) = v else { panic!("expected inst") };
+        let Op::Call(_, args) = &m.insts[id as usize].op else { panic!("expected call") };
+        m.int_k(args[3]).unwrap().1
+    };
+    let inst_in_block = |m: &Module, b: usize, v: V| -> bool {
+        let V::Inst(id) = v else { return false };
+        m.blocks[b].body.contains(&id)
+    };
+    let heap_idx_arg = |m: &Module, v: V| -> V {
+        let V::Inst(id) = v else { panic!("expected inst") };
+        let Op::Call(_, args) = &m.insts[id as usize].op else { panic!("expected call") };
+        args[1]
+    };
+
+    // Verify the CFG, wave ops, handle index operands, and divergent PHI all
+    // survived optimisation intact (not silently CSE'd or pruned away).
+    let reached = m.reached();
+    assert!(reached[b0] && reached[b_then] && reached[b_else] && reached[b_join]);
+    assert_ne!(u_wave, div_wave);
+    assert!(inst_in_block(&m, b0, u_wave), "uniform-CF wave op must survive in b0");
+    assert!(inst_in_block(&m, b_then, div_wave), "divergent-CF wave op must survive in b_then");
+    assert!(inst_in_block(&m, b0, heap_from_unif_wave), "uniform wave handle must survive in b0");
+    assert!(inst_in_block(&m, b_then, heap_in_div_branch), "divergent wave handle must survive in b_then");
+    assert!(inst_in_block(&m, b_join, heap_at_div_merge), "divergent merge handle must survive in b_join");
+    assert_eq!(heap_idx_arg(&m, heap_from_unif_wave), u_wave);
+    assert_eq!(heap_idx_arg(&m, heap_in_div_branch), div_wave);
+    assert_eq!(heap_idx_arg(&m, heap_at_div_merge), phi_idx);
+    let V::Inst(phi_id) = phi_idx else { unreachable!() };
+    assert!(m.blocks[b_join].phis.contains(&phi_id), "divergent PHI must survive in b_join");
+    assert!(
+        matches!(&m.insts[phi_id as usize].op, Op::Phi(inc) if inc.contains(&(div_wave, b_then)) && inc.contains(&(k1, b_else))),
+        "divergent PHI must keep incoming (div_wave, b_then) and (k1, b_else)"
+    );
+
+    assert_eq!(non_unif(&m, h_srv), 0, "SRV binding with uniform index clears nonUniform");
+    assert_eq!(non_unif(&m, h_uav), 0, "UAV binding itself has uniform index");
+    assert_eq!(non_unif(&m, heap_from_srv), 0, "load from unannotated SRV binding propagates uniformity");
+    assert_eq!(non_unif(&m, heap_from_uav), 1, "load from unannotated UAV binding MUST keep nonUniform=true");
+    assert_eq!(non_unif(&m, heap_from_unif_wave), 0, "uniform-CF waveReadLaneFirst clears nonUniform");
+    assert_eq!(non_unif(&m, heap_in_div_branch), 1, "divergent-CF waveReadLaneFirst MUST keep nonUniform=true");
+    assert_eq!(non_unif(&m, heap_at_div_merge), 1, "divergent-merge PHI MUST keep nonUniform=true");
+    let _ = m.write();
+}
+
+#[test]
+fn post_rebranch_clears_uniform_handle_and_coalesces_raw_loads() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i8t = m.int(8);
+    let i1t = m.int(1);
+    let f32t = m.float();
+    let void = m.void();
+    let p_i8 = m.ptr(i8t);
+    let handle_t = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let res_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let res_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+
+    let gid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let heap_ty = m.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+    let load_f_ty = m.func_ty(res_f32, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+    let load_i_ty = m.func_ty(res_i32, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+    let sink_ty = m.func_ty(void, vec![f32t, i32t]);
+
+    let gid = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+    let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+    let mk_heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+    let raw_f = m.function("dx.op.rawBufferLoad.f32", load_f_ty, Some(Attr::ReadOnly), false);
+    let raw_i = m.function("dx.op.rawBufferLoad.i32", load_i_ty, Some(Attr::ReadOnly), false);
+    let sink = m.function("sink", sink_ty, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+
+    let b0 = m.new_block();
+    let (k0, k4, k8, k12, op_gid, op_tid, op_heap, op_load) = (
+        m.i32(0),
+        m.i32(4),
+        m.i32(8),
+        m.i32(12),
+        m.i32(94),
+        m.i32(93),
+        m.i32(218),
+        m.i32(139),
+    );
+    let (yes, no, undef, mask1, f0) = (
+        m.bool(true),
+        m.bool(false),
+        m.undef(i32t),
+        m.int_const(i8t, 1),
+        m.f32(0.0f32.to_bits()),
+    );
+
+    let g = m.call(b0, gid, vec![op_gid, k0]);
+    let t = m.call(b0, tid, vec![op_tid, k0]);
+    let guard = m.cmp(b0, pred::NE, t, k0);
+    let base16 = m.bin(b0, Bin::Shl, t, k4);
+
+    // Before `rebranch_guarded_clusters`: `sel_idx = select(guard, g, t)` is divergent,
+    // and `sel_a0..12` hide the contiguous `(base16 + 0/+4/+8/+12)` quad!
+    // After `rebranch_guarded_clusters` (`n_reads = 4 >= 4`) + `bypass_guarded_selects`,
+    // inside the `then` branch `guard == true` collapses `sel_idx -> g` (uniform!) and
+    // `sel_a0..12 -> base16 + 0/+4/+8/+12` so post-rebranch passes clear `nonUniform`
+    // and coalesce all 4 mixed `f32`/`i32` loads into one `rawBufferLoad.i32` (`mask = 15`)!
+    let sel_idx = m.select(b0, guard, g, t);
+    let h = m.call(b0, mk_heap, vec![op_heap, sel_idx, no, yes]);
+    let a4 = m.bin(b0, Bin::Add, base16, k4);
+    let a8 = m.bin(b0, Bin::Add, base16, k8);
+    let a12 = m.bin(b0, Bin::Add, base16, k12);
+    let sel_a0 = m.select(b0, guard, base16, t);
+    let sel_a4 = m.select(b0, guard, a4, t);
+    let sel_a8 = m.select(b0, guard, a8, t);
+    let sel_a12 = m.select(b0, guard, a12, t);
+    let lf0 = m.call(b0, raw_f, vec![op_load, h, sel_a0, undef, mask1, k4]);
+    let li1 = m.call(b0, raw_i, vec![op_load, h, sel_a4, undef, mask1, k4]);
+    let lf2 = m.call(b0, raw_f, vec![op_load, h, sel_a8, undef, mask1, k4]);
+    let li3 = m.call(b0, raw_i, vec![op_load, h, sel_a12, undef, mask1, k4]);
+    let ex_f0 = m.extract(b0, lf0, 0);
+    let ex_i1 = m.extract(b0, li1, 0);
+    let ex_f2 = m.extract(b0, lf2, 0);
+    let ex_i3 = m.extract(b0, li3, 0);
+    let sum_f = m.bin(b0, Bin::Add, ex_f0, ex_f2);
+    let sum_i = m.bin(b0, Bin::Add, ex_i1, ex_i3);
+    let out_f = m.select(b0, guard, sum_f, f0);
+    let out_i = m.select(b0, guard, sum_i, k0);
+    m.call(b0, sink, vec![out_f, out_i]);
+    m.terminate(b0, Term::Ret);
+
+    m.optimise(ALL);
+
+    let mut heap_nonunif = Vec::new();
+    let mut raw_loads: Vec<(String, u64)> = Vec::new();
+    for blk in &m.blocks {
+        for &id in &blk.body {
+            if let Op::Call(f, args) = &m.insts[id as usize].op {
+                let name = m.funcs[*f as usize].name.as_str();
+                if name == "dx.op.createHandleFromHeap" {
+                    heap_nonunif.push(m.int_k(args[3]).unwrap().1);
+                } else if name.starts_with("dx.op.rawBufferLoad.") {
+                    raw_loads.push((name.to_string(), m.int_k(args[4]).unwrap().1));
+                }
+            }
+        }
+    }
+    assert_eq!(heap_nonunif, vec![0], "post-rebranch clear_uniform_handle_flags must clear nonUniform");
+    assert_eq!(
+        raw_loads,
+        vec![("dx.op.rawBufferLoad.i32".to_string(), 15)],
+        "post-rebranch coalesce_raw_buffer_loads must coalesce the collapsed mixed f32+i32 quad"
+    );
+    let _ = m.write();
+}
+
+#[test]
+fn rebranch_moving_entry_wave_op_into_divergent_merge_keeps_nonuniform() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i8t = m.int(8);
+    let i1t = m.int(1);
+    let f32t = m.float();
+    let void = m.void();
+    let p_i8 = m.ptr(i8t);
+    let handle_t = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let res_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+
+    let gid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let wrlf_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let heap_ty = m.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+    let load_f_ty = m.func_ty(res_f32, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+    let sink_ty = m.func_ty(void, vec![f32t, handle_t]);
+
+    let gid = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+    let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+    let wrlf = m.function("dx.op.waveReadLaneFirst.i32", wrlf_ty, Some(Attr::NoUnwind), false);
+    let mk_heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+    let raw_f = m.function("dx.op.rawBufferLoad.f32", load_f_ty, Some(Attr::ReadOnly), false);
+    let sink = m.function("sink", sink_ty, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+
+    let b0 = m.new_block();
+    let (k0, k4, k8, k12, op_gid, op_tid, op_wrlf, op_heap, op_load) = (
+        m.i32(0),
+        m.i32(4),
+        m.i32(8),
+        m.i32(12),
+        m.i32(94),
+        m.i32(93),
+        m.i32(118),
+        m.i32(218),
+        m.i32(139),
+    );
+    let (yes, no, undef, mask1, f0) = (
+        m.bool(true),
+        m.bool(false),
+        m.undef(i32t),
+        m.int_const(i8t, 1),
+        m.f32(0.0f32.to_bits()),
+    );
+
+    let g = m.call(b0, gid, vec![op_gid, k0]);
+    let t = m.call(b0, tid, vec![op_tid, k0]);
+    let guard = m.cmp(b0, pred::NE, t, k0);
+    let base16 = m.bin(b0, Bin::Shl, t, k4);
+    let h_pre = m.call(b0, mk_heap, vec![op_heap, g, no, no]);
+
+    // Guarded 4-read cluster in `b0`: `rebranch_guarded_clusters()` splits `b0` into
+    // `b0 -> CondBr(guard, then_b, merge_b)` and moves the tail (including `w_tail`
+    // and `h_tail`) into `merge_b`, which is a divergent merge (`uniform_cf == false`)!
+    let a4 = m.bin(b0, Bin::Add, base16, k4);
+    let a8 = m.bin(b0, Bin::Add, base16, k8);
+    let a12 = m.bin(b0, Bin::Add, base16, k12);
+    let s0 = m.select(b0, guard, base16, t);
+    let s4 = m.select(b0, guard, a4, t);
+    let s8 = m.select(b0, guard, a8, t);
+    let s12 = m.select(b0, guard, a12, t);
+    let l0 = m.call(b0, raw_f, vec![op_load, h_pre, s0, undef, mask1, k4]);
+    let l1 = m.call(b0, raw_f, vec![op_load, h_pre, s4, undef, mask1, k4]);
+    let l2 = m.call(b0, raw_f, vec![op_load, h_pre, s8, undef, mask1, k4]);
+    let l3 = m.call(b0, raw_f, vec![op_load, h_pre, s12, undef, mask1, k4]);
+    let e0 = m.extract(b0, l0, 0);
+    let e1 = m.extract(b0, l1, 0);
+    let e2 = m.extract(b0, l2, 0);
+    let e3 = m.extract(b0, l3, 0);
+    let sum01 = m.bin(b0, Bin::Add, e0, e1);
+    let sum23 = m.bin(b0, Bin::Add, e2, e3);
+    let sum = m.bin(b0, Bin::Add, sum01, sum23);
+    let out_f = m.select(b0, guard, sum, f0);
+
+    // Tail of `b0` moved into `merge_b` by `rebranch_guarded_clusters()`:
+    let w_tail = m.call(b0, wrlf, vec![op_wrlf, t]);
+    let h_tail = m.call(b0, mk_heap, vec![op_heap, w_tail, no, yes]);
+    m.call(b0, sink, vec![out_f, h_tail]);
+    m.terminate(b0, Term::Ret);
+
+    m.optimise(ALL);
+
+    // Assert `rebranch_guarded_clusters()` really split `b0` and moved `w_tail`/`h_tail`
+    // into the divergent `merge_b` block!
+    let Some(Term::CondBr(_, then_b, merge_b)) = m.blocks[b0].term else {
+        panic!("expected b0 to split into CondBr(guard, then_b, merge_b)");
+    };
+    assert_ne!(then_b, merge_b);
+    let V::Inst(w_id) = w_tail else { unreachable!() };
+    let V::Inst(h_id) = h_tail else { unreachable!() };
+    assert!(m.blocks[merge_b].body.contains(&w_id), "w_tail must be moved into divergent merge_b");
+    assert!(m.blocks[merge_b].body.contains(&h_id), "h_tail must be moved into divergent merge_b");
+    let Op::Call(_, args) = &m.insts[h_id as usize].op else {
+        panic!("expected createHandleFromHeap call");
+    };
+    assert_eq!(args[1], w_tail, "h_tail must still consume w_tail");
+    assert_eq!(
+        m.int_k(args[3]),
+        Some((1, 1)),
+        "wave op moved into divergent merge_b by rebranch MUST keep nonUniform=true"
+    );
+    let _ = m.write();
+}
+
+#[test]
+fn fuse_lds_bounds_runs_warp_parity_and_dxil_validation() {
+    use crate::emit::shader::Shader;
+    use crate::emit::HostShader;
+    use crate::HwStage;
+
+    // Build a compute shader with 16-dword LDS (`space = 3`), runtime `(base, limit)`
+    // loaded from user-data cbuffer, and a 4-store bounds-checked diamond run
+    // `((base + 4*j) >> 2) < limit` (`j = 0..3`) followed by dumping all 16 LDS
+    // dwords to root UAV `u0`.
+    let build_shader = |run_opt: bool| -> (HostShader, bool) {
+        let mut s = Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        s.user_data = 4;
+        s.lds_dwords = 16;
+        s.title_lds_dwords = 16;
+        let b0 = s.entry;
+        let i32t = s.t.i32;
+        let void = s.t.void;
+        let lds = s.lds();
+        let h_cb = s.root_cbv_handle(0);
+        let h_uav = s.root_uav_handle(0);
+        let (k0, k2, k4, undef, mask4) = (
+            s.m.i32(0),
+            s.m.i32(2),
+            s.m.i32(4),
+            s.m.undef(i32t),
+            s.m.i8(0xF),
+        );
+        // Zero-initialize all 16 LDS dwords to `0xDEAD_0000 | idx` so untouched
+        // slots are unambiguously distinguished from written slots.
+        for idx in 0..16u32 {
+            let ki = s.m.i32(idx);
+            let p = s.m.element(b0, lds, ki);
+            let init = s.m.i32(0xDEAD_0000 | idx);
+            s.m.store(b0, p, init);
+        }
+        let row0 = s.op(b0, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h_cb, k0]);
+        let base = s.m.extract(b0, row0, 0);
+        let limit = s.m.extract(b0, row0, 1);
+
+        let sentinels = [0x1111_0001u32, 0x2222_0002, 0x3333_0003, 0x4444_0004];
+        let mut cur = b0;
+        for (j, &val_u) in sentinels.iter().enumerate() {
+            let off = s.m.i32(4 * j as u32);
+            let at = if j == 0 { base } else { s.m.bin(cur, Bin::Add, base, off) };
+            let idx = s.m.bin(cur, Bin::LShr, at, k2);
+            let ins = s.m.cmp(cur, pred::IULT, idx, limit);
+            let st_b = s.m.new_block();
+            let jn_b = s.m.new_block();
+            s.m.terminate(cur, Term::CondBr(ins, st_b, jn_b));
+            let p = s.m.element(st_b, lds, idx);
+            let v = s.m.i32(val_u);
+            s.m.store(st_b, p, v);
+            s.m.terminate(st_b, Term::Br(jn_b));
+            cur = jn_b;
+        }
+        // Dump all 16 LDS dwords into root UAV `u0` (4 x vec4 rawBufferStore).
+        for chunk in 0..4u32 {
+            let mut vals = [k0; 4];
+            for lane in 0..4u32 {
+                let ki = s.m.i32(chunk * 4 + lane);
+                let p = s.m.element(cur, lds, ki);
+                vals[lane as usize] = s.m.load(cur, p);
+            }
+            let boff = s.m.i32(chunk * 16);
+            s.op(
+                cur,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[h_uav, boff, undef, vals[0], vals[1], vals[2], vals[3], mask4, k4],
+            );
+        }
+        s.m.terminate(cur, Term::Ret);
+        if run_opt {
+            s.m.optimise(ALL);
+        }
+        let has_fast_iuge = s.m.blocks.iter().any(|blk| {
+            blk.body.iter().any(|&id| {
+                matches!(s.m.insts[id as usize].op, Op::Cmp(pred::IUGE, a, b) if a == limit && s.m.int_k(b) == Some((32, 4)))
+            })
+        });
+        let dxil = s.finish();
+        (
+            HostShader {
+                stage: HwStage::Cs,
+                dxil,
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: vec![0],
+                root_srvs: Vec::new(),
+                root_uavs: vec![0],
+                root_indexed_views: Vec::new(),
+                tlas_srvs: Vec::new(),
+            },
+            has_fast_iuge,
+        )
+    };
+
+    let (mut fused, has_fast_iuge) = build_shader(true);
+    assert!(
+        has_fast_iuge,
+        "fuse_lds_bounds_runs must fire on 4-store run and emit underflow-free `limit >= 4` check"
+    );
+
+    #[cfg(windows)]
+    {
+        use crate::emit::host::{Dispatch, Root};
+        let Ok(mut val) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) else {
+            return;
+        };
+        val.validate(&mut fused.dxil)
+            .expect("dxil.dll must validate fused LDS bounds shader");
+        let Ok(host) = crate::emit::host::Host::new(true) else {
+            return;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&fused)
+            .expect("WARP compute_pipeline creation");
+
+        let cases: &[(u32, u32, &str)] = &[
+            (0, 16, "aligned in-bounds"),
+            (3, 4, "unaligned base=3 limit=4 fast path"),
+            (3, 3, "unaligned base=3 limit=3 partial OOB"),
+            (0, 1, "limit < k (base=0, limit=1, k=4) must NOT underflow"),
+            (0, 0, "runtime limit=0"),
+            (0xFFFF_FFFC, 3, "wrap base=0xFFFF_FFFC limit=3 preserves last 3 valid writes"),
+            (0xFFFF_FFFC, 10, "wrap base=0xFFFF_FFFC limit=10 preserves last 3 valid writes"),
+            (48, 16, "boundary in-bounds 12..15"),
+            (52, 16, "boundary partial OOB 13..15"),
+        ];
+        let sentinels = [0x1111_0001u32, 0x2222_0002, 0x3333_0003, 0x4444_0004];
+        for &(base, limit, label) in cases {
+            let mut expected = [0u32; 16];
+            for (idx, slot) in expected.iter_mut().enumerate() {
+                *slot = 0xDEAD_0000 | idx as u32;
+            }
+            for (j, &sv) in sentinels.iter().enumerate() {
+                let idx = base.wrapping_add(4 * j as u32) >> 2;
+                if idx < limit && (idx as usize) < 16 {
+                    expected[idx as usize] = sv;
+                }
+            }
+            let dispatch = Dispatch {
+                roots: vec![
+                    (0, Root::Constants(vec![0])),
+                    (
+                        1,
+                        Root::View {
+                            srv: false,
+                            data: vec![base, limit, 0, 0],
+                        },
+                    ),
+                    (2, Root::Uav(vec![0u32; 16])),
+                ],
+                views: &[],
+                samplers: &[],
+                groups: [1, 1, 1],
+            };
+            let uavs = host
+                .dispatch(&root, &pso, &dispatch)
+                .unwrap_or_else(|e| panic!("WARP run failed for {label}: {e}"));
+            assert_eq!(uavs.len(), 1);
+            assert_eq!(
+                uavs[0].as_slice(),
+                expected.as_slice(),
+                "WARP dword mismatch for {label} (base={base:#x}, limit={limit})"
+            );
+        }
+    }
+}
+
+#[test]
+fn fuse_lds_bounds_runs_guards_limit_zero_exchange_barrier_and_chunks_at_32() {
+    // 1. `limit == 0` constant sentinel and exchange `pred::EQ` MUST NOT fuse;
+    //    `limit == 1 < k = 4` constant MUST NOT emit a dead fast path.
+    for (label, use_eq, limit_k) in [
+        ("limit==0 sentinel", false, 0u32),
+        ("limit==1 < k=4", false, 1u32),
+        ("exchange pred::EQ", true, 16u32),
+    ] {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let lds_ty = m.array(16, i32t);
+        let lds = m.global("lds", lds_ty, 3);
+        let rd_ty = m.func_ty(i32t, vec![]);
+        let rd = m.function("rd", rd_ty, None, false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let mut cur = m.new_block();
+        let base = m.call(cur, rd, vec![]);
+        let k2 = m.i32(2);
+        let lim = m.i32(limit_k);
+        for j in 0..4u32 {
+            let off = m.i32(4 * j);
+            let at = m.bin(cur, Bin::Add, base, off);
+            let idx = m.bin(cur, Bin::LShr, at, k2);
+            let cmp = m.cmp(cur, if use_eq { pred::EQ } else { pred::IULT }, idx, lim);
+            let sb = m.new_block();
+            let jb = m.new_block();
+            m.terminate(cur, Term::CondBr(cmp, sb, jb));
+            let p = m.element(sb, lds, idx);
+            let v = m.i32(j + 1);
+            m.store(sb, p, v);
+            m.terminate(sb, Term::Br(jb));
+            cur = jb;
+        }
+        m.terminate(cur, Term::Ret);
+        assert!(
+            !m.fuse_lds_bounds_runs(),
+            "{label}: fuse_lds_bounds_runs must NOT fuse"
+        );
+    }
+
+    // 2. 40 consecutive stores chunk into 32 + 8 (2 fast-path blocks).
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let void = m.void();
+    let lds_ty = m.array(64, i32t);
+    let lds = m.global("lds", lds_ty, 3);
+    let rd_ty = m.func_ty(i32t, vec![]);
+    let rd = m.function("rd", rd_ty, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+    let mut cur = m.new_block();
+    let base = m.call(cur, rd, vec![]);
+    let k2 = m.i32(2);
+    let lim = m.i32(64);
+    for j in 0..40u32 {
+        let off = m.i32(4 * j);
+        let at = m.bin(cur, Bin::Add, base, off);
+        let idx = m.bin(cur, Bin::LShr, at, k2);
+        let cmp = m.cmp(cur, pred::IULT, idx, lim);
+        let sb = m.new_block();
+        let jb = m.new_block();
+        m.terminate(cur, Term::CondBr(cmp, sb, jb));
+        let p = m.element(sb, lds, idx);
+        let v = m.i32(j + 10);
+        m.store(sb, p, v);
+        m.terminate(sb, Term::Br(jb));
+        cur = jb;
+    }
+    m.terminate(cur, Term::Ret);
+    assert!(m.fuse_lds_bounds_runs(), "40-store run must fuse into 32 + 8 chunks");
+    let mut fast_store_counts: Vec<usize> = m
+        .blocks
+        .iter()
+        .map(|blk| {
+            blk.body
+                .iter()
+                .filter(|&&id| matches!(m.insts[id as usize].op, Op::Store(..)))
+                .count()
+        })
+        .filter(|&n| n > 1)
+        .collect();
+    fast_store_counts.sort_unstable();
+    assert_eq!(fast_store_counts, vec![8, 32], "40-store run must chunk at <= 32 into [8, 32]");
+    let _ = m.write();
+}
+
+#[test]
+fn merge_single_pred_blocks_unlocks_3way_guarded_either_fusion_and_self_loop() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i8t = m.int(8);
+    let i1t = m.int(1);
+    let f32t = m.float();
+    let void = m.void();
+    let p_i8 = m.ptr(i8t);
+    let handle_t = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let cb_ret = m.named_struct("dx.types.CBufRet.f32", vec![f32t, f32t, f32t, f32t]);
+    let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+
+    let rdb_ty = m.func_ty(i1t, vec![]);
+    let rdh_ty = m.func_ty(handle_t, vec![]);
+    let cb_ty = m.func_ty(cb_ret, vec![i32t, handle_t, i32t]);
+    let raw_ty = m.func_ty(res_ret, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+    let sink_ty = m.func_ty(void, vec![f32t, f32t]);
+
+    let rdb = m.function("rdb", rdb_ty, None, false);
+    let rdh = m.function("rdh", rdh_ty, None, false);
+    let cb_load = m.function("dx.op.cbufferLoadLegacy.f32", cb_ty, Some(Attr::ReadOnly), false);
+    let raw_load = m.function("dx.op.rawBufferLoad.f32", raw_ty, Some(Attr::ReadOnly), false);
+    let sink = m.function("sink", sink_ty, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+
+    let b0 = m.new_block();
+    let t1 = m.new_block();
+    let k1_b = m.new_block();
+    let m1 = m.new_block();
+    let j1 = m.new_block();
+    let mid = m.new_block();
+    let t2 = m.new_block();
+    let k2_b = m.new_block();
+    let m2 = m.new_block();
+    let j2 = m.new_block();
+
+    let (op59, op139, k0, k4, mask1, undef, f0) = (
+        m.i32(59),
+        m.i32(139),
+        m.i32(0),
+        m.i32(4),
+        m.int_const(i8t, 1),
+        m.undef(i32t),
+        m.f32(0.0f32.to_bits()),
+    );
+    let is_cbv = m.call(b0, rdb, vec![]);
+    let is_raw = m.call(b0, rdb, vec![]);
+    let h_cbv = m.call(b0, rdh, vec![]);
+    let h_raw = m.call(b0, rdh, vec![]);
+
+    // First 3-way guarded-either diamond: CBV arm vs Raw arm.
+    m.terminate(b0, Term::CondBr(is_cbv, t1, k1_b));
+    let cb1 = m.call(t1, cb_load, vec![op59, h_cbv, k0]);
+    let c1_x = m.extract(t1, cb1, 0);
+    m.terminate(t1, Term::Br(j1));
+    m.terminate(k1_b, Term::CondBr(is_raw, m1, j1));
+    let rw1 = m.call(m1, raw_load, vec![op139, h_raw, k0, undef, mask1, k4]);
+    let r1_x = m.extract(m1, rw1, 0);
+    m.terminate(m1, Term::Br(j1));
+    let p1 = m.phi(j1, f32t);
+    m.set_phi(p1, vec![(c1_x, t1), (r1_x, m1), (f0, k1_b)]);
+    // Unconditional single-pred bridge block `j1 -> mid` with a single-pred PHI:
+    m.terminate(j1, Term::Br(mid));
+    let p1_bridge = m.phi(mid, f32t);
+    m.set_phi(p1_bridge, vec![(p1, j1)]);
+    m.note_guarded_either(k1_b);
+    m.note_guarded_either(k2_b);
+
+    // Second 3-way guarded-either diamond in `mid`: same `(is_cbv, is_raw)`!
+    m.terminate(mid, Term::CondBr(is_cbv, t2, k2_b));
+    let cb2 = m.call(t2, cb_load, vec![op59, h_cbv, k0]);
+    let c2_y = m.extract(t2, cb2, 1);
+    m.terminate(t2, Term::Br(j2));
+    m.terminate(k2_b, Term::CondBr(is_raw, m2, j2));
+    let rw2 = m.call(m2, raw_load, vec![op139, h_raw, k4, undef, mask1, k4]);
+    let r2_x = m.extract(m2, rw2, 0);
+    m.terminate(m2, Term::Br(j2));
+    let p2 = m.phi(j2, f32t);
+    m.set_phi(p2, vec![(c2_y, t2), (r2_x, m2), (f0, k2_b)]);
+    m.call(j2, sink, vec![p1_bridge, p2]);
+    m.terminate(j2, Term::Ret);
+
+    m.optimise(ALL);
+
+    let cb_calls: usize = m
+        .blocks
+        .iter()
+        .flat_map(|b| b.body.iter())
+        .filter(|&&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.cbufferLoadLegacy.f32"))
+        .count();
+    let raw_calls: usize = m
+        .blocks
+        .iter()
+        .flat_map(|b| b.body.iter())
+        .filter(|&&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.f32"))
+        .count();
+    assert_eq!(cb_calls, 1, "merged bridge + 3-way fusion must preserve CBV arm and CSE duplicate cbufferLoadLegacy");
+    assert_eq!(raw_calls, 1, "merged bridge + 3-way fusion must coalesce adjacent rawBufferLoads in fused raw arm");
+    let _ = m.write();
+
+    // Also verify 2-block loop `hdr -> latch -> hdr` collapses cleanly into valid single-block self-loop.
+    let mut lm = Module::default();
+    let li32 = lm.int(32);
+    let lvoid = lm.void();
+    let lsink_ty = lm.func_ty(lvoid, vec![li32]);
+    let lsink = lm.function("sink", lsink_ty, None, false);
+    let lmain_ty = lm.func_ty(lvoid, vec![]);
+    lm.function("main", lmain_ty, None, true);
+    let entry = lm.new_block();
+    let hdr = lm.new_block();
+    let latch = lm.new_block();
+    let exit = lm.new_block();
+    let (z, one, ten) = (lm.i32(0), lm.i32(1), lm.i32(10));
+    lm.terminate(entry, Term::Br(hdr));
+    let iv = lm.phi(hdr, li32);
+    lm.call(hdr, lsink, vec![iv]);
+    lm.terminate(hdr, Term::Br(latch));
+    let iv_p = lm.phi(latch, li32);
+    lm.set_phi(iv_p, vec![(iv, hdr)]);
+    let next = lm.bin(latch, Bin::Add, iv_p, one);
+    let cond = lm.cmp(latch, pred::IULT, next, ten);
+    lm.terminate(latch, Term::CondBr(cond, hdr, exit));
+    lm.set_phi(iv, vec![(z, entry), (next, latch)]);
+    lm.terminate(exit, Term::Ret);
+    assert!(lm.merge_single_pred_blocks());
+    assert!(matches!(lm.blocks[hdr].term, Some(Term::CondBr(_, t, f)) if t == hdr && f == exit));
+    let V::Inst(iv_id) = iv else { unreachable!() };
+    assert!(
+        matches!(&lm.insts[iv_id as usize].op, Op::Phi(inc) if inc == &vec![(z, entry), (next, hdr)]),
+        "2-block loop merge must rewrite back-edge PHI from `latch` to self-loop `hdr`"
+    );
+    let _ = lm.write();
+}
+
+#[test]
+fn hoist_handles_d2_blocks_conditional_heap_cbv_smuggling_and_d3_pure_int_and_budget() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i64t = m.int(64);
+    let i8t = m.int(8);
+    let i1t = m.int(1);
+    let f32t = m.float();
+    let void = m.void();
+    let p_i8 = m.ptr(i8t);
+    let handle_t = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let props_t = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let cb_ret = m.named_struct("dx.types.CBufRet.i32", vec![i32t, i32t, i32t, i32t]);
+
+    let rdi_ty = m.func_ty(i32t, vec![]);
+    let rdf_ty = m.func_ty(f32t, vec![]);
+    let heap_ty = m.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+    let ann_ty = m.func_ty(handle_t, vec![i32t, handle_t, props_t]);
+    let cb_ty = m.func_ty(cb_ret, vec![i32t, handle_t, i32t]);
+    let wrlf_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let sink_ty = m.func_ty(void, vec![i32t, handle_t]);
+
+    let rdi = m.function("rdi", rdi_ty, None, false);
+    let rdf = m.function("rdf", rdf_ty, None, false);
+    let mk_heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+    let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+    let cb_load = m.function("dx.op.cbufferLoadLegacy.i32", cb_ty, Some(Attr::ReadOnly), false);
+    let wrlf = m.function("dx.op.waveReadLaneFirst.i32", wrlf_ty, Some(Attr::NoUnwind), false);
+    let sink = m.function("sink", sink_ty, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+
+    let entry = m.new_block();
+    let head = m.new_block();
+    let cond_blk = m.new_block();
+    let latch = m.new_block();
+    let exit = m.new_block();
+
+    let (k0, k1, k3, k10, k13, k31, op59, op118, op216, op218, no) = (
+        m.i32(0),
+        m.i32(1),
+        m.i32(3),
+        m.i32(10),
+        m.i32(13),
+        m.i32(31),
+        m.i32(59),
+        m.i32(118),
+        m.i32(216),
+        m.i32(218),
+        m.bool(false),
+    );
+    let cbv_props = m.aggregate(props_t, &[k13, k0]);
+    let x = m.call(entry, rdi, vec![]);
+    let dyn_sh = m.call(entry, rdi, vec![]);
+    let fval = m.call(entry, rdf, vec![]);
+    let raw_cbv = m.call(entry, mk_heap, vec![op218, x, no, no]);
+    let h_cbv = m.call(entry, annotate, vec![op216, raw_cbv, cbv_props]);
+    m.terminate(entry, Term::Br(head));
+
+    let iv = m.phi(head, i32t);
+    // Safe PureInt chain in loop: `masked_sh = dyn_sh & 31; safe_shl = x << masked_sh; safe_add = safe_shl + 3` -> MUST hoist!
+    let masked_sh = m.bin(head, Bin::And, dyn_sh, k31);
+    let safe_shl = m.bin(head, Bin::Shl, x, masked_sh);
+    let safe_add = m.bin(head, Bin::Add, safe_shl, k3);
+    // Unsafe ops in loop -> MUST NOT hoist!
+    let bad_div = m.bin(head, Bin::UDiv, x, dyn_sh);
+    let bad_unmasked_shl = m.bin(head, Bin::Shl, x, dyn_sh);
+    let bad_fptoui = m.cast(head, Cast::FpToUi, fval, i32t);
+    let bad_wave = m.call(head, wrlf, vec![op118, x]);
+    let take_cond = m.cmp(head, pred::NE, iv, k0);
+    m.terminate(head, Term::CondBr(take_cond, cond_blk, latch));
+
+    // D2 smuggling test: unproven conditional HeapCbv feeding a Handle AND a PureInt inside `cond_blk` ->
+    // NEITHER `cond_cbv` NOR `smuggled_handle` NOR `smuggled_add` may hoist!
+    let cond_cbv = m.call(cond_blk, cb_load, vec![op59, h_cbv, k1]);
+    let cond_ex = m.extract(cond_blk, cond_cbv, 0);
+    let smuggled_add = m.bin(cond_blk, Bin::Add, cond_ex, k3);
+    let smuggled_handle = m.call(cond_blk, mk_heap, vec![op218, smuggled_add, no, no]);
+    let mix0 = m.bin(cond_blk, Bin::Add, safe_add, bad_div);
+    let mix1 = m.bin(cond_blk, Bin::Add, bad_unmasked_shl, bad_fptoui);
+    let mix2 = m.bin(cond_blk, Bin::Add, mix0, mix1);
+    let mix3 = m.bin(cond_blk, Bin::Add, mix2, bad_wave);
+    m.call(cond_blk, sink, vec![mix3, smuggled_handle]);
+    m.terminate(cond_blk, Term::Br(latch));
+
+    let next_iv = m.bin(latch, Bin::Add, iv, k1);
+    let more = m.cmp(latch, pred::IULT, next_iv, k10);
+    m.terminate(latch, Term::CondBr(more, head, exit));
+    m.set_phi(iv, vec![(k0, entry), (next_iv, latch)]);
+    m.terminate(exit, Term::Ret);
+
+    assert!(m.hoist_handles());
+    let in_blk = |m: &Module, b: usize, v: V| -> bool {
+        let V::Inst(id) = v else { return false };
+        m.blocks[b].body.contains(&id)
+    };
+    assert!(in_blk(&m, entry, masked_sh), "safe PureInt mask must hoist to entry");
+    assert!(in_blk(&m, entry, safe_shl), "safe masked shift PureInt must hoist to entry");
+    assert!(in_blk(&m, entry, safe_add), "safe PureInt chain must hoist to entry");
+    assert!(in_blk(&m, head, bad_div), "UDiv MUST NOT hoist");
+    assert!(in_blk(&m, head, bad_unmasked_shl), "unverified dynamic shift MUST NOT hoist");
+    assert!(in_blk(&m, head, bad_fptoui), "FpToUi MUST NOT hoist");
+    assert!(in_blk(&m, head, bad_wave), "lane-sensitive waveReadLaneFirst MUST NOT hoist");
+    assert!(in_blk(&m, cond_blk, cond_cbv), "D2: conditional HeapCbv MUST NOT be smuggled out");
+    assert!(in_blk(&m, cond_blk, smuggled_add), "D2: PureInt fed by conditional HeapCbv MUST NOT hoist");
+    assert!(in_blk(&m, cond_blk, smuggled_handle), "D2: Handle fed by conditional HeapCbv MUST NOT smuggle HeapCbv out");
+    let _ = m.write();
+
+    // D3 `LIVE_OUT_BUDGET = 48` test with 64-bit values (2 slots each) + PHI use:
+    // 30 independent loop-invariant `i64` adds (60 slots) -> at most 24 hoisted (48 slots)!
+    let mut bm = Module::default();
+    let bi32 = bm.int(32);
+    let bi64 = bm.int(64);
+    let bvoid = bm.void();
+    let rd64_ty = bm.func_ty(bi64, vec![]);
+    let sink64_ty = bm.func_ty(bvoid, vec![bi64]);
+    let rd64 = bm.function("rd64", rd64_ty, None, false);
+    let sink64 = bm.function("sink64", sink64_ty, None, false);
+    let bmain_ty = bm.func_ty(bvoid, vec![]);
+    bm.function("main", bmain_ty, None, true);
+    let be = bm.new_block();
+    let bh = bm.new_block();
+    let bx = bm.new_block();
+    let seed = bm.call(be, rd64, vec![]);
+    let (z32, o32, t32) = (bm.i32(0), bm.i32(1), bm.i32(8));
+    bm.terminate(be, Term::Br(bh));
+    let biv = bm.phi(bh, bi32);
+    let mut inv64s = Vec::new();
+    let mut acc = seed;
+    for k in 1..=30u64 {
+        let kc = bm.int_const(bi64, k as i64);
+        let v = bm.bin(bh, Bin::Add, seed, kc);
+        inv64s.push(v);
+        let iv64 = bm.cast(bh, Cast::ZExt, biv, bi64);
+        let prod = bm.bin(bh, Bin::Xor, v, iv64);
+        acc = bm.bin(bh, Bin::Add, acc, prod);
+    }
+    bm.call(bh, sink64, vec![acc]);
+    let bn = bm.bin(bh, Bin::Add, biv, o32);
+    let bmore = bm.cmp(bh, pred::IULT, bn, t32);
+    bm.terminate(bh, Term::CondBr(bmore, bh, bx));
+    bm.set_phi(biv, vec![(z32, be), (bn, bh)]);
+    bm.terminate(bx, Term::Ret);
+    assert!(bm.hoist_handles());
+    let hoisted_64 = inv64s
+        .iter()
+        .filter(|&&v| {
+            let V::Inst(id) = v else { return false };
+            bm.blocks[be].body.contains(&id)
+        })
+        .count();
+    assert_eq!(
+        hoisted_64, 24,
+        "LIVE_OUT_BUDGET=48 with 2-slot i64 values must cap hoisting at exactly 24 i64s (48 slots)"
+    );
+    let _ = bm.write();
+    let _ = i64t;
+}
+
+#[test]
+fn merge_single_pred_blocks_resolves_80_block_reverse_numbered_phi_chain_without_dangling_values() {
+    let mut m = Module::default();
+    let i32t = m.int(32);
+    let i1t = m.int(1);
+    let void = m.void();
+    let rdi_ty = m.func_ty(i32t, vec![]);
+    let rdb_ty = m.func_ty(i1t, vec![]);
+    let sink_ty = m.func_ty(void, vec![i32t]);
+    let rdi = m.function("rdi", rdi_ty, None, false);
+    let rdb = m.function("rdb", rdb_ty, None, false);
+    let sink = m.function("sink", sink_ty, None, false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.function("main", main_ty, None, true);
+
+    // Create entry block `0`, then 80 reverse-numbered chain blocks `1..=80` wired
+    // as `0 -> CondBr(c0, 80, 81)` and `80 -> 79 -> 78 -> ... -> 2 -> 1 -> CondBr(p1_nz, 82, 83)`,
+    // where each block `k` in `1..=79` holds a single-predecessor PHI from `k + 1`.
+    // Ascending `a in 0..n_blocks` scans `a = 2` (`2 <- 1`), `a = 3` (`3 <- 2`), ..., `a = 80`
+    // building a 79-hop replacement chain (`> 64`) whose intermediate PHIs are all deleted.
+    let b0 = m.new_block();
+    let mut chain = Vec::with_capacity(80);
+    for _ in 0..80 {
+        chain.push(m.new_block()); // block indices 1..=80
+    }
+    let alt = m.new_block(); // 81
+    let join = m.new_block(); // 82
+    let other_exit = m.new_block(); // 83
+
+    let v0 = m.call(b0, rdi, vec![]);
+    let c0 = m.call(b0, rdb, vec![]);
+    let k0 = m.i32(0);
+    let k99 = m.i32(99);
+    let top = chain[79]; // block 80
+    m.terminate(b0, Term::CondBr(c0, top, alt));
+    m.terminate(alt, Term::Br(join));
+
+    let mut phis = Vec::with_capacity(80);
+    let p_top = m.phi(top, i32t);
+    m.set_phi(p_top, vec![(v0, b0)]);
+    phis.push((top, p_top));
+
+    let mut prev_blk = top;
+    let mut prev_val = p_top;
+    for idx in (0..79).rev() {
+        let cur_blk = chain[idx]; // 79 down to 1
+        m.terminate(prev_blk, Term::Br(cur_blk));
+        let p = m.phi(cur_blk, i32t);
+        m.set_phi(p, vec![(prev_val, prev_blk)]);
+        phis.push((cur_blk, p));
+        prev_blk = cur_blk;
+        prev_val = p;
+    }
+    // Tail block `1` consumes `prev_val` (`p_1`) in a body inst, a CondBr condition,
+    // and a downstream merge PHI in `join`.
+    let tail_blk = chain[0]; // block 1
+    let tail_phi = prev_val;
+    m.call(tail_blk, sink, vec![tail_phi]);
+    let cond_tail = m.cmp(tail_blk, pred::NE, tail_phi, k0);
+    m.terminate(tail_blk, Term::CondBr(cond_tail, join, other_exit));
+
+    let j_phi = m.phi(join, i32t);
+    m.set_phi(j_phi, vec![(tail_phi, tail_blk), (k99, alt)]);
+    m.call(join, sink, vec![j_phi]);
+    m.terminate(join, Term::Ret);
+    m.terminate(other_exit, Term::Ret);
+
+    assert!(m.merge_single_pred_blocks());
+
+    // All 79 bridge blocks `1..=79` must have merged into `top` (80).
+    let reached = m.reached();
+    assert!(reached[top] && reached[join] && reached[other_exit]);
+    for &b in &chain[..79] {
+        assert!(!reached[b], "bridge block {b} must be merged into block {top}");
+        assert!(m.blocks[b].phis.is_empty());
+        assert!(m.blocks[b].body.is_empty());
+    }
+
+    // Collect every surviving instruction across all reachable blocks and verify ZERO
+    // operands (in PHIs, body instructions, or CondBr terminators) point to any
+    // deleted PHI!
+    let mut live_defs: std::collections::HashSet<u32> = Default::default();
+    for (b, &r) in reached.iter().enumerate() {
+        if !r {
+            continue;
+        }
+        for &p in &m.blocks[b].phis {
+            live_defs.insert(p);
+        }
+        for &id in &m.blocks[b].body {
+            live_defs.insert(id);
+        }
+    }
+    for (b, &r) in reached.iter().enumerate() {
+        if !r {
+            continue;
+        }
+        for &p in &m.blocks[b].phis {
+            for_each_operand(&m.insts[p as usize].op, |v| {
+                if let V::Inst(u) = v {
+                    assert!(
+                        live_defs.contains(&u),
+                        "surviving PHI %{p} in block {b} references deleted/dangling inst %{u}"
+                    );
+                }
+            });
+        }
+        for &id in &m.blocks[b].body {
+            for_each_operand(&m.insts[id as usize].op, |v| {
+                if let V::Inst(u) = v {
+                    assert!(
+                        live_defs.contains(&u),
+                        "surviving inst %{id} in block {b} references deleted/dangling inst %{u}"
+                    );
+                }
+            });
+        }
+        if let Some(Term::CondBr(V::Inst(c), ..)) = m.blocks[b].term {
+            assert!(
+                live_defs.contains(&c),
+                "surviving CondBr in block {b} references deleted/dangling inst %{c}"
+            );
+        }
+    }
+    // `join`'s PHI must resolve all 79 hops cleanly to `(p_top, top)` (not a deleted mid-chain PHI).
+    let V::Inst(jp_id) = j_phi else { unreachable!() };
+    assert!(
+        matches!(&m.insts[jp_id as usize].op, Op::Phi(inc) if inc == &vec![(p_top, top), (k99, alt)]),
+        "join PHI must resolve all 79 hops to (p_top, top)"
+    );
     let _ = m.write();
 }

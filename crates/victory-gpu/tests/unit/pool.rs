@@ -512,7 +512,7 @@ fn pieces_never_overlap_and_rest_before_they_are_used_again() {
 #[test]
 fn speculative_staging_deferral_leaves_required_growth_available() {
     static POOL: Mutex<Pool<u64>> = Mutex::new(Pool::new(STAGING_KEPT));
-    let deferred = take_from_with_growth(&POOL, 512, 512, || Ripe::ALL, || BlockGrowth::Deferred);
+    let deferred = take_from_with_growth(&POOL, 512, 512, true, || Ripe::ALL, || BlockGrowth::Deferred);
     assert!(deferred.is_none());
     assert_eq!(lock(&POOL).retry_growth_at, 0);
 
@@ -2109,5 +2109,50 @@ fn long_play_bar_heap_fragmentation_and_vram_zone_simulator() {
         if budget_gib >= (22 << 30) {
             assert_eq!(dipped, crate::host::VramZone::Green);
         }
+    }
+}
+
+#[test]
+fn w1_take_reuse_only_concurrent_race_never_grows_and_release_unused_restores_immediately() {
+    use std::sync::{Arc, Barrier};
+    // Seed a single-block pool with exactly 1 block of size `BLOCK` and `BLOCK / 2` free.
+    let pool: Arc<Mutex<Pool<u32>>> = Arc::new(Mutex::new(Pool::new(1)));
+    {
+        let mut p = pool.lock().unwrap();
+        let _ = p.add(77, 0);
+        // Take first half so only 1 slice of `BLOCK / 2` remains free.
+        let _held = p.take_reuse_only(BLOCK / 2, 1, 0, Ripe::ALL).expect("seed half");
+        assert_eq!(p.free_bytes, BLOCK / 2);
+        assert_eq!(p.blocks.len(), 1);
+    }
+
+    // Two concurrent threads race for the single remaining `BLOCK / 2` slice via `take_reuse_only`:
+    // exactly 1 MUST succeed, 0 heap growth, and returning unused restores `free_bytes` immediately!
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let p = pool.clone();
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            p.lock().unwrap().take_reuse_only(BLOCK / 2, 1, 0, Ripe::ALL)
+        }));
+    }
+    let mut wins = Vec::new();
+    for h in handles {
+        if let Some((piece, mem, _)) = h.join().unwrap() {
+            wins.push((piece, mem));
+        }
+    }
+    assert_eq!(wins.len(), 1, "exactly one racer may win the single free slice");
+    assert_eq!(wins[0].1, 77);
+    {
+        let mut p = pool.lock().unwrap();
+        assert_eq!(p.blocks.len(), 1, "take_reuse_only must NEVER allocate a second block");
+        assert_eq!(p.free_bytes, 0);
+        // Dropping an unused reservation via `release_unused` restores `free_bytes` immediately (0 REST wait).
+        p.release_unused(wins[0].0);
+        assert_eq!(p.free_bytes, BLOCK / 2);
+        assert!(p.take_reuse_only(BLOCK / 2, 1, 0, Ripe::ALL).is_some());
     }
 }

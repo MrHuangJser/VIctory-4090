@@ -2542,3 +2542,160 @@ fn hosted_fast_path_restores_demoted_and_evicted_residency_on_reuse() {
     // 3) Manual Evict is opt-in (default OFF).
     assert!(!idle_rt_evict_enabled(), "VICTORY_IDLE_RT_EVICT must default to OFF");
 }
+
+#[test]
+fn w0_creation_flag_census_deduplicates_rt_and_dsv_flags_and_resets_dirty() {
+    let mut census = CreationFlagCensus::default();
+    assert_eq!(census.take_line_if_dirty(), None);
+
+    // Plain SRV/UAV texture (neither TARGET nor DEPTH) is ignored on both created and failed paths.
+    assert!(!census.record_created(1, 4, 4, true));
+    assert!(!census.record_failed(4));
+    assert_eq!(census.take_line_if_dirty(), None);
+
+    // RT with UAV kept + clear_value present (keyed by monotonic HostTexture::serial).
+    assert!(census.record_created(10, 1 | 4, 1 | 4, false));
+    // Duplicate recording of the exact same serial is deduplicated.
+    assert!(!census.record_created(10, 1 | 4, 1 | 4, false));
+    // Distinct RT without UAV and clear_value == None.
+    assert!(census.record_created(11, 1, 1, true));
+    // DSV with requested UAV stripped by host (DEPTH | UNORDERED -> DEPTH) and clear_value == None.
+    assert!(census.record_created(12, 2 | 4, 2, true));
+    // Failed RT & DSV allocations are counted under `failed` and MUST NOT inflate realized totals.
+    assert!(census.record_failed(1 | 4));
+    assert!(census.record_failed(2 | 4));
+
+    let line = census.take_line_if_dirty().expect("dirty after new RT/DSV events");
+    assert_eq!(
+        line,
+        "creation_flags(uniq): rt=2(req_uav=1 real_uav=1 strip_uav=0 clear_none=1 failed=1) dsv=1(req_uav=1 real_uav=0 strip_uav=1 clear_none=1 failed=1)"
+    );
+    // No new events since previous take -> None.
+    assert_eq!(census.take_line_if_dirty(), None);
+}
+
+#[test]
+fn w1_line_for_with_clamps_room_line_pct_and_keeps_86_default() {
+    const GIB: u64 = 1 << 30;
+    let budget_24g = 22 * GIB;
+    // Default 86% on >= 14 GiB budgets.
+    if std::env::var_os("VICTORY_ROOM_LINE_PCT").is_none() {
+        assert_eq!(line_for(budget_24g), budget_24g / 100 * 86);
+    }
+    // Explicit 88% A/B override works, and out-of-range values clamp strictly to 80..=90.
+    assert_eq!(line_for_with(budget_24g, 88), budget_24g / 100 * 88);
+    assert_eq!(line_for_with(budget_24g, 50), budget_24g / 100 * 80);
+    assert_eq!(line_for_with(budget_24g, 99), budget_24g / 100 * 90);
+    // Smaller (< 14 GiB) budgets keep the existing 768 MiB / 5% / >=90% rule unchanged.
+    let budget_12g = 12 * GIB;
+    assert_eq!(line_for_with(budget_12g, 88), line_for_with(budget_12g, 86));
+}
+
+#[cfg(windows)]
+#[test]
+fn w2_existing_twin_never_allocates_and_stencil_twin_caches_immutable_footprints() {
+    use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+    let Some(host) = crate::host::host() else {
+        return; // no host GPU here
+    };
+    let null = std::ptr::null();
+    const DEPTH_WRITE: u32 = 0x10;
+
+    // 1. Single-plane depth+UAV texture (D16_UNORM = 55, flags = 6):
+    //    `existing_twin` MUST return `None` without allocating a twin (`Order 4`).
+    let single_desc = ResourceDesc {
+        flags: 6,
+        ..texture(8, 8, 55, 1)
+    };
+    let mut single_depth = null;
+    assert_eq!(
+        create_committed(
+            null,
+            &PROPERTIES,
+            0,
+            &single_desc,
+            DEPTH_WRITE,
+            null.cast(),
+            &RESOURCE_IIDS[0],
+            &mut single_depth
+        ),
+        S_OK
+    );
+    assert!(existing_twin(single_depth).is_none());
+    assert!(
+        !resource(single_depth)
+            .host
+            .has_twin_allocated
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "existing_twin() must never trigger lazy ensure_twin() allocation"
+    );
+    // Explicit `twin()` allocates on demand; afterwards `existing_twin()` returns
+    // the exact same `Arc<Twin>` with empty `stencil_footprints`.
+    if let Some(created) = twin(single_depth) {
+        let seen = existing_twin(single_depth).expect("existing_twin must find allocated twin");
+        assert!(std::sync::Arc::ptr_eq(&created, &seen));
+        assert!(seen.through.is_none());
+        assert!(seen.stencil_footprints.is_empty());
+    }
+    let release = slot::<Release>(single_depth, 0x10);
+    assert_eq!(release(single_depth), 0);
+
+    // 2. Depth+stencil+UAV texture (D24_UNORM_S8_UINT = 45, 2 mips x 2 slices = 4 subresources):
+    //    `Twin` caches immutable `stencil_footprints` from the creation-time
+    //    `GetCopyableFootprints` call (`Order 2`).
+    let ds_desc = ResourceDesc {
+        flags: 6,
+        depth_or_array_size: 2,
+        ..texture(16, 16, 45, 2)
+    };
+    let mut ds_depth = null;
+    assert_eq!(
+        create_committed(
+            null,
+            &PROPERTIES,
+            0,
+            &ds_desc,
+            DEPTH_WRITE,
+            null.cast(),
+            &RESOURCE_IIDS[0],
+            &mut ds_depth
+        ),
+        S_OK
+    );
+    if let Some(ds_twin) = twin(ds_depth) {
+        assert!(ds_twin.through.is_some());
+        let host_tex = host_resource(ds_depth).unwrap();
+        // SAFETY: live D3D12 texture and device query matching creation call.
+        let (of, expected) = unsafe {
+            let of = host_tex.GetDesc();
+            let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
+            let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
+            host.device.GetCopyableFootprints(
+                &of,
+                planes,
+                planes,
+                0,
+                Some(rows.as_mut_ptr()),
+                None,
+                None,
+                None,
+            );
+            (of, rows)
+        };
+        assert_eq!(
+            ds_twin.stencil_footprints.len(),
+            usize::from(of.MipLevels) * usize::from(of.DepthOrArraySize)
+        );
+        assert_eq!(ds_twin.stencil_footprints.len(), 4);
+        for (got, want) in ds_twin.stencil_footprints.iter().zip(&expected) {
+            assert_eq!(got.Offset, want.Offset);
+            assert_eq!(got.Footprint.Format, want.Footprint.Format);
+            assert_eq!(got.Footprint.Width, want.Footprint.Width);
+            assert_eq!(got.Footprint.Height, want.Footprint.Height);
+            assert_eq!(got.Footprint.Depth, want.Footprint.Depth);
+            assert_eq!(got.Footprint.RowPitch, want.Footprint.RowPitch);
+        }
+    }
+    let release = slot::<Release>(ds_depth, 0x10);
+    assert_eq!(release(ds_depth), 0);
+}

@@ -268,6 +268,8 @@ fn run_buffer_cases_on(
 ) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
+    let mut seen_devices: Vec<*mut std::ffi::c_void> = Vec::new();
+    let hardware_only = devices.iter().all(|&(_, w)| !w);
     for &(label, warp) in devices {
         let host = match Host::new(warp) {
             Ok(host) => host,
@@ -276,6 +278,15 @@ fn run_buffer_cases_on(
                 continue;
             }
         };
+        if hardware_only && !host.supports_wave_size(32) {
+            eprintln!("{label} device lacks 32-lane waves; hardware-only case skipped");
+            continue;
+        }
+        let raw = windows::core::Interface::as_raw(&host.device);
+        if seen_devices.contains(&raw) {
+            continue;
+        }
+        seen_devices.push(raw);
         let (root, pso) = host
             .compute_pipeline(shader)
             .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
@@ -2250,15 +2261,14 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         let Ok(host) = Host::new(warp) else {
             continue;
         };
-        let (root, pso) = match host.compute_pipeline(&shader) {
-            Ok(p) => p,
-            // WARP does not support fixed WaveSize(32) on SM 6.6.
-            Err(e) if warp => {
-                eprintln!("{label}: compute_pipeline skipped ({e})");
-                continue;
-            }
-            Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
-        };
+        // WARP does not support fixed WaveSize(32) on SM 6.6.
+        if !host.supports_wave_size(32) {
+            eprintln!("{label}: compute_pipeline skipped (device lacks 32-lane waves)");
+            continue;
+        }
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
         for &(x, want) in cases {
             let b = x.to_bits();
             let inputs = [b as u32, (b >> 32) as u32, 0, 0];

@@ -6871,6 +6871,7 @@ impl<'a> Lower<'a> {
     /// DXR 1.1 UB or driver sign-bit hazards). Invalid rays become a dummy
     /// finite unit ray with `instance_mask = 0` and `(tMin, tMax) = (+0.0, +0.0)`,
     /// immediately missing.
+    #[allow(clippy::too_many_arguments)]
     fn sanitize_ray_desc(
         &mut self,
         blk: usize,
@@ -6879,6 +6880,7 @@ impl<'a> Lower<'a> {
         (dir_i32, dir): ([V; 3], [V; 3]),
         tmin_i32: Option<V>,
         tmax_i32: V,
+        skip_invalid: bool,
     ) -> (V, V, [V; 3], V, [V; 3], V) {
         emit_sanitize_ray_desc(
             &mut self.s.m,
@@ -6889,6 +6891,7 @@ impl<'a> Lower<'a> {
             (dir_i32, dir),
             tmin_i32,
             tmax_i32,
+            skip_invalid,
         )
     }
 
@@ -7085,6 +7088,7 @@ impl<'a> Lower<'a> {
                 (dir_i32, dir),
                 tmin_i32,
                 tmax_i32,
+                can_skip_invalid,
             );
         let dyn_flags = match q.dyn_ray_flags {
             Some(df) => self.i32_of(df).map_err(fail)?,
@@ -8073,9 +8077,13 @@ impl<'a> Lower<'a> {
 ///   unsigned `IULE` so GPU subnormal FTZ and `VICTORY_FAST_FLOAT` (`nnan`/`ninf`/
 ///   `nsz`) can never pass `TMin > TMax`, `-0.0`, `-subnormal`, or `NaN` to
 ///   `TraceRayInline`.
-/// - Invalid rays become a dummy finite unit ray (`mask = 0`, `origin = (0,0,0)`,
-///   `dir = (0,0,1)`, `tMin = tMax = +0.0`) that immediately misses when
-///   `!can_skip_invalid` executes `TraceRayInline`.
+/// - When `skip_invalid` is `false` (`!can_skip_invalid` still executes
+///   `TraceRayInline`), invalid rays become a dummy finite unit ray (`mask = 0`,
+///   `origin = (0,0,0)`, `dir = (0,0,1)`, `tMin = tMax = +0.0`) that immediately
+///   misses. When `skip_invalid` is `true`, the caller branches around
+///   `TraceRayInline`/`Proceed` on `!valid`, so the 9 final dummy-ray `select`s
+///   are omitted while preserving every `valid` check and valid-path `TMin`/`TMax`
+///   canonicalization (`-0.0 -> +0.0`, negative `TMin` clamp to `+0.0`).
 #[allow(clippy::too_many_arguments)]
 fn emit_sanitize_ray_desc(
     m: &mut crate::emit::bitcode::Module,
@@ -8086,13 +8094,13 @@ fn emit_sanitize_ray_desc(
     (dir_i32, dir): ([V; 3], [V; 3]),
     tmin_i32: Option<V>,
     tmax_i32: V,
+    skip_invalid: bool,
 ) -> (V, V, [V; 3], V, [V; 3], V) {
     let abs_mask = m.i32(0x7FFF_FFFF);
     let inf_bits = m.i32(0x7F80_0000);
     let neg_zero = m.i32(0x8000_0000);
     let zero = m.i32(0);
     let f0 = m.f32(0.0f32.to_bits());
-    let f1 = m.f32(1.0f32.to_bits());
     // Check NaN/Inf via integer bit masking so fast-math cannot fold away checks.
     let finite = |m: &mut crate::emit::bitcode::Module, bits: V| {
         let abs = m.bin(blk, Bin::And, bits, abs_mask);
@@ -8131,27 +8139,42 @@ fn emit_sanitize_ray_desc(
         let in_order = m.cmp(blk, pred::IULE, clamped_tmin_i32, max_key);
         valid = m.bin(blk, Bin::And, valid, min_not_nan);
         valid = m.bin(blk, Bin::And, valid, in_order);
-        let safe_tmin_i32 = m.select(blk, valid, clamped_tmin_i32, zero);
+        let safe_tmin_i32 = if skip_invalid {
+            clamped_tmin_i32
+        } else {
+            m.select(blk, valid, clamped_tmin_i32, zero)
+        };
         m.cast(blk, Cast::Bitcast, safe_tmin_i32, f32t)
     } else {
         // `TMin::Zero` fast path: `+0.0` (`0x0000_0000`) is already non-NaN,
         // canonical `+0.0` on both valid and dummy rays, and `<= max_key`.
         f0
     };
-    let safe_tmax_i32 = m.select(blk, valid, max_key, zero);
+    let safe_tmax_i32 = if skip_invalid {
+        max_key
+    } else {
+        m.select(blk, valid, max_key, zero)
+    };
     let safe_tmax = m.cast(blk, Cast::Bitcast, safe_tmax_i32, f32t);
 
-    let safe_mask = m.select(blk, valid, instance_mask, zero);
-    let safe_origin = [
-        m.select(blk, valid, origin[0], f0),
-        m.select(blk, valid, origin[1], f0),
-        m.select(blk, valid, origin[2], f0),
-    ];
-    let safe_dir = [
-        m.select(blk, valid, dir[0], f0),
-        m.select(blk, valid, dir[1], f0),
-        m.select(blk, valid, dir[2], f1),
-    ];
+    let (safe_mask, safe_origin, safe_dir) = if skip_invalid {
+        (instance_mask, origin, dir)
+    } else {
+        let f1 = m.f32(1.0f32.to_bits());
+        (
+            m.select(blk, valid, instance_mask, zero),
+            [
+                m.select(blk, valid, origin[0], f0),
+                m.select(blk, valid, origin[1], f0),
+                m.select(blk, valid, origin[2], f0),
+            ],
+            [
+                m.select(blk, valid, dir[0], f0),
+                m.select(blk, valid, dir[1], f0),
+                m.select(blk, valid, dir[2], f1),
+            ],
+        )
+    };
     (valid, safe_mask, safe_origin, safe_tmin, safe_dir, safe_tmax)
 }
 

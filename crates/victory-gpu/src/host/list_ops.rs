@@ -259,13 +259,18 @@ impl HostList {
         if self.marker_open.swap(false, Ordering::Relaxed) {
             markers::end_list(&self.list, true);
         }
-        let pmeter = self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed);
-        if pmeter != u32::MAX {
-            crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(pmeter));
+        let pmeter = std::mem::replace(
+            &mut *self.pipeline_meter.lock().unwrap_or_else(|e| e.into_inner()),
+            crate::cardmeter::Span::NONE,
+        );
+        if !pmeter.is_none() {
+            crate::cardmeter::end(&self.list, pmeter);
         }
-        let meter = self.meter.swap(u32::MAX, Ordering::Relaxed);
-        if meter != u32::MAX {
-            let span = crate::cardmeter::Span::from_raw(meter);
+        let span = std::mem::replace(
+            &mut *self.meter.lock().unwrap_or_else(|e| e.into_inner()),
+            crate::cardmeter::Span::NONE,
+        );
+        if !span.is_none() {
             if crate::cardmeter::names_on() {
                 crate::cardmeter::end_named(
                     &self.list,
@@ -443,6 +448,7 @@ impl HostList {
         let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
+        crate::cardmeter::cancel_list(&(prelude.0).1);
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
         if kept.len() < PRELUDES_KEPT {
             kept.push(prelude);
@@ -493,14 +499,14 @@ impl HostList {
         // already clean, so avoid locking 8 empty mutexes a second time.
         if left_open {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
-            if self.meter.load(Ordering::Relaxed) == u32::MAX {
+            let mut m = self.meter.lock().unwrap_or_else(|e| e.into_inner());
+            if m.is_none() {
                 let kind = if self.is_compute {
                     crate::cardmeter::Kind::ComputeLists
                 } else {
                     crate::cardmeter::Kind::Lists
                 };
-                self.meter
-                    .store(crate::cardmeter::begin(&self.list, kind).raw(), Ordering::Relaxed);
+                *m = crate::cardmeter::begin(&self.list, kind);
             }
             return;
         }
@@ -508,7 +514,10 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self.upscale.store(0, Ordering::Relaxed);
-        self.hudless.store(0, Ordering::Relaxed);
+        let abandoned_hudless = self.take_hudless();
+        if abandoned_hudless != 0 {
+            crate::streamline::hudless_cancelled(abandoned_hudless);
+        }
         // A list closed and never submitted: the pass may still be writing
         // its descriptors.
         if self.has_coming.swap(false, Ordering::AcqRel)
@@ -579,6 +588,11 @@ impl HostList {
         if left_open {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
         } else {
+            // Cancel any unsubmitted cardmeter spans left over from an abandoned
+            // recording of this list (no-op if the list was already submitted).
+            crate::cardmeter::cancel_list(&self.list);
+            *self.meter.lock().unwrap_or_else(|e| e.into_inner()) = crate::cardmeter::Span::NONE;
+            *self.pipeline_meter.lock().unwrap_or_else(|e| e.into_inner()) = crate::cardmeter::Span::NONE;
             // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew
             // here, where it holds nothing that runs; memory stack by
             // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
@@ -611,15 +625,16 @@ impl HostList {
         // The list is open and empty. One left open was begun when it was reset
         // before (the commands of that reset are still in it); any other has
         // lost the timestamp it was begun with.
-        if !left_open || self.meter.load(Ordering::Relaxed) == u32::MAX {
+        let mut m = self.meter.lock().unwrap_or_else(|e| e.into_inner());
+        if !left_open || m.is_none() {
             let kind = if self.is_compute {
                 crate::cardmeter::Kind::ComputeLists
             } else {
                 crate::cardmeter::Kind::Lists
             };
-            self.meter
-                .store(crate::cardmeter::begin(&self.list, kind).raw(), Ordering::Relaxed);
+            *m = crate::cardmeter::begin(&self.list, kind);
         }
+        drop(m);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -629,6 +644,9 @@ impl HostList {
     /// `victory-submit`).
     pub(super) fn reset_d3d12_for_card_steps(&self) {
         self.left_open[0].store(0, Ordering::Release);
+        crate::cardmeter::cancel_list(&self.list);
+        *self.meter.lock().unwrap_or_else(|e| e.into_inner()) = crate::cardmeter::Span::NONE;
+        *self.pipeline_meter.lock().unwrap_or_else(|e| e.into_inner()) = crate::cardmeter::Span::NONE;
         let old_alloc = {
             let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
             let (allocator, made) = &mut *allocator;
@@ -649,18 +667,19 @@ impl HostList {
             self.wbi_list.store(wbi::alloc_and_begin_list(&self.list), Ordering::Release);
             self.wbi_ops.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        self.meter
-            .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+        *self.meter.lock().unwrap_or_else(|e| e.into_inner()) =
+            crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists);
     }
 
     /// Minimal D3D12-only close for `card_steps` `own.list` recorded off-line on
     /// `victory-send`.
     pub(super) fn close_d3d12_for_card_steps(&self) {
         self.left_open[0].store(0, Ordering::Release);
-        crate::cardmeter::end(
-            &self.list,
-            crate::cardmeter::Span::from_raw(self.meter.swap(u32::MAX, Ordering::Relaxed)),
+        let span = std::mem::replace(
+            &mut *self.meter.lock().unwrap_or_else(|e| e.into_inner()),
+            crate::cardmeter::Span::NONE,
         );
+        crate::cardmeter::end(&self.list, span);
         // SAFETY: the list was reset and recorded exclusively by `victory-send`.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!("card_steps command list could not be closed ({e})"));
@@ -1436,6 +1455,7 @@ impl HostList {
         // are kept alive by `plan._keep`, `plan.syncs`, `plan.uploads`.
         let recorded = unsafe {
             (if old_alloc.is_some() { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+                crate::cardmeter::cancel_list(list);
                 list.Reset(allocator, None)?;
                 drop(old_alloc);
                 #[cfg(feature = "diagnostics")]
@@ -1605,8 +1625,13 @@ impl HostList {
         }
         if crate::cardmeter::pipelines() {
             // The pipeline before it ends here on the card's clock.
-            crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
-            self.pipeline_meter.store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
+            let prev = std::mem::replace(
+                &mut *self.pipeline_meter.lock().unwrap_or_else(|e| e.into_inner()),
+                crate::cardmeter::Span::NONE,
+            );
+            crate::cardmeter::end(&self.list, prev);
+            *self.pipeline_meter.lock().unwrap_or_else(|e| e.into_inner()) =
+                crate::cardmeter::begin_named(&self.list, name);
         }
     }
 

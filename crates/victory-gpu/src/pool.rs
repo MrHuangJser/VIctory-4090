@@ -617,6 +617,27 @@ impl<B: Clone> Pool<B> {
         self.resting.push_back((now + REST, piece));
     }
 
+    /// Returns an UNUSED reservation directly back to its block's free list
+    /// without waiting `REST` (safe because no D3D12 resource was ever placed
+    /// on it).
+    fn release_unused(&mut self, piece: Piece) {
+        if let Some(block) = self.blocks.get_mut(piece.block).and_then(Option::as_mut) {
+            block.free.give(piece.start, piece.len);
+            block.held = block.held.saturating_sub(piece.len);
+            self.free_bytes += piece.len;
+            if block.held == 0 {
+                block.empty_since = crate::host::now_ms().max(1);
+            }
+        }
+    }
+
+    /// Strict no-growth allocation from an already-resident block (`P0-B2`):
+    /// never calls `make()` and never triggers `short_ahead()`.
+    fn take_reuse_only(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<(Piece, B, bool)> {
+        let (i, start) = self.cut(len, align, now, ripe)??;
+        self.taken(i, start, len, ripe)
+    }
+
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
@@ -894,13 +915,25 @@ fn take_from<B: Clone + 'static>(
     ripe: impl Fn() -> Ripe,
     mut make: impl FnMut() -> Option<B>,
 ) -> Option<(Piece, B, bool)> {
-    take_from_with_growth(pool, len, align, ripe, || BlockGrowth::Attempted(make()))
+    take_from_with_growth(pool, len, align, true, ripe, || BlockGrowth::Attempted(make()))
+}
+
+fn take_from_with_ahead<B: Clone + 'static>(
+    pool: &'static Mutex<Pool<B>>,
+    len: u64,
+    align: u64,
+    allow_ahead_growth: bool,
+    ripe: impl Fn() -> Ripe,
+    mut make: impl FnMut() -> Option<B>,
+) -> Option<(Piece, B, bool)> {
+    take_from_with_growth(pool, len, align, allow_ahead_growth, ripe, || BlockGrowth::Attempted(make()))
 }
 
 fn take_from_with_growth<B: Clone + 'static>(
     pool: &'static Mutex<Pool<B>>,
     len: u64,
     align: u64,
+    allow_ahead_growth: bool,
     ripe: impl Fn() -> Ripe,
     mut make: impl FnMut() -> BlockGrowth<B>,
 ) -> Option<(Piece, B, bool)> {
@@ -927,7 +960,7 @@ fn take_from_with_growth<B: Clone + 'static>(
             p.add_and_cut(memory, mark, len, align)?
         }
     };
-    let ahead = p.short_ahead(now(), first);
+    let ahead = allow_ahead_growth && p.short_ahead(now(), first);
     if ahead {
         p.making_ahead += 1;
     }
@@ -1151,7 +1184,7 @@ impl Drop for StagingPiece {
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = take_from_with_growth(&STAGING, bytes, 512, || Ripe::ALL, || {
+    let (piece, memory, again) = take_from_with_growth(&STAGING, bytes, 512, true, || Ripe::ALL, || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
@@ -1496,6 +1529,93 @@ struct AllocKey {
 static ALLOC_INFO: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<AllocKey, (u64, u64, u64)>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// An actually-reserved free slice in an already-resident texture pool heap
+/// (`P0-B2`). Dropping without consumption immediately returns the slice to
+/// the pool with zero VRAM growth and zero `REST` delay.
+pub(crate) struct TextureReuseReservation {
+    pool: &'static Mutex<Pool<ID3D12Heap>>,
+    piece: Option<Piece>,
+    heap: ID3D12Heap,
+    again: bool,
+}
+
+impl Drop for TextureReuseReservation {
+    fn drop(&mut self) {
+        if let Some(piece) = self.piece.take() {
+            lock(self.pool).release_unused(piece);
+        }
+    }
+}
+
+thread_local! {
+    /// Active strict no-growth reuse scope on the calling thread (`P0-B2`):
+    /// `(reuse_only_active, optional pre-reserved slice)`.
+    static TEXTURE_REUSE_SCOPE: std::cell::RefCell<(bool, Option<TextureReuseReservation>)> =
+        const { std::cell::RefCell::new((false, None)) };
+    /// Set when a strict no-growth reuse allocation misses transiently (`P0-7`)
+    /// so callers park for retry without poisoning `r.host.refused = true` or
+    /// marking the slot `Told::Done`.
+    static TEXTURE_REUSE_MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Notes that a strict no-growth reuse allocation missed transiently on this thread.
+#[inline]
+pub(crate) fn note_texture_reuse_miss() {
+    TEXTURE_REUSE_MISSED.set(true);
+}
+
+/// Consumes and returns whether a strict no-growth reuse allocation missed transiently.
+#[inline]
+pub(crate) fn take_texture_reuse_miss() -> bool {
+    TEXTURE_REUSE_MISSED.replace(false)
+}
+
+/// RAII guard installing a strict no-growth texture reuse reservation on the
+/// calling thread. While active, [`texture`] and `resource::host_texture_as`
+/// will NEVER call `CreateHeap` or `CreateCommittedResource`.
+pub(crate) struct TextureReuseGuard {
+    prev: (bool, Option<TextureReuseReservation>),
+}
+
+impl TextureReuseGuard {
+    pub(crate) fn enter(reservation: TextureReuseReservation) -> Self {
+        let prev = TEXTURE_REUSE_SCOPE.with_borrow_mut(|slot| std::mem::replace(slot, (true, Some(reservation))));
+        Self { prev }
+    }
+}
+
+impl Drop for TextureReuseGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.prev);
+        let leftover = TEXTURE_REUSE_SCOPE.with_borrow_mut(|slot| std::mem::replace(slot, prev));
+        drop(leftover);
+    }
+}
+
+/// Whether the current thread is inside a strict no-growth [`TextureReuseGuard`].
+#[inline]
+pub(crate) fn is_texture_reuse_only() -> bool {
+    TEXTURE_REUSE_SCOPE.with_borrow(|slot| slot.0)
+}
+
+/// Reserves a free slice of at least `len` bytes from an already-resident
+/// texture pool block without ever calling `CreateHeap` or `short_ahead()`
+/// (`P0-B2` + `P0-7`). Uses `4 KiB` alignment for `<= 64 KiB` small textures
+/// so `texture_pool_for` routes into `SMALL` just like `pool::texture`, and
+/// `64 KiB` alignment for larger textures. Returns `None` if no existing pool
+/// block can satisfy it right now.
+pub(crate) fn reserve_texture_reuse(len: u64, align: u64) -> Option<TextureReuseReservation> {
+    if !on() {
+        return None;
+    }
+    let min_align = if len <= (64 << 10) { 4 << 10 } else { 64 << 10 };
+    let align = align.max(min_align);
+    let aligned_len = len.max(1).div_ceil(align).saturating_mul(align);
+    let (pool, _) = texture_pool_for(aligned_len, align, true);
+    let (piece, heap, again) = lock(pool).take_reuse_only(aligned_len, align, now(), Ripe::now())?;
+    Some(TextureReuseReservation { pool, piece: Some(piece), heap, again })
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -1570,29 +1690,57 @@ pub(crate) unsafe fn texture(
         0
     };
     let (pool, block_bytes) = texture_pool_for(info.SizeInBytes, info.Alignment.max(1), true);
+    let reuse_only = is_texture_reuse_only();
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: block_bytes,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        if let Some(h) = &heap {
-            if let Err(e) = crate::host::resident_soon(device, h, true) {
-                tracing::warn!(error = %e, "a block of texture memory is not resident");
+    let (piece, heap, again) = if reuse_only {
+        let align = info.Alignment.max(1);
+        let taken_from_reserved = TEXTURE_REUSE_SCOPE.with_borrow_mut(|slot| {
+            let res = slot.1.as_mut()?;
+            if !std::ptr::eq(res.pool, pool) {
                 return None;
             }
-            crate::hostmem::heap(crate::hostmem::Pool::Streamed, h);
+            let piece = res.piece?;
+            if piece.len >= info.SizeInBytes && piece.start.is_multiple_of(align) {
+                let p = res.piece.take()?;
+                Some((p, res.heap.clone(), res.again))
+            } else {
+                None
+            }
+        });
+        match taken_from_reserved {
+            Some(found) => found,
+            None => lock(pool).take_reuse_only(info.SizeInBytes, align, now(), Ripe::now())?,
         }
-        heap
-    })?;
+    } else {
+        // Sample pressure outside the pool lock (`P0-B2` / `P1-B4`): suppress
+        // speculative `short_ahead()` heap pre-allocation whenever `!room_lately()`
+        // or `VramZone != Green`, while leaving `Pool::cut`'s `Ripe::ahead`
+        // large-pool limit untouched.
+        let allow_ahead_growth = crate::resource::room_lately()
+            && crate::host::current_vram_zone() == crate::host::VramZone::Green;
+        take_from_with_ahead(pool, info.SizeInBytes, info.Alignment.max(1), allow_ahead_growth, Ripe::now, || {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: block_bytes,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, "no block of texture memory");
+            }
+            if let Some(h) = &heap {
+                if let Err(e) = crate::host::resident_soon(device, h, true) {
+                    tracing::warn!(error = %e, "a block of texture memory is not resident");
+                    return None;
+                }
+                crate::hostmem::heap(crate::hostmem::Pool::Streamed, h);
+            }
+            heap
+        })?
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.

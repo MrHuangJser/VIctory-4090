@@ -29,6 +29,18 @@ fn a_warp_shader_host_uses_a_software_adapter() {
         desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0,
         "WARP selected hardware {:04x}:{:04x}", desc.VendorId, desc.DeviceId
     );
+    let created_after_first = Host::device_create_count();
+    let host2 = Host::new(true).expect("cached WARP host");
+    assert_eq!(
+        Host::device_create_count(),
+        created_after_first,
+        "Host::new(true) must hit the in-process device cache instead of calling D3D12CreateDevice again"
+    );
+    assert_eq!(
+        host.device.as_raw(),
+        host2.device.as_raw(),
+        "Host::new(true) must reuse the cached ID3D12Device within the process"
+    );
 }
 
 #[test]

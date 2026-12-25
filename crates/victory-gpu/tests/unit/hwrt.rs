@@ -838,6 +838,96 @@ fn pc_build_flags_tunes_tlas_static_and_dynamic_blas_consistently() {
 }
 
 #[test]
+fn dynamic_fast_trace_blas_flags_consistent_across_all_five_sites() {
+    const ALLOW_UPDATE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0;
+    const PREFER_FAST_TRACE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0;
+    const PREFER_FAST_BUILD: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0;
+    const PERFORM_UPDATE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
+
+    // Test both `tune = true` and `tune = false` with `dynamic_fast_trace = true`.
+    for tune in [false, true] {
+        // 1. Initial dynamic BLAS build (title passes ALLOW_UPDATE | PREFER_FAST_BUILD):
+        let init_flags = pc_build_flags_with_opts(
+            (ALLOW_UPDATE | PREFER_FAST_BUILD) as u32,
+            false,
+            false,
+            tune,
+            true,
+        );
+        assert_eq!(init_flags.0 & (PREFER_FAST_TRACE | PREFER_FAST_BUILD), PREFER_FAST_TRACE);
+        assert_ne!(init_flags.0 & ALLOW_UPDATE, 0);
+        let init_base = blas_base_flags(init_flags, false);
+
+        // 2. Subsequent PERFORM_UPDATE refit (with or without explicit ALLOW_UPDATE):
+        for title_upd in [
+            (ALLOW_UPDATE | PERFORM_UPDATE | PREFER_FAST_BUILD) as u32,
+            (PERFORM_UPDATE | PREFER_FAST_BUILD) as u32,
+            (ALLOW_UPDATE | PERFORM_UPDATE | PREFER_FAST_TRACE | PREFER_FAST_BUILD) as u32,
+        ] {
+            let upd_flags = pc_build_flags_with_opts(title_upd, false, false, tune, true);
+            assert_eq!(upd_flags.0 & (PREFER_FAST_TRACE | PREFER_FAST_BUILD), PREFER_FAST_TRACE);
+            assert_ne!(upd_flags.0 & ALLOW_UPDATE, 0);
+            assert_ne!(upd_flags.0 & PERFORM_UPDATE, 0);
+
+            // 3. Fallback rebuild & 4. Cache matching base_flags parity:
+            let cur_base = blas_base_flags(upd_flags, true);
+            assert_eq!(cur_base, init_base);
+            assert!(blas_refit_flags_match(cur_base, init_base));
+            let refit_exec = init_base | PERFORM_UPDATE;
+            assert_eq!(refit_exec & (PREFER_FAST_TRACE | PREFER_FAST_BUILD), PREFER_FAST_TRACE);
+            assert_eq!(refit_exec, upd_flags.0);
+        }
+
+        // 5. Title PrebuildInfo query (`GetRaytracingAccelerationStructurePrebuildInfo`):
+        let prebuild_init = pc_build_flags_with_opts(
+            (ALLOW_UPDATE | PREFER_FAST_BUILD) as u32,
+            false,
+            false,
+            tune,
+            true,
+        );
+        let prebuild_upd = pc_build_flags_with_opts(
+            (PERFORM_UPDATE | PREFER_FAST_BUILD) as u32,
+            false,
+            false,
+            tune,
+            true,
+        );
+        assert_eq!(prebuild_init.0, init_base);
+        assert_eq!(prebuild_upd.0 & !PERFORM_UPDATE, init_base);
+        assert_eq!(prebuild_upd.0 & PREFER_FAST_BUILD, 0);
+
+        // Existing incompatible dynamic BLAS built with PREFER_FAST_BUILD (default mode)
+        // MUST fail refit flag matching so `flush_blas_batch` falls back to full rebuild.
+        let legacy_fast_build = pc_build_flags_with_opts(
+            (ALLOW_UPDATE | PREFER_FAST_BUILD) as u32,
+            false,
+            false,
+            true,
+            false,
+        );
+        let legacy_base = blas_base_flags(legacy_fast_build, false);
+        assert_ne!(legacy_base, init_base);
+        assert!(
+            !blas_refit_flags_match(init_base, legacy_base),
+            "incompatible PREFER_FAST_BUILD existing BLAS must trigger fallback rebuild"
+        );
+
+        // Static BLAS and TLAS behavior remains strictly governed by `tune`.
+        let static_blas = pc_build_flags_with_opts(0, false, false, tune, true).0;
+        let tlas = pc_build_flags_with_opts(0x8, false, true, tune, true).0;
+        assert_eq!(static_blas & ALLOW_UPDATE, 0);
+        if tune {
+            assert_eq!(static_blas & (PREFER_FAST_TRACE | PREFER_FAST_BUILD), PREFER_FAST_TRACE);
+            assert_eq!(tlas & (PREFER_FAST_TRACE | PREFER_FAST_BUILD), PREFER_FAST_TRACE);
+        } else {
+            assert_eq!(tlas & PREFER_FAST_BUILD, PREFER_FAST_BUILD);
+            assert_eq!(tlas & PREFER_FAST_TRACE, 0);
+        }
+    }
+}
+
+#[test]
 fn stale_tlas_sweep_evicts_tlas_from_map_instead_of_leaving_dangling_entry() {
     let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(host) = hardware_test_host() else { return };

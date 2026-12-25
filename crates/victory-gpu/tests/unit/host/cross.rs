@@ -1462,3 +1462,62 @@ fn copy_wc_nofence_matches_copy_wc_and_cross_upload_aligns_32b() {
     let batches = pack_upload_batches(&[expected, expected], RING_SLAB_BYTES);
     assert_eq!(batches, vec![(0, 2, expected * 2)]);
 }
+
+#[test]
+fn w2_g5_physical_copy_coalescing_strict_contiguity_and_no_reordering() {
+    let a = 0x1000usize;
+    let b = 0x2000usize;
+    let c = 0x3000usize;
+
+    // 1. Strictly contiguous physical copies on the same distinct (dst, src)
+    //    with non-zero base/shadow offsets coalesce cleanly.
+    let c1 = PhysicalCopy { dst_raw: a, dst_off: 0x400, src_raw: b, src_off: 0x100, len: 64 };
+    let c2 = PhysicalCopy { dst_raw: a, dst_off: 0x440, src_raw: b, src_off: 0x140, len: 128 };
+    let merged = try_merge_physical_copy(c1, c2).expect("adjacent contiguous copies must merge");
+    assert_eq!(
+        merged,
+        PhysicalCopy { dst_raw: a, dst_off: 0x400, src_raw: b, src_off: 0x100, len: 192 }
+    );
+
+    // 2. Non-contiguous dst or src offsets (gap, overlap, reversed) NEVER merge.
+    let gap_dst = PhysicalCopy { dst_raw: a, dst_off: 0x441, src_raw: b, src_off: 0x140, len: 64 };
+    let gap_src = PhysicalCopy { dst_raw: a, dst_off: 0x440, src_raw: b, src_off: 0x180, len: 64 };
+    let overlap = PhysicalCopy { dst_raw: a, dst_off: 0x420, src_raw: b, src_off: 0x120, len: 64 };
+    assert_eq!(try_merge_physical_copy(c1, gap_dst), None);
+    assert_eq!(try_merge_physical_copy(c1, gap_src), None);
+    assert_eq!(try_merge_physical_copy(c1, overlap), None);
+    assert_eq!(try_merge_physical_copy(c2, c1), None);
+
+    // 3. Different physical resources NEVER merge even when offsets match.
+    let diff_dst = PhysicalCopy { dst_raw: c, dst_off: 0x440, src_raw: b, src_off: 0x140, len: 64 };
+    let diff_src = PhysicalCopy { dst_raw: a, dst_off: 0x440, src_raw: c, src_off: 0x140, len: 64 };
+    assert_eq!(try_merge_physical_copy(c1, diff_dst), None);
+    assert_eq!(try_merge_physical_copy(c1, diff_src), None);
+
+    // 4. Self-copy (`dst == src`), zero-length, and u64 overflow NEVER merge.
+    let self1 = PhysicalCopy { dst_raw: a, dst_off: 0, src_raw: a, src_off: 0, len: 64 };
+    let self2 = PhysicalCopy { dst_raw: a, dst_off: 64, src_raw: a, src_off: 64, len: 64 };
+    assert_eq!(try_merge_physical_copy(self1, self2), None);
+    let zero = PhysicalCopy { dst_raw: a, dst_off: 0x440, src_raw: b, src_off: 0x140, len: 0 };
+    assert_eq!(try_merge_physical_copy(c1, zero), None);
+    let ovf1 = PhysicalCopy { dst_raw: a, dst_off: u64::MAX - 32, src_raw: b, src_off: 0, len: 32 };
+    let ovf2 = PhysicalCopy { dst_raw: a, dst_off: u64::MAX, src_raw: b, src_off: 32, len: 16 };
+    assert_eq!(try_merge_physical_copy(ovf1, ovf2), None);
+
+    // 5. Strict in-order preservation (Codex §B3): an intervening dependency
+    //    `b -> c` between two contiguous `b -> a` copies prevents merging and
+    //    preserves exact relative order without read-before-write reordering.
+    let dep = PhysicalCopy { dst_raw: c, dst_off: 0, src_raw: b, src_off: 0, len: 64 };
+    let seq = [c1, dep, c2];
+    let mut emitted: Vec<PhysicalCopy> = Vec::new();
+    for &item in &seq {
+        if let Some(prev) = emitted.last_mut()
+            && let Some(m) = try_merge_physical_copy(*prev, item)
+        {
+            *prev = m;
+        } else {
+            emitted.push(item);
+        }
+    }
+    assert_eq!(emitted, vec![c1, dep, c2]);
+}

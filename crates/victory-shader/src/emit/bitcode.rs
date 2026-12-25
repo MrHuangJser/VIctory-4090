@@ -23,6 +23,9 @@ pub(crate) enum Tag {
     Clamp,
     /// The iteration counter and limit test the translation adds to a loop.
     Counter,
+    /// The `fadd` of a non-fused `v_mad_f32` / `v_madak_f32` / `v_madmk_f32` /
+    /// `v_mac_f32` lowering (`fmul + fadd` emitted without `FMad` fusion).
+    PreciseFmadSplit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -247,6 +250,18 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Next unique source-op ID for emulated 16-bit float ops (`f16_emulated`).
+    next_f16_op_id: u32,
+    /// Maps each emitted instruction ID (`u32`) to the source-op ID(s) (`op_id`)
+    /// of the `valu16_op` / `packed16` / `v_fma_mix*_f16` ops that produced it,
+    /// so post-opt [`census`] counts unique surviving source ops deterministically
+    /// regardless of half-dropping, many-to-one CSE order, or cloning. Populated
+    /// only when [`census::enabled`] is true.
+    f16_emulated_by_inst: HashMap<u32, Vec<u32>>,
+    /// `check_b` blocks created by `Lower::begin_guarded_either`, recorded for
+    /// post-opt surviving diamond [`census`]. Populated only when
+    /// [`census::enabled`] is true.
+    guarded_either_checks: Vec<usize>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
     redirect: HashMap<usize, usize>,
     /// Compute/mesh thread-group dimensions `[x, y, z]`, when known (used for exact
@@ -1307,6 +1322,112 @@ impl Module {
             && (tag == Tag::Counter || census::enabled())
         {
             self.tags.insert(i, tag);
+        }
+    }
+
+    /// Notes one emulated 16-bit float source instruction (`valu16_op` /
+    /// `packed16` / `v_fma_mix*_f16`) by binding its representative result
+    /// instruction(s) to a fresh source `op_id`, for post-opt [`census`].
+    /// Zero-cost unless [`census::enabled`] is true.
+    pub fn note_f16_emulated(&mut self, results: &[V]) {
+        if !census::enabled() {
+            return;
+        }
+        let op_id = self.next_f16_op_id;
+        let mut inserted = false;
+        for &v in results {
+            if let V::Inst(i) = v {
+                let entry = self.f16_emulated_by_inst.entry(i).or_default();
+                if !entry.contains(&op_id) {
+                    entry.push(op_id);
+                }
+                inserted = true;
+            }
+        }
+        if inserted {
+            self.next_f16_op_id = op_id.wrapping_add(1);
+        }
+    }
+
+    /// Notes the `check_b` block of a `Lower::begin_guarded_either` 3-way
+    /// guarded diamond, for post-opt [`census`]. Zero-cost unless
+    /// [`census::enabled`] is true.
+    pub fn note_guarded_either(&mut self, check_b: usize) {
+        if census::enabled() {
+            self.guarded_either_checks.push(check_b);
+        }
+    }
+
+    /// Propagates census-only provenance (`Tag::PreciseFmadSplit` and
+    /// `f16_emulated_ops`) across `repl` after CSE/simplification so the final
+    /// post-opt count is invariant to `tagged-first` vs `untagged-first` order.
+    /// No-op unless [`census::enabled`] is true; never touches `Tag::Counter`
+    /// or any emitted DXIL instruction.
+    pub(super) fn propagate_census_repl(&mut self, repl: &[Option<V>]) {
+        if !census::enabled() {
+            return;
+        }
+        let resolve = |mut v: V| -> V {
+            for _ in 0..repl.len() {
+                match v {
+                    V::Inst(i) => match repl.get(i as usize).and_then(|&r| r) {
+                        Some(next) if next != v => v = next,
+                        _ => break,
+                    },
+                    _ => break,
+                }
+            }
+            v
+        };
+        let mut add_precise = Vec::new();
+        for (&id, &tag) in &self.tags {
+            if tag == Tag::PreciseFmadSplit
+                && repl.get(id as usize).and_then(|&r| r).is_some()
+                && let V::Inst(rep) = resolve(V::Inst(id))
+                && rep != id
+                && self.tags.get(&rep) != Some(&Tag::Counter)
+            {
+                add_precise.push(rep);
+            }
+        }
+        for rep in add_precise {
+            self.tags.entry(rep).or_insert(Tag::PreciseFmadSplit);
+        }
+        if !self.f16_emulated_by_inst.is_empty() {
+            let mut add_f16: Vec<(u32, Vec<u32>)> = Vec::new();
+            for (&id, op_ids) in &self.f16_emulated_by_inst {
+                if repl.get(id as usize).and_then(|&r| r).is_some()
+                    && let V::Inst(rep) = resolve(V::Inst(id))
+                    && rep != id
+                {
+                    add_f16.push((rep, op_ids.clone()));
+                }
+            }
+            for (rep, op_ids) in add_f16 {
+                let entry = self.f16_emulated_by_inst.entry(rep).or_default();
+                for op_id in op_ids {
+                    if !entry.contains(&op_id) {
+                        entry.push(op_id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Copies census-only provenance when an optimisation pass clones `orig`
+    /// into `cloned` (e.g. `rebranch_guarded_clusters`). Never alters emitted
+    /// DXIL.
+    pub(super) fn clone_census_provenance(&mut self, orig: u32, cloned: u32) {
+        if let Some(&tag) = self.tags.get(&orig) {
+            self.tags.insert(cloned, tag);
+        }
+        if let Some(op_ids) = self.f16_emulated_by_inst.get(&orig).cloned() {
+            let entry = self.f16_emulated_by_inst.entry(cloned).or_default();
+            for op_id in op_ids {
+                if !entry.contains(&op_id) {
+                    entry.push(op_id);
+                }
+            }
         }
     }
 

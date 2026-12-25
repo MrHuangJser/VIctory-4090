@@ -1071,6 +1071,7 @@ fn build_sanitize_ray_desc_uav_shader(
         (dir_i32, dir),
         tmin_opt,
         tmax_raw_i32,
+        false,
     );
 
     let valid_i32 = s.m.select(b, valid, one, zero);
@@ -1240,6 +1241,7 @@ fn sanitize_ray_desc_emits_zero_fcmp_zero_fmax_and_validates_for_both_tmin_paths
                     (dir_i32, dir),
                     use_dynamic_tmin.then_some(tmin_i32),
                     tmax_i32,
+                    skip_invalid,
                 );
 
             let (trace_blk, exit_blk) = if skip_invalid {
@@ -1345,6 +1347,7 @@ fn sanitize_ray_desc_constant_folds_cleanly_in_opt() {
         (dir_i32, dir),
         Some(k_neg2),
         k10,
+        false,
     );
     // Constant +sNaN TMin folds `valid -> false` and dummy ray `(mask=0, tmin=+0.0, tmax=+0.0)`.
     let (valid_nan, mask_nan, _, tmin_nan, _, tmax_nan) = emit_sanitize_ray_desc(
@@ -1356,6 +1359,7 @@ fn sanitize_ray_desc_constant_folds_cleanly_in_opt() {
         (dir_i32, dir),
         Some(k_snan),
         k10,
+        false,
     );
     let h_uav = s.root_uav_handle(0);
     let (i32t, void, zero) = (s.t.i32, s.t.void, s.m.i32(0));
@@ -1712,4 +1716,116 @@ fn sanitize_ray_desc_fast_float_prod_and_all_parity() {
             });
         }
     }
+}
+
+#[test]
+fn sanitize_ray_desc_skip_invalid_elides_nine_dummy_selects_and_preserves_canonicalization() {
+    use crate::emit::bitcode::Attr;
+    use crate::emit::shader::Shader;
+
+    let build = |use_dynamic_tmin: bool, skip_invalid: bool| {
+        let mut s = Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        s.user_data = 8;
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let (zero, one) = (s.m.i32(0), s.m.i32(1));
+        let h_ud = s.user_data_handle();
+        let row0 = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h_ud, zero]);
+        let row1 = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h_ud, one]);
+        let tmin_i32 = s.m.extract(b, row0, 0);
+        let tmax_i32 = s.m.extract(b, row0, 1);
+        let origin_i32 = [
+            s.m.extract(b, row0, 2),
+            s.m.extract(b, row0, 3),
+            s.m.extract(b, row1, 0),
+        ];
+        let dir_i32 = [
+            s.m.extract(b, row1, 1),
+            s.m.extract(b, row1, 2),
+            s.m.extract(b, row1, 3),
+        ];
+        let origin = origin_i32.map(|v| s.m.cast(b, Cast::Bitcast, v, f32t));
+        let dir = dir_i32.map(|v| s.m.cast(b, Cast::Bitcast, v, f32t));
+        let mask_in = s.m.i32(0xFF);
+        let (valid, safe_mask, safe_origin, safe_tmin, safe_dir, safe_tmax) =
+            emit_sanitize_ray_desc(
+                &mut s.m,
+                f32t,
+                b,
+                mask_in,
+                (origin_i32, origin),
+                (dir_i32, dir),
+                use_dynamic_tmin.then_some(tmin_i32),
+                tmax_i32,
+                skip_invalid,
+            );
+        let selects = s.m.select_count();
+        (s, valid, mask_in, origin, dir, safe_mask, safe_origin, safe_tmin, safe_dir, safe_tmax, selects)
+    };
+
+    // Dynamic TMin: skip_invalid=false has 11 selects (max_key + clamped_tmin + 9 dummy);
+    // skip_invalid=true keeps ONLY the 2 valid-path canonicalization selects (9 eliminated).
+    let (_, _, _, _, _, _, _, _, _, _, sel_dyn_keep) = build(true, false);
+    let (_, _, mask_in, origin, dir, safe_mask, safe_origin, _, safe_dir, _, sel_dyn_skip) =
+        build(true, true);
+    assert_eq!(sel_dyn_keep, 11, "dummy-ray dynamic TMin path must have 11 selects");
+    assert_eq!(sel_dyn_skip, 2, "skip_invalid dynamic TMin path must elide all 9 dummy selects");
+    assert_eq!(safe_mask, mask_in);
+    assert_eq!(safe_origin, origin);
+    assert_eq!(safe_dir, dir);
+
+    // TMin::Zero: skip_invalid=false has 9 selects (max_key + 8 dummy);
+    // skip_invalid=true keeps ONLY 1 valid-path canonicalization select (max_key -0.0 -> +0.0).
+    let (_, _, _, _, _, _, _, _, _, _, sel_z_keep) = build(false, false);
+    let (_, _, _, _, _, _, _, _, _, _, sel_z_skip) = build(false, true);
+    assert_eq!(sel_z_keep, 9, "dummy-ray TMin::Zero path must have 9 selects");
+    assert_eq!(sel_z_skip, 1, "skip_invalid TMin::Zero path must elide all 8 dummy selects");
+
+    // Constant-fold check: negative TMin (-2.0) and -0.0 TMax still canonicalize to (+0.0, +0.0)
+    // with `valid == true` when `skip_invalid == true`!
+    let mut s = Shader::new(false);
+    let b = s.entry;
+    let f32t = s.t.f32;
+    let (i32t, void, zero) = (s.t.i32, s.t.void, s.m.i32(0));
+    let f0 = s.m.f32(0.0f32.to_bits());
+    let f1 = s.m.f32(1.0f32.to_bits());
+    let origin_i32 = [zero; 3];
+    let dir_i32 = [zero, zero, s.m.i32(1.0f32.to_bits())];
+    let k_mask = s.m.i32(0x7F);
+    let k_neg2 = s.m.i32((-2.0f32).to_bits());
+    let k_neg0 = s.m.i32((-0.0f32).to_bits());
+    let (valid, safe_mask, _, safe_tmin, _, safe_tmax) = emit_sanitize_ray_desc(
+        &mut s.m,
+        f32t,
+        b,
+        k_mask,
+        (origin_i32, [f0; 3]),
+        (dir_i32, [f0, f0, f1]),
+        Some(k_neg2),
+        k_neg0,
+        true,
+    );
+    let h_uav = s.root_uav_handle(0);
+    let v_i = s.m.select(b, valid, safe_mask, zero);
+    let tmin_i = s.m.cast(b, Cast::Bitcast, safe_tmin, i32t);
+    let tmax_i = s.m.cast(b, Cast::Bitcast, safe_tmax, i32t);
+    let undef = s.m.undef(i32t);
+    let mask4 = s.m.i8(0xF);
+    let align4 = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[h_uav, zero, undef, v_i, tmin_i, tmax_i, zero, mask4, align4],
+    );
+    s.m.terminate(b, Term::Ret);
+    s.m.optimise(crate::emit::bitcode::opt::ALL);
+    let store_args: Vec<Vec<V>> = s.m.call_args("dx.op.rawBufferStore.i32").map(|a| a.to_vec()).collect();
+    assert_eq!(store_args.len(), 1);
+    assert_eq!(s.m.int_k(store_args[0][4]), Some((32, 0x7F)), "valid ray must preserve mask");
+    assert_eq!(s.m.int_k(store_args[0][5]), Some((32, 0)), "negative TMin must still clamp to +0.0");
+    assert_eq!(s.m.int_k(store_args[0][6]), Some((32, 0)), "-0.0 TMax must still canonicalize to +0.0");
 }

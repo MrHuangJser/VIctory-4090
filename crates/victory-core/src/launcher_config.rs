@@ -935,6 +935,7 @@ impl LauncherConfig {
             set("VICTORY_NARROW_BARRIERS", "0");
             set("VICTORY_WC_NO_BACK", "0");
             set("VICTORY_FAST_FLOAT", "0");
+            set("VICTORY_HEAP_HOOKS", "0");
         }
 
         // 7. User custom overrides always win last.

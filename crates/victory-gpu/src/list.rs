@@ -1244,11 +1244,25 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 b.first
             } else {
                 // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
+                // (the host strips `ALLOW_UNORDERED_ACCESS` from depth
+                // textures): use `existing_twin` (`Order 4`) so a pure barrier
+                // never triggers eager `ensure_twin()` allocation. When no twin
+                // exists for a `depth_and_unordered` texture, zero host UAV
+                // writes can have happened against it, so skip without
+                // instantiating the depth texture or emitting an illegal UAV
+                // barrier. For ordinary textures, verify `legal_state(h, 0x8) == 0x8`.
+                match crate::resource::existing_twin(b.first) {
+                    Some(twin) => twin.colour.texture.as_raw().cast_const().cast(),
+                    None => {
+                        if crate::resource::depth_and_unordered(b.first) {
+                            return None;
+                        }
+                        let h = crate::resource::host_resource(b.first)?;
+                        if crate::host::legal_state(h, 0x8) != 0x8 {
+                            return None;
+                        }
+                        h.as_raw().cast_const().cast()
+                    }
                 }
             },
             ..*b
@@ -1581,6 +1595,7 @@ struct BarrierScratch {
     legacy_uavs: Vec<Barrier>,
     legacy_transitions: Vec<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER>,
     seen_tr: Vec<*mut std::ffi::c_void>,
+    uav_certs: UavTransitionCertTable,
 }
 
 #[cfg(windows)]
@@ -1595,6 +1610,7 @@ thread_local! {
             legacy_uavs: Vec::new(),
             legacy_transitions: Vec::new(),
             seen_tr: Vec::new(),
+            uav_certs: UavTransitionCertTable::new(),
         })
     };
 }
@@ -3576,6 +3592,18 @@ fn clear_uav_on_host(
     };
     static VIEWS: std::sync::Mutex<Option<ClearViews>> = std::sync::Mutex::new(None);
     const UNORDERED: u32 = 0x8;
+    struct ClearUavAccounting {
+        executed: bool,
+    }
+    impl Drop for ClearUavAccounting {
+        fn drop(&mut self) {
+            if !self.executed {
+                crate::cardmeter::note_clear_uav_skipped();
+            }
+        }
+    }
+    crate::cardmeter::note_clear_uav_attempted();
+    let mut uav_acct = ClearUavAccounting { executed: false };
     let Some(host) = crate::host::host() else {
         return false;
     };
@@ -3660,6 +3688,9 @@ fn clear_uav_on_host(
             return true;
         }
         let uav_rects = clear_rects.as_option().unwrap_or(&[]);
+        uav_acct.executed = true;
+        crate::cardmeter::note_clear_uav_executed();
+        let _cm_span = crate::cardmeter::NamedSpanGuard::begin(&list.list, "clear_uav_host");
         list.list.SetDescriptorHeaps(&[Some(v.shader.clone())]);
         list.record_op(crate::host::list_ops::OP_CLEAR_UAV, resource as u64, rects.len() as u64);
         match values {
@@ -5416,6 +5447,9 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
                 for i in 0..group.num as usize {
                     // SAFETY: title passed `group.num` texture barriers (`<= 4096`, non-null).
                     let b = unsafe { p.add(i).read_unaligned() };
+                    if crate::barstat::on() {
+                        crate::barstat::note_raw_texture_barrier(b.layout_before, b.flags);
+                    }
                     match classify_texture_barrier(b.sync_before, b.sync_after, b.access_before, b.access_after) {
                         TextureBarrierKind::Skip => {
                             // Acquire/layout-only transition (`SyncBefore == NONE`, e.g.
@@ -5808,6 +5842,110 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     emit_narrow_barrier_groups(this, slice);
 }
 
+/// Opt-in `VICTORY_NARROW_UAV_DEDUP=1` (`Order 4 / Codex §A4`): deduplicates
+/// redundant same-batch `UAV -> non-UAV` fallback global barriers when an
+/// earlier barrier in the same ordering interval of the same list recording
+/// generation already emitted a proven full-resource (`ALL_SUBRESOURCES`)
+/// legacy `TRANSITION(UAV -> dst)` for the exact same physical texture and
+/// read-only destination state.
+#[cfg(windows)]
+#[inline]
+fn narrow_uav_dedup_on() -> bool {
+    crate::asked_for!("VICTORY_NARROW_UAV_DEDUP")
+}
+
+/// Legacy `D3D12_RESOURCE_STATES` bits that perform writes, UAV access, or
+/// destructive copy/resolve destinations (incompatible with holding a
+/// `UAV -> read-only` dedup certificate).
+const LEGACY_WRITE_OR_UAV_STATES: u32 =
+    0x4 | 0x8 | 0x10 | 0x400 | 0x1000 | 0x20000 | 0x80000 | 0x800000;
+
+/// Enhanced `D3D12_BARRIER_ACCESS` bits that perform writes, UAV access, or
+/// copy/resolve destinations.
+const ENHANCED_WRITE_OR_UAV_ACCESS: u32 =
+    0x8 | 0x10 | 0x20 | 0x400 | 0x1000 | 0x40000 | 0x100000 | 0x1000000;
+
+/// Codex §A4 proof certificate for a full-resource `UAV -> read-only` legacy
+/// transition emitted inside one barrier ordering interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UavTransitionCert {
+    phys_tex: usize,
+    dst_state: u32,
+    recording_gen: u64,
+    ordering_interval: u32,
+}
+
+/// Per-batch certificate table enforcing Codex §A4 invalidation rules:
+/// - Bound to `(phys_tex, dst_state, recording_gen, ordering_interval)`.
+/// - Only populated when an `ALL_SUBRESOURCES` legacy `TRANSITION(UAV -> dst)`
+///   is actually emitted to a non-zero read-only `dst`.
+/// - Immediately invalidated on re-entering UAV, switching to an incompatible
+///   state, any write/copy/discard access, or crossing a barrier ordering
+///   interval (and reset fresh on every `emit_narrow_barrier_groups` batch).
+#[derive(Debug)]
+struct UavTransitionCertTable {
+    recording_gen: u64,
+    ordering_interval: u32,
+    certs: Vec<UavTransitionCert>,
+}
+
+impl UavTransitionCertTable {
+    const fn new() -> Self {
+        Self {
+            recording_gen: 0,
+            ordering_interval: 0,
+            certs: Vec::new(),
+        }
+    }
+
+    fn reset_for_batch(&mut self, recording_gen: u64) {
+        self.recording_gen = recording_gen;
+        self.ordering_interval = 0;
+        self.certs.clear();
+    }
+
+    fn advance_ordering_interval(&mut self) {
+        self.ordering_interval = self.ordering_interval.wrapping_add(1);
+        self.certs.clear();
+    }
+
+    fn invalidate_texture(&mut self, phys_tex: usize) {
+        self.certs.retain(|c| c.phys_tex != phys_tex);
+    }
+
+    fn record_proven_uav_transition(&mut self, phys_tex: usize, before: u32, after: u32) {
+        self.invalidate_texture(phys_tex);
+        if phys_tex != 0
+            && before == 0x8
+            && after != 0
+            && (after & LEGACY_WRITE_OR_UAV_STATES) == 0
+        {
+            self.certs.push(UavTransitionCert {
+                phys_tex,
+                dst_state: after,
+                recording_gen: self.recording_gen,
+                ordering_interval: self.ordering_interval,
+            });
+        }
+    }
+
+    fn is_covered(&self, phys_tex: usize, eff_dst_state: u32, recording_gen: u64) -> bool {
+        if phys_tex == 0
+            || eff_dst_state == 0
+            || (eff_dst_state & LEGACY_WRITE_OR_UAV_STATES) != 0
+            || self.recording_gen != recording_gen
+        {
+            return false;
+        }
+        self.certs.iter().any(|c| {
+            c.phys_tex == phys_tex
+                && c.dst_state == eff_dst_state
+                && c.recording_gen == recording_gen
+                && c.ordering_interval == self.ordering_interval
+        })
+    }
+}
+
 /// Emits a coalesced slice of [`CompactBarrier`]s onto `this`'s host list.
 #[cfg(windows)]
 fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
@@ -5818,6 +5956,8 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
         return;
     };
     let had_work = !list.untouched();
+    let recording_gen = list.reset_gen();
+    let uav_dedup = narrow_uav_dedup_on();
     list.title_call();
     let enhanced = crate::host::host().is_some_and(crate::host::place::enhanced_barriers);
     let exact_acc = crate::host::place::narrow_access();
@@ -5829,6 +5969,7 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
         sc.legacy_uavs.clear();
         sc.legacy_transitions.clear();
         sc.seen_tr.clear();
+        sc.uav_certs.reset_for_batch(recording_gen);
         let globals = &mut sc.globals;
         let buffers = &mut sc.buffers;
         let seen_bufs = &mut sc.seen_bufs;
@@ -5836,9 +5977,13 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
         let legacy_uavs = &mut sc.legacy_uavs;
         let legacy_transitions = &mut sc.legacy_transitions;
         let seen_tr = &mut sc.seen_tr;
+        let uav_certs = &mut sc.uav_certs;
         let mut need_global_uav = false;
+        let mut push_global_req = 0usize;
+        let mut push_buf_req = 0usize;
         let is_compute = list.is_compute;
-        let push_global = |globals: &mut Vec<D3D12_GLOBAL_BARRIER>, sb_u: u32, sa_u: u32, ab_u: u32, aa_u: u32| {
+        let mut push_global = |globals: &mut Vec<D3D12_GLOBAL_BARRIER>, sb_u: u32, sa_u: u32, ab_u: u32, aa_u: u32| {
+            push_global_req += 1;
             let (sb_u, sa_u, ab_u, aa_u) = if is_compute {
                 clamp_compute_sync_access(sb_u, sa_u, ab_u, aa_u)
             } else {
@@ -5849,6 +5994,7 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
         for &b in slice {
             match b.kind {
                 0 => {
+                    uav_certs.advance_ordering_interval();
                     if enhanced {
                         push_global(globals, b.sync_before, b.sync_after, b.access_before, b.access_after);
                     } else {
@@ -5857,6 +6003,7 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                 }
                 1 => {
                     if crate::resource::is_aliased(b.resource) {
+                        uav_certs.advance_ordering_interval();
                         if enhanced {
                             push_global(globals, b.sync_before, b.sync_after, b.access_before, b.access_after);
                         } else {
@@ -5864,8 +6011,23 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                         }
                         continue;
                     }
-                    let twin = crate::resource::twin_resource(b.resource);
-                    let target = twin.or_else(|| crate::resource::host_resource(b.resource));
+                    // `Order 4` + R0 P1: use non-allocating `existing_twin` so
+                    // pure UAV barriers never trigger `ensure_twin()` on
+                    // single-plane depth maps; when a `depth_and_unordered`
+                    // texture has no twin yet, no host UAV writes could have
+                    // targeted it, so skip directly without allocating the host
+                    // depth texture or falling back to a global barrier.
+                    let existing_twin = crate::resource::existing_twin(b.resource);
+                    if existing_twin.is_none() && crate::resource::depth_and_unordered(b.resource) {
+                        continue;
+                    }
+                    let target: Option<&ID3D12Resource> = match &existing_twin {
+                        Some(t) => Some(&t.colour.texture),
+                        None => crate::resource::host_resource(b.resource),
+                    };
+                    if let Some(tex) = target {
+                        uav_certs.invalidate_texture(tex.as_raw() as usize);
+                    }
                     if let Some(tex) = target
                         && crate::host::legal_state(tex, 0x8) == 0x8
                     {
@@ -5873,11 +6035,12 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                         // bindless UAV textures (e.g. terrain VT indirection table)
                         // so preludes put them in UAV before writes and subsequent
                         // `UAV -> SRV` barriers see an exact `UAV -> SRV` transition.
-                        let transitioned = if twin.is_none()
+                        let transitioned = if existing_twin.is_none()
                             && let Some((tr_tex, before)) = list.transition(b.resource, 0x8)
                             && before != 0x8
                         {
                             let raw_tr = tr_tex.as_raw();
+                            uav_certs.invalidate_texture(raw_tr as usize);
                             if seen_tr.contains(&raw_tr) {
                                 // SAFETY: open list; textures kept alive in `list.states`.
                                 unsafe { crate::barstat::rb(&list.list, legacy_transitions) };
@@ -5925,22 +6088,26 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                     // fall back to a stage/access-scoped global barrier.
                     const UAV_ACCESS: u32 = 0x10;
                     const NO_ACCESS: u32 = 0x8000_0000;
-                    let emit_fallback = |globals: &mut Vec<D3D12_GLOBAL_BARRIER>, need_global_uav: &mut bool| {
+                    let mut emit_fallback = |globals: &mut Vec<D3D12_GLOBAL_BARRIER>, need_global_uav: &mut bool| -> bool {
                         // Acquire-only (`sync_before == 0`) has no prior writes to wait for.
                         if b.sync_before == 0 {
-                            return;
+                            return false;
                         }
                         let (sa, aa) = if b.sync_after == 0 { (0, NO_ACCESS) } else { (b.sync_after, b.access_after) };
                         if enhanced {
                             if b.access_before == NO_ACCESS {
                                 if sa != 0 {
                                     push_global(globals, b.sync_before, sa, NO_ACCESS, NO_ACCESS);
+                                    return true;
                                 }
+                                false
                             } else {
                                 push_global(globals, b.sync_before, sa, b.access_before, aa);
+                                true
                             }
                         } else {
                             *need_global_uav = true;
+                            false
                         }
                     };
                     if crate::resource::is_aliased(b.resource)
@@ -5948,14 +6115,27 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                         || crate::resource::depth_and_unordered(b.resource)
                         || crate::resource::host_copy(b.resource).is_none()
                     {
-                        emit_fallback(globals, &mut need_global_uav);
+                        if crate::resource::is_aliased(b.resource) {
+                            uav_certs.advance_ordering_interval();
+                        } else if let Some(tex) = crate::resource::host_resource(b.resource) {
+                            uav_certs.invalidate_texture(tex.as_raw() as usize);
+                        }
+                        let pushed_global = emit_fallback(globals, &mut need_global_uav);
+                        if pushed_global && crate::barstat::on() && crate::resource::depth_and_unordered(b.resource) {
+                            crate::barstat::note_depth_and_unordered_global();
+                        }
                         continue;
                     }
                     let Some(wanted) = texture_access_to_legacy_state(b.access_after) else {
+                        if let Some(tex) = crate::resource::host_resource(b.resource) {
+                            uav_certs.invalidate_texture(tex.as_raw() as usize);
+                        }
                         emit_fallback(globals, &mut need_global_uav);
                         continue;
                     };
                     let wanted = clamp_state_for_list(list, wanted);
+                    let barstat_enabled = crate::barstat::on();
+                    let had_state_before = barstat_enabled && list.has_state_for(b.resource);
                     // For a `UAV -> non-UAV` barrier after work has already run on this
                     // list (e.g. bindless `CS_UpdateIndirection` -> `PS_TexturedDeferred`
                     // on the terrain VT indirection table), seed `first = UAV` when
@@ -5974,12 +6154,13 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                     };
                     if let Some((tex, before)) = transition_res {
                         let after = crate::host::legal_state(tex, wanted);
+                        let raw = tex.as_raw();
+                        let phys_tex = raw as usize;
                         if before != after {
-                            let raw = tex.as_raw();
                             if seen_tr.contains(&raw) {
                                 // SAFETY: open list; textures kept alive in `list.states`.
                                 unsafe { crate::barstat::rb(&list.list, legacy_transitions) };
-                                if crate::barstat::on() {
+                                if barstat_enabled {
                                     crate::host::place::NARROW_DETAIL[10]
                                         .fetch_add(legacy_transitions.len() as u64, Relaxed);
                                 }
@@ -5992,30 +6173,80 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                                 D3D12_RESOURCE_STATES(before as i32),
                                 D3D12_RESOURCE_STATES(after as i32),
                             ));
-                        } else if crate::barstat::on() {
-                            crate::host::place::NARROW_DETAIL[11].fetch_add(1, Relaxed);
+                            if barstat_enabled {
+                                crate::barstat::note_tex_transition_replaced();
+                            }
+                            if (b.access_after & ENHANCED_WRITE_OR_UAV_ACCESS) == 0
+                                && before == 0x8
+                                && (after & LEGACY_WRITE_OR_UAV_STATES) == 0
+                            {
+                                uav_certs.record_proven_uav_transition(phys_tex, before, after);
+                            } else {
+                                uav_certs.invalidate_texture(phys_tex);
+                            }
+                        } else {
+                            if (after & LEGACY_WRITE_OR_UAV_STATES) != 0
+                                || (b.access_after & ENHANCED_WRITE_OR_UAV_ACCESS) != 0
+                            {
+                                uav_certs.invalidate_texture(phys_tex);
+                            }
+                            if barstat_enabled {
+                                crate::host::place::NARROW_DETAIL[11].fetch_add(1, Relaxed);
+                                crate::barstat::note_tex_same_state_fallback();
+                            }
                         }
                     } else {
-                        if crate::barstat::on() {
+                        if barstat_enabled {
                             crate::host::place::NARROW_DETAIL[11].fetch_add(1, Relaxed);
+                            if !had_state_before {
+                                crate::barstat::note_tex_first_touch_deferred();
+                            } else {
+                                crate::barstat::note_tex_same_state_fallback();
+                            }
+                        }
+                        let host_tex = crate::resource::host_resource(b.resource);
+                        let eff_after = host_tex.map(|t| crate::host::legal_state(t, wanted));
+                        if let Some(tex) = host_tex
+                            && ((b.access_after & ENHANCED_WRITE_OR_UAV_ACCESS) != 0
+                                || eff_after.is_some_and(|a| (a & LEGACY_WRITE_OR_UAV_STATES) != 0))
+                        {
+                            uav_certs.invalidate_texture(tex.as_raw() as usize);
                         }
                         // If `access_before` included UAV and `list.transition` returned
                         // `None` (already in `wanted` or start-of-list cross-list UAV -> SRV):
                         // - for `UAV -> non-UAV` (e.g. bindless SRV read), a legacy UAV
                         //   barrier does NOT invalidate NVIDIA TMU Texture L1 cache, so emit
-                        //   a stage+access-scoped Enhanced `D3D12_GLOBAL_BARRIER(UAV -> after)`;
+                        //   a stage+access-scoped Enhanced `D3D12_GLOBAL_BARRIER(UAV -> after)`,
+                        //   UNLESS `VICTORY_NARROW_UAV_DEDUP=1` holds an active Codex §A4
+                        //   certificate proving an earlier `ALL_SUBRESOURCES` `UAV -> eff_after`
+                        //   transition in this exact ordering interval already flushed it;
                         // - for `UAV -> UAV`, a targeted per-texture legacy UAV barrier suffices.
                         if (b.access_before & UAV_ACCESS) != 0 {
                             if from_uav_to_other && enhanced {
-                                let (sa, aa) = if b.sync_after == 0 {
-                                    (0, NO_ACCESS)
+                                let covered = uav_dedup
+                                    && (b.access_after & ENHANCED_WRITE_OR_UAV_ACCESS) == 0
+                                    && host_tex.zip(eff_after).is_some_and(|(t, eff)| {
+                                        uav_certs.is_covered(t.as_raw() as usize, eff, recording_gen)
+                                    });
+                                if covered {
+                                    if barstat_enabled {
+                                        crate::barstat::note_uav_to_other_deduped();
+                                    }
                                 } else {
-                                    (b.sync_after, b.access_after)
-                                };
-                                push_global(globals, b.sync_before, sa, b.access_before, aa);
-                            } else if let Some(tex) = crate::resource::host_resource(b.resource)
+                                    let (sa, aa) = if b.sync_after == 0 {
+                                        (0, NO_ACCESS)
+                                    } else {
+                                        (b.sync_after, b.access_after)
+                                    };
+                                    push_global(globals, b.sync_before, sa, b.access_before, aa);
+                                    if barstat_enabled {
+                                        crate::barstat::note_from_uav_to_other_global();
+                                    }
+                                }
+                            } else if let Some(tex) = host_tex
                                 && crate::host::legal_state(tex, 0x8) == 0x8
                             {
+                                uav_certs.invalidate_texture(tex.as_raw() as usize);
                                 let raw = tex.as_raw().cast_const().cast();
                                 if !legacy_uavs.iter().any(|h| h.first == raw) {
                                     list.keep_resource(tex);
@@ -6079,11 +6310,13 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                     let buf_start = buffers.len();
                     let seen_start = seen_bufs.len();
                     let uav_start = legacy_uavs.len();
+                    let mut item_buf_req = 0usize;
                     buf_undo.clear();
                     let visited = crate::resource::buffer_bytes(b.resource).map(|(data, size)| {
                         crate::shadow::for_each_overlapping_capped(data as u64, size, 32, |shadow| {
                             let raw = shadow.buffer.as_raw().cast_const().cast();
                             if enhanced {
+                                item_buf_req += 1;
                                 if let Some(&(_, bidx)) = seen_bufs.iter().rev().find(|&&(r, _)| r == raw) {
                                     if bidx < buf_start {
                                         // SAFETY: non-owning copy of `D3D12_BUFFER_BARRIER` whose `pResource`
@@ -6144,7 +6377,9 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
                             legacy_uavs.truncate(uav_start);
                             push_global(globals, b.sync_before, b.sync_after, b.access_before, b.access_after);
                         }
-                        Some(Some(n)) if n > 0 => {}
+                        Some(Some(n)) if n > 0 => {
+                            push_buf_req += item_buf_req;
+                        }
                         Some(Some(0)) if no_empty_global => {
                             // Zero host `Shadow` buffers overlap `[data, data + size)`:
                             // no host GPU bytes exist to sync, so skip without discarding
@@ -6171,6 +6406,9 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
             }
         }
         if need_global_uav {
+            if crate::barstat::on() && (push_global_req > 0 || push_buf_req > 0) {
+                crate::barstat::note_narrow_enhanced(push_global_req, push_buf_req, 0, 0);
+            }
             if !legacy_transitions.is_empty() {
                 // SAFETY: open list; textures kept alive in `list.states`.
                 unsafe { crate::barstat::rb(&list.list, legacy_transitions) };
@@ -6261,6 +6499,13 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
             unsafe { list7.Barrier(&groups[..n_groups]) };
             if crate::barstat::on() {
                 crate::barstat::enhanced(globals.len(), buffers.len(), 0);
+                for g in globals.iter() {
+                    crate::barstat::note_enhanced_global_sync(
+                        g.SyncBefore == D3D12_BARRIER_SYNC_ALL,
+                        g.SyncAfter == D3D12_BARRIER_SYNC_ALL,
+                    );
+                }
+                crate::barstat::note_narrow_enhanced(push_global_req, push_buf_req, globals.len(), buffers.len());
                 crate::host::place::NARROW_DETAIL[6].fetch_add(globals.len() as u64, Relaxed);
                 crate::host::place::NARROW_DETAIL[7].fetch_add(buffers.len() as u64, Relaxed);
                 let sync_all = globals
@@ -6279,6 +6524,9 @@ fn emit_narrow_barrier_groups(this: This, slice: &[CompactBarrier]) {
         }
         buffers.clear();
         if !emitted_enhanced && (!globals.is_empty() || !seen_bufs.is_empty()) {
+            if crate::barstat::on() && (push_global_req > 0 || push_buf_req > 0) {
+                crate::barstat::note_narrow_enhanced(push_global_req, push_buf_req, 0, 0);
+            }
             crate::host::place::NARROW_STATS[3].fetch_add(1, Relaxed);
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };

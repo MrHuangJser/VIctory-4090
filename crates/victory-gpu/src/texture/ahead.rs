@@ -30,6 +30,10 @@ pub(crate) const NONE: u8 = 0;
 const PENDING: u8 = 1;
 const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
+/// Terminal failed/uncertain post-submit state (`P0-B11`): CopyQueue submitted
+/// work whose completion could not be confirmed; neither `pending()` nor
+/// `claim()` nor `listed()` will touch or overwrite this copy again.
+pub(crate) const FAILED: u8 = 4;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before. 192 MiB keeps 4 copy-queue workers saturated during heavy
@@ -79,24 +83,39 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Explicit 3-state completion machine for [`Job::then`] (`P0-5`):
+/// - `Pending`: copy not yet settled; callbacks queued.
+/// - `Completed`: copy confirmed complete on GPU; late callbacks run immediately.
+/// - `Failed`: copy failed/uncertain; late callbacks are dropped and NEVER flip
+///   descriptors.
+enum ThenState {
+    Pending(Vec<Box<dyn FnOnce() + Send>>),
+    Completed,
+    Failed,
+}
+
 /// An upload on its way.
 pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
-    /// What to do when it has run; `None`: it has.
-    then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    /// What to do when it has run (`ThenState::Completed` / `Failed`).
+    then: Mutex<ThenState>,
 }
 
 impl Job {
-    /// Calls `f` when the copy has run: now if it has.
+    /// Calls `f` when the copy has run: now if it completed, dropped if failed.
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
-        match then.as_mut() {
-            Some(then) => then.push(Box::new(f)),
-            None => {
+        match &mut *then {
+            ThenState::Pending(list) => list.push(Box::new(f)),
+            ThenState::Completed => {
                 drop(then);
                 f();
+            }
+            ThenState::Failed => {
+                // Drop `f` without calling: failed/uncertain copies must never
+                // flip descriptors.
             }
         }
     }
@@ -127,6 +146,8 @@ static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()
 static ON_THEIR_WAY: LazyLock<Mutex<HashMap<u64, Arc<Job>>>> = LazyLock::new(Default::default);
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static DRAINING: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static WORKERS_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
 /// Since the start: uploads, bytes, microseconds from the asking until the
@@ -140,6 +161,9 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
 }
 
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
+    if WORKERS_CLOSED.load(Ordering::Acquire) {
+        return None;
+    }
     workers()?;
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);
@@ -178,7 +202,12 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job {
+        staging,
+        copy,
+        asked: std::time::Instant::now(),
+        then: Mutex::new(ThenState::Pending(Vec::new())),
+    });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -188,9 +217,18 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     Some(Taken::New(job))
 }
 
-/// Sends a job of [`take`] on its way.
+/// Sends a job of [`take`] on its way. Checks `WORKERS_CLOSED` under the same
+/// `QUEUE.0` mutex that the last exiting worker acquires before closing and
+/// draining, so a racing `send()` can never strand a `PENDING` job (`P1-B11`).
 pub(crate) fn send(job: &Arc<Job>) {
-    QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
+    let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if WORKERS_CLOSED.load(Ordering::Acquire) {
+        drop(queue);
+        rollback_failed(vec![job.clone()], false);
+        return;
+    }
+    queue.push_back(job.clone());
+    drop(queue);
     QUEUE.1.notify_one();
 }
 
@@ -224,9 +262,16 @@ pub(crate) fn drain() -> usize {
 
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
-pub(crate) fn listed(copy: &HostTexture) {
-    if copy.ahead.compare_exchange(NONE, LISTED, Ordering::AcqRel, Ordering::Acquire) != Err(PENDING) {
-        return;
+///
+/// Returns `true` ONLY when it is confirmed safe for the caller to overwrite
+/// `copy` (`NONE -> LISTED`, `DONE`, or `LISTED`). Returns `false` if `copy`
+/// entered `FAILED` (post-submit uncertain quarantine) or if waiting for an
+/// in-flight copy timed out (`P0-6`), so the caller MUST skip overwriting it.
+pub(crate) fn listed(copy: &HostTexture) -> bool {
+    match copy.ahead.compare_exchange(NONE, LISTED, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) | Err(DONE) | Err(LISTED) => return true,
+        Err(FAILED) => return false,
+        Err(_) => {}
     }
     STATS[5].fetch_add(1, Relaxed);
     struct DrainGuard;
@@ -243,10 +288,41 @@ pub(crate) fn listed(copy: &HostTexture) {
     while way.contains_key(&copy.serial) && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
+    if way.contains_key(&copy.serial) {
+        return false;
+    }
+    drop(way);
+    match copy.ahead.compare_exchange(NONE, LISTED, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) | Err(DONE) | Err(LISTED) => true,
+        Err(_) => false,
+    }
+}
+
+/// Retires a worker on exit and closes the ahead path once the last active
+/// worker exits so new requests fall back to synchronous list uploads and any
+/// queued jobs are rolled back immediately (`P1-B11`).
+struct ActiveWorkerGuard;
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        if ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let stranded: Vec<Arc<Job>> = {
+                let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+                WORKERS_CLOSED.store(true, Ordering::Release);
+                queue.drain(..).collect()
+            };
+            if !stranded.is_empty() {
+                rollback_failed(stranded, false);
+            }
+        }
+    }
 }
 
 /// The copy queue and its threads, made on first use.
 fn workers() -> Option<&'static ID3D12CommandQueue> {
+    if WORKERS_CLOSED.load(Ordering::Acquire) {
+        return None;
+    }
     /// Free-threaded.
     struct Queue(ID3D12CommandQueue);
     // SAFETY: a command queue is free-threaded.
@@ -266,18 +342,33 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
+            let mut spawned = 0usize;
             for n in 0..worker_count() {
-                let worker = Worker::new(n, &host.device, queue.clone()).ok()?;
-                std::thread::Builder::new()
+                let Ok(worker) = Worker::new(n, &host.device, queue.clone()) else {
+                    break;
+                };
+                ACTIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
+                let ok = std::thread::Builder::new()
                     .name(format!("uploads ahead {n}"))
                     .spawn(move || {
+                        let _active = ActiveWorkerGuard;
                         crate::cores::keep_streaming_worker(
                             "uploads ahead",
                             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
                         );
                         worker.work()
                     })
-                    .ok()?;
+                    .is_ok();
+                if ok {
+                    spawned += 1;
+                } else {
+                    ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+                    break;
+                }
+            }
+            if spawned == 0 {
+                WORKERS_CLOSED.store(true, Ordering::Release);
+                return None;
             }
             Some(Queue(queue))
         })
@@ -288,29 +379,50 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
 struct Worker {
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     id: usize,
+    device: ID3D12Device,
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
+    value: u64,
 }
 
-// SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
+// SAFETY: a worker's objects are its thread's own; the device and queue are free-threaded.
 unsafe impl Send for Worker {}
 
 impl Worker {
     fn new(id: usize, device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
+        let (allocator, list, fence) = Self::make_recording(device)?;
+        Ok(Worker { id, device: device.clone(), queue, allocator, list, fence, value: 0 })
+    }
+
+    fn make_recording(
+        device: &ID3D12Device,
+    ) -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Fence)> {
         // SAFETY: plain object creation.
         unsafe {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
-            Ok(Worker { id, queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            Ok((allocator, list, fence))
         }
     }
 
-    fn work(self) {
-        let mut value = 0;
+    /// Rebuilds `(allocator, list, fence)` cleanly after a failed `Close()` or
+    /// uncertain post-submit failure (`P0-6`). Returns `Err` if the device is
+    /// gone so the worker stops safely instead of reusing corrupt D3D12 objects.
+    fn replace_recording(&mut self) -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Fence)> {
+        let (new_alloc, new_list, new_fence) = Self::make_recording(&self.device)?;
+        let old_alloc = std::mem::replace(&mut self.allocator, new_alloc);
+        let old_list = std::mem::replace(&mut self.list, new_list);
+        let old_fence = std::mem::replace(&mut self.fence, new_fence);
+        self.value = 0;
+        Ok((old_alloc, old_list, old_fence))
+    }
+
+    fn work(mut self) {
         loop {
             let mut jobs = Vec::new();
             {
@@ -364,17 +476,44 @@ impl Worker {
                     }
                 }
             }
-            value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wbi_probe_host_detail("tex_ahead_err", || format!("w={} err={e}", self.id));
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            self.value += 1;
+            let outcome = self.copy(&jobs, self.value);
+            match outcome {
+                CopyOutcome::Completed => settle_copy_outcome(self.id, jobs, CopyOutcome::Completed),
+                CopyOutcome::PreSubmitFailed { err, close_failed } => {
+                    settle_copy_outcome(self.id, jobs, CopyOutcome::PreSubmitFailed { err, close_failed });
+                    if close_failed && let Err(e) = self.replace_recording() {
+                        tracing::warn!(worker = self.id, error = %e, "uploads ahead could not rebuild list after Close() failure; retiring worker");
+                        return;
+                    }
+                }
+                CopyOutcome::PostSubmitUncertain(e) => {
+                    // Fail-closed (`P0-6`): never reuse the in-flight allocator/list/fence
+                    // and never reset target `ahead` back to `NONE`. Quarantine the entire
+                    // recording set + jobs alive and rebuild fresh objects (or retire worker).
+                    settle_copy_outcome(self.id, jobs, CopyOutcome::PostSubmitUncertain(e));
+                    match self.replace_recording() {
+                        Ok(old_rec) => {
+                            QUARANTINED_RECORDINGS
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(QuarantinedRecording(old_rec));
+                        }
+                        Err(e2) => {
+                            tracing::warn!(worker = self.id, error = %e2, "uploads ahead could not rebuild recording after post-submit failure; quarantining worker");
+                            QUARANTINED_RECORDINGS
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(QuarantinedRecording((self.allocator, self.list, self.fence)));
+                            return;
+                        }
+                    }
+                }
             }
-            finish(jobs);
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> CopyOutcome {
         for job in jobs {
             job.staging.refresh();
         }
@@ -385,9 +524,13 @@ impl Worker {
         );
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
-        unsafe {
-            self.allocator.Reset()?;
-            self.list.Reset(&self.allocator, None)?;
+        let cmd_list: ID3D12CommandList = unsafe {
+            if let Err(err) = self.allocator.Reset() {
+                return CopyOutcome::PreSubmitFailed { err, close_failed: false };
+            }
+            if let Err(err) = self.list.Reset(&self.allocator, None) {
+                return CopyOutcome::PreSubmitFailed { err, close_failed: false };
+            }
             #[cfg(feature = "diagnostics")]
             let wbi_tok = crate::host::wbi_copy_begin(1 + self.id, &self.list, || {
                 format!("tex_ahead_{} jobs={}", self.id, jobs.len())
@@ -397,21 +540,35 @@ impl Worker {
             }
             #[cfg(feature = "diagnostics")]
             crate::host::wbi_copy_end(1 + self.id, &self.list, wbi_tok);
-            self.list.Close()?;
-            #[cfg(feature = "diagnostics")]
-            crate::host::wbi_probe_host_detail("tex_ahead_before", || {
-                format!("w={} jobs={} bytes={total_bytes} first_tex={first_tex:#x}", self.id, jobs.len())
-            });
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
-            self.queue.Signal(&self.fence, value)?;
+            if let Err(err) = self.list.Close() {
+                return CopyOutcome::PreSubmitFailed { err, close_failed: true };
+            }
+            match self.list.cast() {
+                Ok(cl) => cl,
+                Err(err) => return CopyOutcome::PreSubmitFailed { err, close_failed: false },
+            }
+        };
+        #[cfg(feature = "diagnostics")]
+        crate::host::wbi_probe_host_detail("tex_ahead_before", || {
+            format!("w={} jobs={} bytes={total_bytes} first_tex={first_tex:#x}", self.id, jobs.len())
+        });
+        // SAFETY: closed copy command list with live resources; from here on
+        // the GPU may have started reading the staging buffers.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(cmd_list)]);
+            if let Err(e) = self.queue.Signal(&self.fence, value) {
+                return CopyOutcome::PostSubmitUncertain(e);
+            }
             // (Without an event: this waits.)
-            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
-            #[cfg(feature = "diagnostics")]
-            crate::host::wbi_probe_host_detail("tex_ahead_after", || {
-                format!("w={} jobs={} bytes={total_bytes}", self.id, jobs.len())
-            });
+            if let Err(e) = self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default()) {
+                return CopyOutcome::PostSubmitUncertain(e);
+            }
         }
-        Ok(())
+        #[cfg(feature = "diagnostics")]
+        crate::host::wbi_probe_host_detail("tex_ahead_after", || {
+            format!("w={} jobs={} bytes={total_bytes}", self.id, jobs.len())
+        });
+        CopyOutcome::Completed
     }
 }
 
@@ -441,7 +598,103 @@ impl Job {
     }
 }
 
-/// The jobs' copies have run.
+/// Outcome of [`Worker::copy`], distinguishing recoverable pre-submit errors
+/// (before `ExecuteCommandLists`, safe to roll back so callers can retry) from
+/// uncertain post-submit errors (after `ExecuteCommandLists`, where allocator,
+/// list, fence, staging buffers, and destination textures must be quarantined
+/// alive without flipping descriptors).
+#[derive(Debug)]
+enum CopyOutcome {
+    Completed,
+    PreSubmitFailed { err: windows::core::Error, close_failed: bool },
+    PostSubmitUncertain(windows::core::Error),
+}
+
+/// Jobs whose `ExecuteCommandLists` ran but whose subsequent `Signal` or
+/// `SetEventOnCompletion` failed: held alive so in-flight GPU copies never
+/// touch freed staging/texture memory, while their descriptors stay unflipped.
+static QUARANTINED_IN_FLIGHT: LazyLock<Mutex<Vec<Arc<Job>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// In-flight `(allocator, list, fence)` sets quarantined after an uncertain
+/// post-submit error (`P0-6`) so the GPU never sees a reset/destroyed allocator.
+#[allow(dead_code)]
+struct QuarantinedRecording((ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Fence));
+// SAFETY: quarantined D3D12 COM objects are never recorded or reset again; they
+// are only retained in process memory to keep in-flight GPU references alive.
+unsafe impl Send for QuarantinedRecording {}
+
+static QUARANTINED_RECORDINGS: LazyLock<Mutex<Vec<QuarantinedRecording>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Settles `jobs` according to [`CopyOutcome`]:
+/// - [`CopyOutcome::Completed`]: runs [`finish`] (marks uploaded, clears dirty,
+///   flips descriptors).
+/// - [`CopyOutcome::PreSubmitFailed`]: transitions `then` to `Failed`, removes
+///   only matching `Arc::ptr_eq` entries from `ON_THEIR_WAY`, then rolls back
+///   `ahead` to `NONE` so a later pass can retry cleanly.
+/// - [`CopyOutcome::PostSubmitUncertain`]: transitions `then` to `Failed`,
+///   transitions `ahead` to terminal `FAILED` (never back to `NONE` while GPU
+///   completion is uncertain), removes matching `ON_THEIR_WAY` entries, and
+///   quarantines `jobs` in [`QUARANTINED_IN_FLIGHT`].
+fn settle_copy_outcome(worker_id: usize, jobs: Vec<Arc<Job>>, outcome: CopyOutcome) {
+    match outcome {
+        CopyOutcome::Completed => finish(jobs),
+        CopyOutcome::PreSubmitFailed { err, close_failed } => {
+            #[cfg(feature = "diagnostics")]
+            crate::host::wbi_probe_host_detail("tex_ahead_err", || format!("w={worker_id} pre_err={err} close={close_failed}"));
+            tracing::warn!(worker = worker_id, jobs = jobs.len(), close_failed, error = %err, "uploads ahead failed before ExecuteCommandLists; rolling back for retry");
+            rollback_failed(jobs, false);
+        }
+        CopyOutcome::PostSubmitUncertain(e) => {
+            #[cfg(feature = "diagnostics")]
+            crate::host::wbi_probe_host_detail("tex_ahead_err", || format!("w={worker_id} post_err={e}"));
+            tracing::warn!(worker = worker_id, jobs = jobs.len(), error = %e, "uploads ahead uncertain after ExecuteCommandLists; quarantining without flipping descriptors");
+            rollback_failed(jobs, true);
+        }
+    }
+}
+
+/// Rolls back `jobs` after a copy failure without marking them uploaded,
+/// without clearing `staging.dirty`, and without running descriptor-flip
+/// (`job.then`) callbacks.
+///
+/// Order (`P0-5`):
+/// 1. Transition `job.then` to `ThenState::Failed` (drops pending callbacks
+///    and causes any late `job.then(f)` registration to drop `f` too).
+/// 2. Remove from `ON_THEIR_WAY` **only if `Arc::ptr_eq(existing, job)`**
+///    BEFORE transitioning `job.copy.ahead`, preventing removal of a newer
+///    retry job.
+/// 3. Transition `job.copy.ahead` from `PENDING` to `NONE` (pre-submit retry)
+///    or `FAILED` (post-submit uncertain — never re-claimed while uncertain).
+fn rollback_failed(jobs: Vec<Arc<Job>>, quarantine: bool) {
+    for job in &jobs {
+        *job.then.lock().unwrap_or_else(|e| e.into_inner()) = ThenState::Failed;
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+    }
+    {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        for job in &jobs {
+            if way.get(&job.copy.serial).is_some_and(|cur| Arc::ptr_eq(cur, job)) {
+                way.remove(&job.copy.serial);
+            }
+        }
+        IN_FLIGHT.store(way.len(), Ordering::Release);
+        let next_state = if quarantine { FAILED } else { NONE };
+        for job in &jobs {
+            let _ = job.copy.ahead.compare_exchange(PENDING, next_state, Ordering::AcqRel, Ordering::Acquire);
+        }
+        LANDED.notify_all();
+    }
+    if quarantine {
+        QUARANTINED_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).extend(jobs);
+    } else {
+        // Pre-submit rollback (`P1-B11`): requeue placed-texture descriptor slots
+        // pointing at these memory ranges so the next texture pass retries them
+        // even if the descriptor fingerprint has not changed.
+        for job in &jobs {
+            crate::descriptor::host::read_short(job.staging.memory as u64);
+        }
+    }
+}
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
         job.staging.uploaded.store(true, Relaxed);
@@ -472,9 +725,14 @@ fn finish(jobs: Vec<Arc<Job>>) {
                 STATS[5].load(Relaxed)
             );
         }
-        let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
-        for f in then.into_iter().flatten() {
-            f();
+        let prev = std::mem::replace(
+            &mut *job.then.lock().unwrap_or_else(|e| e.into_inner()),
+            ThenState::Completed,
+        );
+        if let ThenState::Pending(callbacks) = prev {
+            for f in callbacks {
+                f();
+            }
         }
     }
     // Remove from `ON_THEIR_WAY` only after `job.then` callbacks have queued
@@ -482,7 +740,9 @@ fn finish(jobs: Vec<Arc<Job>>) {
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         for job in &jobs {
-            way.remove(&job.copy.serial);
+            if way.get(&job.copy.serial).is_some_and(|cur| Arc::ptr_eq(cur, job)) {
+                way.remove(&job.copy.serial);
+            }
         }
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
         LANDED.notify_all();

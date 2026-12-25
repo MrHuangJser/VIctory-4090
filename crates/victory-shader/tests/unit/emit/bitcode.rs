@@ -495,19 +495,28 @@ fn wave8_a1_a2_opt_pre_screen() {
 
     let mut mem_loads = 0usize;
     let mut mem_mask3 = 0usize;
-    let mut title_srv_loads = 0usize;
+    let mut title_srv_before_store = 0usize;
+    let mut title_srv_after_store = 0usize;
+    let mut saw_first_store = false;
     for blk in &m.blocks {
         for &id in &blk.body {
-            if let Op::Call(f, args) = &m.insts[id as usize].op
-                && m.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32"
-            {
-                if args[1] == mem_h {
-                    mem_loads += 1;
-                    if m.int_k(args[4]) == Some((8, 3)) {
-                        mem_mask3 += 1;
+            if let Op::Call(f, args) = &m.insts[id as usize].op {
+                let name = m.funcs[*f as usize].name.as_str();
+                if name == "dx.op.rawBufferStore.i32" {
+                    saw_first_store = true;
+                } else if name == "dx.op.rawBufferLoad.i32" {
+                    if args[1] == mem_h {
+                        mem_loads += 1;
+                        if m.int_k(args[4]) == Some((8, 3)) {
+                            mem_mask3 += 1;
+                        }
+                    } else if args[1] == title_srv {
+                        if saw_first_store {
+                            title_srv_after_store += 1;
+                        } else {
+                            title_srv_before_store += 1;
+                        }
                     }
-                } else if args[1] == title_srv {
-                    title_srv_loads += 1;
                 }
             }
         }
@@ -515,8 +524,12 @@ fn wave8_a1_a2_opt_pre_screen() {
     assert_eq!(mem_loads, 1, "A1: 3 SLOT_MEMORY loads across UAV store must coalesce+CSE to 1");
     assert_eq!(mem_mask3, 1, "A1: coalesced SLOT_MEMORY load must have mask=3");
     assert_eq!(
-        title_srv_loads, 3,
-        "A1 soundness: title ResourceDescriptorHeap SRV loads MUST NOT coalesce or CSE across UAV store"
+        title_srv_before_store, 1,
+        "A1 soundness: pre-store title SRV load MUST NOT coalesce or CSE across UAV store"
+    );
+    assert_eq!(
+        title_srv_after_store, 1,
+        "A1: after merge_single_pred_blocks merges b0->b1, the two post-store title SRV loads (off=0,4) coalesce into 1 without crossing the UAV store"
     );
 
     // --- A2: Loop-invariant cbufferLoadLegacy + getDimensions + SLOT_VIEW_ADDRESSES(0)

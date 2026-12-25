@@ -641,3 +641,52 @@ fn hooked_stores_write_through_our_view_and_note_their_slots() {
     }
     stub_tests::run();
 }
+
+/// `P0-A12`: distinguishes clean preflight refusal (`patched == 0` or mismatched
+/// bytes -> `ApplyError::Refused`, safe fallback) from partial-patch failure
+/// (`patched > 0` -> `ApplyError::PartialPatch`, unrecoverable abort).
+#[test]
+fn w1_heap_sites_apply_error_distinguishes_clean_refusal_and_partial_patch() {
+    let clean = classify_patch_failure(0, 12, "VirtualProtect failed".to_owned());
+    assert!(!clean.is_partial_patch());
+    assert_eq!(clean, ApplyError::Refused("VirtualProtect failed".to_owned()));
+    assert_eq!(clean.reason(), "VirtualProtect failed");
+
+    // `P0-4 (A12)`: failure AFTER writing even the first site (`patched + 1 == 1`,
+    // e.g. `VirtualProtect` restore or `FlushInstructionCache` failure) MUST be
+    // classified as `PartialPatch` so `run.rs` aborts before `spawn_main`.
+    let first_post_write = classify_patch_failure(1, 12, "FlushInstructionCache failed".to_owned());
+    assert!(first_post_write.is_partial_patch());
+    assert_eq!(
+        first_post_write,
+        ApplyError::PartialPatch {
+            patched: 1,
+            total: 12,
+            reason: "FlushInstructionCache failed".to_owned(),
+        }
+    );
+
+    let partial = classify_patch_failure(5, 12, "VirtualProtect failed mid-loop".to_owned());
+    assert!(partial.is_partial_patch());
+    assert_eq!(
+        partial,
+        ApplyError::PartialPatch {
+            patched: 5,
+            total: 12,
+            reason: "VirtualProtect failed mid-loop".to_owned(),
+        }
+    );
+    assert!(partial.to_string().contains("5/12"));
+
+    #[cfg(windows)]
+    {
+        // A mismatched image buffer returns a clean `ApplyError::Refused` without
+        // modifying any byte of the buffer.
+        let (site, _) = fixtures().into_iter().next().unwrap();
+        let buf = vec![0xCCu8; site.window + usize::from(site.len) + 16];
+        // SAFETY: read-only preflight check over our live local buffer.
+        let err = unsafe { apply(buf.as_ptr() as usize, buf.len(), 0, 0, &[site]) }.unwrap_err();
+        assert!(!err.is_partial_patch(), "mismatched bytes must be a clean refusal: {err}");
+        assert!(buf.iter().all(|&b| b == 0xCC));
+    }
+}

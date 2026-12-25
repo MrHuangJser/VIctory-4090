@@ -821,6 +821,10 @@ pub(super) struct CardPlan {
     /// submission batch so `[card_sync, cross_copy, title_lists..., card_check]`
     /// run in a single `ExecuteCommandLists` under Pure Enhanced Barriers.
     pub(super) sync: Option<ID3D12CommandList>,
+    /// Detached `cardmeter` batch for a non-deferred `card_sync` that already
+    /// executed onto `self.queue` in `card_record`, awaiting the outer
+    /// submission's `Signal` (`P1-01b`).
+    pub(super) sync_meter: Option<crate::cardmeter::PendingSubmit>,
     /// Standalone WBI list sequence of `sync`, if `VICTORY_WBI_TRACE=1`.
     #[cfg(feature = "diagnostics")]
     pub(super) sync_wbi: u32,
@@ -928,6 +932,7 @@ pub(super) fn record_check_job(job: CheckJob) -> CheckDone {
     // and `check_jobs` slices are disjoint per in-flight plan.
     let recorded = unsafe {
         (|| -> windows::core::Result<ID3D12CommandList> {
+            crate::cardmeter::cancel_list(list);
             allocator.Reset()?;
             list.Reset(allocator, None)?;
             #[cfg(feature = "diagnostics")]
@@ -1659,6 +1664,7 @@ impl Host {
         let mut out_counted = prepared.out_counted;
         let mut fallback_uploads = Vec::new();
         let mut deferred_sync: Option<ID3D12CommandList> = None;
+        let mut non_deferred_sync_meter: Option<crate::cardmeter::PendingSubmit> = None;
         #[cfg(feature = "diagnostics")]
         let mut deferred_sync_wbi: u32 = 0;
         let defer_sync = order.is_none() && self.can_defer_card_sync();
@@ -1680,6 +1686,7 @@ impl Host {
             let mut step = "allocator.Reset";
             let recorded = unsafe {
                 (|| -> windows::core::Result<()> {
+                    crate::cardmeter::cancel_list(list);
                     allocator.Reset()?;
                     step = "list.Reset";
                     list.Reset(allocator, None)?;
@@ -1986,7 +1993,12 @@ impl Host {
                             wbi::check_removed(&self.device, "before_card_sync");
                             wbi::note_exec(0, wbi_tok.0, "card_sync".to_owned())
                         };
+                        let sync_batch = crate::cardmeter::prepare_submit_graphics(
+                            crate::cardmeter::QueueKind::Direct,
+                            list,
+                        );
                         self.queue.ExecuteCommandLists(&[Some(sync_cl)]);
+                        non_deferred_sync_meter = Some(sync_batch);
                         #[cfg(feature = "diagnostics")]
                         wbi::check_sync_point(&self.device, &self.queue, "card_sync", Some(sync_exec));
                     }
@@ -2008,6 +2020,7 @@ impl Host {
         let mut plan = CardPlan {
             ranges: prepared.ranges,
             sync: deferred_sync,
+            sync_meter: non_deferred_sync_meter,
             #[cfg(feature = "diagnostics")]
             sync_wbi: deferred_sync_wbi,
             check: None,
@@ -2123,6 +2136,7 @@ impl Host {
             return;
         };
         for (check, list) in plan.lists {
+            crate::cardmeter::cancel_list(&list.1);
             if check {
                 if plan.check_is_compute {
                     let mut pool = COMPUTE_PRELUDES.lock().unwrap_or_else(|e| e.into_inner());

@@ -2,6 +2,68 @@
 
 use super::*;
 
+/// Per-reason retry delay (in frames) for refused first-upload slots (`P1-B12`, Wave 2A):
+/// - `NotVisible` / `RoomRefused`: full `most` (4–8 s, low priority or hard VRAM cap).
+/// - `HostPressureRefused`: ~500 ms when `!critical_commit` (OS cache dip so new
+///   visible `!has_its_texture` terrain slots are not starved black), or ~1.5 s
+///   under hard `critical_commit`.
+/// - `WindowRefusedBytes` / `WindowRefusedCount`: time-based ~500 ms retry matching
+///   the smooth token bucket refill step (`took_ms` = current frame duration ms).
+/// - `OversizedWaiting`: time-based ~1000 ms retry for large-texture credit refill.
+pub(super) fn first_upload_retry_frames(
+    decision: FirstUploadDecision,
+    most: u64,
+    took_ms: u64,
+    critical_commit: bool,
+) -> u64 {
+    let frame_ms = took_ms.max(1);
+    match decision {
+        FirstUploadDecision::WindowRefusedBytes | FirstUploadDecision::WindowRefusedCount => {
+            (500 / frame_ms).clamp(2, most)
+        }
+        FirstUploadDecision::OversizedWaiting => (1000 / frame_ms).clamp(4, most),
+        FirstUploadDecision::HostPressureRefused => {
+            if critical_commit {
+                (1500 / frame_ms).clamp(8, most)
+            } else {
+                (500 / frame_ms).clamp(2, most)
+            }
+        }
+        FirstUploadDecision::NotVisible
+        | FirstUploadDecision::RoomRefused(_)
+        | FirstUploadDecision::WindowReserved
+        | FirstUploadDecision::Admitted => most,
+    }
+}
+
+/// Finalizes over-the-line first-upload accounting strictly AFTER
+/// `residency::admit_texture_pass(required)` returns `admit_ok`:
+/// - When `!admit_ok`: never increments `first_full` (`HEAP_TEXTURES_FIRST_FULL`)
+///   or `admitted`; records `HostPressureRefused` only for genuine first-upload
+///   attempts (`first_upload_attempt == true`).
+/// - When `admit_ok && first_upload`: increments `first_full` (returning the
+///   new count for periodic logging) and records `Admitted` at `now_ms`.
+pub(super) fn finalize_first_upload_admission(
+    first_upload_attempt: bool,
+    first_upload: bool,
+    admit_ok: bool,
+    stats: &FirstUploadStats,
+    first_full: &AtomicU64,
+    now_ms: u64,
+) -> Option<u64> {
+    if !admit_ok {
+        if first_upload_attempt {
+            stats.record(FirstUploadDecision::HostPressureRefused, 0);
+        }
+        return None;
+    }
+    if first_upload {
+        stats.record(FirstUploadDecision::Admitted, now_ms);
+        return Some(first_full.fetch_add(1, Ordering::Relaxed) + 1);
+    }
+    None
+}
+
 /// Shared reference wrapper allowing scoped marina catch-up workers to call
 /// read-only and internally-synchronized methods on `Heap` and `HostHeap`
 /// while `SHADER_HEAPS.read()` is held by the parent `victory-heap-textures`
@@ -639,6 +701,10 @@ pub(super) fn run_heap_textures(
         let now = crate::host::now_ms();
         let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
         let most = (8000 / took).clamp(32, 512);
+        let mut first_upload_stopped = false;
+        let mut consec_byte_refusals = 0usize;
+        let rate_retry_frames =
+            first_upload_retry_frames(FirstUploadDecision::WindowRefusedBytes, most, took, false);
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
@@ -1178,44 +1244,131 @@ pub(super) fn run_heap_textures(
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            let mut first_upload_attempt = false;
+            let mut reuse_reservation: Option<crate::pool::TextureReuseReservation> = None;
             if !room && is_texture {
                 let has_its_texture = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 if !has_its_texture {
+                    first_upload_attempt = true;
+                    // Once the temporary rate limit has fired in this pass,
+                    // park remaining brand-new slots cheaply WITHOUT breaking
+                    // out of the loop so later `mapped == 0` slots still run
+                    // `texture_slot_gone` (reclaiming VRAM) and existing
+                    // `has_its_texture == true` slots still reupload (`P1-B12`).
+                    if first_upload_stopped {
+                        if baking {
+                            served = false;
+                        }
+                        refused += 1;
+                        outcome(slot_outcome::HELD);
+                        tells.tell(index, write, Told::Held(frame + rate_retry_frames));
+                        if refused >= 4096 {
+                            served = false;
+                            break;
+                        }
+                        continue;
+                    }
                     // A slot with no host texture at all is the black face:
                     // `has_its_texture` cannot help it. Admit a bounded
                     // number of first uploads just over the line, up to the
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
                     let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                    first_upload = visible
-                        && rest(6, || crate::resource::room_for_first_upload(memory, reserve))
-                        // Both checks use the bytes this upload actually
-                        // takes. The old 64 MiB floor let only two small
-                        // faces through per window and could refuse a face
-                        // while hundreds of MiB were still under the hard
-                        // ceiling. The window bounds the total per 5 s.
-                        && first_upload_reserve(reserve, memory, reserve);
+                    let mut acute_refused = false;
+                    let decision = if !visible {
+                        FIRST_UPLOAD_STATS.note_visibility(false);
+                        FirstUploadDecision::NotVisible
+                    } else {
+                        FIRST_UPLOAD_STATS.note_visibility(true);
+                        let why = rest(6, || crate::resource::room_for_first_upload_why(memory, reserve));
+                        if why != crate::resource::FirstUpload::Allow {
+                            FirstUploadDecision::RoomRefused(why)
+                        } else {
+                            FIRST_UPLOAD_STATS.note_room_allowed();
+                            // Try the independent bounded pool-reuse lane first
+                            // (`P0-B2` + `P0-B5`): requires `HostRamZone::Green`,
+                            // no shared spill, and an actual pre-reserved slice in
+                            // an already-resident texture pool block (zero VRAM growth).
+                            if let Some(res) = try_reserve_first_upload_reuse(reserve, memory) {
+                                reuse_reservation = Some(res);
+                                FirstUploadDecision::WindowReserved
+                            } else {
+                                let (win_out, acute_capped) = first_upload_reserve_outcome(reserve, memory, reserve);
+                                match win_out {
+                                    FirstUploadWindowOutcome::Admitted => FirstUploadDecision::WindowReserved,
+                                    FirstUploadWindowOutcome::OversizedWaiting => {
+                                        if acute_capped {
+                                            acute_refused = true;
+                                            FIRST_UPLOAD_STATS.record(FirstUploadDecision::HostPressureRefused, 0);
+                                        }
+                                        FirstUploadDecision::OversizedWaiting
+                                    }
+                                    FirstUploadWindowOutcome::RefusedBytes => {
+                                        if acute_capped {
+                                            acute_refused = true;
+                                            FIRST_UPLOAD_STATS.record(FirstUploadDecision::HostPressureRefused, 0);
+                                        }
+                                        FirstUploadDecision::WindowRefusedBytes
+                                    }
+                                    FirstUploadWindowOutcome::RefusedCount => {
+                                        if acute_capped {
+                                            acute_refused = true;
+                                            FIRST_UPLOAD_STATS.record(FirstUploadDecision::HostPressureRefused, 0);
+                                        }
+                                        FirstUploadDecision::WindowRefusedCount
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    FIRST_UPLOAD_STATS.record(decision, 0);
+                    first_upload = decision == FirstUploadDecision::WindowReserved;
                     if !first_upload {
+                        if baking {
+                            served = false;
+                        }
                         refused += 1;
                         outcome(slot_outcome::HELD);
-                        // Held back for the frames of about four seconds
-                        // (`most`), or until the card has room; the pass
-                        // goes on, within a count that bounds one pass.
-                        tells.tell(index, write, Told::Held(frame + most));
-                        if refused > 1024 {
+                        let retry_kind = if acute_refused {
+                            FirstUploadDecision::HostPressureRefused
+                        } else {
+                            decision
+                        };
+                        let retry_in = first_upload_retry_frames(
+                            retry_kind,
+                            most,
+                            took,
+                            crate::residency::critical_commit(),
+                        );
+                        tells.tell(index, write, Told::Held(frame + retry_in));
+                        match decision {
+                            FirstUploadDecision::WindowRefusedCount => {
+                                consec_byte_refusals = 0;
+                                first_upload_stopped = true;
+                            }
+                            FirstUploadDecision::WindowRefusedBytes => {
+                                // Only stop further first-upload probes after repeated
+                                // consecutive byte refusals (`>= 8`) so one large texture
+                                // refusal does not cut off smaller textures that still fit (`P1-14`).
+                                consec_byte_refusals += 1;
+                                if consec_byte_refusals >= 8 {
+                                    first_upload_stopped = true;
+                                }
+                            }
+                            _ => {
+                                consec_byte_refusals = 0;
+                            }
+                        }
+                        if refused >= 1024 {
+                            first_upload_stopped = true;
+                        }
+                        if refused >= 4096 {
+                            served = false;
                             break;
                         }
                         continue;
                     }
-                    let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n.is_multiple_of(250) {
-                        tracing::info!(
-                            so_far = n,
-                            slot = index,
-                            bytes = reserve,
-                            "a first host texture was admitted just over the room line (black face fix)"
-                        );
-                    }
+                    consec_byte_refusals = 0;
                 } else {
                     let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
                     if n == 1 || n.is_multiple_of(500) {
@@ -1230,9 +1383,34 @@ pub(super) fn run_heap_textures(
             // Gate new host texture creation / staging on commit reserve after
             // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
             // before mirroring a slot to an unuploaded texture.
-            if !rest(6, || crate::residency::admit_texture_pass(required)) {
+            let admit_ok = rest(6, || crate::residency::admit_texture_pass(required));
+            let admitted_n = finalize_first_upload_admission(
+                first_upload_attempt,
+                first_upload,
+                admit_ok,
+                &FIRST_UPLOAD_STATS,
+                &HEAP_TEXTURES_FIRST_FULL,
+                if admit_ok && first_upload { crate::host::now_ms() } else { 0 },
+            );
+            if !admit_ok {
+                drop(reuse_reservation);
                 served = false;
                 break;
+            }
+            // If this slot was admitted via the bounded pool-reuse lane, enter
+            // the strict no-growth `TextureReuseGuard` for this slot's mirror /
+            // bake creation so `pool::texture` consumes our reserved slice and
+            // NEVER falls through to `CreateHeap` / `CreateCommittedResource`.
+            let _reuse_guard = reuse_reservation.map(crate::pool::TextureReuseGuard::enter);
+            if let Some(n) = admitted_n
+                && (n == 1 || n.is_multiple_of(250))
+            {
+                tracing::info!(
+                    so_far = n,
+                    slot = index,
+                    bytes = placed_len,
+                    "a first host texture was admitted just over the room line (black face fix)"
+                );
             }
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
@@ -1252,6 +1430,39 @@ pub(super) fn run_heap_textures(
             if ahead_only && !late && !shows_other {
                 served = false;
                 continue;
+            }
+            // When in the strict no-growth pool-reuse lane (`P0-7`), materialize
+            // the host texture BEFORE calling `host.mirror` / `prepare_bake_slot`.
+            // If the reserved slice misses (e.g. layout/alignment mismatch), park
+            // the slot with `Told::Held` without ever letting `mirror()` cache a
+            // neutral placeholder descriptor under the slot's real key.
+            if _reuse_guard.is_some() {
+                let _ = crate::pool::take_texture_reuse_miss();
+                let pre_ok = match &held {
+                    Some(view @ View::Placed(..)) => timed(6, || {
+                        crate::descriptor::host::placed_texture(view).and_then(|v| match v {
+                            View::Shader(res, _) => crate::resource::host_resource(res as This),
+                            _ => None,
+                        })
+                    })
+                    .is_some(),
+                    Some(View::Shader(res, _)) => {
+                        timed(6, || crate::resource::host_resource(*res as This)).is_some()
+                    }
+                    _ => true,
+                };
+                if crate::residency::upload_refused() {
+                    served = false;
+                    break;
+                }
+                if !pre_ok && crate::pool::take_texture_reuse_miss() {
+                    if baking {
+                        served = false;
+                    }
+                    outcome(slot_outcome::HELD);
+                    tells.tell(index, write, Told::Held(frame + rate_retry_frames));
+                    continue;
+                }
             }
             let (view, bake_key) = timed(6, || {
                 if sync_bake {
@@ -1276,10 +1487,19 @@ pub(super) fn run_heap_textures(
                     });
                 }
             };
+            let _ = crate::pool::take_texture_reuse_miss();
             let placed = timed(6, || view.as_ref().and_then(crate::descriptor::host::placed_texture));
             if crate::residency::upload_refused() {
                 served = false;
                 break;
+            }
+            if placed.is_none() && crate::pool::take_texture_reuse_miss() {
+                if baking {
+                    served = false;
+                }
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + rate_retry_frames));
+                continue;
             }
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
@@ -1298,10 +1518,21 @@ pub(super) fn run_heap_textures(
                 continue;
             }
             crate::texture::seed_pending(list, resource);
+            let _ = crate::pool::take_texture_reuse_miss();
             let texture = timed(5, || crate::resource::host_resource(resource));
             if crate::residency::upload_refused() {
                 served = false;
                 break;
+            }
+            if texture.is_none() && crate::pool::take_texture_reuse_miss() {
+                // Transient strict-reuse miss (`P0-7`): park for retry instead
+                // of falling into `!title_fills` -> `Told::Done(None)`!
+                if baking {
+                    served = false;
+                }
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + rate_retry_frames));
+                continue;
             }
             let title_fills = rest(6, || texture.is_some_and(crate::texture::title_written));
             if !title_fills {

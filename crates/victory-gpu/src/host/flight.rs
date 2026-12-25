@@ -469,6 +469,7 @@ pub(super) fn give_back_preludes(work: PreludeWork) {
     {
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
         for prelude in items {
+            crate::cardmeter::cancel_list(&(prelude.0).1);
             if kept.len() < PRELUDES_KEPT {
                 kept.push(prelude);
             } else {
@@ -498,6 +499,7 @@ pub(super) fn record_prelude_pooled(plan: &PreludePlan, wbi_list: u32) -> Option
     // are kept alive by `plan._keep`, `plan.syncs`, `plan.uploads`.
     let recorded = unsafe {
         (if old_alloc.is_some() { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+            crate::cardmeter::cancel_list(&list);
             list.Reset(&allocator, None)?;
             drop(old_alloc);
             #[cfg(feature = "diagnostics")]
@@ -839,6 +841,9 @@ pub(super) struct Handoff {
     pub(super) slots: Option<card_steps::Slots>,
     /// Deferred D3D12 command recording for `card_steps` `own.list` on `victory-send`.
     pub(super) own_record: Option<card_steps::OwnRecord>,
+    /// Hudless copy IDs recorded in this submission, bound to `h.fence` only
+    /// AFTER `ExecuteCommandLists` + `Signal` succeeds (`P0-1 / A7`).
+    pub(super) hudless_ids: Vec<u64>,
     /// Per-list diagnostic labels aligned with `lists` (`VICTORY_WBI_TRACE=1`).
     #[cfg(feature = "diagnostics")]
     pub(super) list_tags: Vec<String>,
@@ -910,23 +915,106 @@ pub(super) fn publish(handoff: Box<Handoff>) {
     SENDS_MOVED.notify_all();
 }
 
+/// Dual counters returned by present-copy submission (`P0-A8`):
+/// - `flight_number` tracks logical landing order (`FINISHED` / `p.ahead` reuse);
+/// - `direct_fence` tracks the actual `host.fence` value on `host.queue`
+///   (for GPU-fence consumers like `GpuRecorder` and `sampled::sent`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PresentSubmission {
+    pub(super) flight_number: u64,
+    pub(super) direct_fence: u64,
+}
+
+/// Opt-in switch enabling async DLSS-G Present handoff onto `victory-send`
+/// (`VICTORY_ASYNC_PRESENT_FG=1`; default OFF until A/B verified).
+pub(crate) fn async_present_fg_on() -> bool {
+    crate::asked_for!("VICTORY_ASYNC_PRESENT_FG")
+}
+
+/// Independent opt-in switch skipping `send_present_pace` under DLSS-G
+/// (`VICTORY_ASYNC_PRESENT_FG_SKIP_PACE=1`; decoupled from async Present A/B).
+pub(crate) fn async_present_fg_skip_pace_on() -> bool {
+    crate::asked_for!("VICTORY_ASYNC_PRESENT_FG_SKIP_PACE")
+}
+
+fn gpu_record_configured() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_GPU_RECORD")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    })
+}
+
+/// Maximum number of concurrent in-flight async Presents on `victory-send`:
+/// `1` when DLSS-G is active (prevents overlapping FG present tokens/slots),
+/// `2` without FG.
+#[inline]
+pub(super) fn max_inflight_async_presents(dlss_fg: bool) -> usize {
+    if dlss_fg { 1 } else { 2 }
+}
+
+/// Pure gating matrix for [`async_present_enabled_for`] (shared with Tier 1 tests).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AsyncPresentGate {
+    pub(super) split_send: bool,
+    pub(super) late_free_present: bool,
+    pub(super) async_present_on: bool,
+    pub(super) dlss_fg: bool,
+    pub(super) fsr_fg: bool,
+    pub(super) async_present_fg_on: bool,
+    pub(super) async_compute_on: bool,
+    pub(super) gpu_record_on: bool,
+    pub(super) sampled_marks_on: bool,
+    pub(super) screenshot_pending: bool,
+}
+
+pub(super) fn async_present_policy(g: AsyncPresentGate) -> bool {
+    if !g.split_send || !g.late_free_present || !g.async_present_on || g.screenshot_pending {
+        return false;
+    }
+    // FSR 3 / FSR 4 always stay strictly synchronous.
+    if g.fsr_fg {
+        return false;
+    }
+    if g.dlss_fg {
+        // Opt-in async DLSS-G (`VICTORY_ASYNC_PRESENT_FG=1`), explicitly
+        // excluding async compute (`P0-A3`/`P0-A4`) and prudently gating off
+        // GPU recording / `sampled` readbacks (`P0-A8`) until verified.
+        return g.async_present_fg_on
+            && !g.async_compute_on
+            && !g.gpu_record_on
+            && !g.sampled_marks_on;
+    }
+    true
+}
+
 /// Whether async Present handoff onto `victory-send` is safe for this frame:
 /// active only when `VICTORY_SUBMIT_SPLIT`, `late_free_present`, and
-/// `VICTORY_ASYNC_PRESENT` are on, frame generation and readbacks are off,
-/// and the swap chain (plus composer if needed) already matches this texture's
-/// dimensions and format so `present_placed` never resizes or calls `settle_now`.
+/// `VICTORY_ASYNC_PRESENT` are on, frame generation policy allows it (non-FG
+/// or opt-in `VICTORY_ASYNC_PRESENT_FG=1` for DLSS-G without async compute /
+/// GPU recording / sampled readbacks; FSR 3/4 stays synchronous), readbacks
+/// are off, and the swap chain (plus composer if needed) already matches this
+/// texture's dimensions and format so `present_placed_with` never resizes or
+/// calls `settle_now`.
 pub(crate) fn async_present_enabled_for(
     texture: &ID3D12Resource,
     has_overlay: bool,
     placement_whole: bool,
     frame: u64,
 ) -> bool {
-    if !split_send()
-        || !late_free_present()
-        || !crate::toggled!("VICTORY_ASYNC_PRESENT")
-        || crate::streamline::fg_active()
-        || crate::screenshot::pending()
-    {
+    let gate = AsyncPresentGate {
+        split_send: split_send(),
+        late_free_present: late_free_present(),
+        async_present_on: crate::toggled!("VICTORY_ASYNC_PRESENT"),
+        dlss_fg: crate::streamline::dlss_fg_active(),
+        fsr_fg: crate::streamline::fsr_fg_active(),
+        async_present_fg_on: async_present_fg_on(),
+        async_compute_on: async_compute_enabled(),
+        gpu_record_on: gpu_record_configured(),
+        sampled_marks_on: victory_shader::emit::sampled_marks_on(),
+        screenshot_pending: crate::screenshot::pending(),
+    };
+    if !async_present_policy(gate) {
         return false;
     }
     #[cfg(feature = "diagnostics")]
@@ -957,7 +1045,10 @@ pub(crate) fn async_present_enabled_for(
     };
     let composer_ok = !needs_compose || (base_view.is_some() && (rc & 1) != 0);
     let single_ok = !single || (base_view.is_some() && (rc & 2) != 0);
-    desc.Width as u32 == rw && desc.Height == rh && format.0 as u32 == rf && composer_ok && single_ok
+    // `P1-9 (A1)`: require pre-allocated `ahead` lists ready (`rc & 4 != 0`)
+    // before claiming async Present readiness.
+    let ahead_ok = (rc & 4) != 0;
+    desc.Width as u32 == rw && desc.Height == rh && format.0 as u32 == rf && composer_ok && single_ok && ahead_ok
 }
 
 /// Publishes a steady-state frame Present onto `victory-send` behind all prior
@@ -972,10 +1063,12 @@ pub(crate) fn publish_present(run: impl FnOnce() + Send + 'static) {
     late_threads();
     ensure_sender_started();
     EVER_PUBLISHED.store(true, Ordering::Relaxed);
-    // Bound in-flight async presents BEFORE acquiring `host.submitted`.
-    if SENDS_PRESENTS.load(Ordering::Acquire) >= 2 {
+    // Bound in-flight async presents BEFORE acquiring `host.submitted`:
+    // capped at `1` when DLSS-G is active (`2` without FG).
+    let max_presents = max_inflight_async_presents(crate::streamline::dlss_fg_active());
+    if SENDS_PRESENTS.load(Ordering::Acquire) >= max_presents {
         let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        while SENDS_PRESENTS.load(Ordering::Acquire) >= 2 {
+        while SENDS_PRESENTS.load(Ordering::Acquire) >= max_presents {
             sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -1018,6 +1111,120 @@ pub(crate) fn publish_present(run: impl FnOnce() + Send + 'static) {
     SENDS_MOVED.notify_all();
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
+}
+
+/// Non-panicking GPU fence wait (`P0-2 / A4/A7`): returns `true` ONLY when
+/// `fence` has confirmed `completed >= target` or the D3D12 device is removed
+/// (`completed == u64::MAX` / `GetDeviceRemovedReason().is_err()`). Returns
+/// `false` on any event creation, `SetEventOnCompletion`, or wait failure so
+/// callers keep GPU-referenced resources alive instead of dropping prematurely.
+pub(crate) fn wait_fence_on_host(fence: &ID3D12Fence, target: u64, context: &str) -> bool {
+    if target == 0 {
+        return true;
+    }
+    if target == u64::MAX {
+        return false;
+    }
+    // SAFETY: plain completion query on a live COM-refcounted `ID3D12Fence`.
+    let completed = unsafe { fence.GetCompletedValue() };
+    if completed == u64::MAX || completed >= target {
+        return true;
+    }
+    // SAFETY: plain Win32 auto-reset event created for the duration of this wait.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        tracing::warn!(context, target, "wait_fence_on_host: CreateEventW failed; retaining resources");
+        return false;
+    };
+    // SAFETY: `fence` is live and `event` is our own handle, closed on every exit.
+    let set_res = unsafe { fence.SetEventOnCompletion(target, event) };
+    if let Err(e) = set_res {
+        // SAFETY: valid local event handle.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
+        let removed = host().is_some_and(|h| {
+            // SAFETY: plain device-removal query on live device.
+            unsafe { h.device.GetDeviceRemovedReason() }.is_err()
+        });
+        tracing::warn!(context, target, error = %e, removed, "wait_fence_on_host: SetEventOnCompletion failed");
+        return removed;
+    }
+    // SAFETY: `event` is live and armed by `SetEventOnCompletion`.
+    let status = unsafe { wait_event_watchdog(host().map(|h| &h.device), event, context) };
+    // SAFETY: valid local event handle.
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+    }
+    if status != WAIT_OBJECT_0 {
+        tracing::warn!(context, target, ?status, "wait_fence_on_host: wait failed; retaining resources");
+        return false;
+    }
+    // SAFETY: plain completion query on live fence.
+    let after = unsafe { fence.GetCompletedValue() };
+    after == u64::MAX || after >= target
+}
+
+/// Waits until the host direct queue fence reaches `target` (`P0-2 / A4/A7`).
+/// Returns `false` if `host` is unavailable, `target == u64::MAX`, or waiting fails.
+pub(crate) fn wait_direct_fence(target: u64, context: &str) -> bool {
+    if target == 0 {
+        return true;
+    }
+    if target == u64::MAX {
+        return false;
+    }
+    let Some(host) = host() else {
+        return false;
+    };
+    if host.fence_reached(target) {
+        return true;
+    }
+    wait_fence_on_host(&host.fence, target, context)
+}
+
+/// Conservatively issues a fresh post-Present `Signal` on `host.queue` and
+/// waits for THAT fence to complete (`P0-2 / A4/A7`), on **any** thread
+/// (`victory-send` or non-sender threads). Returns `true` ONLY when that fresh
+/// post-Present fence confirmed completion or the device is removed; returns
+/// `false` on any fence-creation, `Signal`, or wait failure so callers retain
+/// GPU-referenced resources rather than dropping them prematurely.
+pub(crate) fn wait_direct_queue_idle(context: &str) -> bool {
+    let Some(host) = host() else {
+        return false;
+    };
+    static IDLE_FENCE: OnceLock<Option<ID3D12Fence>> = OnceLock::new();
+    static IDLE_VAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let fence = IDLE_FENCE.get_or_init(|| {
+        // SAFETY: live D3D12 device creating a dedicated fence for post-Present queue drain.
+        unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok() }
+    });
+    let Some(fence) = fence.as_ref() else {
+        tracing::warn!(context, "wait_direct_queue_idle: CreateFence failed; retaining resources");
+        return false;
+    };
+    let (next, sig_res) = if IN_SENDER.get() {
+        let next = IDLE_VAL.fetch_add(1, Ordering::AcqRel) + 1;
+        // SAFETY: `victory-send` is the sole executor on `host.queue` while
+        // processing a `SendItem::Present`; `fence` lives for `'static`.
+        let res = unsafe { host.queue.Signal(fence, next) };
+        (next, res)
+    } else {
+        wait_published_sent();
+        let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let next = IDLE_VAL.fetch_add(1, Ordering::AcqRel) + 1;
+        // SAFETY: `host.submitted` serializes direct-queue `Signal` on non-sender
+        // threads after `wait_published_sent()` drained `victory-send`; released
+        // before waiting below.
+        let res = unsafe { host.queue.Signal(fence, next) };
+        (next, res)
+    };
+    if let Err(e) = sig_res {
+        // SAFETY: plain device-removal query on live device.
+        let removed = unsafe { host.device.GetDeviceRemovedReason() }.is_err();
+        tracing::warn!(context, next, error = %e, removed, "wait_direct_queue_idle: queue.Signal failed");
+        return removed;
+    }
+    wait_fence_on_host(fence, next, context)
 }
 
 /// Waits until `victory-send` has finished every published submission and present.
@@ -1118,6 +1325,7 @@ pub(super) struct PreparedHandoff {
     pub(super) check_cut: Option<usize>,
     pub(super) began: std::time::Instant,
     pub(super) split: Split,
+    pub(super) sync_meter: Option<crate::cardmeter::PendingSubmit>,
 }
 
 /// Whether adaptive inter-present pacing runs on `victory-send` right before
@@ -1214,7 +1422,10 @@ pub(super) fn sender() {
             match item {
                 SendItem::Submit(handoff) => host.send_published(*handoff),
                 SendItem::Present { number, fence, run } => {
-                    if let Some(prev) = last_present
+                    let skip_pace =
+                        crate::streamline::dlss_fg_active() && async_present_fg_skip_pace_on();
+                    if !skip_pace
+                        && let Some(prev) = last_present
                         && let Some((min_us, max_us, ratio_pct, lead_flights)) = send_present_pace_params()
                     {
                         let floor_us = send_present_pace_floor_us(present_ema_us, min_us, max_us, ratio_pct);
@@ -1288,14 +1499,18 @@ pub(super) fn sender() {
                         present_ema_us = update_send_present_ema_us(present_ema_us, dt_us);
                     }
                     if let Some((_, unspent_fence)) = SENDER_PRESENT_TICKET.take() {
-                        // Defensive fallback if `present_placed` returned early:
+                        // Defensive fallback if `present_placed_with` returned early:
                         // always signal the reserved monotonic fence so `line()`
-                        // and `relay` never stall behind it.
+                        // and `relay` never stall behind it; `Signal` failure is
+                        // fatal (`P0-A1`: never silently leave an unsignalled fence).
                         // SAFETY: `host.queue` and `host.fence` are live; `victory-send`
                         // executes all `SENDS` items in strict monotonic fence order.
-                        if unsafe { host.queue.Signal(&host.fence, unspent_fence) }.is_ok() {
-                            note_sent_fence(unspent_fence);
+                        if let Err(e) = unsafe { host.queue.Signal(&host.fence, unspent_fence) } {
+                            fail(format_args!(
+                                "an unspent async present ticket fence ({unspent_fence}) could not be signalled ({e})"
+                            ));
                         }
+                        note_sent_fence(unspent_fence);
                         host.card_sent();
                         LINE_MOVED.notify_one();
                         RELAY_MOVED.notify_one();

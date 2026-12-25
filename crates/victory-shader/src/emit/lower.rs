@@ -6502,6 +6502,7 @@ impl<'a> Lower<'a> {
         let check_b = self.s.m.new_block();
         let arm_b = self.s.m.new_block();
         let join = self.s.m.new_block();
+        self.s.m.note_guarded_either(check_b);
         self.s.m.terminate(head, Term::CondBr(cond_a, arm_a, check_b));
         self.cur = arm_a;
         (head, check_b, arm_b, join, cond_b)
@@ -11448,7 +11449,9 @@ impl<'a> Lower<'a> {
                             self.fmad(a, bb, acc)
                         } else {
                             let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                            self.s.m.bin(c, Bin::Add, m, acc)
+                            let sum = self.s.m.bin(c, Bin::Add, m, acc);
+                            self.s.m.tag(sum, Tag::PreciseFmadSplit);
+                            sum
                         }
                     }
                     _ => {
@@ -11488,7 +11491,9 @@ impl<'a> Lower<'a> {
                     self.fmad(a, bb, cc)
                 } else {
                     let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                    self.s.m.bin(c, Bin::Add, m, cc)
+                    let sum = self.s.m.bin(c, Bin::Add, m, cc);
+                    self.s.m.tag(sum, Tag::PreciseFmadSplit);
+                    sum
                 };
                 float(self, r)
             }
@@ -11679,6 +11684,7 @@ impl<'a> Lower<'a> {
                 let h = self
                     .s
                     .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r]);
+                self.s.m.note_f16_emulated(&[h]);
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
                     let k16 = self.s.m.i32(16);
                     (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
@@ -12596,7 +12602,7 @@ impl<'a> Lower<'a> {
             let f = self.half_fsrc(inst, 0)?;
             return self.write_f(inst, f, guard);
         }
-        let float_result = |l: &mut Self, mut f: V| -> Result<(), Why> {
+        let float_result = |l: &mut Self, mut f: V, emulated: bool| -> Result<(), Why> {
             match v.omod {
                 0 => {}
                 k => {
@@ -12613,11 +12619,14 @@ impl<'a> Lower<'a> {
             // shortcut: the host's conversion unless `VICTORY_F16_NEAREST=1`
             // ([`f16_nearest_on`]), which costs a dozen instructions per result.
             let h = l.round_half(f, f16_nearest_on());
+            if emulated {
+                l.s.m.note_f16_emulated(&[h]);
+            }
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
-            return float_result(self, f);
+            return float_result(self, f, false);
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -12629,7 +12638,7 @@ impl<'a> Lower<'a> {
                 "v_max_f16" => self.max_min(true, a, b),
                 _ => self.max_min(false, a, b),
             };
-            return float_result(self, r);
+            return float_result(self, r, true);
         }
         if float3.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -12666,7 +12675,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => self.med3(a, b, acc),
             };
-            return float_result(self, r);
+            return float_result(self, r, true);
         }
         if float1.contains(&name) {
             let r = match name {
@@ -12719,7 +12728,7 @@ impl<'a> Lower<'a> {
                     }
                 }
             };
-            return float_result(self, r);
+            return float_result(self, r, !name.starts_with("v_cvt_"));
         }
         if matches!(name, "v_cvt_u16_f16" | "v_cvt_i16_f16") {
             if v.clamp || v.omod != 0 {
@@ -12945,7 +12954,8 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let mut halves = Vec::new();
-        for high in [false, true] {
+        let mut f16_cvts = [None; 2];
+        for (half_i, high) in [false, true].into_iter().enumerate() {
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = if op == "fmac_f16" {
@@ -12979,8 +12989,11 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                let cvt = self
+                    .s
+                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+                f16_cvts[half_i] = Some(cvt);
+                cvt
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -13035,6 +13048,11 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a packed result outside a VGPR");
         };
+        if float
+            && let [Some(lo), Some(hi)] = f16_cvts
+        {
+            self.s.m.note_f16_emulated(&[lo, hi]);
+        }
         self.write(inst, Reg::V(reg), r, guard);
         Ok(())
     }
