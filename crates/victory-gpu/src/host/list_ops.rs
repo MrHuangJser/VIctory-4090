@@ -2642,7 +2642,9 @@ impl HostList {
             &shadow.buffer,
             crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
             crate::barriers::SYNC_COPY,
-            crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
+            // D3D12 forbids combining two write access bits (`UAV | COPY_DEST`)
+            // on a `D3D12_BUFFER_BARRIER`; `ACCESS_COMMON` covers both legally.
+            crate::barriers::ACCESS_COMMON,
             crate::barriers::ACCESS_COPY_SOURCE,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_COMMON,

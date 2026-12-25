@@ -516,3 +516,23 @@ fn semantic_defaults_and_diagnostics_do_not_bust_cache_or_fingerprint() {
     assert_eq!(base, spine_one, "unset and explicit SPINE_HANDLE_CACHE=1 must share one key");
     assert_ne!(base, spine_zero, "disabling SPINE_HANDLE_CACHE=0 must produce a distinct key");
 }
+
+#[test]
+fn host_nvidia_flag_changes_shader_cache_build_key() {
+    const ME: &str = "host_nvidia_flag_changes_shader_cache_build_key";
+    if std::env::var_os(KEY_CHILD).is_some() {
+        let on = std::env::var("VICTORY_HOST_NVIDIA").as_deref() == Ok("1");
+        victory_shader::emit::set_host_nvidia(on);
+        let key = blake3::Hash::from_bytes(build());
+        let fp = blake3::hash(&victory_shader::emit::translation_fingerprint());
+        println!("\ncache-key-of-child={key}:{fp}");
+        return;
+    }
+    let clear = ["VICTORY_HOST_NVIDIA"];
+    let off = key_with(ME, &clear, &[("VICTORY_HOST_NVIDIA", "0")]);
+    let on = key_with(ME, &clear, &[("VICTORY_HOST_NVIDIA", "1")]);
+    assert_ne!(
+        off, on,
+        "toggling set_host_nvidia must change both shader_cache::build() and translation_fingerprint()"
+    );
+}

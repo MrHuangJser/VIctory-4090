@@ -202,6 +202,27 @@ struct Checks<'a> {
     census: Option<&'a CensusWriter>,
 }
 
+/// Resolves offline NVIDIA adapter detection (`USER_ZERO`, `#3894/#3920`) from
+/// optional `VICTORY_HOST_NVIDIA=1|0` override and the selected hardware
+/// adapter's DXGI description.
+fn host_nvidia_from(env_override: Option<&str>, adapter_name: Option<&str>) -> bool {
+    match env_override.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => adapter_name.is_some_and(|n| n.to_ascii_lowercase().contains("nvidia")),
+    }
+}
+
+fn detect_host_nvidia() -> bool {
+    let env_override = std::env::var("VICTORY_HOST_NVIDIA").ok();
+    let adapter_name = if matches!(env_override.as_deref().map(str::trim), Some("1" | "0")) {
+        None
+    } else {
+        host::hardware_adapter().map(|(_, name, _)| name)
+    };
+    host_nvidia_from(env_override.as_deref(), adapter_name.as_deref())
+}
+
 /// `translate --warm <file>`: the containers whose hash the file names are
 /// translated into the run's shader cache, on `jobs` threads; nothing is
 /// made on the GPU. A run of the title then finds them there instead of
@@ -225,6 +246,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     // (what is done stays in the cache; the next warm-up goes on from there).
     let limit = std::env::var("VICTORY_WARM_SECONDS").ok().and_then(|v| v.trim().parse::<u64>().ok());
     let cfg = victory_core::Config::load()?;
+    victory_shader::emit::set_host_nvidia(detect_host_nvidia());
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
     let threads = jobs.unwrap_or(4).max(1);
@@ -323,6 +345,8 @@ pub fn run(
     }
     // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
     victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1"));
+    // `VICTORY_HOST_NVIDIA=1|0`: override NVIDIA adapter detection (`USER_ZERO`, `#3894/#3920`).
+    victory_shader::emit::set_host_nvidia(detect_host_nvidia());
     // Open census writer AFTER applying host-wave and RDNA settings so its
     // `translation_fingerprint()` reflects the final effective configuration.
     let census = census_path.as_deref().map(CensusWriter::open).transpose()?;
@@ -570,6 +594,7 @@ fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> Str
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
+    victory_shader::emit::set_host_nvidia(detect_host_nvidia());
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
     let threads =

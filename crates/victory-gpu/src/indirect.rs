@@ -47,7 +47,6 @@ use crate::host::{HostList, host, transition};
 pub(crate) mod batch;
 
 /// D3D12 per-dimension dispatch group limit (`D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MAX_DISPATCH_X: u32 = 65_535;
 /// Number of consecutive X segments emitted when splitting a wide (`> 65,535`)
 /// compute dispatch via `victory_shader::emit::USER_GROUP_BASE` (`6 * 65,535 = 393,210`).
@@ -396,11 +395,35 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// ran, and the tiles left out kept an earlier frame's light: streaks and
 /// blocks across faces wherever something moved. Other cards stay at 65,535
 /// unless `VICTORY_INDIRECT_WIDE=force`.
+fn widest_for(wide_card: bool, asked: Option<&str>) -> u32 {
+    let forced = asked == Some("force");
+    let on = asked != Some("0");
+    if forced || (wide_card && on) { 1 << 20 } else { MAX_DISPATCH_X }
+}
+
 fn widest(wide_card: bool) -> u32 {
     let asked = std::env::var("VICTORY_INDIRECT_WIDE").ok();
-    let forced = asked.as_deref() == Some("force");
-    let on = asked.as_deref() != Some("0");
-    if forced || (wide_card && on) { 1 << 20 } else { 65_535 }
+    widest_for(wide_card, asked.as_deref())
+}
+
+/// Pure predicate for whether indirect `Dispatch` requires 6-segment
+/// `USER_GROUP_BASE` splitting (`widest <= 65,535`, i.e., non-wide adapters
+/// or explicit `VICTORY_INDIRECT_WIDE=0`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn needs_indirect_split(wide_card: bool, asked: Option<&str>) -> bool {
+    widest_for(wide_card, asked) <= MAX_DISPATCH_X
+}
+
+/// Whether the active host GPU requires 6-segment `SPLIT_DISPATCH_KIND`
+/// splitting for wide indirect compute dispatches (`false` on NVIDIA / AMD
+/// wide cards with default `VICTORY_INDIRECT_WIDE`, preserving single-segment
+/// hardware indirect dispatch coalescing).
+pub(crate) fn split_indirect_dispatch() -> bool {
+    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPLIT.get_or_init(|| {
+        let wide = host().is_some_and(|h| wide_card(&h.device));
+        widest(wide) <= MAX_DISPATCH_X
+    })
 }
 
 /// The vendor of `device`'s card (PCI id), if the system tells.
@@ -419,6 +442,11 @@ fn vendor(device: &ID3D12Device) -> Option<u32> {
 /// Whether `device` is an AMD card's.
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
     vendor(device) == Some(0x1002)
+}
+
+/// Whether `device` is an NVIDIA card's (`VendorId == 0x10DE`).
+pub(crate) fn nvidia(device: &ID3D12Device) -> bool {
+    vendor(device) == Some(0x10de)
 }
 
 /// Whether `device`'s card runs indirect dispatches of more than 65,535

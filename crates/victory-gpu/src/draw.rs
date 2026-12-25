@@ -6777,9 +6777,14 @@ impl State {
         }
         // Wide indirect `Dispatch` without a GPU count buffer (`stride == 12`)
         // uses the 6-segment `USER_GROUP_BASE` split signature (`P0-R3.2-2`)
-        // when the compute shader declares `USER_GROUP_BASE`; `counter.is_some()`
-        // keeps standard `DISPATCH` because the GPU count holds record count `N`.
-        let split_dispatch = (kind == DISPATCH && counter.is_none() && stride == 12)
+        // ONLY when the host adapter cannot execute wide indirect dispatches
+        // natively (`widest <= 65,535`, i.e. non-AMD/NVIDIA or `VICTORY_INDIRECT_WIDE=0`).
+        // Wide cards (RTX / RDNA) execute up to `WIDEST = 1 << 20` in a single
+        // standard `DISPATCH`, avoiding 6× `CONSTANT` indirect root-constant updates.
+        let split_dispatch = (kind == DISPATCH
+            && counter.is_none()
+            && stride == 12
+            && crate::indirect::split_indirect_dispatch())
             .then(|| {
                 let (param, word) = compute_word(p, victory_shader::emit::USER_GROUP_BASE)?;
                 p.split_dispatch_signature(param, word)
@@ -6982,7 +6987,11 @@ impl State {
         });
         #[cfg(feature = "diagnostics")]
         let wbi_tok = list.wbi_begin(|| format!("indirect k={kind} max={max} {}", p.name));
-        let exec_max = if split_dispatch.is_some() {
+        let exec_max = if let Some(sig) = split_dispatch {
+            // `split_dispatch_sig` is owned by `HostPipeline` (not `'static`);
+            // keep it alive on `list` until GPU completion in case the title
+            // releases the pipeline while this command list is in flight.
+            list.keep(sig);
             max.saturating_mul(crate::indirect::DISPATCH_SPLIT_SEGMENTS as u32)
         } else {
             max

@@ -67,7 +67,10 @@ impl Lower<'_> {
                 let (v, p) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(mesh.max_primitives));
                 let c = self.cur;
                 self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
-                self.s.mesh_deferred_counts = true;
+                let threads = self.s.threads.expect("mesh")[0];
+                if threads > mesh.max_vertices {
+                    self.s.mesh_deferred_counts = true;
+                }
                 self.mesh_counted(c);
                 self.emit_mesh_cull_loop(mesh, p, false);
             } else if self.mesh_mode.counts() {
@@ -80,15 +83,30 @@ impl Lower<'_> {
         let v_in = self.s.m.cmp(c, pred::IULT, vr, mv);
         let v = self.s.m.select(c, v_in, vr, mv);
         let p_in = self.s.m.cmp(c, pred::IULT, pr, mp);
-        let p = self.s.m.select(c, p_in, pr, mp);
+        let p_clamped = self.s.m.select(c, p_in, pr, mp);
+        // D3D12 prohibits `numVertices == 0 && numPrimitives > 0` (and pre-cull
+        // `emitIndices(i, 0, 0, 0)` would reference OOB vertex 0 when `v == 0`).
+        let z = self.s.m.i32(0);
+        let v_zero = self.s.m.cmp(c, pred::EQ, v, z);
+        let p = self.s.m.select(c, v_zero, z, p_clamped);
         self.mesh_counts = Some((v, p));
         match self.mesh_mode {
             MeshExact::Live => {
                 let void = self.s.t.void;
-                self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
-                // Vertex stores cannot be hoisted ahead of a non-entry `setMeshOutputCounts`
-                // (or past the dynamic vertex count `v`).
-                self.s.mesh_deferred_counts = true;
+                let threads = self.s.threads.expect("mesh")[0];
+                let v_out = if threads <= mesh.max_vertices {
+                    // Ensure `numVertices >= threads` (`UMax(v, threads) <= max_vertices`)
+                    // so `Module::hoist_vertex_stores()` can safely hoist `storeVertexOutput`
+                    // to producer sites dominated by this `setMeshOutputCounts` (preserving
+                    // 79-143 VGPR occupancy on NVIDIA) while keeping exact dynamic `p`
+                    // primitive culling and `v`-based index culling (`#2052`).
+                    let t_v = self.s.m.i32(threads);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 39, &[v, t_v])
+                } else {
+                    self.s.mesh_deferred_counts = true;
+                    v
+                };
+                self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v_out, p]);
                 self.mesh_counted(c);
                 // The culls of the primitives below the count, before any lane exports its own.
                 self.emit_mesh_cull_loop(mesh, p, true);

@@ -133,3 +133,13 @@ fn census_output_inside_repo_is_refused_and_mode_dedups_by_container_hash() {
         "non-census mode keeps code-hash deduplication"
     );
 }
+
+#[test]
+fn host_nvidia_from_honours_env_override_and_adapter_description() {
+    assert!(super::host_nvidia_from(None, Some("NVIDIA GeForce RTX 4090 D")));
+    assert!(super::host_nvidia_from(None, Some("nvidia rtx 5090")));
+    assert!(!super::host_nvidia_from(None, Some("AMD Radeon RX 7900 XTX")));
+    assert!(!super::host_nvidia_from(None, None));
+    assert!(super::host_nvidia_from(Some("1"), Some("AMD Radeon RX 7900 XTX")));
+    assert!(!super::host_nvidia_from(Some("0"), Some("NVIDIA GeForce RTX 4090 D")));
+}

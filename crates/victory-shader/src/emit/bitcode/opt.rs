@@ -10622,10 +10622,16 @@ impl Module {
             }
             other => other,
         };
+        // Align with vodka `opt.rs:1903`: default `Auto` (`sink_remat_setting() == 1`)
+        // enables `SinkRematMode::CrossBlockAndRemat` strictly on `pixel_stage` so
+        // Compute/Mesh hot loops are never inflated by speculative sinking/remat;
+        // explicit `VICTORY_SINK_REMAT=2` remains available across all stages.
         let sink_mode = match sink_remat_setting() {
             0 => SinkRematMode::None,
             2 if resolved == OptProfile::Balanced => SinkRematMode::CrossBlockRematAndIntraBlock,
-            _ if resolved == OptProfile::Balanced => SinkRematMode::CrossBlockAndRemat,
+            _ if self.pixel_stage && resolved == OptProfile::Balanced => {
+                SinkRematMode::CrossBlockAndRemat
+            }
             _ => SinkRematMode::None,
         };
         (resolved, sink_mode)

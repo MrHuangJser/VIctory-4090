@@ -551,9 +551,9 @@ pub(crate) struct Shader {
     /// True when this pixel shader carries a `USER_PIXEL_MASK` entry discard
     /// (must never recover early depth-stencil testing).
     pub pixel_mask: bool,
-    /// True when `mesh_counts_at` emitted `setMeshOutputCounts` in a non-entry
-    /// block (`VICTORY_MESH_EXACT`): keeps `hoist_vertex_stores` from hoisting
-    /// vertex stores ahead of `setMeshOutputCounts`.
+    /// True when `mesh_counts_at` emitted a dynamic `v` that may be below
+    /// `threads` (`threads > max_vertices`, `VICTORY_MESH_EXACT`): keeps
+    /// `hoist_vertex_stores` from hoisting unguarded stores past `v`.
     pub mesh_deferred_counts: bool,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
@@ -1232,8 +1232,10 @@ impl Shader {
         // Vertex outputs stored where their values are made, not at the
         // console's export ([`super::bitcode::Module::hoist_vertex_stores`]);
         // only where every lane is a vertex (mesh `t[0] <= max_vertices` with
-        // entry-block counts, or vertex stage), so a lane writes only its own
-        // in-bounds vertex after `setMeshOutputCounts`.
+        // `numVertices >= t[0]` — including `meshexact` `v_live = UMax(v, t[0])`
+        // since `hoist_vertex_stores` dominates from `setMeshOutputCounts` — or
+        // vertex stage), so a lane writes only its own in-bounds vertex after
+        // `setMeshOutputCounts`.
         // `VICTORY_MESH_EARLY_STORES=0` keeps the stores at the export.
         let early_stores_moved = if let (Some(mesh), Some(t)) = (self.mesh, self.threads)
             && t[0] <= mesh.max_vertices
@@ -1251,6 +1253,8 @@ impl Shader {
         } else {
             0
         };
+        #[cfg(test)]
+        LAST_EARLY_STORES_MOVED.set(early_stores_moved);
         if early_stores_moved > 0 && passes & super::bitcode::opt::DEAD != 0 {
             self.m.drop_dead();
         }
@@ -1968,11 +1972,18 @@ thread_local! {
     pub(crate) static EARLY_DEPTH_RECOVER_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Finalised `Shader::flags` from the most recent `Shader::finish()` on this thread.
     static LAST_FINISH_FLAGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Number of vertex/VS output stores hoisted during the most recent `Shader::finish()`.
+    static LAST_EARLY_STORES_MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn last_finish_flags() -> u64 {
     LAST_FINISH_FLAGS.get()
+}
+
+#[cfg(test)]
+pub(crate) fn last_early_stores_moved() -> usize {
+    LAST_EARLY_STORES_MOVED.get()
 }
 
 /// Runs `f` with [`early_depth_recover`] overridden on this thread (tests only).

@@ -3171,3 +3171,18 @@ fn wide_indirect_dispatch_splits_into_six_contiguous_non_overlapping_segments() 
     // Re-requesting the same split job deduplicates and returns the same 96B offset.
     assert_eq!(table.place(42, 0, SPLIT_DISPATCH_KIND), Some(0));
 }
+
+#[test]
+fn needs_indirect_split_skips_wide_cards_unless_wide_disabled() {
+    // Wide cards (NVIDIA / AMD) run native wide indirect dispatches unless opted out.
+    assert!(!needs_indirect_split(true, None));
+    assert!(!needs_indirect_split(true, Some("1")));
+    assert!(!needs_indirect_split(true, Some("force")));
+    assert!(needs_indirect_split(true, Some("0")));
+
+    // Non-wide cards split into 6 segments unless forced wide.
+    assert!(needs_indirect_split(false, None));
+    assert!(needs_indirect_split(false, Some("1")));
+    assert!(needs_indirect_split(false, Some("0")));
+    assert!(!needs_indirect_split(false, Some("force")));
+}

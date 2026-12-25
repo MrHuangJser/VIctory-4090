@@ -677,3 +677,17 @@ fn r2_active_compute_hazard_detects_shadow_and_texture_overlaps_without_rar_fals
         10
     );
 }
+
+#[test]
+fn host_nvidia_setting_honours_vendor_and_env_override() {
+    use super::host_nvidia_setting;
+
+    assert!(host_nvidia_setting(true, None));
+    assert!(!host_nvidia_setting(false, None));
+    assert!(host_nvidia_setting(false, Some("1")));
+    assert!(host_nvidia_setting(false, Some(" 1 ")));
+    assert!(!host_nvidia_setting(true, Some("0")));
+    assert!(!host_nvidia_setting(true, Some(" 0 ")));
+    assert!(host_nvidia_setting(true, Some("auto")));
+    assert!(!host_nvidia_setting(false, Some("")));
+}

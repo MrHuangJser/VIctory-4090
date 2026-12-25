@@ -4202,3 +4202,109 @@ fn promote_bindings_promotes_static_table_cbv_and_tracks_root_budget() {
         "unreachable block must not ban live static CBV promotion"
     );
 }
+
+#[test]
+fn meshexact_non_entry_alloc_clamps_zero_verts_and_keeps_hoist_vertex_stores() {
+    use crate::native::{MeshIo, RootParam};
+    use crate::RootType;
+
+    // Non-entry GS_ALLOC_REQ mesh shader (`threads = 64 <= max_vertices = 64`):
+    // block 0 branches to block 1 (`s_sendmsg(9)` with `m0 = s0 | (s1 << 12)`)
+    // and joins at block 2, which computes a non-constant vertex output `v4`
+    // and exports `prim` + `pos0`.
+    let prim: u32 = (1 << 10) | (2 << 20);
+    let words: [u32; 17] = [
+        // block 0 (entry, idom of alloc block 1):
+        0xBF06_8008, // s_cmp_eq_u32 s8, 0
+        0xBF84_0004, // s_cbranch_scc0 +4 -> block 2
+        // block 1 (alloc):
+        0x8F04_8C09, // s_lshl_b32 s4, s9, 12
+        0x8804_0408, // s_or_b32 s4, s8, s4
+        0xBEFC_0304, // s_mov_b32 m0, s4
+        0xBF90_0009, // s_sendmsg GS_ALLOC_REQ
+        // block 2 (join + vertex compute + exports):
+        0x7E08_0C08, // v_cvt_f32_u32 v4, s8
+        0x7E0A_02F2, // v_mov_b32 v5, 1.0
+        0x7E0C_02F2, // v_mov_b32 v6, 1.0
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0x7E12_02FF, // v_mov_b32 v9, prim
+        prim,
+        0xF800_0941, // exp prim v9
+        0x0000_0009,
+        0xF800_08CF, // exp pos0 v4..v7
+        0x0706_0504,
+        0xBF81_0000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: false,
+        vgprs: 10,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Ms(MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads: 64,
+            max_vertices: 64,
+            max_primitives: 64,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let sig_pos = SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    };
+    let osg1 = container::signature(&[sig_pos], false);
+    let dxbc = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+    let c = Container::parse(&dxbc).unwrap();
+    let p = ir::build(&native.code, false, 10).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, HwStage::Ms, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+
+    let out = super::meshexact::with_mode(super::MeshExact::Live, || {
+        emit(&c, &native, &p, &st, &io, &res).unwrap()
+    });
+    assert!(
+        super::shader::last_early_stores_moved() >= 1,
+        "non-entry meshexact with threads <= max_vertices must keep hoist_vertex_stores() enabled"
+    );
+    #[cfg(windows)]
+    if let Ok(mut v) = super::validator::Validator::load(None) {
+        let mut buf = out.dxil.clone();
+        v.validate(&mut buf)
+            .expect("dxil.dll must validate non-entry meshexact with v_live + hoisted vertex stores");
+    }
+    #[cfg(windows)]
+    if let Some(ir_txt) = dump_dxil(&out.dxil) {
+        assert!(
+            ir_txt.contains("dx.op.setMeshOutputCounts"),
+            "expected setMeshOutputCounts in DXIL:\n{ir_txt}"
+        );
+        assert!(
+            ir_txt.contains("dx.op.binary.i32(i32 39"),
+            "expected UMax(v, threads) for v_live in DXIL:\n{ir_txt}"
+        );
+        assert!(
+            ir_txt.contains("icmp eq i32"),
+            "expected v == 0 guard forcing p = 0 in DXIL:\n{ir_txt}"
+        );
+    }
+}

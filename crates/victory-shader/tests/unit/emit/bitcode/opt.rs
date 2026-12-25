@@ -5480,8 +5480,27 @@ fn r3_sink_and_rematerialize_and_auto_profile_compress_high_pressure_cfg() {
 
     let peak_before = m.peak_live_scalars();
     assert!(peak_before >= 84, "synthetic CFG must exceed VERY_HIGH_PRESSURE_LIVE (got {peak_before})");
-    let (resolved, _) = m.resolve_auto_profile(ALL);
-    assert_eq!(resolved, OptProfile::Balanced, "OptProfile::Auto must pick Balanced on >=84 live");
+    // Non-pixel (Compute/Mesh) stages must NOT auto-enable SinkRemat under default setting.
+    let (resolved_cs, sink_cs) = m.resolve_auto_profile(ALL);
+    assert_eq!(resolved_cs, OptProfile::Balanced, "OptProfile::Auto must pick Balanced on >=84 live");
+    if sink_remat_setting() == 1 {
+        assert_eq!(
+            sink_cs,
+            SinkRematMode::None,
+            "default Auto SinkRemat must stay off for non-pixel (Compute/Mesh) stages"
+        );
+    }
+    // Pixel stage enables CrossBlockAndRemat under default setting.
+    m.set_pixel_stage();
+    let (resolved_ps, sink_ps) = m.resolve_auto_profile(ALL);
+    assert_eq!(resolved_ps, OptProfile::Balanced);
+    if sink_remat_setting() == 1 {
+        assert_eq!(
+            sink_ps,
+            SinkRematMode::CrossBlockAndRemat,
+            "default Auto SinkRemat must enable CrossBlockAndRemat on high-pressure pixel stages"
+        );
+    }
 
     m.sink_and_rematerialize(SinkRematMode::CrossBlockAndRemat);
     let peak_after = m.peak_live_scalars();

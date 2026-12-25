@@ -2143,6 +2143,16 @@ fn vram_budget_cap() -> Option<u64> {
     })
 }
 
+/// Resolves effective NVIDIA vendor flag from PCI `VendorId == 0x10DE` and
+/// optional `VICTORY_HOST_NVIDIA=1|0` override.
+fn host_nvidia_setting(is_nvidia_vendor: bool, env_override: Option<&str>) -> bool {
+    match env_override.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => is_nvidia_vendor,
+    }
+}
+
 /// The host if it has been made (never makes it).
 pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref())
@@ -2303,6 +2313,14 @@ fn create() -> anyhow::Result<Host> {
             let forced = std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1");
             victory_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // `VICTORY_HOST_NVIDIA=1|0` overrides PCI vendor detection (`0x10DE`)
+        // for NVIDIA-specific DXIL workarounds (`USER_ZERO`, `#3894/#3920`).
+        let nvidia = host_nvidia_setting(
+            crate::indirect::nvidia(&device),
+            std::env::var("VICTORY_HOST_NVIDIA").ok().as_deref(),
+        );
+        victory_shader::emit::set_host_nvidia(nvidia);
+        tracing::info!(nvidia, "host vendor flags");
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
         match crate::streamline::device_shader_model(&device) {

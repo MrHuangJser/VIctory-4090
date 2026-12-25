@@ -249,6 +249,7 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    hash.update(&u32::from(victory_shader::emit::host_nvidia()).to_le_bytes());
     *hash.finalize().as_bytes()
 }
 
