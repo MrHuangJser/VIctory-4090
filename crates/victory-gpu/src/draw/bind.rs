@@ -155,6 +155,9 @@ impl State {
             self.bar.dispatch(access, false);
         }
         self.buffers_written(list);
+        if p.stages.iter().any(|s| s.translated().image_stores) {
+            list.invalidate_all_twins();
+        }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on(role)

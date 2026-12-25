@@ -610,8 +610,10 @@ impl HostList {
         self.bump_refresh_gen();
         self.has_pending_writes.store(false, Ordering::Relaxed);
         self.has_in_list_writes.store(false, Ordering::Relaxed);
+        self.pass_state.store(false, Ordering::Relaxed);
         self.batch_write_state.store(0, Ordering::Relaxed);
         self.bump_write_epoch();
+        self.bump_root_bind_epoch();
         self.changed_something();
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -957,6 +959,42 @@ impl HostList {
     #[inline]
     pub(crate) fn bump_tlas_epoch(&self) {
         self.tlas_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Current lightweight root-bind invalidation epoch (`#2095` `P0-3`).
+    #[inline]
+    pub(crate) fn root_bind_epoch(&self) -> u64 {
+        self.root_bind_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Bumps [`Self::root_bind_epoch`] on GPU barriers and same-shadow buffer
+    /// writes so `DATA_STATIC_WHILE_SET_AT_EXECUTE` root CBVs re-bind cleanly
+    /// without thrashing `fresh_tables` or `DEFER_REFRESH_TLS` (`#2095` `P0-3`).
+    #[inline]
+    pub(crate) fn bump_root_bind_epoch(&self) {
+        self.root_bind_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns `true` (and clears the flag) iff an internal depth-plane pass
+    /// (`pass_plane`) clobbered host graphics bindings since the last check
+    /// (`#2095` `P0-1`).
+    #[inline]
+    pub(crate) fn take_pass_state(&self) -> bool {
+        self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    }
+
+    /// Clears all cached `SyncedTwins` proofs when a bindless/multi-mip UAV
+    /// write, UAV clear, or list boundary may have updated any depth twin
+    /// (`#2095` `P0-2`). Fast-exits with one Relaxed load when no twins exist.
+    #[inline]
+    pub(crate) fn invalidate_all_twins(&self) {
+        if !self.has_twins.load(Ordering::Relaxed) {
+            return;
+        }
+        self.synced_twins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Selectively invalidates synced depth-twin pairs referencing `tex_raw`
@@ -1606,12 +1644,14 @@ impl HostList {
                 crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE,
                 || record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views),
             );
+            self.pass_state.store(true, Ordering::Relaxed);
             self.settle(plane, UNORDERED_ACCESS);
             return;
         }
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
         record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views);
+        self.pass_state.store(true, Ordering::Relaxed);
         self.settle(plane, UNORDERED_ACCESS);
     }
 
@@ -1670,11 +1710,16 @@ impl HostList {
         self.leave_mesh();
         self.flush_pending_barriers();
         self.commit_in_list_writes();
-        if self.has_twins.load(Ordering::Relaxed) {
+        let clobbered = if self.has_twins.load(Ordering::Relaxed) {
             self.twins_to_depth(false)
         } else {
             false
-        }
+        };
+        // `#2095` (`P0-1`, `P0-2`): clear `SyncedTwins` across coalesced guest
+        // list boundaries and reset `pass_state` (caller replays guest state).
+        self.invalidate_all_twins();
+        let had_pass = self.take_pass_state();
+        clobbered || had_pass
     }
 
     /// Closing a list also covers readers that index descriptors dynamically.
@@ -1711,6 +1756,9 @@ impl HostList {
                 self.pass_plane(depth, twin);
             }
             self.settle(depth, SHADER_RESOURCE);
+        }
+        if !written.is_empty() {
+            self.invalidate_all_twins();
         }
         !written.is_empty()
     }

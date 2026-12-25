@@ -1248,6 +1248,23 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                         && crate::resource::host_copy(b.second as This)
                             .is_some_and(|c| c.is_enhanced())))
             {
+                // `#2095` (`P1-4`): preserve GPU execution & cache ordering for
+                // legacy aliasing barriers touching Enhanced textures instead of
+                // silently dropping them.
+                if !b.first.is_null()
+                    && let Some(copy) = crate::resource::host_copy(b.first)
+                {
+                    list.invalidate_twin_for(copy.texture.as_raw() as usize);
+                }
+                if b.second != 0
+                    && let Some(copy) = crate::resource::host_copy(b.second as This)
+                {
+                    list.invalidate_twin_for(copy.texture.as_raw() as usize);
+                }
+                if list.enhanced_list7().is_some() {
+                    list.queue_barriers(&[crate::barriers::FULL], &[]);
+                }
+                list.bump_root_bind_epoch();
                 return None;
             }
             Some(Barrier {
@@ -1443,10 +1460,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let submit = |slice: &[Barrier]| {
             if slice.iter().any(|h| h.kind == 2) {
                 title_wait(this, slice.iter().any(|h| h.kind == 2 && h.first.is_null()));
+                list.bump_root_bind_epoch();
             }
             if slice.is_empty() {
                 return;
             }
+            list.flush_pending_barriers();
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never
@@ -1588,6 +1607,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                         }];
                         // SAFETY: open list; every buffer is kept alive on `list` until reset.
                         unsafe { list7.Barrier(&group) };
+                        list.bump_root_bind_epoch();
                         true
                     } else {
                         false
@@ -3751,6 +3771,7 @@ fn clear_uav_on_host(
                 .ClearUnorderedAccessViewFloat(gpu, cpu, &texture, &values, uav_rects),
         }
     }
+    list.invalidate_all_twins();
     crate::external::output_written(resource);
     true
 }
@@ -6644,7 +6665,10 @@ pub(crate) fn replay_enhanced_barrier_groups(this: This, bytes: &[u8]) {
     {
         list.title_call_barrier();
         let orders_indirect = crate::barriers::title_groups_serialized(list, bytes);
-        with_state(this, |_, state| state.synced());
+        // `#2095` (`P2-5`): use `with_binding` (via `host_list_held`) so we
+        // update `draw::State::synced()` without triggering `host_list -> title_call()`
+        // and prematurely flushing `pending_barriers` between consecutive `BarrierX` calls.
+        with_binding(this, |state| state.synced());
         if orders_indirect {
             title_wait(this, true);
         }
@@ -6665,7 +6689,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     {
         list.title_call_barrier();
         let orders_indirect = crate::barriers::title_groups(list, count, groups);
-        with_state(this, |_, state| state.synced());
+        with_binding(this, |state| state.synced());
         if orders_indirect {
             title_wait(this, true);
         }

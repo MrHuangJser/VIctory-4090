@@ -4591,6 +4591,12 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // `#2095` (`P0-1`): an internal `HostList::pass_plane` triggered by
+        // `BarrierX` / `title_transition` clobbers graphics heaps/roots/PSO/OM/RS;
+        // replay all guest bindings before checking cached host state.
+        if list.take_pass_state() {
+            self.replay(list);
+        }
         let _barrier_batch = crate::list::batch_state_barriers(list);
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
@@ -4700,7 +4706,7 @@ impl State {
             self.host_root_dirty[side] = 0;
             self.host_root_epochs[side] = (
                 list.reset_gen(),
-                list.write_epoch(),
+                list.write_epoch().wrapping_add(list.root_bind_epoch()),
                 list.tex_write_epoch(),
                 list.tlas_epoch(),
             );
@@ -4711,7 +4717,7 @@ impl State {
             let side = usize::from(compute);
             let cur = (
                 list.reset_gen(),
-                list.write_epoch(),
+                list.write_epoch().wrapping_add(list.root_bind_epoch()),
                 list.tex_write_epoch(),
                 list.tlas_epoch(),
             );
@@ -6364,6 +6370,10 @@ impl State {
     /// from here on (compute dispatch only — does not escalate `gfx_dirty`).
     fn buffers_written(&mut self, list: &HostList) {
         list.commit_in_list_writes();
+        // `#2095` (`P0-3`): same-shadow UAV writes (skinning/transform buffers)
+        // must advance `root_bind_epoch` so `DATA_STATIC_WHILE_SET_AT_EXECUTE`
+        // root CBVs re-bind cleanly on the next draw without churning `write_epoch`.
+        list.bump_root_bind_epoch();
         self.quiet = false;
         self.uav_synced.clear();
         match &mut self.batch {
@@ -6456,7 +6466,11 @@ impl State {
             self.bar.other_work();
         }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+            list.bump_root_bind_epoch();
             self.batch = None;
+        }
+        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().image_stores)) {
+            list.invalidate_all_twins();
         }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().writes)) {
             self.quiet = false;
@@ -7051,6 +7065,9 @@ impl State {
                 self.bar.dispatch(access, true);
             }
             self.buffers_written(list);
+            if p.stages.iter().any(|s| s.translated().image_stores) {
+                list.invalidate_all_twins();
+            }
         } else {
             self.drew(list, Some(p));
         }

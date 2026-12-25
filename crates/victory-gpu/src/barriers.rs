@@ -2179,6 +2179,12 @@ fn finish_title_groups(list: &HostList, list7: &ID3D12GraphicsCommandList7, read
         } else {
             record(list7, &read.kept, &read.textures);
         }
+        if !read.kept.is_empty() {
+            // `#2095` (`P0-3`): global barriers order buffer/CBV visibility;
+            // advance `root_bind_epoch` so `DATA_STATIC_WHILE_SET_AT_EXECUTE`
+            // root CBVs start a fresh execution window on the next draw.
+            list.bump_root_bind_epoch();
+        }
         list.changed_something();
     }
     // Publish post-barrier layouts AFTER `record` (and BEFORE `twin_in`) so

@@ -2602,7 +2602,18 @@ pub(crate) struct HostList {
     /// (`deferred.title_written()`): read-only buffer SRVs whose refresh was
     /// already deferred remain valid across texture state transitions and
     /// indirect batch opens.
+    /// Monotonic epoch bumped whenever host-list buffer/UAV state changes
+    /// (for descriptor-table and root-descriptor caching).
     write_epoch: std::sync::atomic::AtomicU64,
+    /// Lightweight monotonic epoch bumped on GPU barriers and same-shadow
+    /// buffer UAV writes to invalidate `DATA_STATIC_WHILE_SET_AT_EXECUTE`
+    /// root CBV caches in `draw::State::reconcile_root_epochs` without
+    /// churning `write_epoch` / `refresh_gen` (`#2095` `P0-3`).
+    root_bind_epoch: std::sync::atomic::AtomicU64,
+    /// Set by `HostList::pass_plane` when an internal depth-plane graphics
+    /// pass clobbers host pipeline/heap/root/OM/RS bindings mid-recording,
+    /// consumed by `draw::State::bind` to trigger `replay()` (`#2095` `P0-1`).
+    pass_state: std::sync::atomic::AtomicBool,
     /// Monotonic globally-unique token bumped only on [`HostList::new`] and
     /// [`HostList::reset`], letting `draw::State` skip per-draw `first_use`
     /// mutex+hash checks for per-recording state (`WINDOW_USE`, `QUIET_USE`,
@@ -5844,6 +5855,8 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                root_bind_epoch: std::sync::atomic::AtomicU64::new(0),
+                pass_state: std::sync::atomic::AtomicBool::new(false),
                 reset_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
                 refresh_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
                 has_pending_writes: std::sync::atomic::AtomicBool::new(false),

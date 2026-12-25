@@ -1074,3 +1074,40 @@ fn r3_promoted_sampler_base_handles_sampler_heap_sentinel_missing_table_and_clam
     assert_eq!(resolve_promoted_sampler_base(u8::MAX, None, 2045, 8, 2048), 2040);
     assert_eq!(resolve_promoted_sampler_base(u8::MAX, None, 10, 16, 8), 0);
 }
+
+#[test]
+fn r2_root_bind_epoch_advances_reconcile_without_mutating_write_epoch() {
+    use super::{RootConstSlot, reconcile_root_epochs};
+
+    let static_data_params: u64 = (1 << 1) | (1 << 2);
+    let rtas_params: u64 = 1 << 5;
+    let volatile_params: u64 = 1 << 0;
+
+    let write_epoch = 100u64;
+    let mut root_bind_epoch = 0u64;
+    let mut prev = (10u64, write_epoch.wrapping_add(root_bind_epoch), 20u32, 30u32);
+    let mut va_mask = static_data_params | rtas_params | volatile_params;
+    let mut table_mask = 0b1100u64;
+    let mut dirty = 0u64;
+    let mut consts = [RootConstSlot::default(), RootConstSlot::default()];
+
+    // `#2095` (`P0-3`): bumping `root_bind_epoch` on a barrier or same-shadow
+    // compute UAV write dirties ONLY `static_data_params` (root CBVs) while
+    // keeping `write_epoch`, `table_mask`, `rtas_params`, and `volatile_params`
+    // untouched.
+    root_bind_epoch = root_bind_epoch.wrapping_add(1);
+    reconcile_root_epochs(
+        &mut prev,
+        (10, write_epoch.wrapping_add(root_bind_epoch), 20, 30),
+        static_data_params,
+        rtas_params,
+        &mut va_mask,
+        &mut table_mask,
+        &mut dirty,
+        &mut consts,
+    );
+    assert_eq!(dirty, static_data_params);
+    assert_eq!(dirty & (rtas_params | volatile_params), 0);
+    assert_eq!(table_mask, 0b1100);
+    assert_eq!(prev.1, 101);
+}

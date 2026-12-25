@@ -599,6 +599,16 @@ fn r2_synced_twins_selective_invalidation_keeps_unrelated_pairs() {
     // Selective invalidation by colour-twin raw handle drops its pair too.
     assert_eq!(synced.invalidate_for(0x4000), 1);
     assert_eq!(synced.len(), 0);
+
+    // `#2095` (`P0-2`): full clear drops all cached multi-mip/bindless twin
+    // proofs so subsequent `twin_out` never skips copying back to depth.
+    synced.mark_synced(0x1000, 0x2000, false);
+    synced.mark_synced(0x3000, 0x4000, true);
+    assert_eq!(synced.len(), 2);
+    synced.clear();
+    assert_eq!(synced.len(), 0);
+    assert!(!synced.is_synced(0x1000, 0x2000, false));
+    assert!(!synced.is_synced(0x3000, 0x4000, true));
 }
 
 #[test]
